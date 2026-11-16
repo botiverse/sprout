@@ -110,6 +110,7 @@ export function recordingEngine(prepared: Prepared): { engine: Prepared; surface
     engine: prepared.engine,
     isolated: prepared.isolated,
     prepareMs: prepared.prepareMs,
+    guestRuntime: prepared.guestRuntime,
     createSurface(options) {
       const surface = prepared.createSurface(options);
       surfaces.push(surface);

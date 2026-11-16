@@ -13,7 +13,7 @@ export type { EventValidityInput, LiveBindings, SurfaceEvent } from "./eventVali
 export { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 export type { PendingOperation, SharedObject } from "./sharedOps";
 export type {
-  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, HostScheduler, InertReason, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
+  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, GuestRuntimeIdentity, HostScheduler, InertReason, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
   SessionDiagnosticPhase, StateOperation, StateReceipt, Surface, SurfaceEnvelope, SurfaceFrame, SurfaceHost, SurfaceLimits, SurfaceOptions,
   SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";

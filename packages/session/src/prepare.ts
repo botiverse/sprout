@@ -4,7 +4,7 @@
  * WebAssembly is refused); everything after it is synchronous.
  */
 import { StreamCompiler, compileStrict } from "@genui/compiler";
-import { createBlock, initEngine } from "@genui/runtime";
+import { GUEST_RUNTIME_INFO, createBlock, initEngine } from "@genui/runtime";
 import { BudgetError, SurfaceImpl, checkLimit } from "./surface";
 import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
 
@@ -14,6 +14,7 @@ export async function quickjsRuntime(options: PrepareOptions["engine"] = {}): Pr
   return {
     engine: `quickjs-emscripten (${info.kind})`,
     isolated: true,
+    guestRuntime: { guestRuntimeVersion: GUEST_RUNTIME_INFO.guestRuntimeVersion, sha256: GUEST_RUNTIME_INFO.sha256, abiVersion: GUEST_RUNTIME_INFO.abiVersion },
     createGuest: (hostNames, callbacks, blockOptions) => createBlock(hostNames, callbacks, { ...blockOptions, isolated: true }),
   };
 }
@@ -77,6 +78,7 @@ export async function prepare(options: PrepareOptions = {}): Promise<Prepared> {
     engine: factory.engine,
     isolated: factory.isolated,
     prepareMs: Date.now() - t0,
+    guestRuntime: real.guestRuntime ?? null,
     createSurface: (surfaceOptions) => new SurfaceImpl(surfaceOptions, factory, compiler, ids),
   };
 }

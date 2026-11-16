@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BudgetError, prepare } from "../src/index";
+import { BudgetError, prepare, quickjsRuntime } from "../src/index";
 import { PROTOTYPE_CATALOG, allText, click, codes, feed } from "./helpers";
 
 const SHARED = `export default function A() {
@@ -65,5 +65,23 @@ describe("the page's budget for guest instances", () => {
     expect(() => roomy.createSurface({ surfaceId: "u", catalog: PROTOTYPE_CATALOG, host: { now: () => 0 } })).toThrow(BudgetError);
     other.dispose();
     second.dispose();
+  });
+});
+
+describe("the guest runtime's identity", () => {
+  it("prepare() says which guest runtime its surfaces run on: the canonical asset's version, digest and ABI", async () => {
+    const { GUEST_RUNTIME_INFO, GUEST_RUNTIME_SOURCE } = await import("@genui/runtime");
+    const real = await prepare();
+    expect(real.guestRuntime).toEqual({ guestRuntimeVersion: GUEST_RUNTIME_INFO.guestRuntimeVersion, sha256: GUEST_RUNTIME_INFO.sha256, abiVersion: GUEST_RUNTIME_INFO.abiVersion });
+    // The digest is of the script the guests evaluate, not a label.
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(GUEST_RUNTIME_SOURCE));
+    expect(Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")).toBe(real.guestRuntime!.sha256);
+    expect(real.guestRuntime!.guestRuntimeVersion.endsWith(`+${real.guestRuntime!.sha256.slice(0, 12)}`)).toBe(true);
+    // An injected factory that does not say which script it runs: null, not the default's identity.
+    const factory = await quickjsRuntime();
+    const injected = await prepare({ runtime: { engine: "other", isolated: true, createGuest: factory.createGuest } });
+    expect(injected.guestRuntime).toBeNull();
+    // With a budget (a wrapped factory) the identity is still the real one.
+    expect((await prepare({ budget: { maxGuests: 4 } })).guestRuntime).toEqual(real.guestRuntime);
   });
 });

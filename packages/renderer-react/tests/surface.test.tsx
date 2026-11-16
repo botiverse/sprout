@@ -364,7 +364,7 @@ describe("a block that fails does not take the host down", () => {
   });
 
   it("an engine that cannot make a surface: a contained error, not an exception", () => {
-    const broken: Prepared = { sessionInstanceId: null, engine: "broken", isolated: true, prepareMs: 0, createSurface: () => { throw new Error("no engine today"); } };
+    const broken: Prepared = { sessionInstanceId: null, engine: "broken", isolated: true, prepareMs: 0, guestRuntime: null, createSurface: () => { throw new Error("no engine today"); } };
     const seen = recorder();
     const m = mount(<div><SproutSurface engine={broken} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={HELLO} onDiagnostics={seen.onDiagnostics} /><p data-host="">after</p></div>);
     expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("no engine today");

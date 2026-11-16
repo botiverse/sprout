@@ -316,6 +316,17 @@ export interface GuestRuntimeFactory {
   readonly engine: string;
   /** false: guests share one runtime (limits are then shared too). */
   readonly isolated: boolean;
+  /** Which guest runtime script the guests evaluate, when the factory knows (the default
+   *  factory: @genui/runtime's canonical asset, dist/guest-runtime.js). */
+  readonly guestRuntime?: GuestRuntimeIdentity;
+}
+
+/** The identity of a guest runtime script: its version (package version + the digest's
+ *  first 12 characters), the sha256 of its bytes, and the host ABI it expects. */
+export interface GuestRuntimeIdentity {
+  readonly guestRuntimeVersion: string;
+  readonly sha256: string;
+  readonly abiVersion: number;
 }
 
 export interface CompilerApi {
@@ -349,5 +360,8 @@ export interface Prepared {
   readonly isolated: boolean;
   /** ms `prepare` took. */
   readonly prepareMs: number;
+  /** The guest runtime the surfaces of this prepare() run on; null when an injected
+   *  factory does not say. For a host's manifest and for comparing with another host. */
+  readonly guestRuntime: GuestRuntimeIdentity | null;
   createSurface(options: SurfaceOptions): Surface;
 }

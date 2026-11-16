@@ -1,5 +1,13 @@
 # Sprout demo (playable page)
 
+**The main page is a chat channel now** (`src/chat/`): a raft-ui shell, a timeline in
+which every answer of the agent carries its own generated interface inside the message,
+a composer with a "Streaming" switch (streamed or one-shot delivery), a second viewer,
+and "Details" per block. What it is, the server's message log behind it, what was seen in
+Chromium and what is not done: root `NOTES.md`, "Notes for the chat demo". **Everything
+below describes the developer tools, which are the earlier page at `#/dev`**
+(`http://.../#/dev&token=<token>`; the chat links to it from its left column).
+
 A Vite + React page built on the extracted packages: `@genui/session` (`prepare`),
 `@genui/renderer-react` (`SproutSurface`, the stream handle), `@genui/catalog-raft-ui`
 (the catalog, its implementations), `@genui/protocol` (types), `@sprout-ui/state-action`
@@ -152,4 +160,23 @@ that having been seen in a browser, so the best grade below is "partly".
 | `src/modelStream.ts` | `ModelStream`, `ServerModelStream` (demo-server), `ReplayModelStream` (offline) |
 | `src/hostAdapter.ts` | One pane's adapter: `@sprout-ui/state-action`'s coordinator between the surface and demo-server, with the host-side guards NOTES.md lists |
 | `src/serverClient.ts` | The access token, JSON requests, the scope's events and a generate turn's events over the transport in use ("stream" or "poll") |
+| `src/Root.tsx` | `#/dev` -> the developer tools (`App`), else the chat |
+| `src/chat/ChatApp.tsx`, `ChannelView.tsx`, `MessageRow.tsx`, `ChatBlock.tsx`, `Prose.tsx`, `icons.tsx`, `chat.css` | The chat page: shell, one viewer of the channel, a message, a message's interface with its "Details", prose |
+| `src/chat/chatStore.ts`, `prose.ts`, `surfaceFeed.ts`, `composer.ts`, `scrollStick.ts`, `errors.ts` | The chat's logic without a DOM (tested in `demo-server/tests/chatPage.test.ts`) |
 | `src/timing.ts` | p50 / p95 of what the renderer reports (`SproutTiming`) |
+
+## Streaming
+
+The chat page gets an answer over a WebSocket (`/api/ws`; then a streamed fetch, then long polls: `&transport=ws|stream|poll`
+in the fragment forces one) and reveals its words at a smooth pace behind the network; the interface is drawn at
+network pace. The agent's words are Markdown. `&trace=1` keeps arrival and paint times in `window.__sproutTrace`.
+See NOTES.md, "Notes for the chat demo's streaming".
+
+## NOTICE
+
+The streaming behaviour of the chat page (how text follows the network, Markdown re-parsed while it streams, the
+follow-the-end rule, one send / stop button) was designed after studying deepseek-ai/chat-demo (MIT License,
+Copyright (c) DeepSeek). No source code of it is included here; the same parser family is used
+(mdast-util-from-markdown, mdast-util-gfm, micromark-extension-gfm: MIT, their authors), and, as there, indented
+code is switched off in the parser.
+

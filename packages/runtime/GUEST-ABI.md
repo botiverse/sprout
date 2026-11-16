@@ -5,8 +5,8 @@ are read off the script itself (it is evaluated against a bare global and enumer
 the sentences are kept in the build script and the build fails when they and the script
 disagree. The same data is in `dist/guest-runtime.manifest.json` under `abi`.
 
-Asset: `dist/guest-runtime.js`, 42811 bytes, sha256 `2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b`,
-`guestRuntimeVersion` `0.0.0+2cad9da79d23`. One plain script (ES2020, no
+Asset: `dist/guest-runtime.js`, 45486 bytes, sha256 `9377d84bdb01339f5794e8b86e41197d4b73523405789b2e724eb2730b8807b9`,
+`guestRuntimeVersion` `0.0.0+9377d84bdb01`. One plain script (ES2020, no
 imports, no DOM, no Node): evaluate it once in a fresh context, as a script, before any
 program. Everything is synchronous: the guest never awaits the host and the host never
 runs promise jobs for it.
@@ -33,9 +33,13 @@ callbacks, and the host calls `__tick` when one is due.
 Each is a non-writable function on the global. Arguments and results are strings and
 numbers only (JSON text for anything structured); a failure is a thrown Error whose
 message the host reports. An entry point runs only when the host has just armed it
-(`__enter`: one entry per host call, by name). "Required" means a host must find it on
-the global after evaluating the script and refuse the script otherwise; an optional one
-may be left uncalled.
+(`__enter`: one entry per host call, by name). "yes" and "optional" entries are the
+fixed set of this abiVersion: every script of it has them (a host may verify all of them
+and refuse a script without one); an "optional" one may be left uncalled. An "extension"
+was added after this abiVersion's first asset: an older script of the SAME abiVersion
+does not have it. A host never requires an extension: it probes (a function on the global
+after evaluating?) and calls it only then; without it the host reports that feature as
+not available and runs the script as before.
 
 | Entry | Required | Parameters | When the host calls it | Returns |
 |---|---|---|---|---|
@@ -48,6 +52,7 @@ may be left uncalled.
 | `__loadParts` | yes | `reset`, `appendedJson`, `tailJson`, `requireDefault`, `stale`, `cellsJson`: reset: 1 to drop what was loaded; appendedJson, tailJson: JSON arrays of { c: code, n: names }; requireDefault: 0 | 1; stale: 0 | 1 (cells are stale); cellsJson: JSON array of { i, p, c } or "" | a program that arrives in statements (streaming): the appended finished statements and the unfinished tail | nothing; throws (a message starting "finished statement: " asks the host to load the program whole) |
 | `__motion` | optional | `reduce`: reduce: 1 = reduce motion (frame callbacks are paused, useReducedMotion() is true), 0 = no reduction | when the host's motion policy is known to differ from the default (no reduction), and whenever it changes | JSON text of a frame when the policy changed and a program is loaded, else "" |
 | `__render` | yes | `full`: full: 1 for a complete tree without references, else 0 | after a load, and whenever the host wants the current tree | JSON text of a genui.tree/1 guest frame { protocol, runtimeEpoch, frameRevision, references?, diagnostics?, root } |
+| `__reports` | extension (probe) | none: none | to read the reports that repeat (optional): a timer callback that throws and the timer cap go to __log the FIRST time only; later ones are counted here. For the life of the instance | JSON { e: [{ l: level, m: text, n: times it was made }] in first-made order, s: reports that were not stored and not logged }. At most 32 entries, 300 UTF-16 units of text each, 8192 UTF-8 bytes of text in all |
 | `__schedule` | yes | none: none | to learn what to arm without running anything | JSON { r, n, c } as in __tick |
 | `__sharedDefaults` | yes | none: none | after a render of a finished program, to propose a create-if-absent initial state | JSON object: for each useSharedState key the last render read, the initial value the code gives it |
 | `__sharedLoad` | yes | `json`: json: JSON object, the whole confirmed shared state | before the first load when a confirmed shared state exists, and whenever a newer confirmed state arrives | JSON text of a frame when the tree changed, else "" |
@@ -57,7 +62,7 @@ may be left uncalled.
 
 1. The file's sha256 is the manifest's (the digest says which file it is, not that it fits).
 2. `abiVersion` is the one the host implements.
-3. After evaluating: every required entry point is a function on the global; the
+3. After evaluating: every entry point of the fixed set (not the extensions) is a function on the global; the
    required bindings (`__enter`, `__log`, `__now`) are no longer on the global (the script took
    them; evaluation throws when one is missing).
 4. An entry point the host did not arm throws "... is the host's to call".
@@ -101,7 +106,7 @@ refuse) is the host's; the guest shows its own copy until `__sharedLoad` replace
 - Hooks (globals, and on `React`): `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
 - `React`: `Fragment`, `createElement`, `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
 - Other globals for programs: `Fragment`, `React`, `cancelAnimationFrame`, `clearInterval`, `clearTimeout`, `console`, `h`, `performance`, `raft`, `requestAnimationFrame`, `setInterval`, `setTimeout`.
-- Globals for COMPILED code only (the compiler emits them; not an API for authors): `__c`, `__f`.
+- Globals for COMPILED code only (the compiler emits them; not an API for authors): `__F`, `__c`, `__f`, `__h`.
 
 | Name | In this script |
 |---|---|

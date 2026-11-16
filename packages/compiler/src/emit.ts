@@ -4,7 +4,11 @@
  * The parser (the sucrase fork next door) gives a flat token list with positions into
  * the source; there is no syntax tree. Emitting is one walk over the tokens of a
  * statement: plain code is copied as it stands, and only three things are rewritten:
- *   - JSX becomes `h(Tag, props, ...children)` (the sandbox runtime's h / Fragment),
+ *   - JSX becomes `__h(Tag, props, ...children)` and `<>` `__h(__F, null, ...)`: the
+ *     sandbox runtime's element function and fragment under names of their own. NOT `h`
+ *     / `Fragment`: a program's own `h` (`habits.map((h) => <Row key={h.id} />)`, a
+ *     height, an hour) would be what the emitted call reaches, and the render throws
+ *     "not a function" (seen with a real model's habit tracker),
  *   - TypeScript-only tokens are left out (the parser marks them `isType`),
  *   - `export default` becomes `exports.default = ...`, other `export`s lose the
  *     keyword, and an `import` becomes a `const` that reads its bindings from
@@ -42,6 +46,9 @@ let i = 0;
 /** End of the source text that has been copied or deliberately left out. */
 let last = 0;
 let out: string[] = [];
+/** With a map (emitStatement's `map`): for every piece of the source copied as it is,
+ *  its index in `out` and its start in the source. */
+let copied: number[] | null = null;
 
 const PLAIN_KEY = /^[A-Za-z_$][\w$]*$/;
 
@@ -463,6 +470,7 @@ function emitToken(): void {
   if (t.isType || t.type === tt.nonNullAssertion) {
     skipToken(t);
   } else if (t.type === tt.jsxTagStart) {
+    if (copied !== null) copied.push(out.length, last);
     out.push(src.slice(last, t.start));
     emitElement();
   } else {
@@ -471,6 +479,7 @@ function emitToken(): void {
       out.push(src.slice(last, t.start), before);
       last = t.start;
     }
+    if (copied !== null) copied.push(out.length, last);
     out.push(src.slice(last, t.end));
     last = t.end;
     i++;
@@ -528,16 +537,24 @@ function emitElement(): void {
   else emitCellElement(cells);
 }
 
+/** With a map: what is generated next stands for the source at `at`. */
+function mark(at: number): void {
+  if (copied === null) return;
+  copied.push(out.length, at);
+  out.push("");
+}
+
 function emitPlainElement(): void {
   elementCount++;
+  mark(toks[i]!.start);
   i++;
   if (toks[i]!.type === tt.jsxTagEnd) {
-    out.push("h(Fragment, null");
+    out.push("__h(__F, null");
   } else {
     const name = readName();
     const first = name.charCodeAt(0);
     const isComponent = name.includes(".") || !((first >= 97 && first <= 122) || name.includes("-") || name.includes(":"));
-    out.push(isComponent ? `h(${name}` : `h(${JSON.stringify(name)}`);
+    out.push(isComponent ? `__h(${name}` : `__h(${JSON.stringify(name)}`);
     let hasProps = false;
     while (i < toks.length) {
       const t = toks[i]!;
@@ -546,6 +563,7 @@ function emitPlainElement(): void {
         i++;
         continue;
       }
+      mark(t.start);
       out.push(hasProps ? ", " : ", {");
       hasProps = true;
       if (t.type === tt.braceL) {
@@ -727,11 +745,15 @@ function importStatement(from: number, to: number, module: string): CompiledStat
  * Emit the top-level statement whose tokens are [from, to) of `tokens` over `source`.
  * `realLength`: where the real text ends in `source` when a tolerant parse wrote more
  * after it (only an import's module string is checked against it here).
+ * `map` (without cells only): gets three numbers for every piece of the source that is
+ * in the code as it was written: its start in the statement's code, its start in the
+ * source, its length. In code order. What lies between two pieces was generated.
  */
-export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null, realLength: number = Infinity): CompiledStatement {
+export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null, realLength: number = Infinity, map: number[] | null = null): CompiledStatement {
   src = source;
   toks = tokens;
   out = [];
+  copied = null;
   i = from;
   cells = null;
   insertBefore = null;
@@ -787,7 +809,21 @@ export function emitStatement(source: string, tokens: Token[], from: number, to:
     }
   }
   if (cellContext !== null) startCells(cellContext, from, to);
+  else if (map !== null) copied = [];
   while (i < to) emitToken();
+  if (copied !== null && map !== null) {
+    let at = 0;
+    let next = 0;
+    for (let k = 0; k < out.length && next < copied.length; k++) {
+      const length = out[k]!.length;
+      if (copied[next] === k) {
+        map.push(at, copied[next + 1]!, length);
+        next += 2;
+      }
+      at += length;
+    }
+    copied = null;
+  }
   const kind = first.type;
   const declaration =
     kind === tt._const || kind === tt._let || kind === tt._var || kind === tt._function || kind === tt._class || kind === tt._export || first.isType ||

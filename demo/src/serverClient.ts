@@ -6,18 +6,25 @@
  * still has it) and is nowhere else: not in storage, not in a cookie. It is sent as a header; it
  * is not a model credential and the page never sees one.
  *
- * TWO TRANSPORTS for what the server pushes (the scope's events, a generate turn's text):
- *   - "stream" (the default): a response body read as it arrives (SSE over fetch);
+ * THREE TRANSPORTS for what the server pushes (the scope's events, a generate turn's text):
+ *   - "ws": one WebSocket (GET /api/ws, upgraded). The token is its first frame, never in
+ *     its URL. A Cloudflare quick tunnel passes WebSockets, so this is what a page behind
+ *     one uses, and every text delta arrives in its own frame;
+ *   - "stream": a response body read as it arrives (SSE over fetch);
  *   - "poll": long polls, each a response that ENDS, for a page that reaches the server
- *     through something that holds a streamed body back until its end (seen with a
- *     Cloudflare quick tunnel: the page stayed on "Connecting..." for ever).
- * "poll" is chosen by `&transport=poll` in the URL fragment, or by itself when a streaming
- * connect has not delivered its `hello` within 4 s; then it stays for the rest of the
- * page's life. Both transports hand the same events to the same handlers.
+ *     through something that passes neither (a streamed body is held back until its end:
+ *     seen with a Cloudflare quick tunnel, where the page stayed on "Connecting..." for ever).
+ * Chosen in that order (TransportChooser): WebSocket first; when it has not opened,
+ * authenticated and delivered the greeting within 3 s, a streamed fetch; when that has not
+ * delivered its `hello` within 4 s, long polls. `&transport=ws|stream|poll` in the URL
+ * fragment forces one. All three hand the same events to the same handlers, and "ws" and
+ * "poll" read the same numbered logs, so a reader that changes transport, or whose socket
+ * dropped, goes on after the number it had: nothing twice, nothing skipped, no second run.
  */
 import { readSse } from "../../demo-server/src/sse";
-import type { ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, ServerEvent, StatePush } from "../../demo-server/src/wire";
+import type { ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, ServerEvent, StatePush, WsClientFrame, WsServerFrame } from "../../demo-server/src/wire";
 import { surfaceKey } from "../../demo-server/src/wire";
+import { trace } from "./trace";
 
 function readToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -25,18 +32,80 @@ function readToken(): string | null {
   return /(?:^#|&)token=([0-9a-f]{16,128})/.exec(window.location.hash)?.[1] ?? null;
 }
 
-export type Transport = "stream" | "poll";
+export type Transport = "ws" | "stream" | "poll";
+export const TRANSPORT_ORDER: readonly Transport[] = ["ws", "stream", "poll"];
 
-function readTransport(): Transport {
-  if (typeof window === "undefined") return "stream";
-  return /(?:^#|&)transport=poll(?:&|$)/.test(window.location.hash) ? "poll" : "stream";
+/** The transport the URL fragment forces (`&transport=ws|stream|poll`), or null. */
+export function forcedTransport(hash: string): Transport | null {
+  return (/(?:^#|&)transport=(ws|stream|poll)(?:&|$)/.exec(hash)?.[1] as Transport | undefined) ?? null;
+}
+
+/**
+ * Which transport the next connect uses. Pure: the connection tells it how each attempt
+ * ended.
+ *   - nothing forced: "ws" first. An attempt that did not get its greeting in time
+ *     ("no-hello": the socket did not open, authenticate and greet within its 3 s, or a
+ *     streamed connect was late with its `hello`) moves on to the next one at once: ws ->
+ *     stream -> poll. The first one that greets is settled on.
+ *   - a settled transport that is lost is tried again, twice; then the choice starts over
+ *     from "ws" (the server may be another one, or the way to it).
+ *   - an attempt that fails before anything was settled ("lost": nothing answered at all)
+ *     starts over from "ws" after a pause.
+ *   - a forced transport is the only one, always.
+ */
+export class TransportChooser {
+  current: Transport;
+  private settled = false;
+  private failures = 0;
+  constructor(private readonly forced: Transport | null = null) {
+    this.current = forced ?? "ws";
+  }
+  /** The current transport delivered its greeting. */
+  greeted(): void {
+    this.settled = true;
+    this.failures = 0;
+  }
+  /** The attempt on the current transport ended. `pause`: wait before the next one. */
+  failed(how: "no-hello" | "lost"): { pause: boolean } {
+    if (this.forced) return { pause: true };
+    if (this.settled) {
+      if (++this.failures <= 2) return { pause: true };
+    } else if (how === "no-hello") {
+      const next = TRANSPORT_ORDER[TRANSPORT_ORDER.indexOf(this.current) + 1];
+      if (next) {
+        this.current = next;
+        return { pause: false };
+      }
+    }
+    this.settled = false;
+    this.failures = 0;
+    this.current = "ws";
+    return { pause: true };
+  }
+}
+
+/** The minimum of a WebSocket this file uses (the browser's, or node's in a test). */
+interface Socket {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number): void;
+  onopen: ((event: unknown) => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onclose: ((event: unknown) => void) | null;
+  onerror: ((event: unknown) => void) | null;
 }
 
 export interface ConnectionOptions {
-  /** Default: "poll" when the URL fragment says `transport=poll`, else "stream". */
+  /** Forces one transport. Default: what the URL fragment forces (`&transport=...`), else none (see TransportChooser). */
   transport?: Transport;
   /** How long a streaming connect may take to deliver `hello` before the page polls instead. Default 4000 ms. */
   helloTimeoutMs?: number;
+  /** How long a WebSocket may take to open, authenticate and deliver the greeting before the page uses a streamed fetch instead. Default 3000 ms. */
+  wsTimeoutMs?: number;
+  /** A WebSocket that received nothing for this long (the server sends a beat every 20 s) is taken for dead. Default 50000 ms. */
+  wsIdleMs?: number;
+  /** Tests: the address of the WebSocket endpoint, when it is not the one `base` implies (a proxy that refuses upgrades). */
+  webSocketUrl?: string;
 }
 
 /** A long poll that got no answer in this time is given up and asked again (the server holds one for about 20 s). */
@@ -52,34 +121,109 @@ export class ServerError extends Error {
   }
 }
 
+/** ServerError.code of a request whose log was replaced while it was out (ServerConnection.logEpoch). */
+export const LOG_REPLACED = "LOG_REPLACED";
+
 export type ConnectionStatus = "no-token" | "connecting" | "live" | "unreachable";
 
 export class ServerConnection {
   /** `base`: "" in the page (its own origin, proxied to the server); a URL in a test. */
-  constructor(private readonly base = "", readonly token: string | null = readToken(), options: ConnectionOptions = {}) {
-    this.mode = options.transport ?? readTransport();
+  constructor(private readonly base = "", readonly token: string | null = readToken(), private readonly options: ConnectionOptions = {}) {
+    this.chooser = new TransportChooser(options.transport ?? (typeof window === "undefined" ? null : forcedTransport(window.location.hash)));
+    this.mode = this.chooser.current;
     this.helloTimeoutMs = options.helloTimeoutMs ?? 4000;
+    this.wsTimeoutMs = options.wsTimeoutMs ?? 3000;
   }
+  private readonly chooser: TransportChooser;
   private mode: Transport;
   private readonly helloTimeoutMs: number;
+  private readonly wsTimeoutMs: number;
+  /** The WebSocket that is open, authenticated and subscribed, if there is one. */
+  private socket: Socket | null = null;
+  private readonly socketWaiters = new Set<(socket: Socket | null) => void>();
+  private readonly socketLost = new Map<Socket, Set<() => void>>();
+  /** Generate streams read over the socket, by the id this page gave them. */
+  private readonly wsStreams = new Map<string, (frame: WsServerFrame) => void>();
+  private wsStreamSeq = 0;
+  /** connect() is running. */
+  private connecting = false;
+
+  private wsUrl(): string {
+    if (this.options.webSocketUrl) return this.options.webSocketUrl;
+    const base = this.base || (typeof window === "undefined" ? "" : window.location.origin);
+    // No token here: a URL ends up in logs. It is the socket's first frame.
+    return `${base.replace(/^http/, "ws")}/api/ws`;
+  }
+  private setSocket(socket: Socket | null): void {
+    const old = this.socket;
+    this.socket = socket;
+    if (old && old !== socket) {
+      for (const lost of [...(this.socketLost.get(old) ?? [])]) lost();
+      this.socketLost.delete(old);
+    }
+    if (socket) for (const waiter of [...this.socketWaiters]) waiter(socket);
+  }
+  /** The usable socket: now, or as soon as there is one within `ms`; else null. */
+  private waitSocket(ms: number, signal: AbortSignal): Promise<Socket | null> {
+    // Nobody is making one (connect() was not called): there is nothing to wait for.
+    if (this.socket || this.mode !== "ws" || !this.connecting) return Promise.resolve(this.socket);
+    return new Promise((resolve) => {
+      const done = (socket: Socket | null) => {
+        clearTimeout(timer);
+        this.socketWaiters.delete(done);
+        signal.removeEventListener("abort", abort);
+        resolve(socket);
+      };
+      const abort = () => done(null);
+      const timer = setTimeout(abort, ms);
+      this.socketWaiters.add(done);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
   private readonly transportListeners = new Set<(transport: Transport) => void>();
   private readonly pushListeners = new Map<string, Set<(push: StatePush) => void>>();
-  /** The newest snapshot seen per surface, for a pane that subscribes later. */
+  /** The newest snapshot seen per surface, for a pane that subscribes later. Of ONE log
+   *  (`logId`): emptied when the server's log turns out to be another one. */
   private readonly latest = new Map<string, StatePush>();
+  /** The identity of the server's durable log, as its `hello` / `messages` last said. */
+  private logId: string | null = null;
+  /** Grows each time the log was replaced by another one. */
+  private generation = 0;
 
-  /** The transport in use now. It changes at most once, from "stream" to "poll". */
+  /**
+   * How many times this connection saw the server's log replaced by another one (a server
+   * started on another, e.g. empty, data directory: its ids start again, so `ui-1` there
+   * is not the `ui-1` held here). At that moment, before the event that said so is handed
+   * on: the snapshots kept for late subscribers are dropped (an old revision 5 is neither
+   * given to a new pane nor allowed to outrank the new log's revision 1), and every
+   * `request` that was out is answered with ServerError 409 LOG_REPLACED instead of its
+   * result, whichever server produced it. A pane reads this when it is made and stops for
+   * good once it differs (hostAdapter).
+   */
+  get logEpoch(): number {
+    return this.generation;
+  }
+  private sawLog(logId: string): void {
+    if (this.logId !== null && this.logId !== logId) {
+      this.generation++;
+      this.latest.clear();
+    }
+    this.logId = logId;
+  }
+
+  /** The transport in use (or being tried) now. */
   get transport(): Transport {
     return this.mode;
   }
-  /** Told when the page falls back to polling. */
+  /** Told when the page changes its transport. */
   onTransport(listener: (transport: Transport) => void): () => void {
     this.transportListeners.add(listener);
     return () => void this.transportListeners.delete(listener);
   }
-  private usePoll(): void {
-    if (this.mode === "poll") return;
-    this.mode = "poll";
-    for (const listener of [...this.transportListeners]) listener("poll");
+  private use(transport: Transport): void {
+    if (this.mode === transport) return;
+    this.mode = transport;
+    for (const listener of [...this.transportListeners]) listener(transport);
   }
 
   headers(): Record<string, string> {
@@ -93,14 +237,30 @@ export class ServerConnection {
 
   /** A JSON request. `okStatuses`: statuses whose body is an answer, not an error. */
   async request<T>(method: "GET" | "POST", path: string, body?: unknown, okStatuses: readonly number[] = [200]): Promise<T> {
+    // A request belongs to the log it was started under: when that log was replaced while
+    // it was out, its result (an answer, a refusal, no answer) is not handed on. See logEpoch.
+    const generation = this.generation;
+    const current = () => {
+      if (generation !== this.generation) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this request was out; its answer was not used");
+    };
     let response: Response;
     try {
       response = await fetch(this.base + path, { method, headers: this.headers(), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     } catch {
+      current();
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
-    if (!okStatuses.includes(response.status)) return this.fail(response);
-    return (await response.json()) as T;
+    current();
+    if (!okStatuses.includes(response.status)) {
+      try {
+        return await this.fail(response);
+      } finally {
+        current();
+      }
+    }
+    const answer = (await response.json()) as T;
+    current();
+    return answer;
   }
 
   /** A streamed POST (SSE). Resolves when the response ended; throws ServerError before any event. */
@@ -121,9 +281,10 @@ export class ServerConnection {
    * that arrives again (a poll asked twice, a poll that overlaps the streamed response)
    * is its no-op.
    *
-   * Changing the transport never starts a second run: a streamed response that ends or
-   * breaks before the stream's terminal event is continued by polls of the SAME stream id
-   * from the position the response reached (`options.resume`, default true). When the
+   * Changing the transport never starts a second run: a streamed response or a socket
+   * that ends or breaks before the stream's terminal event is continued on the SAME stream
+   * id from the position reached (`options.resume`, default true): over the next socket
+   * when one is there within 3 s (`generate-resume`), else by polls. When the
    * server's log no longer holds that position the answer is a `resync` (the whole answer
    * so far and the stream's state), handed on as `{ type: "resync", ... }`.
    *
@@ -155,7 +316,60 @@ export class ServerConnection {
     };
     signal.addEventListener("abort", stop, { once: true });
     try {
-      if (this.mode === "stream") {
+      /** Reads the stream over `socket` until its terminal event, or until the socket is gone. */
+      const overSocket = (socket: Socket, request: (id: string) => WsClientFrame) =>
+        new Promise<void>((resolve, reject) => {
+          // Gone since it was handed out: the caller looks for the next one.
+          if (this.socket !== socket) return resolve();
+          const id = `g${++this.wsStreamSeq}_${Math.random().toString(36).slice(2, 8)}`;
+          const lost = this.socketLost.get(socket) ?? new Set<() => void>();
+          this.socketLost.set(socket, lost);
+          const end = (error?: unknown) => {
+            this.wsStreams.delete(id);
+            lost.delete(end);
+            signal.removeEventListener("abort", onAbort);
+            if (error) reject(error);
+            else resolve();
+          };
+          const onAbort = () => end();
+          lost.add(end);
+          signal.addEventListener("abort", onAbort, { once: true });
+          this.wsStreams.set(id, (frame) => {
+            if (frame.type === "generate-error") return end(new ServerError(frame.status, frame.code, frame.message));
+            if (frame.type === "generate-resync") {
+              position = frame.n;
+              onEvent({ type: "resync", ...frame.resync });
+              if (frame.resync.state !== "running") ended = true;
+            } else if (frame.type === "generate") {
+              // Again (a resume that overlaps what arrived): a no-op here already.
+              if (frame.n <= position) return;
+              hand(frame.event);
+            }
+            if (ended) end();
+          });
+          try {
+            socket.send(JSON.stringify(request(id)));
+          } catch {
+            end();
+          }
+        });
+      const first = this.mode === "ws" ? await this.waitSocket(this.wsTimeoutMs, signal) : null;
+      if (first) {
+        await overSocket(first, (id) => ({ type: "generate", id, body }));
+        if (ended || signal.aborted) return;
+        // The socket went before the stream had a name: nothing to go on with.
+        if (streamId === null) throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
+        if (options.resume === false) return;
+        for (;;) {
+          const next = await this.waitSocket(this.wsTimeoutMs, signal);
+          if (!next || signal.aborted) break;
+          const resumed: string = streamId;
+          await overSocket(next, (id) => ({ type: "generate-resume", id, streamId: resumed, after: position }));
+          if (ended || signal.aborted) return;
+        }
+        if (signal.aborted) return;
+        // No socket came back: the same stream, by polls.
+      } else if (this.mode !== "poll") {
         // The response is closed on abort, but only after the cancel was posted (above).
         const reader = new AbortController();
         const close = () => reader.abort();
@@ -270,6 +484,9 @@ export class ServerConnection {
     };
     /** One event, whichever transport brought it. */
     const take = (event: ServerEvent) => {
+      if (trace && event.type === "message-text") trace({ k: "recv", t: performance.timeOrigin + performance.now(), transport: this.mode, messageId: event.messageId, offset: event.offset, chars: event.text.length, at: event.at ?? null });
+      // Before anything else of this event: what was held of another log goes (logEpoch).
+      if ((event.type === "hello" || event.type === "messages") && event.logId !== undefined) this.sawLog(event.logId);
       if (event.type === "hello") {
         pause = 500;
         status("live");
@@ -289,8 +506,83 @@ export class ServerConnection {
       return response.status !== 401 && response.status !== 403;
     };
 
+    /** The cursor of the scope's numbered log ("ws" and "poll" read the same one). It
+     *  outlives a failure: the next socket or poll resumes after it. null: a fresh connect. */
+    let cursor: number | null = null;
+
+    /** One WebSocket, to its end. "no-hello": it did not open, authenticate and greet in time. */
+    const wsOnce = (): Promise<"again" | "stop" | "no-hello"> =>
+      new Promise((resolve) => {
+        let socket: Socket;
+        try {
+          socket = new WebSocket(this.wsUrl()) as unknown as Socket;
+        } catch {
+          return resolve("no-hello");
+        }
+        let greeted = false;
+        let over = false;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const finish = (result: "again" | "stop" | "no-hello") => {
+          if (over) return;
+          over = true;
+          clearTimeout(timer);
+          clearTimeout(idle);
+          controller.signal.removeEventListener("abort", abort);
+          if (this.socket === socket) this.setSocket(null);
+          socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+          try {
+            socket.close();
+          } catch {
+            // Already closed.
+          }
+          if (result === "again" && !controller.signal.aborted) status("unreachable", "the connection to the demo server was lost");
+          resolve(result);
+        };
+        const abort = () => finish("stop");
+        controller.signal.addEventListener("abort", abort, { once: true });
+        const timer = setTimeout(() => finish("no-hello"), this.wsTimeoutMs);
+        const say = (frame: WsClientFrame) => socket.send(JSON.stringify(frame));
+        socket.onopen = () => say({ type: "auth", token: this.token! });
+        socket.onerror = () => undefined;
+        socket.onclose = () => finish(greeted ? "again" : "no-hello");
+        socket.onmessage = (message) => {
+          clearTimeout(idle);
+          idle = setTimeout(() => finish("again"), this.options.wsIdleMs ?? 50_000);
+          let frame: WsServerFrame;
+          try {
+            frame = JSON.parse(String(message.data)) as WsServerFrame;
+          } catch {
+            return;
+          }
+          if (frame.type === "ready") say({ type: "subscribe", scopeId, viewerId, ...(cursor === null ? {} : { after: cursor }) });
+          else if (frame.type === "subscribed") {
+            greeted = true;
+            clearTimeout(timer);
+            this.chooser.greeted();
+            cursor = frame.next;
+            // A fresh connect or a resync brings the greeting (its `hello` says "live"); a resume brings nothing.
+            for (const event of frame.events) take(event);
+            pause = 500;
+            status("live");
+            this.setSocket(socket);
+          } else if (frame.type === "event") {
+            // Again is a no-op: the log's numbers only grow.
+            if (cursor !== null && frame.seq <= cursor) return;
+            cursor = frame.seq;
+            take(frame.event);
+          } else if (frame.type === "beat") say({ type: "pong" });
+          else if (frame.type === "generate" || frame.type === "generate-resync" || frame.type === "generate-error") this.wsStreams.get(frame.id)?.(frame);
+          else if (frame.type === "error" && frame.code === "UNAUTHORIZED") {
+            status("unreachable", frame.message);
+            finish("stop");
+          }
+        };
+      });
+
     /** One streaming connect, to its end. "poll": it did not say hello in time. */
     const streamOnce = async (): Promise<"again" | "stop" | "poll"> => {
+      // A streamed connect has no numbers: what follows it starts as a fresh connect.
+      cursor = null;
       const attempt = new AbortController();
       const abort = () => attempt.abort();
       controller.signal.addEventListener("abort", abort, { once: true });
@@ -306,7 +598,10 @@ export class ServerConnection {
         if (response.status !== 200 || !response.body) return (await refused(response)) ? "again" : "stop";
         await readSse(response.body, (message) => {
           const event = JSON.parse(message.data) as ServerEvent;
-          if (event.type === "hello") greeted = true;
+          if (event.type === "hello") {
+            greeted = true;
+            this.chooser.greeted();
+          }
           take(event);
         });
         if (late) return "poll";
@@ -323,7 +618,6 @@ export class ServerConnection {
     };
 
     /** Long polls until one fails. The cursor outlives a failure: the next poll resumes after it. */
-    let cursor: number | null = null;
     const pollOn = async (): Promise<"again" | "stop"> => {
       try {
         while (!controller.signal.aborted) {
@@ -339,6 +633,7 @@ export class ServerConnection {
           for (const event of answer.events) take(event);
           cursor = answer.next;
           pause = 500;
+          this.chooser.greeted();
           status("live");
         }
         return "stop";
@@ -350,18 +645,22 @@ export class ServerConnection {
 
     const run = async () => {
       while (!controller.signal.aborted) {
-        if (last !== "live") status("connecting");
-        const result = this.mode === "stream" ? await streamOnce() : await pollOn();
+        // Said once: a page that lost its server stays "unreachable" until it is live again.
+        if (last === null) status("connecting");
+        const result = this.mode === "ws" ? await wsOnce() : this.mode === "stream" ? await streamOnce() : await pollOn();
         if (result === "stop") return;
-        if (result === "poll") {
-          this.usePoll();
-          continue;
-        }
+        const next = this.chooser.failed(result === "again" ? "lost" : "no-hello");
+        this.use(this.chooser.current);
+        if (!next.pause) continue;
         await pauseFor(pause);
         pause = Math.min(pause * 2, 8000);
       }
     };
+    this.connecting = true;
     void run();
-    return () => controller.abort();
+    return () => {
+      this.connecting = false;
+      controller.abort();
+    };
   }
 }

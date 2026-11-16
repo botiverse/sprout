@@ -109,6 +109,6 @@ describe("import: streaming, at every prefix", () => {
 
   it("sources without an import compile as before", () => {
     const source = 'const A = [1, 2];\nexport default function M() { return <Stack><Text>{A.length}</Text></Stack>; }\n';
-    expect(compileStrict(source)).toBe('const A = [1, 2];\nfunction M() { return h(Stack, null, h(Text, null, A.length)); }\nexports.default = M;\n');
+    expect(compileStrict(source)).toBe('const A = [1, 2];\nfunction M() { return __h(Stack, null, __h(Text, null, A.length)); }\nexports.default = M;\n');
   });
 });

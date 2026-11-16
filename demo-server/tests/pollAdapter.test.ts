@@ -198,16 +198,17 @@ describe("the page over long polls", () => {
     expect(switched).toEqual([]);
   });
 
-  it("with a server that streams, the page stays on the stream", async () => {
+  it("with a server that is reached directly, the page stays on the first transport (the WebSocket) and never polls", async () => {
     const { url, pane, server } = await setup();
     const switched: string[] = [];
     const a = await pane(url, "a", { helloTimeoutMs: 150 });
     a.connection.onTransport((transport) => void switched.push(transport));
     await sleep(400);
-    expect(a.connection.transport).toBe("stream");
+    expect(a.connection.transport).toBe("ws");
     expect(switched).toEqual([]);
     expect(a.statuses).toEqual(["connecting", "live"]);
-    expect(server.app["scopeLogs"].size).toBe(0);
+    // The socket reads the scope's numbered log (the one a poller would read).
+    expect(server.app["scopeLogs"].size).toBe(1);
   });
 
   it("polls answered twice or lost are placed by the same rules as streamed segments: a repeat is a no-op, a lost answer is asked for again", async () => {

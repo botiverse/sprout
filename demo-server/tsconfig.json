@@ -15,5 +15,5 @@
       "@genui/validator": ["../packages/validator/src/index.ts"]
     }
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "../demo/src/hostAdapter.ts", "../demo/src/serverClient.ts", "../demo/src/modelStream.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "../demo/src/hostAdapter.ts", "../demo/src/serverClient.ts", "../demo/src/modelStream.ts", "../demo/src/chat/*.ts"]
 }

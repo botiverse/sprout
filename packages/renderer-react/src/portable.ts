@@ -19,12 +19,22 @@
  * unless it gives its own minimum.
  * TEXT. A run of neighbouring strings and spans of a div, in any mix, is one text item:
  * a block box (`display: block; flex: 0 0 auto`) holding the text and the inline spans
- * as one flow (it wraps as one paragraph; the div's gap is between items, not runs). A span is `display: inline` with the text styles only. `textAlign`
+ * as one flow (it wraps as one paragraph; the div's gap is between items, not runs). A span is `display: inline` with the text styles only; under
+ * portable-primitives/2 also its `opacity`, as CSS `opacity` on the span element itself:
+ * the browser composites the span's content as one group and draws the group with the
+ * opacity (never the alpha of `color`, which stays what the program gave). `textAlign`
  * start / end are CSS `start` / `end` (the direction of the host's locale).
  */
 import type { CSSProperties } from "react";
 import { PORTABLE_DEFAULTS } from "@genui/protocol";
-import type { StyleValue } from "@genui/protocol";
+import type { PrimitivesVersion, StyleValue } from "@genui/protocol";
+
+/**
+ * The primitives versions this renderer DRAWS (a host advertises these, not merely what
+ * its validator can check). /2's one addition, a span's group opacity, is CSS `opacity`
+ * on an inline element: real group compositing in every browser, so the web lists it.
+ */
+export const RENDERER_PRIMITIVES_VERSIONS: readonly PrimitivesVersion[] = ["portable-primitives/1", "portable-primitives/2"];
 import { viewBoxNumbers } from "@genui/validator";
 
 const px = (n: number): string => `${n}px`;
@@ -56,6 +66,15 @@ export function portableTextStyle(style: StyleValue): CSSProperties {
   if (lineHeight !== undefined) css.lineHeight = px(lineHeight);
   const align = text(style, "textAlign");
   if (align !== undefined) css.textAlign = align as CSSProperties["textAlign"];
+  return css;
+}
+
+/** portable-primitives/2, a span: the text styles and its group opacity (CSS `opacity`
+ *  on the element; only when it gives one: the default 1 is no property at all). */
+export function portableSpanStyle(style: StyleValue): CSSProperties {
+  const css = portableTextStyle(style);
+  const opacity = num(style, "opacity");
+  if (opacity !== undefined) css.opacity = opacity;
   return css;
 }
 

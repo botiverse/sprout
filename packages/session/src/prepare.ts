@@ -3,7 +3,7 @@
  * engine: instantiates the QuickJS WebAssembly module, or the asm.js build when
  * WebAssembly is refused); everything after it is synchronous.
  */
-import { StreamCompiler, compileStrict } from "@genui/compiler";
+import { StreamCompiler, compileStrict, sourcePositionOf } from "@genui/compiler";
 import { GUEST_RUNTIME_INFO, GUEST_RUNTIME_SOURCE, GuestAbiError, checkGuestRuntime, createBlock, initEngine } from "@genui/runtime";
 import { BudgetError, ConfigurationError, SurfaceImpl, checkLimit } from "./surface";
 import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
@@ -11,8 +11,10 @@ import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
 /** sha256 of a text's UTF-8 bytes as hex, or null where the platform has no WebCrypto digest. */
 async function sha256Hex(text: string): Promise<string | null> {
   const subtle = (globalThis as { crypto?: { subtle?: { digest?(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } } }).crypto?.subtle;
-  if (!subtle || typeof subtle.digest !== "function") return null;
-  const bytes = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  // Read off globalThis like crypto: the build's lib is ES2022 alone (no DOM, no Node types).
+  const Encoder = (globalThis as { TextEncoder?: new () => { encode(input: string): Uint8Array } }).TextEncoder;
+  if (!subtle || typeof subtle.digest !== "function" || typeof Encoder !== "function") return null;
+  const bytes = new Uint8Array(await subtle.digest("SHA-256", new Encoder().encode(text)));
   let hex = "";
   for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
   return hex;
@@ -100,7 +102,7 @@ export async function prepare(options: PrepareOptions = {}): Promise<Prepared> {
           };
         },
       };
-  const compiler = options.compiler ?? { StreamCompiler, compileStrict };
+  const compiler = options.compiler ?? { StreamCompiler, compileStrict, sourcePositionOf };
   return {
     sessionInstanceId,
     engine: factory.engine,

@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Catalog } from "@genui/protocol";
-import { canonicalColor, canonicalFontWeight, canonicalFraction, canonicalViewBox, isPathData, parseSvgTransform, validateFrame } from "../src/index";
+import { CatalogError, canonicalColor, canonicalFontWeight, canonicalFraction, canonicalViewBox, capabilityManifest, isPathData, parseSvgTransform, validateFrame } from "../src/index";
 import catalog from "../../protocol/vectors/catalog.basic.json";
 import vectors from "../../protocol/vectors/portable-semantic.json";
+import vectors2 from "../../protocol/vectors/portable-semantic.v2.json";
 import { portableItems } from "@genui/protocol";
 import type { VNode } from "@genui/protocol";
 
@@ -54,5 +55,72 @@ describe("portable-semantic.json: text items (hand-derived)", () => {
       expect(covered, c.name).toEqual(c.children.map((_, index) => index));
       for (let i = 1; i < items.length; i++) expect(items[i - 1]!.kind === "text" && items[i]!.kind === "text", c.name).toBe(false);
     }
+  });
+});
+
+// vectors/portable-semantic.v2.json: portable-primitives/2 (a span's group opacity),
+// hand-derived from the ruling. The /1 file above is untouched and is still run under /1.
+describe("portable-semantic.v2.json: portable-primitives/2 (hand-derived)", () => {
+  const options = { idPrefix: "t-", profile: "portable/1", primitivesVersion: vectors2.primitivesVersion } as const;
+  it.each((vectors2.frames as unknown as Case[]).map((c) => [c.name, c] as const))("%s", (_name, c) => {
+    for (const step of c.steps) {
+      const r = validateFrame(step.frame, catalog as unknown as Catalog, options);
+      expect(r.rejected).toBe(false);
+      expect(r.diagnostics.map((d) => d.code).sort()).toEqual([...step.expect.codes].sort());
+      expect(r.tree).toEqual(step.expect.tree);
+    }
+  });
+
+  it("the same frames under /1 (the default, and named): every span opacity is dropped, as it always was", () => {
+    for (const named of [{}, { primitivesVersion: "portable-primitives/1" }]) {
+      for (const c of vectors2.frames as unknown as Case[]) {
+        for (const step of c.steps) {
+          const r = validateFrame(step.frame, catalog as unknown as Catalog, { idPrefix: "t-", profile: "portable/1", ...named });
+          const spans: { p: { style?: Record<string, unknown> } }[] = [];
+          const walk = (list: readonly VNode[]): void => {
+            for (const node of list) {
+              if (typeof node === "string") continue;
+              if (node.t === "span") spans.push(node as never);
+              walk(node.c);
+            }
+          };
+          walk(r.tree);
+          expect(spans.length, c.name).toBeGreaterThan(0);
+          for (const span of spans) expect(span.p.style ?? {}, c.name).not.toHaveProperty("opacity");
+        }
+      }
+    }
+    // One of them exactly: nested 0.5 / 0.5 is two PROP_DROPPED under /1.
+    const nested = (vectors2.frames as unknown as Case[])[0]!.steps[0]!;
+    expect(validateFrame(nested.frame, catalog as unknown as Catalog, { profile: "portable/1" }).diagnostics.map((d) => d.code)).toEqual(["PROP_DROPPED", "PROP_DROPPED"]);
+  });
+
+  it("a version this validator does not know: the frame is refused, not drawn as /1 or /2", () => {
+    const unknown = vectors2.unknownVersion;
+    const r = validateFrame(unknown.frame, catalog as unknown as Catalog, { profile: "portable/1", primitivesVersion: unknown.primitivesVersion });
+    expect(r.rejected).toBe(true);
+    expect(r.tree).toEqual(unknown.expect.tree);
+    expect(r.diagnostics.map((d) => d.code)).toEqual(unknown.expect.codes);
+    expect(r.diagnostics[0]!.message).toContain("portable-primitives/3");
+    // The profile that has no primitives does not look at the version.
+    expect(validateFrame(unknown.frame, catalog as unknown as Catalog, { profile: "web-open/1", primitivesVersion: unknown.primitivesVersion }).rejected).toBe(false);
+  });
+
+  it("the manifest says the version the surface draws and the versions known here; an unknown one is an error", () => {
+    expect(capabilityManifest(catalog as unknown as Catalog, "portable/1")).toMatchObject({ primitivesVersion: "portable-primitives/1", primitivesVersions: ["portable-primitives/1", "portable-primitives/2"] });
+    const two = capabilityManifest(catalog as unknown as Catalog, "portable/1", null, "portable-primitives/2");
+    expect(two.primitivesVersion).toBe("portable-primitives/2");
+    expect((two.primitives.span!.props.style as { properties: object }).properties).toHaveProperty("opacity");
+    expect(two.portable!.defaults).toMatchObject({ span: { opacity: 1 } });
+    expect((capabilityManifest(catalog as unknown as Catalog, "portable/1").primitives.span!.props.style as { properties: object }).properties).not.toHaveProperty("opacity");
+    expect(capabilityManifest(catalog as unknown as Catalog, "web-open/1", null, "portable-primitives/2")).toMatchObject({ primitivesVersion: null, primitivesVersions: null, primitives: {} });
+    expect(() => capabilityManifest(catalog as unknown as Catalog, "portable/1", null, "portable-primitives/3")).toThrow(CatalogError);
+    let refused: unknown;
+    try {
+      capabilityManifest(catalog as unknown as Catalog, "portable/1", null, "portable-primitives/3");
+    } catch (e) {
+      refused = e;
+    }
+    expect((refused as CatalogError).code).toBe("UNSUPPORTED_CAPABILITY");
   });
 });

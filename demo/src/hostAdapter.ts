@@ -19,7 +19,10 @@
  *     and has no batch entry, so such an effect is refused whole (UNSUPPORTED_CAPABILITY,
  *     nothing saved) rather than split into a chain that could half-apply;
  *   - a request that could not be answered (network) is repeated with the same id and
- *     body until it is; nothing else is sent meanwhile and the page says so.
+ *     body until it is; nothing else is sent meanwhile and the page says so;
+ *   - a pane belongs to the server log it was made under (ServerConnection.logEpoch). Once
+ *     that log was replaced by another one, the pane takes no push and no answer and sends
+ *     nothing more: its surface id may exist again in the new log and is not this surface.
  * Nothing here re-sends a write after a conflict or a newer snapshot.
  */
 import type { JsonValue as ProtocolJson } from "@genui/protocol";
@@ -83,6 +86,9 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const where = { surfaceId: identity.surfaceId, surfaceGeneration: identity.surfaceGeneration };
   const log = (what: string) => options.log({ at: Date.now(), client: viewerId, what });
 
+  /** The log this pane was made under. A fake connection of a test has none: never replaced. */
+  const born = connection.logEpoch;
+  const replaced = () => connection.logEpoch !== born;
   let disposed = false;
   let listener: Reply<StateReceipt> | null = null;
   let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
@@ -120,10 +126,13 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   // ---- writes -----------------------------------------------------------------------------
   /** One request until it is answered: the same id and body again after a failure. */
   async function untilAnswered<T>(what: string, run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T | null> {
-    for (let attempt = 1; !disposed; attempt++) {
+    for (let attempt = 1; !disposed && !replaced(); attempt++) {
       try {
-        return await run();
+        const answer = await run();
+        // Of the log that is gone (the connection refuses such an answer itself; this is the same rule, held here too).
+        return replaced() ? null : answer;
       } catch (error) {
+        if (replaced()) return null;
         // A 4xx is the server's answer to this body: repeating it cannot change it.
         if (error instanceof ServerError && error.status >= 400 && error.status < 500) return refused(error);
         log(`UNCONFIRMED ${what}: ${error instanceof Error ? error.message : "no answer"}. Its result is not known; the same request is repeated (attempt ${attempt + 1}) and nothing else is sent until it is answered.`);
@@ -135,7 +144,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
 
   function pump(): void {
     const proposal = coordinator.currentOutboundProposal();
-    if (!proposal || sent.has(proposal.operationId) || disposed) return;
+    if (!proposal || sent.has(proposal.operationId) || disposed || replaced()) return;
     sent.add(proposal.operationId);
     void transmit(proposal);
   }
@@ -180,7 +189,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   }
 
   function onPush(push: StatePush): void {
-    if (disposed || !sameIdentity(push.identity, identity)) return;
+    if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
     // This pane's own write: its answer comes (or came) on the request itself.
     if (push.origin && push.origin.actorId === actorId && sent.has(push.origin.operationId)) return;
     // Revision 0 says "nothing saved yet": it confirms nothing and must not end a write that is out.

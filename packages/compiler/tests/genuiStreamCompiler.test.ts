@@ -18,22 +18,22 @@ const isValidJs = (code: string) => {
 
 describe("compileTolerant: what is completed and what is dropped", () => {
   const cases: [string, string, string][] = [
-    ["an opening tag that is not complete is dropped, the open elements are closed in reverse", "<A>\n  <B>\n  <C onCl", "h(A, null, h(B, null))\n"],
-    ["a tag being typed", "const a = (\n  <Stack>\n    <But", "const a = (\n  h(Stack, null))\n"],
-    ["half a closing tag", "const a = <Stack><Text>hi</Te", 'const a = h(Stack, null, h(Text, null, "hi"))\n'],
-    ["an attribute without its value", "const a = <Stack><Button onClick=", "const a = h(Stack, null)\n"],
-    ["half an attribute string", 'const a = <Stack><Text>a</Text><Button size="sm" variant="pri', 'const a = h(Stack, null, h(Text, null, "a"))\n'],
-    ["an open attribute expression", "const a = <Stack><Button onClick={() => setCount(c", "const a = h(Stack, null)\n"],
-    ["a self-closing tag without its >", "const a = <Stack><Divider /", "const a = h(Stack, null)\n"],
+    ["an opening tag that is not complete is dropped, the open elements are closed in reverse", "<A>\n  <B>\n  <C onCl", "__h(A, null, __h(B, null))\n"],
+    ["a tag being typed", "const a = (\n  <Stack>\n    <But", "const a = (\n  __h(Stack, null))\n"],
+    ["half a closing tag", "const a = <Stack><Text>hi</Te", 'const a = __h(Stack, null, __h(Text, null, "hi"))\n'],
+    ["an attribute without its value", "const a = <Stack><Button onClick=", "const a = __h(Stack, null)\n"],
+    ["half an attribute string", 'const a = <Stack><Text>a</Text><Button size="sm" variant="pri', 'const a = __h(Stack, null, __h(Text, null, "a"))\n'],
+    ["an open attribute expression", "const a = <Stack><Button onClick={() => setCount(c", "const a = __h(Stack, null)\n"],
+    ["a self-closing tag without its >", "const a = <Stack><Divider /", "const a = __h(Stack, null)\n"],
     ["a root element that is not complete is null", 'const a = <Stack gap="md"', "const a =  null\n"],
-    ["JSX text as far as it goes", "const a = <Text>Hello wor", 'const a = h(Text, null, "Hello wor")\n'],
-    ["a string child", 'const a = <Text>{"Hello wor', 'const a = h(Text, null, "Hello wor")\n'],
-    ["a child expression that is only a name is dropped", "const a = <Text>{total ", "const a = h(Text, null)\n"],
-    ["so is a member chain", "const a = <Stack>{props?.items ", "const a = h(Stack, null)\n"],
-    ["a complete child expression stays", "const a = <Text>{total} votes", 'const a = h(Text, null, total, " votes")\n'],
-    ["more than a name is drawn as far as it goes", "const a = <Text>{votes[i] ", "const a = h(Text, null, votes[i])\n"],
-    ["a dangling operator gets null", "const a = <Stack>{ok && ", "const a = h(Stack, null, ok &&  null)\n"],
-    ["an open ternary gets : null", "const a = <Stack>{ok ? <Text>a</Text>", 'const a = h(Stack, null, ok ? h(Text, null, "a"): null)\n'],
+    ["JSX text as far as it goes", "const a = <Text>Hello wor", 'const a = __h(Text, null, "Hello wor")\n'],
+    ["a string child", 'const a = <Text>{"Hello wor', 'const a = __h(Text, null, "Hello wor")\n'],
+    ["a child expression that is only a name is dropped", "const a = <Text>{total ", "const a = __h(Text, null)\n"],
+    ["so is a member chain", "const a = <Stack>{props?.items ", "const a = __h(Stack, null)\n"],
+    ["a complete child expression stays", "const a = <Text>{total} votes", 'const a = __h(Text, null, total, " votes")\n'],
+    ["more than a name is drawn as far as it goes", "const a = <Text>{votes[i] ", "const a = __h(Text, null, votes[i])\n"],
+    ["a dangling operator gets null", "const a = <Stack>{ok && ", "const a = __h(Stack, null, ok &&  null)\n"],
+    ["an open ternary gets : null", "const a = <Stack>{ok ? <Text>a</Text>", 'const a = __h(Stack, null, ok ? __h(Text, null, "a"): null)\n'],
     ["the last word is not trusted until something follows it", "const a = props.ite", "const a = props\n"],
     ["nor a trailing dot", "const a = props.", "const a = props\n"],
     ["nor an = that may become =>", "const f = (a, b) =", "const f = (a, b)\n"],
@@ -55,7 +55,7 @@ describe("compileTolerant: what is completed and what is dropped", () => {
     ["a loop that is not all there is never run", "let i = 0;\nwhile (i < 3) { i += ", "let i = 0;\n"],
     ["export default of a named function", "export default function Po ", "function Po (){}\nexports.default = Po;\n"],
     ["type annotations are left out", 'const [s, setS] = useState<string>("x"); const n = s!.length as number;', 'const [s, setS] = useState("x");\nconst n = s.length;\n'],
-    ["lower-case and dashed tags are element names, not variables", 'const a = <div className="x" data-id="1"><my-tag /><svg:rect {...rest} /><Card.Title>t</Card.Title></div>;', 'const a = h("div", {className: "x", "data-id": "1"}, h("my-tag", null), h("svg:rect", {...rest}), h(Card.Title, null, "t"));\n'],
+    ["lower-case and dashed tags are element names, not variables", 'const a = <div className="x" data-id="1"><my-tag /><svg:rect {...rest} /><Card.Title>t</Card.Title></div>;', 'const a = __h("div", {className: "x", "data-id": "1"}, __h("my-tag", null), __h("svg:rect", {...rest}), __h(Card.Title, null, "t"));\n'],
     ["an import keeps its bindings and reads them from the sandbox's require", 'import { useState } from "react";\nconst a = 1;', 'const { useState } = require("react");\nconst a = 1;\n'],
   ];
   it.each(cases)("%s", (_name, source, expected) => {
@@ -71,7 +71,7 @@ describe("compileTolerant: what is completed and what is dropped", () => {
   it("strict mode completes nothing", () => {
     expect(() => compileStrict("const a = <Stack><Text>hi")).toThrow(SyntaxError);
     expect(compileStrict("export default function A() { return <Text tone=\"muted\">a &amp; b</Text>; }")).toBe(
-      'function A() { return h(Text, {tone: "muted"}, "a & b"); }\nexports.default = A;\n',
+      'function A() { return __h(Text, {tone: "muted"}, "a & b"); }\nexports.default = A;\n',
     );
   });
 });

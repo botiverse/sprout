@@ -82,6 +82,27 @@ components are kind `c` in both. The primitive set says what can be declared and
 validated; it does not say every platform has implemented it (a host that has not
 answers `UNSUPPORTED_CAPABILITY`).
 
+### Primitives versions
+
+A surface draws ONE primitives version, chosen by its host beside the profile
+(`primitivesVersion`: validator option, session `SurfaceOptions`, `SproutSurface` prop,
+`agentGuide` option). Without one it is `portable-primitives/1`, which draws what it
+always drew. `PRIMITIVES_VERSIONS` is what this implementation knows; an end asked for a
+version it does not know refuses (`portablePrimitives()` is null, `validateFrame` rejects
+with `UNSUPPORTED_CAPABILITY`, `createSurface` throws `ConfigurationError`): it never
+draws another version under that name. The tree protocol and the guest ABI are the same
+for every primitives version.
+
+- `portable-primitives/1`: below. `schema/genui.primitives.v1.json`, `vectors/portable-semantic.json`.
+- `portable-primitives/2`: /1 and a span's `opacity` (a number 0..1, default 1, out of
+  range dropped). GROUP opacity: the span's content is composited as one layer drawn with
+  the opacity (CSS `opacity`), not the alpha of a colour; nested spans are layers in
+  layers; a colour's own alpha is kept and applied once; no change to layout, hit area
+  or accessibility (0 is not `hidden`). `PORTABLE_PRIMITIVES_2`,
+  `schema/genui.primitives.v2.json`, `vectors/portable-semantic.v2.json` (with
+  `expect.groupOpacity` for renderers). A platform that can only change a run's colour
+  declares /2 unsupported; it does not approximate.
+
 ### Portable primitives (`portable-primitives/1`, a draft until frozen)
 
 The contract ruled in SPEC section 15, item 9; `src/primitives.ts` has it as data

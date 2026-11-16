@@ -14,10 +14,10 @@
 import { createElement } from "react";
 import type { ComponentType, KeyboardEvent, ReactNode, SyntheticEvent } from "react";
 import { NOTICE_TYPE, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, portableItems } from "@genui/protocol";
-import type { Catalog, DiagnosticCode, Profile, VElement, VNode } from "@genui/protocol";
+import type { Catalog, DiagnosticCode, PrimitivesVersion, Profile, VElement, VNode } from "@genui/protocol";
 import { VOID_ELEMENTS, eventArgumentsKind } from "@genui/validator";
 import { eventArgument, handlerProp, kindOfEvent, toHandlerArgs } from "./events";
-import { ITEM_STYLE, TEXT_ITEM_STYLE, portableBoxStyle, portableTextStyle, svgRootSize } from "./portable";
+import { ITEM_STYLE, TEXT_ITEM_STYLE, portableBoxStyle, portableSpanStyle, portableTextStyle, svgRootSize } from "./portable";
 import { GuardedTextInput } from "./textInput";
 
 /** Catalog component name -> its implementation. Trusted host code, supplied by a catalog package. */
@@ -46,6 +46,10 @@ export interface NoticeInfo {
 export interface RenderContext {
   components: RendererMap;
   profile: Profile;
+  /** The primitives version of the surface (the host's choice; default
+   *  "portable-primitives/1"). A span's opacity is drawn under /2 only: under /1 the
+   *  validator dropped it, and a tree that carries one anyway is not drawn with it. */
+  primitivesVersion?: PrimitivesVersion;
   dispatch: Dispatch;
   /** A host's own notice (localized). Default: the fallback text in a dashed box. */
   renderNotice?: (info: NoticeInfo) => ReactNode;
@@ -184,7 +188,7 @@ function renderPrimitive(node: VElement, context: RenderContext): ReactNode {
     return createElement("div", props, ...boxItems(node, context));
   }
   if (node.t === "span") {
-    props.style = { display: hidden ? "none" : "inline", ...portableTextStyle(style) };
+    props.style = { display: hidden ? "none" : "inline", ...(context.primitivesVersion === "portable-primitives/2" ? portableSpanStyle(style) : portableTextStyle(style)) };
     return createElement("span", props, ...children(node, context));
   }
   for (const name of Object.keys(p)) {

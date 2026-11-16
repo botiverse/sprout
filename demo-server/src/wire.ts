@@ -63,6 +63,91 @@ export interface GenerateRequest {
   poll?: boolean;
 }
 
+// ---- the chat (a channel's message log) --------------------------------------------------
+
+/** How an agent message reaches its readers: "stream" (text deltas while the model
+ *  writes; the interface is drawn progressively) or "oneshot" (nothing but "working"
+ *  until the turn has ended; then the whole message, and the interface from its complete
+ *  source in one step). The sender chooses; every reader of the channel sees the same. */
+export type ChatDelivery = "stream" | "oneshot";
+
+/** POST /api/chat/send. `clientMessageId` makes a resend the same message (never a second turn). */
+export interface ChatSendRequest {
+  viewerId: string;
+  scopeId: string;
+  clientMessageId: string;
+  text: string;
+  /** Default "stream". */
+  delivery?: ChatDelivery;
+  /** The message is ABOUT the interface of this earlier agent message (the person chose
+   *  it, for example with "Change this interface"). The host checks that the message is
+   *  in this channel and has an interface; the turn is then bound to THAT surface: a block
+   *  with its id is a new version of it (same identity, saved state kept), and no new
+   *  surface is made. Without it a message can only read earlier interfaces. */
+  target?: { messageId: string };
+}
+export interface ChatSendResponse {
+  userMessage: ChatUserMessage;
+  agentMessage: ChatAgentMessage;
+  /** This clientMessageId was sent before: these are the messages it made then. */
+  duplicate: boolean;
+}
+export interface ChatMessagesResponse {
+  messages: ChatMessage[];
+}
+
+interface ChatMessageBase {
+  id: string;
+  /** The message's place in its channel: grows by one per message, never reused. */
+  seq: number;
+  /** Grows with every change of the message that is announced whole (a `message` event). */
+  version: number;
+  /** ms since the epoch, the server's clock. */
+  at: number;
+}
+export interface ChatUserMessage extends ChatMessageBase {
+  kind: "user";
+  /** "viewer:<viewerId>": a claim, as everywhere in this demo. */
+  actorId: string;
+  clientMessageId: string;
+  text: string;
+  /** The message was sent about the interface of this earlier message (ChatSendRequest.target).
+   *  Part of what a clientMessageId stands for: a resend must name the same target. */
+  targetMessageId?: string;
+}
+export type ChatCause =
+  /** The answer to a person's message. `targetMessageId`: the earlier message whose
+   *  interface the person's message was about (ChatSendRequest.target). */
+  | { kind: "generate"; userMessageId: string; targetMessageId?: string }
+  /** The answer to an action from the interface of the message `messageId`. */
+  | { kind: "action"; actionId: string; action: string; label: string; actorId: string; messageId: string; surfaceId: string };
+export interface ChatAgentMessage extends ChatMessageBase {
+  kind: "agent";
+  /** The agent turn that writes it. For a generate turn this is also its stream id (Stop: POST /api/generate/<turnId>/cancel). */
+  turnId: string;
+  cause: ChatCause;
+  /** queued: an accepted action waiting for the agent. cancelled: stopped by a person. */
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  /** Everything the agent said so far (prose and fenced blocks). */
+  text: string;
+  tools: string[];
+  error?: string;
+  delivery: ChatDelivery;
+  provider: string;
+  /** The message's OWN surface (an answer to a person's message has one; a reply to an
+   *  action has none: it speaks about the surface of the message the action came from). */
+  surface: SurfaceIdentity | null;
+  /** The surface's present source: the first complete block of the finished answer, or
+   *  what a later reply replaced it with. Absent until the answer has finished with a block. */
+  source?: string;
+  /** 0: no source yet. 1: the answer's own. +1 for every new version an action's reply
+   *  sent. Same surface identity, same saved state, whatever the number. */
+  sourceRevision: number;
+  /** A reply that carried a new version of the interface of another message. */
+  revises?: { messageId: string; sourceRevision: number };
+}
+export type ChatMessage = ChatUserMessage | ChatAgentMessage;
+
 /** Why an agent turn runs. */
 export type TurnCause =
   | { kind: "generate"; surfaceId: string | null }
@@ -82,12 +167,24 @@ export interface TurnEntry {
 
 /** The events of GET /api/events (SSE `event:` is the `type`). */
 export type ServerEvent =
-  | { type: "hello"; scopeId: string; provider: string }
+  /** `logId`: the identity of the server's durable log (made with its data file, kept
+   *  across restarts of the same data directory). Message ids and surface ids are only
+   *  unique INSIDE one log: a server started on an empty directory gives out `a_1` /
+   *  `ui-1` again. A reader that sees another `logId` drops everything it held. */
+  | { type: "hello"; scopeId: string; provider: string; logId?: string }
   | ({ type: "snapshot" } & StatePush)
   | { type: "turn-start"; scopeId: string; turnId: string; cause: TurnCause }
   | { type: "turn-text"; scopeId: string; turnId: string; text: string }
   | { type: "turn-tool"; scopeId: string; turnId: string; line: string }
-  | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string };
+  | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string }
+  /** The channel's whole message log, oldest first. Sent on connect BEFORE `hello`, and
+   *  only when the channel has messages: a `hello` without it means "no messages". */
+  | { type: "messages"; scopeId: string; messages: ChatMessage[]; logId?: string }
+  /** One message, whole: new, or changed (its `version` grew). */
+  | { type: "message"; scopeId: string; message: ChatMessage }
+  /** More text of a running agent message ("stream" delivery only): `text` starts at the
+   *  UTF-16 `offset` of the message's text. */
+  | { type: "message-text"; scopeId: string; messageId: string; offset: number; text: string; /** The server's clock (ms) when it published this piece: for measuring, nothing reads it to decide. */ at?: number };
 
 /**
  * The events of POST /api/generate (SSE). One response is one stream: `start` names it,
@@ -171,6 +268,52 @@ export interface GenerateResync {
   /** error */
   message?: string;
 }
+
+// ---- the WebSocket transport (GET /api/ws, upgraded) ----------------------------------------
+//
+// One socket per viewer carries what the other two transports carry in several requests:
+// the scope's events and generate streams. Text frames, one JSON value each. The numbers
+// are the SAME as the long-poll transport's: the scope's event log (`seq`, echoed back as
+// `after` to resume) and a generate stream's positions (`n` = the event's place in the
+// stream's log, 1 = `start`). A socket that dropped is replaced by a new one that says
+// where its reader was; the server answers from the same logs and never runs a model again.
+//
+// The access token is the first frame, not part of the URL: `{ type: "auth", token }`
+// within the server's time limit (3 s), else the socket is closed (4401).
+
+/** Close codes of this protocol. */
+export const WS_CLOSE = { unauthorized: 4401, protocol: 4400, slow: 4408, stale: 4409 } as const;
+
+export type WsClientFrame =
+  | { type: "auth"; token: string }
+  /** The scope's events from now on. Without `after`: the greeting of a fresh connect
+   *  first (messages, hello, snapshots). With `after`: the events after that number, or,
+   *  when the log cannot answer for it, `resync: true` and the greeting. One subscription
+   *  per socket; a second one replaces the first. */
+  | { type: "subscribe"; scopeId: string; viewerId: string; after?: number }
+  /** Starts a generate turn (the body of POST /api/generate). `id` is the caller's name
+   *  for the answers on this socket. */
+  | { type: "generate"; id: string; body: unknown }
+  /** Goes on reading a stream that exists (any transport started it) after position `after`. Never a new run. */
+  | { type: "generate-resume"; id: string; streamId: string; after: number }
+  /** Answer to the server's `beat`. */
+  | { type: "pong" };
+
+export type WsServerFrame =
+  | { type: "ready" }
+  /** The answer to `subscribe`: what a connect is owed first (empty when resumed), and the number to resume after. */
+  | { type: "subscribed"; scopeId: string; resync: boolean; events: ServerEvent[]; next: number }
+  /** One event of the scope's log. */
+  | { type: "event"; seq: number; event: ServerEvent }
+  /** One event of a generate stream, at position `n`. */
+  | { type: "generate"; id: string; n: number; event: GenerateEvent }
+  /** The reader's position is older than the stream's log: the stream as it stands at `n`. */
+  | { type: "generate-resync"; id: string; n: number; resync: GenerateResync }
+  /** The request was refused before any event (a cap, a bad body, no such stream). */
+  | { type: "generate-error"; id: string; status: number; code: string; message: string }
+  /** Sent every heartbeat interval, so a reader can tell a dead socket from a quiet one. */
+  | { type: "beat" }
+  | { type: "error"; code: string; message: string };
 
 export interface ErrorBody {
   error: { code: string; message: string };

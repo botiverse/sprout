@@ -26,7 +26,8 @@ import { Component, useCallback, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { ReactNode, SyntheticEvent } from "react";
 // The reason is in the header: frames that arrive outside React's render are committed at once.
 import { flushSync } from "react-dom";
-import type { Catalog, Diagnostic, JsonValue, Profile, ResourceKind } from "@genui/protocol";
+import { PRIMITIVES_VERSION } from "@genui/protocol";
+import type { Catalog, Diagnostic, JsonValue, PrimitivesVersion, Profile, ResourceKind } from "@genui/protocol";
 import { coalescePerFrame } from "@genui/session";
 import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
@@ -126,6 +127,9 @@ export interface SproutSurfaceProps {
   components: RendererMap;
   /** Default "portable/1". Fixed for the surface's life. */
   profile?: Profile;
+  /** "portable/1" only: the primitives version (default "portable-primitives/1"; this
+   *  renderer draws /1 and /2: RENDERER_PRIMITIVES_VERSIONS). Fixed for the surface's life. */
+  primitivesVersion?: PrimitivesVersion;
   /** The whole source, at once. A new string is a new source revision. */
   source?: string;
   /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`. */
@@ -263,7 +267,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
 }
 
 function SurfaceInner(props: SproutSurfaceProps): ReactNode {
-  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", source, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, stream, initialState, scheduling = "immediate", renderNotice } = props;
   const environment = props.environment ?? defaultEnvironment();
   const [view, setView] = useState<View>(EMPTY_VIEW);
   const [paused, setPaused] = useState(false);
@@ -378,6 +382,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         ...(surfaceGeneration === undefined ? {} : { surfaceGeneration }),
         catalog,
         profile,
+        ...(primitivesVersion === undefined ? {} : { primitivesVersion }),
         idPrefix,
         ...(now.limits ? { limits: now.limits } : {}),
         ...(now.initialState ? { initialState: now.initialState } : {}),
@@ -408,7 +413,10 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       committed.current = null;
       setView(EMPTY_VIEW);
     } catch (e) {
-      const problem: Diagnostic = { code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
+      // What the host asked for is known not to exist here (a primitives version): that is
+      // said as what it is, and nothing is drawn. Only what is not such a refusal is ENGINE_FAILED.
+      const unsupported = e instanceof Error && (e as { code?: unknown }).code === "UNSUPPORTED_CAPABILITY";
+      const problem: Diagnostic = { code: unsupported ? "UNSUPPORTED_CAPABILITY" : "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
       viewRef.current = { ...EMPTY_VIEW, status: "final-invalid", inert: true, inertReason: "final-invalid", problems: [problem] };
       setView(viewRef.current);
       report([problem], "renderer");
@@ -424,7 +432,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       surface?.dispose();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- limitsKey stands for props.limits; initialState is read once, at creation.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
 
   // ---- source -> the surface --------------------------------------------------------------
   // Declared after the effect above and with its dependencies: it runs again for a new surface.
@@ -497,7 +505,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
     });
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effect above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, source, stream, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, source, stream, call]);
 
   // ---- confirmed state from elsewhere -----------------------------------------------------
   const subscribeState = props.host?.subscribeState;
@@ -512,7 +520,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
 
   // ---- motion: the host's policy, or the platform's preference -------------------------------
   const [systemReduced, setSystemReduced] = useState(() => environment.prefersReducedMotion?.() ?? false);
@@ -540,7 +548,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effects above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
 
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
@@ -564,7 +572,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       stopListening?.();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
 
   // ---- DOM event -> guest handler -> (maybe) a new frame, inside the event's task ------------
   const dispatch = useCallback<Dispatch>((node, name, payload) => {
@@ -613,8 +621,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, catalog, profile, dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, catalog, profile, dispatch, onUndrawable, renderNotice, reducedMotion],
+    () => ({ components, catalog, profile, ...(primitivesVersion === undefined ? {} : { primitivesVersion }), dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, primitivesVersion, dispatch, onUndrawable, renderNotice, reducedMotion],
   );
   const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
 
@@ -671,6 +679,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-surface": surfaceId,
         "data-sprout-status": view.status,
         "data-sprout-profile": profile,
+        "data-sprout-primitives": profile === "portable/1" ? (primitivesVersion ?? PRIMITIVES_VERSION) : undefined,
         "data-sprout-inert": view.inert ? (view.inertReason ?? "") : undefined,
         // An old preview: the newest text drew nothing (ruling 7). Not the current frame.
         "data-sprout-stale-preview": view.stalePreview ? "" : undefined,

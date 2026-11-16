@@ -13,7 +13,7 @@
  * Every public method is synchronous and returns a FrameResult. None of them throws for
  * something the source, the guest or a receipt did: that is a diagnostic.
  */
-import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PROTOCOL } from "@genui/protocol";
+import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PRIMITIVES_VERSIONS, PROTOCOL, isPrimitivesVersion } from "@genui/protocol";
 import type { JsonValue, ResourceKind, VElement, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
@@ -26,8 +26,25 @@ import { FrameGate } from "./frameGate";
 import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
-  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, InertReason, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
-  SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
+  CompilerApi,
+  DispatchInput,
+  Effect,
+  FrameResult,
+  GuestRuntimeFactory,
+  InertReason,
+  ReceiptIdentity,
+  RepeatedDiagnostics,
+  ResultReceipt,
+  SessionDiagnostic,
+  SessionDiagnosticPhase,
+  StateOperation,
+  StateReceipt,
+  Surface,
+  SurfaceFrame,
+  SurfaceOptions,
+  SurfaceSchedule,
+  SurfaceStatus,
+  Visibility,
 } from "./types";
 
 /** The longest catch-up a host may choose for a resumed clock (ruling 7). */
@@ -51,7 +68,19 @@ export class BudgetError extends Error {}
  *  createSurface(), where the host's own code is: a value is never brought into range
  *  silently, so a host cannot believe a policy is in force that is not. It is not a
  *  diagnostic of a frame: a guest cannot cause it. */
-export class ConfigurationError extends Error {}
+/**
+ * The host's configuration is refused; nothing was created. `code` says which kind:
+ * "UNSUPPORTED_CAPABILITY" when the host asked for something this session knows it does
+ * not have (a primitives version), "INVALID_CONFIGURATION" for a value that is not one.
+ */
+export class ConfigurationError extends Error {
+  readonly code: "INVALID_CONFIGURATION" | "UNSUPPORTED_CAPABILITY";
+  constructor(message: string, code: "INVALID_CONFIGURATION" | "UNSUPPORTED_CAPABILITY" = "INVALID_CONFIGURATION") {
+    super(message);
+    this.name = "ConfigurationError";
+    this.code = code;
+  }
+}
 
 /** A limit's value as the host gave it: finite, an integer where asked, within its range. */
 export function checkLimit(name: string, value: unknown, min: number, max: number, integer = true): void {
@@ -130,6 +159,10 @@ function findNode(tree: readonly VNode[], id: string): VElement | null {
 }
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+/** The diagnostic a log line of the guest runtime itself is (phase "timer"), or null. */
+const guestLogDiagnostic = (level: string, message: string): "RUNTIME_ERROR" | "TIMERS_DROPPED" | null =>
+  level === "error" && message.startsWith("timer callback: ") ? "RUNTIME_ERROR" : level === "warn" && message.startsWith("more than ") ? "TIMERS_DROPPED" : null;
 
 export class SurfaceImpl implements Surface {
   private block: SandboxBlock;
@@ -237,6 +270,10 @@ export class SurfaceImpl implements Surface {
     checkLimit("limits.maxCatchUpMs", this.limits.maxCatchUpMs, 0, MAX_CATCH_UP_MS, false);
     if (options.stateSchemaVersion !== undefined) checkLimit("stateSchemaVersion", options.stateSchemaVersion, 1, max);
     if (options.surfaceGeneration !== undefined) checkLimit("surfaceGeneration", options.surfaceGeneration, 0, max);
+    // A primitives version nobody here knows is not drawn as another one.
+    if (options.primitivesVersion !== undefined && !isPrimitivesVersion(options.primitivesVersion)) {
+      throw new ConfigurationError(`primitivesVersion "${String(options.primitivesVersion).slice(0, 60)}" is not known to this session (known: ${PRIMITIVES_VERSIONS.join(", ")})`, "UNSUPPORTED_CAPABILITY");
+    }
     // A capability that is asked for and does not exist is said so, not accepted and ignored.
     for (const name of Object.keys(options.capabilities ?? {})) {
       if (options.capabilities![name] === false || options.capabilities![name] === undefined || (Object.hasOwn(SUPPORTED_CAPABILITIES, name) && SUPPORTED_CAPABILITIES[name] === true)) continue;
@@ -268,9 +305,10 @@ export class SurfaceImpl implements Surface {
       Object.keys(this.options.catalog.components),
       {
         onLog: (level, message) => {
-          // The guest runtime logs a timer callback that threw; it is also a diagnostic.
-          if (level === "error" && message.startsWith("timer callback: ")) this.report("RUNTIME_ERROR", "timer", message);
-          if (level === "warn" && message.startsWith("more than ")) this.report("TIMERS_DROPPED", "timer", message);
+          // The guest runtime logs a timer callback that threw, and the timer cap: each is
+          // also a diagnostic. It logs one the first time only (repeatedDiagnostics()).
+          const kind = guestLogDiagnostic(level, message);
+          if (kind) this.report(kind, "timer", message);
           host.log?.(level, message);
         },
         onReply: (text) => void this.cur?.replies.push(text),
@@ -373,9 +411,29 @@ export class SurfaceImpl implements Surface {
     const message = firstLine(e);
     const interrupted = (e as { interrupted?: unknown } | null)?.interrupted === true;
     const code = interrupted ? "INTERRUPTED" : /Waiting for the default export|No root component/.test(message) ? "NO_ROOT_COMPONENT" : /UNSUPPORTED_CAPABILITY: /.test(message) ? "UNSUPPORTED_CAPABILITY" : e instanceof BudgetError ? "LIMIT_EXCEEDED" : "RUNTIME_ERROR";
-    this.report(code, phase, message);
+    this.report(code, phase, message, code === "RUNTIME_ERROR" ? this.sourceLineOf(e) : undefined);
     return interrupted;
   }
+
+  /**
+   * The line of the source at which a guest error was thrown, when it can be known: the
+   * guest's stack names a place in the code (SandboxError.at), the instance runs the
+   * strict program of a source loaded whole (`strict`), and the compiler finds the way
+   * back. The place is the guest's word (a program can throw any stack): the compiler
+   * answers only for a place its code has, with a line the source has.
+   */
+  private sourceLineOf(e: unknown): number | undefined {
+    const at = (e as { at?: { line?: unknown; column?: unknown } } | null)?.at;
+    const strict = this.strict;
+    if (!at || typeof at.line !== "number" || !strict || strict.block !== this.block || !this.compiler.sourcePositionOf) return undefined;
+    try {
+      return this.compiler.sourcePositionOf(strict.source, at.line, typeof at.column === "number" ? at.column : undefined)?.line;
+    } catch {
+      return undefined;
+    }
+  }
+  /** The instance whose program is the strict code of `source`, loaded whole, and nothing since. */
+  private strict: { block: SandboxBlock; source: string } | null = null;
 
   private guest(): SandboxBlock {
     if (this.cur) this.cur.guest = true;
@@ -393,7 +451,7 @@ export class SurfaceImpl implements Surface {
    */
   private read(text: string): ValidatedFrame {
     const host = this.options.host;
-    const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
+    const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const), ...(this.options.primitivesVersion === undefined ? {} : { primitivesVersion: this.options.primitivesVersion }) };
     // The host's resource resolver, when it has one: without it every remote resource is blocked.
     const options = {
       ...base,
@@ -894,6 +952,8 @@ export class SurfaceImpl implements Surface {
     this.guestUsed = true;
     this.shownLoad = false;
     this.previewRan = true;
+    // What is loaded from here on is the completion's code (statement by statement, or whole).
+    this.strict = null;
     try {
       if (!stream.whole) {
         try {
@@ -1067,6 +1127,7 @@ export class SurfaceImpl implements Surface {
     try {
       this.loadedWhole = null;
       this.noteWholeLoad(code);
+      this.strict = { block, source: this.text };
       block.load(code, false);
       this.loadedWhole = code;
       try {
@@ -1456,6 +1517,30 @@ export class SurfaceImpl implements Surface {
 
   current(): SurfaceFrame | null {
     return this.frame;
+  }
+
+  repeatedDiagnostics(): RepeatedDiagnostics {
+    const none: RepeatedDiagnostics = { available: false, entries: [], suppressed: 0 };
+    if (this.disposed) return none;
+    let raw: unknown;
+    try {
+      // An injected runtime may have no such method; a guest script without the extension answers null.
+      const text = typeof this.block.reports === "function" ? this.block.reports() : null;
+      if (text === null) return none;
+      raw = JSON.parse(text);
+    } catch {
+      // The guest is gone, or what it answered is not the table.
+      return none;
+    }
+    if (!raw || typeof raw !== "object" || !Array.isArray((raw as { e?: unknown }).e)) return none;
+    const table = raw as { e?: unknown; s?: unknown } | null;
+    const entries: RepeatedDiagnostics["entries"] = [];
+    for (const item of Array.isArray(table?.e) ? (table.e as { l?: unknown; m?: unknown; n?: unknown }[]) : []) {
+      if (!item || typeof item.l !== "string" || typeof item.m !== "string" || typeof item.n !== "number") continue;
+      const kind = guestLogDiagnostic(item.l, item.m);
+      if (kind) entries.push({ code: kind, phase: "timer", message: item.m.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS), count: item.n });
+    }
+    return { available: true, entries, suppressed: typeof table?.s === "number" ? table.s : 0 };
   }
 
   status(): SurfaceStatus {

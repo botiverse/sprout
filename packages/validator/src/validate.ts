@@ -12,7 +12,7 @@
  */
 import {
   DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_FRAME_BYTES, MAX_ITEMS, RESERVED_KEYS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
-  MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
+  MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PROTOCOL, portablePrimitives,
 } from "@genui/protocol";
 import type { Catalog, ComponentSpec, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
 import { IMAGE_ELEMENTS, WEB_OPEN_POLICY, checkBinding, cssLoadsResources, isOpenElement, isOpenEvent, openProps, renameInlineAnimations, scopedClass } from "./openMode";
@@ -40,6 +40,13 @@ export interface ValidateOptions {
    * looked at to choose it.
    */
   profile?: Profile;
+  /**
+   * "portable/1" only: the version of the portable primitives the surface draws
+   * (@genui/protocol, primitives.ts). The host's choice, like the profile; default
+   * "portable-primitives/1". A version this validator does not know is not replaced by
+   * one it knows: every frame is refused (UNSUPPORTED_CAPABILITY, rejected).
+   */
+  primitivesVersion?: string;
   /**
    * The host's resource resolver. Every URL the page would LOAD (an image, a poster, a
    * media source) is denied unless this returns a URL for it, and the URL it returns is
@@ -172,6 +179,10 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     report(code, message, undefined, true);
     return { tree: [], diagnostics, stats, envelope: null, rejected: true };
   };
+
+  // The primitives of the version the host named: never those of another version.
+  const primitives = open ? null : portablePrimitives(options.primitivesVersion ?? PRIMITIVES_VERSION);
+  if (!open && primitives === null) return refused("UNSUPPORTED_CAPABILITY", `This validator does not know the primitives version ${cutCodePoints(String(options.primitivesVersion), MAX_NAME_CHARS)} (it knows ${PRIMITIVES_VERSIONS.join(", ")})`);
 
   // ---- the envelope ---------------------------------------------------------------
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return refused("INVALID_FRAME", "A frame is an object");
@@ -331,7 +342,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       return;
     }
     // portable/1: a portable primitive has its own schema, which a catalog does not replace.
-    const primitive = !open && Object.hasOwn(PORTABLE_PRIMITIVES, name) ? PORTABLE_PRIMITIVES[name] : undefined;
+    const primitive = primitives !== null && Object.hasOwn(primitives, name) ? primitives[name] : undefined;
     const entry = primitive ?? (Object.hasOwn(components, name) ? components[name] : undefined);
     // An SVG element exists only inside <svg>, and inside <svg> only SVG elements do.
     if (!entry || (entry.svg === "child" && !inSvg) || (!open && inSvg && !entry.svg)) {

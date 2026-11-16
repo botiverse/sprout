@@ -9,13 +9,13 @@ const cells = (source: string, options = {}) => {
 describe("the emitter: which elements become cells", () => {
   it("a closed element is a call by its place in the source, its code a function of the names it reads", () => {
     const r = cells('export default function A() {\n  const [n, setN] = useState(1);\n  return <Stack><Row><Text>{n}</Text><Button onClick={() => setN(n + 1)}>up</Button></Row><Row><Text>still');
-    expect(r.code).toContain('h(Stack, null, __c("79-153",[n,setN]), h(Row, null, h(Text, null, "still")))');
-    expect(r.cells).toEqual([{ id: "79-153", params: ["n", "setN"], code: 'h(Row, null, h(Text, null, n), h(Button, {onClick: () => setN(n + 1)}, "up"))' }]);
+    expect(r.code).toContain('__h(Stack, null, __c("79-153",[n,setN]), __h(Row, null, __h(Text, null, "still")))');
+    expect(r.cells).toEqual([{ id: "79-153", params: ["n", "setN"], code: '__h(Row, null, __h(Text, null, n), __h(Button, {onClick: () => setN(n + 1)}, "up"))' }]);
   });
 
   it("not hoisted: the code stays in place behind an arrow", () => {
     const r = cells("export default function A() {\n  const n = 1;\n  return <Stack><Row><Text>{n}</Text></Row><Row>", { hoist: false });
-    expect(r.code).toContain('__c("61-88",[n],()=>h(Row, null, h(Text, null, n)))');
+    expect(r.code).toContain('__c("61-88",[n],()=>__h(Row, null, __h(Text, null, n)))');
     expect(r.cells).toEqual([]);
   });
 

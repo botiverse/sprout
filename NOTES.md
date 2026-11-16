@@ -1,3 +1,345 @@
+# Notes for the chat demo's streaming (WebSocket transport, the reveal, Markdown; two review fixes)
+
+**Where the sections below say something else about how the chat page gets and draws an answer, this section holds.**
+Product owner: "not streaming at all; look at how DeepSeek-style chats stream". Measured first, then changed.
+Browser evidence (videos, filmstrips, contact sheets, metrics JSON): `../stream-check/` (outside the repository).
+
+## What was measured (2026-11-16; one machine, loopback; `tools/browser/job-sprout-stream.mjs`)
+
+Hops, with the server's clock and the page's (`SPROUT_TRACE_FILE`, `&trace=1`; sizes and times only):
+
+| Hop | Scripted (2-6 chars / 15-40 ms) | claude-cli (claude-opus-5-5), 2 turns |
+|---|---|---|
+| provider emits a delta | 2-6 chars (median 4) every 25-28 ms, ~145 chars/s | **median 17 chars (max 44-46) every 50 ms**, 330-350 chars/s. The CLI itself batches at ~20 Hz; one JSON line per stdout chunk (p95 1, max 2) |
+| CLI stdout -> our delta -> publish | - | same tick: 0 deltas (run 2) / 2 (run 1) within 1 ms of the previous one, i.e. nothing is joined on our side |
+| publish -> page receives, WebSocket | median 0.8-1.1 ms, p95 < 2.5 ms | median 0.7-1.1 ms |
+| publish -> page receives, long polls behind a proxy 200 ms late | 203-404 ms (median ~310): a poll's worth at a time | not run |
+| page receives -> character visible (after) | median 270-300 ms, p95 ~340 ms (the reveal runs `tau` = 0.3 s behind; bound 0.8 s) | same mechanism |
+| send -> first character | 45-95 ms (ws), 220-460 ms (polls, 200 ms proxy) | **2.9 s and 6.6 s: the model's time to first token** (CLI start to first stdout 250-260 ms; thinking deltas come first) |
+
+Where the lumps and the silence came from:
+
+1. **The transport through the tunnel**: streamed bodies are held back, so the page polled; each poll answer is
+   everything since the last one. Old page behind a 200 ms proxy: the prose arrived in **15 updates of median 26
+   characters** (max 31), the interface grew in steps of median 31 px (max 120 px).
+2. **The CLI's own cadence**: 17 characters every 50 ms even on a perfect transport.
+3. **The page pasted every piece as it came** (one React render per event, no pacing).
+4. **Nothing was shown before the server answered the send**, and then nothing until the model's first token: old
+   page, send -> the person's own message visible: 27-30 ms direct, **227-243 ms behind the 200 ms proxy**; no
+   indicator of its own before that.
+Not a cause: line / JSON batching in `claudeCliProvider` (there was none; stdout is now read by the `data` event with
+the measurement to show it), Nagle (`setNoDelay` is set explicitly now; node had it on).
+
+After (scripted, same cadence; every scenario asserted by the job):
+
+| Scenario | transport chosen | send -> echo + thinking | chars per frame (p50 / p95 / max) | longest time text stood still | per 150 ms (min / p50 / max) |
+|---|---|---|---|---|---|
+| direct | ws ("live") | 12 ms | 2 / 3 / 20 | 67 ms | 6 / 15 / 26 |
+| proxy: bodies held back + Upgrade refused, 200 ms late | poll ("polling"), after the 4 s rule | 6 ms | 2 / 3 / 20 | 228 ms | 1 / 17 / 26 |
+| proxy: bodies held back, Upgrade passes (models the quick tunnel), 200 ms late | **ws** | 11 ms | 2 / 3 / 20 | 133 ms | 5 / 14 / 21 |
+| claude-cli over ws / through the tunnel-like proxy | ws | 3-5 ms | 2 / 4 / 5 and 3 / 5 / 7 | - | - |
+
+(The 20 is a table's head appearing with its row of dashes: one row at once, by design.) Interface while it is built:
+height steps median 3 px, p95 14 px, max 18 px (before: 31 / 120 / 120); nothing on the page stands still for more
+than 50-220 ms (polls: a poll's interval). Assertions in the job: echo and indicator <= 100 ms, no text gap > 400 ms,
+median <= 4 chars per frame, no 150 ms interval without growth and none above 60 characters.
+
+## Transport: WebSocket (`demo-server/src/server.ts`, `wire.ts`; `demo/src/serverClient.ts`)
+
+Choice: the **`ws` package, 8.23.0 exact** (already in the lockfile through jsdom; `@types/ws` 8.18.1 dev), on
+node:http's `upgrade` with `noServer`, no compression. It is bundled into `server.mjs` (the build got a `createRequire`
+banner because ws is CommonJS).
+
+- `GET /api/ws`, upgraded. **The token is the first frame** (`{ type: "auth", token }`), never in the URL; without it
+  within `wsAuthMs` (3 s) the socket is closed (4401); a wrong token, or any frame before it: an `error` frame and
+  4401. **Origin and Host are judged by the same function as every HTTP route** (`allowedRequest`: loopback, or exactly
+  `SPROUT_PUBLIC_HOST`), before the upgrade: 403. Another path: 404.
+- One socket per viewer carries the scope's events and generate streams, with **the long-poll logs' numbers**:
+  `subscribe { scopeId, viewerId, after? }` -> `subscribed { resync, events (the greeting; empty on a resume), next }`,
+  then `event { seq, event }` straight from `DemoApp.pollLog(scope)`. `after` the log cannot answer for -> `resync:
+  true` and the greeting, as a poll. `generate { id, body }` / `generate-resume { id, streamId, after }` ->
+  `generate { id, n, event }` (`n` = the position in the turn's log), `generate-resync`, `generate-error` (429 / 404 /
+  ...). A socket reading a turn counts like an attached streamed response (`sockets`): closing it is not a cancel, the
+  grace time applies. Stop stays `POST /api/generate/<id>/cancel`; sending stays `POST /api/chat/send` (idempotent by
+  `clientMessageId`). Caps unchanged (the same `startTurn`).
+- Heartbeat every `wsHeartbeatMs` (20 s): a protocol ping (a socket that did not answer the previous one is
+  terminated) and a `beat` frame; the page answers `pong` and takes a socket that got nothing for 50 s for dead.
+- Backpressure: a socket with more than `wsMaxBufferedBytes` (4 MiB) unwritten is terminated; it reconnects and
+  resumes after its number. Nothing is queued without bound, nothing is skipped. **Not tested** (no deterministic way
+  found to fill a loopback socket in a test).
+- Page (`TransportChooser`, pure): ws -> (no open + auth + greeting in 3 s) -> streamed fetch -> (no `hello` in 4 s,
+  the old rule) -> polls. The first that greets is settled on; a settled one that is lost is retried twice, then the
+  choice starts over from ws; with nothing reachable it starts over after a pause. `&transport=ws|stream|poll` forces
+  one (`ConnectionOptions.transport` now FORCES; it used to be the starting point). A dropped socket resumes with
+  `after=<its last seq>`: no second greeting, duplicates are dropped by number (and are no-ops in `reduceChat`
+  anyway). A generate stream over a socket that drops goes on over the next socket (3 s) or by polls of the same id.
+  The status line says `· live` (ws or stream) or `· polling`, in its own element so a long model name cannot cut it.
+  A page that lost its server now stays "unreachable" until it is live again (it used to flip to "connecting" per try).
+- `message-text` events carry `at` (the server's clock) for measuring. `SPROUT_SCRIPTED_CADENCE=2-6:15-40` is the
+  scripted provider's default in `main.ts` (`SPROUT_SCRIPTED_DELAY_MS` keeps the old 24-character chunks); the prompt
+  "markdown" gets a canned Markdown answer.
+
+## The page: reveal, Markdown, echo (`demo/src/chat/`)
+
+- `reveal.ts` (pure): `RevealScheduler` (rate = max(50 chars/s, backlog / 0.3 s); nothing hidden longer than 0.8 s;
+  after the end everything within 250 ms), `safeBoundary` (Intl.Segmenter, or a conservative rule; an unfinished last
+  grapheme waits), `skipMarkup` (lines that draw nothing, a table's head with its dashes, a link's address are not
+  "typed"). `useReveal.ts` drives it with requestAnimationFrame; React is told only when the visible length changes.
+  Only a message this view watched being written is revealed; history, a reload and one-shot answers are whole at once.
+- **The interface is not paced by the reveal**: its source goes to the stream handle in `put()` at network pace, as
+  before. Its block appears when the prose in front of it is out. While it is built: "building interface…" in the
+  frame's label, a thin running line, a skeleton until the first frame, height by a 180 ms transition (`GrowBox`).
+- `markdown.ts` / `Markdown.tsx`: the agent's words are CommonMark + GFM (`mdast-util-from-markdown` 2.0.3,
+  `mdast-util-gfm` 3.1.0, `micromark-extension-gfm` 3.0.0, exact): headings, bold / italic / strikethrough, nested and
+  task lists, tables, quotes, inline code, code blocks with Copy, links that ASK through the page's link bar (http,
+  https, mailto only; nothing navigates), images as their description, raw HTML as characters. `healMarkdown` closes
+  what the last line left open before every parse, so no `**`, backtick or bracket flashes and no block changes kind.
+  A person's message is still plain text (`Prose`).
+- Local echo: the person's message and the agent's row with "Thinking" (dots and a shimmer) are drawn in the send
+  handler, before the server is asked; they become the log's rows under the same React keys. A failed send takes them
+  away and puts the words back. One-shot: "Working on the whole answer", then everything at once, no caret.
+- The timeline glides to its end (instant steps per frame, 28 % of the way; never the browser's smooth scroll), stops
+  when the reader scrolls up, "Jump to latest" as before. One button: Stop while an answer is written, else Send.
+  The composer grows with its text (`field-sizing: content`). Copy on a finished answer.
+- `prefers-reduced-motion`: no caret blink, shimmer, running line, height transition or glide. The text is still
+  revealed (not checked with an emulated setting).
+
+## The reference (deepseek-ai/chat-demo, MIT, read only) and this page
+
+| | The reference | Here |
+|---|---|---|
+| Transport | fetch + SSE straight to the API, its own WHATWG SSE decoder | WebSocket first (the tunnel), then SSE, then polls; numbered logs, resume |
+| Pacing of text | none: every piece is drawn as it arrives; renders are throttled by their own cost (next render not before 2x the last one's duration, at most 2 s) | a reveal buffer at display rate (above); no throttle by render cost (see NOT DONE) |
+| Markdown mid-stream | the whole text is parsed again each render (mdast-util-from-markdown + gfm + math); unfinished markers show as typed until they close; indented code disabled | same parser family, same idea of disabling indented code; plus `healMarkdown` and `skipMarkup` |
+| Before the first token | three fading dots | dots + "Thinking", there from the click (before the server answered) |
+| Caret | none | a soft caret at the reveal position |
+| Scroll | follows within 40 px of the end; only a scroll UP stops it; set at once on every resize | the same rule (64 px; only the reader's own input stops it), as a glide; a pill to come back |
+| Composer | Enter / Shift+Enter, IME checked, one send-or-stop button | the same (the IME rule existed); autosize by CSS |
+| Reply states | streaming, stopped, error, continue, regenerate, branches | running, done, cancelled, failed; no continue / regenerate / branches |
+| Code blocks | Prism highlighting, copy, Mermaid, KaTeX | copy; no highlighting, diagrams or math |
+
+No code was copied from it; the patterns were. (demo/README has the notice.)
+
+## Two review fixes of PR #3 (own commits, before the above)
+
+- `5b56fb8` **one model execution queue**: `pending` counts turns queued or running of BOTH kinds; `busy` is derived
+  from it. An action accepted while a message is answered is durably queued and its turn starts after the generate
+  ends; a send while anything is queued or running is **refused as before (429)**, not queued (queuing sends would
+  need a durable send queue and a Stop for a turn that has not begun). `queue.test.ts` (blocking provider): 4 tests.
+- `2bea150` **feeds across logs**: the server's durable file has a `logId` (in `hello` and `messages`); the reducer
+  bumps `epoch` when the log is another one or was emptied; `FeedRegistry` drops feeds of messages that are gone
+  (their runs cancelled) and all of them on a new epoch; rows are keyed by epoch, so surfaces, guests and coordinators
+  of the old log are unmounted. A file from before has no `logId` until its next write (one per process until then).
+
+## Tests (2026-11-16, one worker, through tools/heavy.sh)
+
+demo-server: 14 files, 160 tests, passing; `pnpm -r run typecheck` clean. New: `ws.test.ts` 19 (auth timeout, bad
+token, token in the URL ignored, Origin / Host incl. the public host, one frame per delta in order with the poll
+log's numbers, resume after a dropped socket: raw and through the page's connection behind a cuttable TCP proxy, text
+identical, one provider run; generate over the socket, cap, resume, Stop; heartbeat both ways; the chooser; refused
+Upgrade -> stream; refused + buffered -> polls; passed Upgrade + buffered -> ws; a mute socket; forced; cadence),
+`reveal.test.ts` 16, `queue.test.ts` 4, `chatPage.test.ts` +4. `pollAdapter.test.ts`: one expectation changed (a
+directly reached server is now used over ws, not the stream). Browser: `job-sprout-stream.mjs` ws / poll / tunnel
+pass; `job-sprout-chat.mjs` 17 of 17 against the new builds, with four of its checks changed from "at once" to
+"within 3-4 s" (the Stop button comes with the server's message, not with the echo; the last words are revealed up
+to 250 ms after the end). Real model: 2 turns of the 5 allowed.
+
+## NOT DONE / not good
+
+1. **The first token still takes the model 3-7 s** (CLI spawn per turn + thinking). Only the indicator covers it.
+2. In the second real run the model's finished interface **did not run** ("The finished interface could not be run …
+   RUNTIME_ERROR"; the preview had drawn). The text streamed fine; the cause was not looked into (step 7 §2 class).
+3. The real model's interface button ("What's missing?") worked locally and called no agent, so **an action reply
+   was not seen streaming with a real model**; with the scripted provider it is asserted (41 frames of text).
+4. Not verified through the real Cloudflare tunnel (none was started): "Upgrade passes, bodies are held back" is this
+   job's proxy. The live server was not touched and serves the old build until it is restarted on `dist-next`.
+5. No throttle of Markdown renders by their cost: a very long prose answer is parsed again on every revealed frame.
+6. Backpressure termination, `prefers-reduced-motion` and the fallback rule without Intl.Segmenter in a real browser:
+   by test or by reading only. Firefox / WebKit: not opened.
+7. A table's rows before its dashes arrive are hidden, then appear as one row; `[1]`-style brackets at a line's end
+   lose their brackets until the next character. Underscore emphasis is not healed.
+8. The dev page (`#/dev`) uses the new transports but none of the reveal.
+
+# Notes for the chat demo (the demo's main page is a chat channel)
+
+**Where an older section says something else about the demo PAGE, this section holds.**
+The earlier page (one message, one shared surface, the source editor, the samples and the
+hostile samples) is unchanged and lives at `#/dev`; everything the older sections say
+about it still describes that view.
+
+## What exists
+
+- `demo/src/chat/`: the page. `ChatApp.tsx` (raft-ui shell: left column, channel header,
+  one or two viewers), `ChannelView.tsx` (one viewer: its own `ServerConnection`, its own
+  copy of the log, timeline, composer), `MessageRow.tsx`, `ChatBlock.tsx` (a message's
+  interface: `SproutSurface` in the host frame + the "Details" disclosure), `Prose.tsx`,
+  and the logic without a DOM: `chatStore.ts` (the log as a reducer over the server's
+  events), `prose.ts` (a message's text split around its fences; paragraphs, lists,
+  inline code, bold; nothing else becomes markup), `surfaceFeed.ts` (how a message's
+  surface gets its source, per delivery mode), `composer.ts` (keys, why a send is not
+  possible, the Streaming preference), `scrollStick.ts`, `errors.ts`.
+- `demo/src/Root.tsx`: `#/dev` -> the developer tools (the old `App`, untouched), else
+  the chat. The token and `transport=poll` stay in the fragment on both
+  (`#/dev&token=...`).
+- demo-server: a per-channel message log (below).
+- Composed from `@botiverse/raft-ui` 0.102.2: AppShell, Sidebar, PanelHeader,
+  MessageList, MessageItem (+ Avatar, Badge), Composer, Switch, Banner, toast,
+  EmptyState, Skeleton, Status, Button, InlineCode, the Markdown paragraph / list parts.
+  Hand-rolled (raft-ui has none): the typing indicator, the suggestion chips' row (its
+  `Button`s), the "Details" disclosure (`<details>`), the small "asked the agent" lines,
+  seven inline SVG icons (the demo has no icon package), the agent's pixel avatar.
+
+## Server: the message log (`demo-server/src/app.ts`, `server.ts`, `wire.ts`)
+
+- `host.messages[scopeId]`: `ChatMessage[]`, oldest first, in the SAME file and the same
+  atomic write as the state, the outbox and the deliveries. `ChatUserMessage` (actor,
+  `clientMessageId`, text) and `ChatAgentMessage` (`turnId`, `cause`, `status`
+  queued / running / done / failed / cancelled, `text`, `tools`, `delivery`, `provider`,
+  `surface`, `source`, `sourceRevision`, `revises`). `seq` orders; `version` grows with
+  every whole-message announcement.
+- `POST /api/chat/send { viewerId, scopeId, clientMessageId, text, delivery? }` ->
+  `{ userMessage, agentMessage, duplicate }`. It makes the person's message and the
+  agent's message in the turn's first file write, then the turn runs detached; its
+  readers follow the scope's events. A resend of a `clientMessageId` answers with the
+  messages it made (no second turn, no cap spent); the same id with another text is 409
+  `ID_REUSED`. The caps are the generate turn's (one turn at a time, turns per hour:
+  429 before any message is made) plus `maxMessages` per channel (default 400,
+  `SPROUT_MAX_MESSAGES`; nothing is evicted, a full channel refuses with 429).
+- `GET /api/chat/messages?scopeId` -> `{ messages }`.
+- Events of the scope (SSE and long poll, the existing event log): `messages` (the whole
+  log, sent on connect BEFORE `hello` and only when there are messages: a `hello` with
+  none before it means "empty"), `message` (one message whole), `message-text`
+  (`{ messageId, offset, text }`, "stream" delivery only). A reader that reconnects or
+  is answered `resync` gets the log again; a running message's text so far is in it.
+- Stop: `POST /api/generate/<agentMessage.turnId>/cancel` (the turn is a generate turn
+  with a stream id like any other; it can also be polled). The message ends `cancelled`.
+  A chat turn is NOT cancelled as "abandoned" for not being polled; its deadline ends it.
+- Restart: a message that was `running` in the file is `failed` ("the server restarted
+  while this answer was being written") at the next start; an action's reply is
+  delivered again by the existing outbox recovery and REPLACES its message's text.
+- Action from a message's interface: when the action is accepted, the reply message
+  (`r_<actionId>`, `status: "queued"`, `cause: { kind: "action", messageId, surfaceId,
+  action, label, actorId }`) is written in the same commit as the outbox entry. The turn
+  sets it running, streams `message-text`, ends it done / failed.
+
+## The architect's ruling on identity, as implemented
+
+- Every answer to a person's message has its OWN surface identity:
+  `{ scopeId: <channel>, surfaceId: "ui-<n>", surfaceGeneration: 1, stateSchemaVersion: 1 }`,
+  `n` from the persisted turn counter (never reused). Nothing in the chat uses a shared
+  demo surface. Tests: two messages -> two surfaces, independent state and revisions.
+- A turn's tools are BOUND to the surface the turn is about (`makeTools(..., bound)`):
+  `read_state` / `patch_state` for another surface id answer an error and touch nothing.
+  This holds for the MCP bridge too (the bridge is the same per-turn tools object). Test:
+  an action from message 1 after message 2 exists; a provider that tries message 2's
+  surface from message 1's turn is refused, message 2's state is unchanged.
+- A new version of the SAME block (the agent's reply to an action carries a complete
+  block with that surface's id): the owning message gets `source` and
+  `sourceRevision + 1`, the reply gets `revises`; same identity, same saved state. The
+  page gives the mounted surface the new source (`source` prop); the block is labelled
+  "version 2". `initState` stays create-if-absent (test: a later init with other defaults
+  is not accepted and overwrites nothing). Defaults are not merged on render.
+- **State schema evolution / migration is NOT supported.** A new version must read the
+  same `useSharedState` keys with the same shapes; the system prompt and the action
+  turn's text say so to the model. Nothing checks it.
+- Replacing a block with another UI and discarding its state (a host action that bumps
+  the generation and settles old requests) is NOT implemented; the chat has no such
+  control. The guest and the source text cannot cause it.
+- The system prompt (`HOST_RULES`) and the chat turn's user text tell the model that
+  each reply's interface is a new block with fresh state keyed to that message.
+
+## Streaming on / off (the two ways into the library)
+
+The composer's "Streaming" switch (remembered in `localStorage`, key
+`sprout.chat.streaming`) sets `delivery` of the NEXT send; the message carries it, so
+every viewer and every reload shows the same.
+
+- "stream": `message-text` deltas; the page appends the block's source to a
+  `SourceStream` handle as it arrives (preview frames) and finishes it only on the
+  server's `done` message (`finishSource({ length })`).
+- "oneshot": the server publishes no deltas; the message shows only "working" until the
+  finished message arrives, then all of it at once, and the surface gets the complete
+  source through the `source` prop (set + finish in one step, no preview frame).
+- "Details" on a block says which ("streamed" / "one-shot") and counts the frames drawn
+  while the source arrived: 31 (scripted to-do, 24-character chunks) / 81 and 93 (the
+  real model) against exactly 1 for one-shot.
+- A finished streamed message met later (a reload, a viewer who joins) is drawn from its
+  stored source in one step too; "Details" says so, the tag still says "streamed".
+- Stopped / failed before the end: the unfinished text goes to the surface as a
+  cancelled / failed stream; the block is a read-only preview and says so in the page's
+  own words (`renderProblems`), the message has a short notice.
+
+## The page's rules worth knowing
+
+- Every viewer, the sender included, draws ONLY from the scope's events (the send's own
+  answer is merged the same way), so two viewers cannot disagree. The second viewer
+  ("Teammate") is a second `ServerConnection` with its own viewer id in the same page.
+- One engine (`prepare`) for the page with `budget: { maxGuests: 40 }`; per viewer the
+  newest 8 interfaces run by themselves, older ones show "resting ... Open it". Past the
+  budget a block shows the library's diagnostic in its frame.
+- A block may be 2400 px tall (`maxHeight`; the frame cuts, it does not scroll). 720 px
+  cut the real model's packing list above its buttons in the first real run.
+- The timeline follows its end only while the reader is there. Only the reader's own
+  input (wheel, touch, a key, the scrollbar held) leaves the end: a scroll EVENT alone
+  does not, because it also follows every move the page made itself and is read after
+  the block has grown again.
+- viewer ids are `you-<tab>` / `mate-<tab>`: a message is shown as "Teammate" when its
+  actor id starts with `viewer:mate-`. A claim, as everywhere in this demo.
+
+## Tests (2026-11-16, one worker, through tools/heavy.sh)
+
+- `demo-server/tests/chat.test.ts`: 15 (order and events; two surfaces; action bound to
+  message 1; tool binding; new source revision keeps state; idempotent resend / 409 /
+  cap; restart restores the conversation; a running answer is failed after a kill; Stop;
+  not abandoned; one-shot has no deltas; long polls; message cap, validation, token;
+  the scripted provider's honest answer; the system prompt).
+- `demo-server/tests/chatPage.test.ts`: 22 (the reducer; the split around fences at
+  every cut; prose; the feed in both delivery modes, reload, new version, stopped;
+  composer keys and reasons; the Streaming preference; the scroll rule; failure wording).
+- demo-server in all: 11 files, 117 tests, passing. `pnpm -r run typecheck`: clean.
+
+## Seen in Chromium (`tools/browser/job-sprout-chat.mjs`, screenshots in `chat-check/`)
+
+Scripted provider, 17 of 17 steps: empty state and chips; a streamed answer (preview
+while running, Stop offered, ready, > 1 source frames); Streaming off (only "working",
+then everything, exactly 1 source frame; the preference kept); message 1's interface
+used after message 2 arrived, separate state; action -> "asked the agent" line -> reply
+as a new message -> the agent's write in the block; "new version" (same block, state
+kept, version 2); second viewer (state both ways, a reader scrolled up by the wheel is
+not moved and gets "1 new message"); reload; server killed and restarted (banner,
+reconnects by itself with the token file, state back); Stop; the honest scripted answer;
+long polls and the hourly cap as a toast; no token; 380 px and 900 px; dark, one and two
+viewers; Shift+Enter, focus ring, `#/dev` and back; no console or page errors.
+
+claude-cli (claude-opus-5-5), 4 model turns in two runs: the packing-list chip streamed
+(81 / 93 source frames, seen mid-stream as a preview), a one-shot lunch poll (1 source
+frame), and in the second run the interface's "Ask Claude for ideas" button -> a reply
+message with a categorised list. The first run's action step failed in the JOB (the
+button was below the 720 px cut, see above), not in the page; no turn was spent on it.
+
+## NOT DONE / rough edges
+
+1. No conversation memory: each turn sees its own message (or action) only, not earlier
+   messages of the channel.
+2. A channel is never trimmed: 400 messages, then sends are refused until the server is
+   started with a new data directory. No "clear channel".
+3. The reply to an action cannot be stopped (only an answer to a message has Stop), and
+   its text streams whatever the Streaming switch says (the switch belongs to a send).
+4. Each viewer mounts its own surfaces: two viewers of a long channel are 16 guest
+   instances. The "resting" rule is by position (newest 8), not by what is on screen.
+5. The 429 / 401 / unreachable wordings were seen for: the hourly cap (toast), the
+   server down (banner), no token (banner). A WRONG token (401 on connect) is worded
+   from the server's message containing "token"; not opened in the browser.
+6. The reader-input rule for scrolling was exercised with the wheel only; touch and the
+   scrollbar drag are as written.
+7. `prefers-reduced-motion`: the typing dots and the chevron stop; "jump to that
+   message" scrolls at once. Checked by reading the CSS, not with an emulated setting.
+8. Prose is not Markdown: no links, tables, headings (a heading is a bold line), nested
+   lists or italics.
+9. The developer tools page was not restyled; it gained only a "Back to the chat" line.
+10. Bundle (vite 8, this build): `index-*.js` 978 kB (292 kB gzip), `index-*.css`
+    395 kB (64 kB gzip): raft-ui through its one barrel, as before.
+
 # Notes for step 7 (architect's must-fix batch: guest entry security first; then DECISIONS-step5 leftovers)
 
 **Where an older section says something else, this section holds.** One commit per item;

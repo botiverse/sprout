@@ -1,0 +1,261 @@
+/**
+ * What a block says, on itself and in plain words, when something the person did in it
+ * was refused or failed: a write of shared state that was not saved, an action that did
+ * not reach the agent. Without it the only trace of "I pressed Submit, my text went away
+ * and nothing was sent" was a code inside "Details".
+ *
+ * INPUT. One small event per request whose end is known (`Outcome`): which gesture it
+ * belongs to, whether it was a write or an action, how it ended. Nothing here knows the
+ * state bridge that produced it. This file also makes those events from what every bridge
+ * of a SproutSurface has in common (so the bridge can be replaced without touching this):
+ *   - `GestureBook.note(result.effects)`, from the surface's `onResult`: the effects of
+ *     ONE session result are one gesture (a handler that writes and then calls the agent
+ *     emits both in the result of its dispatch), and gestures are NUMBERED in the order
+ *     they were made. That is the association, by the real request ids (`operationId`,
+ *     `requestId`); no clock is involved, so outcomes of one click that arrive seconds
+ *     apart are still one, and two clicks a moment apart are two;
+ *   - `watchAdapters(adapters, ...)`: the host adapters `proposeState` / `emitAction` as
+ *     they are, with the receipt each request is answered with read on its way to the
+ *     surface (`outcomeOfWrite`, `outcomeOfAction`).
+ * A request whose effect was never noted is its own gesture: its outcome is told by itself.
+ *
+ * RULES. Answers arrive in any order; what the block says follows the order the gestures
+ * were MADE in, by their numbers.
+ *   - the block's notice is about the LATEST gesture it has heard an outcome of. A refusal
+ *     of it makes the notice; another refusal of the same gesture is added to it (one press,
+ *     one sentence that covers both); a success of the same gesture does not clear it, it
+ *     is told too ("your change was saved, but the agent was not told", "not saved; the
+ *     agent was still told");
+ *   - the first outcome of a NEWER gesture starts over: a success clears what was said, a
+ *     refusal is the new notice;
+ *   - a LATE outcome of an OLDER gesture never poses as the latest result and never clears
+ *     it. A late success says nothing. A late refusal is worth a line, because something
+ *     the person did was taken back and nothing else would say so (that silence is what
+ *     this file is for): it is shown as what it is, a second line "An earlier ...", for
+ *     the most recent such gesture only; an even older one is left to "Details". That line
+ *     states each request's end by itself and claims nothing about the rest of that
+ *     gesture. It goes like the notice: with the first outcome of a newer gesture;
+ *   - both lines can be dismissed;
+ *   - the sentences say what became of the person's input and whether the agent was told.
+ *     Codes stay out of them (they are in "Details", as before).
+ */
+import type { SproutHostAdapters } from "@genui/renderer-react";
+import type { ResultReceipt, StateReceipt } from "@genui/session";
+
+/** How one request of the person ended. `code` is for "Details", never for a sentence. */
+export type OutcomeResult =
+  /** write: "saved" | "unsupported" (refused by the page, whole) | "denied" | "conflict" (someone else's write came first; this one's change is taken back). */
+  | { kind: "write"; result: "saved" | "unsupported" | "denied" | "conflict"; code?: string }
+  /** action: "sent" (accepted for the agent) | "not-sent" (it never left the page) | "conflict" (the state it stood on changed first) | "denied" (the server refused it). */
+  | { kind: "action"; result: "sent" | "not-sent" | "conflict" | "denied"; code?: string };
+export type Outcome = OutcomeResult & {
+  /** The gesture (one dispatch of the surface) the request came from: its number in the
+   *  order the gestures were made. Equal means the same gesture, greater means a later one. */
+  gesture: number;
+};
+
+type WriteWhy = "unsupported" | "conflict" | "limit" | "refused";
+type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused";
+export interface BlockNotice {
+  gesture: number;
+  /** Why the change was not saved; null: no write of this gesture was refused. */
+  write: WriteWhy | null;
+  /** Why the agent was not told; null: no action of this gesture was refused. */
+  action: ActionWhy | null;
+  /** A write of the same gesture WAS saved (with a refused action). */
+  saved: boolean;
+  /** An action of the same gesture DID reach the agent (with a refused write). */
+  told: boolean;
+}
+/** What was refused of an OLDER gesture, heard of late. No more is known or claimed of that gesture. */
+export interface EarlierNotice {
+  gesture: number;
+  write: WriteWhy | null;
+  action: ActionWhy | null;
+}
+export interface NoticeState {
+  /** The latest gesture an outcome was heard of (0: none yet). */
+  latest: number;
+  /** About `latest`, when something of it was refused. */
+  notice: BlockNotice | null;
+  /** What has worked of `latest` so far (a refusal of it that follows is told with it). */
+  worked: { write: boolean; action: boolean };
+  /** A late refusal of a gesture before `latest`. */
+  earlier: EarlierNotice | null;
+}
+const NOTHING_WORKED = { write: false, action: false };
+export const NO_NOTICE: NoticeState = { latest: 0, notice: null, worked: NOTHING_WORKED, earlier: null };
+
+const writeWhy = (outcome: Outcome): WriteWhy =>
+  outcome.result === "unsupported" ? "unsupported" : outcome.result === "conflict" ? "conflict" : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
+const actionWhy = (outcome: Outcome): ActionWhy =>
+  outcome.result === "conflict" ? "conflict"
+    : outcome.result === "not-sent" ? (outcome.code === "WRITE_NOT_SAVED" ? "write-not-saved" : "gesture")
+      : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
+
+export function reduceNotice(state: NoticeState, outcome: Outcome): NoticeState {
+  const worked = outcome.result === "saved" || outcome.result === "sent";
+
+  // An OLDER gesture, answered late: it is not the latest result and does not touch it.
+  if (outcome.gesture < state.latest) {
+    if (worked) return state;
+    const held = state.earlier;
+    // Only the most recent of the older gestures has a line; what is older still is in "Details".
+    if (held !== null && outcome.gesture < held.gesture) return state;
+    const base: EarlierNotice = held !== null && held.gesture === outcome.gesture ? held : { gesture: outcome.gesture, write: null, action: null };
+    if (outcome.kind === "write") return base.write !== null ? state : { ...state, earlier: { ...base, write: writeWhy(outcome) } };
+    return base.action !== null ? state : { ...state, earlier: { ...base, action: actionWhy(outcome) } };
+  }
+
+  // A NEWER gesture's first outcome: what was said of the ones before it is over.
+  const fresh = outcome.gesture > state.latest;
+  const held = fresh ? null : state.notice;
+  const before = fresh ? NOTHING_WORKED : state.worked;
+  if (worked) {
+    const flag = outcome.kind === "write" ? "write" : "action";
+    const now = before[flag] ? before : { ...before, [flag]: true };
+    // The other half of the gesture that was refused: said with it.
+    const notice = held === null ? null : outcome.kind === "write" ? (held.saved || held.write !== null ? held : { ...held, saved: true }) : held.told || held.action !== null ? held : { ...held, told: true };
+    if (!fresh && notice === state.notice && now === state.worked) return state;
+    return { latest: outcome.gesture, notice, worked: now, earlier: fresh ? null : state.earlier };
+  }
+  const base: BlockNotice = held ?? { gesture: outcome.gesture, write: null, action: null, saved: before.write, told: before.action };
+  if (outcome.kind === "write" ? base.write !== null : base.action !== null) return state;
+  const notice: BlockNotice = outcome.kind === "write" ? { ...base, write: writeWhy(outcome), saved: false } : { ...base, action: actionWhy(outcome), told: false };
+  return { latest: outcome.gesture, notice, worked: before, earlier: fresh ? null : state.earlier };
+}
+
+/** Both lines go. What the block has heard of (`latest`) stays: a late answer is still late. */
+export const dismissNotice = (state: NoticeState): NoticeState => (state.notice === null && state.earlier === null ? state : { ...state, notice: null, earlier: null });
+
+const WRITE: Record<WriteWhy, string> = {
+  unsupported: "this interface tried something this page does not support",
+  conflict: "someone else changed this first, and the interface now shows what they saved",
+  limit: "the server is at a limit and takes no more changes for now",
+  refused: "the server refused it",
+};
+const ACTION: Record<ActionWhy, string> = {
+  gesture: "the page could not tie the request to your click. Try it once more",
+  "write-not-saved": "the change it came with was not saved",
+  conflict: "what it was based on changed first. Look at the interface as it is now and try again",
+  limit: "the server is at a limit. Try again later",
+  refused: "the server refused it",
+};
+
+/** One or two sentences: what became of what the person did, and whether the agent was told. */
+export function noticeText(notice: BlockNotice): string {
+  if (notice.write !== null) {
+    const what = notice.action !== null || notice.told ? "That click" : "That change";
+    const put = notice.write === "conflict" ? "" : " What you entered was put back to what is saved.";
+    return `${what} was not saved: ${WRITE[notice.write]}.${put} ${notice.told ? "The agent was still told about the click." : "Nothing was sent to the agent."}`;
+  }
+  if (notice.action === null) return "";
+  const why = ACTION[notice.action];
+  return notice.saved ? `Your change was saved, but the agent was not told: ${why}.` : `Nothing was sent to the agent: ${why}. What is saved in this interface was not changed.`;
+}
+
+/** The line for an older gesture's late refusal: each request's end by itself, said as an earlier one's. */
+export function earlierText(earlier: EarlierNotice): string {
+  if (earlier.write !== null) return `An earlier change was not saved: ${WRITE[earlier.write]}.${earlier.action !== null ? " Its request to the agent was not sent either." : ""}`;
+  return earlier.action === null ? "" : `An earlier request was not sent to the agent: ${ACTION[earlier.action]}.`;
+}
+
+// ---- outcomes from what every bridge has: a result's effects, and the receipts ---------------
+
+const MAX_NOTED = 256;
+type NotedEffect = { type: string; operationId?: string; requestId?: string };
+
+/**
+ * Which gesture a request belongs to, and the gestures' order: the effects of one session
+ * result are one gesture, numbered 1, 2, 3... as they are made. A request keeps the
+ * gesture it was FIRST given: an effect that comes again under the same id (the session
+ * re-emits a write it retries) is the same request of the same gesture, not a new one.
+ */
+export class GestureBook {
+  private count = 0;
+  private readonly byRequest = new Map<string, number>();
+
+  private give(requests: readonly string[]): void {
+    const unknown = requests.filter((request) => !this.byRequest.has(request));
+    if (unknown.length === 0) return;
+    const gesture = ++this.count;
+    for (const request of unknown) this.byRequest.set(request, gesture);
+    // Old requests are answered long since; the book stays small.
+    for (const request of this.byRequest.keys()) {
+      if (this.byRequest.size <= MAX_NOTED) break;
+      this.byRequest.delete(request);
+    }
+  }
+  /** Call with every result of the surface (`onResult`), before its effects are executed. */
+  note(effects: readonly NotedEffect[] | undefined): void {
+    this.give((effects ?? []).flatMap((effect) => (effect.type === "proposeState" && effect.operationId !== undefined ? [`w:${effect.operationId}`] : effect.type === "emitAction" && effect.requestId !== undefined ? [`a:${effect.requestId}`] : [])));
+  }
+  /** The gesture of a write (`operationId`) or an action (`requestId`). One that was never
+   *  noted is a gesture of its own, made now (and the same one when asked again). */
+  of(kind: "write" | "action", id: string): number {
+    const request = `${kind === "write" ? "w" : "a"}:${id}`;
+    this.give([request]);
+    return this.byRequest.get(request)!;
+  }
+}
+
+/** How a write ended, from its receipt. null: not an end (no answer yet, or a snapshot). */
+export function outcomeOfWrite(receipt: StateReceipt): OutcomeResult | null {
+  if (receipt.type === "accepted") return { kind: "write", result: "saved" };
+  if (receipt.type === "conflict") return { kind: "write", result: "conflict" };
+  if (receipt.type === "denied") return { kind: "write", result: receipt.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied", code: receipt.code };
+  return null;
+}
+
+/**
+ * How an action ended, from its receipt. A ResultReceipt's `status` is the host's own
+ * words, so this reads only what it is sure of: the bridge's words for a refusal ("not
+ * sent: ...", "conflict: ...", "denied: CODE"), and for an accepted action its words
+ * ("queued ...", "duplicate ...") or the committed state revision an accepted action
+ * carries. Anything else is null: nothing is said rather than something that may be wrong.
+ */
+export function outcomeOfAction(receipt: ResultReceipt): OutcomeResult | null {
+  const status = receipt.status.trim();
+  const code = /^[a-z ]+:\s*([A-Z][A-Z0-9_]+)\s*$/.exec(status)?.[1];
+  if (/^not sent\b/i.test(status)) return { kind: "action", result: "not-sent", ...(code ? { code } : /not saved/i.test(status) ? { code: "WRITE_NOT_SAVED" } : {}) };
+  if (/^conflict\b/i.test(status)) return { kind: "action", result: "conflict" };
+  if (/^denied\b/i.test(status)) return { kind: "action", result: "denied", ...(code ? { code } : {}) };
+  if (/^(queued|duplicate)\b/i.test(status) || receipt.committedStateRevision !== undefined) return { kind: "action", result: "sent" };
+  return null;
+}
+
+type Watched = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
+/**
+ * The same adapters, with every receipt of a person's write or action also told to `tell`
+ * (after the surface has it). The create-if-absent initialisation is not something the
+ * person did and is passed through untouched.
+ */
+export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook, tell: (outcome: Outcome) => void): T {
+  const out: T = { ...adapters };
+  const propose = adapters.proposeState;
+  if (propose) {
+    out.proposeState = (effect, reply) => {
+      if (effect.type !== "proposeState") return propose(effect, reply);
+      // Whose request this is, is settled NOW, when its handling starts: a reply may come
+      // back synchronously and re-enter the surface, and the book may be written meanwhile.
+      const gesture = book.of("write", effect.operationId);
+      propose(effect, (receipt) => {
+        reply(receipt);
+        const outcome = outcomeOfWrite(receipt);
+        if (outcome) tell({ ...outcome, gesture });
+      });
+    };
+  }
+  const emit = adapters.emitAction;
+  if (emit) {
+    out.emitAction = (effect, reply) => {
+      const gesture = book.of("action", effect.requestId);
+      emit(effect, (receipt) => {
+        reply(receipt);
+        const outcome = outcomeOfAction(receipt);
+        if (outcome) tell({ ...outcome, gesture });
+      });
+    };
+  }
+  return out;
+}

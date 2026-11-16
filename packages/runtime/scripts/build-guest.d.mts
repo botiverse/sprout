@@ -7,7 +7,7 @@ export interface GuestRuntimeManifest {
 }
 export interface GuestAbi {
   abiVersion: number;
-  entryPoints: { name: string; params: string[]; required: boolean }[];
+  entryPoints: { name: string; params: string[]; required: boolean; extension: boolean }[];
   hostBindings: string[];
   requiredBindings: string[];
   hooks: string[];
@@ -18,6 +18,7 @@ export interface GuestAbi {
 }
 export const ABI_VERSION: number;
 export const REQUIRED_BINDINGS: string[];
+export const EXTENSION_ENTRIES: string[];
 export function readAbi(source: string): GuestAbi;
 export function guestRuntime(): Promise<{ source: string; manifest: GuestRuntimeManifest; info: string; doc: string }>;
 export function writeGuestRuntime(): Promise<GuestRuntimeManifest>;

@@ -23,6 +23,27 @@
  * `schema/genui.primitives.v1.json` holds the same data for other languages
  * (tests/protocol.test.ts keeps the two equal).
  *
+ * VERSIONS. "portable-primitives/2" (PORTABLE_PRIMITIVES_2, schema/genui.primitives.v2.json,
+ * vectors/portable-semantic.v2.json) is /1 and one addition: a span's `opacity` (below).
+ * The version is the HOST's choice per surface (`primitivesVersion`, beside `profile`),
+ * "portable-primitives/1" when it does not say; nothing in a frame chooses it, the tree
+ * protocol and the guest ABI are the same for both. An identifier never changes what it
+ * draws: under /1 a span's opacity is dropped (PROP_DROPPED) as it always was. An end
+ * that does not know the version it is asked for says so (it does not fall back to the
+ * one it knows): `portablePrimitives()` answers null, a validator refuses the frame, a
+ * session refuses the configuration. PRIMITIVES_VERSIONS is what this implementation knows.
+ * SPAN OPACITY (/2 only). `opacity` of a span is a finite number 0..1, default 1; a value
+ * out of range is dropped, not clamped. It is GROUP opacity: the span's content (its
+ * glyphs, their decorations, the spans inside it) is composited as one layer and that
+ * layer is drawn with the opacity, as CSS `opacity` does. It is not the alpha of a
+ * colour: where glyphs or a decoration overlap, the overlap is not darker; a colour's own
+ * alpha (`#11223380`) stays the colour's and is applied once, inside the layer. Nested
+ * spans are layers in layers (0.5 in 0.5 shows 0.25 of the inner content). It changes no
+ * layout (the run is laid out as without it, also across lines), no hit area and nothing
+ * for accessibility: `opacity: 0` is not `hidden`, the text is still there, clickable
+ * and read. It is the span's own and is not inherited as a text style. A platform that
+ * can only change the colour of a run must not approximate it: it declares /2 unsupported.
+ *
  * LAYOUT (div). A div is a border-box flex container: by default a column, its items
  * stretched across it, packed at the start, no gap, no padding, no border, opaque. There
  * is no margin, no wrap, no grow / shrink / basis, no alignSelf, no overflow, no block
@@ -64,7 +85,11 @@ import { MAX_ARIA_LABEL_CHARS, MAX_BOX_LENGTH, MAX_PATH_CHARS } from "./limits";
 
 export const PROFILES = ["portable/1", "web-open/1"] as const;
 export type Profile = (typeof PROFILES)[number];
+/** The primitives version of a surface whose host does not name one. */
 export const PRIMITIVES_VERSION = "portable-primitives/1";
+/** The versions this implementation knows, oldest first. A host names one per surface. */
+export const PRIMITIVES_VERSIONS = ["portable-primitives/1", "portable-primitives/2"] as const;
+export type PrimitivesVersion = (typeof PRIMITIVES_VERSIONS)[number];
 
 const en = (...values: string[]): PropSchema => ({ kind: "enum", values });
 const num = (min: number, max: number): PropSchema => ({ kind: "number", min, max });
@@ -158,6 +183,21 @@ export const PORTABLE_PRIMITIVES: Record<string, ComponentSpec> = {
   stop: { props: { offset: { kind: "fraction" }, stopColor: color, stopOpacity: unit }, svg: "child", content: NOTHING },
 };
 
+/** portable-primitives/2, a span: the text styles and its group opacity (the file's head). */
+const SPAN_STYLE_2: Record<string, PropSchema> = { ...TEXT_STYLE, opacity: unit };
+/** portable-primitives/2: /1 with a span's `opacity`. */
+export const PORTABLE_PRIMITIVES_2: Record<string, ComponentSpec> = {
+  ...PORTABLE_PRIMITIVES,
+  span: { ...PORTABLE_PRIMITIVES.span!, props: { ...PORTABLE_PRIMITIVES.span!.props, style: { kind: "style", properties: SPAN_STYLE_2 } } },
+};
+
+/** The primitives of a version, or null for a version this implementation does not know
+ *  (the caller says "unsupported"; it never takes another version's instead). */
+export function portablePrimitives(version: string): Record<string, ComponentSpec> | null {
+  return version === "portable-primitives/1" ? PORTABLE_PRIMITIVES : version === "portable-primitives/2" ? PORTABLE_PRIMITIVES_2 : null;
+}
+export const isPrimitivesVersion = (version: unknown): version is PrimitivesVersion => typeof version === "string" && (PRIMITIVES_VERSIONS as readonly string[]).includes(version);
+
 /** What applies when a primitive does not say: the same on every platform. Fonts are the
  *  host's (family, default size, default line height): a host puts them in its manifest. */
 export const PORTABLE_DEFAULTS = {
@@ -168,6 +208,13 @@ export const PORTABLE_DEFAULTS = {
   linearGradient: { gradientUnits: "objectBoundingBox", x1: "0%", y1: "0%", x2: "100%", y2: "0%" },
   stop: { offset: 0, stopColor: "#000000ff", stopOpacity: 1 },
 } as const;
+
+/** portable-primitives/2: the same, and a span's opacity. */
+export const PORTABLE_DEFAULTS_2 = { ...PORTABLE_DEFAULTS, span: { opacity: 1 } } as const;
+/** The defaults of a version (null: not known here). */
+export function portableDefaults(version: string): typeof PORTABLE_DEFAULTS | typeof PORTABLE_DEFAULTS_2 | null {
+  return version === "portable-primitives/1" ? PORTABLE_DEFAULTS : version === "portable-primitives/2" ? PORTABLE_DEFAULTS_2 : null;
+}
 
 /** How a number is read. */
 export const PORTABLE_UNITS = {

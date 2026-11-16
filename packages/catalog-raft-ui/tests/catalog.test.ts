@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { PORTABLE_PRIMITIVES, PRIMITIVE_TAGS } from "@genui/protocol";
+import { PORTABLE_PRIMITIVES, PORTABLE_PRIMITIVES_2, PRIMITIVE_TAGS } from "@genui/protocol";
 import type { VNode } from "@genui/protocol";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
@@ -110,6 +110,19 @@ describe("the agent guide", () => {
     const guide = agentGuide(RAFT_UI_CATALOG, { profile: "portable/1" });
     expect(parseReference(guide, ELEMENTS_START, ELEMENTS_END)).toEqual(expectedOf({ ...PORTABLE_PRIMITIVES, ...RAFT_UI_SVG_EXTRAS }));
     expect(agentGuide(RAFT_UI_CATALOG, { profile: "web-open/1" })).not.toContain(ELEMENTS_START);
+  });
+
+  it("the elements are those of the primitives version the host names: a span's opacity only under portable-primitives/2", () => {
+    const one = agentGuide(RAFT_UI_CATALOG, { profile: "portable/1" });
+    expect(agentGuide(RAFT_UI_CATALOG, { profile: "portable/1", primitivesVersion: "portable-primitives/1" })).toBe(one);
+    expect(Object.keys(parseReference(one, ELEMENTS_START, ELEMENTS_END).span!.props)).not.toContain("style.opacity");
+    expect(one).toContain("takes only the text styles.");
+    const two = agentGuide(RAFT_UI_CATALOG, { profile: "portable/1", primitivesVersion: "portable-primitives/2" });
+    expect(parseReference(two, ELEMENTS_START, ELEMENTS_END)).toEqual(expectedOf({ ...PORTABLE_PRIMITIVES_2, ...RAFT_UI_SVG_EXTRAS }));
+    expect(two).toContain("takes only the text styles and `opacity`");
+    // Everything else of the guide is the same text.
+    expect(two.replace(/ and `opacity` \(0\.\.1: it fades the\n  span as a whole, it does not hide it and does not change the layout\)/, "").split("\n").filter((line) => !line.startsWith("- `span`"))).toEqual(one.split("\n").filter((line) => !line.startsWith("- `span`")));
+    expect(() => agentGuide(RAFT_UI_CATALOG, { profile: "portable/1", primitivesVersion: "portable-primitives/3" as never })).toThrow(/portable-primitives\/3/);
   });
 
   it("follows the catalog: a component added to it is in the guide, one removed is not", () => {

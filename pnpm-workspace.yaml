@@ -5,6 +5,9 @@ packages:
 
 allowBuilds:
   esbuild: true
+  # Transitive dependencies of @botiverse/oar (demo-server): their install scripts are NOT run.
+  '@google/genai': false
+  protobufjs: false
 
 minimumReleaseAgeExclude:
   - '@botiverse/raft-ui@0.102.2'

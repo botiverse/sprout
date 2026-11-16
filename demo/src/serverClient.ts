@@ -16,7 +16,7 @@
  * page's life. Both transports hand the same events to the same handlers.
  */
 import { readSse } from "../../demo-server/src/sse";
-import type { ErrorBody, EventsPollResponse, GeneratePollResponse, GeneratePollStart, ServerEvent, StatePush } from "../../demo-server/src/wire";
+import type { ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, ServerEvent, StatePush } from "../../demo-server/src/wire";
 import { surfaceKey } from "../../demo-server/src/wire";
 
 function readToken(): string | null {
@@ -116,43 +116,103 @@ export class ServerConnection {
   }
 
   /**
-   * A generate turn's events, by the transport in use. Both hand `onEvent` the server's
-   * GenerateEvents in the order the server made them; the caller places text segments by
-   * their own seq / offset, so one that arrives again (a poll asked twice) is its no-op.
-   * Resolves when the server's stream ended; throws ServerError when it was refused.
-   * Aborting `signal` stops the server's turn: by closing the streamed response, or by the
-   * cancel endpoint for a polled one.
+   * A generate turn's events. Both transports hand `onEvent` the server's GenerateEvents
+   * of ONE stream id; the caller places text segments by their own seq / offset, so one
+   * that arrives again (a poll asked twice, a poll that overlaps the streamed response)
+   * is its no-op.
+   *
+   * Changing the transport never starts a second run: a streamed response that ends or
+   * breaks before the stream's terminal event is continued by polls of the SAME stream id
+   * from the position the response reached (`options.resume`, default true). When the
+   * server's log no longer holds that position the answer is a `resync` (the whole answer
+   * so far and the stream's state), handed on as `{ type: "resync", ... }`.
+   *
+   * Resolves when the stream's terminal event was delivered (or the signal aborted);
+   * throws ServerError when it was refused or lost. Aborting `signal` is Stop: it posts
+   * the cancel endpoint for the stream id (both transports). Closing a streamed response
+   * alone is not a cancel for the server.
    */
-  async generate(body: Record<string, unknown>, signal: AbortSignal, onEvent: (event: unknown) => void): Promise<void> {
-    if (this.mode === "stream") return this.stream("/api/generate", body, signal, onEvent);
-    // Not aborted in flight: the turn may have started, and then it needs its id to be stopped.
-    const { streamId } = await this.request<GeneratePollStart>("POST", "/api/generate", { ...body, poll: true });
-    const path = `/api/generate/${encodeURIComponent(streamId)}`;
-    const stop = () => void fetch(`${this.base}${path}/cancel`, { method: "POST", headers: this.headers() }).catch(() => undefined);
-    if (signal.aborted) return stop();
+  async generate(body: Record<string, unknown>, signal: AbortSignal, onEvent: (event: unknown) => void, options: { resume?: boolean } = {}): Promise<void> {
+    let streamId: string | null = null;
+    let position = 0;
+    let ended = false;
+    let stopped = false;
+    const stop = () => {
+      if (stopped || streamId === null) return;
+      stopped = true;
+      void fetch(`${this.base}/api/generate/${encodeURIComponent(streamId)}/cancel`, { method: "POST", headers: this.headers() }).catch(() => undefined);
+    };
+    const hand = (raw: unknown) => {
+      const event = raw as GenerateEvent;
+      position++;
+      if (event.type === "start") {
+        streamId = event.streamId;
+        // Stop was pressed before the stream had a name.
+        if (signal.aborted) stop();
+      }
+      if (event.type === "done" || event.type === "error" || event.type === "cancelled") ended = true;
+      onEvent(event);
+    };
     signal.addEventListener("abort", stop, { once: true });
     try {
-      let after = 0;
-      let failures = 0;
-      while (!signal.aborted) {
-        let answer: GeneratePollResponse;
+      if (this.mode === "stream") {
+        // The response is closed on abort, but only after the cancel was posted (above).
+        const reader = new AbortController();
+        const close = () => reader.abort();
+        signal.addEventListener("abort", close, { once: true });
+        let broken: unknown = null;
         try {
-          answer = await this.poll<GeneratePollResponse>(`${path}?after=${after}`, signal);
+          await this.stream("/api/generate", body, reader.signal, hand);
         } catch (error) {
-          if (signal.aborted) return;
-          // An answer of the server (the stream is gone, the token is wrong) is final; no answer is asked for again.
-          if ((error instanceof ServerError && error.status !== 0) || ++failures > POLL_RETRIES) throw error;
-          await pauseFor(Math.min(250 * 2 ** failures, 4000));
-          continue;
+          // Refused before any event (a cap, the token): there is no stream to go on with.
+          if (streamId === null) throw error;
+          broken = error;
+        } finally {
+          signal.removeEventListener("abort", close);
         }
-        failures = 0;
-        if (signal.aborted) return;
-        for (const event of answer.events) onEvent(event);
-        after = answer.next;
-        if (answer.ended) return;
+        if (ended || signal.aborted) return;
+        if (streamId === null || options.resume === false) {
+          if (broken) throw broken;
+          return;
+        }
+        // The response ended without the terminal event: the same stream, by polls.
+      } else {
+        // Not aborted in flight: the turn may have started, and then it needs its id to be stopped.
+        const started = await this.request<GeneratePollStart>("POST", "/api/generate", { ...body, poll: true });
+        streamId = started.streamId;
+        if (signal.aborted) return stop();
       }
+      await this.pollStream(streamId, position, signal, (event) => {
+        if ((event as { type?: string }).type === "resync") onEvent(event);
+        else hand(event);
+      });
     } finally {
       signal.removeEventListener("abort", stop);
+    }
+  }
+
+  /** Polls a generate stream from position `after` to its terminal event. A `resync`
+   *  answer is handed on as one `{ type: "resync", ... }` event. */
+  async pollStream(streamId: string, after: number, signal: AbortSignal, onEvent: (event: unknown) => void): Promise<void> {
+    const path = `/api/generate/${encodeURIComponent(streamId)}`;
+    let failures = 0;
+    while (!signal.aborted) {
+      let answer: GeneratePollResponse;
+      try {
+        answer = await this.poll<GeneratePollResponse>(`${path}?after=${after}`, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        // An answer of the server (the stream is gone, the token is wrong) is final; no answer is asked for again.
+        if ((error instanceof ServerError && error.status !== 0) || ++failures > POLL_RETRIES) throw error;
+        await pauseFor(Math.min(250 * 2 ** failures, 4000));
+        continue;
+      }
+      failures = 0;
+      if (signal.aborted) return;
+      if (answer.resync) onEvent({ type: "resync", ...answer.resync });
+      for (const event of answer.events) onEvent(event);
+      after = answer.next;
+      if (answer.ended) return;
     }
   }
 

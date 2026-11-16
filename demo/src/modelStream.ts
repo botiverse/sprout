@@ -25,12 +25,18 @@
  *     and what was drawn stays an unfinished preview;
  *   - after cancel() no callback of the run fires any more, so a late event of an old run
  *     cannot touch a new one.
- * Not done: no reconnect / resume of a broken stream (it fails; the user starts again),
- * no digest check (the length is checked, a digest is not sent).
+ *   - one stream id, whichever transport: a streamed response that breaks is continued
+ *     by polls of the same id (serverClient.generate); the same placement rules make
+ *     overlapping answers of two connections exactly-once. A `done` that arrives before
+ *     the segments in front of it waits for them;
+ *   - a poller the server's log can no longer serve gets a `resync`: the whole answer so
+ *     far and the stream's state (running / completed with length / cancelled / error).
+ *     What was received must be its beginning; the rest is taken from it.
+ * Not done: no digest check (the length is checked, a digest is not sent).
  */
 import type { SurfaceIdentity } from "@sprout-ui/state-action";
 import { FenceParser } from "../../demo-server/src/fence";
-import type { GenerateEvent } from "../../demo-server/src/wire";
+import type { GenerateEvent, GenerateResync } from "../../demo-server/src/wire";
 import type { ServerConnection } from "./serverClient";
 
 export interface ModelStreamEvents {
@@ -112,6 +118,8 @@ export class ServerModelStream implements ModelStream {
     let nextSeq = 1;
     const ahead = new Map<number, { offset: number; text: string }>();
     let completed = false;
+    /** A `done` that came before the segments in front of it (two transports overlapping). */
+    let pendingDone: { length: number } | null = null;
     // The first block of the answer is the source; a later block is not mixed into it.
     let blocks = 0;
     let sourceLength = 0;
@@ -140,14 +148,44 @@ export class ServerModelStream implements ModelStream {
       nextSeq++;
       parser.push(segment.text);
     };
+    const finish = (length: number) => {
+      if (length !== received.length) return fail(`the stream said it is complete at ${length} characters; ${received.length} arrived`);
+      parser.end();
+      if (!closed) return fail(blocks === 0 ? "the answer has no genui block" : "the answer's genui block was not closed");
+      completed = true;
+      live = false;
+      events.onDone({ length: sourceLength });
+    };
     const onEvent = (raw: unknown) => {
+      // After the run's one terminal state (done, failed, cancelled) nothing is taken:
+      // a late answer of an old poll or connection cannot append or finish again.
       if (!live) return;
-      const event = raw as GenerateEvent;
+      const event = raw as GenerateEvent | ({ type: "resync" } & GenerateResync);
+      if (event.type === "resync") {
+        // The server's log no longer reaches back to where this reader was. What it sends
+        // is the whole answer so far: what was received must be its beginning, the rest is
+        // taken from it (never a later segment appended behind a hole).
+        if (streamId !== null && streamId !== event.streamId) return fail("SOURCE_CONFLICT: the resync is of another stream");
+        streamId = event.streamId;
+        if (event.offset !== event.text.length || event.text.length < received.length || event.text.slice(0, received.length) !== received) return fail("SOURCE_CONFLICT: the server's text of the stream is not a continuation of what arrived");
+        const rest = event.text.slice(received.length);
+        received = event.text;
+        nextSeq = event.segments + 1;
+        ahead.clear();
+        pendingDone = null;
+        if (rest) parser.push(rest);
+        if (!live) return;
+        if (event.state === "completed") finish(event.length ?? -1);
+        else if (event.state === "cancelled") fail(event.reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled");
+        else if (event.state === "error") fail(event.message ?? "the turn failed");
+        return;
+      }
       if (event.type === "start") {
         if (streamId !== null && streamId !== event.streamId) return fail("SOURCE_CONFLICT: the response changed its stream id");
         streamId = event.streamId;
       } else if (event.type === "text") {
-        if (streamId === null) return fail("a segment arrived before the stream was named");
+        // (A segment may come before `start` when two connections of the same stream
+        // overlap: it is placed by its seq and offset like any other.)
         if (event.seq < nextSeq) {
           // Again: the same text is nothing new, another text is a conflict.
           if (received.slice(event.offset, event.offset + event.text.length) !== event.text) fail(`SOURCE_CONFLICT: segment ${event.seq} arrived twice with different text`);
@@ -160,14 +198,14 @@ export class ServerModelStream implements ModelStream {
             ahead.delete(nextSeq);
             take(next);
           }
+          if (live && pendingDone && ahead.size === 0 && pendingDone.length === received.length) finish(pendingDone.length);
         }
       } else if (event.type === "done") {
-        if (ahead.size > 0 || event.length !== received.length) return fail(`the stream said it is complete at ${event.length} characters; ${received.length} arrived`);
-        parser.end();
-        if (!closed) return fail(blocks === 0 ? "the answer has no genui block" : "the answer's genui block was not closed");
-        completed = true;
-        live = false;
-        events.onDone({ length: sourceLength });
+        // Ahead of segments that are still on their way (another connection has them):
+        // it waits for them. It never completes a shorter text.
+        if (event.length > received.length) return void (pendingDone = { length: event.length });
+        if (ahead.size > 0) return fail(`the stream said it is complete at ${event.length} characters; ${received.length} arrived`);
+        finish(event.length);
       } else if (event.type === "error") fail(event.message);
       else if (event.type === "cancelled") fail(event.reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled");
     };

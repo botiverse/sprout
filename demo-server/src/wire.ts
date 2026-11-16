@@ -124,6 +124,10 @@ export interface EventsPollResponse {
 }
 
 /**
+ * A generate turn has ONE stream id and one numbered event log, whichever transport
+ * started it: the id of a streamed turn (its `start` event) can be polled too, and gets
+ * the same events at the same positions. Polling an id never starts a model run.
+ *
  * POST /api/generate with `poll: true` answers `{ streamId }`; then
  * GET /api/generate/<streamId>?after=<n> answers the stream's events n+1, n+2, ... in
  * order (the same events the streamed response carries, `start` first), at once when
@@ -138,6 +142,34 @@ export interface GeneratePollResponse {
   events: GenerateEvent[];
   next: number;
   ended: boolean;
+  /** `after` is older than what the stream's bounded log still holds: the events between
+   *  are gone. `events` is then empty and this is the stream as it stands at `next`. */
+  resync?: GenerateResync;
+}
+
+/**
+ * A generate stream as it stands, for a reader whose position the log can no longer
+ * serve. NOT "the tail": the WHOLE answer text so far (`text`, from offset 0; `offset` is
+ * its length in UTF-16 code units, where the next segment starts; `segments` is the seq
+ * of the last text segment inside it) and the stream's explicit lifecycle state. The
+ * reader replaces what it holds with this (after checking that what it holds is a prefix
+ * of it) and goes on from `next`; it never appends later segments behind a hole, and the
+ * server never runs the model again to rebuild history. `tool` lines that were dropped
+ * are not repeated (they are display only).
+ */
+export interface GenerateResync {
+  streamId: string;
+  provider: string;
+  text: string;
+  offset: number;
+  segments: number;
+  state: "running" | "completed" | "cancelled" | "error";
+  /** completed: the answer's length (the `done` event's). */
+  length?: number;
+  /** cancelled */
+  reason?: "stop" | "abandoned";
+  /** error */
+  message?: string;
 }
 
 export interface ErrorBody {

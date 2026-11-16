@@ -279,8 +279,10 @@ describe("POST /api/generate with poll: true", () => {
       if (event.type === "start") void post(`/api/generate/${event.streamId}/cancel`);
     });
     expect(events[events.length - 1]).toEqual({ type: "cancelled", reason: "stop" });
-    // A streamed turn has no polled log.
-    expect((await get("/api/generate/gen_2?after=0")).status).toBe(404);
+    // A streamed turn has the same numbered log: its id can be polled (transportSwitch.test.ts).
+    const again = (await get("/api/generate/gen_2?after=0")).body as GeneratePollResponse;
+    expect(again.ended).toBe(true);
+    expect(again.events).toEqual(events);
   });
 
   it("a polled stream nobody polls is cancelled and its provider aborted; one that is polled is not", async () => {

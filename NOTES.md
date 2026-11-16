@@ -141,6 +141,87 @@ stays). renderer `surface` 21 (+1: marked diagnostics are not shown while stream
 reach `onDiagnostics`; the program's own error is shown in the preview and after the
 finish). Session suite 285.
 
+## 2b. The long-poll transport: one stream id across transports, resync, cancel (architect's rules)
+
+**RESOLVED in demo-server and the demo page** (no browser, no tunnel, no real model; the
+running server was not touched and serves the old build until restarted).
+
+What the code did before, checked first:
+
+- **No mid-generation switch existed.** The page chose its transport at connect time
+  (4 s without `hello`), for the life of the page, before any generate. A streamed turn
+  had no log, so its id could not be polled (404), and a streamed response that broke
+  failed the run.
+- A polled turn's log was unbounded, so a poller could not fall behind it. The code
+  path for "the log cannot answer" existed anyway and was wrong: `events: []` with
+  `next` = head, i.e. the reader would have SKIPPED the lost events silently and gone
+  on appending. Unreachable then; reachable as soon as the log is bounded.
+- Closing a streamed response aborted the turn at once (that was Stop in stream mode).
+
+What it does now:
+
+- **One stream id, one numbered log, both transports** (`startTurn` in `server.ts`).
+  `GET /api/generate/<id>?after=n` answers for a streamed turn's id too: the same events
+  at the same positions. A GET never starts a run; the one model run is the POST's.
+  `send` drops anything after the terminal event (one terminal event per stream).
+- **The log is a ring** (`generateLogEvents`, default 2000). `after` below its floor is
+  answered `{ events: [], next, ended, resync }` with `resync = { streamId, provider,
+  text, offset, segments, state, length? | reason? | message? }`: `text` is the WHOLE
+  answer so far from offset 0 (`offset` = its UTF-16 length, `segments` = the seq of its
+  last segment), `state` is `running` / `completed` (+ `length`) / `cancelled` (+
+  `reason`) / `error` (+ `message`), all read in the same synchronous step as `next`.
+  The model is never run again. **Reading of "full source prefix":** the text is the
+  agent's whole ANSWER (prose and fenced block), because that is what segments and
+  offsets count; the page's fence parser cuts the source out of it as it always does.
+  Dropped `tool` lines are not repeated (display only).
+- The page (`ServerModelStream`): a `resync` must continue what was received (else
+  `SOURCE_CONFLICT`); the rest is taken from the resync's text, the reorder buffer is
+  emptied, the next segment is `segments + 1`; `completed` finishes only at the stated
+  length; `cancelled` / `error` end the run as an error. Nothing is appended behind a hole.
+- **Exactly once across overlapping connections**: segments were already placed by seq
+  and offset. Two things were added for overlap: a segment may arrive before `start`,
+  and a `done` that arrives before the segments in front of it WAITS for them (it used
+  to fail the run). After the run's one terminal state nothing is taken.
+- **Switch without a second run** (`ServerConnection.generate`): a streamed response that
+  ends or breaks before the terminal event is continued by `pollStream(id, position)`
+  on the same id. On the server a closed streamed response is no longer a cancel: the
+  turn goes on for `streamGraceMs` (default 5 s) waiting for a first poll, then is
+  cancelled as `abandoned`.
+- **Stop is explicit**: aborting the page's run posts `POST /api/generate/<id>/cancel`
+  in BOTH transports (stream mode used to just close the response). `cancelled`
+  (`stop` / `abandoned`) is never `done`. What the turn committed before it (a
+  `patch_state`) stays committed at its revision; nothing presents it as rolled back.
+
+Consequences to know: a tab closed in the middle of a streamed generate keeps the model
+running up to 5 s (before: stopped at once), and the one-turn lock is held that long. A
+Stop pressed before the `start` event arrived closes the response and posts the cancel
+as soon as the id is known; if the response is already gone the turn ends by the grace
+time. The page still decides poll-for-the-whole-page only at connect; what was added is
+the resume of ONE broken stream, not a detector for "this streamed generate is being
+held back" (still open from 6c).
+
+Tests (demo-server 76 = 64 + `transportSwitch` 12, real HTTP, scripted provider, a
+provider wrapper that counts runs and aborts): a streamed turn's id polled during and
+after (same events, same positions, 1 run); (i) streamed + poller overlapping with the
+poller ahead and behind, then the whole stream once more: source once, one `done`, 1
+run; (i) two pollers, answers of 5 and 7 events swapped pairwise, alternated and one
+repeated, the `done` answer before the one in front of it: once, one `done`, 1 run;
+the page's connection through a proxy that cuts the streamed response: whole source, 1
+run, 0 aborts, one turn recorded; closed with no poll: `cancelled: abandoned` after the
+grace time; a poll inside the grace time: runs to `done`; (ii) ring of 8, a reader away
+for 20+ events: resync `running`, then the page's own poll loop, final source identical
+to `TODO_SOURCE`; resync `completed` (and a reader holding other text: `SOURCE_CONFLICT`;
+a wrong length completes nothing); resync `cancelled`; (iii) late answers, segments,
+`done` and a `completed` resync after Stop are ignored; a server-cancelled run ends
+once; Stop of a streamed turn through the real connection: `cancelled: stop`, provider
+aborted, and the `patch_state` the turn made before it is still the state at revision 2
+(engine and `GET /api/state`). `poll.test.ts`: one expectation changed (a streamed
+turn's id is now pollable).
+
+Not done: the surface's own "cancelled" state (that is item 5, the library's stream
+handle); a digest of the resync text; durable logs (memory only, as before); the
+browser job has no poll or switch run.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

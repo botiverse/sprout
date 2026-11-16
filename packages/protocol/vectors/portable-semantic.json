@@ -1840,7 +1840,7 @@
   },
   {
    "name": "a gradient reference stays inside its own svg root",
-   "description": "9b: only fill / stroke take url(#id); it must name a linearGradient of the same root exactly; ids are unique in a root; nothing is loaded. Ids and references get the block prefix (t-). Root A: the second gradient's id g is a duplicate (dropped); the rect's fill resolves; a url with a network address is no paint (dropped); stopColor takes neither url() nor none (2 dropped). Root B has no gradient: its rect's fill is dropped. Five PROP_DROPPED.",
+   "description": "9b: only fill / stroke take url(#id); it must name a linearGradient of the same root exactly; ids are unique in a root; nothing is loaded. Ids and references get the block prefix (t-). Root A: the second gradient's id g is a duplicate (dropped); the rect's fill resolves; a url with a network address is no paint (dropped); stopColor takes neither url() nor none (2 dropped). Root B has no gradient: its rect's fill is dropped. Five PROP_DROPPED. DECISIONS-step5 item 9: a fill / stroke whose url(#id) names no gradient of its root, or an id that is used twice in the root, becomes \"none\" (nothing is painted) with a diagnostic; it never falls back to the default colour and never reaches another gradient. Step 2: a gradient with a unique id is still reached.",
    "steps": [
     {
      "frame": {
@@ -1922,6 +1922,7 @@
        "PROP_DROPPED",
        "PROP_DROPPED",
        "PROP_DROPPED",
+       "PROP_DROPPED",
        "PROP_DROPPED"
       ],
       "tree": [
@@ -1972,7 +1973,7 @@
           "g": "p",
           "t": "rect",
           "p": {
-           "fill": "url(#t-g)"
+           "fill": "none"
           },
           "e": {},
           "c": []
@@ -1991,12 +1992,127 @@
           "g": "p",
           "t": "rect",
           "p": {
-           "stroke": "none"
+           "stroke": "none",
+           "fill": "none"
           },
           "e": {},
           "c": []
          }
         ]
+       }
+      ]
+     }
+    },
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/A",
+        "g": "p",
+        "t": "svg",
+        "c": [
+         {
+          "i": "/A/0",
+          "g": "p",
+          "t": "linearGradient",
+          "p": {
+           "id": "g"
+          },
+          "c": [
+           {
+            "i": "/A/0/0",
+            "g": "p",
+            "t": "stop",
+            "p": {
+             "offset": 0,
+             "stopColor": "#ff0000"
+            }
+           }
+          ]
+         },
+         {
+          "i": "/A/1",
+          "g": "p",
+          "t": "rect",
+          "p": {
+           "fill": "url(#g)",
+           "stroke": "url(#missing)"
+          }
+         },
+         {
+          "i": "/A/2",
+          "g": "p",
+          "t": "circle",
+          "p": {
+           "fill": "url(#missing)",
+           "stroke": "url(#g)"
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "PROP_DROPPED",
+       "PROP_DROPPED"
+      ],
+      "tree": [
+       {
+        "i": "/A",
+        "g": "p",
+        "t": "svg",
+        "c": [
+         {
+          "i": "/A/0",
+          "g": "p",
+          "t": "linearGradient",
+          "p": {
+           "id": "t-g"
+          },
+          "c": [
+           {
+            "i": "/A/0/0",
+            "g": "p",
+            "t": "stop",
+            "p": {
+             "offset": 0,
+             "stopColor": "#ff0000ff"
+            },
+            "e": {},
+            "c": []
+           }
+          ],
+          "e": {}
+         },
+         {
+          "i": "/A/1",
+          "g": "p",
+          "t": "rect",
+          "p": {
+           "fill": "url(#t-g)",
+           "stroke": "none"
+          },
+          "e": {},
+          "c": []
+         },
+         {
+          "i": "/A/2",
+          "g": "p",
+          "t": "circle",
+          "p": {
+           "fill": "none",
+           "stroke": "url(#t-g)"
+          },
+          "e": {},
+          "c": []
+         }
+        ],
+        "p": {},
+        "e": {}
        }
       ]
      }

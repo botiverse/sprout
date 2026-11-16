@@ -425,7 +425,7 @@
     },
     {
       "name": "svg: ids, paints and transforms are rewritten",
-      "description": "An id gets the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from the catalog's title element. Under portable/1 the primitives' own schema applies: a string is not a coordinate (cy), fill takes no colour name (RED), url(#grad) names no gradient of this svg, clipPath is not a prop.",
+      "description": "An id gets the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from the catalog's title element. Under portable/1 the primitives' own schema applies: a string is not a coordinate (cy), fill takes no colour name (RED), url(#grad) names no gradient of this svg, so that fill is \"none\" (nothing is painted; not the default colour), clipPath is not a prop.",
       "idPrefix": "b1-",
       "steps": [
         {
@@ -520,7 +520,8 @@
                       "id": "b1-dot",
                       "cx": 5,
                       "r": 3,
-                      "transform": "translate(1 2) rotate(30)"
+                      "transform": "translate(1 2) rotate(30)",
+                      "fill": "none"
                     },
                     "e": {},
                     "c": []

@@ -274,10 +274,13 @@ export function checkSvgRoot(root: VElement): SvgFinding[] {
   // unique-id: the first node with an id keeps it.
   const ids = new Set<string>();
   const gradients = new Set<string>();
+  // An id that two nodes of the root asked for names neither of them for a reference.
+  const ambiguous = new Set<string>();
   for (const node of nodes) {
     const id = node.p.id;
     if (typeof id !== "string") continue;
     if (ids.has(id)) {
+      ambiguous.add(id);
       delete node.p.id;
       findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "id" was dropped: the id is already used in this svg`, nodeId: node.i });
       continue;
@@ -290,9 +293,13 @@ export function checkSvgRoot(root: VElement): SvgFinding[] {
     for (const name of ["fill", "stroke"]) {
       const value = node.p[name];
       if (typeof value !== "string" || !value.startsWith("url(#")) continue;
-      if (gradients.has(value.slice(5, -1))) continue;
-      delete node.p[name];
-      findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "${name}" was dropped: it names no linearGradient of this svg`, nodeId: node.i });
+      const id = value.slice(5, -1);
+      if (gradients.has(id) && !ambiguous.has(id)) continue;
+      // DECISIONS-step5 item 9: nothing is painted. Leaving the prop out would paint the
+      // shape in the default colour (an opaque block nobody asked for), and a reference
+      // that is not exactly one gradient of this root must not reach another one.
+      node.p[name] = "none";
+      findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "${name}" was set to "none": ${ambiguous.has(id) ? "its id is used more than once in this svg" : "it names no linearGradient of this svg"}`, nodeId: node.i });
     }
     if (node.t !== "linearGradient") continue;
     // bounding-box-coordinates

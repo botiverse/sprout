@@ -923,6 +923,8 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     const { a, block } = await uninitialised("answer", 1, false);
     const id = inits()[0]!.id;
     expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    // The contract: an existing state is taken as it is; the new version's own key is a render fallback, never written by opening the page.
+    expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
     await publishSecondVersion(a);
     lose.holdInit = true;
     block.render(a.owner());
@@ -945,6 +947,8 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     // One initialisation id ever; the new version sent none; the change was never sent.
     expect(wire(id)).toEqual(["init:old:lost", "init:old:200"]);
     expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    // The contract: an existing state is taken as it is; the new version's own key is a render fallback, never written by opening the page.
+    expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
     expect(block.data("block-init-refused")).toBeNull();
     // Drawn: the new program on the saved state (not ticked), with its own starting value where the saved state has none.
     expect(block.text()).toContain("Version two.");
@@ -977,6 +981,8 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the change at the server", block.container);
     expect(wire(id)).toEqual(["init:old:lost", "init:old:200", "set:own:200"]);
     expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
+    // The contract: an existing state is taken as it is; the new version's own key is a render fallback, never written by opening the page.
+    expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
     await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
     expect(block.line()).toBeNull();
     expect(block.earlier()).toBeNull();

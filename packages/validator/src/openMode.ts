@@ -22,7 +22,7 @@
  * Ids are prefixed per block, and every reference to one is rewritten the same way.
  */
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
-import { WEB_OPEN_EVENTS } from "@genui/protocol";
+import { RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { EventBinding, OpenPolicy, StyleValue } from "@genui/protocol";
 
 export const NEVER_ELEMENTS: readonly string[] = ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"];
@@ -124,7 +124,7 @@ function openStyle(value: unknown, ctx: OpenContext): OpenStyle | undefined {
   const out: OpenStyle = {};
   let count = 0;
   for (const [property, raw] of Object.entries(value as Record<string, unknown>)) {
-    if (++count > 200 || !/^(?:--)?[A-Za-z][A-Za-z0-9-]{0,60}$/.test(property)) continue;
+    if (++count > 200 || RESERVED_KEYS.includes(property) || !/^(?:--)?[A-Za-z][A-Za-z0-9-]{0,60}$/.test(property)) continue;
     if (typeof raw === "number" && Number.isFinite(raw)) {
       out[property] = raw;
       continue;
@@ -178,7 +178,7 @@ export function openProps(tag: string, raw: Record<string, unknown>, ctx: OpenCo
   for (const name of Object.keys(raw)) {
     const value = raw[name];
     const keep = ((): OpenPropValue | undefined => {
-      if (!ATTRIBUTE.test(name) || policy.neverAttributes.includes(name)) return undefined;
+      if (!ATTRIBUTE.test(name) || RESERVED_KEYS.includes(name) || policy.neverAttributes.includes(name)) return undefined;
       // A handler is never an attribute: the guest sends functions in `e`. What is left
       // under an `on*` name is a string handler.
       if (/^on/i.test(name)) return undefined;

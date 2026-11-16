@@ -90,6 +90,61 @@
       ]
     },
     {
+      "name": "an empty root",
+      "description": "Legal: nothing to show yet. Not rejected, no diagnostic. (Whether a program has a root component is another matter: NO_ROOT_COMPONENT.)",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": []
+          },
+          "expect": {
+            "tree": [],
+            "codes": [],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a root of text only",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              "just ",
+              "text"
+            ]
+          },
+          "expect": {
+            "tree": [
+              "just ",
+              "text"
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "props are checked by the catalog",
       "description": "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
       "steps": [

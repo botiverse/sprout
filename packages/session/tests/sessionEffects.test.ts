@@ -35,6 +35,10 @@ describe("operationsOfWrite: the guest's whole-object write as per-key set opera
     expect(operationsOfWrite(view, '{"done":["a","b"],"title":"list"}')!.operations).toEqual([{ op: "set", key: "done", value: ["a", "b"] }]);
     expect(operationsOfWrite(view, '{"done":["a"],"title":"list","n":null}')!.operations).toEqual([{ op: "set", key: "n", value: null }]);
     expect(operationsOfWrite(view, '{"done":["a"],"title":"list"}')!.operations).toEqual([]);
+    // A key that would name the prototype is not a state key.
+    const hostile = operationsOfWrite(view, '{"done":["a"],"title":"list","__proto__":{"x":1},"constructor":2}')!;
+    expect(hostile.operations).toEqual([]);
+    expect(Object.keys(hostile.whole)).toEqual(["done", "title"]);
     expect(operationsOfWrite(view, "[1]")).toBeNull();
     expect(operationsOfWrite(view, "{")).toBeNull();
     expect(applyOperations(view, [{ op: "set", key: "title", value: "x" }])).toEqual({ done: ["a"], title: "x" });

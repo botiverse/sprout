@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_NODES, NOTICE_TYPE, PROTOCOL } from "@genui/protocol";
 import type { Catalog, VNode } from "@genui/protocol";
-import { NEVER_ELEMENTS, parseTransform, scopeCss, validateFrame } from "../src/index";
+import { CatalogError, NEVER_ELEMENTS, capabilityManifest, codePoints, cutCodePoints, mergeCatalogs, parseFrameText, parseTransform, scopeCss, utf8Bytes, validateFrame } from "../src/index";
 import { PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG } from "../../../test-fixtures/prototypeCatalog";
 
 // The prototype's tests/genuiOpenMode.test.ts on the genui.tree/1 encoding. What changed:
@@ -211,6 +211,54 @@ describe("strict mode (the switch off): only the registry", () => {
     // And the catalog's own open policy does not turn it on: the profile does.
     const portable = validateFrame(frame([node("section", {})]), PROTOTYPE_OPEN_CATALOG, { profile: "portable/1" });
     expect(portable.tree[0]).toMatchObject({ t: NOTICE_TYPE, p: { code: "UNSUPPORTED_CAPABILITY" } });
+  });
+
+  it("names that would name a prototype are never keys, in either profile", () => {
+    const raw = JSON.parse('[{"i":"a","g":"p","t":"div","p":{"__proto__":{"polluted":true},"constructor":"c","style":{"__proto__":{"x":1},"prototype":2,"color":"red"}},"e":{"__proto__":{"h":0,"e":1},"constructor":{"h":0,"e":1}}}]') as unknown;
+    for (const profile of ["portable/1", "web-open/1"] as const) {
+      const div = validateFrame(frame(raw), PROTOTYPE_OPEN_CATALOG, { profile }).tree[0] as El;
+      expect(Object.keys(div.p)).toEqual(["style"]);
+      expect(Object.keys(div.p.style as object)).toEqual(["color"]);
+      expect(Object.keys(div.e)).toEqual([]);
+      expect(Object.getPrototypeOf(div.p)).toBe(Object.prototype);
+      expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+    }
+  });
+
+  it("limits on strings count code points; a frame's bytes are UTF-8 bytes", () => {
+    expect(codePoints("a\u{1F600}b")).toBe(3);
+    expect(cutCodePoints("\u{1F600}\u{1F600}\u{1F600}", 2)).toBe("\u{1F600}\u{1F600}");
+    expect(utf8Bytes("a\u00e9\u4e2d\u{1F600}")).toBe(1 + 2 + 3 + 4);
+    // A string prop of at most 120 characters keeps 120 astral characters whole.
+    const label = "\u{1F600}".repeat(130);
+    const input = strict([node("Input", { label })]).nodes[0] as El;
+    expect(codePoints(input.p.label as string)).toBe(120);
+    // The frame quota is checked on the text, before it is parsed.
+    expect(parseFrameText('{"a":1}').raw).toEqual({ a: 1 });
+    expect(parseFrameText("\u4e2d".repeat(10), 29).diagnostic).toMatchObject({ code: "LIMIT_EXCEEDED" });
+    expect(parseFrameText('"' + "\u4e2d".repeat(9) + '"', 29).diagnostic).toBeNull();
+    expect(parseFrameText("{nope").diagnostic).toMatchObject({ code: "INVALID_FRAME" });
+  });
+
+  it("diagnostics say where they come from, and the frame's own ones are only claims", () => {
+    const result = validateFrame({ ...frame([node("Nope", {})]), diagnostics: [{ code: "DUPLICATE_KEY", phase: "render", message: "x" }, { code: "MADE_UP", phase: "render", message: "y" }, { code: "PROP_DROPPED", phase: "render", message: "z", origin: "host" }] }, PROTOTYPE_CATALOG);
+    expect(result.diagnostics.map((d) => [d.code, d.origin])).toEqual([["DUPLICATE_KEY", "guest"], ["PROP_DROPPED", "guest"], ["UNKNOWN_COMPONENT", "host"]]);
+    expect(result.stats).toMatchObject({ guestDiagnostics: 2, hostDiagnostics: 1, diagnosticsOmitted: 0 });
+  });
+
+  it("catalogs: an identity, no name twice, no reserved name; the manifest is made from the catalog", () => {
+    const a: Catalog = { id: "a", version: "1", components: { Button: { props: {}, events: ["click"] } } };
+    const b: Catalog = { id: "b", version: "1", components: { Chart: { props: {} } } };
+    const merged = mergeCatalogs({ id: "app", version: "3" }, a, b);
+    expect(merged).toMatchObject({ id: "app", version: "3" });
+    expect(Object.keys(merged.components)).toEqual(["Button", "Chart"]);
+    expect(() => mergeCatalogs({ id: "app", version: "3" }, a, { components: { Button: { props: {} } } })).toThrow(CatalogError);
+    expect(() => mergeCatalogs({ id: "app", version: "3" }, { components: { $notice: { props: {} } } })).toThrow(/reserved/);
+    expect(validateFrame(frame([node("Button", {})]), merged).envelope).toMatchObject({ catalogId: "app", catalogVersion: "3", profile: "portable/1" });
+    const manifest = capabilityManifest(merged, "portable/1");
+    expect(manifest).toMatchObject({ protocol: PROTOCOL, catalogId: "app", catalogVersion: "3", profile: "portable/1", primitivesVersion: "portable-primitives/1", openEvents: null });
+    expect(Object.keys(manifest.primitives)).toContain("div");
+    expect(capabilityManifest(merged, "web-open/1")).toMatchObject({ primitivesVersion: null, primitives: {} });
   });
 
   it("web-open/1: an event is one of the policy's list, not anything that looks like one", () => {

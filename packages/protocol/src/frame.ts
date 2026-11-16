@@ -40,7 +40,9 @@ export const KIND_NAMES = { c: "component", p: "primitive", h: "html" } as const
  *  every platform has implemented each of them. */
 export const PRIMITIVE_TAGS: readonly string[] = ["div", "span", "svg", "path", "circle", "rect", "g", "text", "linearGradient", "stop"];
 
-/** Types the host makes itself, never the guest: a notice in place of what cannot be drawn. */
+/** Types the host makes itself, never the guest: a notice in place of what cannot be drawn.
+ *  Every type that starts with "$" is reserved: a guest node with one is INVALID_NODE, and
+ *  a catalog cannot register one. */
 export const NOTICE_TYPE = "$notice";
 
 /** Only bounded JSON crosses: no functions, elements, DOM / native references or host handles. */
@@ -94,6 +96,10 @@ export interface HostEnvelope {
   surfaceId: string;
   sourceRevision: number;
   stateRevision: number;
+  /** The identity of the catalog and the profile the frame was validated under (fixed for the surface). */
+  catalogId?: string;
+  catalogVersion?: string;
+  profile?: string;
 }
 /** The complete frame of the design: the guest's fields and the host's. */
 export interface Frame extends GuestFrame, HostEnvelope {}

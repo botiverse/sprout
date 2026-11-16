@@ -19,6 +19,8 @@ export interface PartStats {
 }
 
 export interface TreePart {
+  /** Items the part stands for (nodes and texts), for the frame's item quota. */
+  items: number;
   /** What the node became: itself, a notice, or nothing. */
   nodes: VNode[];
   /** The id of every node the part holds, itself included (checked against each frame that refers to it). */

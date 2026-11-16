@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { COUNTER_SOURCE, POLL_SOURCE } from "../../../test-fixtures/genuiExamples";
 import type { Prepared } from "../src/index";
-import { allText, click, codes, feed, prepareCounting, shape, surfaceOf } from "./helpers";
+import { PROTOTYPE_CATALOG, allText, click, codes, feed, prepareCounting, shape, surfaceOf } from "./helpers";
 import type { Counters } from "./helpers";
 
 let prepared: Prepared;
@@ -91,6 +91,36 @@ describe("appendSource: offsets", () => {
     surface.appendSource({ revision: 1, offset: 0, text: HELLO.slice(0, 40) });
     expect(codes(surface.appendSource({ revision: 1, offset: 40, text: HELLO.slice(40) }))).toEqual(["LIMIT_EXCEEDED"]);
     surface.dispose();
+  });
+});
+
+describe("the frame boundary", () => {
+  it("a frame over the byte quota is refused before it is parsed; the committed frame stays", () => {
+    const surface = surfaceOf(prepared, { limits: { maxFrameBytes: 600 } });
+    const source = `export default function A() {\n  const [n, setN] = useState(1);\n  return <Stack><Button onClick={() => setN(n * 40)}>grow</Button>{Array.from({ length: n }, (_, i) => <Text key={i}>row {i}</Text>)}</Stack>;\n}\n`;
+    expect(surface.setSource({ revision: 1, source, finished: true }).status).toBe("ready");
+    const small = surface.current()!;
+    const big = click(surface, "grow");
+    expect(big.changed).toBe(false);
+    expect(big.diagnostics).toMatchObject([{ code: "LIMIT_EXCEEDED", phase: "validate", origin: "host" }]);
+    expect(surface.current()).toBe(small);
+    // The guest's handler table is not the committed tree's any more: its events are refused.
+    expect(codes(click(surface, "grow"))).toEqual(["STALE_EVENT"]);
+    surface.dispose();
+  });
+
+  it("the envelope names the catalog and the profile the surface was created with", () => {
+    const surface = surfaceOf(prepared, { catalog: { ...PROTOTYPE_CATALOG, id: "proto", version: "64956a" }, profile: "web-open/1", surfaceGeneration: 2 });
+    const frame = surface.setSource({ revision: 1, source: `export default function A() {\n  return <section className="x"><Text>t</Text></section>;\n}\n`, finished: true }).frame!;
+    expect(frame.envelope).toEqual({ protocol: "genui.tree/1", surfaceId: "s1", surfaceGeneration: 2, catalogId: "proto", catalogVersion: "64956a", profile: "web-open/1", sourceRevision: 1, stateRevision: 0, runtimeEpoch: 1, frameRevision: 1 });
+    expect(frame.tree[0]).toMatchObject({ g: "h", t: "section", p: { className: "x" } });
+    surface.dispose();
+    // The same source on a portable surface: section is not a portable primitive.
+    const portable = surfaceOf(prepared);
+    const refused = portable.setSource({ revision: 1, source: `export default function A() {\n  return <section className="x"><Text>t</Text></section>;\n}\n`, finished: true });
+    expect(refused.frame!.envelope.profile).toBe("portable/1");
+    expect(codes(refused)).toEqual(["UNSUPPORTED_CAPABILITY"]);
+    portable.dispose();
   });
 });
 

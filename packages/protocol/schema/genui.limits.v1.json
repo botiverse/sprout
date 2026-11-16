@@ -3,6 +3,8 @@
   "protocol": "genui.tree/1",
   "limits": {
     "MAX_NODES": 5000,
+    "MAX_ITEMS": 5000,
+    "MAX_FRAME_BYTES": 1048576,
     "MAX_DEPTH": 40,
     "GUEST_MAX_NODES": 20000,
     "GUEST_MAX_DEPTH": 120,

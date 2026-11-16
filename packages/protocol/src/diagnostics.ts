@@ -69,4 +69,8 @@ export interface Diagnostic {
   line?: number;
   /** `i` of the node it is about, when there is one. */
   nodeId?: string;
+  /** Set by the host on what it hands on: "guest" for a diagnostic the guest put in its
+   *  frame (a claim of untrusted code: nothing is concluded from it), "host" for what the
+   *  validator or the session found. A frame from the guest must not carry it. */
+  origin?: "guest" | "host";
 }

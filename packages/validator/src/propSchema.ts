@@ -11,6 +11,7 @@
  */
 import type { ComponentSpec, PropSchema } from "@genui/protocol";
 import { parseTransform } from "./motion";
+import { codePoints, cutCodePoints } from "./text";
 
 /** A validated prop of a catalog component (an open-mode `style` is the one object, see openMode.ts). */
 export type CheckedProp = string | number | boolean;
@@ -95,7 +96,7 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
       return typeof v === "string" && schema.values.includes(v) ? v : undefined;
     case "string":
       if (typeof v === "number") return String(v);
-      return typeof v === "string" ? v.slice(0, schema.max) : undefined;
+      return typeof v === "string" ? cutCodePoints(v, schema.max) : undefined;
     case "number":
       return typeof v === "number" && Number.isFinite(v) ? Math.min(schema.max, Math.max(schema.min, v)) : undefined;
     case "boolean":
@@ -109,7 +110,7 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
       return checkPaint(v, ctx);
     case "pattern": {
       const text = typeof v === "number" && Number.isFinite(v) ? String(v) : v;
-      return typeof text === "string" && text.length <= schema.max && compiled(schema.chars)?.test(text) ? text : undefined;
+      return typeof text === "string" && (text.length <= schema.max || codePoints(text) <= schema.max) && compiled(schema.chars)?.test(text) ? text : undefined;
     }
     case "transform": {
       const parsed = parseTransform(v);

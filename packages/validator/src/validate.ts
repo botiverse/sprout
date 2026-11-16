@@ -11,7 +11,7 @@
  * the catalog is an argument instead of the web registry.
  */
 import {
-  DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
+  DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_FRAME_BYTES, MAX_ITEMS, RESERVED_KEYS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
   MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
 } from "@genui/protocol";
 import type { Catalog, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
@@ -20,6 +20,7 @@ import type { OpenContext } from "./openMode";
 import { checkProp } from "./propSchema";
 import type { CheckContext } from "./propSchema";
 import { scopeCss } from "./scopeCss";
+import { codePoints, cutCodePoints, utf8Bytes } from "./text";
 import { MissingPartError } from "./treeRefs";
 import type { PartStats, TreeRefs } from "./treeRefs";
 
@@ -42,6 +43,10 @@ export interface ValidateOptions {
 export interface TreeStats extends PartStats {
   /** Diagnostics over MAX_DIAGNOSTICS: counted, not listed. */
   diagnosticsOmitted: number;
+  /** Of the diagnostics listed: how many the guest sent in its frame (claims of untrusted
+   *  code) and how many this validator made (facts the host found). */
+  guestDiagnostics: number;
+  hostDiagnostics: number;
 }
 
 /** The envelope fields of a frame that was read. */
@@ -73,25 +78,27 @@ class Rejection {
   constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string, readonly needsFullSnapshot = false) {}
 }
 
-/** Unicode code points of a string (limits on strings count these, not UTF-16 units). */
-export function codePoints(text: string): number {
-  let n = text.length;
-  for (let i = 0; i < text.length; i++) {
-    const unit = text.charCodeAt(i);
-    if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        n--;
-        i++;
-      }
-    }
-  }
-  return n;
-}
-
 const isCount = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const record = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
-const cut = (text: string) => text.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+const cut = (text: string) => cutCodePoints(text, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+/**
+ * The JSON text of a frame, parsed inside the frame quota: more than `maxBytes` UTF-8
+ * bytes (default MAX_FRAME_BYTES) or text that is not JSON gives null and a diagnostic
+ * instead of a value. This is where a frame crosses into the host.
+ */
+export function parseFrameText(text: string, maxBytes: number = MAX_FRAME_BYTES): { raw: unknown; diagnostic: null } | { raw: null; diagnostic: Diagnostic } {
+  // A text of n UTF-16 units has between n and 3n UTF-8 bytes: count only when it matters.
+  if (text.length > maxBytes || (text.length * 3 > maxBytes && utf8Bytes(text) > maxBytes)) {
+    return { raw: null, diagnostic: { code: "LIMIT_EXCEEDED", phase: "validate", message: `The frame is larger than ${maxBytes} bytes`, origin: "host" } };
+  }
+  try {
+    return { raw: JSON.parse(text) as unknown, diagnostic: null };
+  } catch {
+    return { raw: null, diagnostic: { code: "INVALID_FRAME", phase: "validate", message: "The frame is not JSON", origin: "host" } };
+  }
+}
 
 const titleOf = (children: VNode[]): string | undefined => {
   const title = children.find((c) => typeof c !== "string" && c.t === "title");
@@ -110,16 +117,19 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   const profile: Profile = options.profile ?? (catalog.open ? "web-open/1" : "portable/1");
   const open = profile === "web-open/1" ? (catalog.open ?? WEB_OPEN_POLICY) : undefined;
   const components = catalog.components;
-  const stats: TreeStats = { nodes: 0, droppedProps: 0, droppedEvents: 0, unknownComponents: 0, diagnosticsOmitted: 0 };
+  const stats: TreeStats = { nodes: 0, droppedProps: 0, droppedEvents: 0, unknownComponents: 0, diagnosticsOmitted: 0, guestDiagnostics: 0, hostDiagnostics: 0 };
   const diagnostics: Diagnostic[] = [];
   /** `always`: a diagnostic about the whole tree takes the place of the last one when the list is full. */
   const report = (code: DiagnosticCode, message: string, nodeId?: string, always = false): void => {
     if (diagnostics.length >= MAX_DIAGNOSTICS) {
       stats.diagnosticsOmitted++;
       if (!always) return;
-      diagnostics.pop();
+      // A diagnostic about the frame as a whole (structure, quota) takes the place of the last one.
+      if (diagnostics.pop()!.origin === "guest") stats.guestDiagnostics--;
+      else stats.hostDiagnostics--;
     }
-    diagnostics.push(nodeId === undefined ? { code, phase: "validate", message: cut(message) } : { code, phase: "validate", message: cut(message), nodeId });
+    stats.hostDiagnostics++;
+    diagnostics.push(nodeId === undefined ? { code, phase: "validate", message: cut(message), origin: "host" } : { code, phase: "validate", message: cut(message), nodeId, origin: "host" });
   };
   const refused = (code: DiagnosticCode, message: string): ValidatedFrame => {
     report(code, message, undefined, true);
@@ -129,7 +139,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   // ---- the envelope ---------------------------------------------------------------
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return refused("INVALID_FRAME", "A frame is an object");
   const frame = raw as Record<string, unknown>;
-  if (frame.protocol !== PROTOCOL) return refused("UNSUPPORTED_PROTOCOL", `This validator reads ${PROTOCOL}, the frame is ${typeof frame.protocol === "string" ? frame.protocol.slice(0, MAX_NAME_CHARS) : "without a protocol"}`);
+  if (frame.protocol !== PROTOCOL) return refused("UNSUPPORTED_PROTOCOL", `This validator reads ${PROTOCOL}, the frame is ${typeof frame.protocol === "string" ? cutCodePoints(frame.protocol, MAX_NAME_CHARS) : "without a protocol"}`);
   if (!isCount(frame.runtimeEpoch) || !isCount(frame.frameRevision, 1)) return refused("INVALID_FRAME", "runtimeEpoch and frameRevision must be integers");
   if (!Array.isArray(frame.root)) return refused("INVALID_FRAME", "root must be an array");
   let reference: { epoch: number; baseFrameRevision: number } | null = null;
@@ -140,6 +150,9 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     reference = { epoch, baseFrameRevision };
   }
   const envelope: FrameEnvelope = { protocol: PROTOCOL, runtimeEpoch: frame.runtimeEpoch, frameRevision: frame.frameRevision };
+  if (catalog.id !== undefined) envelope.catalogId = catalog.id;
+  if (catalog.version !== undefined) envelope.catalogVersion = catalog.version;
+  envelope.profile = profile;
   const surfaceId = options.envelope?.surfaceId ?? frame.surfaceId;
   const sourceRevision = options.envelope?.sourceRevision ?? frame.sourceRevision;
   const stateRevision = options.envelope?.stateRevision ?? frame.stateRevision;
@@ -157,7 +170,8 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         stats.diagnosticsOmitted++;
         continue;
       }
-      const copy: Diagnostic = { code: d.code as DiagnosticCode, phase: d.phase as Diagnostic["phase"], message: cut(d.message) };
+      const copy: Diagnostic = { code: d.code as DiagnosticCode, phase: d.phase as Diagnostic["phase"], message: cut(d.message), origin: "guest" };
+      stats.guestDiagnostics++;
       if (isCount(d.line, 1)) copy.line = d.line;
       if (typeof d.nodeId === "string" && d.nodeId.length <= MAX_NODE_ID_CHARS) copy.nodeId = d.nodeId;
       diagnostics.push(copy);
@@ -182,14 +196,16 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
 
   /** A notice in place of what cannot be drawn: kind "c", type NOTICE_TYPE, the text fallback as its child. */
   const notice = (id: string, code: DiagnosticCode, text: string, detail: Record<string, PropValue>): VElement => ({ i: id, g: "c", t: NOTICE_TYPE, p: { code, ...detail }, e: {}, c: [text] });
+  // Every item counts: nodes, text items, and what a reference stands for.
+  let items = 0;
   const tooMany = (): void => {
-    report("TREE_TOO_LARGE", `The tree has more than ${MAX_NODES} nodes`, undefined, true);
-    over = notice("notice", "TREE_TOO_LARGE", `The UI has too many elements (the limit is ${MAX_NODES}).`, { limit: MAX_NODES });
+    report("TREE_TOO_LARGE", `The tree has more than ${MAX_ITEMS} items (nodes and texts)`, undefined, true);
+    over = notice("notice", "TREE_TOO_LARGE", `The UI has too many elements (the limit is ${MAX_ITEMS}).`, { limit: MAX_ITEMS });
   };
   /** A name that cannot be drawn here. No notice inside a drawing: an HTML element there would not be drawn at all. */
   const refuse = (name: string, registered: boolean, key: string, inSvg: boolean, out: VNode[]): void => {
     stats.unknownComponents++;
-    const shown = name.slice(0, MAX_NAME_CHARS);
+    const shown = cutCodePoints(name, MAX_NAME_CHARS);
     // A lower-case tag, or a registered name in a place it cannot be (an SVG element outside
     // <svg>, a component inside one), is something this host does not draw; any other
     // name is a component nobody registered.
@@ -207,12 +223,12 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     }
     const style: StyleValue = {};
     for (const property of Object.keys(raw)) {
-      const schema = Object.hasOwn(properties, property) ? properties[property] : undefined;
+      const schema = !RESERVED_KEYS.includes(property) && Object.hasOwn(properties, property) ? properties[property] : undefined;
       const v = schema && schema.kind !== "style" ? checkProp(schema, (raw as Record<string, unknown>)[property], context) : undefined;
       if (typeof v === "string" || typeof v === "number") style[property] = v;
       else {
         stats.droppedProps++;
-        report("PROP_DROPPED", `<${name}>: style property "${property.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+        report("PROP_DROPPED", `<${name}>: style property "${cutCodePoints(property, MAX_NAME_CHARS)}" was dropped`, key);
       }
     }
     return style;
@@ -230,7 +246,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         return;
       }
       stats.droppedProps += allowed.dropped.length;
-      for (const prop of allowed.dropped) report("PROP_DROPPED", `<${name}>: attribute "${prop.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+      for (const prop of allowed.dropped) report("PROP_DROPPED", `<${name}>: attribute "${cutCodePoints(prop, MAX_NAME_CHARS)}" was dropped`, key);
       if (name === "style") {
         // Scoped to the block: selectors under its scope class, keyframes renamed.
         const text = Array.isArray(node.c) ? node.c.filter((c) => typeof c === "string").join("") : "";
@@ -241,11 +257,11 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       }
       const events: Record<string, EventBinding> = {};
       for (const event of Object.keys(rawEvents)) {
-        const binding = isOpenEvent(event, open) ? checkBinding(rawEvents[event]) : undefined;
+        const binding = !RESERVED_KEYS.includes(event) && isOpenEvent(event, open) ? checkBinding(rawEvents[event]) : undefined;
         if (binding) events[event] = binding;
         else {
           stats.droppedEvents++;
-          report("EVENT_DROPPED", `<${name}>: event "${event.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+          report("EVENT_DROPPED", `<${name}>: event "${cutCodePoints(event, MAX_NAME_CHARS)}" was dropped`, key);
         }
       }
       out.push({ i: key, g: "h", t: name, p: allowed.props, e: events, c: walk(node.c, depth + 1, name === "foreignObject" ? false : inSvg || name === "svg") });
@@ -261,7 +277,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     }
     const p: Record<string, PropValue> = {};
     for (const prop of Object.keys(rawProps)) {
-      const schema = Object.hasOwn(entry.props, prop) ? entry.props[prop] : undefined;
+      const schema = !RESERVED_KEYS.includes(prop) && Object.hasOwn(entry.props, prop) ? entry.props[prop] : undefined;
       if (schema?.kind === "style") {
         const style = checkStyle(schema.properties, rawProps[prop], name, key);
         if (style) p[prop] = style;
@@ -270,16 +286,16 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       const v = schema ? checkProp(schema, rawProps[prop], context) : undefined;
       if (v === undefined) {
         stats.droppedProps++;
-        report("PROP_DROPPED", `<${name}>: prop "${prop.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+        report("PROP_DROPPED", `<${name}>: prop "${cutCodePoints(prop, MAX_NAME_CHARS)}" was dropped`, key);
       } else p[prop] = v;
     }
     const events: Record<string, EventBinding> = {};
     for (const event of Object.keys(rawEvents)) {
-      const binding = entry.events?.includes(event) ? checkBinding(rawEvents[event]) : undefined;
+      const binding = !RESERVED_KEYS.includes(event) && entry.events?.includes(event) ? checkBinding(rawEvents[event]) : undefined;
       if (binding) events[event] = binding;
       else {
         stats.droppedEvents++;
-        report("EVENT_DROPPED", `<${name}>: event "${event.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+        report("EVENT_DROPPED", `<${name}>: event "${cutCodePoints(event, MAX_NAME_CHARS)}" was dropped`, key);
       }
     }
     const children = entry.children === false ? [] : walk(node.c, depth + 1, inSvg || entry.svg === "root");
@@ -296,7 +312,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   const seen = new Set<string>();
   const seenOrder: string[] = [];
   const claim = (id: string): void => {
-    if (seen.has(id)) throw new Rejection("INVALID_FRAME", "Two nodes of the frame have the same id", id.slice(0, MAX_NAME_CHARS));
+    if (seen.has(id)) throw new Rejection("INVALID_FRAME", "Two nodes of the frame have the same id", id);
     seen.add(id);
     seenOrder.push(id);
   };
@@ -313,6 +329,10 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     for (let i = 0; i < list.length && !over; i++) {
       const n = list[i] as unknown;
       if (typeof n === "string") {
+        if (++items > MAX_ITEMS) {
+          tooMany();
+          break;
+        }
         out.push(n);
         continue;
       }
@@ -329,7 +349,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         stats.droppedProps += part.stats.droppedProps;
         stats.droppedEvents += part.stats.droppedEvents;
         stats.unknownComponents += part.stats.unknownComponents;
-        if (stats.nodes > MAX_NODES) {
+        if ((items += part.items) > MAX_ITEMS) {
           tooMany();
           break;
         }
@@ -338,8 +358,9 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         for (const kept of part.nodes) out.push(kept);
         continue;
       }
-      const before = refs && typeof node.d === "number" ? { nodes: stats.nodes, droppedProps: stats.droppedProps, droppedEvents: stats.droppedEvents, unknownComponents: stats.unknownComponents, out: out.length, ids: seenOrder.length } : null;
-      if (++stats.nodes > MAX_NODES) {
+      const before = refs && typeof node.d === "number" ? { items, nodes: stats.nodes, droppedProps: stats.droppedProps, droppedEvents: stats.droppedEvents, unknownComponents: stats.unknownComponents, out: out.length, ids: seenOrder.length } : null;
+      stats.nodes++;
+      if (++items > MAX_ITEMS) {
         tooMany();
         break;
       }
@@ -347,15 +368,24 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       const key = node.i;
       if (key.length > MAX_NODE_ID_CHARS && codePoints(key) > MAX_NODE_ID_CHARS) throw new Rejection("LIMIT_EXCEEDED", `A node id is longer than ${MAX_NODE_ID_CHARS} characters`);
       claim(key);
-      if (typeof node.t !== "string" || node.t === "") {
+      // p, e and c may be left out (they are then {}, {} and []); anything else in their
+      // place, null included, is not a node. A type that starts with "$" is the host's.
+      const shapeProblem =
+        typeof node.t !== "string" || node.t === "" ? "A node without a type"
+        : node.t.charCodeAt(0) === 36 ? `The type ${cutCodePoints(node.t, MAX_NAME_CHARS)} is reserved`
+        : (node.p !== undefined && !isRecord(node.p)) || (node.e !== undefined && !isRecord(node.e)) ? "p and e must be objects when they are present"
+        : node.c !== undefined && !Array.isArray(node.c) ? "c must be an array when it is present"
+        : null;
+      if (shapeProblem !== null) {
         stats.unknownComponents++;
-        report("INVALID_NODE", "A node without a type", key);
+        report("INVALID_NODE", shapeProblem, key);
         if (!inSvg) out.push(notice(key, "INVALID_NODE", "Invalid node", {}));
-      } else place(node, node.t, key, depth, inSvg, out);
+      } else place(node, node.t as string, key, depth, inSvg, out);
       if (before && refs && !over) {
         const defined = refs.define(node.d as number, {
           nodes: out.slice(before.out),
           ids: seenOrder.slice(before.ids),
+          items: items - before.items,
           inSvg,
           depth,
           stats: { nodes: stats.nodes - before.nodes, droppedProps: stats.droppedProps - before.droppedProps, droppedEvents: stats.droppedEvents - before.droppedEvents, unknownComponents: stats.unknownComponents - before.unknownComponents },

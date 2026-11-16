@@ -18,7 +18,7 @@ import type { JsonValue, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
 import type { SandboxBlock } from "@genui/runtime";
-import { TreeRefs, boundHandlerArguments, isSafeUrl, shareTree, validateFrame } from "@genui/validator";
+import { TreeRefs, boundHandlerArguments, isSafeUrl, parseFrameText, shareTree, validateFrame } from "@genui/validator";
 import type { ValidatedFrame } from "@genui/validator";
 import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
@@ -38,6 +38,7 @@ export const DEFAULT_LIMITS = {
   maxPendingOperations: 32,
   maxPendingRequests: 32,
   maxCatchUpMs: 1000,
+  maxFrameBytes: 1048576,
 } as const;
 
 /** The streaming compiler of the current revision and what it has handed the guest so far. */
@@ -257,25 +258,33 @@ export class SurfaceImpl implements Surface {
    * or the surface cannot use references, they are turned off and a whole tree is read.
    * At most two extra renders, and no exception for anything the frame holds.
    */
-  private read(raw: unknown): ValidatedFrame {
+  private read(text: string): ValidatedFrame {
     const options = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
     const catalog = this.options.catalog;
+    // The frame crosses into the host here: inside the byte quota, then parsed, then validated.
+    const validate = (json: string, refs?: TreeRefs): ValidatedFrame => {
+      const parsed = parseFrameText(json, this.limits.maxFrameBytes);
+      if (parsed.diagnostic) {
+        return { tree: [], diagnostics: [parsed.diagnostic], stats: { nodes: 0, droppedProps: 0, droppedEvents: 0, unknownComponents: 0, diagnosticsOmitted: 0, guestDiagnostics: 0, hostDiagnostics: 1 }, envelope: null, rejected: true };
+      }
+      return validateFrame(parsed.raw, catalog, refs ? { ...options, refs } : options);
+    };
     const refs = this.refs;
-    if (!refs) return validateFrame(raw, catalog, options);
-    let valid = validateFrame(raw, catalog, { ...options, refs });
-    if (valid.needsFullSnapshot) valid = validateFrame(JSON.parse(this.guest().render(true)), catalog, { ...options, refs });
+    if (!refs) return validate(text);
+    let valid = validate(text, refs);
+    if (valid.needsFullSnapshot) valid = validate(this.guest().render(true), refs);
     if (!valid.needsFullSnapshot && !refs.unsafe) return valid;
     this.wholeTreesOnly = true;
     this.refs = null;
     this.guest().setReferences(false);
-    return validateFrame(JSON.parse(this.guest().render()), catalog, options);
+    return validate(this.guest().render());
   }
 
-  /** The guest rendered `raw`: make it the surface's frame. False: it was not kept. */
-  private show(raw: unknown, phase: SessionDiagnosticPhase, preview: boolean): boolean {
+  /** The guest rendered a frame (its JSON text): make it the surface's frame. False: it was not kept. */
+  private show(text: string, phase: SessionDiagnosticPhase, preview: boolean): boolean {
     let valid: ValidatedFrame;
     try {
-      valid = this.read(raw);
+      valid = this.read(text);
     } catch (e) {
       this.fail(e, phase);
       // A render happened whose tree is not shown: the ids on screen are not the guest's any more.
@@ -302,10 +311,13 @@ export class SurfaceImpl implements Surface {
       surfaceId: this.options.surfaceId,
       sourceRevision: this.programRevision,
       stateRevision: this.shared.revision,
+      profile: this.options.profile ?? "portable/1",
       runtimeEpoch: valid.envelope.runtimeEpoch,
       frameRevision: valid.envelope.frameRevision,
     };
     if (this.options.surfaceGeneration !== undefined) envelope.surfaceGeneration = this.options.surfaceGeneration;
+    if (valid.envelope.catalogId !== undefined) envelope.catalogId = valid.envelope.catalogId;
+    if (valid.envelope.catalogVersion !== undefined) envelope.catalogVersion = valid.envelope.catalogVersion;
     this.frame = { envelope, tree, stats: valid.stats };
     this.bindings = null;
     this.tableIsCurrent = true;
@@ -589,7 +601,7 @@ export class SurfaceImpl implements Surface {
       this.fail(e, "render");
     }
     json = this.settle("render", json);
-    if (json) this.show(JSON.parse(json), "render", true);
+    if (json) this.show(json, "render", true);
   }
 
   /** The complete source: strict compile, reuse or reload, render (the prototype's runSource, not streaming). */
@@ -673,7 +685,7 @@ export class SurfaceImpl implements Surface {
       this.fail(e, "load");
     }
     json = this.settle("render", json);
-    const ok = json !== "" && this.show(JSON.parse(json), "render", false);
+    const ok = json !== "" && this.show(json, "render", false);
     if (!ok && !last) this.cur!.diagnostics.length = before;
     return ok;
   }
@@ -726,7 +738,7 @@ export class SurfaceImpl implements Surface {
       this.fail(e, "event");
     }
     json = this.settle("event", json);
-    if (json) this.show(JSON.parse(json), "event", false);
+    if (json) this.show(json, "event", false);
     return this.close(call);
   }
 
@@ -734,7 +746,7 @@ export class SurfaceImpl implements Surface {
 
   private rerenderFromState(): void {
     const json = this.settle("render", this.putShared());
-    if (json) this.show(JSON.parse(json), "state", false);
+    if (json) this.show(json, "state", false);
     else if (this.frame) {
       // The tree did not change, the revision it stands on may have.
       this.frame.envelope.stateRevision = this.shared.revision;
@@ -745,7 +757,9 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const shared = this.shared;
-    if (receipt.type === "snapshot") {
+    if (receipt.type !== "denied" && !(Number.isSafeInteger(receipt.revision) && receipt.revision >= 0 && receipt.state !== null && typeof receipt.state === "object" && !Array.isArray(receipt.state))) {
+      this.report("STALE_RECEIPT", "state", "a receipt needs a revision that is an integer in 0..MAX_SAFE_INTEGER and a state object");
+    } else if (receipt.type === "snapshot") {
       if (receipt.revision < shared.revision) this.report("STALE_RECEIPT", "state", `state revision ${receipt.revision} is older than ${shared.revision}`);
       else if (receipt.revision > shared.revision) {
         shared.revision = receipt.revision;
@@ -775,8 +789,8 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     if (!this.pendingRequests.delete(receipt.requestId)) {
       this.report("STALE_RECEIPT", "action", `request ${receipt.requestId} is not waiting`);
-    } else if (receipt.state && receipt.committedStateRevision !== undefined && receipt.committedStateRevision > this.shared.revision) {
-      this.shared.revision = receipt.committedStateRevision;
+    } else if (receipt.state && typeof receipt.state === "object" && !Array.isArray(receipt.state) && Number.isSafeInteger(receipt.committedStateRevision) && receipt.committedStateRevision! > this.shared.revision) {
+      this.shared.revision = receipt.committedStateRevision!;
       this.shared.confirmed = receipt.state;
       this.rerenderFromState();
     }
@@ -867,15 +881,19 @@ export class SurfaceImpl implements Surface {
     let result: { t: unknown; r?: unknown; n?: unknown } | null = null;
     let interrupted = false;
     try {
-      result = JSON.parse(this.block.tick(now - this.clockOffset)) as { t: unknown };
+      const text = this.block.tick(now - this.clockOffset);
+      // The tick's answer holds the frame: the same quota, before it is parsed.
+      const parsed = parseFrameText(text, this.limits.maxFrameBytes + 256);
+      if (parsed.diagnostic) this.cur!.diagnostics.push(parsed.diagnostic);
+      else result = parsed.raw as { t: unknown };
     } catch (e) {
       interrupted = this.fail(e, "timer");
     }
     const t1 = host.now();
     this.budget.record(t1, t1 - t0, interrupted);
     const again = this.settle("timer", "");
-    const raw = again ? JSON.parse(again) : result?.t;
-    if (raw) this.show(raw, "timer", false);
+    const frameText = again || (result?.t ? JSON.stringify(result.t) : "");
+    if (frameText) this.show(frameText, "timer", false);
     if (result && !again) {
       // The schedule after the tick came with it.
       this.sched = { r: result.r === true, n: typeof result.n === "number" ? result.n : null };

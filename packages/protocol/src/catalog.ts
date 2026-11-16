@@ -60,6 +60,10 @@ export interface OpenPolicy {
 }
 
 export interface Catalog {
+  /** The catalog's identity. The full identity of a node type `t` is (id, version, t),
+   *  fixed for a surface's life; bare names are unique within one catalog. */
+  id?: string;
+  version?: string;
   components: Record<string, ComponentSpec>;
   /** The policy of the "web-open/1" profile for lower-case tags. Which profile a surface
    *  has is the host's choice at its creation (ValidateOptions.profile), not this field's. */

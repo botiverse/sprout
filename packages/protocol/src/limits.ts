@@ -1,5 +1,9 @@
 /**
- * Limits of the protocol, as named constants. The numbers are the prototype's
+ * Limits of the protocol, as named constants. A limit on a string counts Unicode code
+ * points (not UTF-16 units, not bytes); a limit in bytes counts UTF-8 bytes. Numbers that
+ * are identities (revisions, epochs, part ids) are exact integers in
+ * 0..Number.MAX_SAFE_INTEGER; NaN, Infinity and fractions are refused, never rounded.
+ * The numbers are the prototype's
  * (slock 64956a559d) unless a comment says otherwise. `schema/genui.limits.v1.json` holds
  * the same numbers for implementations in other languages; tests/protocol.test.ts keeps
  * the two equal.
@@ -7,6 +11,11 @@
 
 /** Host side: nodes of one frame (text nodes are not counted). Over it the tree is one notice. */
 export const MAX_NODES = 5000;
+/** Host side: items of one frame: nodes AND text items, references expanded. Over it the
+ *  tree is one notice (nothing is cut silently). A host may set a lower number. */
+export const MAX_ITEMS = 5000;
+/** Host side: UTF-8 bytes of a frame's JSON text, checked before it is parsed. */
+export const MAX_FRAME_BYTES = 1048576;
 /** Host side: nesting of nodes; the items of `root` are level 1. As in the prototype, a
  *  children array of a node at level 40 is already too deep, even an empty one. */
 export const MAX_DEPTH = 40;
@@ -19,6 +28,9 @@ export const MAX_RENDER_PASSES = 10;
 /** Unicode code points a node id may have. An id is never cut: a frame with a longer one
  *  is refused as a whole (LIMIT_EXCEEDED). */
 export const MAX_NODE_ID_CHARS = 1000;
+/** Property names that are never taken from a guest or a receipt as keys of an object
+ *  (props, style properties, events, shared-state keys). */
+export const RESERVED_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 /** Characters of an unknown name repeated in a notice or a diagnostic. */
 export const MAX_NAME_CHARS = 60;
 /** Characters of a diagnostic message (the prototype showed the first line, 300 characters). */
@@ -60,7 +72,7 @@ export const MAX_HOST_ARGUMENT_CHARS = 4000;
 
 /** Every limit by name, as `schema/genui.limits.v1.json` lists them. */
 export const LIMITS = {
-  MAX_NODES, MAX_DEPTH, GUEST_MAX_NODES, GUEST_MAX_DEPTH, MAX_RENDER_PASSES,
+  MAX_NODES, MAX_ITEMS, MAX_FRAME_BYTES, MAX_DEPTH, GUEST_MAX_NODES, GUEST_MAX_DEPTH, MAX_RENDER_PASSES,
   MAX_NODE_ID_CHARS, MAX_NAME_CHARS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS, MAX_GUEST_DIAGNOSTICS,
   DEFAULT_STRING_CHARS, MAX_URL_CHARS, MAX_PAINT_CHARS, MAX_LENGTH_CHARS, MAX_COORDINATE, MAX_ID_CHARS,
   MAX_TRANSFORM_CHARS, MAX_TRANSFORM_FUNCTIONS, MAX_TITLE_CHARS,

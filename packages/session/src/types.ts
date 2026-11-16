@@ -22,6 +22,10 @@ export interface SurfaceEnvelope {
   surfaceId: string;
   /** The host's persistent generation of this surface id, echoed (absent when not given). */
   surfaceGeneration?: number;
+  /** The catalog the tree was validated against (when the catalog has an identity) and the surface's profile. */
+  catalogId?: string;
+  catalogVersion?: string;
+  profile: Profile;
   /** The revision of the source this tree was rendered from. */
   sourceRevision: number;
   /** The revision of the confirmed shared state the surface held when it rendered. */
@@ -144,6 +148,8 @@ export interface SurfaceLimits {
   maxPendingOperations?: number;
   /** Requests (actions) without a result. Default 32. */
   maxPendingRequests?: number;
+  /** UTF-8 bytes of one frame's JSON text; a larger frame is refused before it is parsed. Default 1 MiB. */
+  maxFrameBytes?: number;
   /** How far the guest's clock jumps when the surface becomes visible again, at most. Default 1000 ms. */
   maxCatchUpMs?: number;
 }

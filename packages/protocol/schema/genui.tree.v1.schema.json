@@ -18,8 +18,11 @@
     "surfaceId": { "type": "string", "minLength": 1, "description": "Host: the stable id of the surface." },
     "sourceRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the source the frame was made from." },
     "stateRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the confirmed shared state the frame was made from." },
-    "runtimeEpoch": { "type": "integer", "minimum": 0, "description": "Guest: program loads into this guest so far. Handler ids are issued under it." },
-    "frameRevision": { "type": "integer", "minimum": 1, "description": "Guest: frames this guest produced so far, from 1." },
+    "catalogId": { "type": "string", "minLength": 1, "description": "Host: the catalog the frame was validated against." },
+    "catalogVersion": { "type": "string", "minLength": 1 },
+    "profile": { "enum": ["portable/1", "web-open/1"], "description": "Host: the surface's profile." },
+    "runtimeEpoch": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "The epoch of the guest instance: assigned by the session when it creates or replaces the instance, told to the guest, and echoed by it. A streamed load does not change it. Every event binding of the frame carries it." },
+    "frameRevision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Guest: frames this guest instance produced so far, from 1. It restarts with a new runtimeEpoch." },
     "references": {
       "description": "Present exactly when the frame is in reference mode (a negotiated optimisation; without it the frame is a full tree and must hold no reference and no d). Parts are valid for one epoch, and a part id is defined once per epoch. baseFrameRevision is the frameRevision of the reference frame this one is based on: the host must have committed exactly that frame last, else it answers FRAME_BASE_MISMATCH and asks for a full snapshot. The first frame of an epoch has baseFrameRevision 0, holds no reference, and replaces the host's table when it validates. A frame that fails changes nothing in the table.",
       "type": "object",
@@ -49,7 +52,7 @@
       "properties": {
         "i": { "title": "id", "type": "string", "minLength": 1, "description": "Made by the guest: the path of the node from the root, one segment per level: n:<index> for a child without a key, k:<key> for one with a key (the key escaped as in a JSON Pointer: ~ is ~0, / is ~1), r for what a component returned. An opaque identity to everyone else: unique in the whole frame (references expanded), at most 1000 Unicode code points, never cut; the same logical node keeps it across frames. A frame that breaks this is refused as a whole." },
         "g": { "title": "kind", "enum": ["c", "p", "h"], "description": "c: registered catalog component. p: cross-platform primitive (x-genui-primitive-tags). h: web open-mode HTML / CSS extension element. From the guest it is a claim; the validator sets it." },
-        "t": { "title": "type", "type": "string", "minLength": 1, "description": "Component name or tag." },
+        "t": { "title": "type", "type": "string", "minLength": 1, "pattern": "^[^$]", "description": "Component name or tag. Names starting with $ are the host's ($notice): a guest cannot send one." },
         "p": { "title": "props", "type": "object", "description": "JSON values only. Never a handler: those are in e. Absent means empty.", "additionalProperties": { "$ref": "#/$defs/json" } },
         "e": { "title": "events", "type": "object", "description": "Event name (click for the JSX prop onClick) to binding. Absent means empty.", "additionalProperties": { "$ref": "#/$defs/eventBinding" } },
         "c": { "title": "children", "$ref": "#/$defs/items", "description": "Absent means empty." },
@@ -75,8 +78,8 @@
       "required": ["h", "e"],
       "additionalProperties": false,
       "properties": {
-        "h": { "title": "handler", "type": "integer", "description": "Handler id: 0.. by position in the frame, negative for a handler inside a kept part. Only ever handed back to the guest." },
-        "e": { "title": "epoch", "type": "integer", "minimum": 0, "description": "runtimeEpoch of the frame that first carried the binding." }
+        "h": { "title": "handler", "type": "integer", "minimum": -2147483648, "maximum": 2147483647, "description": "Handler id: an opaque signed 32-bit integer (its sign means nothing to a consumer). It is only handed back together with the surface, runtimeEpoch, frameRevision, node id and event name it was bound to." },
+        "e": { "title": "epoch", "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "The runtimeEpoch of the guest instance that holds the handler." }
       }
     },
     "json": {

@@ -610,6 +610,296 @@
       ]
     },
     {
+      "name": "p, e or c that is null or of another type",
+      "description": "They may be left out; null is not left out. Each such node is an INVALID_NODE notice, the rest of the tree is kept.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Text",
+                    "p": null
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Text",
+                    "e": null
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "c",
+                    "t": "Text",
+                    "c": null
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "c",
+                    "t": "Text",
+                    "p": []
+                  },
+                  {
+                    "i": "/0/4",
+                    "g": "c",
+                    "t": "Text",
+                    "c": "x"
+                  },
+                  {
+                    "i": "/0/5",
+                    "g": "c",
+                    "t": "Text",
+                    "c": [
+                      "kept"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "INVALID_NODE"
+                    },
+                    "e": {},
+                    "c": [
+                      "Invalid node"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "INVALID_NODE"
+                    },
+                    "e": {},
+                    "c": [
+                      "Invalid node"
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "INVALID_NODE"
+                    },
+                    "e": {},
+                    "c": [
+                      "Invalid node"
+                    ]
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "INVALID_NODE"
+                    },
+                    "e": {},
+                    "c": [
+                      "Invalid node"
+                    ]
+                  },
+                  {
+                    "i": "/0/4",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "INVALID_NODE"
+                    },
+                    "e": {},
+                    "c": [
+                      "Invalid node"
+                    ]
+                  },
+                  {
+                    "i": "/0/5",
+                    "g": "c",
+                    "t": "Text",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      "kept"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "INVALID_NODE",
+              "INVALID_NODE",
+              "INVALID_NODE",
+              "INVALID_NODE",
+              "INVALID_NODE"
+            ],
+            "stats": {
+              "nodes": 7,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a type that starts with $ is the host's",
+      "description": "A guest cannot send a notice (or any $ type): INVALID_NODE.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "TREE_TOO_LARGE"
+                },
+                "c": [
+                  "fake"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "kept"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "INVALID_NODE"
+                },
+                "e": {},
+                "c": [
+                  "Invalid node"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "kept"
+                ]
+              }
+            ],
+            "codes": [
+              "INVALID_NODE"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "prop, style and event names that would name a prototype",
+      "description": "constructor and prototype are dropped like any unknown name. (__proto__ is too; it is not in this file because a loader that reads JSON as an object literal would lose the key. The validator's own tests cover it.)",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "constructor": "c",
+                  "prototype": 1,
+                  "style": {
+                    "constructor": 1,
+                    "color": "red"
+                  }
+                },
+                "e": {
+                  "constructor": {
+                    "h": 0,
+                    "e": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "color": "red"
+                  }
+                },
+                "e": {},
+                "c": []
+              }
+            ],
+            "codes": [
+              "EVENT_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 3,
+              "droppedEvents": 1,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "a node without an id",
       "description": "The identity of the nodes cannot be relied on: the frame is refused as a whole.",
       "steps": [

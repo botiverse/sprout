@@ -31,7 +31,7 @@ describe.each(Object.entries(FILES))("vectors/%s.json", (_file, { cases }) => {
     for (const [index, step] of c.steps.entries()) {
       const at = `step ${index + 1}`;
       const r = validateFrame(step.frame, full, { idPrefix: c.idPrefix ?? "t-", refs, profile: c.profile ?? "portable/1" });
-      const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
+      const { diagnosticsOmitted: _omitted, guestDiagnostics: _guest, hostDiagnostics: _host, ...stats } = r.stats;
       const result = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats, rejected: r.rejected };
       expect(r.needsFullSnapshot === true, at).toBe(step.expect.needsFullSnapshot === true);
       if (step.expect.tree !== undefined) expect(result.tree, at).toEqual(step.expect.tree);

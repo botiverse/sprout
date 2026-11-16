@@ -7,7 +7,9 @@
   "required": ["components"],
   "additionalProperties": false,
   "properties": {
-    "components": { "type": "object", "additionalProperties": { "$ref": "#/$defs/component" } },
+    "id": { "type": "string", "minLength": 1, "description": "The catalog's identity; with version and t it is the full identity of a node type." },
+    "version": { "type": "string", "minLength": 1 },
+    "components": { "type": "object", "propertyNames": { "pattern": "^[^$]" }, "additionalProperties": { "$ref": "#/$defs/component" }, "description": "Names starting with $ are reserved for the host ($notice)." },
     "open": { "$ref": "#/$defs/openPolicy" }
   },
   "$defs": {

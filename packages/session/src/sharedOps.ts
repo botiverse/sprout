@@ -20,6 +20,7 @@
  * effect per session call. The value is the JSON copy the guest stored, not a patch
  * relative to the old value: two reads of the same old array are not merged.
  */
+import { RESERVED_KEYS } from "@genui/protocol";
 import type { JsonValue } from "@genui/protocol";
 import type { StateOperation } from "./types";
 
@@ -44,9 +45,12 @@ export function operationsOfWrite(view: SharedObject, wholeJson: string): { whol
   if (!whole || typeof whole !== "object" || Array.isArray(whole)) return null;
   const operations: StateOperation[] = [];
   for (const key of Object.keys(whole)) {
+    // A key that would name the object's prototype is never a state key.
+    if (RESERVED_KEYS.includes(key)) continue;
     const value = (whole as SharedObject)[key]!;
     if (!has(view, key) || JSON.stringify(view[key]) !== JSON.stringify(value)) operations.push({ op: "set", key, value });
   }
+  for (const key of RESERVED_KEYS) if (has(whole, key)) delete (whole as SharedObject)[key];
   return { whole: whole as SharedObject, operations };
 }
 

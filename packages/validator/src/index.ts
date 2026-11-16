@@ -1,4 +1,7 @@
-export { codePoints, validateFrame } from "./validate";
+export { parseFrameText, validateFrame } from "./validate";
+export { codePoints, cutCodePoints, utf8Bytes } from "./text";
+export { CatalogError, capabilityManifest, mergeCatalogs } from "./catalog";
+export type { CapabilityManifest } from "./catalog";
 export type { FrameEnvelope, TreeStats, ValidateOptions, ValidatedFrame } from "./validate";
 export { MissingPartError, TreeRefs } from "./treeRefs";
 export type { PartStats, TreePart } from "./treeRefs";

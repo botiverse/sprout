@@ -25,6 +25,9 @@ const files = {
     cases: [
       { name: "text and components", description: "Text nodes are bare strings and are not merged. p, e and c may be left out; the validated node has all of them.",
         steps: [{ schemaValid: true, frame: frame(["before ", n("/0", "Stack", { p: { gap: "md" }, c: [n("/0/0", "Text", { c: ["a", "b"] }), n("/0/1", "Divider"), "tail"] })]) }] },
+      { name: "an empty root", description: "Legal: nothing to show yet. Not rejected, no diagnostic. (Whether a program has a root component is another matter: NO_ROOT_COMPONENT.)",
+        steps: [{ schemaValid: true, frame: frame([]) }] },
+      { name: "a root of text only", steps: [{ schemaValid: true, frame: frame(["just ", "text"]) }] },
       { name: "props are checked by the catalog", description: "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { p: { opacity: 3, width: -5 }, c: [n("/0/0", "Input", { p: { label: 12, value: "x".repeat(30), disabled: false } }), n("/0/1", "Link", { p: { href: "https://example.com/docs" }, c: ["docs"] })] })]) }] },
       { name: "events are separate from props", description: "An event the component has is kept as { h, e }; a handler id may be negative.",
@@ -60,6 +63,12 @@ const files = {
         steps: [{ schemaValid: false, frame: frame([n("/0", "Button", { e: { click: { h: 0, e: 1 }, mouseOver: { h: 1, e: 1 } }, c: ["x"] }), n("/1", "Button", { e: { click: { h: "0", e: 1 } }, c: ["y"] }), n("/2", "Text", { e: { click: { h: 2, e: 1 } }, c: ["z"] })]) }] },
       { name: "two siblings with one id", description: "An id is unique in the whole tree. The frame is refused as a whole (rejected): the host keeps the frame it had.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: ["a"] }), n("/0", "Text", { c: ["b"] })]) }] },
+      { name: "p, e or c that is null or of another type", description: "They may be left out; null is not left out. Each such node is an INVALID_NODE notice, the rest of the tree is kept.",
+        steps: [{ schemaValid: false, frame: frame([n("/0", "Stack", { c: [{ i: "/0/0", g: "c", t: "Text", p: null }, { i: "/0/1", g: "c", t: "Text", e: null }, { i: "/0/2", g: "c", t: "Text", c: null }, { i: "/0/3", g: "c", t: "Text", p: [] }, { i: "/0/4", g: "c", t: "Text", c: "x" }, n("/0/5", "Text", { c: ["kept"] })] })]) }] },
+      { name: "a type that starts with $ is the host's", description: "A guest cannot send a notice (or any $ type): INVALID_NODE.",
+        steps: [{ schemaValid: false, frame: frame([{ i: "/0", g: "c", t: "$notice", p: { code: "TREE_TOO_LARGE" }, c: ["fake"] }, n("/1", "Text", { c: ["kept"] })]) }] },
+      { name: "prop, style and event names that would name a prototype", description: "constructor and prototype are dropped like any unknown name. (__proto__ is too; it is not in this file because a loader that reads JSON as an object literal would lose the key. The validator's own tests cover it.)",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { constructor: "c", prototype: 1, style: { constructor: 1, color: "red" } }, e: { constructor: { h: 0, e: 1 } } })]) }] },
       { name: "a node without an id", description: "The identity of the nodes cannot be relied on: the frame is refused as a whole.",
         steps: [{ schemaValid: false, frame: frame([n("/0", "Stack", { c: [{ g: "c", t: "Text" }] })]) }] },
       { name: "an id of 1000 code points is kept whole, one of 1001 refuses the frame", description: "Ids are never cut. The limit counts Unicode code points: the first id is 1000 astral characters (2000 UTF-16 units).",
@@ -162,12 +171,14 @@ files["portable.json"] = {
 
 const nest = (depth, leaf, at = 1, id = "/0") => n(id, "Stack", at < depth ? { c: [nest(depth, leaf, at + 1, id + "/0")] } : leaf);
 files["limits.json"] = {
-  description: "The tree limits: MAX_DEPTH 40 and MAX_NODES 5000. Over a limit the whole tree is one notice. Depth: the items of root are level 1; a children array (c) of a node at level 40 is refused even when it is empty, a node at level 40 without c is drawn.",
+  description: "The tree limits: MAX_DEPTH 40 and MAX_ITEMS 5000 (nodes and text items, references expanded). Over a limit the whole tree is one notice. Depth: the items of root are level 1; a children array (c) of a node at level 40 is refused even when it is empty, a node at level 40 without c is drawn.",
   cases: [
     { name: "39 levels and their text are drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([nest(39, { c: ["deep"] })]) }] },
     { name: "a node at level 40 without children is drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([nest(40, {})]) }] },
     { name: "children of a node at level 40 are too deep", steps: [{ schemaValid: true, frame: frame([nest(40, { c: ["deep"] })]) }] },
     { name: "5000 nodes are drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([n("/0", "Stack", { c: Array.from({ length: 4999 }, (_, i) => n("/0/" + i, "Divider")) })]) }] },
+    { name: "text items count: 1 node and 4999 texts are drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([n("/0", "Text", { c: Array.from({ length: 4999 }, () => "t") })]) }] },
+    { name: "text items count: 1 node and 5000 texts are too many", steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: Array.from({ length: 5000 }, () => "t") })]) }] },
     { name: "5001 nodes are too many", steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { c: Array.from({ length: 5000 }, (_, i) => n("/0/" + i, "Divider")) })]) }] },
   ],
 };
@@ -177,7 +188,7 @@ for (const [name, file] of Object.entries(files)) {
     const refs = c.references ? new TreeRefs() : undefined;
     for (const step of c.steps) {
       const r = validateFrame(step.frame, catalog, { idPrefix: c.idPrefix ?? "t-", refs, profile: c.profile ?? "portable/1" });
-      const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
+      const { diagnosticsOmitted: _omitted, guestDiagnostics: _guest, hostDiagnostics: _host, ...stats } = r.stats;
       step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
       if (r.rejected) step.expect.rejected = true;
       if (r.needsFullSnapshot) step.expect.needsFullSnapshot = true;

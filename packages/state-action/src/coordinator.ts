@@ -773,6 +773,7 @@ interface InFlightWriteEntry extends PendingOverlayEntry {
   /** Frozen outbound wire envelope (Spec v9 §18 B3): retries ALWAYS resend this exact envelope even if sourceRevision later changes. */
   readonly frozenProposal: ProposeStateInput;
   readonly utf8Bytes: number;
+  readonly fromQueuedInit?: boolean;
   handedToTransport: boolean;
   uncertainSinceMs: number | null;
   retryAttempts: number;
@@ -960,6 +961,12 @@ export class ClientStateSession {
   private confirmedRevision = 0;
   private hasFetchedSnapshot = false;
   private initProposedForSourceRevision: number | null = null;
+  private queuedInit: {
+    readonly operationId: string;
+    readonly sourceRevision: number;
+    readonly initialState: JsonObject;
+    readonly utf8Bytes: number;
+  } | null = null;
   private confirmedState: JsonObject = {};
   private inFlight: InFlightWriteEntry | null = null;
   private inFlightOverlayWithdrawn = false;
@@ -1536,6 +1543,19 @@ export class ClientStateSession {
       };
       queuedBehindToEmit = [...this.queued];
       if (isInit) {
+        const initOp = this.inFlight.operations[0] as Extract<StateOperation, { op: "init" }>;
+        if (
+          this.inFlight.fromQueuedInit === true &&
+          this.confirmedRevision === 0 &&
+          this.inFlight.sourceRevision === this.sourceRevision
+        ) {
+          this.queuedInit = Object.freeze({
+            operationId: this.inFlight.operationId,
+            sourceRevision: this.inFlight.sourceRevision,
+            initialState: initOp.initialState,
+            utf8Bytes: this.inFlight.utf8Bytes,
+          });
+        }
         this.initProposedForSourceRevision = null;
         if (queuedBehindToEmit.length > 0) {
           this.discardedDrafts = queuedBehindToEmit;
@@ -1577,6 +1597,21 @@ export class ClientStateSession {
     this.persistentHostAvailable = this.configuredPersistentHostAvailable;
     if (!this.canAdvanceOutbound() || this.inFlight !== null || this.uncertainActionId !== null) {
       return null;
+    }
+    if (
+      this.confirmedRevision === 0 &&
+      this.queuedInit !== null &&
+      this.queuedInit.sourceRevision === this.sourceRevision
+    ) {
+      const promotedInit = this.promoteQueuedInitToInFlight();
+      if (promotedInit) {
+        this.emitCoordinatorChange({ type: "view" });
+        if (this.currentOutboundProposal()?.operationId === promotedInit.operationId && !this.externalCapabilitiesSuspended) {
+          this.emitOutboundProposal(promotedInit);
+          return promotedInit;
+        }
+        return null;
+      }
     }
     if (this.queued.length > 0) {
       const nextHead = this.queued[0]!;
@@ -1653,6 +1688,11 @@ export class ClientStateSession {
   /** Returns the frozen outbound proposal for retry/inspection (B3: never mutates `sourceRevision` after creation). */
   currentOutboundProposal(): ProposeStateInput | null {
     return this.inFlight ? this.inFlight.frozenProposal : null;
+  }
+
+  /** Reports whether the active `inFlight` proposal has already crossed into external transport (`R8-3`). */
+  get isCurrentOutboundHandedToTransport(): boolean {
+    return this.inFlight ? this.inFlight.handedToTransport : true;
   }
 
   /** Returns the frozen outbound action envelope when an action is currently `uncertain` (`R2`). */
@@ -2098,6 +2138,9 @@ export class ClientStateSession {
       }
       this.inFlightOverlayWithdrawn = true;
     }
+    if (this.queuedInit && this.queuedInit.sourceRevision !== nextSourceRevision) {
+      this.queuedInit = null;
+    }
     if (this.queued.length > 0) {
       withdrawn.push(...this.queued);
       this.queued = [];
@@ -2364,6 +2407,7 @@ export class ClientStateSession {
       }
     }
 
+    this.queuedInit = null;
     if (this.queued.length > 0) {
       withdrawn.push(...this.queued);
       this.queued = [];
@@ -2428,6 +2472,14 @@ export class ClientStateSession {
 
   effectiveState(): JsonObject {
     let current = this.confirmedState;
+    if (
+      this.confirmedRevision === 0 &&
+      (this.inFlight === null || this.inFlightOverlayWithdrawn) &&
+      this.queuedInit !== null &&
+      this.queuedInit.sourceRevision === this.sourceRevision
+    ) {
+      current = this.queuedInit.initialState;
+    }
     for (const entry of this.visiblePendingEntries()) {
       const applied = applyValidatedOperations(current, entry.operations);
       if (applied.ok) current = applied.next;
@@ -2441,6 +2493,7 @@ export class ClientStateSession {
     baseRevision: number,
     operations: readonly StateOperation[],
     utf8Bytes: number,
+    fromQueuedInit = false,
   ): InFlightWriteEntry {
     const frozenIdentity = cloneIdentity(this.identity!);
     const frozenProposal: ProposeStateInput = Object.freeze({
@@ -2457,6 +2510,7 @@ export class ClientStateSession {
       baseRevision,
       operations,
       utf8Bytes,
+      ...(fromQueuedInit ? { fromQueuedInit: true } : {}),
       frozenProposal,
       handedToTransport: false,
       uncertainSinceMs: null,
@@ -2490,6 +2544,149 @@ export class ClientStateSession {
     this.emitCoordinatorChange({ type: "view" });
     this.emitOutboundProposal(frozen);
     return frozen;
+  }
+
+  get stagedCreateIfAbsent(): {
+    readonly operationId: string;
+    readonly sourceRevision: number;
+    readonly initialState: JsonObject;
+  } | null {
+    return this.queuedInit;
+  }
+
+  clearStagedCreateIfAbsentIfMatches(operationId: string): boolean {
+    if (this.queuedInit?.operationId === operationId) {
+      this.queuedInit = null;
+      return true;
+    }
+    return false;
+  }
+
+  demoteUnhandedInitToStaged(operationId: string): boolean {
+    if (
+      !this.inFlight ||
+      this.inFlight.operationId !== operationId ||
+      this.inFlight.handedToTransport ||
+      this.inFlight.fromQueuedInit !== true ||
+      this.confirmedRevision !== 0 ||
+      this.inFlight.operations.length !== 1 ||
+      this.inFlight.operations[0]?.op !== "init"
+    ) {
+      return false;
+    }
+    if (this.inFlight.sourceRevision === this.sourceRevision) {
+      this.queuedInit = Object.freeze({
+        operationId: this.inFlight.operationId,
+        sourceRevision: this.inFlight.sourceRevision,
+        initialState: this.inFlight.operations[0].initialState,
+        utf8Bytes: this.inFlight.utf8Bytes,
+      });
+    }
+    this.initProposedForSourceRevision = null;
+    this.clearInFlight();
+    return true;
+  }
+
+  cancelUnhandedInFlightInit(operationId: string): boolean {
+    if (
+      !this.inFlight ||
+      this.inFlight.operationId !== operationId ||
+      this.inFlight.handedToTransport ||
+      this.inFlight.operations.length !== 1 ||
+      this.inFlight.operations[0]?.op !== "init"
+    ) {
+      return false;
+    }
+    if (this.initProposedForSourceRevision === this.inFlight.sourceRevision) {
+      this.initProposedForSourceRevision = null;
+    }
+    this.clearInFlight();
+    return true;
+  }
+
+  recordSuspendedWriteRetryDiagnostic(operationId: string): {
+    readonly code: "FORBIDDEN";
+    readonly message: string;
+    readonly suspensionCause: SuspensionCause;
+  } {
+    const surfaceId = this.identity?.surfaceId ?? "";
+    const frozenCause: SuspensionCause = this.externalCapabilitiesSuspended
+      ? (this.externalSuspensionCause ?? "unknown")
+      : "unknown";
+    const msg = `Uncertain write "${operationId}" retry blocked because external capabilities are suspended`;
+    this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", msg, surfaceId, undefined, frozenCause));
+    return { code: "FORBIDDEN", message: msg, suspensionCause: frozenCause };
+  }
+
+  /**
+   * Pure internal preparation of a staged `create-if-absent` (`init`) intent (`R8-1`):
+   * captures immutable `sourceRevision` and installs `queuedInit` WITHOUT invoking any observer callbacks
+   * so `SurfaceHostBridge` can register waiter ownership atomically before `publishStagedCreateIfAbsentView()`.
+   */
+  prepareStagedCreateIfAbsent(
+    suggestedDefaults: JsonObject,
+    operationId?: string,
+  ): { readonly operationId: string; readonly sourceRevision: number; readonly initialState: JsonObject } | null {
+    if (
+      !this.canUseExternalCapabilities ||
+      !this.identity ||
+      this.confirmedRevision !== 0 ||
+      this.initProposedForSourceRevision === this.sourceRevision
+    ) {
+      return null;
+    }
+    const checked = sanitizeAndCanonicalizeJson(suggestedDefaults);
+    if (!checked.ok) return null;
+    const cleanDefaults = checked.value as JsonObject;
+    if (Object.keys(cleanDefaults).length === 0) return null;
+    const opId = operationId !== undefined ? operationId : this.mintId("init");
+    if (!opId) return null;
+    const frozenSourceRev = this.sourceRevision;
+    const staged = Object.freeze({
+      operationId: opId,
+      sourceRevision: frozenSourceRev,
+      initialState: cleanDefaults,
+      utf8Bytes: checked.utf8Bytes,
+    });
+    this.queuedInit = staged;
+    return staged;
+  }
+
+  publishStagedCreateIfAbsentView(): void {
+    this.emitCoordinatorChange({ type: "view" });
+  }
+
+  /**
+   * Stages a `create-if-absent` (`init`) intent for the current `sourceRevision` behind an active external
+   * revision-0 request from an older `sourceRevision` (`R6-9`), without overwriting the active external
+   * request's frozen ID or envelope.
+   */
+  stageCreateIfAbsentProposal(
+    suggestedDefaults: JsonObject,
+    operationId?: string,
+  ): { readonly operationId: string; readonly sourceRevision: number; readonly initialState: JsonObject } | null {
+    const staged = this.prepareStagedCreateIfAbsent(suggestedDefaults, operationId);
+    if (!staged) return null;
+    this.publishStagedCreateIfAbsentView();
+    return this.queuedInit?.operationId === staged.operationId ? staged : null;
+  }
+
+  private promoteQueuedInitToInFlight(): ProposeStateInput | null {
+    if (this.inFlight !== null || !this.identity || !this.queuedInit || !this.canAdvanceOutbound()) {
+      return null;
+    }
+    if (this.confirmedRevision !== 0 || this.queuedInit.sourceRevision !== this.sourceRevision) {
+      this.queuedInit = null;
+      return null;
+    }
+    const staged = this.queuedInit;
+    this.queuedInit = null;
+    const ops: readonly StateOperation[] = [{ op: "init", initialState: staged.initialState }];
+    this.initProposedForSourceRevision = staged.sourceRevision;
+    this.inFlight = this.makeInFlightEntry(staged.operationId, staged.sourceRevision, 0, ops, staged.utf8Bytes, true);
+    this.inFlightOverlayWithdrawn = false;
+    this.inFlightUncertain = false;
+    return this.inFlight.frozenProposal;
   }
 
   /**
@@ -2731,6 +2928,19 @@ export class ClientStateSession {
     return this.inFlight.frozenProposal;
   }
 
+  promoteStagedInitIfIdle(): ProposeStateInput | null {
+    const promoted = this.promoteQueuedInitToInFlight();
+    if (promoted) {
+      this.emitCoordinatorChange({ type: "view" });
+      if (this.inFlight?.operationId === promoted.operationId && !this.externalCapabilitiesSuspended) {
+        this.emitOutboundProposal(promoted);
+        return promoted;
+      }
+      return null;
+    }
+    return null;
+  }
+
   flushQueuedProposal(): ProposeStateInput | null {
     const promoted = this.promoteQueueHeadToInFlight();
     if (promoted) {
@@ -2762,7 +2972,10 @@ export class ClientStateSession {
     return this.applyServerOutcomeWithStatus(outcome).state;
   }
 
-  applyServerOutcomeWithStatus(outcome: ProposeStateOutcome): { readonly applied: boolean; readonly state: JsonObject } {
+  applyServerOutcomeWithStatus(
+    outcome: ProposeStateOutcome,
+    onSettledBeforeNotify?: () => void,
+  ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
 
     if (
@@ -2796,6 +3009,7 @@ export class ClientStateSession {
     // K2: HTTP response arriving after this session's own commit was already confirmed via `applyAuthoritativePush(..., { cause })`!
     if (this.confirmedByEchoIds.has(outcome.operationId)) {
       this.confirmedByEchoIds.delete(outcome.operationId);
+      onSettledBeforeNotify?.();
       if (
         (outcome.kind === "accepted" || outcome.kind === "conflict") &&
         isExactSafeNonNegativeInt(outcome.revision) &&
@@ -2811,6 +3025,7 @@ export class ClientStateSession {
     // Late receipt for an outbound write that was fenced by a monotonic-CAS snapshot (`monotonicCasGuaranteed: true`):
     if (this.orphanedInFlightIds.has(outcome.operationId)) {
       this.orphanedInFlightIds.delete(outcome.operationId);
+      onSettledBeforeNotify?.();
       if (
         (outcome.kind === "accepted" || outcome.kind === "conflict") &&
         isExactSafeNonNegativeInt(outcome.revision) &&
@@ -2840,10 +3055,16 @@ export class ClientStateSession {
         );
         return { applied: false, state: this.effectiveState() };
       }
+      const wasWithdrawnInit =
+        this.inFlight.operations.length === 1 && this.inFlight.operations[0]?.op === "init";
+      const withdrawnSourceRev = this.inFlight.sourceRevision;
       if (outcome.kind === "accepted") {
         this.recordBoundedMapEntry(this.acceptedLocalCommits, outcome.operationId, outcome.revision);
+      } else if (outcome.kind === "denied" && wasWithdrawnInit && this.initProposedForSourceRevision === withdrawnSourceRev) {
+        this.initProposedForSourceRevision = null;
       }
       this.clearInFlight();
+      onSettledBeforeNotify?.();
 
       let promotedAfterWithdrawn: ProposeStateInput | null = null;
       if (
@@ -2855,6 +3076,7 @@ export class ClientStateSession {
         this.confirmedRevision = outcome.revision;
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
+        this.queuedInit = null;
         if (hadQueuedDrafts) {
           const dropped = [...this.queued];
           this.discardedDrafts = dropped;
@@ -2876,6 +3098,7 @@ export class ClientStateSession {
         );
       } else if (!this.canAdvanceOutbound()) {
         if (this.explicitlyUnbound) {
+          this.queuedInit = null;
           if (this.queued.length > 0) {
             const dropped = [...this.queued];
             this.discardedDrafts = dropped;
@@ -2892,11 +3115,20 @@ export class ClientStateSession {
           }
           this.cancelDeferredAction("not_sent", "Action not sent: surface source is unbound", "SOURCE_UNBOUND");
         } else if (this.externalCapabilitiesSuspended) {
-          // C5: Leave unsent queued drafts halted while capabilities are suspended
+          // C5: Leave unsent queued init & queued drafts halted while capabilities are suspended
           this.cancelDeferredAction("not_sent", "Action not sent: external capabilities are suspended", "FORBIDDEN");
         } else {
+          this.queuedInit = null;
           this.cancelDeferredAction("not_sent", "Action not sent: surface is not ready for outbound submission");
         }
+      } else if (
+        this.confirmedRevision === 0 &&
+        this.queuedInit !== null &&
+        this.queuedInit.sourceRevision === this.sourceRevision
+      ) {
+        // R6-9: Older source version's request settled without establishing confirmed state (`confirmedRevision === 0`),
+        // so promote the current source version's staged `create-if-absent` (`init`) BEFORE any ordinary queued edits!
+        promotedAfterWithdrawn = this.promoteQueuedInitToInFlight();
       } else if (this.queued.length > 0) {
         const nextHead = this.queued[0]!;
         if (nextHead.sourceRevision === this.sourceRevision && nextHead.baseRevision === this.confirmedRevision) {
@@ -2926,7 +3158,11 @@ export class ClientStateSession {
         this.promoteDeferredActionIfReady();
       }
       this.emitCoordinatorChange({ type: "view" });
-      if (promotedAfterWithdrawn) {
+      if (
+        promotedAfterWithdrawn &&
+        this.inFlight?.operationId === promotedAfterWithdrawn.operationId &&
+        !this.externalCapabilitiesSuspended
+      ) {
         this.emitOutboundProposal(promotedAfterWithdrawn);
       }
       return { applied: true, state: this.effectiveState() };
@@ -2963,7 +3199,9 @@ export class ClientStateSession {
       this.confirmedRevision = outcome.revision;
       this.confirmedState = cloneJsonObject(outcome.state);
       this.hasFetchedSnapshot = true;
+      this.queuedInit = null;
       this.clearInFlight();
+      onSettledBeforeNotify?.();
 
       let promotedNext: ProposeStateInput | null = null;
       if (provesSameChain) {
@@ -3000,7 +3238,7 @@ export class ClientStateSession {
         );
       }
       this.emitCoordinatorChange({ type: "view" });
-      if (promotedNext) {
+      if (promotedNext && this.currentOutboundProposal()?.operationId === promotedNext.operationId && !this.externalCapabilitiesSuspended) {
         this.emitOutboundProposal(promotedNext);
       }
       return { applied: true, state: this.effectiveState() };
@@ -3029,10 +3267,12 @@ export class ClientStateSession {
         this.confirmedRevision = outcome.revision;
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
+        this.queuedInit = null;
       }
       const allVisible = this.visiblePendingEntries();
       this.clearInFlight();
       this.queued = [];
+      onSettledBeforeNotify?.();
       if (!wasCreateIfAbsentInit) {
         this.cancelDeferredAction("not_sent", "Action not sent: the state change it depended on conflicted on the server");
       } else {
@@ -3076,6 +3316,7 @@ export class ClientStateSession {
     this.discardedDrafts = deniedDropped;
     this.clearInFlight();
     this.queued = [];
+    onSettledBeforeNotify?.();
     this.cancelDeferredAction("not_sent", `Action not sent: preceding state write was denied (${outcome.code})`);
     this.diagnostics.push(makeDiagnostic(outcome.code, "state", outcome.message, surfaceId));
     if (deniedDropped.length > 0) {
@@ -3187,6 +3428,7 @@ export class ClientStateSession {
     this.confirmedRevision = revision;
     this.confirmedState = cloneJsonObject(state);
     this.hasFetchedSnapshot = true;
+    this.queuedInit = null;
 
     const visibleBefore = this.visiblePendingEntries();
     let droppedForCoordinator: PendingOverlayEntry[] = [];
@@ -3520,6 +3762,7 @@ export class ClientStateSession {
   applyActionOutcomeWithStatus(
     outcome: EmitActionOutcome,
     saveOperationId?: string,
+    onSettledBeforeNotify?: () => void,
   ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
     if (
@@ -3630,14 +3873,17 @@ export class ClientStateSession {
     if (effectiveSaveOpId && this.inFlight && this.inFlight.operationId === effectiveSaveOpId) {
       if (outcome.kind === "receipt") {
         const snapshotRevision = outcome.stateRevision ?? outcome.committedStateRevision;
-        const serverRes = this.applyServerOutcomeWithStatus({
-          kind: "accepted",
-          identity: outcome.identity,
-          revision: snapshotRevision,
-          committedRevision: outcome.committedStateRevision,
-          state: outcome.state,
-          operationId: effectiveSaveOpId,
-        });
+        const serverRes = this.applyServerOutcomeWithStatus(
+          {
+            kind: "accepted",
+            identity: outcome.identity,
+            revision: snapshotRevision,
+            committedRevision: outcome.committedStateRevision,
+            state: outcome.state,
+            operationId: effectiveSaveOpId,
+          },
+          onSettledBeforeNotify,
+        );
         if (!serverRes.applied) return serverRes;
         markTrackedSettled();
         return serverRes;
@@ -3646,30 +3892,57 @@ export class ClientStateSession {
         this.diagnostics.push(
           makeDiagnostic("STATE_CONFLICT", "action", `Action "${outcome.requestId}" conflicted at revision ${outcome.currentStateRevision}`, surfaceId),
         );
-        const serverRes = this.applyServerOutcomeWithStatus({
-          kind: "conflict",
-          identity: outcome.identity,
-          revision: outcome.currentStateRevision,
-          state: outcome.state,
-          operationId: effectiveSaveOpId,
-        });
+        const serverRes = this.applyServerOutcomeWithStatus(
+          {
+            kind: "conflict",
+            identity: outcome.identity,
+            revision: outcome.currentStateRevision,
+            state: outcome.state,
+            operationId: effectiveSaveOpId,
+          },
+          onSettledBeforeNotify,
+        );
         if (!serverRes.applied) return serverRes;
         markTrackedSettled();
         return serverRes;
       }
+      if (!isStateDenialCode(outcome.code)) {
+        // Action-specific denial code (e.g. UNKNOWN_ACTION, HOST_CONFIRMATION_DECLINED) on atomic save+action:
+        // settle `this.inFlight` (`effectiveSaveOpId`) atomically as denied alongside the action!
+        const saveDropped = this.visiblePendingEntries().length > 0 ? this.visiblePendingEntries() : [this.inFlight];
+        this.discardedDrafts = saveDropped;
+        this.clearInFlight();
+        this.queued = [];
+        onSettledBeforeNotify?.();
+        markTrackedSettled();
+        this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
+        this.emitCoordinatorChange({
+          type: "dropped",
+          code: "STATE_DENIED",
+          dropReason: "denied",
+          reason: `${outcome.code}: ${outcome.message}`,
+          requests: this.mapDroppedRequests(saveDropped),
+        });
+        this.emitCoordinatorChange({ type: "view" });
+        return { applied: true, state: this.effectiveState() };
+      }
       this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
-      const serverRes = this.applyServerOutcomeWithStatus({
-        kind: "denied",
-        identity: resolvedIdentity!,
-        code: outcome.code as StateDenialCode,
-        message: outcome.message,
-        operationId: effectiveSaveOpId,
-      });
+      const serverRes = this.applyServerOutcomeWithStatus(
+        {
+          kind: "denied",
+          identity: resolvedIdentity!,
+          code: outcome.code,
+          message: outcome.message,
+          operationId: effectiveSaveOpId,
+        },
+        onSettledBeforeNotify,
+      );
       if (!serverRes.applied) return serverRes;
       markTrackedSettled();
       return serverRes;
     }
 
+    onSettledBeforeNotify?.();
     markTrackedSettled();
 
     if (outcome.kind === "receipt") {
@@ -3678,6 +3951,7 @@ export class ClientStateSession {
         this.confirmedRevision = snapshotRevision;
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
+        this.queuedInit = null;
       }
       return { applied: true, state: this.effectiveState() };
     }

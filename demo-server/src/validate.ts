@@ -6,7 +6,7 @@
  */
 import type { EmitActionInput, JsonValue, ProposeStateInput, StateOperation, SurfaceIdentity } from "@sprout-ui/state-action";
 import { MAX_ID_CHARS, VIEWER_ID } from "./wire";
-import type { GenerateRequest, GestureClaim } from "./wire";
+import type { ChatDelivery, ChatSendRequest, GenerateRequest, GestureClaim } from "./wire";
 
 export class RequestError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -114,6 +114,16 @@ export function parseGenerate(value: unknown): GenerateRequest & { actorId: stri
     out.surface = { identity: parseIdentity(value.surface.identity), ...(currentSource === undefined ? {} : { currentSource }) };
   }
   return out;
+}
+
+export function parseChatSend(value: unknown): ChatSendRequest & { actorId: string } {
+  if (!isRecord(value)) return bad("the body must be an object");
+  onlyKeys(value, ["viewerId", "scopeId", "clientMessageId", "text", "delivery"], "the body");
+  if (!isId(value.scopeId)) return bad("scopeId must be a non-empty string");
+  if (typeof value.clientMessageId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(value.clientMessageId)) return bad("clientMessageId must be 8..64 letters, digits, _ or -");
+  if (typeof value.text !== "string" || !value.text.trim() || value.text.length > MAX_PROMPT_CHARS) return bad(`text must be a non-blank string of at most ${MAX_PROMPT_CHARS} characters`);
+  if (value.delivery !== undefined && value.delivery !== "stream" && value.delivery !== "oneshot") return bad('delivery must be "stream" or "oneshot"');
+  return { viewerId: String(value.viewerId), actorId: parseViewer(value.viewerId), scopeId: value.scopeId, clientMessageId: value.clientMessageId, text: value.text, delivery: (value.delivery ?? "stream") as ChatDelivery };
 }
 
 /** The actions this host declares, each with the one shape its payload may have. */

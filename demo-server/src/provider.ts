@@ -24,6 +24,8 @@ export interface TurnRequest {
   /** generate: what was asked, and the surface's present source when the page sent it. */
   prompt?: string;
   currentSource?: string;
+  /** generate: the turn answers a message of the chat (its block is that message's own, new surface). */
+  chat?: boolean;
   /** action: its declared name and validated payload. Untrusted data. */
   action?: { name: string; payload: JsonValue };
 }
@@ -126,6 +128,11 @@ export class ScriptedProvider implements ModelProvider {
 
     if (request.kind === "generate") {
       const prompt = request.prompt ?? "";
+      // In the chat a prompt this stand-in has nothing canned for is answered honestly, in words.
+      if (request.chat && !/to-?do|checklist|task|counter|count\b/i.test(prompt)) {
+        await say(`This server runs the scripted provider, so no model read your message. It has two canned interfaces: ask for a \`to-do list\` (or a checklist) or for a \`counter\`.\n\nStart the server with a model provider to have any interface generated:\n\n- \`SPROUT_PROVIDER=claude-cli\` uses this machine's Claude Code login\n- \`SPROUT_PROVIDER=anthropic\` uses an API key\n`);
+        return;
+      }
       const picked = /to-?do|checklist|task/i.test(prompt)
         ? { what: "a shared to-do list", source: TODO_SOURCE }
         : /counter|count\b/i.test(prompt)

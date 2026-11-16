@@ -63,6 +63,81 @@ export interface GenerateRequest {
   poll?: boolean;
 }
 
+// ---- the chat (a channel's message log) --------------------------------------------------
+
+/** How an agent message reaches its readers: "stream" (text deltas while the model
+ *  writes; the interface is drawn progressively) or "oneshot" (nothing but "working"
+ *  until the turn has ended; then the whole message, and the interface from its complete
+ *  source in one step). The sender chooses; every reader of the channel sees the same. */
+export type ChatDelivery = "stream" | "oneshot";
+
+/** POST /api/chat/send. `clientMessageId` makes a resend the same message (never a second turn). */
+export interface ChatSendRequest {
+  viewerId: string;
+  scopeId: string;
+  clientMessageId: string;
+  text: string;
+  /** Default "stream". */
+  delivery?: ChatDelivery;
+}
+export interface ChatSendResponse {
+  userMessage: ChatUserMessage;
+  agentMessage: ChatAgentMessage;
+  /** This clientMessageId was sent before: these are the messages it made then. */
+  duplicate: boolean;
+}
+export interface ChatMessagesResponse {
+  messages: ChatMessage[];
+}
+
+interface ChatMessageBase {
+  id: string;
+  /** The message's place in its channel: grows by one per message, never reused. */
+  seq: number;
+  /** Grows with every change of the message that is announced whole (a `message` event). */
+  version: number;
+  /** ms since the epoch, the server's clock. */
+  at: number;
+}
+export interface ChatUserMessage extends ChatMessageBase {
+  kind: "user";
+  /** "viewer:<viewerId>": a claim, as everywhere in this demo. */
+  actorId: string;
+  clientMessageId: string;
+  text: string;
+}
+export type ChatCause =
+  /** The answer to a person's message. */
+  | { kind: "generate"; userMessageId: string }
+  /** The answer to an action from the interface of the message `messageId`. */
+  | { kind: "action"; actionId: string; action: string; label: string; actorId: string; messageId: string; surfaceId: string };
+export interface ChatAgentMessage extends ChatMessageBase {
+  kind: "agent";
+  /** The agent turn that writes it. For a generate turn this is also its stream id (Stop: POST /api/generate/<turnId>/cancel). */
+  turnId: string;
+  cause: ChatCause;
+  /** queued: an accepted action waiting for the agent. cancelled: stopped by a person. */
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  /** Everything the agent said so far (prose and fenced blocks). */
+  text: string;
+  tools: string[];
+  error?: string;
+  delivery: ChatDelivery;
+  provider: string;
+  /** The message's OWN surface (an answer to a person's message has one; a reply to an
+   *  action has none: it speaks about the surface of the message the action came from). */
+  surface: SurfaceIdentity | null;
+  /** The surface's present source: the first complete block of the finished answer, or
+   *  what a later reply replaced it with. Absent until the answer has finished with a block. */
+  source?: string;
+  /** 0: no source yet. 1: the answer's own. +1 for every new version an action's reply
+   *  sent. Same surface identity, same saved state, whatever the number. */
+  sourceRevision: number;
+  /** A reply that carried a new version of the interface of another message. */
+  revises?: { messageId: string; sourceRevision: number };
+}
+export type ChatMessage = ChatUserMessage | ChatAgentMessage;
+
 /** Why an agent turn runs. */
 export type TurnCause =
   | { kind: "generate"; surfaceId: string | null }
@@ -87,7 +162,15 @@ export type ServerEvent =
   | { type: "turn-start"; scopeId: string; turnId: string; cause: TurnCause }
   | { type: "turn-text"; scopeId: string; turnId: string; text: string }
   | { type: "turn-tool"; scopeId: string; turnId: string; line: string }
-  | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string };
+  | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string }
+  /** The channel's whole message log, oldest first. Sent on connect BEFORE `hello`, and
+   *  only when the channel has messages: a `hello` without it means "no messages". */
+  | { type: "messages"; scopeId: string; messages: ChatMessage[] }
+  /** One message, whole: new, or changed (its `version` grew). */
+  | { type: "message"; scopeId: string; message: ChatMessage }
+  /** More text of a running agent message ("stream" delivery only): `text` starts at the
+   *  UTF-16 `offset` of the message's text. */
+  | { type: "message-text"; scopeId: string; messageId: string; offset: number; text: string };
 
 /**
  * The events of POST /api/generate (SSE). One response is one stream: `start` names it,

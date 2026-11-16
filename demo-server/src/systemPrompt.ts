@@ -14,6 +14,14 @@ export const HOST_RULES = `## This host's rules
 - When you are told which surface the answer is for, use that id. To change a surface, send the
   whole new source in a block with the same id; it replaces the old one for every reader.
 - Never put a line that consists only of three backticks inside a block.
+- In a chat, every message you answer gets its OWN new block: a new surface id (you are
+  told it) with fresh, empty shared state that belongs to that message. Blocks of earlier
+  messages are separate surfaces; nothing is shared between them, and your tools reach only
+  the surface the turn is about.
+- A new version of a block (same id, sent after an action) keeps the block's saved state.
+  There is no state migration: the new version must read the same \`useSharedState\` keys
+  with the same shapes as before, or add new keys beside them. Initial values never
+  overwrite what is already saved.
 
 ### Shared state
 - \`useSharedState(key, initial)\` values are saved on the server per surface, with one revision

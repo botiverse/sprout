@@ -14,6 +14,11 @@
  *   GET  /api/generate/<streamId>?after=<n>                    JSON { events, next, ended, resync? } (long poll;
  *                                                              the id of a streamed turn works too: one stream, one log)
  *   POST /api/generate/<streamId>/cancel                       JSON { cancelled } (streamed or polled)
+ *   POST /api/chat/send       { viewerId, scopeId, clientMessageId, text, delivery? } -> { userMessage, agentMessage, duplicate }
+ *                             (a new message of the channel and the agent's answer to it, which has its own
+ *                             surface; the answer arrives as the scope's events: message, message-text;
+ *                             Stop is POST /api/generate/<agentMessage.turnId>/cancel)
+ *   GET  /api/chat/messages?scopeId                            JSON { messages } (the channel's log, oldest first)
  *   POST /api/agent-tool      (the claude-cli provider's MCP server; its own per-turn secret)
  *
  * Every /api/* request but the last needs the demo access token in `x-sprout-token`
@@ -29,11 +34,11 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { CapError, DemoApp, DurabilityError } from "./app";
-import type { AppOptions } from "./app";
+import type { AppOptions, ChatTurn } from "./app";
 import { EventLog } from "./pollLog";
 import { sseEvent } from "./sse";
-import { RequestError, isRecord, parseAction, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
-import type { ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, GenerateResync } from "./wire";
+import { RequestError, isRecord, parseAction, parseChatSend, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
+import type { ChatMessagesResponse, ChatSendResponse, ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, GenerateResync } from "./wire";
 import { MAX_ID_CHARS } from "./wire";
 
 export interface ServerOptions extends AppOptions {
@@ -85,6 +90,9 @@ interface Turn {
   polls: number;
   /** A streamed response is attached and open. */
   attached: boolean;
+  /** A chat turn: its readers follow the scope's events, not this stream, so that nobody
+   *  polls the stream is not "abandoned" (the turn's deadline still ends it). */
+  chat: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -213,10 +221,10 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
   /** Starts a generate turn. Its events go to `deliver`; the same rules for both transports:
    *  the caps throw before anything is delivered, and exactly one terminal event ends it. */
-  const startTurn = (body: ReturnType<typeof parseGenerate>, deliver: (event: GenerateEvent, turn: Turn) => void): { turn: Turn; finished: Promise<void> } => {
+  const startTurn = (body: ReturnType<typeof parseGenerate>, deliver: (event: GenerateEvent, turn: Turn) => void, chat?: ChatTurn): { turn: Turn; finished: Promise<void> } => {
     let count = 0;
     const log = new EventLog<GenerateEvent>({ nextSeq: () => ++count, floor: 0, maxEvents: logEvents, maxAgeMs: Infinity, now: Date.now });
-    const turn: Turn = { streamId: null, abort: new AbortController(), reason: null, ended: false, log, provider: "", text: "", segments: 0, terminal: null, polls: 0, attached: false };
+    const turn: Turn = { streamId: null, abort: new AbortController(), reason: null, ended: false, log, provider: "", text: "", segments: 0, terminal: null, polls: 0, attached: false, chat: chat !== undefined };
     const send = (event: GenerateEvent) => {
       // One terminal event per stream, whatever the engine says after it.
       if (turn.ended) return;
@@ -240,13 +248,13 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       if (turn.ended) watch(turn);
     };
     const { poll: _poll, ...request } = body;
-    return { turn, finished: app.generate(body.actorId, request, send, turn.abort.signal) };
+    return { turn, finished: app.generate(body.actorId, request, send, turn.abort.signal, chat) };
   };
   /** A turn nobody reads (no poll in flight, no open streamed response) is stopped as
    *  abandoned after `idleMs`; an ended one is kept for a while, then dropped. */
   const watch = (turn: Turn, idleMs = abandonMs): void => {
     clearTimeout(turn.timer);
-    if (turn.polls > 0 || (turn.attached && !turn.ended)) return;
+    if (turn.polls > 0 || (turn.attached && !turn.ended) || (turn.chat && !turn.ended)) return;
     turn.timer = setTimeout(() => {
       if (turn.ended) return void (turns.get(turn.streamId!) === turn && turns.delete(turn.streamId!));
       turn.reason ??= "abandoned";
@@ -396,6 +404,33 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       });
       if (!response.writableEnded && !response.destroyed) response.end();
       return;
+    }
+
+    if (path === "/api/chat/messages" && method === "GET") return json(response, 200, { messages: app.messages(queryScope(url.searchParams)) } satisfies ChatMessagesResponse);
+
+    if (path === "/api/chat/send" && method === "POST") {
+      const body = parseChatSend(await readJson(request));
+      if (body.text.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the message is over ${maxPrompt} characters`);
+      const answer = (duplicate: boolean) => {
+        const known = app.chatFind(body.scopeId, body.actorId, body.clientMessageId);
+        if (!known) return null;
+        // The same id with another text is not the same message, and never a new turn.
+        if (known.user.text !== body.text) throw new RequestError(409, "ID_REUSED", "this clientMessageId was used for another message");
+        return { userMessage: known.user, agentMessage: known.agent, duplicate } satisfies ChatSendResponse;
+      };
+      // A resend (the first answer was lost): the messages it made then; no second turn, no cap spent.
+      const before = answer(true);
+      if (before) return json(response, 200, before);
+      const { turn, finished } = startTurn({ viewerId: body.viewerId, actorId: body.actorId, prompt: body.text }, () => undefined, { scopeId: body.scopeId, clientMessageId: body.clientMessageId, delivery: body.delivery ?? "stream" });
+      if (turn.streamId === null) {
+        // A cap (429), thrown here before any message was made; else the first file write failed.
+        await finished;
+        throw new DurabilityError("the message could not be saved; it was not sent");
+      }
+      void finished.catch(() => undefined);
+      const made = answer(false);
+      if (!made) throw new DurabilityError("the message could not be saved; it was not sent");
+      return json(response, 200, made);
     }
 
     const stream = /^\/api\/generate\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/.exec(path);

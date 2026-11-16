@@ -14,6 +14,8 @@
  *   SPROUT_TURN_DEADLINE_MS  default 120000;  SPROUT_SCRIPTED_DELAY_MS default 15
  *   SPROUT_MAX_RECORDS       default 20000: idempotency records kept; at the quota NEW
  *                            requests are refused (nothing is ever evicted)
+ *   SPROUT_MAX_MESSAGES      default 400: messages one chat channel keeps; at the cap a new
+ *                            message is refused (nothing is evicted)
  *   SPROUT_ACCESS_TOKEN_FILE a file that holds the access token, so that it is the same
  *                            after a restart. It must be a regular file of mode 0600
  *                            (made with a fresh token when it does not exist). The token
@@ -56,6 +58,7 @@ async function main(): Promise<void> {
   server = createDemoServer({
     ...(stableToken ? { accessToken: stableToken.token } : {}),
     maxRecords: int("SPROUT_MAX_RECORDS", 20_000),
+    maxMessages: int("SPROUT_MAX_MESSAGES", 400),
     dataDir: env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : join(here, "../data"),
     provider,
     maxTurnsPerHour: int("SPROUT_MAX_TURNS_PER_HOUR", 30),

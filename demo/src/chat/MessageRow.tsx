@@ -24,9 +24,12 @@ import type { ServerConnection } from "../serverClient";
 import { ChatBlock } from "./ChatBlock";
 import { authorOf } from "./chatStore";
 import { AGENT_AVATAR, AlertIcon, ReplyIcon } from "./icons";
+import { CopyButton, Markdown } from "./Markdown";
+import { plainText, toMarkdownAst } from "./markdown";
 import { Prose } from "./Prose";
-import { splitMessage } from "./prose";
+import { cutSegments, proseOf, splitMessage } from "./prose";
 import type { FeedInput } from "./surfaceFeed";
+import { useReveal } from "./useReveal";
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const full = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
@@ -49,29 +52,40 @@ export interface MessageRowProps {
   host: SproutHostAdapters;
   autoLive: boolean;
   onJump(messageId: string): void;
+  /** A link in the agent's words was pressed: the page decides (it asks the reader). */
+  onLink?: ((url: string) => void) | undefined;
 }
 
+/** There from the moment a message is sent until the first word of the answer is visible. */
 function Typing({ label }: { label: string }) {
   return (
     <div className="chat-typing" role="status" data-testid="typing">
       <span className="chat-typing-dots" aria-hidden><i /><i /><i /></span>
-      <span>{label}</span>
+      <span className="chat-typing-label">{label}</span>
     </div>
   );
 }
 
 const STATUS_WORD: Record<ChatAgentMessage["status"], string | null> = { queued: "Waiting…", running: "Writing…", done: null, cancelled: "Stopped", failed: "Failed" };
 
-function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump }: MessageRowProps & { message: ChatAgentMessage }) {
-  const segments = useMemo(() => splitMessage(message.text), [message.text]);
+function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump, onLink }: MessageRowProps & { message: ChatAgentMessage }) {
   const open = message.status === "running" || message.status === "queued";
-  // One-shot: nothing of the answer is shown until all of it is there.
+  const segments = useMemo(() => splitMessage(message.text, !open), [message.text, open]);
+  // One-shot: nothing of the answer is shown until all of it is there, then all of it at once.
   const held = message.delivery === "oneshot" && open;
-  const shown = held ? [] : segments;
-  const typing = message.status === "queued" ? "Waiting for the agent" : held ? "Sprout agent is working on the whole answer" : open && segments.length === 0 ? "Sprout agent is writing" : null;
+  // Streamed: the words are revealed at a smooth pace behind the network (useReveal). The
+  // interface is NOT paced by this: its source goes to the surface as it arrives (surfaceFeed).
+  const prose = useMemo(() => proseOf(segments), [segments]);
+  const revealed = useReveal(held ? "" : prose, open && message.delivery === "stream", message.id);
+  const view = useMemo(() => cutSegments(held ? [] : segments, revealed), [held, segments, revealed]);
+  const shown = view.segments;
+  const revealing = !held && revealed < prose.length;
+  // The caret stands where the next character comes: after the prose, not on an interface that is being drawn.
+  const caretAt = (open || revealing) && message.delivery === "stream" ? view.tail : null;
+  const typing = held ? "Working on the whole answer" : open && shown.length === 0 ? "Thinking" : null;
   const cause = message.cause;
   return (
-    <>
+    <div className="chat-agent-body" data-testid="agent-body" data-revealed={revealed} data-revealing={revealing ? "" : undefined}>
       {cause.kind === "action" ? (
         <div className="chat-context" data-testid="reply-context">
           <ReplyIcon width={13} height={13} />
@@ -83,7 +97,7 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
       ) : null}
       {shown.map((segment, index) => {
         // oxlint-disable-next-line react/no-array-index-key -- Segments of one text, in order; a segment never moves.
-        if (segment.kind === "prose") return <Prose key={index} text={segment.text} />;
+        if (segment.kind === "prose") return <Markdown key={index} text={segment.text} open={(revealing || open) && index === shown.length - 1} caret={caretAt === index} onLink={onLink} />;
         if (message.surface && segment.index === 0) return <ChatBlock key="block" engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} autoLive={autoLive} />;
         if (message.revises && segment.complete) {
           return (
@@ -98,6 +112,11 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
         return open ? null : <div key={index} className="chat-note">This answer carried another block that this page does not draw (one interface per message).</div>;
       })}
       {typing ? <Typing label={typing} /> : null}
+      {!open && !revealing && prose.trim() ? (
+        <div className="chat-actions" data-testid="message-actions">
+          <CopyButton label="Copy" text={() => plainText(toMarkdownAst(prose)).trim()} />
+        </div>
+      ) : null}
       {message.status === "cancelled" ? (
         <div className="chat-notice" data-testid="message-notice" role="status"><AlertIcon width={14} height={14} />Stopped before the answer was finished.</div>
       ) : null}
@@ -119,7 +138,7 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
           ))}
         </div>
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -128,7 +147,7 @@ function Row(props: MessageRowProps) {
   if (message.kind === "user") {
     const author = authorOf(message.actorId);
     return (
-      <MessageItem data-testid="message" data-kind="user" data-message-id={message.id}>
+      <MessageItem data-testid="message" data-kind="user" data-message-id={message.id} data-pending={message.version === 0 ? "" : undefined}>
         <MessageItemAvatarSlot>
           <Avatar size="md" type="human"><AvatarFallback>{author.initials}</AvatarFallback></Avatar>
         </MessageItemAvatarSlot>
@@ -145,7 +164,7 @@ function Row(props: MessageRowProps) {
   const open = message.status === "running" || message.status === "queued";
   const word = message.status === "running" && message.delivery === "oneshot" ? "Working…" : STATUS_WORD[message.status];
   return (
-    <MessageItem data-testid="message" data-kind="agent" data-message-id={message.id} data-status={message.status} data-delivery={message.delivery} data-cause={message.cause.kind}>
+    <MessageItem data-testid="message" data-kind="agent" data-message-id={message.id} data-status={message.status} data-delivery={message.delivery} data-cause={message.cause.kind} data-pending={message.version === 0 ? "" : undefined}>
       <MessageItemAvatarSlot>
         <Avatar size="md" type="agent">
           <AvatarImage src={AGENT_AVATAR} alt="" />
@@ -170,4 +189,4 @@ function Row(props: MessageRowProps) {
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((item, index) => item === b[index]);
 
-export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && sameList(a.replies, b.replies));
+export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && a.onLink === b.onLink && sameList(a.replies, b.replies));

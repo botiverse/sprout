@@ -129,7 +129,9 @@ export function ChatApp({ devHref }: { devHref: string }) {
                 <div className="chat-sidebar-foot">
                   <div className="chat-status" data-testid="server-status" data-link={server?.link ?? "none"} data-transport={server?.transport ?? "stream"}>
                     <Status presence={line.presence} size="sm" aria-hidden />
-                    <span>{line.text}</span>
+                    <span className="chat-status-text">{line.text}</span>
+                    {/* "live": the server pushes (a WebSocket, or a streamed response); "polling": the page asks in long polls. Never cut off by a long model name. */}
+                    {server?.link === "live" ? <span className="chat-status-transport" data-testid="transport-word" title={server.transport === "ws" ? "live over a WebSocket: every piece of an answer arrives as it is written" : server.transport === "stream" ? "live over a streamed response" : "polling: the page asks the server in long polls"}>· {server.transport === "poll" ? "polling" : "live"}</span> : null}
                   </div>
                   {server?.link === "live" && server.provider === "scripted" ? <div className="chat-status-note">no model: canned answers only</div> : null}
                   {polling ? <div className="chat-status-note" data-testid="transport-note" title="Streamed responses did not arrive (or #transport=poll was asked for): the page asks the server in long polls instead.">polling: the page asks the server in long polls</div> : null}

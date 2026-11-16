@@ -37,7 +37,8 @@ import {
 import { createSourceStream } from "@genui/renderer-react";
 import type { SproutHostAdapters } from "@genui/renderer-react";
 import type { Prepared } from "@genui/session";
-import type { ChatAgentMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
+import type { ChatAgentMessage, ChatDelivery, ChatMessage, ChatSendResponse, ChatUserMessage, ServerEvent } from "../../../demo-server/src/wire";
+import { trace, traceNow } from "../trace";
 import { ServerConnection, ServerError } from "../serverClient";
 import type { ConnectionStatus, Transport } from "../serverClient";
 import { EMPTY_CHAT, agentActivity, applySent, reduceChat } from "./chatStore";
@@ -79,8 +80,29 @@ export interface ChannelViewProps {
 
 interface PendingLink {
   url: string;
-  from: "link" | "guest";
+  /** "message": a link in the agent's own words. */
+  from: "link" | "guest" | "message";
 }
+
+/**
+ * A message this viewer has just sent, shown at once (the local echo): the person's
+ * words and the agent's row with its "thinking" indicator, before the server has said
+ * anything. It is NOT in the log (chatStore): it is drawn after the log's messages until
+ * the log has a message with its `clientMessageId` (then the log's rows take its place,
+ * under the same React keys, so nothing is mounted twice), or until the send failed.
+ */
+interface PendingSend {
+  clientMessageId: string;
+  user: ChatUserMessage;
+  agent: ChatAgentMessage;
+}
+function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery): PendingSend {
+  const at = Date.now();
+  const user: ChatUserMessage = { kind: "user", id: `pending-u-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER - 1, version: 0, at, actorId: `viewer:${viewerId}`, clientMessageId, text };
+  const agent: ChatAgentMessage = { kind: "agent", id: `pending-a-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER, version: 0, at, turnId: "", cause: { kind: "generate", userMessageId: user.id }, status: "running", text: "", tools: [], delivery, provider: "", surface: null, sourceRevision: 0 };
+  return { clientMessageId, user, agent };
+}
+const NONE_INPUT = { kind: "none" } as const;
 
 export function ChannelView({ role, engine, split, streaming, onStreaming, onServer }: ChannelViewProps) {
   const viewerId = `${role}-${TAB}`;
@@ -96,6 +118,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
   const lastAttempt = useRef<{ text: string; id: string } | null>(null);
+  const [pending, setPending] = useState<readonly PendingSend[]>([]);
 
   /** Every change of the log goes through here, outside React's render: the surfaces'
    *  stream handles are fed first, then the page is told. */
@@ -128,20 +151,49 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [stick] = useState(() => new StickToEnd());
   const [away, setAway] = useState<{ stuck: boolean; unseen: number }>({ stuck: true, unseen: 0 });
-  const count = chat.messages.length;
+  // What is sent and not in the log yet: drawn after it (the local echo).
+  const echoes = useMemo(() => pending.filter((p) => !chat.messages.some((m) => m.kind === "user" && m.clientMessageId === p.clientMessageId)), [pending, chat.messages]);
+  const count = chat.messages.length + echoes.length * 2;
   const countRef = useRef(count);
   countRef.current = count;
   const report = useCallback(() => setAway((held) => (held.stuck === stick.stuck && held.unseen === stick.unseen ? held : { stuck: stick.stuck, unseen: stick.unseen })), [stick]);
+  // Following the end is a glide, not a jump: each frame the list moves a part of the way
+  // to its end (a new line of text is ~8 frames), re-aimed every frame because the end
+  // itself moves while an answer is revealed and its interface grows. It is the page's own
+  // move in small instant steps (never the browser's smooth scroll, which would still be
+  // on its way to an old end). A long way (the first load, a jump) is gone at once, and so
+  // is everything for a reader who asked for less motion.
+  const glide = useRef<number | null>(null);
+  const seen = useRef(0);
   const follow = useCallback(() => {
     const list = listRef.current;
     if (!list) return;
+    const grew = countRef.current - seen.current;
+    seen.current = countRef.current;
     const to = stick.onContent(list, countRef.current);
-    // At once, whatever scroll behaviour the list has: an animated move would still be on
-    // its way when the next piece of a streamed block arrives.
-    if (to !== null && Math.abs(list.scrollTop - to) > 1) list.scrollTo({ top: to, behavior: "instant" });
+    if (to !== null && Math.abs(list.scrollTop - to) > 1) {
+      const calm = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (calm || grew > 2 || to - list.scrollTop > list.clientHeight || to < list.scrollTop) list.scrollTo({ top: to, behavior: "instant" });
+      else if (glide.current === null) {
+        const step = () => {
+          glide.current = null;
+          const now = listRef.current;
+          if (!now || !stick.stuck) return;
+          const end = Math.max(0, now.scrollHeight - now.clientHeight);
+          const left = end - now.scrollTop;
+          if (left <= 0.5) return;
+          now.scrollTo({ top: left > now.clientHeight ? end : now.scrollTop + Math.min(left, Math.max(1, Math.ceil(left * 0.28))), behavior: "instant" });
+          glide.current = requestAnimationFrame(step);
+        };
+        glide.current = requestAnimationFrame(step);
+      }
+    }
     report();
   }, [stick, report]);
-  useLayoutEffect(follow, [follow, chat.messages, chat.loaded]);
+  useEffect(() => () => {
+    if (glide.current !== null) cancelAnimationFrame(glide.current);
+  }, []);
+  useLayoutEffect(follow, [follow, chat.messages, chat.loaded, echoes]);
   // A block that grows (a streamed interface, an opened disclosure) is new content too, and
   // so is a list that got shorter (a banner, a taller composer). Observed from a ref
   // callback: the list may put its content in the page after this component's effects ran.
@@ -182,24 +234,31 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
 
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
-  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy, sending, text: draft });
+  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoes.length > 0, sending: sending && echoes.length === 0, text: draft });
   const send = useCallback(async (text: string) => {
     // The same text again after a failure is the same message: the server keeps the id.
     const attempt = lastAttempt.current?.text === text ? lastAttempt.current : { text, id: newClientMessageId() };
     lastAttempt.current = attempt;
     setSending(true);
     setNotice(null);
+    // At once, before the server is asked: the message and the agent's "thinking" row.
+    const delivery = deliveryOf(streaming);
+    if (trace) trace({ k: "send", t: traceNow(), clientMessageId: attempt.id });
+    setPending((held) => [...held.filter((p) => p.clientMessageId !== attempt.id), pendingSend(attempt.id, text, viewerId, delivery)]);
+    setDraft((held) => (held.trim() === text ? "" : held));
+    stick.stuck = true;
     try {
-      const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", { viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery: deliveryOf(streaming) });
+      const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", { viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery });
       lastAttempt.current = null;
-      setDraft("");
-      stick.stuck = true;
       put(applySent(chatRef.current, sent));
     } catch (error) {
+      // Not sent: the echo goes, the words come back to the composer.
+      setDraft((held) => (held === "" ? text : held));
       const failure = sendFailure(error instanceof ServerError ? error : {});
       if (failure.place === "banner") setNotice(failure);
       else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
     } finally {
+      setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
       setSending(false);
     }
   }, [connection, viewerId, streaming, put, stick]);
@@ -216,6 +275,8 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     resolveResource: () => null,
     openLink: (url, info) => setPendingLink({ url, from: info.from }),
   }), []);
+  // A link in the agent's words goes the same way as one in an interface: nothing opens until the reader says so.
+  const onLink = useCallback((url: string) => setPendingLink({ url, from: "message" }), []);
   const byId = useMemo(() => new Map(chat.messages.map((m) => [m.id, m])), [chat.messages]);
   const replies = useMemo(() => {
     const map = new Map<string, ChatAgentMessage[]>();
@@ -229,9 +290,20 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   }, [chat.messages]);
   const liveIds = useMemo(() => new Set(chat.messages.filter((m) => m.kind === "agent" && m.surface !== null).slice(-LIVE_BLOCKS).map((m) => m.id)), [chat.messages]);
   const NO_REPLIES = useMemo<ChatAgentMessage[]>(() => [], []);
+  /** A row's React key. A person's message and the answer to it are keyed by the sender's
+   *  own id of the message, which the local echo has too: the echo's rows BECOME the log's
+   *  rows (the thinking indicator and the reveal go on, nothing is mounted again). The
+   *  log's epoch is in every key: an id that comes again from ANOTHER log (chatStore) is
+   *  another row, so the old one's surface, guest instance and coordinator are disposed. */
+  const keyOf = (message: ChatMessage): string => {
+    if (message.kind === "user") return `${chat.epoch}:u:${message.actorId}:${message.clientMessageId}`;
+    const asked = message.cause.kind === "generate" ? byId.get(message.cause.userMessageId) : undefined;
+    return asked?.kind === "user" ? `${chat.epoch}:a:${asked.actorId}:${asked.clientMessageId}` : `${chat.epoch}:${message.id}`;
+  };
 
   const scripted = health?.provider === "scripted";
   const empty = chat.loaded && count === 0;
+  const first = chat.messages[0] ?? echoes[0]?.user;
   let banner: ReactNode = null;
   if (!connection.token) {
     banner = (
@@ -303,15 +375,12 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
             {count > 0 ? (
               <>
                 <div className="chat-start"><MessageListNotice>Beginning of #{CHANNEL_NAME}</MessageListNotice></div>
-                <MessageListDateDivider><time dateTime={new Date(chat.messages[0]!.at).toISOString().slice(0, 10)}>{new Intl.DateTimeFormat(undefined, { dateStyle: "long" }).format(chat.messages[0]!.at)}</time></MessageListDateDivider>
+                <MessageListDateDivider><time dateTime={new Date(first!.at).toISOString().slice(0, 10)}>{new Intl.DateTimeFormat(undefined, { dateStyle: "long" }).format(first!.at)}</time></MessageListDateDivider>
               </>
             ) : null}
             {chat.messages.map((message) => (
               <MessageRow
-                // The log's epoch is in the key: a message id that comes again from ANOTHER log
-                // (chatStore) is another row, so the old one's surface, guest instance and
-                // coordinator are disposed and nothing of it is reused.
-                key={`${chat.epoch}:${message.id}`}
+                key={keyOf(message)}
                 message={message}
                 replies={replies.get(message.id) ?? NO_REPLIES}
                 origin={message.kind === "agent" && message.cause.kind === "action" ? ((byId.get(message.cause.messageId) as ChatAgentMessage | undefined) ?? null) : null}
@@ -322,8 +391,16 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                 host={host}
                 autoLive={liveIds.has(message.id)}
                 onJump={onJump}
+                onLink={onLink}
               />
             ))}
+            {echoes.flatMap((echo) => {
+              const shared = { replies: NO_REPLIES, origin: null, input: NONE_INPUT, engine, connection, viewerId, host, autoLive: false, onJump };
+              return [
+                <MessageRow key={`${chat.epoch}:u:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.user} {...shared} />,
+                <MessageRow key={`${chat.epoch}:a:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.agent} {...shared} />,
+              ];
+            })}
             <div className="chat-end" aria-hidden />
           </div>
         </MessageList>
@@ -337,7 +414,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
         <div className="chat-column">
           {pendingLink ? (
             <Banner status="info" size="sm" className="chat-linkbar" data-testid="link-bar">
-              <BannerTitle>An interface wants to open a link</BannerTitle>
+              <BannerTitle>{pendingLink.from === "message" ? "Open this link from the agent's message?" : "An interface wants to open a link"}</BannerTitle>
               <BannerDescription><code>{pendingLink.url}</code></BannerDescription>
               <BannerAction>
                 <Button variant="ghost" size="md" onClick={() => setPendingLink(null)}>Don't open</Button>
@@ -382,8 +459,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                   </label>
                 </ComposerActions>
                 <ComposerMeta>
-                  {activity.stoppable ? <Button type="button" variant="outline" size="md" data-testid="stop-button" onClick={() => stop(activity.stoppable!)}><StopIcon width={14} height={14} />Stop</Button> : null}
-                  <ComposerSubmit size="icon-md" aria-label="Send" data-testid="send-button" disabled={!status.canSend}><SendIcon /></ComposerSubmit>
+                  {/* One button in one place: it stops while an answer is being written, else it sends. */}
+                  {activity.stoppable
+                    ? <Button type="button" variant="default" size="icon-md" className="chat-stop" aria-label="Stop the answer" title="Stop the answer" data-testid="stop-button" onClick={() => stop(activity.stoppable!)}><StopIcon width={14} height={14} /></Button>
+                    : <ComposerSubmit size="icon-md" aria-label="Send" data-testid="send-button" disabled={!status.canSend}><SendIcon /></ComposerSubmit>}
                 </ComposerMeta>
               </ComposerToolbar>
             </Composer>

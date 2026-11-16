@@ -16,11 +16,15 @@
     "@genui/session": "workspace:*",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@sprout-ui/state-action": "workspace:*",
+    "mdast-util-from-markdown": "2.0.3",
+    "mdast-util-gfm": "3.1.0",
+    "micromark-extension-gfm": "3.0.0",
     "react": "^19",
     "react-dom": "^19"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",
+    "@types/mdast": "4.0.4",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "tailwindcss": "^4",

@@ -12,6 +12,12 @@ export const SendIcon = (props: SVGProps<SVGSVGElement>) => (
 export const StopIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" /></svg>
 );
+export const CopyIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>
+);
+export const CheckIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="m5 12 5 5 9-10" /></svg>
+);
 export const ChevronIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><path d="m9 6 6 6-6 6" /></svg>
 );

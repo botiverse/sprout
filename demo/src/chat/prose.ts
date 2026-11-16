@@ -1,8 +1,8 @@
 /**
  * An agent message's text as what the page draws: prose and the places where a fenced
- * genui block stood (splitMessage), and prose as simple blocks (parseProse): paragraphs,
- * lists, inline code, bold. Pure. This is deliberately not Markdown: the agent's words
- * are text, and nothing in them becomes markup, a link or an image.
+ * genui block stood (splitMessage), and a PERSON's words as simple blocks (parseProse):
+ * paragraphs, lists, inline code, bold; nothing else in them becomes markup. The agent's
+ * words are Markdown (markdown.ts). Pure.
  */
 import { FenceParser } from "../../../demo-server/src/fence";
 
@@ -11,9 +11,22 @@ export type Segment =
   /** The `index`-th genui block of the message (0 = the message's own interface). */
   | { kind: "block"; index: number; id: string | null; source: string; complete: boolean };
 
+/** A last line that has no newline yet and may still become a fence line (the parser's own rule). */
+function fenceTail(text: string): number {
+  const start = text.lastIndexOf("\n") + 1;
+  const line = text.slice(start);
+  if (!line) return 0;
+  const may = line.length <= 3 ? "```".startsWith(line) : line.startsWith("```") && ("```genui".startsWith(line.slice(0, 8)) || /^```[ \t\r]*$/.test(line));
+  return may ? line.length : 0;
+}
+
 /** The message in order: prose, block, prose... An unclosed block (still streaming) is
- *  last and `complete: false`; its source so far is never shown as prose. */
-export function splitMessage(text: string): Segment[] {
+ *  last and `complete: false`; its source so far is never shown as prose.
+ *  `final: false`: the text is still being written. A last line that may yet turn out to
+ *  be a fence is then left out, so that the prose only ever grows at its end (the view
+ *  reveals it character by character) and backticks of a fence never flash as words. */
+export function splitMessage(text: string, final = true): Segment[] {
+  if (!final) text = text.slice(0, text.length - fenceTail(text));
   const segments: Segment[] = [];
   let blocks = 0;
   const last = () => segments[segments.length - 1];
@@ -113,4 +126,45 @@ export function parseProse(text: string): ProseBlock[] {
   }
   flush();
   return blocks;
+}
+
+/** The characters of a message's prose, all segments together: what a reveal counts. */
+export function proseOf(segments: readonly Segment[]): string {
+  let text = "";
+  for (const segment of segments) if (segment.kind === "prose") text += segment.text;
+  return text;
+}
+
+/**
+ * The segments as far as `shown` characters of prose are revealed: prose is cut there,
+ * and a block is there as soon as all the prose in front of it is (its own content is
+ * not text and is not paced by the reveal). `tail`: the index of the prose segment the
+ * reveal is in, when the last thing visible is prose.
+ */
+export function cutSegments(segments: readonly Segment[], shown: number): { segments: Segment[]; tail: number | null } {
+  const out: Segment[] = [];
+  let left = shown;
+  let tail: number | null = null;
+  for (const segment of segments) {
+    if (segment.kind === "block") {
+      if (left < 0) break;
+      out.push(segment);
+      tail = null;
+      continue;
+    }
+    if (left <= 0) {
+      left = -1;
+      break;
+    }
+    if (segment.text.length <= left) {
+      out.push(segment);
+      left -= segment.text.length;
+    } else {
+      out.push({ kind: "prose", text: segment.text.slice(0, left) });
+      left = -1;
+    }
+    tail = out.length - 1;
+    if (left < 0) break;
+  }
+  return { segments: out, tail };
 }

@@ -12,7 +12,8 @@
   "files": ["dist"],
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "typecheck:tsc": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
     "@genui/protocol": "workspace:*"

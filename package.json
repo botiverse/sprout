@@ -2,7 +2,9 @@
   "name": "genui",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.0.0" },
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "packageManager": "pnpm@12.11.2",
   "scripts": {
     "build": "pnpm -r run build",
@@ -10,6 +12,7 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "6.0.3",
     "vitest": "^5.0.3"
   }

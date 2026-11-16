@@ -3,7 +3,7 @@
  * lifecycle, versions, scheduling and effects. No React, no DOM, no sockets.
  */
 export { prepare, quickjsRuntime } from "./prepare";
-export { DEFAULT_LIMITS } from "./surface";
+export { BudgetError, DEFAULT_LIMITS, MAX_CATCH_UP_MS, SUPPORTED_CAPABILITIES } from "./surface";
 export { FrameGate } from "./frameGate";
 export type { FrameClock } from "./frameGate";
 export { FRAME_FALLBACK_MS, coalescePerFrame, immediate } from "./scheduling";
@@ -13,7 +13,7 @@ export type { EventValidityInput, LiveBindings, SurfaceEvent } from "./eventVali
 export { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 export type { PendingOperation, SharedObject } from "./sharedOps";
 export type {
-  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, HostScheduler, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
+  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, HostScheduler, InertReason, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
   SessionDiagnosticPhase, StateOperation, StateReceipt, Surface, SurfaceEnvelope, SurfaceFrame, SurfaceHost, SurfaceLimits, SurfaceOptions,
   SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";

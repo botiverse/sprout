@@ -59,6 +59,19 @@ export type SurfaceStatus =
   | "final-invalid"
   | "disposed";
 
+/**
+ * Why the picture is not interactive:
+ *  - "final-invalid": finishSource failed. Nothing runs (no tick, a receipt draws nothing)
+ *    until a new source revision;
+ *  - "frame-rejected": the guest rendered a frame the session did not commit (invalid,
+ *    over a quota, or the render after a rollback failed). The guest goes on (timers,
+ *    receipts); the next valid frame makes the surface live again. Nothing is retried;
+ *  - "source-replaced": a new source revision started; the old picture stays until the
+ *    new program's first frame;
+ *  - "disposed".
+ */
+export type InertReason = "final-invalid" | "frame-rejected" | "source-replaced" | "disposed";
+
 export interface FrameResult {
   /** A new frame came out of this call. false: the tree the host holds stays as it is. */
   changed: boolean;
@@ -68,11 +81,13 @@ export interface FrameResult {
   /** What the guest asked of the host in this call. Data: the session executes none of it. */
   effects: Effect[];
   status: SurfaceStatus;
-  /** The tree the host holds is a picture only: finishSource failed ("final-invalid"),
-   *  or the surface is disposed. Every event of it is refused as STALE_EVENT, its timers
-   *  do not run, and a receipt draws nothing, until a new source revision renders. A
-   *  renderer shows it as not interactive and sends no events. */
+  /** The tree the host holds is a picture only: none of its events is live (each is
+   *  refused as STALE_EVENT; none is replayed later). A renderer shows it as not
+   *  interactive, says so, keeps a person's unsent text, and sends no events. Why is
+   *  `inertReason`. It ends when a later valid frame is committed (for "final-invalid":
+   *  a frame of a new source revision). */
   inert: boolean;
+  inertReason?: InertReason;
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
   /** Shared-state operations that lost their place in this call (a concurrent snapshot, a
@@ -179,7 +194,10 @@ export interface SurfaceLimits {
   maxPendingRequests?: number;
   /** UTF-8 bytes of one frame's JSON text; a larger frame is refused before it is parsed. Default 1 MiB. */
   maxFrameBytes?: number;
-  /** How far the guest's clock jumps when the surface becomes visible again, at most. Default 1000 ms. */
+  /** How far the guest's clock jumps when the surface becomes visible again, at most.
+   *  Default 0: the clock goes on from the point where it stopped. A host may choose a
+   *  value in 0..1000 ms (anything else is brought into that range) and says so in its
+   *  manifest; an overdue interval still runs once, not once per missed period. */
   maxCatchUpMs?: number;
 }
 
@@ -198,7 +216,11 @@ export interface SurfaceOptions {
    *  "web-open/1" (lower-case tags are HTML / SVG elements under the catalog's open
    *  policy, or the protocol's default floor when the catalog has none). */
   profile?: Profile;
-  /** Reserved: named capabilities the host grants. Not read yet (see NOTES.md). */
+  /** Named capabilities. `false` switches an implemented one off (sharedState, reply,
+   *  openLink): the program's request is then EFFECT_SUPPRESSED. A name this session
+   *  does not implement (useAction, actionResults, modules, reducedMotion, anything
+   *  else) is answered with an UNSUPPORTED_CAPABILITY diagnostic on the first call and is
+   *  false in `surface.capabilities()`: it is never accepted and ignored. */
   capabilities?: Record<string, unknown>;
   /** The confirmed shared state, when the host has it already. Default: revision 0, {}. */
   initialState?: { revision: number; state: Record<string, JsonValue> };
@@ -258,6 +280,10 @@ export interface Surface {
   status(): SurfaceStatus;
   /** See FrameResult.inert. */
   inert(): boolean;
+  inertReason(): InertReason | null;
+  /** What this surface can do: every known capability, true only when it is implemented
+   *  and not switched off. */
+  capabilities(): Record<string, boolean>;
   schedule(): SurfaceSchedule;
   /** Unconfirmed operations, oldest first: the one that is out (`sent`) and the ones that
    *  wait behind it, shown locally. */
@@ -284,6 +310,12 @@ export interface CompilerApi {
 }
 
 export interface PrepareOptions {
+  /** The page's budget for guest instances, across every surface of this prepare(). A
+   *  finishSource that must run the strict program in a new instance needs room for a
+   *  second one for the moment of the switch: without it the finish fails with
+   *  LIMIT_EXCEEDED (final-invalid) instead of going over. createSurface throws
+   *  BudgetError. Default: no budget (unlimited). */
+  budget?: { maxGuests?: number; maxGuestMemoryBytes?: number };
   /** The unrepeatable id of this session instance, in front of every default operation /
    *  request id. Default: 128 random bits from the platform's crypto. Where there is no
    *  crypto and none is given, default ids are unavailable (see SurfaceHost.newId). */

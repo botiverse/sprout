@@ -133,21 +133,32 @@ export default function A() {
 }
 `;
 
-  it("reuses the loaded program when the strict output is the bytes that are loaded: nothing runs again", () => {
+  it("reuses the instance only when all it ever ran is the strict program, loaded whole and untouched: nothing runs again", () => {
     const surface = surfaceOf(prepared);
     surface.appendSource({ revision: 1, offset: 0, text: WHOLE });
     const preview = surface.current()!;
     expect(allText(preview.tree)).toBe("loads 1 n 0add");
-    click(surface, "add");
     const before = { ...counters };
-    const frame = surface.current()!;
     const end = surface.finishSource({ revision: 1 });
     expect(end).toMatchObject({ changed: false, frame: null, status: "ready", diagnostics: [] });
     expect(counters).toEqual(before);
-    expect(surface.current()).toBe(frame);
+    expect(surface.current()).toBe(preview);
+    expect(surface.current()!.envelope.runtimeEpoch).toBe(1);
     // The handlers of the tree on screen are the ones of the loaded program: still live.
-    expect(allText(click(surface, "add").frame!.tree)).toBe("loads 1 n 2add");
+    expect(allText(click(surface, "add").frame!.tree)).toBe("loads 1 n 1add");
     surface.dispose();
+
+    // Step 5 (the stricter reading of ruling 1, "the initial baseline is compatible"): an
+    // instance a person's event or a tick has reached is not at its baseline. It is not
+    // kept: the strict program starts in a new one and the preview's local state resets.
+    const touched = surfaceOf(prepared);
+    touched.appendSource({ revision: 1, offset: 0, text: WHOLE });
+    expect(allText(click(touched, "add").frame!.tree)).toBe("loads 1 n 1add");
+    const switched = touched.finishSource({ revision: 1 });
+    expect(switched).toMatchObject({ changed: true, status: "ready", inert: false });
+    expect(switched.frame!.envelope.runtimeEpoch).toBe(2);
+    expect(allText(switched.frame!.tree)).toBe("loads 1 n 0add");
+    touched.dispose();
   });
 
   it("reloads once when the bytes differ (here: the program was loaded by statements)", () => {

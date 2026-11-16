@@ -79,7 +79,7 @@ describe("tick: the host's clock drives the guest's timers", () => {
 });
 
 describe("setVisibility", () => {
-  it("not visible: ticks do not reach the guest and nothing is armed; back: one bounded catch-up", () => {
+  it("not visible: ticks do not reach the guest and nothing is armed; back: the clock goes on from where it stopped (no catch-up)", () => {
     const host = fakeHost();
     const frames: FrameResult[] = [];
     const surface = surfaceOf(prepared, { host: { now: host.now, scheduler: host.scheduler, onFrame: (r) => frames.push(r) } });
@@ -100,24 +100,41 @@ describe("setVisibility", () => {
     expect(counters.tick).toBe(ticks);
     expect(allText(surface.current()!.tree)).toBe("n 1 t 1100");
 
-    // Back after a minute: the interval runs once (not 600 times), and the guest's clock
-    // moved by the catch-up bound (1000 ms), not by the minute.
+    // Back after a minute (ruling 7, maxCatchUpMs 0 by default): the guest's clock goes on
+    // from 1100, where it stopped. Nothing is due at once: the interval's next deadline
+    // (1200 on the guest's clock) is 100 ms away, and it is armed for then.
     surface.setVisibility({ visible: true });
     expect(host.pending()).toBe(1);
     host.timeouts();
-    expect(allText(surface.current()!.tree)).toBe("n 2 t 2100");
-    expect(counters.tick - ticks).toBe(1);
-    // From there it goes on at its pace, on the host's clock.
+    expect(allText(surface.current()!.tree)).toBe("n 1 t 1100");
+    expect(counters.tick).toBe(ticks);
     expect(surface.schedule().nextAt).toBe(host.now() + 100);
     host.advance(100);
     host.timeouts();
-    expect(allText(surface.current()!.tree)).toBe("n 3 t 2200");
+    expect(allText(surface.current()!.tree)).toBe("n 2 t 1200");
+    expect(counters.tick - ticks).toBe(1);
+    host.advance(100);
+    host.timeouts();
+    expect(allText(surface.current()!.tree)).toBe("n 3 t 1300");
     surface.dispose();
   });
 
-  it("background (not foreground) freezes too; a short absence is caught up exactly", () => {
+  it("a host may choose a catch-up of at most 1000 ms; an overdue interval then runs once", () => {
     const host = fakeHost();
-    const surface = surfaceOf(prepared, { host: { now: host.now }, limits: { maxCatchUpMs: 5000 } });
+    const surface = surfaceOf(prepared, { host: { now: host.now }, limits: { maxCatchUpMs: 60_000 } });
+    surface.setSource({ revision: 1, source: CLOCK, finished: true });
+    surface.setVisibility({ visible: false });
+    host.advance(60_000);
+    surface.setVisibility({ visible: true });
+    // 60 000 is brought to the bound: the clock jumped by 1000, not by the minute, and the
+    // interval (100 ms) ran once, not ten times.
+    expect(allText(surface.tick().frame!.tree)).toBe("n 1 t 2000");
+    surface.dispose();
+  });
+
+  it("background (not foreground) freezes too; with a chosen catch-up a short absence is caught up exactly", () => {
+    const host = fakeHost();
+    const surface = surfaceOf(prepared, { host: { now: host.now }, limits: { maxCatchUpMs: 1000 } });
     surface.setSource({ revision: 1, source: CLOCK, finished: true });
     surface.setVisibility({ foreground: false, reducedMotion: true });
     expect(codes(surface.tick())).toEqual(["NOT_VISIBLE"]);

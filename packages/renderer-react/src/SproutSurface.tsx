@@ -28,7 +28,7 @@ import type { ReactNode, SyntheticEvent } from "react";
 import { flushSync } from "react-dom";
 import type { Catalog, Diagnostic, JsonValue, Profile } from "@genui/protocol";
 import { applyOperations, coalescePerFrame } from "@genui/session";
-import type { CompilerFeatures, Effect, FrameResult, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
+import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutFrameProps } from "./SproutFrame";
@@ -119,18 +119,40 @@ export interface SproutSurfaceProps {
   /** A host's own notice for a node that cannot be drawn (localization). */
   renderNotice?(info: NoticeInfo): ReactNode;
   /** A host's own text for the block's error state. Default: the diagnostics' messages. */
-  renderProblems?(problems: readonly Diagnostic[], state: { status: SurfaceStatus; inert: boolean; hasTree: boolean }): ReactNode;
+  renderProblems?(problems: readonly Diagnostic[], state: ProblemState): ReactNode;
+  /** A host's own text for a block that is still being generated (default: an English sentence). Return null for none. */
+  renderPreviewNote?(): ReactNode;
+}
+
+/** What the block's status line is about. */
+export interface ProblemState {
+  status: SurfaceStatus;
+  inert: boolean;
+  /** Why the picture does not respond, when it does not (@genui/session InertReason). */
+  inertReason: InertReason | null;
+  hasTree: boolean;
 }
 
 interface View {
   frame: SurfaceFrame | null;
   status: SurfaceStatus;
   inert: boolean;
+  inertReason: InertReason | null;
   /** What the block's error state shows. */
   problems: readonly Diagnostic[];
 }
 
-const EMPTY_VIEW: View = { frame: null, status: "empty", inert: false, problems: [] };
+const EMPTY_VIEW: View = { frame: null, status: "empty", inert: false, inertReason: null, problems: [] };
+
+/** What a person is told when the picture does not respond (ruling 13: never a block that looks live and drops clicks). */
+const INERT_TEXT: Record<InertReason, string> = {
+  "final-invalid": "This block could not be finished. What is shown is its last preview and does not respond.",
+  "frame-rejected": "This block's last update could not be shown. What is shown is the picture before it and does not respond until the block updates again.",
+  "source-replaced": "A new version of this block is being generated. What is shown is the previous one and does not respond.",
+  disposed: "This block is closed.",
+};
+/** Ruling 2 / 3: a preview says that it is one. */
+const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and what you change here may reset when it is finished.";
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
@@ -161,12 +183,12 @@ class Boundary extends Component<{ resetKey: unknown; onError(message: string): 
 
 const PROBLEM_STYLE = { color: "var(--sprout-danger, #b42318)" } as const;
 
-function Problems({ problems, view, render }: { problems: readonly Diagnostic[]; view: { status: SurfaceStatus; inert: boolean; hasTree: boolean }; render?: SproutSurfaceProps["renderProblems"] }): ReactNode {
+function Problems({ problems, view, render }: { problems: readonly Diagnostic[]; view: ProblemState; render?: SproutSurfaceProps["renderProblems"] }): ReactNode {
   const custom = render?.(problems, view);
   if (custom !== undefined && custom !== null) return custom;
   return (
     <div data-sprout-problems="" role="status" style={PROBLEM_STYLE}>
-      {view.status === "final-invalid" ? <div>{view.hasTree ? "This block could not be finished. What is shown is its last preview and does not respond." : "This block could not be shown."}</div> : null}
+      {view.inertReason !== null ? <div data-sprout-inert-reason={view.inertReason}>{view.hasTree ? INERT_TEXT[view.inertReason] : "This block could not be shown."}</div> : null}
       {problems.map((problem, index) => (
         // oxlint-disable-next-line react/no-array-index-key -- A list of messages that is replaced as a whole.
         <div key={index} data-code={problem.code}>
@@ -218,9 +240,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // found a problem or drew a frame.
     const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "deferred";
     const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
-    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
+    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
     let commitMs = 0;
-    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.problems !== before.problems) {
+    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.problems !== before.problems) {
       viewRef.current = next;
       committed.current = next.frame;
       const t0 = environment.now();
@@ -325,7 +347,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       setView(EMPTY_VIEW);
     } catch (e) {
       const problem: Diagnostic = { code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
-      viewRef.current = { ...EMPTY_VIEW, status: "final-invalid", inert: true, problems: [problem] };
+      viewRef.current = { ...EMPTY_VIEW, status: "final-invalid", inert: true, inertReason: "final-invalid", problems: [problem] };
       setView(viewRef.current);
       report([problem], "renderer");
     } finally {
@@ -482,7 +504,11 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const streaming = view.status === "preview";
   // A compile error of a prefix is the normal state of a stream: not shown while it runs.
   const shown = streaming ? view.problems.filter((p) => p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
-  const status = shown.length > 0 || view.status === "final-invalid" ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, hasTree: tree !== null }} render={props.renderProblems} /> : null;
+  const problems = shown.length > 0 || view.inertReason !== null ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, inertReason: view.inertReason, hasTree: tree !== null }} render={props.renderProblems} /> : null;
+  // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
+  const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;
+  const note = streaming && tree !== null && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
+  const status = problems || note ? <>{note}{problems}</> : null;
 
   return (
     <SproutFrame
@@ -495,7 +521,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-surface": surfaceId,
         "data-sprout-status": view.status,
         "data-sprout-profile": profile,
-        "data-sprout-inert": view.inert ? "" : undefined,
+        "data-sprout-inert": view.inert ? (view.inertReason ?? "") : undefined,
         "data-sprout-paused": paused ? "" : undefined,
       }}
     >
@@ -504,8 +530,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         className={`${idPrefix}scope`}
         data-sprout-tree=""
         data-sprout-streaming={streaming ? "" : undefined}
-        // A failed finish: the last preview stays as a picture. `inert` takes it out of
-        // focus, clicks and the accessibility tree; dispatch refuses as well.
+        // A picture only (a failed finish, a rejected frame, a replaced source): `inert`
+        // takes it out of focus, clicks and the accessibility tree; dispatch refuses as
+        // well. A text field keeps what was typed (the DOM node stays).
         inert={view.inert}
         aria-disabled={view.inert ? true : undefined}
         style={{ minWidth: 0, containerType: "inline-size", ...(view.inert ? { opacity: 0.6 } : null) }}
@@ -541,7 +568,7 @@ export function SproutSurface(props: SproutSurfaceProps): ReactNode {
       footer={props.footer}
       className={props.className}
       data={{ "data-sprout-surface": surfaceId, "data-sprout-status": "final-invalid", "data-sprout-inert": "" }}
-      status={<Problems problems={[{ code: "ENGINE_FAILED", phase: "engine", message: crash ?? "the surface failed" }]} view={{ status: "final-invalid", inert: true, hasTree: false }} render={props.renderProblems} />}
+      status={<Problems problems={[{ code: "ENGINE_FAILED", phase: "engine", message: crash ?? "the surface failed" }]} view={{ status: "final-invalid", inert: true, inertReason: "final-invalid", hasTree: false }} render={props.renderProblems} />}
     />
   );
   return (

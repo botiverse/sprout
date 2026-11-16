@@ -306,7 +306,7 @@ describe("timers and visibility", () => {
     expect(env.pending()).toBe(0);
   });
 
-  it("off screen or in a hidden tab nothing is armed; back, an interval that fell behind runs once", () => {
+  it("off screen or in a hidden tab nothing is armed; back, the clock goes on from where it stopped", () => {
     const env = fakeEnvironment();
     const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={CLOCK} environment={env.environment} />);
     env.advance(110);
@@ -319,8 +319,14 @@ describe("timers and visibility", () => {
     expect(text(m.container)).toBe("tick 1");
     env.setVisible(true);
     expect(env.pending()).toBe(1);
+    // Step 5 (ruling 7): no catch-up jump. The guest's clock stopped 10 ms into the
+    // interval's second period (at 110 of 200), so nothing is due at once ...
     env.timeouts();
     env.advance(1);
+    env.timeouts();
+    expect(text(m.container)).toBe("tick 1");
+    // ... and the interval runs when the rest of its period has passed on the resumed clock.
+    env.advance(100);
     env.timeouts();
     expect(text(m.container)).toBe("tick 2");
     // A hidden tab is the same.

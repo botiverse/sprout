@@ -5,7 +5,7 @@
  */
 import { StreamCompiler, compileStrict } from "@genui/compiler";
 import { createBlock, initEngine } from "@genui/runtime";
-import { SurfaceImpl } from "./surface";
+import { BudgetError, SurfaceImpl } from "./surface";
 import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
 
 /** @genui/runtime's QuickJS, one runtime per surface. */
@@ -36,7 +36,38 @@ export async function prepare(options: PrepareOptions = {}): Promise<Prepared> {
   let sequence = 0;
   const ids = { next: (): string | null => (sessionInstanceId === null ? null : `${sessionInstanceId}.${++sequence}`) };
   const given = options.runtime;
-  const factory = given ? (typeof given === "function" ? await given() : given) : await quickjsRuntime(options.engine);
+  const real = given ? (typeof given === "function" ? await given() : given) : await quickjsRuntime(options.engine);
+  // The page's budget: every live guest instance counts, with the memory limit it was
+  // given (a reservation, not its use). A candidate instance of a finish counts too.
+  const budget = options.budget;
+  let guests = 0;
+  let reserved = 0;
+  const factory: GuestRuntimeFactory = !budget
+    ? real
+    : {
+        engine: real.engine,
+        isolated: real.isolated,
+        createGuest(hostNames, callbacks, blockOptions) {
+          const memory = blockOptions.memoryLimit ?? 0;
+          if (budget.maxGuests !== undefined && guests + 1 > budget.maxGuests) throw new BudgetError(`${guests} guest instances are alive, the budget is ${budget.maxGuests}`);
+          if (budget.maxGuestMemoryBytes !== undefined && reserved + memory > budget.maxGuestMemoryBytes) throw new BudgetError(`${reserved} bytes of guest memory are reserved, ${memory} more would pass the budget of ${budget.maxGuestMemoryBytes}`);
+          const block = real.createGuest(hostNames, callbacks, blockOptions);
+          guests++;
+          reserved += memory;
+          let alive = true;
+          return {
+            ...block,
+            dispose() {
+              if (alive) {
+                alive = false;
+                guests--;
+                reserved -= memory;
+              }
+              block.dispose();
+            },
+          };
+        },
+      };
   const compiler = options.compiler ?? { StreamCompiler, compileStrict };
   return {
     sessionInstanceId,

@@ -3,7 +3,7 @@
  * No design system: catalog components come in as a map (see @genui/catalog-raft-ui).
  */
 export { SproutSurface } from "./SproutSurface";
-export type { EmitActionEffect, InitStateEffect, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
+export type { EmitActionEffect, InitStateEffect, ProblemState, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
 export { FRAME_WALL, SproutFrame } from "./SproutFrame";
 export type { SproutFrameProps } from "./SproutFrame";
 export { createSourceStream } from "./sourceStream";

@@ -1135,6 +1135,565 @@
      }
     }
    ]
+  },
+  {
+   "name": "a rejected frame keeps the picture and switches interaction off; the next valid frame switches it on; an event of the old frame stays refused",
+   "ruling": "13 (rejected frames)",
+   "description": "A frame may hold at most 2000 bytes here. A click makes the program render a 5000-character text: that frame is over the quota and is refused as a whole. Ruling 13: the previous picture may stay but must be read-only, with an explicit status; a click on it must not look possible and be dropped silently, must not reach the replaced handler table, and nothing is replayed. So: the dispatch reports LIMIT_EXCEEDED, no new frame, inert, the text on screen is the old one; a second click is STALE_EVENT. An ordinary invalid frame is not retried: recovery is the next valid frame (here a timer makes the text small again): interaction is on again. The frames so far are 1 (first), 2 (refused), 3 (recovered): an event that names frame 1 is still refused.",
+   "options": {
+    "limits": {
+     "maxFrameBytes": 2000
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [big, setBig] = useState(false);\n  return <Stack><Text>{big ? \"x\".repeat(5000) : \"small\"} </Text><Button onClick={() => { setBig(true); setTimeout(() => setBig(false), 100); }}>go</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "inert": false,
+      "text": "small go"
+     }
+    },
+    {
+     "do": "click",
+     "label": "go",
+     "expect": {
+      "codes": [
+       "LIMIT_EXCEEDED"
+      ],
+      "changed": false,
+      "inert": true,
+      "status": "ready",
+      "text": "small go"
+     }
+    },
+    {
+     "do": "click",
+     "label": "go",
+     "expect": {
+      "codes": [
+       "STALE_EVENT"
+      ],
+      "changed": false,
+      "inert": true,
+      "text": "small go"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 200,
+     "expect": {
+      "codes": [],
+      "changed": true,
+      "inert": false,
+      "text": "small go"
+     }
+    },
+    {
+     "do": "click",
+     "label": "go",
+     "stale": {
+      "frameRevision": 1
+     },
+     "expect": {
+      "codes": [
+       "STALE_EVENT"
+      ],
+      "changed": false,
+      "inert": false,
+      "text": "small go"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a legal empty tree is committed and clears the block; a program without a root keeps the old tree",
+   "ruling": "extra (empty root)",
+   "description": "Ruling, 'two more connections': a legal root = [] is a visible clearing and is committed; NO_ROOT_COMPONENT / a compile that is not ready may keep the old tree; EMPTY_TREE must not swallow a legal conditional clearing. Revision 1 hides itself on a click: the frame is committed with nothing in it. Revision 2 is a preview without a root component: the tree on screen (empty) stays and that is NO_ROOT_COMPONENT, not a frame. Revision 3 shows text again; revision 4 is a streamed preview whose root returns null: committed as empty, also while it is only a preview.",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [shown, setShown] = useState(true);\n  return shown ? <Button onClick={() => setShown(false)}>hide</Button> : null;\n}\n",
+     "expect": {
+      "status": "ready",
+      "text": "hide",
+      "emptyTree": false
+     }
+    },
+    {
+     "do": "click",
+     "label": "hide",
+     "expect": {
+      "changed": true,
+      "emptyTree": true,
+      "codesExclude": [
+       "EMPTY_TREE"
+      ],
+      "inert": false,
+      "status": "ready"
+     }
+    },
+    {
+     "do": "feed",
+     "revision": 2,
+     "chunk": 1000,
+     "source": "const x = 1;\n",
+     "expect": {
+      "changed": false,
+      "codesInclude": [
+       "NO_ROOT_COMPONENT"
+      ],
+      "emptyTree": true
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 3,
+     "finished": true,
+     "source": "export default function A() {\n  return <Text>one</Text>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "text": "one"
+     }
+    },
+    {
+     "do": "feed",
+     "revision": 4,
+     "chunk": 1000,
+     "source": "export default function A() {\n  return null;\n}\n",
+     "expect": {
+      "status": "preview",
+      "changed": true,
+      "emptyTree": true,
+      "codesExclude": [
+       "EMPTY_TREE"
+      ],
+      "inert": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "hidden: the guest's clock stops, and goes on from that point when shown again (no catch-up jump)",
+   "ruling": "7 (clock)",
+   "description": "An interval of 100 ms counts and shows the guest's performance.now(). The clock starts at 0. At 100 the interval runs (n 1, t 100; next deadline 200). At 150 the surface is hidden. 5000 ms pass: a tick is refused (NOT_VISIBLE) and nothing changes. Shown again at host time 5150: ruling 7, the default maxCatchUpMs is 0 and the clock continues from the pause point, so the guest's clock is still 150, nothing is due (a tick changes nothing), and 50 ms later it is 200: the interval runs once (n 2, t 200), not 50 times and not at a clock of 1150.",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function Clock() {\n  const [n, setN] = useState(0);\n  const [t, setT] = useState(0);\n  useEffect(() => {\n    const id = setInterval(() => { setN((v) => v + 1); setT(Math.round(performance.now())); }, 100);\n    return () => clearInterval(id);\n  }, []);\n  return <Text>n {n} t {t}</Text>;\n}\n",
+     "expect": {
+      "text": "n 0 t 0"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 100,
+     "expect": {
+      "changed": true,
+      "text": "n 1 t 100"
+     }
+    },
+    {
+     "do": "visibility",
+     "advance": 50,
+     "visibility": {
+      "visible": false
+     },
+     "expect": {
+      "changed": false,
+      "codes": []
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 5000,
+     "expect": {
+      "codes": [
+       "NOT_VISIBLE"
+      ],
+      "changed": false,
+      "text": "n 1 t 100"
+     }
+    },
+    {
+     "do": "visibility",
+     "visibility": {
+      "visible": true
+     },
+     "expect": {
+      "changed": false
+     }
+    },
+    {
+     "do": "tick",
+     "expect": {
+      "codes": [],
+      "changed": false,
+      "text": "n 1 t 100"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 50,
+     "expect": {
+      "changed": true,
+      "text": "n 2 t 200"
+     }
+    }
+   ]
+  },
+  {
+   "name": "the finished program is the same whether it came in 16, 64 or 256 character chunks, at once, or with a click in the preview",
+   "ruling": "1 (finishSource)",
+   "description": "A ref is assigned in the component body: one character earlier that line is `seen.current = seen` (a prefix can leave state a complete program never makes). Ruling 1: an instance that ran a tolerant prefix or statement loads must not be kept; finish runs the strict program in a new guest; a click in the preview is no exemption, and preview-local state may reset. So after finish every run shows exactly what the one-shot shows (seen 1 n 10), also the run where + was clicked in the preview (n was 11 there). The one-shot has epoch 1; every streamed run finished in a new instance (epoch 2).",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  const [n, setN] = useState(10);\n  return <Stack><Text>seen {seen.current} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "text": "seen 1 n 10 +",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 16,
+     "source": "export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  const [n, setN] = useState(10);\n  return <Stack><Text>seen {seen.current} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview"
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "inert": false,
+      "text": "seen 1 n 10 +",
+      "epoch": 2
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 64,
+     "source": "export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  const [n, setN] = useState(10);\n  return <Stack><Text>seen {seen.current} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "text": "seen 1 n 10 +",
+      "epoch": 2
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 256,
+     "source": "export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  const [n, setN] = useState(10);\n  return <Stack><Text>seen {seen.current} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "text": "seen 1 n 10 +",
+      "epoch": 2
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 64,
+     "source": "export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  const [n, setN] = useState(10);\n  return <Stack><Text>seen {seen.current} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "expect": {
+      "status": "preview",
+      "text": "seen 1 n 11 +"
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "changed": true,
+      "text": "seen 1 n 10 +",
+      "epoch": 2
+     }
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "stale": {
+      "epoch": 1
+     },
+     "expect": {
+      "codes": [
+       "STALE_EVENT"
+      ],
+      "changed": false,
+      "text": "seen 1 n 10 +"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a finish that fails keeps the last preview as a picture: no click, no tick, no effect; the epoch does not move",
+   "ruling": "1 (finishSource)",
+   "description": "The text has no closing brace: the tolerant compile draws a preview, the strict compile of the complete text fails. Ruling 1: final-invalid, the last valid picture stays as a read-only preview with the error shown, the old buttons do not go on executing; the switch is a transaction, so nothing of the old instance is replaced (epoch 1). The timer the preview started does not run any more. A new source revision ends it (a new instance, epoch 2).",
+   "steps": [
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 1000,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  useEffect(() => { const id = setInterval(() => setN((v) => v + 1), 100); return () => clearInterval(id); }, []);\n  return <Stack><Text>ok {n} </Text><Button onClick={() => setN(100)}>b</Button></Stack>;\n",
+     "expect": {
+      "status": "preview",
+      "inert": false,
+      "text": "ok 0 b",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "final-invalid",
+      "inert": true,
+      "changed": false,
+      "codesInclude": [
+       "COMPILE_ERROR"
+      ],
+      "effects": [],
+      "text": "ok 0 b",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "click",
+     "label": "b",
+     "expect": {
+      "codes": [
+       "STALE_EVENT"
+      ],
+      "changed": false,
+      "inert": true,
+      "text": "ok 0 b"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 500,
+     "expect": {
+      "changed": false,
+      "inert": true,
+      "text": "ok 0 b"
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "inert": false,
+      "text": "n 0 +",
+      "epoch": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "streaming sends nothing; the rebuild at finish proposes the initial state exactly once",
+   "ruling": "1 (finishSource) / 3 (preview writes)",
+   "description": "A program with shared state arrives in 16-character chunks. Nothing leaves while it streams (no chunk has an effect; the expectation is on the last one). A click in the preview writes shared state: ruling 3, it is suppressed and rolled back in the frame this very call returns (the text still shows 0), reported as EFFECT_SUPPRESSED, not queued, and not replayed after finish. Finish rebuilds the instance and proposes the defaults once (ruling 1: initialisation is not delivered again because of the rebuild); a second finish does nothing.",
+   "steps": [
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 16,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  return <Stack><Text>n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview",
+      "effects": [],
+      "text": "n 0 +"
+     }
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "expect": {
+      "codes": [
+       "EFFECT_SUPPRESSED"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "n 0 +"
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "effects": [
+       {
+        "type": "initState",
+        "defaults": {
+         "n": 0
+        }
+       }
+      ],
+      "pending": 0,
+      "text": "n 0 +"
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "changed": false,
+      "effects": [],
+      "codes": []
+     }
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 0,
+        "operations": [
+         {
+          "op": "set",
+          "key": "n",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "text": "n 1 +"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an instance is kept only if all it ever ran is the same strict program, loaded whole, and nothing has touched it",
+   "ruling": "1 (finishSource)",
+   "description": "Run 1: a program with a top-level statement is loaded whole on every update; its whole text arrives in one piece without being finished, so the preview's instance has run exactly the strict program, whole, once. Untouched, finish keeps it: no new frame, epoch 1, and the top-level statement did not run again (loads 1). Run 2: the same, but a click reached the instance before finish: it is not at its initial baseline (the stricter reading of 'compatible initial baseline'), so the strict program runs in a new instance (epoch 2; its own global counts loads 1) and the click's local state is gone. Run 3: a program of declarations only is loaded statement by statement while it is a preview; ruling 1 names statement-by-statement loading as a reason to rebuild, so even untouched and with the same text the finish is a new instance (epoch 2). (This vector's first draft expected run 3 to keep its instance, overlooking that a preview of declarations is statement-loaded; the draft was wrong, not the session.)",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "source": "globalThis.loads = (globalThis.loads || 0) + 1;\nexport default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>loads {globalThis.loads} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview",
+      "text": "loads 1 n 0 +",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "changed": false,
+      "codes": [],
+      "text": "loads 1 n 0 +",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "expect": {
+      "text": "loads 1 n 1 +"
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "setSource",
+     "revision": 1,
+     "source": "globalThis.loads = (globalThis.loads || 0) + 1;\nexport default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>loads {globalThis.loads} n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview"
+     }
+    },
+    {
+     "do": "click",
+     "label": "+",
+     "expect": {
+      "text": "loads 1 n 1 +"
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "changed": true,
+      "text": "loads 1 n 0 +",
+      "epoch": 2
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "setSource",
+     "revision": 1,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview",
+      "text": "n 0 +",
+      "epoch": 1
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "changed": true,
+      "text": "n 0 +",
+      "epoch": 2
+     }
+    }
+   ]
   }
  ],
  "eventArguments": {

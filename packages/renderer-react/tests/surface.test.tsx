@@ -195,15 +195,24 @@ describe("events that are not live", () => {
     stream.appendSource("export default function B() {\n  return <Sta");
     expect(text(m.container)).toBe("count 1add");
     expect(button(m.container, "add")).toBe(add);
+    // Step 5 (ruling 13): the picture is marked as not interactive, with the reason, and
+    // says so; it does not look live while it drops clicks.
+    expect(frame(m.container).getAttribute("data-sprout-inert")).toBe("source-replaced");
+    expect(frame(m.container).querySelector("[data-sprout-inert-reason]")!.textContent).toContain("previous one and does not respond");
     seen.diagnostics.length = 0;
     expect(() => add.click()).not.toThrow();
     expect(text(m.container)).toBe("count 1add");
-    expect(seen.codes("dispatch")).toEqual(["STALE_EVENT"]);
+    // The renderer does not send it (the session would refuse it the same way).
+    expect(seen.codes("renderer")).toEqual(["STALE_EVENT"]);
+    expect(seen.codes("dispatch")).toEqual([]);
     expect(seen.results.at(-1)!.result.changed).toBe(false);
-    // The new source goes on and takes over.
+    // The new source goes on and takes over: live again.
     stream.appendSource("ck><Text>second</Text></Stack>;\n}\n");
+    expect(frame(m.container).hasAttribute("data-sprout-inert")).toBe(false);
+    expect(frame(m.container).querySelector("[data-sprout-preview-note]")!.textContent).toContain("Still being generated");
     stream.finishSource();
     expect(text(m.container)).toBe("second");
+    expect(frame(m.container).querySelector("[data-sprout-preview-note]")).toBeNull();
     m.unmount();
   });
 

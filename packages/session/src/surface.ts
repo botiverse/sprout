@@ -26,9 +26,27 @@ import { FrameGate } from "./frameGate";
 import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 import type { PendingOperation, SharedObject } from "./sharedOps";
 import type {
-  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
+  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, InertReason, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
   SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";
+
+/** The longest catch-up a host may choose for a resumed clock (ruling 7). */
+export const MAX_CATCH_UP_MS = 1000;
+/**
+ * What this session implements (true) and what it knows of and does NOT implement
+ * (false): a capability is never accepted and then ignored. A host may switch an
+ * implemented one off with `capabilities: { name: false }`.
+ *   sharedState   useSharedState -> proposeState / initState, applyState
+ *   reply         raft.reply -> emitAction "reply"
+ *   openLink      raft.openLink -> navigate
+ *   timers        setTimeout / setInterval / requestAnimationFrame through tick()
+ *   useAction, actionResults (a result reaching the program), modules (import / ESM),
+ *   reducedMotion (stored by setVisibility, changes nothing): not implemented.
+ */
+export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { sharedState: true, reply: true, openLink: true, timers: true, useAction: false, actionResults: false, modules: false, reducedMotion: false };
+
+/** The page's budget for guest instances has no room (prepare({ budget })). */
+export class BudgetError extends Error {}
 
 const MAX_ID_LENGTH = 200;
 const MAX_REMEMBERED_IDS = 256;
@@ -40,7 +58,7 @@ export const DEFAULT_LIMITS = {
   maxSourceChars: 262144,
   maxPendingOperations: 32,
   maxPendingRequests: 32,
-  maxCatchUpMs: 1000,
+  maxCatchUpMs: 0,
   maxFrameBytes: 1048576,
 } as const;
 
@@ -103,7 +121,7 @@ const firstLine = (e: unknown): string => (e instanceof Error ? e.message : Stri
 
 export class SurfaceImpl implements Surface {
   private block: SandboxBlock;
-  private readonly limits: { [K in keyof typeof DEFAULT_LIMITS]: number };
+  private readonly limits: { -readonly [K in keyof typeof DEFAULT_LIMITS]: number };
   private readonly incremental: boolean;
   private readonly cells: boolean;
   private readonly idPrefix: string;
@@ -134,7 +152,13 @@ export class SurfaceImpl implements Surface {
    */
   private executed: { code: string } | "mixed" | null = null;
   /** finishSource failed: the picture on screen stays, nothing of it is live (see `finish`). */
-  private inertValue = false;
+  private finalInvalid = false;
+  /** Why the handlers of the tree on screen are not the guest's (`tableIsCurrent` false). */
+  private staleWhy: "frame-rejected" | "source-replaced" = "frame-rejected";
+  /** A person's event or a tick reached this guest instance: it is not at its initial baseline any more. */
+  private touched = false;
+  /** Diagnostics made when the surface was created, handed out with the first call. */
+  private creation: SessionDiagnostic[] = [];
   /** The epoch of the guest instance: assigned here, when an instance is created. */
   private runtimeEpoch = 0;
   /** The last frame revision accepted from the current guest instance. */
@@ -179,6 +203,13 @@ export class SurfaceImpl implements Surface {
     private readonly ids: { next(): string | null } = { next: () => null },
   ) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    // Ruling 7: the default is no catch-up; a host may choose a bounded one, 0..1000 ms.
+    this.limits.maxCatchUpMs = Math.min(MAX_CATCH_UP_MS, Math.max(0, Number.isFinite(this.limits.maxCatchUpMs) ? this.limits.maxCatchUpMs : 0));
+    // A capability that is asked for and does not exist is said so, not accepted and ignored.
+    for (const name of Object.keys(options.capabilities ?? {})) {
+      if (options.capabilities![name] === false || options.capabilities![name] === undefined || (Object.hasOwn(SUPPORTED_CAPABILITIES, name) && SUPPORTED_CAPABILITIES[name] === true)) continue;
+      this.creation.push({ code: "UNSUPPORTED_CAPABILITY", phase: "engine", message: `the capability "${name.slice(0, 60)}" is not implemented by this session: a program that uses it gets an error` });
+    }
     this.incremental = options.compiler?.incremental ?? true;
     this.cells = (options.compiler?.cells ?? false) && this.incremental;
     this.idPrefix = options.idPrefix ?? "gu-";
@@ -230,6 +261,7 @@ export class SurfaceImpl implements Surface {
       { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs, epoch: ++this.runtimeEpoch },
     );
     this.lastGuestFrame = 0;
+    this.touched = false;
     // The saved shared state, if there is one: the first render uses it.
     const view = this.shared.view();
     if (this.shared.revision !== 0 || Object.keys(view).length) block.loadShared(JSON.stringify(view));
@@ -250,6 +282,7 @@ export class SurfaceImpl implements Surface {
     this.loadedWhole = null;
     this.shownLoad = false;
     this.tableIsCurrent = false;
+    this.staleWhy = "source-replaced";
     this.bindings = null;
     this.guestUsed = false;
     this.executed = null;
@@ -261,6 +294,7 @@ export class SurfaceImpl implements Surface {
 
   private open(): Call {
     const call: Call = { diagnostics: [], effects: [], dropped: [], frame: null, guest: false, deferred: false, denied: new Set(), writes: [], replies: [], links: [] };
+    if (this.creation.length) call.diagnostics.push(...this.creation.splice(0));
     this.cur = call;
     return call;
   }
@@ -268,7 +302,9 @@ export class SurfaceImpl implements Surface {
   private close(call: Call): FrameResult {
     if (call.guest && !this.disposed) this.readSchedule();
     this.cur = null;
-    const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue, inert: this.inertValue };
+    const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue, inert: this.inert() };
+    const why = this.inertReason();
+    if (why !== null) result.inertReason = why;
     if (call.deferred) result.deferred = true;
     if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
     return result;
@@ -282,6 +318,7 @@ export class SurfaceImpl implements Surface {
       effects: [],
       status: "disposed",
       inert: true,
+      inertReason: "disposed",
     };
   }
 
@@ -295,7 +332,7 @@ export class SurfaceImpl implements Surface {
   private fail(e: unknown, phase: SessionDiagnosticPhase): boolean {
     const message = firstLine(e);
     const interrupted = (e as { interrupted?: unknown } | null)?.interrupted === true;
-    const code = interrupted ? "INTERRUPTED" : /Waiting for the default export|No root component/.test(message) ? "NO_ROOT_COMPONENT" : "RUNTIME_ERROR";
+    const code = interrupted ? "INTERRUPTED" : /Waiting for the default export|No root component/.test(message) ? "NO_ROOT_COMPONENT" : /UNSUPPORTED_CAPABILITY: /.test(message) ? "UNSUPPORTED_CAPABILITY" : e instanceof BudgetError ? "LIMIT_EXCEEDED" : "RUNTIME_ERROR";
     this.report(code, phase, message);
     return interrupted;
   }
@@ -336,29 +373,55 @@ export class SurfaceImpl implements Surface {
     return validate(this.guest().render());
   }
 
+  /**
+   * The guest rendered a frame that is not shown (rejected, or lost on the way): its
+   * handler table is not the one of the picture on screen any more. The picture stays and
+   * is NOT interactive (FrameResult.inert, reason "frame-rejected") until a later valid
+   * frame is committed; nothing is retried here and no event is replayed (ruling 13).
+   */
+  private notShown(): void {
+    // A picture that was already not live (the source was replaced) keeps its reason.
+    if (this.tableIsCurrent) this.staleWhy = "frame-rejected";
+    this.tableIsCurrent = false;
+  }
+
+  /** The text received so far compiles strictly: it is a complete program as it stands. */
+  private sourceIsComplete(): boolean {
+    try {
+      this.compiler.compileStrict(this.text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The guest rendered a frame (its JSON text): make it the surface's frame. False: it was not kept. */
-  private show(text: string, phase: SessionDiagnosticPhase, preview: boolean): boolean {
+  private show(text: string, phase: SessionDiagnosticPhase, preview = false): boolean {
     let valid: ValidatedFrame;
     try {
       valid = this.read(text);
     } catch (e) {
       this.fail(e, phase);
       // A render happened whose tree is not shown: the ids on screen are not the guest's any more.
-      this.tableIsCurrent = false;
+      this.notShown();
       return false;
     }
     for (const diagnostic of valid.diagnostics) this.cur?.diagnostics.push(diagnostic);
     // Only frames of the current guest instance, in order.
     if (!valid.envelope || valid.envelope.runtimeEpoch !== this.runtimeEpoch || valid.envelope.frameRevision <= this.lastGuestFrame) {
       if (valid.envelope) this.report("INVALID_FRAME", phase, `frame ${valid.envelope.frameRevision} of epoch ${valid.envelope.runtimeEpoch} is not a later frame of epoch ${this.runtimeEpoch}`);
-      this.tableIsCurrent = false;
+      this.notShown();
       return false;
     }
     this.lastGuestFrame = valid.envelope.frameRevision;
-    // A prefix whose root returns nothing yet must not blank a UI that is already there.
-    if (preview && valid.tree.length === 0) {
-      this.report("EMPTY_TREE", "render", "Nothing to render yet");
-      this.tableIsCurrent = false;
+    // A legal frame with an empty root is a visible clearing and is committed like any
+    // other, also in a preview: it is not "keep the old picture". The one case that keeps
+    // the old tree is a preview whose SOURCE is not a complete program yet (it does not
+    // compile strictly as it stands: the root's `return` has not arrived): that empty
+    // tree is the compiler's completion, not the program's, and is reported as EMPTY_TREE.
+    if (preview && valid.tree.length === 0 && !this.sourceIsComplete()) {
+      this.report("EMPTY_TREE", "render", "Nothing to render yet: the source is not a complete program");
+      this.notShown();
       return false;
     }
     const tree: VNode[] = this.incremental ? shareTree(this.frame?.tree ?? null, valid.tree, this.refs ?? undefined).nodes : valid.tree;
@@ -435,6 +498,7 @@ export class SurfaceImpl implements Surface {
    */
   private settle(origin: Origin, json: string): string {
     const call = this.cur!;
+    const off = (name: string): string | null => (this.options.capabilities?.[name] === false ? `the host did not grant "${name}"` : null);
     const why = !this.effectsOpen ? "the source is not finished: interact again when it is" : origin === "render" ? "[origin: render] a render or the module body may not do this" : origin === "timer" ? "[origin: timer] a timer may change local state only" : null;
     let resync = false;
     if (call.writes.length) {
@@ -448,8 +512,9 @@ export class SurfaceImpl implements Surface {
       call.writes = [];
       if (operations.length) {
         const keys = operations.map((o) => o.key).join(", ");
-        if (why) {
-          this.report("EFFECT_SUPPRESSED", "state", `shared state write (${keys}) was not sent: ${why}`);
+        const stateWhy = why ?? off("sharedState");
+        if (stateWhy) {
+          this.report("EFFECT_SUPPRESSED", "state", `shared state write (${keys}) was not sent: ${stateWhy}`);
           resync = true;
         } else if (this.shared.full) {
           this.report("STATE_QUEUE_FULL", "state", `shared state write (${keys}) was not taken: ${this.shared.pending.length} operations wait for the host`);
@@ -469,7 +534,8 @@ export class SurfaceImpl implements Surface {
     }
     const actionWhy = why;
     for (const text of call.replies) {
-      if (actionWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${actionWhy}`);
+      const replyWhy = actionWhy ?? off("reply");
+      if (replyWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${replyWhy}`);
       else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
       else {
         const requestId = this.newId("request");
@@ -484,13 +550,19 @@ export class SurfaceImpl implements Surface {
     call.replies = [];
     for (const url of call.links) {
       if (!isSafeUrl(url)) this.report("LINK_BLOCKED", "action", `raft.openLink: not an http(s) URL: ${url}`);
-      else if (actionWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.openLink was not sent: ${actionWhy}`);
+      else if (actionWhy ?? off("openLink")) this.report("EFFECT_SUPPRESSED", "action", `raft.openLink was not sent: ${actionWhy ?? off("openLink")}`);
       else call.effects.push({ type: "navigate", surfaceId: this.options.surfaceId, url });
     }
     call.links = [];
     if (resync) {
       const again = this.putShared();
       if (again) json = again;
+      else if (again === null) {
+        // The value was taken back and the render after that failed (ruling 3): the
+        // frame that showed the unsaved value is not shown; the old picture stays, inert.
+        json = "";
+        if (this.frame) this.notShown();
+      }
       // What that render asked for is dropped too (once: no loop with an effect that writes on every render).
       if (call.writes.length || call.replies.length || call.links.length) this.report("EFFECT_SUPPRESSED", "state", "a render asked for an effect again: dropped");
       call.writes = [];
@@ -500,8 +572,9 @@ export class SurfaceImpl implements Surface {
     return json;
   }
 
-  /** Give the guest the session's view of the shared state. Returns the frame text, or "". */
-  private putShared(): string {
+  /** Give the guest the session's view of the shared state. Returns the frame text, "" when
+   *  nothing changed, or null when the guest failed (reported). */
+  private putShared(): string | null {
     const view = this.shared.view();
     try {
       const json = this.guest().loadShared(JSON.stringify(view));
@@ -509,7 +582,7 @@ export class SurfaceImpl implements Surface {
       return json;
     } catch (e) {
       this.fail(e, "state");
-      return "";
+      return null;
     }
   }
 
@@ -526,7 +599,7 @@ export class SurfaceImpl implements Surface {
     this.stream = null;
     this.effectsOpen = false;
     this.initSent = false;
-    this.inertValue = false;
+    this.finalInvalid = false;
     this.statusValue = this.frame ? "preview" : "empty";
   }
 
@@ -730,7 +803,7 @@ export class SurfaceImpl implements Surface {
     this.finished = true;
     const invalid = (code?: SessionDiagnostic["code"], phase?: SessionDiagnosticPhase, message?: string, line?: number) => {
       this.statusValue = "final-invalid";
-      this.inertValue = true;
+      this.finalInvalid = true;
       this.tableIsCurrent = false;
       this.disarm();
       if (code && phase && message !== undefined) this.report(code, phase, message, line);
@@ -752,7 +825,7 @@ export class SurfaceImpl implements Surface {
       return invalid("COMPILE_ERROR", "compile", message, at ? Number(at[1]) : undefined);
     }
     const reuse =
-      this.executed !== null && this.executed !== "mixed" && this.executed.code === code && this.loadedWhole === code &&
+      !this.touched && this.executed !== null && this.executed !== "mixed" && this.executed.code === code && this.loadedWhole === code &&
       this.shownLoad && this.tableIsCurrent && this.frame !== null && this.refs === null &&
       JSON.stringify(this.guestView) === JSON.stringify(this.shared.view());
     if (reuse) {
@@ -785,7 +858,10 @@ export class SurfaceImpl implements Surface {
         this.programRevision = this.revision!;
         ok = this.loadAndRenderFinal(code);
       } catch (e) {
-        this.fail(e, "engine");
+        // No room for a second instance in the page's budget: said so, and the switch
+        // does not happen (the budget is never exceeded to run two).
+        if (e instanceof BudgetError) this.report("LIMIT_EXCEEDED", "engine", `the finished program needs a new guest instance and the page's budget has no room for it: ${firstLine(e)}`);
+        else this.fail(e, "engine");
       }
       if (!ok) {
         try {
@@ -834,7 +910,7 @@ export class SurfaceImpl implements Surface {
       this.fail(e, "load");
     }
     json = this.settle("render", json);
-    return json !== "" && this.show(json, "render", false);
+    return json !== "" && this.show(json, "render");
   }
 
   /** Once per revision, when no saved state exists: the defaults of the program's keys. */
@@ -861,7 +937,7 @@ export class SurfaceImpl implements Surface {
       runtimeEpoch: this.runtimeEpoch,
       frame: this.frame?.envelope ?? null,
       tableIsCurrent: this.tableIsCurrent,
-      inert: this.inertValue,
+      inert: this.finalInvalid,
       bindings: this.bindings,
       event: input,
     };
@@ -886,23 +962,26 @@ export class SurfaceImpl implements Surface {
       return this.close(call);
     }
     let json = "";
+    this.touched = true;
     try {
       json = this.guest().dispatch(input.handler, JSON.stringify(checked.args));
     } catch (e) {
       this.fail(e, "event");
     }
     json = this.settle("event", json);
-    if (json) this.show(json, "event", false);
+    if (json) this.show(json, "event");
     return this.close(call);
   }
 
   // ---- state -----------------------------------------------------------------------------------
 
   private rerenderFromState(): void {
-    // Inert: the instance on screen is not the product; the state is kept, nothing is drawn.
-    if (this.inertValue) return;
-    const json = this.settle("render", this.putShared());
-    if (json) this.show(json, "state", false);
+    // A failed finish: the instance on screen is not the product; the state is kept, nothing is drawn.
+    if (this.finalInvalid) return;
+    const put = this.putShared();
+    if (put === null && this.frame) this.notShown();
+    const json = this.settle("render", put ?? "");
+    if (json) this.show(json, "state");
     else if (this.frame) {
       // The tree did not change, the revision it stands on may have.
       this.frame.envelope.stateRevision = this.shared.revision;
@@ -1036,7 +1115,7 @@ export class SurfaceImpl implements Surface {
     const scheduler = this.options.host.scheduler;
     if (!scheduler) return;
     this.disarm();
-    if (this.disposed || this.inertValue || this.frozen || (!this.sched.r && this.sched.n === null)) return;
+    if (this.disposed || this.finalInvalid || this.frozen || (!this.sched.r && this.sched.n === null)) return;
     const now = this.options.host.now();
     const wait = this.budget.pausedFor(now);
     const run = () => {
@@ -1065,8 +1144,9 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     const host = this.options.host;
     const now = nowMs ?? host.now();
-    // Inert (a failed finish): the instance on screen gets no tick.
-    if (this.inertValue) return this.close(call);
+    // A failed finish: the instance on screen gets no tick. (A picture that is inert
+    // because a frame was rejected still ticks: a later valid frame is how it recovers.)
+    if (this.finalInvalid) return this.close(call);
     if (this.frozen) {
       this.report("NOT_VISIBLE", "timer", "the surface is not visible: timers do not run");
       return this.close(call);
@@ -1079,6 +1159,7 @@ export class SurfaceImpl implements Surface {
     }
     this.pausedReported = false;
     const t0 = host.now();
+    this.touched = true;
     let result: { t: unknown; r?: unknown; n?: unknown } | null = null;
     let interrupted = false;
     try {
@@ -1094,7 +1175,7 @@ export class SurfaceImpl implements Surface {
     this.budget.record(t1, t1 - t0, interrupted);
     const again = this.settle("timer", "");
     const frameText = again || (result?.t ? JSON.stringify(result.t) : "");
-    if (frameText) this.show(frameText, "timer", false);
+    if (frameText) this.show(frameText, "timer");
     if (result && !again) {
       // The schedule after the tick came with it.
       this.sched = { r: result.r === true, n: typeof result.n === "number" ? result.n : null };
@@ -1113,8 +1194,9 @@ export class SurfaceImpl implements Surface {
       this.frozenAt = now;
       this.disarm();
     } else if (was && !this.frozen) {
-      // Back: the guest's clock goes on from where it stood plus at most maxCatchUpMs, so
-      // a timer that fell behind runs once and nothing sees an unbounded jump in time.
+      // Back (ruling 7): the guest's clock goes on from the point where it stopped. No
+      // catch-up by default (maxCatchUpMs 0); a host may choose up to 1000 ms. Either way
+      // an interval that is overdue runs once, not once per missed period.
       const away = now - (this.frozenAt ?? now);
       this.clockOffset += Math.max(0, away - this.limits.maxCatchUpMs);
       this.frozenAt = null;
@@ -1134,7 +1216,23 @@ export class SurfaceImpl implements Surface {
   }
 
   inert(): boolean {
-    return this.disposed || this.inertValue;
+    return this.inertReason() !== null;
+  }
+
+  inertReason(): InertReason | null {
+    if (this.disposed) return "disposed";
+    if (this.finalInvalid) return "final-invalid";
+    // A picture whose handlers are gone: it stays, and it is not interactive.
+    if (this.frame !== null && !this.tableIsCurrent) return this.staleWhy;
+    return null;
+  }
+
+  capabilities(): Record<string, boolean> {
+    const asked = this.options.capabilities ?? {};
+    const out: Record<string, boolean> = {};
+    for (const name of Object.keys(SUPPORTED_CAPABILITIES)) out[name] = SUPPORTED_CAPABILITIES[name]! && asked[name] !== false;
+    for (const name of Object.keys(asked)) if (!Object.hasOwn(out, name)) out[name] = false;
+    return out;
   }
 
   memory(): { used: number; limit: number } {

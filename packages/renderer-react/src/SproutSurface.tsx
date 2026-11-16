@@ -56,7 +56,7 @@ import type { ResourcePolicy } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutFrameProps } from "./SproutFrame";
 import { SurfaceContext } from "./context";
-import type { SproutSurfaceContext } from "./context";
+import type { SproutLinkProps, SproutSurfaceContext } from "./context";
 import { defaultEnvironment } from "./environment";
 import type { SproutEnvironment } from "./environment";
 import { REDUCED_MOTION_CSS, renderTree } from "./renderTree";
@@ -277,11 +277,19 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
 const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
-/** A preview's anchors: where the address, the attribute it was in and the target are kept while they are out of the document. */
-const HELD_HREF = "data-sprout-held-href";
-const HELD_NAME = "data-sprout-held-href-attribute";
-const HELD_TARGET = "data-sprout-held-target";
-
+/**
+ * A preview's anchors have no address in the document. These are the attributes taken
+ * off an anchor that has one anyway; what was taken off is kept by the surface in memory
+ * (a Map of its own, keyed by the element) and is never written back.
+ */
+const HELD_ATTRIBUTES = ["href", "xlink:href", "target"] as const;
+type HeldLink = Partial<Record<(typeof HELD_ATTRIBUTES)[number], string>>;
+/** On an anchor whose address is held: for the host's CSS and for a reader of the DOM.
+ *  A fixed value, written by the surface; never an input (and a guest cannot write it:
+ *  renderTree leaves out every `data-sprout-*` attribute of a guest element). */
+const HELD_MARK = "data-sprout-link-held";
+/** What is a link in a document: an anchor (HTML or SVG) and an image map's area. */
+const LINKS = "a, area";
 const spaceOf = (binding: SourceBinding): SproutRevisionSpace => (typeof binding === "number" ? "authority" : binding === "local" ? "local" : "preview");
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
@@ -734,55 +742,120 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   }, [report]);
   openLinkRef.current = openLink;
 
-  // A link never navigates the page, whatever drew it (a web-open <a>, a catalog
-  // component's anchor): the click is stopped here, before any handler, and the URL goes
-  // to the host. The guest's own click handler on the element still runs. `click` is
-  // also what a keyboard activation and a click with a modifier key are; `auxclick` is
-  // the middle button. `target` has nothing to act on: the default is prevented.
-  const interceptLink = useCallback((event: SyntheticEvent) => {
+  // ---- links ----------------------------------------------------------------------------
+  // A link never navigates the page, whatever drew it (an <a> / <area> of the tree, a
+  // catalog component's anchor): its activation is stopped at the root, before any
+  // handler, and the URL goes to the gate above. The guest's own click handler on the
+  // element still runs. `click` is also what a keyboard activation and a click with a
+  // modifier key are; `auxclick` is the middle button. `target` has nothing to act on.
+  //
+  // In a PREVIEW no link has an address in the document, so that what the browser does
+  // with a link by itself, past any handler (the context menu's "open in a new tab", a
+  // drag to the tab bar, the status bar), has nothing to follow. Three layers, none of
+  // which trusts the document:
+  //   1. by construction: an anchor of the tree is rendered without href / target
+  //      (renderTree, `linksHeld`), and a catalog component that draws its own anchor
+  //      gets the same from `useSproutSurface().linkProps(href)`;
+  //   2. a backstop for trusted components that write a raw <a href> anyway, at any
+  //      time (their own state update, an effect, lazy content): every commit of the
+  //      surface and a MutationObserver on the root take href / xlink:href / target off
+  //      (`neutralise`), before a task in which a person could act on it;
+  //   3. guards that do not depend on timing: pointerdown, mousedown, contextmenu,
+  //      focus, keydown and dragstart, captured at the root, neutralise the anchor they
+  //      are on first. React hands a portal's events to its React parents, so an anchor
+  //      a component portals out of the root's DOM is guarded here too (and click /
+  //      auxclick are stopped for it like for any other).
+  // What is taken off, and what an anchor of layer 1 stands for, is kept in `heldLinks`:
+  // this surface's memory, keyed by the element, used ONLY to say what a click did not
+  // open. Nothing is ever written back to an element: when the surface gets its
+  // revision the whole tree is mounted anew (the Boundary's key is the revision space
+  // and the instance), so each anchor is written by React, or by its component, from
+  // the props of the program that runs then. No attribute name or value comes from the
+  // document or from this memory.
+  const heldLinks = useRef(new Map<Element, HeldLink>());
+  const holdLink = useCallback((element: Element | null, href: string | undefined) => {
+    if (element && href !== undefined) heldLinks.current.set(element, { ...heldLinks.current.get(element), href });
+  }, []);
+  /** Take the address and the target off one anchor (a preview). */
+  const neutralise = useCallback((anchor: Element) => {
+    const held = heldLinks.current;
+    for (const name of HELD_ATTRIBUTES) {
+      const value = anchor.getAttribute(name);
+      if (value === null) continue;
+      held.set(anchor, { ...held.get(anchor), [name]: value });
+      anchor.removeAttribute(name);
+    }
+    if (held.has(anchor) && !anchor.hasAttribute(HELD_MARK)) anchor.setAttribute(HELD_MARK, "");
+  }, []);
+  /** The link an event is on, when it is this surface's: inside the root, or in a portal
+   *  of one of its components (the event came here through React). Not an anchor of the
+   *  host's that the surface itself stands in. */
+  const linkOf = (event: SyntheticEvent): Element | null => {
     const target = event.target as Element | null;
-    const anchor = target && typeof target.closest === "function" ? target.closest("a") : null;
-    if (!anchor || !event.currentTarget.contains(anchor)) return;
+    const anchor = target && typeof target.closest === "function" ? target.closest(LINKS) : null;
+    if (!anchor) return null;
+    return event.currentTarget.contains(target) && !event.currentTarget.contains(anchor) ? null : anchor;
+  };
+  const interceptLink = useCallback((event: SyntheticEvent) => {
+    const anchor = linkOf(event);
+    if (!anchor) return;
     event.preventDefault();
-    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? anchor.getAttribute(HELD_HREF) ?? "";
+    if (spaceRef.current === "preview") neutralise(anchor);
+    // In a preview the address is not in the document: it is what the surface holds for this element.
+    const kept = heldLinks.current.get(anchor);
+    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? kept?.href ?? kept?.["xlink:href"] ?? "";
     if (url !== "" && !url.startsWith("#")) openLink(url);
-  }, [openLink]);
-  // In a preview an anchor has NO href in the document (and no target): what the browser
-  // does with a link by itself, past any click handler (the context menu's "open in a
-  // new tab", a drag to the tab bar, the status bar, the visited style), has nothing to
-  // follow. The address is kept on the element (data-sprout-held-href) so that a click
-  // can still say what was not opened, and it is put back when the surface gets its
-  // revision (React keeps the element when its props did not change). Whatever drew the
-  // anchor: the tree, or a catalog component's own markup. After every commit.
+  }, [openLink, neutralise]);
+  /** Layer 3: before the browser can do anything with the link under the pointer or the focus. */
+  const guardLink = useCallback((event: SyntheticEvent) => {
+    if (spaceRef.current !== "preview") return;
+    const anchor = linkOf(event);
+    if (!anchor) return;
+    neutralise(anchor);
+    // Enter on a link and a drag of one are the browser's own ways to open it.
+    if (event.type === "dragstart" || (event.type === "keydown" && (event as unknown as { key?: string }).key === "Enter")) event.preventDefault();
+  }, [neutralise]);
+  // Layer 2, with the surface's own commits (also the way back when it has its revision).
   useLayoutEffect(() => {
     const root = rootRef.current;
+    const held = heldLinks.current;
     if (!root) return;
+    // An element that is gone (React replaced or removed it) is forgotten; a new one is held afresh.
+    for (const anchor of [...held.keys()]) if (!anchor.isConnected) held.delete(anchor);
     if (space === "preview") {
-      for (const anchor of root.querySelectorAll("a")) {
-        for (const name of ["href", "xlink:href"]) {
-          const value = anchor.getAttribute(name);
-          if (value === null) continue;
-          anchor.setAttribute(HELD_HREF, value);
-          anchor.setAttribute(HELD_NAME, name);
-          anchor.removeAttribute(name);
-        }
-        const opens = anchor.getAttribute("target");
-        if (opens !== null) {
-          anchor.setAttribute(HELD_TARGET, opens);
-          anchor.removeAttribute("target");
-        }
-      }
-    } else {
-      for (const anchor of root.querySelectorAll(`a[${HELD_NAME}]`)) {
-        const name = anchor.getAttribute(HELD_NAME)!;
-        const value = anchor.getAttribute(HELD_HREF);
-        if (value !== null && anchor.getAttribute(name) === null) anchor.setAttribute(name, value);
-        const opens = anchor.getAttribute(HELD_TARGET);
-        if (opens !== null && anchor.getAttribute("target") === null) anchor.setAttribute("target", opens);
-        for (const held of [HELD_HREF, HELD_NAME, HELD_TARGET]) anchor.removeAttribute(held);
-      }
+      for (const anchor of root.querySelectorAll(LINKS)) neutralise(anchor);
+      return;
     }
+    // Not a preview: nothing is held and NOTHING IS PUT BACK. The tree was mounted anew
+    // when the surface left the preview (its key, below), so every anchor in the
+    // document is one React wrote from the present props.
+    held.clear();
   });
+  // Layer 2, between the surface's commits: a component that renders by itself.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || space !== "preview" || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "attributes") {
+          if (record.target instanceof Element && record.target.matches(LINKS)) neutralise(record.target);
+          continue;
+        }
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches(LINKS)) neutralise(node);
+          for (const anchor of node.querySelectorAll(LINKS)) neutralise(anchor);
+        }
+      }
+    });
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [...HELD_ATTRIBUTES] });
+    return () => observer.disconnect();
+  }, [space, instance, neutralise]);
+  const linkProps = useCallback((href: string | undefined, target = "_blank"): SproutLinkProps => {
+    if (href === undefined) return { ref: () => {} };
+    if (spaceRef.current === "preview") return { [HELD_MARK]: "", ref: (element) => holdLink(element, href) };
+    return { href, target, rel: "noopener noreferrer", ref: () => {} };
+  }, [holdLink]);
   // Nor does a form submit, whatever drew it.
   const interceptSubmit = useCallback((event: SyntheticEvent) => event.preventDefault(), []);
 
@@ -790,10 +863,10 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, catalog, profile, ...(primitivesVersion === undefined ? {} : { primitivesVersion }), dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, catalog, profile, primitivesVersion, dispatch, onUndrawable, renderNotice, reducedMotion],
+    () => ({ components, catalog, profile, ...(primitivesVersion === undefined ? {} : { primitivesVersion }), linksHeld: space === "preview", holdLink, dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, primitivesVersion, space, holdLink, dispatch, onUndrawable, renderNotice, reducedMotion],
   );
-  const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
+  const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link"), linksHeld: space === "preview", linkProps }), [surfaceId, profile, idPrefix, openLink, space, linkProps]);
 
   const onTreeError = useCallback((message: string) => {
     const problem: Diagnostic = { code: "RUNTIME_ERROR", phase: "render", message: `the renderer could not draw the tree: ${message}`, origin: "host" };
@@ -874,10 +947,17 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         style={{ minWidth: 0, containerType: "inline-size", ...(view.inert ? { opacity: 0.6 } : null) }}
         onClickCapture={interceptLink}
         onAuxClickCapture={interceptLink}
+        onPointerDownCapture={guardLink}
+        onMouseDownCapture={guardLink}
+        onContextMenuCapture={guardLink}
+        onFocusCapture={guardLink}
+        onKeyDownCapture={guardLink}
+        onDragStartCapture={guardLink}
         onSubmitCapture={interceptSubmit}
       >
         <SurfaceContext.Provider value={surfaceContext}>
-          <Boundary resetKey={tree} onError={onTreeError} fallback={null}>
+          {/* The key: leaving or entering a preview mounts the tree anew (see "links" above). */}
+          <Boundary key={`${space}:${instance}`} resetKey={tree} onError={onTreeError} fallback={null}>
             {elements}
           </Boundary>
         </SurfaceContext.Provider>

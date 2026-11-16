@@ -18,7 +18,7 @@ export { eventArgument, eventFields, handlerProp, kindOfEvent, toHandlerArgs } f
 export { GuardedTextInput, useTextInputGuard } from "./textInput";
 export type { GuardedTextInputProps, TextInputGuard } from "./textInput";
 export { SurfaceContext, useSproutSurface } from "./context";
-export type { SproutSurfaceContext } from "./context";
+export type { SproutLinkProps, SproutSurfaceContext } from "./context";
 export { GUEST_LAYER, HOST_LAYER, REDUCED_MOTION_CSS, renderNode, renderTree } from "./renderTree";
 export { ITEM_STYLE, RENDERER_PRIMITIVES_VERSIONS, TEXT_ITEM_STYLE, portableBoxStyle, portableSpanStyle, portableTextStyle, svgRootSize } from "./portable";
 export type { Dispatch, DispatchPayload, NoticeInfo, RenderContext, RendererMap } from "./renderTree";

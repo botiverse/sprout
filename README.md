@@ -205,10 +205,20 @@ transport.onDone = () => run.finishSource();
   adapters it does not use). Navigation has one gate (`SproutSurface.tsx`, `openLink`):
   an `<a>` of the tree, a catalog component's anchor or its own
   `useSproutSurface().openLink`, and the guest's `raft.openLink` all end there, and in a
-  preview none of them reaches `host.openLink`. A preview's anchors also have no `href`
-  and no `target` in the document (kept as `data-sprout-held-href` / `-target`, put back
-  when the surface gets its revision), so the browser has nothing to follow by itself
-  (context menu, drag, middle click): the reader sees the link's words without a link; `info.sourceRevision` is null and `data-sprout-revision-space`
+  preview none of them reaches `host.openLink`. A preview's links also have no `href`
+  and no `target` in the document, so the browser has nothing to follow by itself
+  (context menu, drag, middle click); the reader sees the link's words without a link
+  (`a[data-sprout-link-held]` for the host's CSS). By construction: an `<a>` / `<area>`
+  of the tree is rendered without them, and a catalog component gets the same from
+  `useSproutSurface().linkProps(href)` (spread on its `<a>`; `linksHeld` says whether the
+  surface is a preview). As a backstop for a component that writes a raw `<a href>` at
+  any time: a `MutationObserver` on the root and capture-phase guards (pointerdown,
+  mousedown, contextmenu, focus, keydown, dragstart, click, auxclick; React brings a
+  portal's events to them) take the address off before it can be used. What is taken
+  off is kept in the surface's memory only to say what was not opened; nothing is
+  written back: when the surface gets its revision the tree is mounted anew. A guest
+  element never carries a `data-sprout-*` attribute (the host's markers);
+  `info.sourceRevision` is null and `data-sprout-revision-space`
   is `preview`. When the source is published, give it its revision: `stream.publish(n)`
   (the finished preview's text as a new run that is revision n), any
   `stream.start({ sourceRevision: n })`, or `source` + `sourceRevision={n}`. The surface

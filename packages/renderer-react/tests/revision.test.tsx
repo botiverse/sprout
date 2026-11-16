@@ -2,6 +2,8 @@
 // src/sourceStream.ts): a number given with a source goes into the session unchanged and
 // comes out on frames, effects and results; the surface never counts for the host. With
 // the real session.
+import { useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { Diagnostic } from "@genui/protocol";
 import { prepare } from "@genui/session";
@@ -454,7 +456,7 @@ describe("links: one gate to the host, shut in a preview", () => {
     return <button type="button" id="direct" onClick={() => surface?.openLink("https://example.com/direct")}>direct</button>;
   }
   const components: RendererMap = { ...TEST_COMPONENTS, Opener };
-  const HELD = "data-sprout-held-href";
+  const HELD = "data-sprout-link-held";
   const ui = (opened: [string, string][], w: ReturnType<typeof watcher>, revision?: number | "local") => (
     <SproutSurface engine={prepared} surfaceId="s" catalog={catalog} components={components} profile="web-open/1" source={LINKS} {...(revision === undefined ? {} : { sourceRevision: revision })} host={{ openLink: (url, info) => void opened.push([info.from, url]) }} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />
   );
@@ -477,8 +479,10 @@ describe("links: one gate to the host, shut in a preview", () => {
     for (const a of m.container.querySelectorAll("a")) {
       expect([a.hasAttribute("href"), a.hasAttribute("target"), a.href]).toEqual([false, false, ""]);
     }
-    expect(anchor(m.container, "plain").getAttribute(HELD)).toBe("https://example.com/plain");
-    expect(anchor(m.container, "component").getAttribute(HELD)).toBe("https://example.com/component");
+    // The surface holds the addresses in its own memory: the document has a mark with no value, and no address anywhere.
+    expect(anchor(m.container, "plain").getAttribute(HELD)).toBe("");
+    expect(anchor(m.container, "component").getAttribute(HELD)).toBe("");
+    expect(m.container.innerHTML).not.toContain("example.com");
     const said = () => w.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY" && d.phase === "action");
     for (const label of ["plain", "component"]) {
       for (const event of activations()) {
@@ -505,12 +509,16 @@ describe("links: one gate to the host, shut in a preview", () => {
     const w = watcher();
     const m = mount(ui(opened, w));
     const counted = () => anchor(m.container, "counted");
-    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, "https://example.com/counted/0"]);
+    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, ""]);
     // The guest's own handler still runs (local state), and its new href does not reach the document.
     counted().click();
     expect(counted().textContent).toBe("counted 1");
-    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, "https://example.com/counted/1"]);
+    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, ""]);
+    expect(m.container.innerHTML).not.toContain("example.com");
     expect(opened).toEqual([]);
+    // Published: a new program (its count starts again), whose address React writes itself.
+    m.render(ui(opened, w, 5));
+    expect(counted().getAttribute("href")).toBe("https://example.com/counted/0");
     m.unmount();
   });
 
@@ -546,7 +554,7 @@ describe("links: one gate to the host, shut in a preview", () => {
       expect(anchor(m.container, label).getAttribute("href"), label).toBe(url);
     }
     expect(anchor(m.container, "plain").getAttribute("target")).toBe("_blank");
-    expect(m.container.querySelectorAll(`[${HELD}], [data-sprout-held-target], [data-sprout-held-href-attribute]`)).toHaveLength(0);
+    expect(m.container.querySelectorAll(`[${HELD}]`)).toHaveLength(0);
     anchor(m.container, "plain").click();
     expect(opened).toEqual([["link", "https://example.com/plain"]]);
     // And back to a preview (the source is edited again, not published yet): shut again.
@@ -724,6 +732,270 @@ describe("a surface whose host starts the next run from a callback", () => {
     expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
     expect(text(m.container)).toBe("two n 0k 0saygo");
     expect(w.results[w.results.length - 1]!.info).toEqual({ revisionSpace: "authority", sourceRevision: 8 });
+    m.unmount();
+  });
+});
+
+// What is put back on an anchor comes from the surface's own memory, never from the
+// document: a guest cannot plant "held" markers that the surface would then write out as
+// attributes. And a guest element carries no `data-sprout-*` attribute at all.
+describe("held links: nothing the guest writes is read back", () => {
+  const FORGED = `export default function A() {
+  const [n, setN] = useState(0);
+  return (
+    <div>
+      <a data-sprout-held-href-attribute="onclick" data-sprout-held-href="alert(1)" data-sprout-held-target="evil" data-sprout-link-held="" href="https://example.com/real">real</a>
+      <a data-sprout-held-href-attribute="style" data-sprout-held-href="position:fixed;inset:0">style</a>
+      <a data-sprout-held-href-attribute="srcdoc" data-sprout-held-href="<script>alert(1)</script>">srcdoc</a>
+      <a data-sprout-held-href-attribute="formaction" data-sprout-held-href="https://evil.example/post">formaction</a>
+      <a data-sprout-held-href-attribute="xlink:href" data-sprout-held-href="javascript:alert(1)">xlink</a>
+      <a data-sprout-held-href-attribute="href" data-sprout-held-href="javascript:alert(1)">href</a>
+      <a DATA-SPROUT-HELD-HREF-ATTRIBUTE="onclick" DATA-SPROUT-HELD-HREF="alert(1)">upper</a>
+      <span data-sprout-preview-note="" data-sprout-inert="x" data-other="kept">a host notice, forged</span>
+      {n % 2 === 0 ? <a key="a" href="https://example.com/a">swap a</a> : <a key="b" href="https://example.com/b">swap b</a>}
+      <button onClick={() => setN(n + 1)}>swap</button>
+      <Raw />
+    </div>
+  );
+}
+`;
+  const catalog: Catalog = { ...TEST_CATALOG, components: { ...TEST_CATALOG.components, Raw: { props: {} } } };
+  // Trusted host code that draws what this renderer itself would not: put back only under the renderer's policy.
+  const components: RendererMap = { ...TEST_COMPONENTS, Raw: () => <a href="ftp://files.example/x" target="popup">raw</a> };
+  const ui = (opened: string[], revision?: number | "local") => (
+    <SproutSurface engine={prepared} surfaceId="s" catalog={catalog} components={components} profile="web-open/1" source={FORGED} {...(revision === undefined ? {} : { sourceRevision: revision })} host={{ openLink: (url) => void opened.push(url) }} />
+  );
+  const tree = (container: HTMLElement) => container.querySelector<HTMLElement>("[data-sprout-tree]")!;
+  const anchor = (container: HTMLElement, label: string) => [...container.querySelectorAll("a")].find((a) => a.textContent === label)!;
+  /** Every attribute of every element the tree drew, as name=value. */
+  const attributes = (container: HTMLElement) => [...tree(container).querySelectorAll("*")].flatMap((element) => [...element.attributes].map((a) => `${element.tagName.toLowerCase()}.${a.name}=${a.value}`));
+  const clean = (container: HTMLElement, held: boolean) => {
+    const all = attributes(container);
+    // No attribute a forged marker names, on anything.
+    expect(all.filter((a) => /\.(onclick|style|srcdoc|formaction|xlink:href)=/i.test(a))).toEqual([]);
+    expect(all.filter((a) => /alert|evil|javascript:|position:fixed|<script/i.test(a))).toEqual([]);
+    // No host marker on a guest element: only the surface's own mark, on anchors, while held.
+    expect([...new Set(all.filter((a) => /\.data-sprout-/i.test(a)))]).toEqual(held ? ["a.data-sprout-link-held="] : []);
+    // Another data attribute of the guest's is the guest's.
+    expect(all).toContain("span.data-other=kept");
+  };
+
+  it.each([["the host's revision", 7], ["local numbers", "local"]] as const)("with %s (never a preview): nothing is scanned for and nothing is written", (_name, revision) => {
+    const opened: string[] = [];
+    const m = mount(ui(opened, revision));
+    clean(m.container, false);
+    expect(anchor(m.container, "real").getAttribute("href")).toBe("https://example.com/real");
+    for (const label of ["style", "srcdoc", "formaction", "xlink", "href", "upper"]) expect([...anchor(m.container, label).attributes].map((a) => a.name)).toEqual(["target", "rel"]);
+    // Commits later (a state change), still nothing.
+    press(m.container, "swap");
+    clean(m.container, false);
+    anchor(m.container, "real").click();
+    expect(opened).toEqual(["https://example.com/real"]);
+    m.unmount();
+  });
+
+  it.each([["the host's revision", 7], ["local numbers", "local"]] as const)("a preview, then %s: only href and target of the anchors that had them come back", (_name, revision) => {
+    const opened: string[] = [];
+    const m = mount(ui(opened));
+    clean(m.container, true);
+    expect(tree(m.container).querySelectorAll("a[href], a[target]")).toHaveLength(0);
+    m.render(ui(opened, revision));
+    clean(m.container, false);
+    expect(anchor(m.container, "real").getAttribute("href")).toBe("https://example.com/real");
+    expect(anchor(m.container, "real").getAttribute("target")).toBe("_blank");
+    // The forged anchors never had an address: they have none now (the validator's target and rel only).
+    for (const label of ["style", "srcdoc", "formaction", "xlink", "href", "upper"]) expect([...anchor(m.container, label).attributes].map((a) => a.name).sort()).toEqual(["rel", "target"]);
+    anchor(m.container, "real").click();
+    expect(opened).toEqual(["https://example.com/real"]);
+    m.unmount();
+  });
+
+  it("nothing is ever put back: after publication an anchor is what its component writes then, exactly as on a surface that never was a preview", () => {
+    const opened: string[] = [];
+    const drawn = (container: HTMLElement) => [...anchor(container, "raw").attributes].map((a) => `${a.name}=${a.value}`).sort();
+    const authority = mount(ui(opened, 7));
+    // Trusted host code that draws what this renderer itself would not (clicks are stopped by the surface either way).
+    const asWritten = drawn(authority.container);
+    expect(asWritten).toEqual(["href=ftp://files.example/x", "target=popup"]);
+    authority.unmount();
+    const m = mount(ui(opened));
+    const held = anchor(m.container, "raw");
+    expect(drawn(m.container)).toEqual(["data-sprout-link-held="]);
+    m.render(ui(opened, 7));
+    // A new element, written by the component: not the held one with attributes set on it.
+    expect(anchor(m.container, "raw")).not.toBe(held);
+    expect(held.isConnected).toBe(false);
+    expect([...held.attributes].map((a) => a.name)).toEqual(["data-sprout-link-held"]);
+    expect(drawn(m.container)).toEqual(asWritten);
+    anchor(m.container, "raw").click();
+    // ftp: is not a link the gate opens.
+    expect(opened).toEqual([]);
+    m.unmount();
+  });
+
+  it("an anchor React replaces while held: the new element is held afresh, the old one is forgotten; after publication each has its own address", () => {
+    const opened: string[] = [];
+    const m = mount(ui(opened));
+    const first = anchor(m.container, "swap a");
+    expect([first.hasAttribute("href"), first.hasAttribute("data-sprout-link-held")]).toEqual([false, true]);
+    press(m.container, "swap");
+    expect(first.isConnected).toBe(false);
+    const second = anchor(m.container, "swap b");
+    expect([second.hasAttribute("href"), second.hasAttribute("data-sprout-link-held")]).toEqual([false, true]);
+    press(m.container, "swap");
+    const third = anchor(m.container, "swap a");
+    expect(third).not.toBe(first);
+    expect(third.hasAttribute("href")).toBe(false);
+    m.render(ui(opened, 7));
+    clean(m.container, false);
+    // The detached elements were not written to.
+    expect([first.hasAttribute("href"), second.hasAttribute("href")]).toEqual([false, false]);
+    expect(anchor(m.container, "swap a").getAttribute("href")).toBe("https://example.com/a");
+    anchor(m.container, "swap a").click();
+    expect(opened).toEqual(["https://example.com/a"]);
+    m.unmount();
+  });
+});
+
+// The guarantee in a preview does not hang on the surface's own commits: an anchor of the
+// tree is rendered without an address, a component can ask for the same (linkProps), and
+// a component that writes a raw <a href> by itself, at any time or into a portal, is
+// neutralised before the link can be used.
+describe("a preview: links of components that render by themselves", () => {
+  function Late() {
+    const [n, setN] = useState(0);
+    return (
+      <span>
+        <button type="button" onClick={() => setN(n + 1)}>later</button>
+        {n > 0 ? <a href={`https://example.com/late/${n}`} target="_blank" rel="noreferrer">late {n}</a> : null}
+      </span>
+    );
+  }
+  function Portaled() {
+    return createPortal(<a data-portaled="" href="https://example.com/portal" target="_blank" rel="noreferrer">portal</a>, document.body);
+  }
+  function Proper() {
+    const surface = useSproutSurface()!;
+    return <a {...surface.linkProps("https://example.com/proper")}>proper</a>;
+  }
+  const catalog: Catalog = { ...TEST_CATALOG, components: { ...TEST_CATALOG.components, Late: { props: {} }, Portaled: { props: {} }, Proper: { props: {} } } };
+  const components: RendererMap = { ...TEST_COMPONENTS, Late, Portaled, Proper };
+  const SOURCE = `export default function A() {\n  return <Stack><Late /><Portaled /><Proper /></Stack>;\n}\n`;
+  const ui = (opened: string[], w: ReturnType<typeof watcher>, revision?: number) => (
+    <SproutSurface engine={prepared} surfaceId="s" catalog={catalog} components={components} source={SOURCE} {...(revision === undefined ? {} : { sourceRevision: revision })} host={{ openLink: (url) => void opened.push(url) }} onDiagnostics={w.onDiagnostics} />
+  );
+  const anchor = (label: string) => [...document.querySelectorAll("a")].find((a) => a.textContent!.startsWith(label))!;
+  /** The component's own state update, committed by React at once (as for a real click). */
+  const later = (container: HTMLElement) => flushSync(() => press(container, "later"));
+  const live = (a: Element) => [a.hasAttribute("href"), a.hasAttribute("target")];
+  const refused = (w: ReturnType<typeof watcher>) => w.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY" && d.phase === "action" && d.message.includes("is a preview without a source revision")).length;
+  /** The observer's turn (a microtask), before any later task in which a person could act. */
+  const settle = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const fire = (target: Element, type: string, init: MouseEventInit & { key?: string } = {}) => {
+    const event = type === "keydown" ? new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }) : new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(event);
+    return event;
+  };
+
+  it("an anchor a component adds after its OWN state update: without an address before anyone can act, and at once for whoever touches it first", async () => {
+    const opened: string[] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    // The component's own commit (the surface does not render): the observer takes the address off.
+    later(m.container);
+    await settle();
+    expect(live(anchor("late 1"))).toEqual([false, false]);
+    expect(anchor("late 1").hasAttribute("data-sprout-link-held")).toBe(true);
+    // The component changes the address later: off again.
+    later(m.container);
+    expect(anchor("late 2").getAttribute("href")).toBe("https://example.com/late/2");
+    await settle();
+    expect(live(anchor("late 2"))).toEqual([false, false]);
+    // Without waiting for the observer at all: every way to a link starts with an event the root guards.
+    for (const [type, init] of [["pointerdown", {}], ["mousedown", {}], ["contextmenu", {}], ["keydown", { key: "Enter" }], ["dragstart", {}], ["click", {}], ["click", { ctrlKey: true }], ["auxclick", { button: 1 }]] as const) {
+      later(m.container);
+      const fresh = [...m.container.querySelectorAll("a")].find((a) => a.textContent!.startsWith("late"))!;
+      expect(fresh.hasAttribute("href"), type).toBe(true);
+      const event = fire(fresh, type, init);
+      expect(live(fresh), type).toEqual([false, false]);
+      if (type === "click" || type === "auxclick" || type === "keydown" || type === "dragstart") expect(event.defaultPrevented, type).toBe(true);
+    }
+    // Focus (the keyboard's way to it) is guarded too.
+    later(m.container);
+    const focused = [...m.container.querySelectorAll("a")].find((a) => a.textContent!.startsWith("late"))!;
+    focused.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(live(focused)).toEqual([false, false]);
+    // The three clicks were refused, said as the preview's refusal, with the address the surface holds.
+    expect(refused(w)).toBe(3);
+    expect(opened).toEqual([]);
+    m.unmount();
+  });
+
+  it("a link a component draws in a PORTAL (outside the surface's DOM): guarded through React, opens nothing, and loses its address at the first touch", () => {
+    const opened: string[] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    const portal = anchor("portal");
+    expect(m.container.contains(portal)).toBe(false);
+    // The root's observer does not see it: the guards do, whatever comes first.
+    fire(portal, "contextmenu");
+    expect(live(portal)).toEqual([false, false]);
+    const click = fire(portal, "click");
+    expect(click.defaultPrevented).toBe(true);
+    const aux = fire(portal, "auxclick", { button: 1 });
+    expect(aux.defaultPrevented).toBe(true);
+    expect(refused(w)).toBe(2);
+    expect(opened).toEqual([]);
+    m.unmount();
+
+    // A click as the very first thing on it: stopped, refused, and the address is off.
+    const again = mount(ui(opened, w));
+    const first = anchor("portal");
+    expect(first.getAttribute("href")).toBe("https://example.com/portal");
+    expect(fire(first, "click", { metaKey: true }).defaultPrevented).toBe(true);
+    expect(live(first)).toEqual([false, false]);
+    expect(opened).toEqual([]);
+    again.unmount();
+  });
+
+  it("linkProps: a component's anchor is never rendered with an address in a preview, and says what was not opened", () => {
+    const opened: string[] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    const proper = anchor("proper");
+    expect([...proper.attributes].map((a) => `${a.name}=${a.value}`)).toEqual(["data-sprout-link-held="]);
+    expect(fire(proper, "click").defaultPrevented).toBe(true);
+    expect(refused(w)).toBe(1);
+    expect(opened).toEqual([]);
+    m.unmount();
+  });
+
+  it("after publication all of them are links again, written by their components, and open through the gate", () => {
+    const opened: string[] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    fire(anchor("portal"), "pointerdown");
+    later(m.container);
+    fire(anchor("late 1"), "pointerdown");
+    m.render(ui(opened, w, 5));
+    expect(space(m.container)).toBe("authority");
+    expect(document.querySelectorAll("[data-sprout-link-held]")).toHaveLength(0);
+    expect([...anchor("proper").attributes].map((a) => `${a.name}=${a.value}`).sort()).toEqual(["href=https://example.com/proper", "rel=noopener noreferrer", "target=_blank"]);
+    expect(anchor("portal").getAttribute("href")).toBe("https://example.com/portal");
+    // The tree was mounted anew: the component starts again and writes its own anchor.
+    expect(document.querySelectorAll("[data-portaled]")).toHaveLength(1);
+    later(m.container);
+    expect(anchor("late 1").getAttribute("href")).toBe("https://example.com/late/1");
+    for (const label of ["proper", "portal", "late 1"]) expect(fire(anchor(label), "click").defaultPrevented, label).toBe(true);
+    // Guards of a preview do nothing here: the addresses stay.
+    fire(anchor("portal"), "contextmenu");
+    fire(anchor("late 1"), "pointerdown");
+    expect([anchor("portal").hasAttribute("href"), anchor("late 1").hasAttribute("href")]).toEqual([true, true]);
+    expect(opened).toEqual(["https://example.com/proper", "https://example.com/portal", "https://example.com/late/1"]);
+    expect(refused(w)).toBe(0);
     m.unmount();
   });
 });

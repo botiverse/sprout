@@ -13,8 +13,10 @@
  *   SPROUT_CLAUDE_BIN        default /home/ubuntu/.local/bin/claude (claude-cli). oar: the
  *                            binary to use; unset, OAR finds it (OAR_CLAUDE_BIN, PATH,
  *                            ~/.local/bin/claude)
- *   SPROUT_OAR_IDLE_MS       default 600000 (oar): a conversation's session nobody used
- *                            for this long is ended; its next turn resumes it
+ *   SPROUT_OAR_IDLE_MS       default 600000 (oar): the process that waits for a conversation's
+ *                            next turn is ended after this long; that turn then opens its own
+ *   SPROUT_OAR_PREWARM       default 1 (oar): open the process of a conversation's next turn
+ *                            when a turn has ended. 0: each turn opens its own first
  *   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL   (anthropic) read here, given to the SDK, never printed
  *   SPROUT_MAX_TURNS_PER_HOUR default 30;  SPROUT_MAX_PROMPT_CHARS default 4000;
  *   SPROUT_TURN_DEADLINE_MS  default 120000
@@ -76,6 +78,7 @@ async function main(): Promise<void> {
       dataDir,
       model,
       idleMs: int("SPROUT_OAR_IDLE_MS", 600_000),
+      prewarm: int("SPROUT_OAR_PREWARM", 1) !== 0,
       ...(env.SPROUT_CLAUDE_BIN ? { claudeBin: resolve(env.SPROUT_CLAUDE_BIN) } : {}),
       log: (line) => console.log(line),
     });

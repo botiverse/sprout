@@ -26,9 +26,16 @@ export async function buildServer(entry = "src/main.ts", outfile = "dist/server.
   return join(root, outfile);
 }
 // `--outdir <dir>` (relative to this package) builds beside a dist/ that is being served.
+// `--entry src/<name>.ts` builds that module instead, as <outdir>/<name>.mjs (its exports
+// kept): scripts/oar-turns-check.mjs drives the oar provider that way.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const at = process.argv.indexOf("--outdir");
-  const outdir = at > 0 ? process.argv[at + 1] : undefined;
-  if (at > 0 && !outdir) throw new Error("--outdir needs a directory");
-  console.log(await buildServer("src/main.ts", `${outdir ?? "dist"}/server.mjs`));
+  const value = (name) => {
+    const at = process.argv.indexOf(name);
+    if (at > 0 && !process.argv[at + 1]) throw new Error(`${name} needs a value`);
+    return at > 0 ? process.argv[at + 1] : undefined;
+  };
+  const outdir = value("--outdir") ?? "dist";
+  const entry = value("--entry");
+  if (entry !== undefined && !/^src\/[\w-]+\.ts$/.test(entry)) throw new Error("--entry is src/<name>.ts");
+  console.log(await buildServer(entry ?? "src/main.ts", `${outdir}/${entry ? entry.slice(4, -3) : "server"}.mjs`));
 }

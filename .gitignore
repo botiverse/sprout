@@ -4,3 +4,4 @@ dist-next/
 *.tsbuildinfo
 dist-bench/
 demo-server/data/
+demo-server/dist-oar/

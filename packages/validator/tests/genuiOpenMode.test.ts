@@ -1,0 +1,251 @@
+import { describe, expect, it } from "vitest";
+import { MAX_NODES, NOTICE_TYPE, PROTOCOL } from "@genui/protocol";
+import type { Catalog, VNode } from "@genui/protocol";
+import { NEVER_ELEMENTS, parseTransform, scopeCss, validateFrame } from "../src/index";
+import { PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG } from "../../../test-fixtures/prototypeCatalog";
+
+// The prototype's tests/genuiOpenMode.test.ts on the genui.tree/1 encoding. What changed:
+// a raw tree is wrapped in a frame; a handler written here as a prop (`onChange: fnRef`)
+// is moved to the node's `e` the way the guest does it (`change: { h: 3, e: 1 }`); a
+// refused name is a NOTICE_TYPE node (it was "$unknown" / "$notice"); `o: true` is
+// `g: "h"` or `g: "p"`.
+type El = Exclude<VNode, string>;
+const fnRef = { $fn: 3 };
+const binding = { h: 3, e: 1 };
+const node = (t: string, props: Record<string, unknown> = {}, c: unknown[] = []) => {
+  const p: Record<string, unknown> = {};
+  const e: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(props)) {
+    if (value === fnRef && /^on[A-Z]/.test(name)) e[name[2]!.toLowerCase() + name.slice(3)] = binding;
+    else p[name] = value;
+  }
+  return { i: "0", g: /^[a-z]/.test(t) ? "h" : "c", t, p, e, c };
+};
+const frame = (root: unknown) => ({ protocol: PROTOCOL, runtimeEpoch: 1, frameRevision: 1, root });
+const validateTree = (raw: unknown, catalog: Catalog, idPrefix = "b1-") => {
+  const { tree, stats, diagnostics } = validateFrame(frame(raw), catalog, { idPrefix });
+  return { nodes: tree, stats, diagnostics };
+};
+const open = (raw: unknown) => validateTree(raw, PROTOTYPE_OPEN_CATALOG);
+const strict = (raw: unknown) => validateTree(raw, PROTOTYPE_CATALOG);
+const first = (tree: { nodes: VNode[] }) => tree.nodes[0] as El;
+const codes = (tree: { diagnostics: { code: string }[] }) => tree.diagnostics.map((d) => d.code);
+
+describe("open mode: any HTML and SVG element, with its attributes", () => {
+  it("draws arbitrary tags with style, className, data-, aria- and form attributes", () => {
+    const tree = open([node("div", { className: "flex gap-2 p-4", style: { background: "linear-gradient(90deg, #f00, #00f)", boxShadow: "0 0 12px gold", animation: "spin 2s linear infinite", zIndex: 5 }, "data-kind": "card", "aria-label": "Card", role: "group", tabIndex: 0, title: "t" }, [
+      node("input", { type: "range", min: 0, max: 10, step: 1, value: "3", disabled: false, placeholder: "p", name: "n", onChange: fnRef }),
+      node("select", { value: "b", onChange: fnRef }, [node("option", { value: "a" }, ["A"]), node("option", { value: "b" }, ["B"])]),
+      node("textarea", { rows: 3 }, ["hi"]),
+      node("canvas", { width: 100, height: 50 }),
+      node("details", {}, [node("summary", {}, ["more"]), "body"]),
+      node("svg", { viewBox: "0 0 10 10" }, [node("foreignObject", { width: 10, height: 10 }, [node("p", {}, ["html in svg"])]), node("animateTransform", { attributeName: "transform", type: "rotate", from: "0 5 5", to: "360 5 5", dur: "2s", repeatCount: "indefinite" })]),
+    ])]);
+    expect(tree.stats).toMatchObject({ droppedProps: 0, unknownComponents: 0 });
+    const div = first(tree);
+    expect(div.g).toBe("p"); // div is a primitive tag
+    expect((div.c[0] as El).g).toBe("h"); // input is not
+    expect(div.p).toMatchObject({ className: "flex gap-2 p-4", "data-kind": "card", "aria-label": "Card", role: "group", tabIndex: 0 });
+    expect(div.p.style).toEqual({ background: "linear-gradient(90deg, #f00, #00f)", boxShadow: "0 0 12px gold", animation: "spin 2s linear infinite", zIndex: 5 });
+    expect((div.c[0] as El).p).toMatchObject({ type: "range", min: 0, max: 10, value: "3" });
+    expect((div.c[0] as El).e).toEqual({ change: binding });
+    expect(((div.c[5] as El).c[0] as El).t).toBe("foreignObject");
+  });
+
+  it("keeps registered components next to plain elements, with their strict props", () => {
+    const tree = open([node("div", {}, [node("Button", { variant: "primary", className: "x", style: { color: "red" }, onClick: fnRef }, ["go"]), node("Nope", {})])]);
+    const [button, unknown] = first(tree).c as El[];
+    expect(button!.p).toEqual({ variant: "primary" });
+    expect(button!.e).toEqual({ click: binding });
+    expect(button!.g).toBe("c");
+    expect(unknown).toEqual({ i: "0#1", g: "c", t: NOTICE_TYPE, p: { code: "UNKNOWN_COMPONENT", name: "Nope" }, e: {}, c: ["Unknown component <Nope>"] });
+    expect(tree.stats).toMatchObject({ droppedProps: 2, unknownComponents: 1 });
+    expect(codes(tree).sort()).toEqual(["DUPLICATE_KEY", "PROP_DROPPED", "PROP_DROPPED", "UNKNOWN_COMPONENT"]);
+  });
+
+  it("the floor: script, iframe, frame, object, embed, link, meta, base, portal are never drawn", () => {
+    expect(NEVER_ELEMENTS).toEqual(["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"]);
+    const tree = open([node("div", {}, NEVER_ELEMENTS.map((t) => node(t, { src: "https://example.com/x.js" }, ["alert(1)"])).concat([node("my-element"), node("svg", {}, [node("script", {}, ["alert(1)"])])]))]);
+    const names = (first(tree).c as El[]).map((c) => (c.t === NOTICE_TYPE ? c.p.code : c.t));
+    expect(names).toEqual([...NEVER_ELEMENTS.map(() => "UNSUPPORTED_CAPABILITY"), "UNSUPPORTED_CAPABILITY", "svg"]);
+    expect((first(tree).c[0] as El).c).toEqual(["<script> is not supported here"]); // the text fallback
+    expect((first(tree).c.at(-1) as El).c).toEqual([]); // inside a drawing the refused element is simply gone
+    expect(tree.stats.unknownComponents).toBe(NEVER_ELEMENTS.length + 2);
+  });
+
+  it("the floor: string handlers, dangerouslySetInnerHTML, srcdoc, ref and script URLs are dropped", () => {
+    const tree = open([node("div", { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" }, ref: "r", onClick: "alert(1)", onclick: "alert(1)", onLoad: { nope: 1 }, "on-x": "y", "bad name": "v", nested: { a: 1 }, list: [1] }, [
+      node("img", { src: "x", onError: "alert(1)", alt: "relative src" }),
+      node("img", { src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" }),
+      node("img", { src: "data:image/png;base64,AAAA" }),
+      node("img", { src: "data:text/html,<script>alert(1)</script>" }),
+      node("img", { src: "blob:https://example.com/1" }),
+      node("a", { href: "javascript:alert(document.cookie)", title: "java\tscript:alert(1)" }, ["x"]),
+      node("a", { href: " JaVaScRiPt:alert(1)" }, ["x"]),
+      node("a", { href: "#top" }, ["x"]),
+      node("a", { href: "/settings" }, ["x"]),
+      node("a", { href: "https://example.com/docs", target: "_self", rel: "opener" }, ["x"]),
+      node("form", { action: "https://example.com/post", onSubmit: fnRef }, [node("button", { formAction: "https://example.com", type: "submit" }, ["send"])]),
+      node("video", { src: "https://example.com/v.mp4", poster: "vbscript:x", controls: true }),
+      node("div", { srcDoc: "<script>1</script>", srcdoc: "x", style: "position:fixed" }),
+    ])]);
+    const root = first(tree);
+    expect(root.p).toEqual({});
+    const c = root.c as El[];
+    expect(c[0]!.p).toEqual({ alt: "relative src" });
+    expect(c[1]!.p).toEqual({ src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" });
+    expect(c[2]!.p).toEqual({ src: "data:image/png;base64,AAAA" });
+    expect(c[3]!.p).toEqual({});
+    expect(c[4]!.p).toEqual({});
+    for (const i of [5, 6, 7, 8]) expect(c[i]!.p).toEqual({ target: "_blank", rel: "noopener noreferrer" });
+    expect(c[9]!.p).toEqual({ href: "https://example.com/docs", target: "_blank", rel: "noopener noreferrer" });
+    expect(c[10]!.p).toEqual({});
+    expect(c[10]!.e).toEqual({ submit: binding });
+    expect((c[10]!.c[0] as El).p).toEqual({ type: "submit" });
+    expect(c[11]!.p).toEqual({ src: "https://example.com/v.mp4", controls: true });
+    expect(c[12]!.p).toEqual({});
+  });
+
+  it("style values: no url() but an inline image or a local id, no expression()", () => {
+    const tree = open([node("div", { style: { backgroundImage: "url(https://example.com/track.png)", background: "url('data:image/png;base64,AA') no-repeat", fill: "url(#grad)", width: "expression(alert(1))", color: "red", position: "fixed", inset: 0, "--x": "1px", behavior: "url(x.htc)", listStyle: "url( javascript:alert(1) )" } })]);
+    expect(first(tree).p.style).toEqual({ background: 'url("data:image/png;base64,AA") no-repeat', fill: "url(#b1-grad)", color: "red", position: "fixed", inset: 0, "--x": "1px" });
+  });
+
+  it("SMIL may animate geometry and paint, never a URL or a handler attribute", () => {
+    const tree = open([node("svg", {}, [
+      node("a", { href: "https://example.com" }, [node("set", { attributeName: "href", to: "javascript:alert(1)" }), node("animate", { attributeName: "xlink:href", values: "javascript:alert(1)" }), node("set", { attributeName: "onclick", to: "alert(1)" })]),
+      node("circle", { r: 5 }, [node("animate", { attributeName: "r", values: "5;9;5", dur: "1s", begin: "go.click; 2s", repeatCount: "indefinite" }), node("animateMotion", { dur: "3s", path: "M0 0 L10 10" }, [node("mpath", { href: "#track" })])]),
+      node("use", { href: "#shape", x: 3 }),
+      node("use", { href: "https://example.com/sprite.svg#icon" }),
+      node("image", { href: "https://example.com/a.png", width: 4 }),
+    ])]);
+    const [a, circle, useLocal, useRemote, image] = first(tree).c as El[];
+    expect(a!.c).toEqual([]);
+    expect((circle!.c[0] as El).p).toMatchObject({ attributeName: "r", begin: "b1-go.click; 2s" });
+    expect(((circle!.c[1] as El).c[0] as El).p).toEqual({ href: "#b1-track" });
+    expect(useLocal!.p).toEqual({ href: "#b1-shape", x: 3 });
+    expect(useRemote!.p).toEqual({});
+    expect(image!.p).toEqual({ href: "https://example.com/a.png", width: 4 });
+  });
+
+  it("prefixes ids and every reference to one, so two blocks cannot collide", () => {
+    const tree = open([node("div", {}, [
+      node("label", { htmlFor: "name" }, ["Name"]),
+      node("input", { id: "name", "aria-describedby": "hint other", list: "opts" }),
+      node("svg", {}, [node("linearGradient", { id: "g", href: "#base" }), node("rect", { fill: "url(#g)", clipPath: "url(#clip)", mask: "url( 'https://example.com/m.svg#m' )", filter: "url(#blur)" })]),
+      node("div", { id: "bad id" }),
+    ])]);
+    const [label, input, svg, bad] = first(tree).c as El[];
+    expect(label!.p).toEqual({ htmlFor: "b1-name" });
+    expect(input!.p).toEqual({ id: "b1-name", "aria-describedby": "b1-hint b1-other", list: "b1-opts" });
+    expect((svg!.c[0] as El).p).toEqual({ id: "b1-g", href: "#b1-base" });
+    expect((svg!.c[1] as El).p).toEqual({ fill: "url(#b1-g)", clipPath: "url(#b1-clip)", filter: "url(#b1-blur)" });
+    expect(bad!.p).toEqual({});
+    expect(validateTree([node("div", { id: "name" })], PROTOTYPE_OPEN_CATALOG, "b2-").nodes).toEqual([{ i: "0", g: "p", t: "div", p: { id: "b2-name" }, e: {}, c: [] }]);
+  });
+
+  it("scopes a <style> element to the block and renames its keyframes, also in inline styles", () => {
+    const css = `@import url("https://example.com/x.css");
+      @font-face { font-family: X; src: url(https://example.com/x.woff2); }
+      /* a comment */
+      body, .card:hover > b { color: red; background: url(https://example.com/t.gif); animation: spin 2s linear infinite, fade 1s }
+      :root { --glow: 0 0 8px gold }
+      @keyframes spin { from { transform: rotate(0) } to { transform: rotate(360deg) } }
+      @media (max-width: 400px) { .card { animation-name: fade } @keyframes fade { 0%, 50% { opacity: 0 } 100% { opacity: 1 } } }
+      @namespace svg url(http://www.w3.org/2000/svg);
+      .x { background: url("data:image/png;base64,AA"); width: expression(alert(1)) }
+      </style><script>alert(1)</script>`;
+    const tree = open([node("div", { style: { animation: "spin 1s infinite", animationName: "fade" } }, [node("style", {}, [css]), node("p", { style: { animation: "other 1s" } })])]);
+    const div = first(tree);
+    const style = div.c[0] as El;
+    expect(style.t).toBe("style");
+    const text = style.c[0] as string;
+    expect(text).toContain(".b1-scope, .b1-scope .card:hover > b { color: red; animation: b1-spin 2s linear infinite, b1-fade 1s }");
+    expect(text).toContain(".b1-scope { --glow: 0 0 8px gold }");
+    expect(text).toContain("@keyframes b1-spin { from { transform: rotate(0) } to { transform: rotate(360deg) } }");
+    expect(text).toContain("@media (max-width: 400px) { .b1-scope .card { animation-name: b1-fade }\n@keyframes b1-fade { 0%, 50% { opacity: 0 } 100% { opacity: 1 } } }");
+    expect(text).toContain('.b1-scope .x { background: url("data:image/png;base64,AA") }');
+    for (const gone of ["@import", "@font-face", "@namespace", "example.com", "expression", "comment", "<script", "</style"]) expect(text).not.toContain(gone);
+    expect(div.p.style).toEqual({ animation: "b1-spin 1s infinite", animationName: "b1-fade" });
+    expect((div.c[1] as El).p.style).toEqual({ animation: "other 1s" });
+    expect(scopeCss("a { color: red } b { color: blue", "s", "p-").css).toBe(".s a { color: red }"); // unbalanced: the rest is dropped
+  });
+
+  it("keeps the node limit", () => {
+    expect(MAX_NODES).toBe(5000);
+    const many = Array.from({ length: MAX_NODES + 1 }, () => node("span"));
+    const tree = open(many);
+    expect(tree.nodes).toEqual([{ i: "notice", g: "c", t: NOTICE_TYPE, p: { code: "TREE_TOO_LARGE", limit: MAX_NODES }, e: {}, c: ["The UI has too many elements (the limit is 5000)."] }]);
+    expect(codes(tree)).toContain("TREE_TOO_LARGE");
+  });
+});
+
+describe("strict mode (the switch off): only the registry", () => {
+  it("refuses plain HTML, className and style as before", () => {
+    const tree = strict([node("div", { className: "x" }, ["a"]), node("Stack", { className: "fixed", style: { position: "fixed" }, gap: "md" }, [node("span", {}, ["b"]), node("img", { src: "https://example.com/a.png" })])]);
+    expect((tree.nodes[0] as El).p).toEqual({ code: "UNSUPPORTED_CAPABILITY", name: "div" });
+    expect((tree.nodes[1] as El).p).toEqual({ gap: "md" });
+    expect(((tree.nodes[1] as El).c as El[]).map((c) => c.p.code)).toEqual(["UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY"]);
+    expect(tree.stats).toMatchObject({ droppedProps: 2, unknownComponents: 3 });
+  });
+
+  it("draws the registered SVG elements with allow-listed attributes, and nothing else", () => {
+    const tree = strict([node("svg", { viewBox: "0 0 100 60", width: 300, onload: "alert(1)", style: { position: "fixed" }, onClick: fnRef }, [
+      node("title", {}, ["A pelican"]),
+      node("defs", {}, [node("linearGradient", { id: "sky", x1: 0, y1: 0, x2: 0, y2: 1 }, [node("stop", { offset: "0%", stopColor: "skyblue" }), node("stop", { offset: 1, stopColor: "url(https://example.com/x)" })])]),
+      node("rect", { x: 0, y: 0, width: 100, height: 60, fill: "url(#sky)", onClick: fnRef, onMouseOver: fnRef }),
+      node("path", { d: "M10 10 C 20 20, 40 20, 50 10 Z", stroke: "#1a2b3c", strokeWidth: 2, fill: "none", transform: "translate(5,5) rotate(30 10 10)", href: "https://example.com" }),
+      node("path", { d: "M0 0 url(x)" }),
+      node("circle", { cx: 5, cy: "50%", r: 3, fill: "rgb(10, 20, 30)", stroke: "hsl(200 50% 50% / 0.5)", opacity: 2, clipPath: "url(#c)", mask: "url(https://example.com/m.svg#m)" }),
+      node("text", { x: 5, y: 5, fontSize: 12, textAnchor: "middle", fill: "currentColor", fontFamily: "x" }, ["hi"]),
+      node("foreignObject", {}, [node("Button", {}, ["x"])]),
+      node("script", {}, ["alert(1)"]),
+      node("style", {}, ["* { display: none }"]),
+      node("use", { href: "#sky" }),
+      node("image", { href: "https://example.com/a.png" }),
+      node("animate", { attributeName: "r" }),
+      node("Button", {}, ["html in svg"]),
+    ]), node("circle", { r: 3 })]);
+    const svg = tree.nodes[0] as El;
+    expect(svg.p).toEqual({ viewBox: "0 0 100 60", width: 300, ariaLabel: "A pelican" });
+    expect(svg.e).toEqual({ click: binding });
+    expect(svg.g).toBe("p");
+    const c = svg.c as El[];
+    expect(c.map((n) => n.t)).toEqual(["title", "defs", "rect", "path", "path", "circle", "text"]);
+    // The primitive tags are "p"; a registered element that is not one of them is "c".
+    expect(c.map((n) => n.g)).toEqual(["c", "c", "p", "p", "p", "p", "p"]);
+    const gradient = c[1]!.c[0] as El;
+    expect(gradient.p).toEqual({ id: "b1-sky", x1: 0, y1: 0, x2: 0, y2: 1 });
+    expect((gradient.c[1] as El).p).toEqual({ offset: 1 });
+    expect(c[2]!.p).toEqual({ x: 0, y: 0, width: 100, height: 60, fill: "url(#b1-sky)" });
+    expect(c[2]!.e).toEqual({ click: binding }); // mouseOver is not an event of rect
+    expect(tree.stats.droppedEvents).toBe(1);
+    expect(c[3]!.p).toEqual({ d: "M10 10 C 20 20, 40 20, 50 10 Z", stroke: "#1a2b3c", strokeWidth: 2, fill: "none", transform: "translate(5 5) rotate(30 10 10)" });
+    expect(c[4]!.p).toEqual({});
+    expect(c[5]!.p).toEqual({ cx: 5, cy: "50%", r: 3, fill: "rgb(10, 20, 30)", stroke: "hsl(200 50% 50% / 0.5)", opacity: 1, clipPath: "url(#b1-c)" });
+    expect(c[6]!.p).toEqual({ x: 5, y: 5, fontSize: 12, textAnchor: "middle", fill: "currentColor" });
+    expect((tree.nodes[1] as El).p).toEqual({ code: "UNSUPPORTED_CAPABILITY", name: "circle" }); // an SVG element outside <svg>
+    expect(tree.stats.unknownComponents).toBe(8);
+  });
+
+  it("layout primitives take opacity, a parsed transform and a capped size, never style", () => {
+    const tree = strict([node("Box", { width: 5000, height: 120, minHeight: -5, opacity: 0.5, transform: "translate(10px, -4) rotate(45deg) scale(1.5)", clip: true, style: { color: "red" } }, [node("Row", { transform: "matrix(1,0,0,1,0,0)", opacity: 3 })])]);
+    expect((tree.nodes[0] as El).p).toEqual({ width: 1200, height: 120, minHeight: 0, opacity: 0.5, transform: "translate(10px, -4px) rotate(45deg) scale(1.5, 1.5)", clip: true });
+    expect(((tree.nodes[0] as El).c[0] as El).p).toEqual({ opacity: 1 });
+  });
+});
+
+describe("parseTransform", () => {
+  it("accepts translate / rotate / scale with plain numbers and writes them out again", () => {
+    expect(parseTransform("translate(10 20)")).toEqual({ css: "translate(10px, 20px)", svg: "translate(10 20)" });
+    expect(parseTransform(" translateX(3.14159px)  translateY(-2) ")).toEqual({ css: "translate(3.142px, 0px) translate(0px, -2px)", svg: "translate(3.142 0) translate(0 -2)" });
+    expect(parseTransform("rotate(90deg),scale(2, .5)")).toEqual({ css: "rotate(90deg) scale(2, 0.5)", svg: "rotate(90) scale(2 0.5)" });
+    expect(parseTransform("rotate(30 50 50)")).toEqual({ css: "translate(50px, 50px) rotate(30deg) translate(-50px, -50px)", svg: "rotate(30 50 50)" });
+  });
+
+  it("refuses everything else whole", () => {
+    for (const bad of ["matrix(1,0,0,1,0,0)", "skewX(10)", "translate(10%)", "translate(1em)", "rotate(1turn)", "scale(2px)", "translate(calc(1px + 2px))", "translate(var(--x))", "translate(10) url(#a)", "translate(10); color: red", "rotate(1 2)", "translate()", "translate(1e99)", "", "x".repeat(500), 12, null]) {
+      expect(parseTransform(bad), String(bad)).toBeNull();
+    }
+  });
+});

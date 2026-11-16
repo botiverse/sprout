@@ -1057,18 +1057,19 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return;
     }
 
-    // R8-2: Remove the settled external track BEFORE `session.applyServerOutcomeWithStatus` emits `view`,
-    // so a synchronous `view` observer that calls `bridge.suspendExternalCapabilities(...)` at the exact
-    // old-init -> staged-init promotion boundary sees zero stale external tracks!
-    clearUncertainTimer(track);
-    inFlightStates.delete(expectedOperationId);
-
-    const appliedRes = session.applyServerOutcomeWithStatus(withIdentity);
+    // R8-2 & R8-3: Atomically retire the external bridge track ONLY inside `onSettledBeforeNotify` — AFTER
+    // `session.applyServerOutcomeWithStatus` validates the response body as terminal (`applied === true`) and
+    // BEFORE any `dropped`/`view` observer runs! If the body is invalid (`applied === false`), `track` stays in
+    // `inFlightStates` (`handedToTransport === true`) across `drainDiagnostics()` and `transitionWriteToUncertain`,
+    // so an `onDiagnostic`/`onLog` suspension callback NEVER misclassifies the external request as never-sent.
+    const appliedRes = session.applyServerOutcomeWithStatus(withIdentity, () => {
+      clearUncertainTimer(track);
+      inFlightStates.delete(expectedOperationId);
+    });
     drainDiagnostics();
     if (disposed) return;
     if (!appliedRes.applied) {
-      if (session.currentOutboundProposal()?.operationId === expectedOperationId) {
-        inFlightStates.set(expectedOperationId, track);
+      if (inFlightStates.get(expectedOperationId) === track) {
         transitionWriteToUncertain(track, `Rejected invalid state outcome shape for "${expectedOperationId}"`);
       }
       return;
@@ -1604,20 +1605,23 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return;
     }
 
-    const appliedRes = session.applyActionOutcomeWithStatus(withIdentity, saveOpId);
+    const appliedRes = session.applyActionOutcomeWithStatus(withIdentity, saveOpId, () => {
+      clearUncertainTimer(actionTrack);
+      actionTrack.uncertain = false;
+      if (inFlightAction === actionTrack) {
+        inFlightAction = null;
+      }
+      for (const opId of actionTrack.coalescedGuestOpIds) {
+        coalescedGuestOpToActionTrack.delete(opId);
+      }
+    });
     drainDiagnostics();
+    if (disposed) return;
     if (!appliedRes.applied) {
-      transitionActionToUncertain(actionTrack, `Rejected invalid action outcome shape for "${actionTrack.requestId}"`);
+      if (inFlightAction === actionTrack) {
+        transitionActionToUncertain(actionTrack, `Rejected invalid action outcome shape for "${actionTrack.requestId}"`);
+      }
       return;
-    }
-
-    clearUncertainTimer(actionTrack);
-    actionTrack.uncertain = false;
-    if (inFlightAction === actionTrack) {
-      inFlightAction = null;
-    }
-    for (const opId of actionTrack.coalescedGuestOpIds) {
-      coalescedGuestOpToActionTrack.delete(opId);
     }
 
     let finalActionReceipt: BridgeResultReceipt;
@@ -1809,7 +1813,12 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       const activeStateTrack = activeOutbound ? inFlightStates.get(activeOutbound.operationId) : undefined;
       session.suspendExternalCapabilities({
         cause: frozenCause,
-        inFlightHandedToTransport: activeOutbound ? Boolean(activeStateTrack && activeStateTrack.handedToTransport) : true,
+        inFlightHandedToTransport: activeOutbound
+          ? Boolean(
+              (activeStateTrack && activeStateTrack.handedToTransport) ||
+                session.isCurrentOutboundHandedToTransport,
+            )
+          : true,
         actionHandedToTransport: false,
       });
       drainDiagnostics();
@@ -2120,6 +2129,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     const inFlightHanded = activeOutbound
       ? Boolean(
           (activeStateTrack && activeStateTrack.handedToTransport) ||
+            session.isCurrentOutboundHandedToTransport ||
             (inFlightAction &&
               inFlightAction.handedToTransport &&
               inFlightAction.frozenRequest.saveOperations?.operationId === activeOutbound.operationId),
@@ -3523,6 +3533,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       const inFlightHanded = activeOutbound
         ? Boolean(
             (activeStateTrack && activeStateTrack.handedToTransport) ||
+              session.isCurrentOutboundHandedToTransport ||
               (inFlightAction &&
                 inFlightAction.handedToTransport &&
                 inFlightAction.frozenRequest.saveOperations?.operationId === activeOutbound.operationId),

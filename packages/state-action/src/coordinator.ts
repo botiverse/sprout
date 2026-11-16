@@ -1690,6 +1690,11 @@ export class ClientStateSession {
     return this.inFlight ? this.inFlight.frozenProposal : null;
   }
 
+  /** Reports whether the active `inFlight` proposal has already crossed into external transport (`R8-3`). */
+  get isCurrentOutboundHandedToTransport(): boolean {
+    return this.inFlight ? this.inFlight.handedToTransport : true;
+  }
+
   /** Returns the frozen outbound action envelope when an action is currently `uncertain` (`R2`). */
   currentUncertainAction(): EmitActionInput | null {
     if (!this.uncertainActionId) return null;
@@ -2967,7 +2972,10 @@ export class ClientStateSession {
     return this.applyServerOutcomeWithStatus(outcome).state;
   }
 
-  applyServerOutcomeWithStatus(outcome: ProposeStateOutcome): { readonly applied: boolean; readonly state: JsonObject } {
+  applyServerOutcomeWithStatus(
+    outcome: ProposeStateOutcome,
+    onSettledBeforeNotify?: () => void,
+  ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
 
     if (
@@ -3001,6 +3009,7 @@ export class ClientStateSession {
     // K2: HTTP response arriving after this session's own commit was already confirmed via `applyAuthoritativePush(..., { cause })`!
     if (this.confirmedByEchoIds.has(outcome.operationId)) {
       this.confirmedByEchoIds.delete(outcome.operationId);
+      onSettledBeforeNotify?.();
       if (
         (outcome.kind === "accepted" || outcome.kind === "conflict") &&
         isExactSafeNonNegativeInt(outcome.revision) &&
@@ -3016,6 +3025,7 @@ export class ClientStateSession {
     // Late receipt for an outbound write that was fenced by a monotonic-CAS snapshot (`monotonicCasGuaranteed: true`):
     if (this.orphanedInFlightIds.has(outcome.operationId)) {
       this.orphanedInFlightIds.delete(outcome.operationId);
+      onSettledBeforeNotify?.();
       if (
         (outcome.kind === "accepted" || outcome.kind === "conflict") &&
         isExactSafeNonNegativeInt(outcome.revision) &&
@@ -3054,6 +3064,7 @@ export class ClientStateSession {
         this.initProposedForSourceRevision = null;
       }
       this.clearInFlight();
+      onSettledBeforeNotify?.();
 
       let promotedAfterWithdrawn: ProposeStateInput | null = null;
       if (
@@ -3190,6 +3201,7 @@ export class ClientStateSession {
       this.hasFetchedSnapshot = true;
       this.queuedInit = null;
       this.clearInFlight();
+      onSettledBeforeNotify?.();
 
       let promotedNext: ProposeStateInput | null = null;
       if (provesSameChain) {
@@ -3226,7 +3238,7 @@ export class ClientStateSession {
         );
       }
       this.emitCoordinatorChange({ type: "view" });
-      if (promotedNext) {
+      if (promotedNext && this.currentOutboundProposal()?.operationId === promotedNext.operationId && !this.externalCapabilitiesSuspended) {
         this.emitOutboundProposal(promotedNext);
       }
       return { applied: true, state: this.effectiveState() };
@@ -3260,6 +3272,7 @@ export class ClientStateSession {
       const allVisible = this.visiblePendingEntries();
       this.clearInFlight();
       this.queued = [];
+      onSettledBeforeNotify?.();
       if (!wasCreateIfAbsentInit) {
         this.cancelDeferredAction("not_sent", "Action not sent: the state change it depended on conflicted on the server");
       } else {
@@ -3303,6 +3316,7 @@ export class ClientStateSession {
     this.discardedDrafts = deniedDropped;
     this.clearInFlight();
     this.queued = [];
+    onSettledBeforeNotify?.();
     this.cancelDeferredAction("not_sent", `Action not sent: preceding state write was denied (${outcome.code})`);
     this.diagnostics.push(makeDiagnostic(outcome.code, "state", outcome.message, surfaceId));
     if (deniedDropped.length > 0) {
@@ -3748,6 +3762,7 @@ export class ClientStateSession {
   applyActionOutcomeWithStatus(
     outcome: EmitActionOutcome,
     saveOperationId?: string,
+    onSettledBeforeNotify?: () => void,
   ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
     if (
@@ -3858,14 +3873,17 @@ export class ClientStateSession {
     if (effectiveSaveOpId && this.inFlight && this.inFlight.operationId === effectiveSaveOpId) {
       if (outcome.kind === "receipt") {
         const snapshotRevision = outcome.stateRevision ?? outcome.committedStateRevision;
-        const serverRes = this.applyServerOutcomeWithStatus({
-          kind: "accepted",
-          identity: outcome.identity,
-          revision: snapshotRevision,
-          committedRevision: outcome.committedStateRevision,
-          state: outcome.state,
-          operationId: effectiveSaveOpId,
-        });
+        const serverRes = this.applyServerOutcomeWithStatus(
+          {
+            kind: "accepted",
+            identity: outcome.identity,
+            revision: snapshotRevision,
+            committedRevision: outcome.committedStateRevision,
+            state: outcome.state,
+            operationId: effectiveSaveOpId,
+          },
+          onSettledBeforeNotify,
+        );
         if (!serverRes.applied) return serverRes;
         markTrackedSettled();
         return serverRes;
@@ -3874,30 +3892,57 @@ export class ClientStateSession {
         this.diagnostics.push(
           makeDiagnostic("STATE_CONFLICT", "action", `Action "${outcome.requestId}" conflicted at revision ${outcome.currentStateRevision}`, surfaceId),
         );
-        const serverRes = this.applyServerOutcomeWithStatus({
-          kind: "conflict",
-          identity: outcome.identity,
-          revision: outcome.currentStateRevision,
-          state: outcome.state,
-          operationId: effectiveSaveOpId,
-        });
+        const serverRes = this.applyServerOutcomeWithStatus(
+          {
+            kind: "conflict",
+            identity: outcome.identity,
+            revision: outcome.currentStateRevision,
+            state: outcome.state,
+            operationId: effectiveSaveOpId,
+          },
+          onSettledBeforeNotify,
+        );
         if (!serverRes.applied) return serverRes;
         markTrackedSettled();
         return serverRes;
       }
+      if (!isStateDenialCode(outcome.code)) {
+        // Action-specific denial code (e.g. UNKNOWN_ACTION, HOST_CONFIRMATION_DECLINED) on atomic save+action:
+        // settle `this.inFlight` (`effectiveSaveOpId`) atomically as denied alongside the action!
+        const saveDropped = this.visiblePendingEntries().length > 0 ? this.visiblePendingEntries() : [this.inFlight];
+        this.discardedDrafts = saveDropped;
+        this.clearInFlight();
+        this.queued = [];
+        onSettledBeforeNotify?.();
+        markTrackedSettled();
+        this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
+        this.emitCoordinatorChange({
+          type: "dropped",
+          code: "STATE_DENIED",
+          dropReason: "denied",
+          reason: `${outcome.code}: ${outcome.message}`,
+          requests: this.mapDroppedRequests(saveDropped),
+        });
+        this.emitCoordinatorChange({ type: "view" });
+        return { applied: true, state: this.effectiveState() };
+      }
       this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
-      const serverRes = this.applyServerOutcomeWithStatus({
-        kind: "denied",
-        identity: resolvedIdentity!,
-        code: outcome.code as StateDenialCode,
-        message: outcome.message,
-        operationId: effectiveSaveOpId,
-      });
+      const serverRes = this.applyServerOutcomeWithStatus(
+        {
+          kind: "denied",
+          identity: resolvedIdentity!,
+          code: outcome.code,
+          message: outcome.message,
+          operationId: effectiveSaveOpId,
+        },
+        onSettledBeforeNotify,
+      );
       if (!serverRes.applied) return serverRes;
       markTrackedSettled();
       return serverRes;
     }
 
+    onSettledBeforeNotify?.();
     markTrackedSettled();
 
     if (outcome.kind === "receipt") {

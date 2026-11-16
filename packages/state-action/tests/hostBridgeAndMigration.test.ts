@@ -7097,4 +7097,247 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     s.dispose();
     bridge.dispose();
   });
+
+  it("R8-3: preserves genuinely external write & init ownership when an invalid-body outcome triggers onDiagnostic/onLog suspension, blocking pause leaks and reconciling the same frozen request after resume", async () => {
+    const engineRuntime = await prepare();
+
+    // ---- Subcase A: Ordinary `proposeState` write commits on server, transport returns matching ID/identity with invalid accepted body,
+    //      and public `onDiagnostic` callback suspends the bridge! ----
+    {
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: SOURCE_V1 });
+      const sentWireProposals: ProposeStateInput[] = [];
+      const outcomes: BridgeInteractionOutcomeEvent[] = [];
+      let corruptWriteBodyOnce = true;
+      let suspendedInOnDiagnostic = false;
+      let bridgeRef!: ReturnType<typeof createSurfaceHostBridge>;
+
+      bridgeRef = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r8-3-ordinary-write",
+        onInteractionOutcome: (ev) => outcomes.push(ev),
+        onDiagnostic: (diag) => {
+          if (!suspendedInOnDiagnostic && diag.code === "STALE_RECEIPT") {
+            suspendedInOnDiagnostic = true;
+            bridgeRef.suspendExternalCapabilities({
+              cause: "authorization",
+              reason: "Suspended inside onDiagnostic on invalid state outcome body",
+            });
+          }
+        },
+        transport: {
+          async sendStateProposal(input) {
+            sentWireProposals.push(input);
+            const committed = authEngine.proposeState("viewer:alice", input);
+            if (corruptWriteBodyOnce) {
+              corruptWriteBodyOnce = false;
+              // Correct operationId + identity, invalid accepted revision/state body!
+              return {
+                kind: "accepted",
+                identity: IDENTITY,
+                operationId: input.operationId,
+                revision: -1,
+                state: null as unknown as Record<string, never>,
+              };
+            }
+            return committed;
+          },
+        },
+      });
+      bridgeRef.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+
+      const writeEff: BridgeStateEffect = {
+        type: "proposeState",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        operationId: "r8-3-write-op-1",
+        baseRevision: 0,
+        operations: [{ op: "set", key: "note", value: "committed-on-first-try" }],
+      };
+      const writeReceipts: BridgeStateReceipt[] = [];
+      bridgeRef.onResult(makeFrameResult("ready", 2, [writeEff], { sourceRevision: 1 }), "dispatch");
+      bridgeRef.adapters.proposeState(writeEff, (r) => writeReceipts.push(r));
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(suspendedInOnDiagnostic).toBe(true);
+      expect(sentWireProposals).toHaveLength(1);
+      // Server actually committed at revision 1, while bridge preserved the external request as `uncertain`!
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "r8-3-write-op-1")).toMatchObject({
+        kind: "status",
+        status: "accepted",
+        currentRevision: 1,
+        currentState: { note: "committed-on-first-try" },
+      });
+      expect(bridgeRef.session.inFlightStatus).toBe("uncertain");
+      expect(bridgeRef.session.isCurrentOutboundHandedToTransport).toBe(true);
+      expect(bridgeRef.session.currentOutboundProposal()?.operationId).toBe("r8-3-write-op-1");
+      expect(writeReceipts).toEqual([
+        {
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "uncertain",
+          operationId: "r8-3-write-op-1",
+          reason: 'Rejected invalid state outcome shape for "r8-3-write-op-1"',
+        },
+      ]);
+      expect(outcomes.some((o) => o.result === "denied" || o.result === "withdrawn")).toBe(false);
+
+      // Nothing crosses the pause; retry while paused declines with FORBIDDEN + frozen `authorization` cause!
+      expect(bridgeRef.retryUncertainWriteWithStatus("r8-3-write-op-1")).toEqual({
+        ok: false,
+        code: "FORBIDDEN",
+        message: expect.stringContaining("r8-3-write-op-1"),
+        suspensionCause: "authorization",
+      });
+      expect(sentWireProposals).toHaveLength(1);
+
+      // Resume preserves the uncertain external request for explicit reconciliation with its EXACT frozen envelope!
+      bridgeRef.resumeExternalCapabilities();
+      expect(bridgeRef.session.inFlightStatus).toBe("uncertain");
+      expect(sentWireProposals).toHaveLength(1);
+
+      const retried = bridgeRef.retryUncertainWriteWithStatus("r8-3-write-op-1", (r) => writeReceipts.push(r));
+      expect(retried).toEqual({ ok: true, id: "r8-3-write-op-1", attempts: 2 });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(sentWireProposals).toHaveLength(2);
+      expect(sentWireProposals[1]).toBe(sentWireProposals[0]);
+      expect(writeReceipts.at(-1)).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "accepted",
+        operationId: "r8-3-write-op-1",
+        revision: 1,
+        state: { note: "committed-on-first-try" },
+      });
+      bridgeRef.dispose();
+    }
+
+    // ---- Subcase B: Real QuickJS `Surface` `initState` commits on server, transport returns matching ID/identity with
+    //      invalid denied code/message body, and public `onLog` callback suspends the bridge! ----
+    {
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: SOURCE_V1 });
+      const sentWireProposals: ProposeStateInput[] = [];
+      let corruptInitBodyOnce = true;
+      let suspendedInOnLog = false;
+      let bridgeRef!: ReturnType<typeof createSurfaceHostBridge>;
+
+      bridgeRef = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r8-3-init-state",
+        onLog: (entry) => {
+          if (!suspendedInOnLog && entry.code === "STALE_RECEIPT") {
+            suspendedInOnLog = true;
+            bridgeRef.suspendExternalCapabilities({
+              cause: "host-policy",
+              reason: "Suspended inside onLog on invalid init outcome body",
+            });
+          }
+        },
+        transport: {
+          async sendStateProposal(input) {
+            sentWireProposals.push(input);
+            const committed = authEngine.proposeState("viewer:alice", input);
+            if (corruptInitBodyOnce) {
+              corruptInitBodyOnce = false;
+              // Correct operationId + identity, invalid denied code!
+              return {
+                kind: "denied",
+                identity: IDENTITY,
+                operationId: input.operationId,
+                code: "NOT_A_VALID_DENIAL_CODE" as never,
+                message: "corrupted proxy denial",
+              };
+            }
+            return committed;
+          },
+        },
+      });
+
+      const guestSrc = `
+        export default function App() {
+          const [sharedNote] = useSharedState("sharedNote", "init-preserved");
+          const [ticked, setTicked] = useSharedState("ticked", false);
+          return (
+            <Stack>
+              <Text>{sharedNote + ":" + String(ticked)}</Text>
+              <Button onClick={() => setTicked(true)}>Tick</Button>
+            </Stack>
+          );
+        }
+      `;
+      const s = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: false, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const initReceipts: BridgeStateReceipt[] = [];
+      const r1 = s.setSource({ revision: 1, source: guestSrc, finished: true });
+      const initId = r1.effects.find((e) => e.type === "initState")!.operationId;
+      bridgeRef.onResult(r1 as unknown as BridgeFrameResultLike, "source", {
+        revisionSpace: "authority",
+        sourceRevision: 1,
+        surface: s,
+      });
+      for (const eff of r1.effects) {
+        if (eff.type === "initState") {
+          bridgeRef.adapters.proposeState(eff as BridgeStateEffect, (receipt) => {
+            initReceipts.push(receipt);
+            s.applyState(receipt as Parameters<typeof s.applyState>[0]);
+          });
+        }
+      }
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(suspendedInOnLog).toBe(true);
+      expect(sentWireProposals).toHaveLength(1);
+      expect(bridgeRef.session.inFlightStatus).toBe("uncertain");
+      expect(bridgeRef.session.isCurrentOutboundHandedToTransport).toBe(true);
+      expect(bridgeRef.session.currentOutboundProposal()?.operationId).toBe(initId);
+      expect(initReceipts).toEqual([
+        {
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "uncertain",
+          operationId: initId,
+          reason: `Rejected invalid state outcome shape for "${initId}"`,
+        },
+      ]);
+
+      // Nothing crosses the pause; retry while paused declines with FORBIDDEN + frozen `host-policy` cause!
+      expect(bridgeRef.retryUncertainWriteWithStatus(undefined, undefined, { resetBudget: true })).toEqual({
+        ok: false,
+        code: "FORBIDDEN",
+        message: expect.stringContaining(initId),
+        suspensionCause: "host-policy",
+      });
+      expect(sentWireProposals).toHaveLength(1);
+
+      // Resume + retry reconciles the SAME `initId` frozen request and settles with `snapshot` at `revision: 1`!
+      bridgeRef.resumeExternalCapabilities();
+      expect(sentWireProposals).toHaveLength(1);
+      const retryInit = bridgeRef.retryUncertainWriteWithStatus(undefined, undefined, { resetBudget: true });
+      expect(retryInit).toEqual({ ok: true, id: initId, attempts: 2 });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(sentWireProposals).toHaveLength(2);
+      expect(sentWireProposals[1]).toBe(sentWireProposals[0]);
+      expect(initReceipts.at(-1)).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "snapshot",
+        operationId: initId,
+        revision: 1,
+        state: { sharedNote: "init-preserved", ticked: false },
+      });
+      expect(s.current()?.envelope.stateRevision).toBe(1);
+
+      s.dispose();
+      bridgeRef.dispose();
+    }
+  });
 });

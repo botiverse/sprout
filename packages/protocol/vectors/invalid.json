@@ -1,0 +1,705 @@
+{
+  "format": "genui.vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Frames with something the validator refuses, and the diagnostic codes. Strict mode. What can be kept is kept.",
+  "catalog": "catalog.basic.json",
+  "cases": [
+    {
+      "name": "another protocol",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/2",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              "x"
+            ]
+          },
+          "expect": {
+            "tree": [],
+            "codes": [
+              "UNSUPPORTED_PROTOCOL"
+            ],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "not a frame",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": [
+            "x"
+          ],
+          "expect": {
+            "tree": [],
+            "codes": [
+              "INVALID_FRAME"
+            ],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "no root",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1
+          },
+          "expect": {
+            "tree": [],
+            "codes": [
+              "INVALID_FRAME"
+            ],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "no revision",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "root": []
+          },
+          "expect": {
+            "tree": [],
+            "codes": [
+              "INVALID_FRAME"
+            ],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown component",
+      "description": "A notice in place (kind c, type $notice, the text fallback as its child); its children are not drawn; the rest of the tree is kept.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Iframe",
+                    "p": {
+                      "src": "https://example.com"
+                    },
+                    "c": [
+                      {
+                        "i": "/0/0/0",
+                        "g": "c",
+                        "t": "Text",
+                        "c": [
+                          "inside"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Text",
+                    "c": [
+                      "kept"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "UNKNOWN_COMPONENT",
+                      "name": "Iframe"
+                    },
+                    "e": {},
+                    "c": [
+                      "Unknown component <Iframe>"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Text",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      "kept"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "UNKNOWN_COMPONENT"
+            ],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a tag this host does not draw",
+      "description": "Strict mode has no HTML: UNSUPPORTED_CAPABILITY, with a text fallback.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "className": "x"
+                },
+                "c": [
+                  "a"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "kept"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNSUPPORTED_CAPABILITY",
+                  "name": "div"
+                },
+                "e": {},
+                "c": [
+                  "<div> is not supported here"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "kept"
+                ]
+              }
+            ],
+            "codes": [
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "svg elements only inside svg, and only svg elements inside",
+      "description": "Outside: a notice. Inside a drawing a refused node is left out (a notice would not be drawn there); the diagnostic is still given.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "circle",
+                "p": {
+                  "r": 3
+                }
+              },
+              {
+                "i": "/1",
+                "g": "h",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/1/0",
+                    "g": "c",
+                    "t": "Button",
+                    "c": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "i": "/1/1",
+                    "g": "h",
+                    "t": "foreignObject"
+                  },
+                  {
+                    "i": "/1/2",
+                    "g": "h",
+                    "t": "circle",
+                    "p": {
+                      "r": 1
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNSUPPORTED_CAPABILITY",
+                  "name": "circle"
+                },
+                "e": {},
+                "c": [
+                  "<circle> is not supported here"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/1/2",
+                    "g": "p",
+                    "t": "circle",
+                    "p": {
+                      "r": 1
+                    },
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 5,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "props that are not in the schema or do not fit are dropped",
+      "description": "className, style, a wrong enum value, a string handler, a URL that is not http(s), a value of the wrong type.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {
+                  "className": "fixed",
+                  "style": {
+                    "position": "fixed"
+                  },
+                  "variant": "huge",
+                  "onClick": "alert(1)",
+                  "disabled": "yes"
+                },
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Link",
+                "p": {
+                  "href": "javascript:alert(1)"
+                },
+                "c": [
+                  "y"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {},
+                "e": {},
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Link",
+                "p": {},
+                "e": {},
+                "c": [
+                  "y"
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 6,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "events the component does not have are dropped",
+      "description": "An unknown event name, and a binding that is not { h, e } with integers.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  },
+                  "mouseOver": {
+                    "h": 1,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Button",
+                "e": {
+                  "click": {
+                    "h": "0",
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "y"
+                ]
+              },
+              {
+                "i": "/2",
+                "g": "c",
+                "t": "Text",
+                "e": {
+                  "click": {
+                    "h": 2,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "z"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {},
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Button",
+                "p": {},
+                "e": {},
+                "c": [
+                  "y"
+                ]
+              },
+              {
+                "i": "/2",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "z"
+                ]
+              }
+            ],
+            "codes": [
+              "EVENT_DROPPED",
+              "EVENT_DROPPED",
+              "EVENT_DROPPED"
+            ],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 3,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "two siblings with one id",
+      "description": "The later one gets #<index> behind its id.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "a"
+                ]
+              },
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "b"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "a"
+                ]
+              },
+              {
+                "i": "/0#1",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "b"
+                ]
+              }
+            ],
+            "codes": [
+              "DUPLICATE_KEY"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "items that are not nodes",
+      "description": "A number is left out; a node without a type is a notice.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              7,
+              {
+                "i": "/1",
+                "g": "c",
+                "p": {}
+              },
+              "text",
+              null
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "INVALID_NODE"
+                },
+                "e": {},
+                "c": [
+                  "Invalid node"
+                ]
+              },
+              "text"
+            ],
+            "codes": [
+              "INVALID_NODE",
+              "INVALID_NODE"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a reference in a frame without reference mode",
+      "description": "The host has no table: it asks the guest for a full snapshot.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "r": 1
+              }
+            ]
+          },
+          "expect": {
+            "error": "MISSING_REFERENCE"
+          }
+        }
+      ]
+    }
+  ]
+}

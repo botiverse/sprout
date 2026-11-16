@@ -1,0 +1,627 @@
+{
+  "format": "genui.vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Full-tree frames a guest may send, strict mode (no open policy), and the validated tree.",
+  "catalog": "catalog.basic.json",
+  "cases": [
+    {
+      "name": "text and components",
+      "description": "Text nodes are bare strings and are not merged. p, e and c may be left out; the validated node has all of them.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              "before ",
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {
+                  "gap": "md"
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Text",
+                    "c": [
+                      "a",
+                      "b"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Divider"
+                  },
+                  "tail"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              "before ",
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {
+                  "gap": "md"
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Text",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      "a",
+                      "b"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Divider",
+                    "p": {},
+                    "e": {},
+                    "c": []
+                  },
+                  "tail"
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "props are checked by the catalog",
+      "description": "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {
+                  "opacity": 3,
+                  "width": -5
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Input",
+                    "p": {
+                      "label": 12,
+                      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                      "disabled": false
+                    }
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Link",
+                    "p": {
+                      "href": "https://example.com/docs"
+                    },
+                    "c": [
+                      "docs"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "p": {
+                  "opacity": 1,
+                  "width": 0
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "Input",
+                    "p": {
+                      "label": "12",
+                      "value": "xxxxxxxxxxxxxxxxxxxx",
+                      "disabled": false
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "Link",
+                    "p": {
+                      "href": "https://example.com/docs"
+                    },
+                    "e": {},
+                    "c": [
+                      "docs"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "events are separate from props",
+      "description": "An event the component has is kept as { h, e }; a handler id may be negative.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 9,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {
+                  "variant": "primary"
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "go"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Input",
+                "e": {
+                  "change": {
+                    "h": -4,
+                    "e": 7
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {
+                  "variant": "primary"
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  "go"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "Input",
+                "p": {},
+                "e": {
+                  "change": {
+                    "h": -4,
+                    "e": 7
+                  }
+                },
+                "c": []
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the kind is set by the validator",
+      "description": "The guest's g is a claim and is not read: a catalog component is c, a primitive tag is p, a registered element that is not a primitive tag is c.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "Button",
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/1/0",
+                    "g": "c",
+                    "t": "circle",
+                    "p": {
+                      "r": 3
+                    }
+                  },
+                  {
+                    "i": "/1/1",
+                    "g": "p",
+                    "t": "ellipse",
+                    "p": {
+                      "rx": 3,
+                      "ry": 2
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Button",
+                "p": {},
+                "e": {},
+                "c": [
+                  "x"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/1/0",
+                    "g": "p",
+                    "t": "circle",
+                    "p": {
+                      "r": 3
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/1/1",
+                    "g": "c",
+                    "t": "ellipse",
+                    "p": {
+                      "rx": 3,
+                      "ry": 2
+                    },
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 4,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "svg: ids, paints and transforms are rewritten",
+      "description": "An id and url(#id) get the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from its title.",
+      "idPrefix": "b1-",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "svg",
+                "p": {
+                  "viewBox": "0 0 10 10",
+                  "width": 100
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "title",
+                    "c": [
+                      "A dot"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "circle",
+                    "p": {
+                      "id": "dot",
+                      "cx": 5,
+                      "cy": "50%",
+                      "r": 3,
+                      "fill": "url(#grad)",
+                      "clipPath": "url(#clip)",
+                      "transform": "translate(1,2) rotate(30)"
+                    }
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "circle",
+                    "p": {
+                      "fill": "RED"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "svg",
+                "p": {
+                  "viewBox": "0 0 10 10",
+                  "width": 100,
+                  "ariaLabel": "A dot"
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "title",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      "A dot"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "p",
+                    "t": "circle",
+                    "p": {
+                      "id": "b1-dot",
+                      "cx": 5,
+                      "cy": "50%",
+                      "r": 3,
+                      "fill": "url(#b1-grad)",
+                      "clipPath": "url(#b1-clip)",
+                      "transform": "translate(1 2) rotate(30)"
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "p",
+                    "t": "circle",
+                    "p": {
+                      "fill": "red"
+                    },
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 4,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the complete frame",
+      "description": "With the host's envelope fields.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 3,
+            "frameRevision": 18,
+            "surfaceId": "todos-7",
+            "sourceRevision": 1,
+            "stateRevision": 12,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "hi"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "hi"
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the guest's diagnostics are passed on",
+      "description": "A well-formed diagnostic of the frame is in the result, before the validator's own.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "diagnostics": [
+              {
+                "code": "DUPLICATE_KEY",
+                "phase": "render",
+                "message": "Two children have the key \"a\""
+              }
+            ],
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "hi"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Text",
+                "p": {},
+                "e": {},
+                "c": [
+                  "hi"
+                ]
+              }
+            ],
+            "codes": [
+              "DUPLICATE_KEY"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "an empty root",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": []
+          },
+          "expect": {
+            "tree": [],
+            "codes": [],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

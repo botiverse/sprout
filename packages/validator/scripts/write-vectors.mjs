@@ -1,0 +1,158 @@
+// Writes packages/protocol/vectors/*.json: the frames below, each with what THIS validator
+// makes of it. Run after `pnpm -r run build`:  node scripts/write-vectors.mjs
+// The output is checked in and read by a person before it is committed: it is the
+// contract another implementation (Kotlin) runs unchanged. tests/vectors.test.ts fails
+// when the validator and the files disagree; packages/protocol/tests checks every frame
+// against the JSON schema (`schemaValid` is written by hand here, not computed).
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { MissingPartError, TreeRefs, validateFrame } from "../dist/index.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const out = join(here, "../../protocol/vectors");
+mkdirSync(out, { recursive: true });
+const catalog = JSON.parse(readFileSync(join(out, "catalog.basic.json"), "utf8"));
+
+const frame = (root, more = {}) => ({ protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1, ...more, root });
+const n = (i, t, rest = {}, g = /^[a-z]/.test(t) ? "h" : "c") => ({ i, g, t, ...rest });
+const click = { click: { h: 0, e: 1 } };
+
+const files = {
+  "valid.json": {
+    description: "Full-tree frames a guest may send, strict mode (no open policy), and the validated tree.",
+    cases: [
+      { name: "text and components", description: "Text nodes are bare strings and are not merged. p, e and c may be left out; the validated node has all of them.",
+        steps: [{ schemaValid: true, frame: frame(["before ", n("/0", "Stack", { p: { gap: "md" }, c: [n("/0/0", "Text", { c: ["a", "b"] }), n("/0/1", "Divider"), "tail"] })]) }] },
+      { name: "props are checked by the catalog", description: "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { p: { opacity: 3, width: -5 }, c: [n("/0/0", "Input", { p: { label: 12, value: "x".repeat(30), disabled: false } }), n("/0/1", "Link", { p: { href: "https://example.com/docs" }, c: ["docs"] })] })]) }] },
+      { name: "events are separate from props", description: "An event the component has is kept as { h, e }; a handler id may be negative.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { p: { variant: "primary" }, e: { click: { h: 0, e: 1 } }, c: ["go"] }), n("/1", "Input", { e: { change: { h: -4, e: 7 } } })], { runtimeEpoch: 9 }) }] },
+      { name: "the kind is set by the validator", description: "The guest's g is a claim and is not read: a catalog component is c, a primitive tag is p, a registered element that is not a primitive tag is c.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { c: ["x"] }, "h"), n("/1", "svg", { c: [n("/1/0", "circle", { p: { r: 3 } }, "c"), n("/1/1", "ellipse", { p: { rx: 3, ry: 2 } }, "p")] }, "c")]) }] },
+      { name: "svg: ids, paints and transforms are rewritten", description: "An id and url(#id) get the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from its title.",
+        idPrefix: "b1-",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { viewBox: "0 0 10 10", width: 100 }, e: click, c: [n("/0/0", "title", { c: ["A dot"] }), n("/0/1", "circle", { p: { id: "dot", cx: 5, cy: "50%", r: 3, fill: "url(#grad)", clipPath: "url(#clip)", transform: "translate(1,2) rotate(30)" } }), n("/0/2", "circle", { p: { fill: "RED" } })] })]) }] },
+      { name: "the complete frame", description: "With the host's envelope fields.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: ["hi"] })], { surfaceId: "todos-7", sourceRevision: 1, stateRevision: 12, runtimeEpoch: 3, frameRevision: 18 }) }] },
+      { name: "the guest's diagnostics are passed on", description: "A well-formed diagnostic of the frame is in the result, before the validator's own.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: ["hi"] })], { diagnostics: [{ code: "DUPLICATE_KEY", phase: "render", message: "Two children have the key \"a\"" }] }) }] },
+      { name: "an empty root", steps: [{ schemaValid: true, frame: frame([]) }] },
+    ],
+  },
+  "invalid.json": {
+    description: "Frames with something the validator refuses, and the diagnostic codes. Strict mode. What can be kept is kept.",
+    cases: [
+      { name: "another protocol", steps: [{ schemaValid: false, frame: { protocol: "genui.tree/2", runtimeEpoch: 1, frameRevision: 1, root: ["x"] } }] },
+      { name: "not a frame", steps: [{ schemaValid: false, frame: ["x"] }] },
+      { name: "no root", steps: [{ schemaValid: false, frame: { protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1 } }] },
+      { name: "no revision", steps: [{ schemaValid: false, frame: { protocol: "genui.tree/1", runtimeEpoch: 1, root: [] } }] },
+      { name: "unknown component", description: "A notice in place (kind c, type $notice, the text fallback as its child); its children are not drawn; the rest of the tree is kept.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Iframe", { p: { src: "https://example.com" }, c: [n("/0/0/0", "Text", { c: ["inside"] })] }), n("/0/1", "Text", { c: ["kept"] })] })]) }] },
+      { name: "a tag this host does not draw", description: "Strict mode has no HTML: UNSUPPORTED_CAPABILITY, with a text fallback.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { className: "x" }, c: ["a"] }), n("/1", "Text", { c: ["kept"] })]) }] },
+      { name: "svg elements only inside svg, and only svg elements inside", description: "Outside: a notice. Inside a drawing a refused node is left out (a notice would not be drawn there); the diagnostic is still given.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "circle", { p: { r: 3 } }), n("/1", "svg", { c: [n("/1/0", "Button", { c: ["x"] }), n("/1/1", "foreignObject"), n("/1/2", "circle", { p: { r: 1 } })] })]) }] },
+      { name: "props that are not in the schema or do not fit are dropped", description: "className, style, a wrong enum value, a string handler, a URL that is not http(s), a value of the wrong type.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { p: { className: "fixed", style: { position: "fixed" }, variant: "huge", onClick: "alert(1)", disabled: "yes" }, c: ["x"] }), n("/1", "Link", { p: { href: "javascript:alert(1)" }, c: ["y"] })]) }] },
+      { name: "events the component does not have are dropped", description: "An unknown event name, and a binding that is not { h, e } with integers.",
+        steps: [{ schemaValid: false, frame: frame([n("/0", "Button", { e: { click: { h: 0, e: 1 }, mouseOver: { h: 1, e: 1 } }, c: ["x"] }), n("/1", "Button", { e: { click: { h: "0", e: 1 } }, c: ["y"] }), n("/2", "Text", { e: { click: { h: 2, e: 1 } }, c: ["z"] })]) }] },
+      { name: "two siblings with one id", description: "The later one gets #<index> behind its id.",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: ["a"] }), n("/0", "Text", { c: ["b"] })]) }] },
+      { name: "items that are not nodes", description: "A number is left out; a node without a type is a notice.",
+        steps: [{ schemaValid: false, frame: frame([7, { i: "/1", g: "c", p: {} }, "text", null]) }] },
+      { name: "a reference in a frame without reference mode", description: "The host has no table: it asks the guest for a full snapshot.",
+        steps: [{ schemaValid: false, frame: frame([{ r: 1 }]) }] },
+    ],
+  },
+  "references.json": {
+    description: "Reference mode (the envelope has references.epoch). One reference table lives across the steps of a case.",
+    cases: [
+      { name: "a part is sent once and referred to after", description: "Step 2 resolves { r: 1 } to the tree of step 1's node with d: 1; its handler keeps the id and epoch it was sent with. Step 3 is a full-tree frame: the table is left alone. Step 4 still resolves.",
+        references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Stack", { d: 1, c: [n("/0/0/0", "Button", { e: { click: { h: -1, e: 1 } }, c: ["kept"] })] }), n("/0/1", "Text", { c: ["a"] })] })], { references: { epoch: 4 } }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }, n("/0/1", "Text", { c: ["ab"] })] })], { references: { epoch: 4 }, runtimeEpoch: 2, frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { c: ["full"] })], { runtimeEpoch: 3, frameRevision: 3 }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }] })], { references: { epoch: 4 }, runtimeEpoch: 3, frameRevision: 4 }) },
+        ] },
+      { name: "a new epoch empties the table", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["a"] })], { references: { epoch: 1 } }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 2 }, frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["again"] })], { references: { epoch: 2 }, frameRevision: 3 }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 2 }, frameRevision: 4 }) },
+        ] },
+      { name: "a part is only valid at the depth it was sent at", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Text", { d: 1, c: ["a"] })] })], { references: { epoch: 1 } }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 1 }, frameRevision: 2 }) },
+        ] },
+      { name: "a part that was refused stays refused", description: "The part's notice and its counts come back with the reference; its diagnostics are not repeated.", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Nope", { d: 1 }), n("/1", "Button", { d: 2, p: { className: "x" }, c: ["b"] })], { references: { epoch: 1 } }) },
+          { schemaValid: true, frame: frame([{ r: 1 }, { r: 2 }], { references: { epoch: 1 }, frameRevision: 2 }) },
+        ] },
+      { name: "a part the host never got", references: true,
+        steps: [{ schemaValid: true, frame: frame([{ r: 9 }], { references: { epoch: 1 } }) }] },
+    ],
+  },
+  "open.json": {
+    description: "Open mode: the catalog's open policy is used. Lower-case tags are drawn as the element itself, above the floor.",
+    cases: [
+      { name: "primitive tags are p, other tags are h, components stay c", open: true,
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { className: "card", "data-kind": "x", tabIndex: 0, style: { color: "red", zIndex: 5 } }, e: click, c: [n("/0/0", "span", { c: ["a"] }), n("/0/1", "section", { c: [n("/0/1/0", "Button", { p: { className: "x" }, c: ["b"] })] }), n("/0/2", "svg", { c: [n("/0/2/0", "ellipse", { p: { rx: 2 } })] })] })]) }] },
+      { name: "the floor: elements never drawn", open: true,
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { c: [n("/0/0", "script", { c: ["alert(1)"] }), n("/0/1", "iframe", { p: { src: "https://example.com" } }), n("/0/2", "my-element"), n("/0/3", "svg", { c: [n("/0/3/0", "script", { c: ["alert(1)"] })] })] })]) }] },
+      { name: "the floor: attributes never passed", description: "String handlers, dangerouslySetInnerHTML, ref, script URLs, a URL attribute that is not http(s) or an inline image, an object value. A link opens in a new tab.", open: true,
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { dangerouslySetInnerHTML: { __html: "<b>x</b>" }, ref: "r", onClick: "alert(1)", onclick: "alert(1)", nested: { a: 1 }, title: "java\tscript:alert(1)" }, c: [n("/0/0", "a", { p: { href: "javascript:alert(1)" }, c: ["x"] }), n("/0/1", "a", { p: { href: "https://example.com/docs", target: "_self" }, c: ["y"] }), n("/0/2", "img", { p: { src: "data:image/png;base64,AAAA", alt: "ok" } }), n("/0/3", "img", { p: { src: "/relative.png" } })] })]) }] },
+      { name: "events of an element", description: "Any plain event name with a well-formed binding; nothing else.", open: true,
+        steps: [{ schemaValid: false, frame: frame([n("/0", "input", { p: { value: "v" }, e: { change: { h: 0, e: 1 }, keyDown: { h: 1, e: 1 }, "on-x": { h: 2, e: 1 }, blur: { h: 1.5, e: 1 } } })]) }] },
+      { name: "styles: no url() but an inline image or a local id", open: true, idPrefix: "b1-",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { backgroundImage: "url(https://example.com/t.png)", background: "url('data:image/png;base64,AA') no-repeat", fill: "url(#grad)", width: "expression(alert(1))", "--x": "1px", inset: 0 } } })]) }] },
+      { name: "ids and references to them get the block prefix", open: true, idPrefix: "b1-",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { c: [n("/0/0", "label", { p: { htmlFor: "name" }, c: ["Name"] }), n("/0/1", "input", { p: { id: "name", "aria-describedby": "hint other" } }), n("/0/2", "div", { p: { id: "bad id" } })] })]) }] },
+      { name: "a style element is scoped to the block", description: "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.", open: true, idPrefix: "b1-",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { animation: "spin 1s infinite" } }, c: [n("/0/0", "style", { c: ["@import url(\"https://example.com/x.css\"); .card { color: red; background: url(https://example.com/t.gif) } @keyframes spin { from { opacity: 0 } to { opacity: 1 } }"] })] })]) }] },
+    ],
+  },
+};
+
+const nest = (depth, leaf, at = 1, id = "/0") => n(id, "Stack", at < depth ? { c: [nest(depth, leaf, at + 1, id + "/0")] } : leaf);
+files["limits.json"] = {
+  description: "The tree limits: MAX_DEPTH 40 and MAX_NODES 5000. Over a limit the whole tree is one notice. Depth: the items of root are level 1; a children array (c) of a node at level 40 is refused even when it is empty, a node at level 40 without c is drawn.",
+  cases: [
+    { name: "39 levels and their text are drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([nest(39, { c: ["deep"] })]) }] },
+    { name: "a node at level 40 without children is drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([nest(40, {})]) }] },
+    { name: "children of a node at level 40 are too deep", steps: [{ schemaValid: true, frame: frame([nest(40, { c: ["deep"] })]) }] },
+    { name: "5000 nodes are drawn", steps: [{ noTree: true, schemaValid: true, frame: frame([n("/0", "Stack", { c: Array.from({ length: 4999 }, (_, i) => n("/0/" + i, "Divider")) })]) }] },
+    { name: "5001 nodes are too many", steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { c: Array.from({ length: 5000 }, (_, i) => n("/0/" + i, "Divider")) })]) }] },
+  ],
+};
+
+for (const [name, file] of Object.entries(files)) {
+  for (const c of file.cases) {
+    const refs = c.references ? new TreeRefs() : undefined;
+    const used = c.open ? catalog : { components: catalog.components };
+    for (const step of c.steps) {
+      try {
+        const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
+        const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
+        step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
+        // A drawn tree of thousands of nodes is not written out: the counts say enough.
+        if (step.noTree) delete step.expect.tree;
+        delete step.noTree;
+      } catch (e) {
+        if (!(e instanceof MissingPartError)) throw e;
+        step.expect = { error: "MISSING_REFERENCE" };
+      }
+    }
+  }
+  const body = { format: "genui.vectors/1", protocol: "genui.tree/1", description: file.description, catalog: "catalog.basic.json", cases: file.cases };
+  // One case per line for the two files with thousands of nodes; indented otherwise.
+  const text = name === "limits.json"
+    ? `{"format":"genui.vectors/1","protocol":"genui.tree/1","description":${JSON.stringify(file.description)},"catalog":"catalog.basic.json","cases":[\n${file.cases.map((c) => JSON.stringify(c)).join(",\n")}\n]}\n`
+    : JSON.stringify(body, null, 2) + "\n";
+  writeFileSync(join(out, name), text);
+  console.log(name, file.cases.length, "cases", text.length, "bytes");
+}

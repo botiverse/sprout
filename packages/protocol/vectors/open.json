@@ -1,0 +1,763 @@
+{
+  "format": "genui.vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Open mode: the catalog's open policy is used. Lower-case tags are drawn as the element itself, above the floor.",
+  "catalog": "catalog.basic.json",
+  "cases": [
+    {
+      "name": "primitive tags are p, other tags are h, components stay c",
+      "open": true,
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "className": "card",
+                  "data-kind": "x",
+                  "tabIndex": 0,
+                  "style": {
+                    "color": "red",
+                    "zIndex": 5
+                  }
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "span",
+                    "c": [
+                      "a"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "section",
+                    "c": [
+                      {
+                        "i": "/0/1/0",
+                        "g": "c",
+                        "t": "Button",
+                        "p": {
+                          "className": "x"
+                        },
+                        "c": [
+                          "b"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "svg",
+                    "c": [
+                      {
+                        "i": "/0/2/0",
+                        "g": "h",
+                        "t": "ellipse",
+                        "p": {
+                          "rx": 2
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {
+                  "className": "card",
+                  "data-kind": "x",
+                  "tabIndex": 0,
+                  "style": {
+                    "color": "red",
+                    "zIndex": 5
+                  }
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "p",
+                    "t": "span",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      "a"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "section",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/0/1/0",
+                        "g": "c",
+                        "t": "Button",
+                        "p": {},
+                        "e": {},
+                        "c": [
+                          "b"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "p",
+                    "t": "svg",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/0/2/0",
+                        "g": "h",
+                        "t": "ellipse",
+                        "p": {
+                          "rx": 2
+                        },
+                        "e": {},
+                        "c": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 6,
+              "droppedProps": 1,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the floor: elements never drawn",
+      "open": true,
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "script",
+                    "c": [
+                      "alert(1)"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "iframe",
+                    "p": {
+                      "src": "https://example.com"
+                    }
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "my-element"
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "h",
+                    "t": "svg",
+                    "c": [
+                      {
+                        "i": "/0/3/0",
+                        "g": "h",
+                        "t": "script",
+                        "c": [
+                          "alert(1)"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "UNSUPPORTED_CAPABILITY",
+                      "name": "script"
+                    },
+                    "e": {},
+                    "c": [
+                      "<script> is not supported here"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "UNSUPPORTED_CAPABILITY",
+                      "name": "iframe"
+                    },
+                    "e": {},
+                    "c": [
+                      "<iframe> is not supported here"
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "UNSUPPORTED_CAPABILITY",
+                      "name": "my-element"
+                    },
+                    "e": {},
+                    "c": [
+                      "<my-element> is not supported here"
+                    ]
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "p",
+                    "t": "svg",
+                    "p": {},
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 6,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the floor: attributes never passed",
+      "description": "String handlers, dangerouslySetInnerHTML, ref, script URLs, a URL attribute that is not http(s) or an inline image, an object value. A link opens in a new tab.",
+      "open": true,
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "dangerouslySetInnerHTML": {
+                    "__html": "<b>x</b>"
+                  },
+                  "ref": "r",
+                  "onClick": "alert(1)",
+                  "onclick": "alert(1)",
+                  "nested": {
+                    "a": 1
+                  },
+                  "title": "java\tscript:alert(1)"
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "a",
+                    "p": {
+                      "href": "javascript:alert(1)"
+                    },
+                    "c": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "a",
+                    "p": {
+                      "href": "https://example.com/docs",
+                      "target": "_self"
+                    },
+                    "c": [
+                      "y"
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "img",
+                    "p": {
+                      "src": "data:image/png;base64,AAAA",
+                      "alt": "ok"
+                    }
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "h",
+                    "t": "img",
+                    "p": {
+                      "src": "/relative.png"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "a",
+                    "p": {
+                      "target": "_blank",
+                      "rel": "noopener noreferrer"
+                    },
+                    "e": {},
+                    "c": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "a",
+                    "p": {
+                      "href": "https://example.com/docs",
+                      "target": "_blank",
+                      "rel": "noopener noreferrer"
+                    },
+                    "e": {},
+                    "c": [
+                      "y"
+                    ]
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "img",
+                    "p": {
+                      "src": "data:image/png;base64,AAAA",
+                      "alt": "ok"
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/0/3",
+                    "g": "h",
+                    "t": "img",
+                    "p": {},
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 5,
+              "droppedProps": 8,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "events of an element",
+      "description": "Any plain event name with a well-formed binding; nothing else.",
+      "open": true,
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "input",
+                "p": {
+                  "value": "v"
+                },
+                "e": {
+                  "change": {
+                    "h": 0,
+                    "e": 1
+                  },
+                  "keyDown": {
+                    "h": 1,
+                    "e": 1
+                  },
+                  "on-x": {
+                    "h": 2,
+                    "e": 1
+                  },
+                  "blur": {
+                    "h": 1.5,
+                    "e": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "input",
+                "p": {
+                  "value": "v"
+                },
+                "e": {
+                  "change": {
+                    "h": 0,
+                    "e": 1
+                  },
+                  "keyDown": {
+                    "h": 1,
+                    "e": 1
+                  }
+                },
+                "c": []
+              }
+            ],
+            "codes": [
+              "EVENT_DROPPED",
+              "EVENT_DROPPED"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 2,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "styles: no url() but an inline image or a local id",
+      "open": true,
+      "idPrefix": "b1-",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "backgroundImage": "url(https://example.com/t.png)",
+                    "background": "url('data:image/png;base64,AA') no-repeat",
+                    "fill": "url(#grad)",
+                    "width": "expression(alert(1))",
+                    "--x": "1px",
+                    "inset": 0
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "background": "url(\"data:image/png;base64,AA\") no-repeat",
+                    "fill": "url(#b1-grad)",
+                    "--x": "1px",
+                    "inset": 0
+                  }
+                },
+                "e": {},
+                "c": []
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ids and references to them get the block prefix",
+      "open": true,
+      "idPrefix": "b1-",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "label",
+                    "p": {
+                      "htmlFor": "name"
+                    },
+                    "c": [
+                      "Name"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "input",
+                    "p": {
+                      "id": "name",
+                      "aria-describedby": "hint other"
+                    }
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "h",
+                    "t": "div",
+                    "p": {
+                      "id": "bad id"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "label",
+                    "p": {
+                      "htmlFor": "b1-name"
+                    },
+                    "e": {},
+                    "c": [
+                      "Name"
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "input",
+                    "p": {
+                      "id": "b1-name",
+                      "aria-describedby": "b1-hint b1-other"
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/0/2",
+                    "g": "p",
+                    "t": "div",
+                    "p": {},
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 4,
+              "droppedProps": 1,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a style element is scoped to the block",
+      "description": "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.",
+      "open": true,
+      "idPrefix": "b1-",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "animation": "spin 1s infinite"
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "style",
+                    "c": [
+                      "@import url(\"https://example.com/x.css\"); .card { color: red; background: url(https://example.com/t.gif) } @keyframes spin { from { opacity: 0 } to { opacity: 1 } }"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "animation": "b1-spin 1s infinite"
+                  }
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "style",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      ".b1-scope .card { color: red }\n@keyframes b1-spin { from { opacity: 0 } to { opacity: 1 } }"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

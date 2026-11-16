@@ -11,7 +11,8 @@
   },
   "files": ["dist"],
   "scripts": {
-    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "build": "node scripts/build-guest.mjs && node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "build:guest": "node scripts/build-guest.mjs",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
     "typecheck:tsc": "tsc --noEmit -p tsconfig.json"
   },
@@ -23,6 +24,7 @@
   },
   "devDependencies": {
     "@genui/compiler": "workspace:*",
+    "@types/node": "^24",
     "@genui/validator": "workspace:*",
     "esbuild": "^0.28.2",
     "sucrase": "3.35.1",

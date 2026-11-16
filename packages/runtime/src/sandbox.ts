@@ -28,6 +28,10 @@ import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule }
 import type { GuestFrame } from "@genui/protocol";
 import { SANDBOX_RUNTIME } from "./sandboxRuntime";
 
+/** The one script this host evaluates in a new context before any program: the canonical
+ *  guest runtime, the same bytes as dist/guest-runtime.js (scripts/build-guest.mjs). */
+export const GUEST_RUNTIME_SOURCE: string = SANDBOX_RUNTIME;
+
 /** What `tick()` returns, parsed: the new frame (null when no state changed) and the
  *  schedule after the tick (a frame callback is pending, the next deadline, the count). */
 export interface TickResult {
@@ -316,7 +320,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     );
 
   try {
-    run("runtime", () => ctx.evalCode(SANDBOX_RUNTIME, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
+    run("runtime", () => ctx.evalCode(GUEST_RUNTIME_SOURCE, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
     callWithin(STARTUP_BUDGET_MS, "__defineHosts", JSON.stringify(hostNames));
     if (options.epoch !== undefined) callWithin(STARTUP_BUDGET_MS, "__epoch", options.epoch);
   } catch (e) {

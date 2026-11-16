@@ -117,10 +117,15 @@ describe("raft-ui components through the renderer", () => {
     expect(s.tree.querySelector("span")!.textContent).toBe("[4000]");
     expect(s.tree.querySelector("input")!.value).toBe(long);
     expect(s.tree.querySelector("[data-sprout-field-note]")!.textContent).toContain("over the limit of 4000 characters");
+    // Marked for assistive technology and for raft-ui's own invalid look (seen missing in
+    // Chromium: raft-ui's Input writes aria-invalid from data-invalid and drops one passed in).
+    expect(s.tree.querySelector("input")!.getAttribute("aria-invalid")).toBe("true");
+    expect(s.tree.querySelector("input")!.hasAttribute("data-sprout-unsent")).toBe(true);
     // Shorter again: sent, and the note goes.
     typeInto(s.tree.querySelector("input")!, "ok");
     expect(s.tree.querySelector("span")!.textContent).toBe("[2]");
     expect(s.tree.querySelector("[data-sprout-field-note]")).toBe(null);
+    expect(s.tree.querySelector("input")!.hasAttribute("aria-invalid")).toBe(false);
     s.unmount();
   });
 

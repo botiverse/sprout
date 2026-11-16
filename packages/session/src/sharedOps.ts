@@ -96,6 +96,34 @@ export function applyOperations(state: SharedObject, operations: readonly StateO
   return next;
 }
 
+/** A proposeState effect's envelope: everything of it but the request's id, base and body. */
+export interface RequestEnvelope {
+  surfaceId: string;
+  surfaceGeneration?: number;
+  /** The source revision of the program that made the write. */
+  sourceRevision: number;
+}
+
+/** The one request that is out with the host. */
+export interface OutRequest {
+  operationId: string;
+  /** The envelope it FIRST went out with, kept as it was: a retry sends this, whatever
+   *  program the surface runs by then ("same id, same body" is the whole effect). */
+  envelope: RequestEnvelope;
+  /** Its overlay was taken back (a newer snapshot came first); it still has to be answered. */
+  withdrawn: boolean;
+  /** The confirmed revision it was sent on: its expectedRevision. */
+  baseRevision: number;
+  /** Its body, exactly as sent. */
+  operations: StateOperation[];
+  /** The host got no answer for it (ruling 5): unknown, not cancelled. */
+  uncertain: boolean;
+  /** How often it went out (1 + retries). */
+  attempts: number;
+}
+
+const MAX_FENCED = 32;
+
 export class SharedState {
   revision: number;
   confirmed: SharedObject;
@@ -103,7 +131,11 @@ export class SharedState {
   readonly pending: PendingOperation[] = [];
   /** The one request that is out with the host. `withdrawn`: its overlay was taken back
    *  (a newer snapshot came first); it still has to be answered before another is sent. */
-  out: { operationId: string; withdrawn: boolean } | null = null;
+  out: OutRequest | null = null;
+  /** Requests released by the revision fence (ruling 5): id -> the revision they expected.
+   *  Their late receipt is only reconciled. Bounded: the oldest is forgotten first (its
+   *  late receipt is then a STALE_RECEIPT, which changes nothing either). */
+  readonly fenced = new Map<string, number>();
 
   constructor(initial: { revision: number; state: SharedObject } | undefined, private readonly maxPending: number) {
     this.revision = initial?.revision ?? 0;
@@ -121,13 +153,16 @@ export class SharedState {
     return this.pending.length >= this.maxPending;
   }
 
-  /** The operation to send now, marked sent on the confirmed revision; null when one is out or none waits. */
-  next(): PendingOperation | null {
+  /** The operation to send now, marked sent on the confirmed revision; null when one is out or none waits.
+   *  `envelope`: the effect's envelope at this first send, frozen with the request. */
+  next(envelope: RequestEnvelope): PendingOperation | null {
     const head = this.pending[0];
     if (this.out || !head) return null;
     head.sent = true;
     head.baseRevision = this.revision;
-    this.out = { operationId: head.operationId, withdrawn: false };
+    // The request as it went out: its id and canonical body are kept until it is
+    // answered, also when its overlay is withdrawn (a retry sends exactly this again).
+    this.out = { operationId: head.operationId, envelope: { ...envelope }, withdrawn: false, baseRevision: head.baseRevision, operations: head.operations.map((o) => ({ ...o })), uncertain: false, attempts: 1 };
     return head;
   }
 
@@ -137,6 +172,23 @@ export class SharedState {
     this.revision = revision;
     this.confirmed = state;
     return true;
+  }
+
+  /**
+   * The revision fence (ruling 5). Precondition, DECLARED BY THE HOST: every write of
+   * this surface is the same monotonic compare-and-set on the revision, and a retry with
+   * the same id never executes twice. Then a confirmed state of revision R > the
+   * request's expected revision means the request can no longer add a write after R:
+   * either it was the one that made a revision <= R, or it lost. The request stops
+   * blocking; its late receipt is reconciled only. Returns the released request.
+   */
+  fence(revision: number): OutRequest | null {
+    const out = this.out;
+    if (!out || revision <= out.baseRevision) return null;
+    this.out = null;
+    this.fenced.set(out.operationId, out.baseRevision);
+    while (this.fenced.size > MAX_FENCED) this.fenced.delete(this.fenced.keys().next().value!);
+    return out;
   }
 
   /** Every unconfirmed operation loses its overlay. The one that is out stays outstanding. */

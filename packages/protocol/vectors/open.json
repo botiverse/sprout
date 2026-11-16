@@ -88,7 +88,7 @@
                 "g": "h",
                 "t": "div",
                 "p": {
-                  "className": "card",
+                  "className": "t-c-card",
                   "data-kind": "x",
                   "tabIndex": 0,
                   "style": {
@@ -355,7 +355,7 @@
                     "g": "h",
                     "t": "img",
                     "p": {
-                      "src": "data:image/png;base64,AAAA",
+                      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
                       "alt": "ok"
                     }
                   },
@@ -412,7 +412,7 @@
                     "g": "h",
                     "t": "img",
                     "p": {
-                      "src": "data:image/png;base64,AAAA",
+                      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
                       "alt": "ok"
                     },
                     "e": {},
@@ -549,7 +549,7 @@
                 "p": {
                   "style": {
                     "backgroundImage": "url(https://example.com/t.png)",
-                    "background": "url('data:image/png;base64,AA') no-repeat",
+                    "background": "url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==') no-repeat",
                     "fill": "url(#grad)",
                     "width": "expression(alert(1))",
                     "--x": "1px",
@@ -567,7 +567,7 @@
                 "t": "div",
                 "p": {
                   "style": {
-                    "background": "url(\"data:image/png;base64,AA\") no-repeat",
+                    "background": "url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\") no-repeat",
                     "fill": "url(#b1-grad)",
                     "--x": "1px",
                     "inset": 0
@@ -750,7 +750,7 @@
                     "p": {},
                     "e": {},
                     "c": [
-                      ".b1-scope .card { color: red }\n@keyframes b1-spin { from { opacity: 0 } to { opacity: 1 } }"
+                      ".b1-scope .b1-c-card { color: red }\n@keyframes b1-spin { from { opacity: 0 } to { opacity: 1 } }"
                     ]
                   }
                 ]

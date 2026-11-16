@@ -414,6 +414,342 @@ renderer `surface` +1. Suites: session 301, renderer 54; typecheck 12.
 Not done: the stale mark is not shown as a separate note when the picture still responds
 (only the attribute); with `coalescePerFrame` the mark comes with the deferred result.
 
+## 7. Item 5 in the session: uncertain, the same-id retry, the revision fence; the coordinator interface
+
+**Partly done.** Done: the session's own queue has the uncertain state, the retry entry
+and the fence exactly as ruled, with vectors for with / without the fence. NOT done: the
+session delegating to ONE host coordinator (the interface is written, not wired), and
+the demo's adapter using any of it.
+
+- **Uncertain** (`StateReceipt` `{ type: "uncertain", operationId, reason? }`, given by
+  the host when its transport has no answer: its deadline, a lost connection, a 5xx; the
+  session has no timer for it). The request stays THE one that is out. Its id, its
+  expected revision and its body as sent are kept in `SharedState.out` (also when its
+  overlay is withdrawn later). Nothing else is sent; later writes are shown and wait
+  (bounded by `maxPendingOperations`, then `STATE_QUEUE_FULL`); nothing is reported as
+  saved. New code **`STATE_UNCERTAIN`** (list, schema, README) on every such receipt;
+  `FrameResult.uncertain` on every result while it lasts; `surface.uncertainOperation()`.
+- **Retry entry**: `surface.retryState()` emits the same `proposeState` effect again:
+  same `operationId`, same `baseRevision`, same operations. Never a new id, never a
+  recomputed body (the test withdraws the overlay first and the retry still carries the
+  body of the first send). `attempts` counts. No automatic retry and no backoff in the
+  session: that is the host's policy (CONTRACT E).
+- **Fence**, only with `SurfaceOptions.stateGuarantees.revisionFence: true` (the host's
+  declaration that every write is one monotonic compare-and-set on the revision and a
+  repeated id is never executed twice): a confirmed state (a snapshot, or the state an
+  action committed) whose revision is STRICTLY greater than the unanswered request's
+  expected revision releases it. Its overlays were already withdrawn by that snapshot
+  (`STATE_CONFLICT`, handed back as drafts), new interactions go out from the new base,
+  and the old request's late receipt is reconciled only: no diagnostic, nothing moves
+  back, no old value returns (a state that really is newer is taken like any confirmed
+  one). Released ids are remembered (32). Without the declaration nothing changes: the
+  request blocks until its own answer; no local timeout releases it.
+- **Renderer**: `data-sprout-uncertain` in the block's status line with a "Try again"
+  button (`data-sprout-retry`) that calls `retryState()`; `renderUncertain` for a host's
+  own notice. `STATE_UNCERTAIN` is a shown problem.
+- **Coordinator interface** (`packages/session/src/coordinator.ts`, exported):
+  `StateCoordinator` (`proposeOperations(intent)` -> sent / queued / refused, `view()`
+  with `shown` and per-request state incl. uncertain, `subscribe`, `retry`,
+  `revisionFence`), `StateIntent`, `CoordinatorView`, `CoordinatorChange`. **For Kate
+  (state-action, not touched):** v7 lacks (1) a batch entry with one id for
+  `operations[]`, (2) the sent / queued answer, (3) a view with the shown state and the
+  per-request state including uncertain + `retry(operationId)`, (4) ordered change
+  events with the dropped batches' bodies, (5) own-commit echo reduced like `accepted`,
+  (6) the fence as an option that is off unless the host declares the guarantee. The
+  list is also in the file (`STATE_COORDINATOR_REQUIREMENTS`).
+
+**Where the contract and the code still differ (honest):** CONTRACT-step6 A says one
+client state machine per mounted surface, the session delegating to it. The session
+does NOT delegate yet: its queue is the one that decides what is sent, and a host that
+also runs `ClientStateSession` still holds a second overlay (as in step 6b). What was
+done is to make the session's queue behave as the contract asks and to fix the interface
+both sides can meet. Wiring it needs the six points above in the package.
+
+Chosen: (1) the fence also applies to a request that is out but not (yet) reported
+uncertain: the ruling's argument does not depend on a timeout having passed. (2) A
+snapshot that is the surface's own write coming back is still treated as "from
+elsewhere" (overlays withdrawn, `STATE_CONFLICT`): the session has no commit cause to
+tell it by, and CONTRACT B forbids guessing by content. A host should answer its own
+write with `accepted`, or filter its echo, until the coordinator does K2.
+
+Not done: `initState` and `emitAction` have no uncertain state (the host repeats an
+initialisation itself; an action without an answer stays in `pendingRequests`);
+`getRequestStatus`; the demo adapter still repeats an unanswered request by itself for
+ever instead of answering `uncertain` after a deadline.
+
+Tests: vectors `session-semantic.json` +4 (30 scenarios; new step `retry`, new
+`expect.uncertain`, `options.stateGuarantees`): no answer + retry + receipt; WITHOUT the
+fence a newer snapshot releases nothing; WITH it the snapshot releases and the late
+accepted receipt is reconciled; a snapshot of the same revision releases nothing. All
+four were written from the ruling before they were run and passed unchanged. session
+`sessionUncertain` 2; renderer `host` +1 (notice, wait, retry = identical effect, next
+write under a new id). Suites: session 307, renderer 55, protocol 16, demo-server 76.
+
+## 8. Items 8 / 11 / 15(11): the resolver's answer is checked; inline pictures are verified; guest classes are namespaced
+
+**RESOLVED in the validator (web)**, with the limits stated below. No browser network
+panel was looked at (ruling 11 asks for that evidence: still missing).
+
+- **`validator/src/resources.ts`** (new). `checkResolvedResource(answer, kind, policy)`:
+  what the host's resolver returned is let into a tree only as `https:` without
+  credentials (inside `policy.origins` when the host lists origins); `http:` only for an
+  origin in `policy.httpOrigins`; `blob:` only when `policy.ownsBlob(url)` says the host
+  minted it for this surface; `data:` only as a bounded inline picture and only for an
+  image. Refused: `file:`, `javascript:`, any other scheme, a relative or
+  protocol-relative path, a user name / password, white space or control characters,
+  anything that is not a string. `guestResourceUrl(text, policy)`: what the GUEST wrote
+  is shown to the resolver only as an absolute http(s) URL without credentials; a
+  relative path only with `policy.resourceBase`, resolved against THAT base (never the
+  page's URL) and only while it stays under the base's directory (`../` out of it, an
+  absolute path, `//host` are refused).
+- **Inline pictures** (`inlineImage`): no longer "anything behind `data:image/`". Base64
+  PNG / JPEG / WebP of at most 8000 characters whose bytes carry the declared type's
+  signature, that are not animated (no APNG `acTL`, no WebP `ANIM` / animation flag),
+  and whose DECLARED size is readable and at most 2048 on a side and 1,048,576 pixels
+  (`MAX_INLINE_IMAGE_SIDE`, `MAX_INLINE_IMAGE_PIXELS`). So `data:image/svg+xml`, GIF,
+  mislabelled bytes and a tiny PNG that declares 30000 x 30000 are refused, in `src`,
+  in a resolver's answer, and in CSS `url()` (inline style and `<style>`).
+  **This is a header check, not a decode**: it bounds what a decoder is asked to
+  allocate; it does not prove the rest of the file is well formed, and it is not the
+  "trusted decode preparation" of ruling 8 in full. The limit is not yet counted
+  against a frame / resource total.
+- **srcSet**: each candidate is its own remote resource; one refused candidate (by the
+  resolver OR by the checks) makes the whole picture its alt text, as before; an inline
+  `data:` candidate in a list is refused.
+- **Classes (15(11))**: in `web-open/1` a guest `class` / `className` token becomes
+  `<idPrefix>c-<name>` on the element and in the selectors of the guest's own `<style>`
+  (compound selectors, `:not(...)`, inside `@media`), so the guest styles its own
+  classes and can neither be selected by nor select the host's global CSS. A class the
+  host PUBLISHES (`publicClasses: { btn: "host-button" }`) is emitted as the host's
+  class. Tokens that are not class names are left out (at most 32 are kept). An
+  attribute selector on `class` in guest CSS is left as written and matches nothing of
+  the guest's. `portable/1` has no `className` at all (unchanged); catalog components
+  never took one.
+- **Where the host says it**: `ValidateOptions.resourcePolicy` / `.publicClasses`;
+  `SurfaceHost.resourcePolicy` / `.publicClasses`; `SproutHostAdapters.resourcePolicy` /
+  `.publicClasses` (read when the surface is made). Agent guide: two sentences changed.
+
+**Breaking for a host:** a resolver that returned `http:`, `blob:`, a relative path or
+an SVG data URL now gets `RESOURCE_BLOCKED` until the policy allows it; guest
+`className="x"` no longer picks up a host class `x`; `data:image/svg+xml` in `src` is
+blocked.
+
+Chosen: (1) `origins` restricts https answers only when the host gives the list
+("out-of-scope targets" needs a scope to be defined; without one the resolver's own
+choice of https origin stands). (2) The same inline rule for a resolver's `data:`
+answer as for the guest's. (3) The namespace is `<idPrefix>c-`, not the bare prefix, so
+a guest class `scope` cannot be the block's own scope class.
+
+Not done: a reason in the `RESOURCE_BLOCKED` message (it still says "would load a
+resource the host did not allow" whichever check refused); asynchronous preparation
+of resources (the resolver is still asked synchronously while a frame is validated);
+the network-panel evidence; a decode; `<a href>` navigation is unchanged (it never went
+through the resolver).
+
+Two of the EXISTING vector / test expectations were wrong under the rulings and were
+changed, not the code: `data:image/png;base64,AAAA` (not a PNG) is now a real 1 x 1
+PNG in `open.json`, `resources-semantic.json` and three tests; `className: "card"` in
+`open.json`'s expected tree is `t-c-card`.
+
+Tests: `resources-semantic.json` +9 cases (23), all written from the rulings before they
+were run and passed unchanged (answer schemes; credentials and http; blob and origins;
+the inline set incl. the 30000 x 30000 PNG; srcSet; relative with and without a base;
+classes with a published one); validator `resources` 10 (the functions, incl. JPEG and
+WebP sizes, animated files, the page URL never a base, class selectors); renderer `host`
++1 (the policy and the published classes through `SproutSurface`). Suites: validator
+267, session 307, renderer 56, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
+
+## 9. reducedMotion (the ruling's minimal design)
+
+**RESOLVED for the managed paths, in Node / jsdom only.** The ruling asks for browser
+evidence (the switch changing live, rAF / CSS / SMIL paused, the static path usable,
+hide and return): NOT produced here (no browser was started). The CSS-layer argument
+below is from the cascade specification and was not observed in a browser.
+
+- **Guest** (the asset changed again): `requestAnimationFrame` is THE pausable animation
+  queue. `__motion(reduce)` (new entry, optional: a host that never calls it runs without
+  reduction; **`abiVersion` stays 2**, the addition breaks no host) sets the policy. While
+  reduced, frame callbacks stay in the table and are not run; `__schedule` / `__tick`
+  report no pending frame for them, so the host arms nothing; nothing is counted and
+  nothing is replayed: when motion returns each waiting callback runs once. Hidden /
+  background was already "no tick at all". `setTimeout` / `setInterval` are untouched.
+  **`useReducedMotion()`** (global and on `React`) returns the policy; `__motion` returns
+  a frame when the policy changed, so the static pose is drawn in the same call. In the
+  ABI's hook list and capability table (`implemented`).
+  **Asset now: 42,811 bytes, sha256
+  `2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b`, version
+  `0.0.0+2cad9da79d23`, abiVersion 2** (item 1's was 41,320 / `695fde69...`).
+- **Session**: `Visibility.reducedMotion` is the host's trusted policy
+  (`setVisibility({ reducedMotion })`); a change tells the guest and commits its frame
+  as a render (no effect leaves, shared state is not touched); every NEW guest instance
+  (a new revision, the candidate of a finish) is told before its first render.
+  `capabilities().reducedMotion` is true.
+- **Renderer**: `SproutSurface` `reducedMotion?: boolean` (the host's setting) else the
+  platform's (`environment.prefersReducedMotion` / `onReducedMotionChange`; the browser
+  environment reads `matchMedia("(prefers-reduced-motion: reduce)")` and follows it).
+  Under reduction: `data-sprout-reduced-motion` on the tree root; the host rule
+  `animation: none !important; transition: none !important; scroll-behavior: auto
+  !important` for everything inside, in the cascade layer `sprout-host`, which is
+  declared BEFORE `sprout-guest`; every guest `<style>` text is always wrapped in
+  `@layer sprout-guest { ... }` (a layer the guest declares is a sub-layer of it). For
+  `!important` an earlier layer beats a later one and a layered rule an unlayered one,
+  and guest inline styles are normal declarations: no guest class, selector or
+  `!important` can switch the host's rule off. SVG SMIL elements (`animate`,
+  `animateMotion`, `animateTransform`, `animateColor`, `set`) are not drawn at all under
+  reduction: the drawing shows its base values. Ordinary state updates still draw.
+- Agent guide: one sentence on `useReducedMotion()`.
+
+What this does NOT cover (and the manifest should say so): a program that changes its
+picture from `setInterval`; catalog components' own animations (raft-ui's are its own
+matter; nothing was added there); `<video autoplay>`, animated images, the Web
+Animations API (not reachable from a guest); a host stylesheet that puts its own
+`!important` animation in a layer declared before `sprout-host`.
+
+Chosen: the session does not pass the policy at `createSurface`; a host sets it with
+`setVisibility` (the renderer does, in the same commit as the mount). The unlayered
+styles of the host page inside the block lose to the host's motion rule too (intended:
+the override is "above" everything in the block).
+
+Tests: session `sessionMotion` 3 (pause, no replay, interval goes on, an event still
+saves, the hook's value in the same call; reduced before the source and across the
+finish's new instance; hidden vs reduced); vector `session-semantic.json` +1 (31
+scenarios); renderer `surface` +3 (the layers and the wrapped guest style; the
+platform's preference followed live: hook, attribute, SMIL; the host's setting wins);
+runtime `guestAsset` updated (the entry, the hook, the capability). Suites: runtime 97,
+session 311, renderer 59, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
+
+## 10. Small leftovers: the outbox on disk, the access token file, `maxRecords`
+
+**Done**, with one limit named.
+
+- **Outbox** (`demo-server/src/app.ts`, `engineSnapshot`): an action's outbox entry is
+  left out of the durable file only when its delivery receipt (status `done` / `failed`
+  in `host.deliveries`) was ALREADY written by an earlier durable commit: never in the
+  write that records the receipt, never while it is queued or running. A crash between
+  delivery and receipt keeps the entry and it is delivered again. The idempotency
+  record (engine) and the delivery receipt stay, so a repeated request id after the
+  entry is gone, and after a restart, is still the old request and wakes nobody.
+  **Limit:** `AuthoritativeStateEngine` has no call to drop an outbox entry, so the
+  entry is filtered out of the snapshot text when the file is written and the engine's
+  in-memory list only shrinks at the next start (it is rebuilt from the file). While
+  the process runs, each write with settled entries parses and re-serialises the engine
+  snapshot once. For Kate: an `acknowledgeOutbox(actionId)` on the engine would remove
+  both. `DemoApp.outboxOnDisk()` reads the count from the last written file.
+- **`SPROUT_ACCESS_TOKEN_FILE`** (`src/accessToken.ts`): the token is read from that
+  file, so it is the same after a restart. It must be a regular file (no link), owned by
+  the server's user, with no group / other permission (0600 or stricter), holding 32 to
+  256 characters of `A-Z a-z 0-9 _ -`; otherwise the server does not start. A file that
+  does not exist is made exclusively with mode 0600 and 32 random bytes. The token is
+  then NOT printed (the log names the file); no error message contains it.
+- **`SPROUT_MAX_RECORDS`** (default 20000) -> `AppOptions.maxRecords`.
+
+Tests: demo-server `leftovers` 4 (the entry through queued / running / the receipt's
+write / the next write; restart: nothing delivered again, the old id is the old
+request, another body under it is refused; the crash before the receipt; the token file:
+made, kept, modes 0644 / 0640 / 0604 / 0660 refused, 0400 taken, a link, a directory and
+a short content refused, no message with the content). demo-server 80.
+
+## Step 7: what is still NOT DONE (for the next step)
+
+1. The session does not delegate to ONE state coordinator (item 7): interface written,
+   six things needed from `@sprout-ui/state-action`, the demo adapter not moved to
+   `uncertain` / `retryState`.
+2. Browser evidence for: reducedMotion (live switch, rAF / CSS layers / SMIL), the
+   resource rules in the network panel, the stream's cancelled state and the transport
+   switch in the page, the stale-preview and uncertain notices. Nothing of step 7 was
+   opened in a browser; the running demo server still serves the build from before it.
+3. Kotlin: abiVersion 2 (`__enter(name)` required, `__motion`, `useReducedMotion`),
+   `controlledProps`, the new codes (`SOURCE_ABANDONED`, `STATE_UNCERTAIN`), statuses
+   (`cancelled`, `error`), inert reasons, `Diagnostic.incomplete` / `.field`: data and
+   vectors exist, no Kotlin code was touched or run.
+4. Item 4: a live counter before the limit; web-open `<input value>` has no controlled rule.
+5. Items 8 / 11: a real decode and a resource budget per frame; asynchronous resource
+   preparation; the reason in `RESOURCE_BLOCKED`.
+6. 15(9) (a count / details entry for collapsed diagnostics in the surface), 15(12),
+   15(13), 10, 14, colour interpolation, a real-layout check of the inline text flow:
+   not started in this step.
+7. `initState` and `emitAction` have no uncertain state; no `getRequestStatus`.
+
+# Notes for step 7b (step 7 opened in Chromium; two fixes from the architect's review of 51fd54e)
+
+**Where step 7 above says "not run in a browser", this section holds.**
+
+## The loop in Chromium (2026-11-16)
+
+Job: `tools/browser/job-sprout-loop.mjs <repo> <outDir> [scripted|claude-cli] [prompt]
+[--server=<server.mjs>] [--static=<dir>] [--only=h,i,...]`, run only through
+`run-browser-job.sh`. Built beside the served build: `node scripts/build.mjs --outdir
+dist-next` (new option) in `demo-server`, `vite build --outDir dist-next` in `demo`.
+Screenshots and the run logs: `../loop-check-7/`. Last full scripted run: 18 of 18.
+
+| Check | Result (scripted provider unless said) |
+|---|---|
+| (a)-(g), looks | pass. (g) changed: without a token the LIBRARY refuses (`UNSUPPORTED_CAPABILITY` in the block's own status line, no ephemeral note); the page's log no longer has the line |
+| (b) also | every `NO_ROOT_COMPONENT` / `EMPTY_TREE` of the stream is listed "expected: unfinished source", none is shown in the block while it streams; `data-sprout-stale-preview` and `inert: source-replaced` were seen on the way |
+| (h1) `#token=...&transport=poll` | pass: Connected, "polling", generate (64 polls), a click reaches reader B and a streaming page, action -> agent -> reply; no streamed request was made |
+| (h2) a buffering reverse proxy in front | pass: "Connecting..." for 4 s, then Connected and "polling" by itself; the streamed connect was asked once and never answered; the loop completes |
+| (i) Stop | pass: `POST /api/generate/<id>/cancel`; both readers `data-sprout-status="cancelled"`, `inert`, no preview note, "Generation was stopped ..."; a click changes nothing on the server; a later Generate finishes and is writable |
+| (j) `prefers-reduced-motion` | pass: frame callbacks 24 -> 60 in 0.6 s running, 67 -> 67 in 2.5 s reduced; `animation-name: none`, 0 running animations and `transition: none` though the guest wrote both with `!important`; the `animate` element is not in the DOM; `useReducedMotion()` true; a click still draws (the box jumps, no transition); back: +30 callbacks in the first 0.5 s (no replay of the pause), animation, transition and SMIL return |
+| (k) blocked resources | pass: 0 requests for 13 attempts (img `src`, `srcSet`, an SVG data URL, CSS `url()` inline and in `<style>`, `u\72l(`, `\75rl(`, `U\52 L("...")`, `image-set("...")`, `-webkit-image-set`, SVG `image` and `mask`, a video poster, `@import`, `@font-face`), 13 `RESOURCE_BLOCKED`, three alt-text notices, no URL in the block's DOM or computed styles. Control in the same page: the host's own `u\72l(...)`, `image-set("...")` and an `Image` DO reach the counter (3 requests), so Chromium reads the escaped form as `url(` and the counter sees it. Own-origin toggle: one image from this origin, nothing elsewhere |
+| (l) class isolation | pass: guest `className="danger"` is `<prefix>c-danger`, no outline; the guest's own `.danger` rule applies to it and not to the host's `.danger` element; `.muted` / `.banner` of the page do not reach in |
+| (m) 4001 code points into `Input` | pass: kept in the box, `data-sprout-unsent`, `aria-invalid`, the note with the limit, `INVALID_EVENT`; the server's note and reader B unchanged; a checkbox click is still saved; 4000 code points (8000 UTF-16 units) are saved |
+| (n) rewritten `Function.prototype.apply` / `call` ... | pass: the timer's and the handler's `__dispatch` are refused (`EFFECT_SUPPRESSED`, "during __tick" / "during __dispatch"), the timer's shared write is dropped; in the shared block with the real adapter only the honest click is saved (n = 1, one revision); the to-do block and the fixture beside it go on |
+| (p) `SPROUT_ACCESS_TOKEN_FILE` | pass: mode 600, not in the output, the page connects with it, the same after a restart |
+| (o) `claude-cli`, `claude-opus-5-5`, 1 run, 2 real turns | pass: the model's packing list compiled and ran under the hardened guest (ABI 2): 39 nodes, 16 checkboxes, an input, "Suggest what's missing"; the click was queued, the agent's turn ran (`read_state`) and its reply is listed |
+
+## Found in the browser and fixed
+
+- raft-ui `Input`: `aria-invalid` passed to it is overwritten (it derives it from
+  `data-invalid`), so a refused text was not marked invalid (`ff6eda1`).
+- After Stop, a new Generate left the block saying "Generation was stopped" until the
+  new run's first text; the new revision is now made known at once (`c8ab15d`).
+- "What you change here may reset" was shown under a picture that is read-only
+  (the previous version while a new one streams): not shown there (renderer).
+- demo: the frame label said "inert (the finished source is invalid)" for every
+  read-only state; the own-origin image toggle was refused on http loopback by the
+  step 7 resource policy (`httpOrigins` for the page's own origin) (`d3be676`).
+
+## From the architect's review
+
+- **CSS escapes** (`f42845f`): `u\72l(https://...)` passed the resource check (the check
+  replaced escapes by "x") in inline styles, `<style>` and SVG presentation attributes;
+  `image-set("https://...")` passed too (no `url(` at all). Now `validator/src/cssText.ts`
+  decodes escapes as CSS Syntax 3 does and the checks run on the decoded text.
+  **Chosen: the conservative option, not a tokenizer.** Quote-blind and case-blind: a
+  resource function's name (`url`, `image-set`, `image`, `cross-fade`, `element`,
+  `paint`, `src`, `image-rect`, any prefix) anywhere in the decoded text with comments
+  removed refuses the declaration, also inside a string (`content: "url(x)"` was refused
+  before too); a backslash outside a quoted string refuses the declaration; so do an
+  unclosed string / comment and unpaired brackets. A selector may hold escapes but not
+  an open string or bracket. `u/**/rl(` and `url/**/(` are not `url(` to a browser and
+  are refused anyway. In attributes that are prose (`alt`, `title`, `aria-label`, ...)
+  only `url(` counts, as before.
+- **retryState across a source switch** (`270b131`): the request that is out keeps the
+  envelope of its first send; a new source revision withdraws every unconfirmed overlay
+  (`STATE_CONFLICT`, `droppedOperations`), unsent writes are never sent, the request
+  that is out is reconciled only.
+
+## Seen, not changed
+
+- With the real model: the block's shared defaults were never saved, because the
+  surface's state already existed (revision 1, from the to-do list that was there
+  first) and `initState` is create-if-absent. The agent read the OLD keys ("nothing
+  ticked off, an empty note and no summary") and said it could not see the list. A new
+  source on an existing surface id needs either a new generation or a rule for its
+  defaults. DECISION NEEDED.
+- `SproutSurface`: the effect that makes the surface does not list `hasState` /
+  `hasAction` / `hasNavigation`, though the comment says a host that adds or removes an
+  adapter gets a new surface. The demo never does that; not tested either way.
+
+## Still not verified in a browser
+
+- The uncertain state and its "Try again": the demo's adapter never answers
+  `uncertain` (step 7, item 7), so nothing on the page can show it.
+- A streamed generate cut in the middle and continued by polls (the transport switch
+  of ONE turn): node tests only; the job has the whole-page fallback, not this.
+- Outbox pruning, `SPROUT_MAX_RECORDS`: server-side, node tests only.
+- Firefox / WebKit, a phone, a real tunnel.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -614,6 +950,8 @@ itself is unchanged: 38,662 bytes, sha256
 `2fff75eaa74619b7cbe54bc303472f18078fb9c97eb179fdcb77bd12067d5484`.
 
 ## Still NOT DONE after 6b (in the order asked)
+
+**Step 7 (top of this file) did items 1 to 7 of this list except what its own NOT DONE list names.**
 
 1. Item 4: `controlledProps` in the catalog, whole frame rejected for an over-limit
    controlled value, old picture read-only, native draft kept, `Input` value / change
@@ -846,7 +1184,7 @@ Line numbers are `packages/state-action/src/coordinator.ts` as copied.
 | 6 repeated finish | **Done** `b0043ee`: idempotent at the same revision (no run, no epoch, no initState, no effect, after interaction too); another text / length / digest at a finished revision is `SOURCE_CONFLICT` |
 | 7 stale preview read-only when bindings changed | **Done in step 7 (item 6)** |
 | 9 failed gradient reference | **Done** `82308a0`: `fill` / `stroke` becomes `"none"`; a duplicated id is no gradient for a reference. Not done: colour interpolation contract (stated open in the ruling) |
-| 11, 15(11) resolver result checks, className namespacing | **NOT DONE** |
+| 11, 15(11) resolver result checks, className namespacing | **Done in step 7 (item 8)**, validator level |
 | 12 invalid host configuration | **Done** `0bb9d54`: `ConfigurationError` from `createSurface` / `prepare`. Not checked: that `SproutSurface` shows such an error well (it is the host's own bug, thrown in the host's call) |
 | 13 initState operationId | **Done** `48e163b`: the effect carries one; a snapshot receipt may name it. Not done: the session does not *require* the id back, and does not tell a request-bound snapshot from a broadcast one |
 | 15(2) stream handle | **Done in the demo's adapter and server** (stream id, seq, UTF-16 offsets, duplicate = no-op, different = `SOURCE_CONFLICT`, gap fails, only `done` + length finishes, cancel / failure never finish, a late event of an old run is dropped). **Not done:** reconnect / resume, a digest, a bounded source store for late mounts; and in the LIBRARY the `SourceStream` handle has no cancelled / error state: the page shows "cancelled / failed: an unfinished preview" next to the block, the surface itself still says `preview` |

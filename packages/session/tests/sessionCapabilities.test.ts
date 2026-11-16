@@ -12,10 +12,10 @@ describe("capabilities are never accepted and ignored", () => {
   it("says what is implemented; a capability that is not is a diagnostic at once, and its use an error with that code", async () => {
     const prepared = await prepare();
     const surface = prepared.createSurface({ surfaceId: "s", catalog: PROTOTYPE_CATALOG, host: { now: () => 0 }, capabilities: { useAction: true, modules: true, reducedMotion: true, sharedState: true, teleport: 1 } });
-    expect(surface.capabilities()).toEqual({ sharedState: true, reply: true, openLink: true, timers: true, useAction: false, actionResults: false, modules: false, reducedMotion: false, teleport: false });
+    expect(surface.capabilities()).toEqual({ sharedState: true, reply: true, openLink: true, timers: true, reducedMotion: true, useAction: false, actionResults: false, modules: false, teleport: false });
     const first = surface.setSource({ revision: 1, finished: true, source: `export default function A() {\n  const save = useAction("save");\n  return <Text>x</Text>;\n}\n` });
-    // The four that were asked for and do not exist, then the program's own use of one.
-    expect(first.diagnostics.filter((d) => d.phase === "engine").map((d) => d.code)).toEqual(["UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY"]);
+    // The three that were asked for and do not exist (reducedMotion does, since step 7), then the program's own use of one.
+    expect(first.diagnostics.filter((d) => d.phase === "engine").map((d) => d.code)).toEqual(["UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY"]);
     expect(first.diagnostics.find((d) => d.phase === "render")).toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
     expect(first.status).toBe("final-invalid");
     // An import is named as unavailable too (the message is the runtime's).

@@ -230,12 +230,38 @@ export class DemoApp {
     this.host = file.host;
     this.host.known ??= [];
     this.knownSet = new Set(this.host.known);
+    // What the file says is delivered IS durably recorded.
+    for (const [actionId, delivery] of Object.entries(this.host.deliveries)) if (delivery.status === "done" || delivery.status === "failed") this.settled.add(actionId);
+  }
+
+  /**
+   * The outbox as it goes into the file (CONTRACT-step6 D): an entry is left out only
+   * when its delivery receipt (status done / failed in `host.deliveries`) was ALREADY
+   * written by an earlier durable commit. Never in the same write as the receipt, and
+   * never an entry that is queued or running: after a crash those are delivered again
+   * from the file. The idempotency record of the action (the engine's `records`) and its
+   * delivery receipt stay for ever, so a repeated request id is still the old request
+   * and is not delivered a second time. The engine itself has no call to drop an outbox
+   * entry (state-action v7): its in-memory list shrinks at the next start, from the file.
+   */
+  private engineSnapshot(): string {
+    const text = this.engine.exportSnapshot();
+    if (this.settled.size === 0 || !this.engine.getOutbox().some((record) => this.settled.has(record.actionId))) return text;
+    const snapshot = JSON.parse(text) as { outbox: { actionId: string }[] };
+    snapshot.outbox = snapshot.outbox.filter((record) => !this.settled.has(record.actionId));
+    return JSON.stringify(snapshot);
+  }
+  /** Action ids whose terminal delivery status is in the file (their receipt is durable). */
+  private readonly settled = new Set<string>();
+  /** Outbox entries in the file as last written (for tests and the health of the demo). */
+  outboxOnDisk(): number {
+    return this.lastGood === null ? 0 : (JSON.parse(parseFile(this.lastGood).engine) as { outbox: unknown[] }).outbox.length;
   }
 
   /** The one durable commit. Throws DurabilityError after putting memory back. */
   private persist(): void {
     if (this.dead) throw new DurabilityError("the server has stopped");
-    const text = JSON.stringify({ format: 1, engine: this.engine.exportSnapshot(), host: this.host } satisfies FileShape);
+    const text = JSON.stringify({ format: 1, engine: this.engineSnapshot(), host: this.host } satisfies FileShape);
     try {
       if (this.options.failWrite?.()) throw new Error("write failure (test)");
       const temp = `${this.file}.tmp`;
@@ -263,6 +289,9 @@ export class DemoApp {
       throw new DurabilityError("the change could not be saved; it was not applied");
     }
     this.lastGood = text;
+    // The receipts this write carried are durable now: their outbox entries may be left
+    // out of the NEXT write.
+    for (const [actionId, delivery] of Object.entries(this.host.deliveries)) if (!this.settled.has(actionId) && (delivery.status === "done" || delivery.status === "failed")) this.settled.add(actionId);
   }
 
   // ---- state ---------------------------------------------------------------------------------

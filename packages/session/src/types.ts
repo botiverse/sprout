@@ -4,7 +4,7 @@
  */
 import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, ResourceKind, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
-import type { TreeStats } from "@genui/validator";
+import type { ResourcePolicy, TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
 import type { SchedulingPolicy } from "./scheduling";
 
@@ -107,6 +107,10 @@ export interface FrameResult {
    *  the picture still responds is `inert`: it does not when the guest's handler table
    *  is no longer the picture's (`inertReason` "stale-preview"). */
   stalePreview?: boolean;
+  /** A shared-state request is out and has no answer (STATE_UNCERTAIN): present on every
+   *  result while that lasts, so that a renderer can keep the notice and the retry entry
+   *  visible. `withdrawn`: its overlay is gone (a newer state came), it is still unanswered. */
+  uncertain?: { operationId: string; attempts: number; withdrawn: boolean };
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
   /** Shared-state operations that lost their place in this call (a concurrent snapshot, a
@@ -158,6 +162,12 @@ export type StateReceipt = ReceiptIdentity &
     | { type: "accepted"; operationId: string; revision: number; state: Record<string, JsonValue> }
     | { type: "conflict"; operationId: string; revision: number; state: Record<string, JsonValue> }
     | { type: "denied"; operationId: string; code: string }
+    /** NO ANSWER (ruling 5): the transport's deadline passed, the connection broke, the
+     *  server answered 5xx. It is unknown whether the write was committed. Not a denial:
+     *  the request stays the one that is out, with its id and body; the surface reports
+     *  STATE_UNCERTAIN and offers `retryState()`. The deadline is the host's policy;
+     *  the session has no timer of its own for this. */
+    | { type: "uncertain"; operationId: string; reason?: string }
     /** `operationId`: present when the snapshot answers an initState request (its id). A
      *  snapshot without one synchronises the state and answers no particular request. */
     | { type: "snapshot"; revision: number; state: Record<string, JsonValue>; operationId?: string }
@@ -201,6 +211,13 @@ export interface SurfaceHost {
    * text. Synchronous; called while a frame is validated. CSS never loads anything.
    */
   resolveResource?(url: string, kind: ResourceKind): string | null | undefined;
+  /** What a resolved URL may be and the trusted base of relative paths (@genui/validator,
+   *  ResourcePolicy): https without credentials by default; http origins, blob URLs of
+   *  this surface and a resourceBase only when listed here. */
+  resourcePolicy?: ResourcePolicy;
+  /** web-open/1: the host's published classes (ValidateOptions.publicClasses). Every other
+   *  guest class is namespaced to the surface. */
+  publicClasses?: Readonly<Record<string, string>>;
   /** The digest of a source, in the form the host passes to finishSource (synchronous). */
   digest?(source: string): string;
   /** Ids for operations and requests: unique across mounts and reloads (a random id, or
@@ -268,6 +285,18 @@ export interface SurfaceOptions {
    * here. `SproutSurface` sets each from the adapter functions its host gave.
    */
   adapters?: { state?: boolean; action?: boolean; navigation?: boolean };
+  /**
+   * What the host GUARANTEES about its state store (ruling 5). `revisionFence: true`:
+   * every write of this surface is one monotonic compare-and-set on the state revision,
+   * and a request repeated with the same id is never executed twice. Only then may a
+   * confirmed snapshot of a revision strictly greater than an unanswered request's
+   * expected revision release that request (it can no longer add a write after the
+   * snapshot): its dependent overlay is withdrawn, new interactions start from the
+   * confirmed base, and its late receipt is only reconciled (it moves nothing back and
+   * brings no old value back). Default false: an unanswered request blocks later writes
+   * until it is answered, however long that takes; no local timeout releases it.
+   */
+  stateGuarantees?: { revisionFence?: boolean };
   /** The confirmed shared state, when the host has it already. Default: revision 0, {}. */
   initialState?: { revision: number; state: Record<string, JsonValue> };
   /** The version of the shared state's shape, echoed in initState. Default 1. */
@@ -284,6 +313,15 @@ export interface SurfaceOptions {
 export interface Visibility {
   visible: boolean;
   foreground: boolean;
+  /**
+   * The host's trusted motion policy (it reads the platform's preference, or its own
+   * setting): true = reduce. The guest's requestAnimationFrame queue is then paused
+   * (callbacks are not run and nothing is replayed when it ends; setTimeout /
+   * setInterval go on) and useReducedMotion() is true, so a program can draw a static
+   * pose. A change renders at once. What CSS and SVG animation do is the renderer's.
+   * This covers the MANAGED animation paths only: a program can still change what it
+   * draws from a timer.
+   */
   reducedMotion: boolean;
 }
 
@@ -346,6 +384,21 @@ export interface Surface {
   /** Unconfirmed operations, oldest first: the one that is out (`sent`) and the ones that
    *  wait behind it, shown locally. */
   pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[]; sent: boolean }[];
+  /** The request that is out without an answer (after an `uncertain` receipt), with the
+   *  id and the body it was sent with; null when there is none. */
+  uncertainOperation(): { operationId: string; baseRevision: number; operations: StateOperation[]; attempts: number; withdrawn: boolean } | null;
+  /**
+   * The retry entry (ruling 5): sends the uncertain request AGAIN as it was: the same
+   * operationId, the same baseRevision, the same operations (a proposeState effect in
+   * the result). Never a new id, never a recomputed body. The host's store answers a
+   * repeated id from its record. Nothing happens when no request is uncertain.
+   * The whole effect is the one of the first send, also its envelope: after a source
+   * switch the retry still carries the sourceRevision of the program that wrote it.
+   * (At a source switch the old program's unconfirmed writes lose their overlay and are
+   * handed back as droppedOperations with STATE_CONFLICT; what was not sent is never
+   * sent; the one request that is out is still waited for and only reconciled.)
+   */
+  retryState(): FrameResult;
   /** QuickJS's account of the surface's runtime: bytes in use, and its limit. */
   memory(): { used: number; limit: number };
 }

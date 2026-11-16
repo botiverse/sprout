@@ -46,7 +46,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     const div = first(tree);
     expect(div.g).toBe("h"); // web-open/1: every native tag is the HTML element itself
     expect((div.c[0] as El).g).toBe("h"); // input is not
-    expect(div.p).toMatchObject({ className: "flex gap-2 p-4", "data-kind": "card", "aria-label": "Card", role: "group", tabIndex: 0 });
+    expect(div.p).toMatchObject({ className: "b1-c-flex b1-c-gap-2 b1-c-p-4", "data-kind": "card", "aria-label": "Card", role: "group", tabIndex: 0 });
     expect(div.p.style).toEqual({ background: "linear-gradient(90deg, #f00, #00f)", boxShadow: "0 0 12px gold", animation: "spin 2s linear infinite", zIndex: 5 });
     expect((div.c[0] as El).p).toMatchObject({ type: "range", min: 0, max: 10, value: "3" });
     expect((div.c[0] as El).e).toEqual({ change: binding });
@@ -78,7 +78,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     const tree = open([node("div", { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" }, ref: "r", onClick: "alert(1)", onclick: "alert(1)", onLoad: { nope: 1 }, "on-x": "y", "bad name": "v", nested: { a: 1 }, list: [1] }, [
       node("img", { src: "x", onError: "alert(1)", alt: "relative src" }),
       node("img", { src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" }),
-      node("img", { src: "data:image/png;base64,AAAA" }),
+      node("img", { src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }),
       node("img", { src: "data:text/html,<script>alert(1)</script>" }),
       node("img", { src: "blob:https://example.com/1" }),
       node("a", { href: "javascript:alert(document.cookie)", title: "java\tscript:alert(1)" }, ["x"]),
@@ -99,7 +99,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     const blocked = (alt: string) => ({ t: NOTICE_TYPE, p: { code: "RESOURCE_BLOCKED", name: "img" }, c: [alt] });
     expect(c[0]).toMatchObject(blocked("relative src"));
     expect(c[1]).toMatchObject(blocked("ok"));
-    expect(c[2]!.p).toEqual({ src: "data:image/png;base64,AAAA" });
+    expect(c[2]!.p).toEqual({ src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" });
     expect(c[3]).toMatchObject(blocked("Image not shown"));
     expect(c[4]).toMatchObject(blocked("Image not shown"));
     for (const i of [5, 6, 7, 8]) expect(c[i]!.p).toEqual({ target: "_blank", rel: "noopener noreferrer" });
@@ -119,8 +119,8 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
   });
 
   it("style values: no url() but an inline image or a local id, no expression()", () => {
-    const tree = open([node("div", { style: { backgroundImage: "url(https://example.com/track.png)", background: "url('data:image/png;base64,AA') no-repeat", fill: "url(#grad)", width: "expression(alert(1))", color: "red", position: "fixed", inset: 0, "--x": "1px", behavior: "url(x.htc)", listStyle: "url( javascript:alert(1) )" } })]);
-    expect(first(tree).p.style).toEqual({ background: 'url("data:image/png;base64,AA") no-repeat', fill: "url(#b1-grad)", color: "red", position: "fixed", inset: 0, "--x": "1px" });
+    const tree = open([node("div", { style: { backgroundImage: "url(https://example.com/track.png)", background: "url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==') no-repeat", fill: "url(#grad)", width: "expression(alert(1))", color: "red", position: "fixed", inset: 0, "--x": "1px", behavior: "url(x.htc)", listStyle: "url( javascript:alert(1) )" } })]);
+    expect(first(tree).p.style).toEqual({ background: 'url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") no-repeat', fill: "url(#b1-grad)", color: "red", position: "fixed", inset: 0, "--x": "1px" });
   });
 
   it("SMIL may animate geometry and paint, never a URL or a handler attribute", () => {
@@ -167,18 +167,18 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
       @keyframes spin { from { transform: rotate(0) } to { transform: rotate(360deg) } }
       @media (max-width: 400px) { .card { animation-name: fade } @keyframes fade { 0%, 50% { opacity: 0 } 100% { opacity: 1 } } }
       @namespace svg url(http://www.w3.org/2000/svg);
-      .x { background: url("data:image/png;base64,AA"); width: expression(alert(1)) }
+      .x { background: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="); width: expression(alert(1)) }
       </style><script>alert(1)</script>`;
     const tree = open([node("div", { style: { animation: "spin 1s infinite", animationName: "fade" } }, [node("style", {}, [css]), node("p", { style: { animation: "other 1s" } })])]);
     const div = first(tree);
     const style = div.c[0] as El;
     expect(style.t).toBe("style");
     const text = style.c[0] as string;
-    expect(text).toContain(".b1-scope, .b1-scope .card:hover > b { color: red; animation: b1-spin 2s linear infinite, b1-fade 1s }");
+    expect(text).toContain(".b1-scope, .b1-scope .b1-c-card:hover > b { color: red; animation: b1-spin 2s linear infinite, b1-fade 1s }");
     expect(text).toContain(".b1-scope { --glow: 0 0 8px gold }");
     expect(text).toContain("@keyframes b1-spin { from { transform: rotate(0) } to { transform: rotate(360deg) } }");
-    expect(text).toContain("@media (max-width: 400px) { .b1-scope .card { animation-name: b1-fade }\n@keyframes b1-fade { 0%, 50% { opacity: 0 } 100% { opacity: 1 } } }");
-    expect(text).toContain('.b1-scope .x { background: url("data:image/png;base64,AA") }');
+    expect(text).toContain("@media (max-width: 400px) { .b1-scope .b1-c-card { animation-name: b1-fade }\n@keyframes b1-fade { 0%, 50% { opacity: 0 } 100% { opacity: 1 } } }");
+    expect(text).toContain('.b1-scope .b1-c-x { background: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") }');
     for (const gone of ["@import", "@font-face", "@namespace", "example.com", "expression", "comment", "<script", "</style"]) expect(text).not.toContain(gone);
     expect(div.p.style).toEqual({ animation: "b1-spin 1s infinite", animationName: "b1-fade" });
     expect((div.c[1] as El).p.style).toEqual({ animation: "other 1s" });

@@ -219,6 +219,10 @@ export function App() {
         return null;
       }
     },
+    // What the resolver may answer with: https, or this page's own origin when the page
+    // itself is on plain http (a demo on loopback). Without this the own-origin toggle
+    // answered with an http: URL and the library refused it (RESOURCE_BLOCKED): seen in Chromium.
+    ...(typeof window !== "undefined" && window.location.protocol === "http:" ? { resourcePolicy: { httpOrigins: [window.location.origin] } } : {}),
     // The host shows the real target; nothing has navigated.
     openLink: (url, info) => setPendingLink({ url, surfaceId: info.surfaceId, from: info.from }),
   }), []);
@@ -271,7 +275,7 @@ export function App() {
             if (e.key === "Enter" && canAsk) main.streamIt(fromServer, { prompt, surface: { identity: EDITOR_SURFACE, currentSource: text } });
           }} />
           <button type="button" className="primary" data-testid="generate-button" disabled={!canAsk} title="POST /api/generate: the agent's answer is streamed and the block's source is cut out of it as it arrives." onClick={() => main.streamIt(fromServer, { prompt, surface: { identity: EDITOR_SURFACE, currentSource: text } })}>Generate</button>
-          <button type="button" disabled={main.phase.kind !== "streaming"} onClick={main.stop}>Stop</button>
+          <button type="button" data-testid="stop-button" disabled={main.phase.kind !== "streaming"} onClick={main.stop}>Stop</button>
         </div>
         <div className="muted">
           {health?.provider === "scripted"
@@ -319,7 +323,7 @@ export function App() {
         <div className="controls">
           <label>
             sample
-            <select value={sampleId} onChange={(e) => pick(e.target.value)}>
+            <select data-testid="sample-select" value={sampleId} onChange={(e) => pick(e.target.value)}>
               {SAMPLES.map((s) => (
                 <option key={s.id} value={s.id}>{s.title}</option>
               ))}
@@ -355,7 +359,7 @@ export function App() {
         <div className="controls">
           <label>
             profile
-            <select value={profile} onChange={(e) => setProfile(e.target.value as Profile)}>
+            <select data-testid="profile-select" value={profile} onChange={(e) => setProfile(e.target.value as Profile)}>
               <option value="portable/1">portable/1</option>
               <option value="web-open/1">web-open/1</option>
             </select>
@@ -394,11 +398,15 @@ export function App() {
         {more ? (
           <div>
             <p className="muted">A fixture sent whole (no server connection: a shared write or an action from it is refused), so that a failing neighbour can be seen not to affect it.</p>
-            <Block engine={engine} surfaceId="dashboard" label="Fixture (dashboard), sent whole" source={DASHBOARD_SOURCE} options={options} host={offline} />
+            <div data-testid="fixture-pane">
+              <Block engine={engine} surfaceId="dashboard" label="Fixture (dashboard), sent whole" source={DASHBOARD_SOURCE} options={options} host={offline} />
+            </div>
+            {/* The host page's own class "danger" (styles.css). A block that writes className="danger" must not get this outline: see the sample "A class name the host page also uses". */}
+            <p className="danger host-danger" data-testid="host-danger">The host page's own element with the class <code>danger</code>: the dashed outline is the page's rule, and no block may pick it up.</p>
             <p className="muted">A hostile sample. What should happen is written next to it; the diagnostics the surface reported are under the block.</p>
             <div className="hostile-list">
               {HOSTILE_SAMPLES.map((s) => (
-                <button key={s.id} type="button" className="plain-button" aria-pressed={s.id === hostileId} onClick={() => {
+                <button key={s.id} type="button" className="plain-button" data-testid={`hostile-${s.id}`} aria-pressed={s.id === hostileId} onClick={() => {
                   setHostileId(s.id);
                   hostileInput.sendWhole(s.source);
                 }}>
@@ -409,7 +417,7 @@ export function App() {
             <div className="controls">
               <button type="button" onClick={() => hostileInput.sendWhole(hostile.source)}>Send whole</button>
               <button type="button" onClick={() => hostileInput.streamIt(replay(hostile.source), { prompt: "(replay)" })}>Replay locally</button>
-              <button type="button" onClick={() => setText(hostile.source)}>Copy to the editor</button>
+              <button type="button" data-testid="hostile-to-editor" onClick={() => setText(hostile.source)}>Copy to the editor</button>
               <label title="The page's resolveResource adapter: off, every remote resource is blocked; on, an image whose URL is on this page's own origin is let through unchanged.">
                 <input type="checkbox" checked={ownImages} onChange={(e) => setOwnImages(e.target.checked)} /> allow images from the demo's own origin
               </label>
@@ -417,7 +425,9 @@ export function App() {
             <div className="banner"><b>Expected:</b> {hostile.expect}</div>
             {hostile.needs && hostile.needs !== profile ? <div className="banner">This sample is meant for {hostile.needs}; under {profile} its tags are simply refused.</div> : null}
             <PhaseNote phase={hostileInput.phase} />
-            <Block key={`${hostileId}:${ownImages}`} engine={engine} surfaceId={`hostile-${hostileId}`} label={`Hostile sample "${hostile.title}" (untrusted)`} source={hostileInput.source} stream={hostileInput.stream} options={options} host={offline} openDiagnostics />
+            <div data-testid="hostile-pane">
+              <Block key={`${hostileId}:${ownImages}`} engine={engine} surfaceId={`hostile-${hostileId}`} label={`Hostile sample "${hostile.title}" (untrusted)`} source={hostileInput.source} stream={hostileInput.stream} options={options} host={offline} openDiagnostics />
+            </div>
           </div>
         ) : null}
       </details>

@@ -15,9 +15,14 @@ export {
   IMAGE_ELEMENTS, checkBinding, cssLoadsResources, hasScriptUrl, isOpenElement, isOpenEvent, openProps, openUrl, renameInlineAnimations, resolveResourceUrl, resourceKindOf,
 } from "./openMode";
 export type { OpenContext, OpenPropValue, OpenProps, OpenStyle, ResolveResource } from "./openMode";
+export { CSS_RESOURCE_FUNCTIONS, cssResources, cssShape, decodeCssEscapes } from "./cssText";
+export type { CssResources, CssShape } from "./cssText";
 export { MAX_STYLE_TEXT, hasUnsafeCssValue, renameAnimations, scopeCss } from "./scopeCss";
 export type { ScopedCss } from "./scopeCss";
 export { parseTransform } from "./motion";
 export type { ParsedTransform } from "./motion";
 export { brokenStyleRule, canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, checkSvgRoot, isPathData, parseSvgTransform, viewBoxNumbers } from "./portable";
 export type { Matrix, SvgFinding, SvgTransform } from "./portable";
+export { MAX_INLINE_IMAGE_PIXELS, MAX_INLINE_IMAGE_SIDE, checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
+export type { ResourcePolicy } from "./resources";
+export { scopedClass } from "./openMode";

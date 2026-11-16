@@ -5,8 +5,8 @@ are read off the script itself (it is evaluated against a bare global and enumer
 the sentences are kept in the build script and the build fails when they and the script
 disagree. The same data is in `dist/guest-runtime.manifest.json` under `abi`.
 
-Asset: `dist/guest-runtime.js`, 41320 bytes, sha256 `695fde690b4c1d537ac42a5a61ef07e4162949100506f831b38840504c07d6d3`,
-`guestRuntimeVersion` `0.0.0+695fde690b4c`. One plain script (ES2020, no
+Asset: `dist/guest-runtime.js`, 42811 bytes, sha256 `2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b`,
+`guestRuntimeVersion` `0.0.0+2cad9da79d23`. One plain script (ES2020, no
 imports, no DOM, no Node): evaluate it once in a fresh context, as a script, before any
 program. Everything is synchronous: the guest never awaits the host and the host never
 runs promise jobs for it.
@@ -46,6 +46,7 @@ may be left uncalled.
 | `__epoch` | yes | `n`: n: the runtime epoch (integer) every frame of this instance carries | once, after __defineHosts, when the host numbers its guest instances | nothing |
 | `__load` | yes | `code`, `requireDefault`: code: string; requireDefault: 1 to fail while the code has no default export yet (a streaming prefix), else 0 | a whole compiled program (CommonJS-style: `exports.default = Component`) | nothing; throws on a program error |
 | `__loadParts` | yes | `reset`, `appendedJson`, `tailJson`, `requireDefault`, `stale`, `cellsJson`: reset: 1 to drop what was loaded; appendedJson, tailJson: JSON arrays of { c: code, n: names }; requireDefault: 0 | 1; stale: 0 | 1 (cells are stale); cellsJson: JSON array of { i, p, c } or "" | a program that arrives in statements (streaming): the appended finished statements and the unfinished tail | nothing; throws (a message starting "finished statement: " asks the host to load the program whole) |
+| `__motion` | optional | `reduce`: reduce: 1 = reduce motion (frame callbacks are paused, useReducedMotion() is true), 0 = no reduction | when the host's motion policy is known to differ from the default (no reduction), and whenever it changes | JSON text of a frame when the policy changed and a program is loaded, else "" |
 | `__render` | yes | `full`: full: 1 for a complete tree without references, else 0 | after a load, and whenever the host wants the current tree | JSON text of a genui.tree/1 guest frame { protocol, runtimeEpoch, frameRevision, references?, diagnostics?, root } |
 | `__schedule` | yes | none: none | to learn what to arm without running anything | JSON { r, n, c } as in __tick |
 | `__sharedDefaults` | yes | none: none | after a render of a finished program, to propose a create-if-absent initial state | JSON object: for each useSharedState key the last render read, the initial value the code gives it |
@@ -82,7 +83,9 @@ action arrived in.
    `__dispatch(id, argsJson)` for a user event of the COMMITTED frame (the host checks
    epoch, frame revision, node and handler first); `__tick(nowMs)` when `__schedule()`
    or the last `__tick` said something is due and the surface is visible;
-   `__sharedLoad(json)` for a newer confirmed state ("applyState"); a further load.
+   `__sharedLoad(json)` for a newer confirmed state ("applyState"); `__motion(reduce)`
+   when the trusted motion policy changes (a host that never calls it runs without
+   reduction; a new context starts without reduction and is told again); a further load.
    A non-empty result is the next frame.
 6. After a finished program's render: `__sharedDefaults()` once, to propose the initial state.
 7. Dispose: there is no entry point. The host stops calling and frees the context (and
@@ -95,8 +98,8 @@ refuse) is the host's; the guest shows its own copy until `__sharedLoad` replace
 
 ## 4. What a program may use (implemented in this script)
 
-- Hooks (globals, and on `React`): `useCallback`, `useEffect`, `useMemo`, `useReducer`, `useRef`, `useSharedState`, `useState`.
-- `React`: `Fragment`, `createElement`, `useCallback`, `useEffect`, `useMemo`, `useReducer`, `useRef`, `useSharedState`, `useState`.
+- Hooks (globals, and on `React`): `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
+- `React`: `Fragment`, `createElement`, `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
 - Other globals for programs: `Fragment`, `React`, `cancelAnimationFrame`, `clearInterval`, `clearTimeout`, `console`, `h`, `performance`, `raft`, `requestAnimationFrame`, `setInterval`, `setTimeout`.
 - Globals for COMPILED code only (the compiler emits them; not an API for authors): `__c`, `__f`.
 
@@ -115,9 +118,15 @@ refuse) is the host's; the guest shows its own copy until `__sharedLoad` replace
 | `createContext` | absent |
 | `useId` | absent |
 | `useTransition` | absent |
-| `useReducedMotion` | absent |
+| `useReducedMotion` | implemented |
 | `forwardRef` | absent |
 | `memo` | absent |
+
+Motion: `requestAnimationFrame` is the program's animation queue. Under `__motion(1)`
+frame callbacks are kept and not run, `__schedule` / `__tick` report no pending frame
+for them, and nothing is replayed when motion returns (each waiting callback then runs
+once). `setTimeout` / `setInterval` are not affected. `useReducedMotion()` returns the
+policy. What CSS and SVG do under reduction is the host renderer's.
 
 `require` is not a global: the host passes a function to the loaded program's wrapper,
 and this script's own rejects every module (`import` is not supported yet).

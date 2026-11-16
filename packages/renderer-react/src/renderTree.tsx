@@ -53,6 +53,10 @@ export interface RenderContext {
   catalog?: Catalog;
   /** A node the renderer could not draw though the validator passed it (no implementation). */
   onUndrawable(info: NoticeInfo): void;
+  /** The host's motion policy says reduce: SVG SMIL elements are not drawn (the drawing
+   *  shows its base values, a static pose) and a guest <style> stays below the host's
+   *  motion rule (see GUEST_LAYER). */
+  reducedMotion?: boolean;
   /** The element drawn for a node object: a node the session kept from the previous
    *  frame (shareTree) is the same element, and React skips it. */
   cache: WeakMap<object, ReactNode>;
@@ -61,6 +65,23 @@ export interface RenderContext {
 /** Never props of an element made here, whatever a schema lets through. */
 const NEVER_PROPS = new Set(["key", "ref", "children", "dangerouslySetInnerHTML"]);
 const TEXT_ONLY = new Set(["style", "textarea", "title", "option"]);
+/** SVG animation elements: not drawn while motion is reduced. */
+const SMIL = new Set(["animate", "animateMotion", "animateTransform", "animateColor", "set"]);
+/**
+ * The cascade layers of a surface. A guest's <style> text is ALWAYS put in the layer
+ * `sprout-guest` (a layer it declares itself is a sub-layer of that one and cannot leave
+ * it). The host's motion rule is in `sprout-host`, declared FIRST: for `!important`
+ * declarations an earlier layer wins over a later one and a layered one over an
+ * unlayered one, so no selector, class or `!important` of the guest can take the
+ * host's `animation: none` back. Guest inline styles are normal declarations (React
+ * sets no `!important`), which any `!important` rule beats.
+ */
+export const HOST_LAYER = "sprout-host";
+export const GUEST_LAYER = "sprout-guest";
+export const REDUCED_MOTION_CSS = `@layer ${HOST_LAYER}, ${GUEST_LAYER};
+@layer ${HOST_LAYER} {
+[data-sprout-reduced-motion], [data-sprout-reduced-motion] *, [data-sprout-reduced-motion] *::before, [data-sprout-reduced-motion] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}`;
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
 
 const NOTICE_STYLE = { display: "inline-block", border: "1px dashed currentColor", borderRadius: 4, padding: "0 6px", fontSize: 12, opacity: 0.7 } as const;
@@ -219,12 +240,15 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
   // A checked / value without a handler would be a React warning and a field that cannot change: it is read-only.
   if ((props.checked !== undefined || props.value !== undefined) && (tag === "input" || tag === "select") && !handlers.onChange) props.readOnly = true;
   if (VOID_ELEMENTS.includes(tag)) return createElement(tag, props);
+  if (tag === "style") return createElement(tag, props, `@layer ${GUEST_LAYER} {\n${textOf(node.c)}\n}`);
   if (TEXT_ONLY.has(tag)) return createElement(tag, props, textOf(node.c));
   return createElement(tag, props, ...children(node, context));
 }
 
 function renderElement(node: VElement, context: RenderContext): ReactNode {
   if (node.t === NOTICE_TYPE || node.t.charCodeAt(0) === 36) return <Notice key={node.i} info={noticeOf(node)} render={context.renderNotice} />;
+  // Reduced motion: an SVG animation element is not drawn, whichever catalog or profile it is of.
+  if (context.reducedMotion && SMIL.has(node.t)) return null;
   if (node.g === "c") return renderComponent(node, context);
   if (node.g === "p") return renderPrimitive(node, context);
   if (node.g === "h") return renderOpenElement(node, context);

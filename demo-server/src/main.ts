@@ -12,9 +12,16 @@
  *   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL   (anthropic) read here, given to the SDK, never printed
  *   SPROUT_MAX_TURNS_PER_HOUR default 30;  SPROUT_MAX_PROMPT_CHARS default 4000;
  *   SPROUT_TURN_DEADLINE_MS  default 120000;  SPROUT_SCRIPTED_DELAY_MS default 15
+ *   SPROUT_MAX_RECORDS       default 20000: idempotency records kept; at the quota NEW
+ *                            requests are refused (nothing is ever evicted)
+ *   SPROUT_ACCESS_TOKEN_FILE a file that holds the access token, so that it is the same
+ *                            after a restart. It must be a regular file of mode 0600
+ *                            (made with a fresh token when it does not exist). The token
+ *                            is then NOT printed: read it from the file.
  */
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { accessTokenFromFile } from "./accessToken";
 import { ClaudeCliProvider } from "./claudeCliProvider";
 import { ScriptedProvider } from "./provider";
 import type { ModelProvider } from "./provider";
@@ -43,7 +50,12 @@ async function main(): Promise<void> {
     provider = new AnthropicProvider({ apiKey: env.ANTHROPIC_API_KEY, ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL } : {}), model });
   } else throw new Error(`SPROUT_PROVIDER must be scripted, claude-cli or anthropic (got ${which.slice(0, 40)})`);
 
+  // Read before anything listens; a file that is not private stops the start.
+  const tokenFile = env.SPROUT_ACCESS_TOKEN_FILE ? resolve(env.SPROUT_ACCESS_TOKEN_FILE) : null;
+  const stableToken = tokenFile ? accessTokenFromFile(tokenFile) : null;
   server = createDemoServer({
+    ...(stableToken ? { accessToken: stableToken.token } : {}),
+    maxRecords: int("SPROUT_MAX_RECORDS", 20_000),
     dataDir: env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : join(here, "../data"),
     provider,
     maxTurnsPerHour: int("SPROUT_MAX_TURNS_PER_HOUR", 30),
@@ -55,9 +67,15 @@ async function main(): Promise<void> {
   });
   const { url } = await server.listen(int("SPROUT_PORT", 8787));
   console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})`);
-  // Printed once, here only. The page takes it from the URL fragment.
-  console.log(`demo access token: ${server.accessToken}`);
-  console.log(`open the page as  ${env.SPROUT_STATIC_DIR ? url : "http://localhost:5173"}/#token=${server.accessToken}`);
+  if (stableToken) {
+    // A token from a file is never written to the log, in any form.
+    console.log(`demo access token: in ${tokenFile} (${stableToken.created ? "made now" : "kept"}, mode 0600; not printed)`);
+    console.log(`open the page as  ${env.SPROUT_STATIC_DIR ? url : "http://localhost:5173"}/#token=<the content of that file>`);
+  } else {
+    // Printed once, here only. The page takes it from the URL fragment.
+    console.log(`demo access token: ${server.accessToken}`);
+    console.log(`open the page as  ${env.SPROUT_STATIC_DIR ? url : "http://localhost:5173"}/#token=${server.accessToken}`);
+  }
   const stop = () => void server!.close().then(() => process.exit(0));
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

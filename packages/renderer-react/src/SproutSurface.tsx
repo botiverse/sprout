@@ -30,13 +30,14 @@ import type { Catalog, Diagnostic, JsonValue, Profile, ResourceKind } from "@gen
 import { coalescePerFrame } from "@genui/session";
 import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
+import type { ResourcePolicy } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutFrameProps } from "./SproutFrame";
 import { SurfaceContext } from "./context";
 import type { SproutSurfaceContext } from "./context";
 import { defaultEnvironment } from "./environment";
 import type { SproutEnvironment } from "./environment";
-import { renderTree } from "./renderTree";
+import { REDUCED_MOTION_CSS, renderTree } from "./renderTree";
 import type { Dispatch, NoticeInfo, RenderContext, RendererMap } from "./renderTree";
 import { createTickScheduler } from "./scheduler";
 import type { TickScheduler } from "./scheduler";
@@ -93,9 +94,17 @@ export interface SproutHostAdapters {
    * policy shows with the block's next frame.
    */
   resolveResource?(url: string, kind: ResourceKind, info: { surfaceId: string }): string | null | undefined;
+  /** What a URL the resolver returns may be (default: https without credentials, or a
+   *  bounded inline PNG / JPEG / WebP), and the trusted base for the guest's relative
+   *  paths. Read when the surface is made. See @genui/validator, ResourcePolicy. */
+  resourcePolicy?: ResourcePolicy;
+  /** web-open/1: guest class name -> host class the host PUBLISHES for guests. Every other
+   *  guest class is namespaced to the surface and cannot touch the host's CSS. Read when
+   *  the surface is made. */
+  publicClasses?: Readonly<Record<string, string>>;
 }
 
-export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "dispatch" | "tick" | "state" | "result" | "deferred";
+export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "motion" | "dispatch" | "tick" | "state" | "result" | "deferred";
 
 export interface SproutTiming {
   kind: SproutCallKind;
@@ -129,6 +138,16 @@ export interface SproutSurfaceProps {
   /** "immediate" (default): a chunk's frame is committed inside the push. "coalescePerFrame":
    *  at most one compile + render per animation frame while streaming. */
   scheduling?: "immediate" | "coalescePerFrame";
+  /**
+   * The host's trusted motion policy: true = reduce, false = do not. Absent: the
+   * platform's preference (`environment.prefersReducedMotion`, the browser's
+   * prefers-reduced-motion), followed when it changes. Under reduction the guest's
+   * requestAnimationFrame callbacks pause, `useReducedMotion()` is true, CSS animations
+   * and transitions inside the block are off (a host rule above every guest style) and
+   * SVG SMIL elements are not drawn. Catalog components adapt by their own means.
+   * Managed animation paths only: a program can still change its picture from a timer.
+   */
+  reducedMotion?: boolean;
   /** Clock, frames, timers, visibility. Default: the browser's. */
   environment?: SproutEnvironment;
   /** Every diagnostic of every call (also the renderer's own: a refused event, a blocked link, a render error). */
@@ -148,6 +167,9 @@ export interface SproutSurfaceProps {
   renderNotice?(info: NoticeInfo): ReactNode;
   /** A host's own text for the block's error state. Default: the diagnostics' messages. */
   renderProblems?(problems: readonly Diagnostic[], state: ProblemState): ReactNode;
+  /** A host's own notice for a shared-state request without an answer (ruling 5). It must
+   *  offer `retry` (the same request again). Default: an English sentence and a button. */
+  renderUncertain?(info: { attempts: number; retry(): void }): ReactNode;
   /** A host's own words for the label of a block whose state is ephemeral (host.ephemeral).
    *  The label itself cannot be removed: null / undefined gives the default sentence. */
   renderEphemeralNote?(): ReactNode;
@@ -171,6 +193,8 @@ interface View {
   inertReason: InertReason | null;
   /** The picture is an earlier preview than the text received (FrameResult.stalePreview). */
   stalePreview?: boolean;
+  /** A shared-state request has no answer (FrameResult.uncertain). */
+  uncertain?: { operationId: string; attempts: number } | null;
   /** What the block's error state shows. */
   problems: readonly Diagnostic[];
 }
@@ -194,7 +218,7 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
-const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT"]);
+const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
@@ -277,9 +301,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // found a problem or drew a frame.
     const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "abandon" || kind === "deferred";
     const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
-    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, stalePreview: result.stalePreview === true, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
+    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, stalePreview: result.stalePreview === true, uncertain: result.uncertain ? (before.uncertain && before.uncertain.operationId === result.uncertain.operationId && before.uncertain.attempts === result.uncertain.attempts ? before.uncertain : { operationId: result.uncertain.operationId, attempts: result.uncertain.attempts }) : null, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
     let commitMs = 0;
-    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.stalePreview !== (before.stalePreview === true) || next.problems !== before.problems) {
+    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.stalePreview !== (before.stalePreview === true) || next.uncertain !== (before.uncertain ?? null) || next.problems !== before.problems) {
       viewRef.current = next;
       committed.current = next.frame;
       const t0 = environment.now();
@@ -363,6 +387,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
           now: () => environment.now(),
           log: (level, message) => latest.current.onLog?.(level, message),
           resolveResource: (url, kind) => latest.current.host?.resolveResource?.(url, kind, { surfaceId: latest.current.surfaceId }) ?? null,
+          ...(now.host?.resourcePolicy ? { resourcePolicy: now.host.resourcePolicy } : {}),
+          ...(now.host?.publicClasses ? { publicClasses: now.host.publicClasses } : {}),
           // A coalesced source update: its frame comes here, from a frame callback.
           onFrame: (result) => apply(result, "deferred", 0, created),
         },
@@ -419,11 +445,14 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     let revision = ++revisionRef.current;
     // The session knows this revision (something of it was given to it).
     let begun = false;
+    // The revision on screen ended as cancelled / error.
+    let ended = false;
     /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
     const abandon = (state: "cancelled" | "error", message: string | undefined) => {
       // A revision of which nothing arrived yet is made known first, so that it can end.
       if (!begun) call("source", surface, (s) => s.setSource({ revision, source: stream.text, finished: false }));
       begun = true;
+      ended = true;
       call("abandon", surface, (s) => s.abandonSource({ revision, state, ...(message === undefined ? {} : { message }) }));
     };
     // What the handle already holds: at once, in this commit. Also its end: a surface
@@ -446,6 +475,16 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       if (event.type === "reset") {
         revision = ++revisionRef.current;
         begun = false;
+        if (ended) {
+          // A new run after a stopped or failed one: the block must stop saying
+          // "generation was stopped" NOW, not when the new run's first text arrives
+          // (seen in Chromium: seconds of "stopped" beside the page's "generating").
+          // The new revision is made known with no text yet: the old preview stays as
+          // the previous picture, read-only, of a source that is being replaced.
+          ended = false;
+          begun = true;
+          call("source", surface, (s) => s.setSource({ revision, source: "", finished: false }));
+        }
       } else if (event.type === "append") {
         begun = true;
         call("append", surface, (s) => s.appendSource({ revision, offset: event.offset, text: event.text }));
@@ -474,6 +513,34 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
   }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
+
+  // ---- motion: the host's policy, or the platform's preference -------------------------------
+  const [systemReduced, setSystemReduced] = useState(() => environment.prefersReducedMotion?.() ?? false);
+  useLayoutEffect(() => {
+    const read = () => setSystemReduced(environment.prefersReducedMotion?.() ?? false);
+    read();
+    return environment.onReducedMotionChange?.(read);
+  }, [environment]);
+  const reducedMotion = props.reducedMotion ?? systemReduced;
+  const motionOf = useRef<{ surface: Surface | null; reduced: boolean }>({ surface: null, reduced: false });
+  // The guest is told in the same commit: its frame (a static pose) and the host's
+  // CSS rule arrive together. Runs again for a new surface.
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    // A new surface starts without reduction: it is told only what differs.
+    if (motionOf.current.surface !== surface) motionOf.current = { surface, reduced: false };
+    if (motionOf.current.reduced === reducedMotion) return;
+    motionOf.current.reduced = reducedMotion;
+    inLifecycle.current++;
+    try {
+      call("motion", surface, (s) => s.setVisibility({ reducedMotion }));
+      schedulerRef.current?.arm();
+    } finally {
+      inLifecycle.current--;
+    }
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effects above).
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
 
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
@@ -546,8 +613,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, catalog, profile, dispatch, onUndrawable, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, catalog, profile, dispatch, onUndrawable, renderNotice],
+    () => ({ components, catalog, profile, dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, dispatch, onUndrawable, renderNotice, reducedMotion],
   );
   const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
 
@@ -568,10 +635,30 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const shown = streaming ? view.problems.filter((p) => p.incomplete !== true && p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
   const problems = shown.length > 0 || view.inertReason !== null ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, inertReason: view.inertReason, hasTree: tree !== null }} render={props.renderProblems} /> : null;
   // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
-  const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;
-  const note = streaming && tree !== null && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
+  // Not beside a read-only picture (the previous version while a new one arrives, an
+  // old preview): "what you change here may reset" is false there, and the line that
+  // says why it does not respond is already shown (seen side by side in Chromium).
+  const previewNote = streaming && tree !== null && !view.inert;
+  const customNote = previewNote ? props.renderPreviewNote?.() : undefined;
+  const note = previewNote && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
+  // Ruling 5: a write without an answer is said for as long as it lasts, with the way
+  // to try the SAME request again. It is not shown as saved and not as failed.
+  const retry = useCallback(() => {
+    const surface = surfaceRef.current;
+    if (surface) call("state", surface, (s) => s.retryState());
+  }, [call]);
+  const uncertain = view.uncertain ? (
+    <div data-sprout-uncertain="" role="status">
+      {props.renderUncertain?.({ attempts: view.uncertain.attempts, retry }) ?? (
+        <>
+          A change was sent and has no answer yet: it is not known whether it was saved. Later changes wait and are not sent.{" "}
+          <button type="button" data-sprout-retry="" onClick={retry}>Try again</button>
+        </>
+      )}
+    </div>
+  ) : null;
   const ephemeral = props.host?.ephemeral === true ? <div data-sprout-ephemeral-note="">{props.renderEphemeralNote?.() ?? EPHEMERAL_NOTE}</div> : null;
-  const status = problems || note || ephemeral ? <>{ephemeral}{note}{problems}</> : null;
+  const status = problems || note || ephemeral || uncertain ? <>{ephemeral}{note}{uncertain}{problems}</> : null;
 
   return (
     <SproutFrame
@@ -590,11 +677,15 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-paused": paused ? "" : undefined,
       }}
     >
+      {/* The layer order and the host's motion rule: in the document before any guest style of this block. */}
+      <style data-sprout-host-style="">{REDUCED_MOTION_CSS}</style>
       <div
         ref={rootRef}
         className={`${idPrefix}scope`}
         data-sprout-tree=""
         data-sprout-streaming={streaming ? "" : undefined}
+        // The host's motion rule keys on this (REDUCED_MOTION_CSS): above every guest style.
+        data-sprout-reduced-motion={reducedMotion ? "" : undefined}
         // A picture only (a failed finish, a rejected frame, a replaced source): `inert`
         // takes it out of focus, clicks and the accessibility tree; dispatch refuses as
         // well. A text field keeps what was typed (the DOM node stays).

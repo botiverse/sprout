@@ -159,7 +159,7 @@ describe("the frame boundary", () => {
     const surface = surfaceOf(prepared, { catalog: { ...PROTOTYPE_CATALOG, id: "proto", version: "64956a" }, profile: "web-open/1", surfaceGeneration: 2 });
     const frame = surface.setSource({ revision: 1, source: `export default function A() {\n  return <section className="x"><Text>t</Text></section>;\n}\n`, finished: true }).frame!;
     expect(frame.envelope).toEqual({ protocol: "genui.tree/1", surfaceId: "s1", surfaceGeneration: 2, catalogId: "proto", catalogVersion: "64956a", profile: "web-open/1", sourceRevision: 1, stateRevision: 0, runtimeEpoch: 1, frameRevision: 1 });
-    expect(frame.tree[0]).toMatchObject({ g: "h", t: "section", p: { className: "x" } });
+    expect(frame.tree[0]).toMatchObject({ g: "h", t: "section", p: { className: "gu-c-x" } });
     surface.dispose();
     // The same source on a portable surface: section is not a portable primitive.
     const portable = surfaceOf(prepared);

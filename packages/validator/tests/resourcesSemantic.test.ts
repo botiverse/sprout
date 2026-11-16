@@ -10,6 +10,8 @@ interface Case {
   name: string;
   profile: Profile;
   resolver: Record<string, string> | null;
+  policy?: { origins?: string[]; httpOrigins?: string[]; blobs?: string[]; resourceBase?: string };
+  publicClasses?: Record<string, string>;
   steps: { frame: unknown; expect: { codes: string[]; tree?: unknown } }[];
 }
 
@@ -25,7 +27,8 @@ describe("resources-semantic.json (hand-derived)", () => {
         }
       : undefined;
     for (const step of c.steps) {
-      const r = validateFrame(step.frame, catalog as unknown as Catalog, { idPrefix: "t-", profile: c.profile, ...(resolveResource ? { resolveResource } : {}) });
+      const policy = c.policy ? { ...(c.policy.origins ? { origins: c.policy.origins } : {}), ...(c.policy.httpOrigins ? { httpOrigins: c.policy.httpOrigins } : {}), ...(c.policy.resourceBase ? { resourceBase: c.policy.resourceBase } : {}), ...(c.policy.blobs ? { ownsBlob: (url: string) => c.policy!.blobs!.includes(url) } : {}) } : undefined;
+      const r = validateFrame(step.frame, catalog as unknown as Catalog, { idPrefix: "t-", profile: c.profile, ...(resolveResource ? { resolveResource } : {}), ...(policy ? { resourcePolicy: policy } : {}), ...(c.publicClasses ? { publicClasses: c.publicClasses } : {}) });
       expect(r.rejected).toBe(false);
       expect(r.diagnostics.map((d) => d.code).sort()).toEqual([...step.expect.codes].sort());
       if (step.expect.tree !== undefined) expect(r.tree).toEqual(step.expect.tree);

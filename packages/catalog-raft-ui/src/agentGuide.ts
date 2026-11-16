@@ -154,8 +154,8 @@ export function agentGuide(catalog: Catalog, options: AgentGuideOptions = {}): s
   \`ul\`/\`li\`, \`table\`, \`button\`, \`input\`, \`textarea\`, \`select\`, \`label\`, \`img\`, \`details\`,
   \`svg\`, \`g\`, \`path\`, \`circle\`, \`rect\`, \`text\`, \`defs\`, \`linearGradient\`, \`animate\` ...
 - **\`style={{ ... }}\`** (an object) with any CSS: gradients, shadows, \`transform\`,
-  \`transition\`, \`position\`. \`className\` passes through too, but only classes the app
-  already ships exist, so do not rely on it: use \`style\`.
+  \`transition\`, \`position\`. \`className\` names classes of YOUR OWN \`<style>\` element
+  only: the app's own classes cannot be reached from a block, so do not use theirs.
 - A \`<style>\` element for \`@keyframes\` and rules (it only applies inside your block).`
     : `- **A fixed set of plain elements** (listed under "Elements" below): \`div\` and \`span\`
   with a \`style\` object of the listed properties, and SVG drawing elements with the
@@ -180,7 +180,7 @@ export function agentGuide(catalog: Catalog, options: AgentGuideOptions = {}): s
     ? "- No `script`, `iframe`, `object`, `embed`, `link`, `meta`: they are not drawn."
     : "- No `script`, `iframe`, `img`, `a`, form elements or any tag that is not listed: they are\n  not drawn. Use the components for controls, links and tables.";
   const images = open
-    ? "- Remote images, video and CSS `url()` are **not loaded** unless the reader's app allows\n  that address (most do not): an `<img>` is then replaced by its `alt` text, so always\n  write one. Draw pictures with inline SVG, emoji or a small `data:image/...` URL.\n  Links are `https:` URLs; the app shows where one goes before opening it."
+    ? "- Remote images, video and CSS `url()` are **not loaded** unless the reader's app allows\n  that address (most do not): an `<img>` is then replaced by its `alt` text, so always\n  write one. Draw pictures with inline SVG, emoji or a small inline `data:image/png|jpeg|webp;base64,...` URL (under 8000 characters, not SVG, not animated).\n  Links are `https:` URLs; the app shows where one goes before opening it."
     : "- No remote images. Draw with SVG or use emoji. A `Link` takes an `http(s)` URL; the\n  reader's app shows where it goes before opening it.";
   const elementSection = open
     ? ""
@@ -221,7 +221,8 @@ done. For a plain question, answer in plain text: no block.
 ## What you can use
 
 - React: \`export default function Name() { ... }\`, no \`import\`. Globals: \`useState\`,
-  \`useReducer\`, \`useMemo\`, \`useCallback\`, \`useRef\`, \`useEffect\`, \`useSharedState\`. Helper
+  \`useReducer\`, \`useMemo\`, \`useCallback\`, \`useRef\`, \`useEffect\`, \`useSharedState\`,
+  \`useReducedMotion()\` (true: draw the final / still pose; frame callbacks are paused then). Helper
   components and constants above the default export are fine. Plain JavaScript and JSX.
 - **\`const [todos, setTodos] = useSharedState("todos", initial)\`**: like \`useState\`, but
   ${sharedStateNote}.

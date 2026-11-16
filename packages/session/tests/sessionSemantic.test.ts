@@ -29,6 +29,7 @@ interface Expect {
   effects?: Record<string, unknown>[];
   inertReason?: string;
   stalePreview?: boolean;
+  uncertain?: boolean;
   /** runtimeEpoch of the frame the surface holds. */
   epoch?: number;
   /** surfaceGeneration of the held frame's envelope; null: the envelope has no such field. */
@@ -41,14 +42,14 @@ interface Expect {
   allIdsDistinct?: number;
 }
 interface Step {
-  do: "setSource" | "feed" | "finish" | "abandon" | "append" | "click" | "dispatch" | "tick" | "visibility" | "state" | "result" | "remount";
+  do: "setSource" | "feed" | "finish" | "abandon" | "append" | "retry" | "click" | "dispatch" | "tick" | "visibility" | "state" | "result" | "remount";
   expect?: Expect;
   [key: string]: unknown;
 }
 interface Scenario {
   name: string;
   ruling: string;
-  options?: { initialState?: { revision: number; state: Record<string, JsonValue> }; limits?: SurfaceOptions["limits"]; surfaceGeneration?: number };
+  options?: { initialState?: { revision: number; state: Record<string, JsonValue> }; limits?: SurfaceOptions["limits"]; surfaceGeneration?: number; stateGuarantees?: { revisionFence?: boolean } };
   sources?: Record<string, string>;
   steps: Step[];
 }
@@ -104,6 +105,7 @@ function run(scenario: Scenario): void {
         ...stale,
       });
     } else if (step.do === "tick") result = surface.tick();
+    else if (step.do === "retry") result = surface.retryState();
     else if (step.do === "visibility") result = surface.setVisibility(step.visibility as { visible?: boolean; foreground?: boolean });
     else if (step.do === "state") result = surface.applyState(resolve(step.receipt) as StateReceipt);
     else if (step.do === "result") result = surface.applyResult(resolve(step.receipt) as { requestId: string; status: string });
@@ -126,6 +128,7 @@ function run(scenario: Scenario): void {
     for (const part of expected.messagesInclude ?? []) expect(result.diagnostics.some((d) => d.message.includes(part)), `${at}: a message with "${part}" in ${JSON.stringify(result.diagnostics.map((d) => d.message))}`).toBe(true);
     if (expected.status !== undefined) expect(result.status, at).toBe(expected.status);
     if (expected.inert !== undefined) expect(result.inert, at).toBe(expected.inert);
+    if (expected.uncertain !== undefined) expect(result.uncertain !== undefined, at).toBe(expected.uncertain);
     if (expected.inertReason !== undefined) expect(result.inertReason, at).toBe(expected.inertReason);
     if (expected.stalePreview !== undefined) expect(result.stalePreview === true, at).toBe(expected.stalePreview);
     if (expected.changed !== undefined) expect(result.changed, at).toBe(expected.changed);

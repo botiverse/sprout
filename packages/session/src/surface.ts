@@ -24,7 +24,7 @@ import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
 import { FrameGate } from "./frameGate";
 import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
-import type { PendingOperation, SharedObject } from "./sharedOps";
+import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
   CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, InertReason, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
   SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
@@ -41,9 +41,9 @@ export const MAX_CATCH_UP_MS = 1000;
  *   openLink      raft.openLink -> navigate
  *   timers        setTimeout / setInterval / requestAnimationFrame through tick()
  *   useAction, actionResults (a result reaching the program), modules (import / ESM),
- *   reducedMotion (stored by setVisibility, changes nothing): not implemented.
+ *   reducedMotion useReducedMotion, the frame-callback queue paused: setVisibility({ reducedMotion })
  */
-export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { sharedState: true, reply: true, openLink: true, timers: true, useAction: false, actionResults: false, modules: false, reducedMotion: false };
+export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { sharedState: true, reply: true, openLink: true, timers: true, reducedMotion: true, useAction: false, actionResults: false, modules: false };
 
 /** The page's budget for guest instances has no room (prepare({ budget })). */
 export class BudgetError extends Error {}
@@ -296,6 +296,9 @@ export class SurfaceImpl implements Surface {
     );
     this.lastGuestFrame = 0;
     this.touched = false;
+    // The host's motion policy is the instance's from its first render (a new context
+    // starts without reduction).
+    if (this.visibility.reducedMotion) block.setMotion(true);
     // The saved shared state, if there is one: the first render uses it.
     const view = this.shared.view();
     if (this.shared.revision !== 0 || Object.keys(view).length) block.loadShared(JSON.stringify(view));
@@ -340,6 +343,8 @@ export class SurfaceImpl implements Surface {
     const why = this.inertReason();
     if (why !== null) result.inertReason = why;
     if (this.previewStale && this.statusValue === "preview") result.stalePreview = true;
+    const out = this.shared.out;
+    if (out?.uncertain && !this.disposed) result.uncertain = { operationId: out.operationId, attempts: out.attempts, withdrawn: out.withdrawn };
     if (call.deferred) result.deferred = true;
     if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
     return result;
@@ -390,7 +395,12 @@ export class SurfaceImpl implements Surface {
     const host = this.options.host;
     const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
     // The host's resource resolver, when it has one: without it every remote resource is blocked.
-    const options = host.resolveResource ? { ...base, resolveResource: (url: string, kind: ResourceKind) => host.resolveResource!(url, kind) } : base;
+    const options = {
+      ...base,
+      ...(host.resolveResource ? { resolveResource: (url: string, kind: ResourceKind) => host.resolveResource!(url, kind) } : {}),
+      ...(host.resourcePolicy ? { resourcePolicy: host.resourcePolicy } : {}),
+      ...(host.publicClasses ? { publicClasses: host.publicClasses } : {}),
+    };
     const catalog = this.options.catalog;
     // The frame crosses into the host here: inside the byte quota, then parsed, then validated.
     const validate = (json: string, refs?: TreeRefs): ValidatedFrame => {
@@ -521,8 +531,16 @@ export class SurfaceImpl implements Surface {
 
   /** Send the next waiting operation, when none is out. */
   private sendNext(): void {
-    const next = this.shared.next();
-    if (next && this.cur) this.cur.effects.push({ type: "proposeState", ...this.effectBase(), operationId: next.operationId, baseRevision: next.baseRevision, operations: next.operations });
+    const next = this.shared.next(this.effectBase());
+    // Built from what was frozen, like a retry: the first send and every later one are the same effect.
+    if (next && this.cur) this.cur.effects.push(this.proposal(this.shared.out!));
+  }
+
+  /** The proposeState effect of the request that is out, exactly as it first went out:
+   *  its envelope (surface identity, the source revision of the program that wrote it),
+   *  its id, its expected revision, its body. Nothing is read from the surface's present. */
+  private proposal(out: OutRequest): Extract<Effect, { type: "proposeState" }> {
+    return { type: "proposeState", ...out.envelope, operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })) };
   }
 
   private effectBase() {
@@ -649,7 +667,21 @@ export class SurfaceImpl implements Surface {
     this.gate?.cancel();
     // Another source: the closures of the old program are not this program's. A new
     // guest instance, under a new runtime epoch.
-    if (this.guestUsed) this.resetGuest();
+    // The old program's unconfirmed writes are not the new program's. What was NOT sent
+    // is withdrawn and handed back (droppedOperations): it is never sent under the new
+    // source. The one request that IS out keeps its id, envelope and body and still has
+    // to be answered (or released by the fence); its overlay goes too, so its late
+    // receipt only reconciles the confirmed state: no old value is drawn over the new
+    // program, and nothing of the old queue comes back.
+    if (this.revision !== null && revision !== this.revision && (this.shared.pending.length > 0 || (this.shared.out && !this.shared.out.withdrawn))) {
+      const from = this.revision;
+      const sent = this.shared.out && !this.shared.out.withdrawn ? this.shared.out.operationId : null;
+      const withdrawn = this.shared.withdrawAll();
+      if (withdrawn.length) this.drop(withdrawn, "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
+    }
+    // After the withdrawal: the new instance is loaded with the confirmed state alone.
+    const hadOverlay = this.cur !== null && this.cur.dropped.length > 0;
+    if (this.guestUsed || hadOverlay) this.resetGuest();
     this.revision = revision;
     this.text = text;
     this.finished = false;
@@ -1160,7 +1192,31 @@ export class SurfaceImpl implements Surface {
   private concurrent(revision: number, state: SharedObject): void {
     if (!this.shared.advance(revision, state)) return;
     this.drop(this.shared.withdrawAll(), "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
+    // The revision fence (ruling 5), only with the host's declared guarantee: this
+    // confirmed revision is above what the unanswered request expected, so that request
+    // can add no write after it. It stops blocking; new interactions start from here.
+    if (this.options.stateGuarantees?.revisionFence === true) this.shared.fence(revision);
     this.rerenderFromState();
+  }
+
+  uncertainOperation() {
+    const out = this.shared.out;
+    return out?.uncertain ? { operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })), attempts: out.attempts, withdrawn: out.withdrawn } : null;
+  }
+
+  retryState(): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const out = this.shared.out;
+    if (out?.uncertain) {
+      // The same request: its id, its expected revision, its body. Nothing is recomputed.
+      out.uncertain = false;
+      out.attempts++;
+      // Also not the envelope: after a source switch the retry still says the source
+      // revision of the program that made the write.
+      call.effects.push(this.proposal(out));
+    }
+    return this.close(call);
   }
 
   applyState(receipt: StateReceipt): FrameResult {
@@ -1168,6 +1224,19 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     const shared = this.shared;
     if (this.foreign(receipt, "state")) return this.close(call);
+    if (receipt.type === "uncertain") {
+      const waiting = shared.out;
+      if (!waiting || waiting.operationId !== receipt.operationId) {
+        // Not the request that is out (answered meanwhile, or released by the fence): nothing to hold.
+        if (!shared.fenced.has(receipt.operationId)) this.report("STALE_RECEIPT", "state", `operation ${String(receipt.operationId).slice(0, 80)} is not waiting`);
+        return this.close(call);
+      }
+      waiting.uncertain = true;
+      const why = typeof receipt.reason === "string" && receipt.reason !== "" ? ` (${receipt.reason.slice(0, 80)})` : "";
+      const behind = shared.pending.length - (waiting.withdrawn ? 0 : 1);
+      this.report("STATE_UNCERTAIN", "state", `no answer for ${waiting.operationId}${why}, attempt ${waiting.attempts}: it is not known whether it was saved. Nothing is shown as saved and nothing else is sent${behind > 0 ? ` (${behind} later change${behind === 1 ? "" : "s"} wait)` : ""}; retry sends the same request again`);
+      return this.close(call);
+    }
     if (receipt.type !== "denied" && !(Number.isSafeInteger(receipt.revision) && receipt.revision >= 0 && receipt.state !== null && typeof receipt.state === "object" && !Array.isArray(receipt.state))) {
       this.report("STALE_RECEIPT", "state", "a receipt needs a revision that is an integer in 0..MAX_SAFE_INTEGER and a state object");
       return this.close(call);
@@ -1180,6 +1249,13 @@ export class SurfaceImpl implements Surface {
     }
     const out = shared.out;
     if (!out || out.operationId !== receipt.operationId) {
+      if (shared.fenced.delete(receipt.operationId)) {
+        // The late receipt of a request the fence released: reconciled only. Whatever it
+        // says, it brings no overlay back and moves nothing backwards; a state that is
+        // really newer is taken like any confirmed state from elsewhere.
+        if (receipt.type !== "denied") this.concurrent(receipt.revision, receipt.state);
+        return this.close(call);
+      }
       this.report("STALE_RECEIPT", "state", `operation ${String(receipt.operationId).slice(0, 80)} is not waiting`);
       return this.close(call);
     }
@@ -1336,8 +1412,10 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const was = this.frozen;
+    const reduced = this.visibility.reducedMotion;
     this.visibility = { ...this.visibility, ...visibility };
     const now = this.options.host.now();
+    if (this.visibility.reducedMotion !== reduced) this.motionChanged();
     if (!was && this.frozen) {
       this.frozenAt = now;
       this.disarm();
@@ -1351,6 +1429,27 @@ export class SurfaceImpl implements Surface {
       this.arm();
     }
     return this.close(call);
+  }
+
+  /**
+   * The trusted motion policy changed (the reducedMotion ruling): the guest is told at
+   * once. Its frame callbacks pause (or go on, without replaying what was missed), and a
+   * program that reads useReducedMotion() draws its static pose in the frame this
+   * returns. Shared state is untouched: it is a render, not an event (nothing leaves).
+   */
+  private motionChanged(): void {
+    if (this.finalInvalid || this.abandoned) return;
+    const call = this.cur!;
+    call.guest = true;
+    let json = "";
+    try {
+      json = this.guest().setMotion(this.visibility.reducedMotion);
+    } catch (e) {
+      this.fail(e, "render");
+      if (this.frame) this.notShown();
+    }
+    json = this.settle("render", json);
+    if (json) this.show(json, "render", this.statusValue === "preview");
   }
 
   // ---- the rest -------------------------------------------------------------------------------

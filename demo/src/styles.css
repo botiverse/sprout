@@ -57,4 +57,12 @@ body {
 .hostile-list button[aria-pressed="true"] { border-color: var(--foreground); font-weight: 600; }
 .log { font: 11px/1.4 ui-monospace, monospace; max-height: 140px; overflow: auto; }
 [data-sprout-frame][data-sprout-paused] > [data-sprout-frame-label]::after { content: " · timers paused (over budget)"; color: orange; }
-[data-sprout-frame][data-sprout-inert] > [data-sprout-frame-label]::after { content: " · inert (the finished source is invalid)"; color: var(--danger-strong, #b42318); }
+/* Why the picture does not respond is said by the block's own status line; the label only marks it. */
+[data-sprout-frame][data-sprout-inert] > [data-sprout-frame-label]::after { content: " · read-only"; color: var(--danger-strong, #b42318); }
+[data-sprout-frame][data-sprout-inert="final-invalid"] > [data-sprout-frame-label]::after { content: " · read-only (the finished source is invalid)"; }
+[data-sprout-frame][data-sprout-inert="source-cancelled"] > [data-sprout-frame-label]::after { content: " · read-only (generation was stopped)"; }
+[data-sprout-frame][data-sprout-inert="source-error"] > [data-sprout-frame-label]::after { content: " · read-only (generation failed)"; }
+/* A global class of the host page, on purpose a name a generated block is likely to write.
+   web-open/1 namespaces guest classes, so this must never reach into a block. */
+.danger { outline: 3px dashed #b42318; outline-offset: 2px; }
+.host-danger { padding: 4px 8px; margin: 10px 2px; font-size: 12px; }

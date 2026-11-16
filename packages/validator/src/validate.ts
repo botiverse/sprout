@@ -337,7 +337,9 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         continue;
       }
       if (!n || typeof n !== "object") {
-        if (n !== null && n !== undefined) report("INVALID_NODE", `An item of type ${typeof n} was left out`);
+        // An explicit null is an invalid item like a number is: it is left out AND reported.
+        // (undefined is not JSON; only a host-built array can hold it, and it is skipped.)
+        if (n !== undefined) report("INVALID_NODE", `An item of type ${n === null ? "null" : typeof n} was left out`);
         continue;
       }
       const node = n as { i?: unknown; t?: unknown; p?: unknown; e?: unknown; c?: unknown; r?: unknown; d?: unknown };

@@ -31,3 +31,18 @@ describe("vectors/semantic.json: frames (hand-derived)", () => {
     }
   });
 });
+
+describe("an explicit null item", () => {
+  const frame = (root: unknown[]) => ({ protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1, root });
+  it("in root: left out and reported as INVALID_NODE", () => {
+    const r = validateFrame(frame(["a", null, "b"]), { components: {} }, { profile: "portable/1" });
+    expect(r.rejected).toBe(false);
+    expect(r.tree).toEqual(["a", "b"]);
+    expect(r.diagnostics.map((d) => [d.code, d.message])).toEqual([["INVALID_NODE", "An item of type null was left out"]]);
+  });
+  it("in a node's c: the same, and the node is kept", () => {
+    const r = validateFrame(frame([{ i: "/n:0", g: "p", t: "div", c: [null, "x", null] }]), { components: {} }, { profile: "portable/1" });
+    expect(r.tree).toEqual([{ i: "/n:0", g: "p", t: "div", p: {}, e: {}, c: ["x"] }]);
+    expect(r.diagnostics.map((d) => d.code)).toEqual(["INVALID_NODE", "INVALID_NODE"]);
+  });
+});

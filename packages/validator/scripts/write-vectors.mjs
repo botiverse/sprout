@@ -76,7 +76,7 @@ const files = {
           { noTree: true, schemaValid: true, frame: frame([n("\u{1F600}".repeat(1000), "Text", { c: ["a"] })]) },
           { schemaValid: true, frame: frame([n("x".repeat(1001), "Text", { c: ["a"] })]) },
         ] },
-      { name: "items that are not nodes", description: "A number is left out; a node without a type is a notice.",
+      { name: "items that are not nodes", description: "A number and an explicit null are left out, each with INVALID_NODE (null is not a way to leave an item out); a node without a type is a notice.",
         steps: [{ schemaValid: false, frame: frame([7, { i: "/1", g: "c", p: {} }, "text", null]) }] },
       { name: "a reference in a frame without reference mode", description: "The host has no table: it asks the guest for a full snapshot.",
         steps: [{ schemaValid: false, frame: frame([{ r: 1 }]) }] },

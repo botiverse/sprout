@@ -1005,7 +1005,7 @@
     },
     {
       "name": "items that are not nodes",
-      "description": "A number is left out; a node without a type is a notice.",
+      "description": "A number and an explicit null are left out, each with INVALID_NODE (null is not a way to leave an item out); a node without a type is a notice.",
       "steps": [
         {
           "schemaValid": false,
@@ -1041,6 +1041,7 @@
               "text"
             ],
             "codes": [
+              "INVALID_NODE",
               "INVALID_NODE",
               "INVALID_NODE"
             ],

@@ -124,7 +124,7 @@ any other shape is left out.
 | `EVENT_DROPPED` | An event the component does not have, or a malformed binding. | validator |
 | `UNKNOWN_COMPONENT` | A component name that is not in the catalog (an unknown identity). | validator |
 | `UNSUPPORTED_CAPABILITY` | A known thing the profile or the place does not support: a lower-case tag that is not a primitive (portable/1) or is under the floor (web-open/1), a registered name where it cannot be (an SVG child outside svg). | validator |
-| `INVALID_NODE` | An item that is not a string, node or reference; a node without a type, with a `$` type, or with `p` / `e` / `c` that is null or of another type. A notice in its place. | validator |
+| `INVALID_NODE` | An item that is not a string, node or reference (an explicit `null` included: it is left out and reported, not skipped); a node without a type, with a `$` type, or with `p` / `e` / `c` that is null or of another type. A notice in its place. | validator |
 | `TREE_TOO_DEEP`, `TREE_TOO_LARGE` | Over `MAX_DEPTH` (40) / `MAX_ITEMS` (5000 nodes and texts): the whole tree is one notice. | validator |
 | `UNSUPPORTED_PROTOCOL`, `INVALID_FRAME` | Not `genui.tree/1`; a malformed envelope, a node without an id, one id twice, a part defined twice, text that is not JSON. The frame is rejected: the host keeps the one it had. | validator |
 | `MISSING_REFERENCE` | A reference to a part the host does not have at that place. The frame is rejected with `needsFullSnapshot`. | validator |

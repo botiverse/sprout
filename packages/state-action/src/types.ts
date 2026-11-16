@@ -190,11 +190,22 @@ export interface CoordinatorView {
   }[];
 }
 
+export const LOCAL_DROP_REASONS = ["source-switched", "source-unbound", "concurrent-state", "conflict", "denied"] as const;
+export type LocalDropReason = (typeof LOCAL_DROP_REASONS)[number];
+
+export const SUSPENSION_CAUSES = ["authentication", "authorization", "host-policy", "unknown"] as const;
+export type SuspensionCause = (typeof SUSPENSION_CAUSES)[number];
+
+export function isSuspensionCause(value: unknown): value is SuspensionCause {
+  return typeof value === "string" && (SUSPENSION_CAUSES as readonly string[]).includes(value);
+}
+
 export type CoordinatorChange =
   | { readonly type: "view" }
   | {
       readonly type: "dropped";
       readonly code: "STATE_CONFLICT" | "STATE_DENIED";
+      readonly dropReason: LocalDropReason;
       readonly reason: string;
       readonly requests: { operationId: string; operations: StateOperation[] }[];
     }
@@ -264,6 +275,7 @@ export interface ClientActionStatusRecord {
   readonly result?: JsonValue;
   readonly code?: string;
   readonly error?: string;
+  readonly suspensionCause?: SuspensionCause;
 }
 
 export type SurfaceDiagnosticPhase = "state" | "action" | "module" | "validate" | "event";
@@ -276,7 +288,9 @@ export interface SurfaceDiagnostic {
     | "WRITE_UNCERTAIN"
     | "STATE_UNCERTAIN"
     | "RESULT_UNCONFIRMED"
+    | "RETRY_BUDGET_EXHAUSTED"
     | "SOURCE_UNBOUND"
+    | "SOURCE_SWITCHED"
     | "STALE_EVENT"
     | "STALE_RECEIPT"
     | "EFFECT_SUPPRESSED"
@@ -292,6 +306,7 @@ export interface SurfaceDiagnostic {
   readonly message: string;
   readonly surfaceId: string;
   readonly withdrawnOperationIds?: readonly string[];
+  readonly suspensionCause?: SuspensionCause;
 }
 
 /** Server-verified commit provenance attached to authoritative state pushes & commits (v10 §19 B / K2). */

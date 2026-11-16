@@ -178,3 +178,85 @@ export function compileStrict(source: string): string {
   }
   return code;
 }
+
+/** A place in a text: line and column, both from 1. */
+export interface SourcePosition {
+  line: number;
+  column: number;
+}
+
+/**
+ * Where in `source` the character at `line` (from 1) and `column` (from 1; without one:
+ * the first character of the line that is not a space) of `compileStrict(source)` came
+ * from. The code does not keep the source's lines (an element over five lines is one
+ * call on one line, blank lines between statements are gone), so a line an engine
+ * reports for the code is not the source's: this is the way back.
+ *
+ * Exact for what the code holds as it was written (every expression of the program);
+ * for generated text (`__h(`, a prop's name) it is the end of the last copied piece
+ * before it, which for a `__h(` is the `<` of its element. null: `source` is not a
+ * program (a syntax error), or the code has no such line.
+ *
+ * It compiles `source` again (with the map): for an error path, not for every load.
+ */
+export function sourcePositionOf(source: string, line: number, column?: number): SourcePosition | null {
+  if (!Number.isInteger(line) || line < 1 || (column !== undefined && (!Number.isInteger(column) || column < 1))) return null;
+  let parsed;
+  try {
+    parsed = parseStrict(source);
+  } catch {
+    return null;
+  }
+  const { tokens, statementStarts } = parsed;
+  // Triples: start in the code, start in the source, length.
+  const map: number[] = [];
+  let code = "";
+  for (let k = 0; k < statementStarts.length; k++) {
+    const to = k + 1 < statementStarts.length ? statementStarts[k + 1]! : tokens.length;
+    const own: number[] = [];
+    const statement = emitStatement(source, tokens, statementStarts[k]!, to, null, Infinity, own);
+    if (statement.code === "") continue;
+    // A statement that copies nothing (an import) is still somewhere: at its first token.
+    map.push(code.length, tokens[statementStarts[k]!]!.start, 0);
+    for (let m = 0; m < own.length; m += 3) map.push(code.length + own[m]!, own[m + 1]!, own[m + 2]!);
+    code += `${statement.code}\n`;
+  }
+  let lineStart = 0;
+  for (let n = 1; n < line; n++) {
+    const end = code.indexOf("\n", lineStart);
+    if (end < 0) return null;
+    lineStart = end + 1;
+  }
+  if (lineStart >= code.length) return null;
+  let lineEnd = code.indexOf("\n", lineStart);
+  if (lineEnd < 0) lineEnd = code.length;
+  let at: number;
+  if (column === undefined) {
+    at = lineStart;
+    while (at < lineEnd && (code[at] === " " || code[at] === "\t")) at++;
+  } else {
+    at = Math.min(lineStart + column - 1, lineEnd);
+  }
+  // The last piece that starts at or before `at`.
+  let low = 0;
+  let high = map.length / 3 - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (map[middle * 3]! <= at) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (found < 0) return null;
+  const offset = map[found * 3 + 1]! + Math.min(at - map[found * 3]!, map[found * 3 + 2]!);
+  let sourceLine = 1;
+  let sourceLineStart = 0;
+  for (let end = source.indexOf("\n"); end >= 0 && end < offset; end = source.indexOf("\n", end + 1)) {
+    sourceLine++;
+    sourceLineStart = end + 1;
+  }
+  return { line: sourceLine, column: offset - sourceLineStart + 1 };
+}

@@ -433,6 +433,9 @@ export interface GuestRuntimeIdentity {
 export interface CompilerApi {
   StreamCompiler: typeof import("@genui/compiler").StreamCompiler;
   compileStrict: typeof import("@genui/compiler").compileStrict;
+  /** The way back from a place in compileStrict's code to the source: the line of a
+   *  RUNTIME_ERROR. A compiler without it gives such diagnostics no line. */
+  sourcePositionOf?: typeof import("@genui/compiler").sourcePositionOf;
 }
 
 export interface PrepareOptions {

@@ -1,3 +1,4 @@
+/// <reference types="node" />
 /**
  * The harness for sources a real model wrote (test-fixtures/model-sources/*.jsx): each is
  * given to a surface the way the chat page gives it (demo/src/chat/ChatBlock.tsx through

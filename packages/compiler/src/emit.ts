@@ -46,6 +46,9 @@ let i = 0;
 /** End of the source text that has been copied or deliberately left out. */
 let last = 0;
 let out: string[] = [];
+/** With a map (emitStatement's `map`): for every piece of the source copied as it is,
+ *  its index in `out` and its start in the source. */
+let copied: number[] | null = null;
 
 const PLAIN_KEY = /^[A-Za-z_$][\w$]*$/;
 
@@ -467,6 +470,7 @@ function emitToken(): void {
   if (t.isType || t.type === tt.nonNullAssertion) {
     skipToken(t);
   } else if (t.type === tt.jsxTagStart) {
+    if (copied !== null) copied.push(out.length, last);
     out.push(src.slice(last, t.start));
     emitElement();
   } else {
@@ -475,6 +479,7 @@ function emitToken(): void {
       out.push(src.slice(last, t.start), before);
       last = t.start;
     }
+    if (copied !== null) copied.push(out.length, last);
     out.push(src.slice(last, t.end));
     last = t.end;
     i++;
@@ -532,8 +537,16 @@ function emitElement(): void {
   else emitCellElement(cells);
 }
 
+/** With a map: what is generated next stands for the source at `at`. */
+function mark(at: number): void {
+  if (copied === null) return;
+  copied.push(out.length, at);
+  out.push("");
+}
+
 function emitPlainElement(): void {
   elementCount++;
+  mark(toks[i]!.start);
   i++;
   if (toks[i]!.type === tt.jsxTagEnd) {
     out.push("__h(__F, null");
@@ -550,6 +563,7 @@ function emitPlainElement(): void {
         i++;
         continue;
       }
+      mark(t.start);
       out.push(hasProps ? ", " : ", {");
       hasProps = true;
       if (t.type === tt.braceL) {
@@ -731,11 +745,15 @@ function importStatement(from: number, to: number, module: string): CompiledStat
  * Emit the top-level statement whose tokens are [from, to) of `tokens` over `source`.
  * `realLength`: where the real text ends in `source` when a tolerant parse wrote more
  * after it (only an import's module string is checked against it here).
+ * `map` (without cells only): gets three numbers for every piece of the source that is
+ * in the code as it was written: its start in the statement's code, its start in the
+ * source, its length. In code order. What lies between two pieces was generated.
  */
-export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null, realLength: number = Infinity): CompiledStatement {
+export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null, realLength: number = Infinity, map: number[] | null = null): CompiledStatement {
   src = source;
   toks = tokens;
   out = [];
+  copied = null;
   i = from;
   cells = null;
   insertBefore = null;
@@ -791,7 +809,21 @@ export function emitStatement(source: string, tokens: Token[], from: number, to:
     }
   }
   if (cellContext !== null) startCells(cellContext, from, to);
+  else if (map !== null) copied = [];
   while (i < to) emitToken();
+  if (copied !== null && map !== null) {
+    let at = 0;
+    let next = 0;
+    for (let k = 0; k < out.length && next < copied.length; k++) {
+      const length = out[k]!.length;
+      if (copied[next] === k) {
+        map.push(at, copied[next + 1]!, length);
+        next += 2;
+      }
+      at += length;
+    }
+    copied = null;
+  }
   const kind = first.type;
   const declaration =
     kind === tt._const || kind === tt._let || kind === tt._var || kind === tt._function || kind === tt._class || kind === tt._export || first.isType ||

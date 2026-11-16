@@ -78,9 +78,25 @@ export interface CellCode {
   code: string;
 }
 
+/** A place in the code of a program, as the guest's engine counts: both from 1. */
+export interface CodePosition {
+  line: number;
+  column?: number;
+}
+
 export class SandboxError extends Error {
-  constructor(message: string, readonly interrupted: boolean) {
+  /**
+   * Where in the program's code (the text given to `load`) the error was thrown, when
+   * the guest's stack says it: the innermost frame inside the program. It is a place in
+   * the COMPILED code, whose lines are not the source's (the compiler's
+   * `sourcePositionOf` is the way back). Only for a program loaded whole (`load`): the
+   * statements of `loadParts` are functions of their own, a line of theirs is not a
+   * line of the program.
+   */
+  readonly at?: CodePosition;
+  constructor(message: string, readonly interrupted: boolean, at?: CodePosition) {
     super(message);
+    if (at !== undefined) this.at = at;
   }
 }
 
@@ -209,11 +225,36 @@ export interface SandboxBlock {
   dispose(): void;
 }
 
-function describeError(ctx: QuickJSContext, handle: QuickJSHandle): string {
+function describeError(ctx: QuickJSContext, handle: QuickJSHandle): { message: string; stack: string | undefined } {
   const e = ctx.dump(handle);
   handle.dispose();
-  if (e && typeof e === "object") return `${e.name ?? "Error"}: ${e.message ?? JSON.stringify(e)}`;
-  return String(e);
+  if (e && typeof e === "object") return { message: `${e.name ?? "Error"}: ${e.message ?? JSON.stringify(e)}`, stack: typeof e.stack === "string" ? e.stack : undefined };
+  return { message: String(e), stack: undefined };
+}
+
+/** The file name QuickJS gives code made by the Function constructor: the program (the
+ *  guest runtime script is "genui-runtime.js"). */
+const PROGRAM_FRAME = /<input>:(\d{1,9})(?::(\d{1,9}))?\)?\s*$/;
+/** Lines before the program's first in the function `__load` makes of it: the two of
+ *  the Function constructor's own head, and the `with (__scope) {` line. */
+const LOAD_LINES_BEFORE = 3;
+
+/**
+ * The place in a program loaded whole that a guest stack names: its innermost program
+ * frame. The stack is the guest's text (a program can throw an object with any `stack`):
+ * what comes out is positive integers or nothing, and they are only as true as the guest.
+ */
+export function programPositionOf(stack: string | undefined): CodePosition | undefined {
+  if (!stack) return undefined;
+  for (const frame of stack.slice(0, 8192).split("\n")) {
+    const found = PROGRAM_FRAME.exec(frame);
+    if (!found) continue;
+    const line = Number(found[1]) - LOAD_LINES_BEFORE;
+    if (line < 1) return undefined;
+    const column = found[2] === undefined ? 0 : Number(found[2]);
+    return column >= 1 ? { line, column } : { line };
+  }
+  return undefined;
 }
 
 /** Create a context for one block. Synchronous; the engine must be initialized. */
@@ -324,6 +365,8 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   openLink.dispose();
   raft.dispose();
 
+  // The program in the guest is one text, loaded by `load`: a stack line is a line of it.
+  let whole = false;
   const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = callBudget, arm = true): T => {
     if (!alive) throw new SandboxError("Sandbox context is disposed", false);
     state.hit = false;
@@ -338,9 +381,9 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
       armed = null;
     }
     if (res.error) {
-      const msg = describeError(ctx, res.error);
+      const { message, stack } = describeError(ctx, res.error);
       if (state.hit) throw new SandboxError(`${what} interrupted after ${budget} ms budget`, true);
-      throw new SandboxError(msg, false);
+      throw new SandboxError(message, false, whole ? programPositionOf(stack) : undefined);
     }
     const out = read(res.value!);
     res.value!.dispose();
@@ -411,9 +454,13 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   }
 
   return {
-    load: (code, requireDefault = false) => void call("__load", code, requireDefault ? 1 : 0),
+    load: (code, requireDefault = false) => {
+      whole = true;
+      call("__load", code, requireDefault ? 1 : 0);
+    },
     loadParts: (reset, appended, tail, requireDefault = false, staleCells = false, cells = []) => {
       const wire = (parts: ProgramPart[]) => JSON.stringify(parts.map((p) => ({ c: p.code, n: p.names })));
+      whole = false;
       try {
         call("__loadParts", reset ? 1 : 0, wire(appended), wire(tail), requireDefault ? 1 : 0, staleCells ? 1 : 0, cells.length ? JSON.stringify(cells.map((c) => ({ i: c.id, p: c.params, c: c.code }))) : "");
       } catch (e) {

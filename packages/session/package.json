@@ -30,6 +30,7 @@
   "devDependencies": {
     "@jitl/quickjs-asmjs-mjs-release-sync": "0.32.0",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "@types/node": "^24",
     "ajv": "^8.20.0",
     "esbuild": "^0.28.2",
     "quickjs-emscripten-core": "0.32.0",

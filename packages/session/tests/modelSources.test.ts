@@ -1,3 +1,4 @@
+/// <reference types="node" />
 // Sources a real model wrote for the chat demo, kept as fixtures: each must end `ready`
 // with a valid frame however it arrives (streamed in chunks of several sizes, or whole).
 // MODEL_SOURCES_REPORT=1 prints the matrix; MODEL_SOURCES_ONLY=<substring> runs some.

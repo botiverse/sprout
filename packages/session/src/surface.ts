@@ -373,9 +373,29 @@ export class SurfaceImpl implements Surface {
     const message = firstLine(e);
     const interrupted = (e as { interrupted?: unknown } | null)?.interrupted === true;
     const code = interrupted ? "INTERRUPTED" : /Waiting for the default export|No root component/.test(message) ? "NO_ROOT_COMPONENT" : /UNSUPPORTED_CAPABILITY: /.test(message) ? "UNSUPPORTED_CAPABILITY" : e instanceof BudgetError ? "LIMIT_EXCEEDED" : "RUNTIME_ERROR";
-    this.report(code, phase, message);
+    this.report(code, phase, message, code === "RUNTIME_ERROR" ? this.sourceLineOf(e) : undefined);
     return interrupted;
   }
+
+  /**
+   * The line of the source at which a guest error was thrown, when it can be known: the
+   * guest's stack names a place in the code (SandboxError.at), the instance runs the
+   * strict program of a source loaded whole (`strict`), and the compiler finds the way
+   * back. The place is the guest's word (a program can throw any stack): the compiler
+   * answers only for a place its code has, with a line the source has.
+   */
+  private sourceLineOf(e: unknown): number | undefined {
+    const at = (e as { at?: { line?: unknown; column?: unknown } } | null)?.at;
+    const strict = this.strict;
+    if (!at || typeof at.line !== "number" || !strict || strict.block !== this.block || !this.compiler.sourcePositionOf) return undefined;
+    try {
+      return this.compiler.sourcePositionOf(strict.source, at.line, typeof at.column === "number" ? at.column : undefined)?.line;
+    } catch {
+      return undefined;
+    }
+  }
+  /** The instance whose program is the strict code of `source`, loaded whole, and nothing since. */
+  private strict: { block: SandboxBlock; source: string } | null = null;
 
   private guest(): SandboxBlock {
     if (this.cur) this.cur.guest = true;
@@ -894,6 +914,8 @@ export class SurfaceImpl implements Surface {
     this.guestUsed = true;
     this.shownLoad = false;
     this.previewRan = true;
+    // What is loaded from here on is the completion's code (statement by statement, or whole).
+    this.strict = null;
     try {
       if (!stream.whole) {
         try {
@@ -1067,6 +1089,7 @@ export class SurfaceImpl implements Surface {
     try {
       this.loadedWhole = null;
       this.noteWholeLoad(code);
+      this.strict = { block, source: this.text };
       block.load(code, false);
       this.loadedWhole = code;
       try {

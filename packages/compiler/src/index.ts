@@ -3,6 +3,6 @@
  * runtime dependencies, no DOM and no Node APIs (it also runs inside QuickJS, see
  * dist/compiler.iife.js).
  */
-export { StreamCompiler, compileStrict, compileTolerant } from "./streamCompiler";
-export type { CellDefinition, CellOptions, CompiledStatement, StreamCompileResult } from "./streamCompiler";
+export { StreamCompiler, compileStrict, compileTolerant, sourcePositionOf } from "./streamCompiler";
+export type { CellDefinition, CellOptions, CompiledStatement, SourcePosition, StreamCompileResult } from "./streamCompiler";
 export { streamDisplayText } from "./streamText";

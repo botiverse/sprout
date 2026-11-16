@@ -670,6 +670,86 @@ a short content refused, no message with the content). demo-server 80.
    not started in this step.
 7. `initState` and `emitAction` have no uncertain state; no `getRequestStatus`.
 
+# Notes for step 7b (step 7 opened in Chromium; two fixes from the architect's review of 51fd54e)
+
+**Where step 7 above says "not run in a browser", this section holds.**
+
+## The loop in Chromium (2026-11-16)
+
+Job: `tools/browser/job-sprout-loop.mjs <repo> <outDir> [scripted|claude-cli] [prompt]
+[--server=<server.mjs>] [--static=<dir>] [--only=h,i,...]`, run only through
+`run-browser-job.sh`. Built beside the served build: `node scripts/build.mjs --outdir
+dist-next` (new option) in `demo-server`, `vite build --outDir dist-next` in `demo`.
+Screenshots and the run logs: `../loop-check-7/`. Last full scripted run: 18 of 18.
+
+| Check | Result (scripted provider unless said) |
+|---|---|
+| (a)-(g), looks | pass. (g) changed: without a token the LIBRARY refuses (`UNSUPPORTED_CAPABILITY` in the block's own status line, no ephemeral note); the page's log no longer has the line |
+| (b) also | every `NO_ROOT_COMPONENT` / `EMPTY_TREE` of the stream is listed "expected: unfinished source", none is shown in the block while it streams; `data-sprout-stale-preview` and `inert: source-replaced` were seen on the way |
+| (h1) `#token=...&transport=poll` | pass: Connected, "polling", generate (64 polls), a click reaches reader B and a streaming page, action -> agent -> reply; no streamed request was made |
+| (h2) a buffering reverse proxy in front | pass: "Connecting..." for 4 s, then Connected and "polling" by itself; the streamed connect was asked once and never answered; the loop completes |
+| (i) Stop | pass: `POST /api/generate/<id>/cancel`; both readers `data-sprout-status="cancelled"`, `inert`, no preview note, "Generation was stopped ..."; a click changes nothing on the server; a later Generate finishes and is writable |
+| (j) `prefers-reduced-motion` | pass: frame callbacks 24 -> 60 in 0.6 s running, 67 -> 67 in 2.5 s reduced; `animation-name: none`, 0 running animations and `transition: none` though the guest wrote both with `!important`; the `animate` element is not in the DOM; `useReducedMotion()` true; a click still draws (the box jumps, no transition); back: +30 callbacks in the first 0.5 s (no replay of the pause), animation, transition and SMIL return |
+| (k) blocked resources | pass: 0 requests for 13 attempts (img `src`, `srcSet`, an SVG data URL, CSS `url()` inline and in `<style>`, `u\72l(`, `\75rl(`, `U\52 L("...")`, `image-set("...")`, `-webkit-image-set`, SVG `image` and `mask`, a video poster, `@import`, `@font-face`), 13 `RESOURCE_BLOCKED`, three alt-text notices, no URL in the block's DOM or computed styles. Control in the same page: the host's own `u\72l(...)`, `image-set("...")` and an `Image` DO reach the counter (3 requests), so Chromium reads the escaped form as `url(` and the counter sees it. Own-origin toggle: one image from this origin, nothing elsewhere |
+| (l) class isolation | pass: guest `className="danger"` is `<prefix>c-danger`, no outline; the guest's own `.danger` rule applies to it and not to the host's `.danger` element; `.muted` / `.banner` of the page do not reach in |
+| (m) 4001 code points into `Input` | pass: kept in the box, `data-sprout-unsent`, `aria-invalid`, the note with the limit, `INVALID_EVENT`; the server's note and reader B unchanged; a checkbox click is still saved; 4000 code points (8000 UTF-16 units) are saved |
+| (n) rewritten `Function.prototype.apply` / `call` ... | pass: the timer's and the handler's `__dispatch` are refused (`EFFECT_SUPPRESSED`, "during __tick" / "during __dispatch"), the timer's shared write is dropped; in the shared block with the real adapter only the honest click is saved (n = 1, one revision); the to-do block and the fixture beside it go on |
+| (p) `SPROUT_ACCESS_TOKEN_FILE` | pass: mode 600, not in the output, the page connects with it, the same after a restart |
+| (o) `claude-cli`, `claude-opus-5-5`, 1 run, 2 real turns | pass: the model's packing list compiled and ran under the hardened guest (ABI 2): 39 nodes, 16 checkboxes, an input, "Suggest what's missing"; the click was queued, the agent's turn ran (`read_state`) and its reply is listed |
+
+## Found in the browser and fixed
+
+- raft-ui `Input`: `aria-invalid` passed to it is overwritten (it derives it from
+  `data-invalid`), so a refused text was not marked invalid (`ff6eda1`).
+- After Stop, a new Generate left the block saying "Generation was stopped" until the
+  new run's first text; the new revision is now made known at once (`c8ab15d`).
+- "What you change here may reset" was shown under a picture that is read-only
+  (the previous version while a new one streams): not shown there (renderer).
+- demo: the frame label said "inert (the finished source is invalid)" for every
+  read-only state; the own-origin image toggle was refused on http loopback by the
+  step 7 resource policy (`httpOrigins` for the page's own origin) (`d3be676`).
+
+## From the architect's review
+
+- **CSS escapes** (`f42845f`): `u\72l(https://...)` passed the resource check (the check
+  replaced escapes by "x") in inline styles, `<style>` and SVG presentation attributes;
+  `image-set("https://...")` passed too (no `url(` at all). Now `validator/src/cssText.ts`
+  decodes escapes as CSS Syntax 3 does and the checks run on the decoded text.
+  **Chosen: the conservative option, not a tokenizer.** Quote-blind and case-blind: a
+  resource function's name (`url`, `image-set`, `image`, `cross-fade`, `element`,
+  `paint`, `src`, `image-rect`, any prefix) anywhere in the decoded text with comments
+  removed refuses the declaration, also inside a string (`content: "url(x)"` was refused
+  before too); a backslash outside a quoted string refuses the declaration; so do an
+  unclosed string / comment and unpaired brackets. A selector may hold escapes but not
+  an open string or bracket. `u/**/rl(` and `url/**/(` are not `url(` to a browser and
+  are refused anyway. In attributes that are prose (`alt`, `title`, `aria-label`, ...)
+  only `url(` counts, as before.
+- **retryState across a source switch** (`270b131`): the request that is out keeps the
+  envelope of its first send; a new source revision withdraws every unconfirmed overlay
+  (`STATE_CONFLICT`, `droppedOperations`), unsent writes are never sent, the request
+  that is out is reconciled only.
+
+## Seen, not changed
+
+- With the real model: the block's shared defaults were never saved, because the
+  surface's state already existed (revision 1, from the to-do list that was there
+  first) and `initState` is create-if-absent. The agent read the OLD keys ("nothing
+  ticked off, an empty note and no summary") and said it could not see the list. A new
+  source on an existing surface id needs either a new generation or a rule for its
+  defaults. DECISION NEEDED.
+- `SproutSurface`: the effect that makes the surface does not list `hasState` /
+  `hasAction` / `hasNavigation`, though the comment says a host that adds or removes an
+  adapter gets a new surface. The demo never does that; not tested either way.
+
+## Still not verified in a browser
+
+- The uncertain state and its "Try again": the demo's adapter never answers
+  `uncertain` (step 7, item 7), so nothing on the page can show it.
+- A streamed generate cut in the middle and continued by polls (the transport switch
+  of ONE turn): node tests only; the job has the whole-page fallback, not this.
+- Outbox pruning, `SPROUT_MAX_RECORDS`: server-side, node tests only.
+- Firefox / WebKit, a phone, a real tunnel.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

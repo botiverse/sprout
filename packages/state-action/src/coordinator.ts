@@ -259,9 +259,22 @@ export function sha256HexSync(text: string): string {
     .join("");
 }
 
-const ISSUED_TOKENS = new WeakSet<UserActivationToken>();
+interface SessionTokenIssuerAuthority {
+  liveBindingSymbol: symbol | null;
+}
+
+type TokenProvenance =
+  | {
+      readonly kind: "standalone";
+    }
+  | {
+      readonly kind: "session";
+      readonly issuer: SessionTokenIssuerAuthority;
+      readonly bindingSymbol: symbol;
+    };
+
+const TOKEN_PROVENANCE = new WeakMap<UserActivationToken, TokenProvenance>();
 const CONSUMED_TOKENS = new WeakSet<UserActivationToken>();
-const TOKEN_BINDING_GENERATION = new WeakMap<UserActivationToken, number>();
 
 function isExactSafeNonNegativeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -335,15 +348,18 @@ function makeDiagnostic(
   };
 }
 
-export function mintUserActivationToken(params: {
-  identity: SurfaceIdentity;
-  sessionInstanceId: string;
-  sourceRevision: number;
-  runtimeEpoch: number;
-  frameRevision: number;
-  allowedAction?: string;
-  nowMs?: number;
-}): UserActivationToken {
+function createUserActivationToken(
+  params: {
+    identity: SurfaceIdentity;
+    sessionInstanceId: string;
+    sourceRevision: number;
+    runtimeEpoch: number;
+    frameRevision: number;
+    allowedAction?: string;
+    nowMs?: number;
+  },
+  provenance: TokenProvenance,
+): UserActivationToken {
   if (
     !params.identity.scopeId ||
     !params.identity.surfaceId ||
@@ -371,11 +387,23 @@ export function mintUserActivationToken(params: {
     allowedAction: params.allowedAction,
     issuedAtMs,
   }) as unknown as UserActivationToken;
-  ISSUED_TOKENS.add(token);
+  TOKEN_PROVENANCE.set(token, provenance);
   return token;
 }
 
-export function verifyUserActivationToken(
+export function mintUserActivationToken(params: {
+  identity: SurfaceIdentity;
+  sessionInstanceId: string;
+  sourceRevision: number;
+  runtimeEpoch: number;
+  frameRevision: number;
+  allowedAction?: string;
+  nowMs?: number;
+}): UserActivationToken {
+  return createUserActivationToken(params, { kind: "standalone" });
+}
+
+function verifyUserActivationTokenWithReceiver(
   token: unknown,
   expected: {
     identity: SurfaceIdentity;
@@ -388,11 +416,16 @@ export function verifyUserActivationToken(
     maxAgeMs?: number;
     consume?: boolean;
   },
+  receiverIssuer?: SessionTokenIssuerAuthority,
 ): { ok: true } | { ok: false; code: "USER_ACTIVATION_REQUIRED" | "STALE_ACTIVATION_TOKEN" | "GENERATION_MISMATCH" | "FORBIDDEN"; message: string } {
-  if (!token || typeof token !== "object" || !ISSUED_TOKENS.has(token as UserActivationToken)) {
+  if (!token || typeof token !== "object") {
     return { ok: false, code: "USER_ACTIVATION_REQUIRED", message: "Action requires an authentic host user gesture" };
   }
   const t = token as UserActivationToken;
+  const provenance = TOKEN_PROVENANCE.get(t);
+  if (!provenance) {
+    return { ok: false, code: "USER_ACTIVATION_REQUIRED", message: "Action requires an authentic host user gesture" };
+  }
   if (CONSUMED_TOKENS.has(t)) {
     return { ok: false, code: "STALE_ACTIVATION_TOKEN", message: "Gesture token has already been consumed and cannot be replayed" };
   }
@@ -401,6 +434,25 @@ export function verifyUserActivationToken(
   }
   if (t.surfaceGeneration !== expected.identity.surfaceGeneration) {
     return { ok: false, code: "GENERATION_MISMATCH", message: "Gesture token belongs to a retired surface generation" };
+  }
+  if (provenance.kind === "session") {
+    if (
+      provenance.issuer.liveBindingSymbol === null ||
+      provenance.issuer.liveBindingSymbol !== provenance.bindingSymbol
+    ) {
+      return {
+        ok: false,
+        code: "STALE_ACTIVATION_TOKEN",
+        message: "Gesture token belongs to a retired or unbound source binding generation",
+      };
+    }
+    if (receiverIssuer !== undefined && provenance.issuer !== receiverIssuer) {
+      return {
+        ok: false,
+        code: "STALE_ACTIVATION_TOKEN",
+        message: "Gesture token belongs to a different coordinator instance",
+      };
+    }
   }
   if (t.sessionInstanceId !== expected.sessionInstanceId) {
     return { ok: false, code: "STALE_ACTIVATION_TOKEN", message: "Gesture token belongs to a different mount/session instance" };
@@ -431,6 +483,23 @@ export function verifyUserActivationToken(
     CONSUMED_TOKENS.add(t);
   }
   return { ok: true };
+}
+
+export function verifyUserActivationToken(
+  token: unknown,
+  expected: {
+    identity: SurfaceIdentity;
+    sessionInstanceId: string;
+    sourceRevision: number;
+    runtimeEpoch: number;
+    frameRevision: number;
+    action?: string;
+    nowMs?: number;
+    maxAgeMs?: number;
+    consume?: boolean;
+  },
+): { ok: true } | { ok: false; code: "USER_ACTIVATION_REQUIRED" | "STALE_ACTIVATION_TOKEN" | "GENERATION_MISMATCH" | "FORBIDDEN"; message: string } {
+  return verifyUserActivationTokenWithReceiver(token, expected, undefined);
 }
 
 /**
@@ -898,7 +967,9 @@ export class ClientStateSession {
   private readonly diagnostics: SurfaceDiagnostic[] = [];
   private readonly coordinatorListeners = new Set<(change: CoordinatorChange) => void>();
   private readonly outboundListeners = new Set<(proposal: ProposeStateInput) => void>();
-  private bindingGeneration = 1;
+  private readonly tokenIssuerAuthority: SessionTokenIssuerAuthority = {
+    liveBindingSymbol: Symbol("sprout-session-binding"),
+  };
 
   constructor(options: ClientStateSessionOptions) {
     this.identity = options.identity ? cloneIdentity(options.identity) : null;
@@ -972,17 +1043,24 @@ export class ClientStateSession {
     if (!this.identity || !this.sessionInstanceId) {
       throw new RangeError("Cannot mint gesture token without valid SurfaceIdentity and sessionInstanceId");
     }
-    const token = mintUserActivationToken({
-      identity: this.identity,
-      sessionInstanceId: this.sessionInstanceId,
-      sourceRevision: this.sourceRevision,
-      runtimeEpoch: this.runtimeEpoch,
-      frameRevision: this.frameRevision,
-      allowedAction: params?.allowedAction,
-      nowMs: params?.nowMs,
-    });
-    TOKEN_BINDING_GENERATION.set(token, this.bindingGeneration);
-    return token;
+    const bindingSymbol =
+      this.tokenIssuerAuthority.liveBindingSymbol ?? Symbol("sprout-session-unbound-dead-token");
+    return createUserActivationToken(
+      {
+        identity: this.identity,
+        sessionInstanceId: this.sessionInstanceId,
+        sourceRevision: this.sourceRevision,
+        runtimeEpoch: this.runtimeEpoch,
+        frameRevision: this.frameRevision,
+        allowedAction: params?.allowedAction,
+        nowMs: params?.nowMs,
+      },
+      {
+        kind: "session",
+        issuer: this.tokenIssuerAuthority,
+        bindingSymbol,
+      },
+    );
   }
 
   nextRequestId(): string {
@@ -1575,14 +1653,18 @@ export class ClientStateSession {
     return req;
   }
 
-  private invalidateMintedTokens(): void {
-    this.bindingGeneration += 1;
+  private invalidateMintedTokens(active = true): void {
+    this.tokenIssuerAuthority.liveBindingSymbol = active ? Symbol("sprout-session-binding") : null;
   }
 
   private handleSourceSwitchIfNeeded(nextSourceRevision: number): void {
     if (!this.hasBoundSource) {
-      if (this.explicitlyUnbound || nextSourceRevision !== this.sourceRevision) {
-        this.invalidateMintedTokens();
+      if (
+        this.explicitlyUnbound ||
+        this.tokenIssuerAuthority.liveBindingSymbol === null ||
+        nextSourceRevision !== this.sourceRevision
+      ) {
+        this.invalidateMintedTokens(true);
       }
       this.explicitlyUnbound = false;
       this.hasBoundSource = true;
@@ -1789,13 +1871,13 @@ export class ClientStateSession {
       (this.inFlight === null || (inFlightHanded && this.inFlightOverlayWithdrawn)) &&
       actionHanded
     ) {
-      this.invalidateMintedTokens();
+      this.invalidateMintedTokens(keepBoundRevision);
       return { withdrawnOperations: [], cancelledActionRequestIds: [] };
     }
 
     const surfaceId = this.identity?.surfaceId ?? "";
     const lifecycleCode: SurfaceDiagnostic["code"] = keepBoundRevision ? "PREVIEW_NOT_FINISHED" : "SOURCE_UNBOUND";
-    this.invalidateMintedTokens();
+    this.invalidateMintedTokens(keepBoundRevision);
 
     const withdrawn: PendingOverlayEntry[] = [];
     const cancelledActionRequestIds: string[] = [];
@@ -2690,32 +2772,20 @@ export class ClientStateSession {
       return { ok: false, diagnostic };
     }
 
-    // Check unforgeable binding generation BEFORE `verifyUserActivationToken` so a token from an
-    // unbound/prior incarnation NEVER passes even when >64 tokens were minted on a colliding numeric tuple!
-    if (params.activationToken && typeof params.activationToken === "object") {
-      const tokGen = TOKEN_BINDING_GENERATION.get(params.activationToken as UserActivationToken);
-      if (tokGen !== undefined && tokGen !== this.bindingGeneration) {
-        const diagnostic = makeDiagnostic(
-          "STALE_ACTIVATION_TOKEN",
-          "action",
-          "UserActivationToken belongs to a retired or prior source binding generation",
-          surfaceId,
-        );
-        this.diagnostics.push(diagnostic);
-        return { ok: false, diagnostic };
-      }
-    }
-
-    const gesture = verifyUserActivationToken(params.activationToken, {
-      identity: this.identity,
-      sessionInstanceId: this.sessionInstanceId,
-      sourceRevision: this.sourceRevision,
-      runtimeEpoch: this.runtimeEpoch,
-      frameRevision: this.frameRevision,
-      action: params.action,
-      nowMs: params.nowMs,
-      consume: params.consumeToken,
-    });
+    const gesture = verifyUserActivationTokenWithReceiver(
+      params.activationToken,
+      {
+        identity: this.identity,
+        sessionInstanceId: this.sessionInstanceId,
+        sourceRevision: this.sourceRevision,
+        runtimeEpoch: this.runtimeEpoch,
+        frameRevision: this.frameRevision,
+        action: params.action,
+        nowMs: params.nowMs,
+        consume: params.consumeToken,
+      },
+      this.tokenIssuerAuthority,
+    );
     if (!gesture.ok) {
       const diagnostic = makeDiagnostic(gesture.code, "action", gesture.message, surfaceId);
       this.diagnostics.push(diagnostic);

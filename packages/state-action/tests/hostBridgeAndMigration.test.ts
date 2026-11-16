@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AuthoritativeStateEngine,
+  ClientStateSession,
   attachDomActivation,
   buildSurfaceAgentContext,
   buildSurfaceAgentContextList,
@@ -10,9 +11,11 @@ import {
   isStateDenialCode,
   migrateLegacyEngineSnapshot,
   migrateLegacyV1SnapshotToV2,
+  mintUserActivationToken,
   resolveAgentSurfaceAccess,
   tryBuildSurfaceAgentContext,
   tryBuildSurfaceAgentContextList,
+  verifyUserActivationToken,
 } from "../src";
 import type {
   BridgeActionEffect,
@@ -3204,5 +3207,188 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     expect(validAttempt.ok).toBe(true);
 
     bridge.dispose();
+  });
+
+  it("R5b: enforces original-issuer binding revocation in exported verifyUserActivationToken and across colliding-ID sessions while preserving standalone minting", () => {
+    const sharedSessionId = "shared-explicit-session-instance-id";
+    const sessionA = new ClientStateSession({
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+    });
+    const sessionB = new ClientStateSession({
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+    });
+
+    // 1. Bind both Session A and Session B at the exact same tuple `{ sourceRevision: 7, runtimeEpoch: 1, frameRevision: 3 }`.
+    sessionA.bindSource({ sourceRevision: 7, runtimeEpoch: 1, frameRevision: 3, finished: true });
+    sessionB.bindSource({ sourceRevision: 7, runtimeEpoch: 1, frameRevision: 3, finished: true });
+
+    const tokenA1 = sessionA.mintActivationToken({ nowMs: 1_000 });
+
+    // Before unbind: exported verifier (consume: false) accepts `tokenA1`, while colliding `sessionB`
+    // rejects it because `tokenA1` belongs to `sessionA`'s issuer authority!
+    const preUnbindVerify = verifyUserActivationToken(tokenA1, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_020,
+      consume: false,
+    });
+    expect(preUnbindVerify).toEqual({ ok: true });
+
+    const crossSessionLiveAttempt = sessionB.prepareAction({
+      action: "reply",
+      payload: { text: "cross-session-live" },
+      activationToken: tokenA1,
+      nowMs: 1_025,
+    });
+    expect(crossSessionLiveAttempt.ok).toBe(false);
+    if (!crossSessionLiveAttempt.ok) {
+      expect(crossSessionLiveAttempt.diagnostic.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    // 2. Unbind Session A and also try minting a token while unbound (`tokenWhileUnbound`).
+    sessionA.unbindSource("retire-binding-a");
+    const tokenWhileUnbound = sessionA.mintActivationToken({ nowMs: 1_030 });
+
+    const whileUnboundVerify = verifyUserActivationToken(tokenA1, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_035,
+      consume: false,
+    });
+    expect(whileUnboundVerify.ok).toBe(false);
+    if (!whileUnboundVerify.ok) {
+      expect(whileUnboundVerify.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    // 3. Rebind Session A at the EXACT same numeric tuple `{ 7, 1, 3 }`, still well within TTL (`nowMs: 1_050`).
+    sessionA.bindSource({ sourceRevision: 7, runtimeEpoch: 1, frameRevision: 3, finished: true });
+
+    // Exported `verifyUserActivationToken(..., { consume: false })` MUST reject `tokenA1` and `tokenWhileUnbound`!
+    const postRebindVerifyNonConsuming = verifyUserActivationToken(tokenA1, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_050,
+      consume: false,
+    });
+    expect(postRebindVerifyNonConsuming.ok).toBe(false);
+    if (!postRebindVerifyNonConsuming.ok) {
+      expect(postRebindVerifyNonConsuming.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    const postRebindVerifyConsuming = verifyUserActivationToken(tokenA1, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_050,
+    });
+    expect(postRebindVerifyConsuming.ok).toBe(false);
+    if (!postRebindVerifyConsuming.ok) {
+      expect(postRebindVerifyConsuming.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    const unboundTokenVerifyAfterRebind = verifyUserActivationToken(tokenWhileUnbound, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_050,
+      consume: false,
+    });
+    expect(unboundTokenVerifyAfterRebind.ok).toBe(false);
+    if (!unboundTokenVerifyAfterRebind.ok) {
+      expect(unboundTokenVerifyAfterRebind.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    // Colliding Session B MUST ALSO reject `tokenA1` even though Session B has the identical `sessionInstanceId` and tuple!
+    const crossSessionRevokedAttempt = sessionB.prepareAction({
+      action: "reply",
+      payload: { text: "cross-session-revoked" },
+      activationToken: tokenA1,
+      nowMs: 1_050,
+    });
+    expect(crossSessionRevokedAttempt.ok).toBe(false);
+    if (!crossSessionRevokedAttempt.ok) {
+      expect(crossSessionRevokedAttempt.diagnostic.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    // 4. Fresh token minted on Session A's new binding succeeds via BOTH exported verifier (`consume: false`) and `sessionA.prepareAction`!
+    const tokenA2 = sessionA.mintActivationToken({ nowMs: 1_060 });
+    const freshVerify = verifyUserActivationToken(tokenA2, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_065,
+      consume: false,
+    });
+    expect(freshVerify).toEqual({ ok: true });
+
+    const validSessionAttempt = sessionA.prepareAction({
+      action: "reply",
+      payload: { text: "fresh-binding-action" },
+      activationToken: tokenA2,
+      nowMs: 1_070,
+    });
+    expect(validSessionAttempt.ok).toBe(true);
+
+    // Once consumed by `prepareAction`, exported verifier also sees consumption!
+    const postConsumeVerify = verifyUserActivationToken(tokenA2, {
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      nowMs: 1_075,
+      consume: false,
+    });
+    expect(postConsumeVerify.ok).toBe(false);
+    if (!postConsumeVerify.ok) {
+      expect(postConsumeVerify.code).toBe("STALE_ACTIVATION_TOKEN");
+    }
+
+    // 5. Explicit standalone `mintUserActivationToken` contract remains supported through both verifier and coordinator!
+    const standaloneToken = mintUserActivationToken({
+      identity: IDENTITY,
+      sessionInstanceId: sharedSessionId,
+      sourceRevision: 7,
+      runtimeEpoch: 1,
+      frameRevision: 3,
+      allowedAction: "reply",
+      nowMs: 1_080,
+    });
+    expect(
+      verifyUserActivationToken(standaloneToken, {
+        identity: IDENTITY,
+        sessionInstanceId: sharedSessionId,
+        sourceRevision: 7,
+        runtimeEpoch: 1,
+        frameRevision: 3,
+        action: "reply",
+        nowMs: 1_085,
+        consume: false,
+      }),
+    ).toEqual({ ok: true });
+    const standaloneCoordinatorAttempt = sessionA.prepareAction({
+      action: "reply",
+      payload: { text: "standalone-supported" },
+      activationToken: standaloneToken,
+      nowMs: 1_090,
+    });
+    expect(standaloneCoordinatorAttempt.ok).toBe(true);
   });
 });

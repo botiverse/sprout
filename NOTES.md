@@ -98,7 +98,7 @@ Brought back from the prototype (bodies changed only for the encoding; each file
 
 | Prototype | Now |
 |---|---|
-| `tests/genuiCells.test.ts`: "every prefix: the tree with cells is the tree without" (22 sources + "the cells do skip work"), "cells under state, handlers, effects and timers" (7) | `packages/runtime/tests/genuiCells.test.ts` |
+| `tests/genuiCells.test.ts`: "every prefix: the tree with cells is the tree without" (21 sources + "the cells do skip work"), "cells under state, handlers, effects and timers" (7) | `packages/runtime/tests/genuiCells.test.ts` |
 | `tests/genuiOpenMode.test.ts` (whole file) | `packages/validator/tests/genuiOpenMode.test.ts` |
 | `tests/genuiStreamCompiler.test.ts`, `describe("shareTree")` | `packages/validator/tests/shareTree.test.ts` (+1 test for kind / id / epoch) |
 
@@ -128,7 +128,7 @@ Results, each as `pnpm exec vitest run <file> --maxWorkers=1` in the package dir
 
 `tsc --noEmit -p tsconfig.json` passes in all four packages; `pnpm -r run build` builds all four.
 
-Checked once by hand, not an automated test: every frame the guest produced while streaming the 12 corpus and adversarial sources with cells and references on passed `genui.tree.v1.schema.json`, and every validated tree passed `$defs/validatedItems` (the runtime package has no JSON Schema validator among its dependencies).
+Checked once by hand, not an automated test: every frame the guest produced while streaming the 13 corpus and adversarial sources with cells and references on passed `genui.tree.v1.schema.json`, and every validated tree passed `$defs/validatedItems` (the runtime package has no JSON Schema validator among its dependencies).
 
 ## Not done in this step
 

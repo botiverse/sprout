@@ -114,6 +114,38 @@ const POLL_TIMEOUT_MS = 45_000;
 const POLL_RETRIES = 4;
 const pauseFor = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * WHY the server does not accept this page, as far as ONE answer says it:
+ *   - "authentication": it does not know who the page is (401: the access token is missing or wrong);
+ *   - "authorization": it knows the page and does not permit it. demo-server has no such
+ *     answer today (it has one token and no permissions), so nothing here produces it: the
+ *     word is part of the contract the pane speaks by, for a server that has;
+ *   - "host-policy": the host's own rule about where a page may call it from (demo-server's
+ *     403 FORBIDDEN_ORIGIN: only this machine's loopback);
+ *   - "unknown": refused, and the answer does not say what kind of refusal it is.
+ */
+export type AccessCause = "authentication" | "authorization" | "host-policy" | "unknown";
+/**
+ * The cause one refusal carries, by its VERIFIED meaning: the status, and for a 403 the
+ * server's own code in its JSON error body. A 403 whose body is not this server's, has no
+ * code, or has a code that is not known to mean one of the causes says only "refused":
+ * unknown. (A 403 is not "no permission" by itself: demo-server's only 403 is its origin rule.)
+ */
+export function accessCauseOf(status: number, code: string | undefined): AccessCause {
+  if (status === 401) return "authentication";
+  if (status === 403 && code === "FORBIDDEN_ORIGIN") return "host-policy";
+  return "unknown";
+}
+
+/** GET /api/health as demo-server answers it: ready (`ok` and its provider), or not ready with its code and reason. */
+function isHealthAnswer(answer: unknown): boolean {
+  if (typeof answer !== "object" || answer === null) return false;
+  const health = answer as { ok?: unknown; provider?: unknown; notReady?: unknown };
+  if (health.ok === true && typeof health.provider === "string") return true;
+  const notReady = health.notReady as { code?: unknown; reason?: unknown } | null | undefined;
+  return health.ok === false && typeof notReady === "object" && notReady !== null && typeof notReady.code === "string" && typeof notReady.reason === "string";
+}
+
 /** A failure the page can show: the server's own message, or that it was not reached. */
 export class ServerError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -203,6 +235,19 @@ export class ServerConnection {
   get logEpoch(): number {
     return this.generation;
   }
+  /** Counts the attempts of `connect` (each socket, each streamed connect, each run of
+   *  long polls is one). */
+  private attempts = 0;
+  /**
+   * The connection attempt that is current: 1, 2, 3... Every event `connect` hands on
+   * comes with the number of the attempt that brought it, so a reader can tell what an
+   * OLD connection said from what the present one says. This is not the log's identity
+   * (`logEpoch`): a server restarted on the same data keeps its log, and is still another
+   * connection, with its own word on whether it is ready (durability.ts).
+   */
+  get connectionGeneration(): number {
+    return this.attempts;
+  }
   private sawLog(logId: string): void {
     if (this.logId !== null && this.logId !== logId) {
       this.generation++;
@@ -230,6 +275,126 @@ export class ServerConnection {
     return { "content-type": "application/json", "x-sprout-token": this.token ?? "" };
   }
 
+  // ---- access ---------------------------------------------------------------------------------
+  private refused = false;
+  /** Why, as the refusal that stands said it (see AccessCause). null: not refused. */
+  private cause: AccessCause | null = null;
+  private readonly accessListeners = new Set<(refused: boolean, cause: AccessCause | null) => void>();
+  /** The event loops of `connect` that stopped because access was refused: how to start each again. */
+  private readonly stalled = new Set<() => void>();
+  /**
+   * The server refuses this page's access token (a 401 or 403 on a request, on the event
+   * stream or on the socket's first frame): for example a server started again with
+   * another token. That is a fact about THIS PAGE'S ACCESS, not about any request made
+   * before: what was sent earlier and not answered is not thereby refused, failed or lost.
+   *
+   * ORDER. The refusal has its own clock (`accessClock`), apart from the log's generation:
+   * a server started again on the same log keeps the logId, so that cannot tell an answer
+   * of the server before from one of the server now. Everything that asks the server
+   * notes the clock when it STARTS (`accessStamp`). The refusal ends only by the server's
+   * word given to something that was started AFTER the refusal was heard, and whose body
+   * was read and is what it should be: a health answer to `probeAccess`, or the `hello`
+   * of a connection attempt. An answer to a request that was started before the refusal
+   * (and arrives after it) still settles THAT request, and says nothing about access now.
+   * Likewise a refusal given to something started before access was last restored is late
+   * and is not taken. No other answer restores access: not a 200 of some request, not a
+   * 200 whose body is not a health answer. The event loop, which stops when access is
+   * refused, is started again when it ends.
+   */
+  get accessRefused(): boolean {
+    return this.refused;
+  }
+  /**
+   * WHY the page is refused: the cause of the refusal that stands now (the last one taken),
+   * read from THAT answer and from nothing before it. It is not a history: a 401 seen once
+   * does not make a later refusal "authentication". null: the page is not refused.
+   */
+  get accessCause(): AccessCause | null {
+    return this.cause;
+  }
+  /** Told each time a refusal is taken whose cause differs from the one that stood, and when access is restored (`cause` null). */
+  onAccess(listener: (refused: boolean, cause: AccessCause | null) => void): () => void {
+    this.accessListeners.add(listener);
+    return () => void this.accessListeners.delete(listener);
+  }
+  /** Counts the words about access that were taken (a refusal, a restoration). */
+  private accessClock = 0;
+  /** The clock when the last refusal / the last restoration was taken. */
+  private refusedAt = 0;
+  private restoredAt = 0;
+  /** To be noted when a request, a probe or a connection attempt STARTS. */
+  private accessStamp(): number {
+    return this.accessClock;
+  }
+  /** The clock when each connection attempt (for polls: its present poll) started. */
+  private readonly attemptStamps = new Map<number, number>();
+  private attempt(): number {
+    const generation = (this.attempts += 1);
+    this.attemptStamps.set(generation, this.accessStamp());
+    this.attemptStamps.delete(generation - 8);
+    return generation;
+  }
+  /**
+   * The server refused something that was started at `stamp`, for `cause`. Late (started
+   * before the last restoration, or before a refusal that was taken since): not taken, and
+   * its cause with it. The cause belongs to the refusal it came with: it is set here and
+   * nowhere else, and it goes when access is restored.
+   */
+  private refuse(stamp: number, cause: AccessCause): number | null {
+    if (stamp < this.restoredAt) return null;
+    // Started before the refusal that stands: an older answer. It cannot change why the page is refused NOW.
+    if (this.refused && stamp < this.refusedAt) return null;
+    // Every refusal is news, also while refused: what was started before it cannot restore access.
+    this.refusedAt = ++this.accessClock;
+    this.setAccess(true, cause);
+    return this.refusedAt;
+  }
+  /**
+   * A refusal is taken when its STATUS arrives (the page is paused from then: a body that
+   * is slow, or never ends, must not let later requests leave), with what the status alone
+   * says: 401 is "authentication", a 403 is "unknown" until its body says more. When the
+   * body has been read, the cause of THAT refusal is made precise here. `refusal`: its
+   * identity (what `refuse` returned). If it no longer stands (access was restored since,
+   * or a later refusal was taken), the body is late and changes nothing.
+   */
+  private refine(refusal: number | null, cause: AccessCause): void {
+    if (refusal === null || !this.refused || this.refusedAt !== refusal) return;
+    this.setAccess(true, cause);
+  }
+  /** The server accepted, with a body that was read and is right, something that was started at `stamp`. Started before the last refusal: not taken. */
+  private restore(stamp: number | undefined): void {
+    if (!this.refused || stamp === undefined || stamp < this.refusedAt) return;
+    this.restoredAt = ++this.accessClock;
+    this.setAccess(false, null);
+  }
+  private setAccess(refused: boolean, cause: AccessCause | null): void {
+    if (this.refused === refused && this.cause === cause) return;
+    this.refused = refused;
+    this.cause = cause;
+    for (const listener of [...this.accessListeners]) listener(refused, cause);
+    if (refused) return;
+    const again = [...this.stalled];
+    this.stalled.clear();
+    for (const start of again) start();
+  }
+  /**
+   * Asks the server whether it accepts this page (GET /api/health). true: it gave a health
+   * answer (ready, or 503 "not ready" with its reason: it accepts the page and takes no
+   * changes) and no refusal was heard since this probe started. Only then is access
+   * restored; an answer that is not a health answer restores nothing.
+   */
+  async probeAccess(): Promise<boolean> {
+    const stamp = this.accessStamp();
+    try {
+      const answer = await this.request<unknown>("GET", "/api/health", undefined, [200, 503]);
+      if (!isHealthAnswer(answer)) return false;
+      this.restore(stamp);
+      return !this.refused;
+    } catch {
+      return false;
+    }
+  }
+
   private async fail(response: Response): Promise<never> {
     const body = (await response.json().catch(() => null)) as ErrorBody | null;
     throw new ServerError(response.status, body?.error?.code ?? "HTTP", body?.error?.message ?? `the server answered ${response.status}`);
@@ -240,6 +405,7 @@ export class ServerConnection {
     // A request belongs to the log it was started under: when that log was replaced while
     // it was out, its result (an answer, a refusal, no answer) is not handed on. See logEpoch.
     const generation = this.generation;
+    const stamp = this.accessStamp();
     const current = () => {
       if (generation !== this.generation) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this request was out; its answer was not used");
     };
@@ -251,9 +417,19 @@ export class ServerConnection {
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
     current();
+    // The server does not accept this page (see accessRefused): taken NOW, by the status,
+    // before the body (see `refine`). That it DOES accept the page is never read from an
+    // answer here: this request may have been started long before a refusal.
+    const refusal = response.status === 401 || response.status === 403 ? this.refuse(stamp, accessCauseOf(response.status, undefined)) : null;
     if (!okStatuses.includes(response.status)) {
       try {
         return await this.fail(response);
+      } catch (error) {
+        // The body is read. An answer of a log that was replaced meanwhile changes NOTHING
+        // (checked before anything is touched); otherwise its code says what kind of refusal
+        // this one was, if it is still the one that stands.
+        if (generation === this.generation && error instanceof ServerError) this.refine(refusal, accessCauseOf(response.status, error.code));
+        throw error;
       } finally {
         current();
       }
@@ -467,7 +643,7 @@ export class ServerConnection {
   }
 
   /** The scope's events (stream or long poll), reconnecting with a growing pause. Returns how to stop. */
-  connect(scopeId: string, viewerId: string, onEvent: (event: ServerEvent) => void, onStatus: (status: ConnectionStatus, detail?: string) => void): () => void {
+  connect(scopeId: string, viewerId: string, onEvent: (event: ServerEvent, generation: number) => void, onStatus: (status: ConnectionStatus, detail?: string) => void): () => void {
     if (!this.token) {
       onStatus("no-token");
       return () => undefined;
@@ -482,12 +658,14 @@ export class ServerConnection {
       last = next;
       onStatus(next, detail);
     };
-    /** One event, whichever transport brought it. */
-    const take = (event: ServerEvent) => {
+    /** One event, whichever transport brought it. `generation`: the attempt that did (see `connectionGeneration`). */
+    const take = (event: ServerEvent, generation: number) => {
       if (trace && event.type === "message-text") trace({ k: "recv", t: performance.timeOrigin + performance.now(), transport: this.mode, messageId: event.messageId, offset: event.offset, chars: event.text.length, at: event.at ?? null });
       // Before anything else of this event: what was held of another log goes (logEpoch).
       if ((event.type === "hello" || event.type === "messages") && event.logId !== undefined) this.sawLog(event.logId);
       if (event.type === "hello") {
+        // The greeting of an attempt that was started after the refusal (an earlier attempt's says nothing about access now).
+        this.restore(this.attemptStamps.get(generation));
         pause = 500;
         status("live");
       } else if (event.type === "snapshot") {
@@ -497,11 +675,15 @@ export class ServerConnection {
         if (!known || known.identity.surfaceGeneration !== event.identity.surfaceGeneration || event.revision > known.revision) this.latest.set(key, event);
         for (const listener of [...(this.pushListeners.get(key) ?? [])]) listener(event);
       }
-      onEvent(event);
+      onEvent(event, generation);
     };
     /** false: asking again cannot help. */
-    const refused = async (response: Response): Promise<boolean> => {
+    const refused = async (response: Response, generation: number): Promise<boolean> => {
+      // As for a request: the refusal is taken by the status, at once; the body makes its cause precise when it has been read.
+      const log = this.generation;
+      const refusal = response.status === 401 || response.status === 403 ? this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), accessCauseOf(response.status, undefined)) : null;
       const body = (await response.json().catch(() => null)) as ErrorBody | null;
+      if (log === this.generation) this.refine(refusal, accessCauseOf(response.status, body?.error?.code));
       status("unreachable", body?.error?.message ?? `the server answered ${response.status}`);
       return response.status !== 401 && response.status !== 403;
     };
@@ -519,6 +701,7 @@ export class ServerConnection {
         } catch {
           return resolve("no-hello");
         }
+        const generation = this.attempt();
         let greeted = false;
         let over = false;
         let idle: ReturnType<typeof setTimeout> | undefined;
@@ -561,7 +744,7 @@ export class ServerConnection {
             this.chooser.greeted();
             cursor = frame.next;
             // A fresh connect or a resync brings the greeting (its `hello` says "live"); a resume brings nothing.
-            for (const event of frame.events) take(event);
+            for (const event of frame.events) take(event, generation);
             pause = 500;
             status("live");
             this.setSocket(socket);
@@ -569,10 +752,12 @@ export class ServerConnection {
             // Again is a no-op: the log's numbers only grow.
             if (cursor !== null && frame.seq <= cursor) return;
             cursor = frame.seq;
-            take(frame.event);
+            take(frame.event, generation);
           } else if (frame.type === "beat") say({ type: "pong" });
           else if (frame.type === "generate" || frame.type === "generate-resync" || frame.type === "generate-error") this.wsStreams.get(frame.id)?.(frame);
           else if (frame.type === "error" && frame.code === "UNAUTHORIZED") {
+            // The socket's own frame for a token that is missing or wrong (the code this branch is for).
+            this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), "authentication");
             status("unreachable", frame.message);
             finish("stop");
           }
@@ -583,6 +768,7 @@ export class ServerConnection {
     const streamOnce = async (): Promise<"again" | "stop" | "poll"> => {
       // A streamed connect has no numbers: what follows it starts as a fresh connect.
       cursor = null;
+      const generation = this.attempt();
       const attempt = new AbortController();
       const abort = () => attempt.abort();
       controller.signal.addEventListener("abort", abort, { once: true });
@@ -595,14 +781,14 @@ export class ServerConnection {
       }, this.helloTimeoutMs);
       try {
         const response = await fetch(this.base + query, { headers: this.headers(), signal: attempt.signal });
-        if (response.status !== 200 || !response.body) return (await refused(response)) ? "again" : "stop";
+        if (response.status !== 200 || !response.body) return (await refused(response, generation)) ? "again" : "stop";
         await readSse(response.body, (message) => {
           const event = JSON.parse(message.data) as ServerEvent;
           if (event.type === "hello") {
             greeted = true;
             this.chooser.greeted();
           }
-          take(event);
+          take(event, generation);
         });
         if (late) return "poll";
         if (!controller.signal.aborted) status("unreachable", "the event stream ended");
@@ -619,10 +805,13 @@ export class ServerConnection {
 
     /** Long polls until one fails. The cursor outlives a failure: the next poll resumes after it. */
     const pollOn = async (): Promise<"again" | "stop"> => {
+      const generation = this.attempt();
       try {
         while (!controller.signal.aborted) {
+          // Each poll is its own question: what it brings is judged by when IT was started.
+          this.attemptStamps.set(generation, this.accessStamp());
           const response: Response = await fetch(`${this.base}${query}&poll=1${cursor === null ? "" : `&after=${cursor}`}`, { headers: this.headers(), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]) });
-          if (response.status !== 200) return (await refused(response)) ? "again" : "stop";
+          if (response.status !== 200) return (await refused(response, generation)) ? "again" : "stop";
           const answer = (await response.json()) as EventsPollResponse;
           if (controller.signal.aborted) return "stop";
           if (answer.resync) {
@@ -630,7 +819,7 @@ export class ServerConnection {
             cursor = null;
             continue;
           }
-          for (const event of answer.events) take(event);
+          for (const event of answer.events) take(event, generation);
           cursor = answer.next;
           pause = 500;
           this.chooser.greeted();
@@ -643,13 +832,21 @@ export class ServerConnection {
       }
     };
 
+    const start = () => void run();
     const run = async () => {
       while (!controller.signal.aborted) {
         // Said once: a page that lost its server stays "unreachable" until it is live again.
         if (last === null) status("connecting");
         const result = this.mode === "ws" ? await wsOnce() : this.mode === "stream" ? await streamOnce() : await pollOn();
-        if (result === "stop") return;
-        const next = this.chooser.failed(result === "again" ? "lost" : "no-hello");
+        if (result === "stop") {
+          if (controller.signal.aborted) return;
+          // Stopped for want of access (not by the caller): started again when access is back (setAccess).
+          if (this.refused) return void this.stalled.add(start);
+          // An attempt was refused and that refusal was NOT taken (it was late: of an attempt
+          // started before access was restored). The page is accepted as far as it knows, so
+          // the loop goes on with a new attempt; it must not end here with nobody to start it.
+        }
+        const next = this.chooser.failed(result === "again" || result === "stop" ? "lost" : "no-hello");
         this.use(this.chooser.current);
         if (!next.pause) continue;
         await pauseFor(pause);
@@ -660,6 +857,7 @@ export class ServerConnection {
     void run();
     return () => {
       this.connecting = false;
+      this.stalled.delete(start);
       controller.abort();
     };
   }

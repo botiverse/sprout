@@ -6,6 +6,27 @@
  * compiler options makes a new one). Source comes in one of two ways: `source`, the
  * whole text at once, or `stream`, a handle the host pushes chunks into.
  *
+ * Source revisions are the HOST's. A whole source comes with `sourceRevision`, a stream
+ * binds one per run (sourceStream.ts): the number goes into the session unchanged, and
+ * the frames, effects and results that come out carry it. Nothing here counts for the
+ * host: a surface mounted on a message that is at revision 7 is at revision 7.
+ *   - same revision, same text (a second viewer, a reconnect, a remount): a replay; the
+ *     session runs no new program;
+ *   - same revision, another text: refused (SOURCE_CONFLICT), the picture stays;
+ *   - a new revision, also with the same bytes: a new program at that revision;
+ *   - an older revision than the surface holds: refused (SOURCE_STALE).
+ * WITHOUT a revision the surface is a PREVIEW of a source that has not been published:
+ * it is drawn and can be tried, and it sends nothing (the session is made without the
+ * state, action and navigation adapters, so a write stays in the block and a reply or a
+ * link is not delivered). When the source gets its revision the surface makes a NEW
+ * session surface for it: the formal program is bound to that revision from its first
+ * frame, no frame of the preview is relabelled, and what a person changed in the
+ * preview is not carried over. `sourceRevision="local"` is the explicit third way: the
+ * surface numbers revisions itself (1, 2, ...) and sends effects under those numbers,
+ * for a host that has no source authority to disagree with.
+ * A session surface belongs to one of these three (authority / local / preview): going
+ * from one to another makes a new one, so the numbers of one never meet the others'.
+ *
  * Synchronous commit. Every session call returns its frame, and the frame is on screen
  * before the call that caused it returns to the browser:
  *   - `source` (and what a stream already holds at mount) is fed from a layout effect:
@@ -35,14 +56,14 @@ import type { ResourcePolicy } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutFrameProps } from "./SproutFrame";
 import { SurfaceContext } from "./context";
-import type { SproutSurfaceContext } from "./context";
+import type { SproutLinkProps, SproutSurfaceContext } from "./context";
 import { defaultEnvironment } from "./environment";
 import type { SproutEnvironment } from "./environment";
 import { REDUCED_MOTION_CSS, renderTree } from "./renderTree";
 import type { Dispatch, NoticeInfo, RenderContext, RendererMap } from "./renderTree";
 import { createTickScheduler } from "./scheduler";
 import type { TickScheduler } from "./scheduler";
-import type { SourceStream } from "./sourceStream";
+import type { SourceBinding, SourceStream } from "./sourceStream";
 
 export type ProposeStateEffect = Extract<Effect, { type: "proposeState" }>;
 export type InitStateEffect = Extract<Effect, { type: "initState" }>;
@@ -107,6 +128,22 @@ export interface SproutHostAdapters {
 
 export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "motion" | "dispatch" | "tick" | "state" | "result" | "deferred";
 
+/** Whose numbers a surface's source revisions are (the header of this file). */
+export type SproutRevisionSpace = "authority" | "local" | "preview";
+
+/**
+ * With every result: the revision of the program the surface holds after it, in the
+ * host's terms. `sourceRevision` is the host's number when the surface is bound to one
+ * ("authority"), and null otherwise: the envelope of a "local" or "preview" frame has a
+ * number too (the surface's own count), which is NOT a revision of the host's and must
+ * not be sent to it as one. Effects carry their own `sourceRevision` (the program that
+ * asked); a "preview" surface emits none.
+ */
+export interface SproutResultInfo {
+  revisionSpace: SproutRevisionSpace;
+  sourceRevision: number | null;
+}
+
 export interface SproutTiming {
   kind: SproutCallKind;
   /** Wall time of the session call (compile, guest, validation), on environment.now(). Not the commit, not the paint. */
@@ -130,9 +167,24 @@ export interface SproutSurfaceProps {
   /** "portable/1" only: the primitives version (default "portable-primitives/1"; this
    *  renderer draws /1 and /2: RENDERER_PRIMITIVES_VERSIONS). Fixed for the surface's life. */
   primitivesVersion?: PrimitivesVersion;
-  /** The whole source, at once. A new string is a new source revision. */
+  /** The whole source, at once. */
   source?: string;
-  /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`. */
+  /**
+   * Which revision `source` is (with `stream`, each run has its own: sourceStream.ts).
+   *  - a number: the host's revision of this source, passed UNCHANGED to the session.
+   *    Keep it with the source: the same number with another text is refused
+   *    (SOURCE_CONFLICT), a new number is a new program even for the same text, the
+   *    same number and text again is a replay;
+   *  - absent: a preview without an authoritative revision. Drawn, can be tried, sends
+   *    nothing (no shared-state proposal, no action, no link), whatever adapters `host`
+   *    has. Give the number when the source is published: the program then runs anew,
+   *    bound to it (what was changed in the preview is not carried over);
+   *  - "local": the surface numbers revisions itself (a new string is the next one) and
+   *    sends effects under those numbers. ONLY for a host without a source authority.
+   */
+  sourceRevision?: number | "local";
+  /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`
+   *  (and over `sourceRevision`: a stream's runs carry their own). */
   stream?: SourceStream;
   host?: SproutHostAdapters;
   /** The confirmed shared state, when the host has it at mount. */
@@ -157,8 +209,9 @@ export interface SproutSurfaceProps {
   /** Every diagnostic of every call (also the renderer's own: a refused event, a blocked link, a render error). */
   onDiagnostics?(diagnostics: readonly Diagnostic[], info: { surfaceId: string; kind: SproutCallKind | "renderer" }): void;
   onTiming?(timing: SproutTiming): void;
-  /** Every session result, after its frame was committed. */
-  onResult?(result: FrameResult, kind: SproutCallKind): void;
+  /** Every session result, after its frame was committed. `info` says which source
+   *  revision the surface's program is of, in the host's terms (SproutResultInfo). */
+  onResult?(result: FrameResult, kind: SproutCallKind, info: SproutResultInfo): void;
   /** The block's timers were paused for being over their time budget, or resumed. */
   onPausedChange?(paused: boolean): void;
   onLog?(level: string, message: string): void;
@@ -224,6 +277,21 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
 const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
+/**
+ * A preview's anchors have no address in the document. These are the attributes taken
+ * off an anchor that has one anyway; what was taken off is kept by the surface in memory
+ * (a Map of its own, keyed by the element) and is never written back.
+ */
+const HELD_ATTRIBUTES = ["href", "xlink:href", "target"] as const;
+type HeldLink = Partial<Record<(typeof HELD_ATTRIBUTES)[number], string>>;
+/** On an anchor whose address is held: for the host's CSS and for a reader of the DOM.
+ *  A fixed value, written by the surface; never an input (and a guest cannot write it:
+ *  renderTree leaves out every `data-sprout-*` attribute of a guest element). */
+const HELD_MARK = "data-sprout-link-held";
+/** What is a link in a document: an anchor (HTML or SVG) and an image map's area. */
+const LINKS = "a, area";
+const spaceOf = (binding: SourceBinding): SproutRevisionSpace => (typeof binding === "number" ? "authority" : binding === "local" ? "local" : "preview");
+
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
 /** What React itself refuses (an attribute it throws on, a component that throws) must
@@ -267,7 +335,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
 }
 
 function SurfaceInner(props: SproutSurfaceProps): ReactNode {
-  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, initialState, scheduling = "immediate", renderNotice } = props;
   const environment = props.environment ?? defaultEnvironment();
   const [view, setView] = useState<View>(EMPTY_VIEW);
   const [paused, setPaused] = useState(false);
@@ -281,7 +349,16 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const committed = useRef<SurfaceFrame | null>(null);
   const viewRef = useRef<View>(EMPTY_VIEW);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  /** The surface's own count, for "local" and "preview" (never used for the host's revisions). */
   const revisionRef = useRef(0);
+  // Whose numbers the source's revisions are: the stream's current run says it, or the prop.
+  // A stream's binding changes outside React (start / reset / publish): `rebind` renders again.
+  const [instance, rebind] = useState(0);
+  const space = spaceOf(stream ? stream.sourceRevision : sourceRevision);
+  const spaceRef = useRef(space);
+  spaceRef.current = space;
+  /** The link gate (declared below), for the effect handler above it. */
+  const openLinkRef = useRef<(url: string, from: "link" | "guest") => void>(() => {});
   /** > 0 while a call runs inside a React lifecycle: its frames are set, not flushed. */
   const inLifecycle = useRef(0);
   // Callbacks and adapters in a ref: the surface outlives any single render.
@@ -318,7 +395,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     const now = latest.current;
     report(result.diagnostics, kind);
     now.onTiming?.({ kind, sessionMs, commitMs: result.changed ? commitMs : 0, changed: result.changed });
-    now.onResult?.(result, kind);
+    const shown = spaceRef.current === "authority" ? (next.frame?.envelope.sourceRevision ?? null) : null;
+    now.onResult?.(result, kind, { revisionSpace: spaceRef.current, sourceRevision: shown });
     for (const effect of result.effects) handleEffect(effect, surface);
     schedulerRef.current?.arm();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- handleEffect is declared below and only reads refs.
@@ -357,7 +435,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       if (host?.emitAction) host.emitAction(effect, reply);
       else reply({ requestId: effect.requestId, status: "unsupported" });
     } else if (effect.type === "navigate") {
-      host?.openLink?.(effect.url, { surfaceId: effect.surfaceId, from: "guest" });
+      // The same gate as a link of the tree (below): one way to the host's openLink.
+      openLinkRef.current(effect.url, "guest");
     }
   };
 
@@ -365,9 +444,12 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const limitsKey = JSON.stringify(props.limits ?? null);
   // Which adapters exist is part of what the surface IS (its capabilities): a host that
   // adds or removes one gets a new surface.
-  const hasState = typeof props.host?.proposeState === "function";
-  const hasAction = typeof props.host?.emitAction === "function";
-  const hasNavigation = typeof props.host?.openLink === "function";
+  // A preview (no source revision) has none, whatever the host gave: nothing leaves it.
+  const sends = space !== "preview";
+  const hasState = sends && typeof props.host?.proposeState === "function";
+  const hasAction = sends && typeof props.host?.emitAction === "function";
+  const hasNavigation = sends && typeof props.host?.openLink === "function";
+  const withheld = !sends && (typeof props.host?.proposeState === "function" || typeof props.host?.emitAction === "function" || typeof props.host?.openLink === "function");
   const incremental = props.compiler?.incremental ?? true;
   const cells = props.compiler?.cells ?? false;
   useLayoutEffect(() => {
@@ -412,6 +494,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       viewRef.current = EMPTY_VIEW;
       committed.current = null;
       setView(EMPTY_VIEW);
+      // Said once per surface: the host's adapters are there and this surface does not use them.
+      if (withheld) report([{ code: "EFFECT_SUPPRESSED", phase: "engine", message: "this surface has no source revision: it is a preview. Shared state, actions and links are not sent until the source is given with its revision (sourceRevision, or a stream run bound to one)", origin: "host" }], "renderer");
     } catch (e) {
       // What the host asked for is known not to exist here (a primitives version): that is
       // said as what it is, and nothing is drawn. Only what is not such a refusal is ENGINE_FAILED.
@@ -432,16 +516,18 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       surface?.dispose();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- limitsKey stands for props.limits; initialState is read once, at creation.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report]);
 
   // ---- source -> the surface --------------------------------------------------------------
   // Declared after the effect above and with its dependencies: it runs again for a new surface.
   useLayoutEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return;
+    // The host's number unchanged; the surface's own count only where there is no authority.
+    const numberOf = (binding: SourceBinding): number => (typeof binding === "number" ? binding : ++revisionRef.current);
     if (!stream) {
       if (source === undefined || source.trim() === "") return;
-      const revision = ++revisionRef.current;
+      const revision = numberOf(sourceRevision);
       inLifecycle.current++;
       try {
         call("source", surface, (s) => s.setSource({ revision, source, finished: true }));
@@ -450,15 +536,36 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
       return;
     }
-    let revision = ++revisionRef.current;
+    // The run this effect reads, by its binding AT THIS MOMENT. A run of another space
+    // than the surface was made for (it began between the render and this effect) is not
+    // fed to it: the surface is made again for it, and that effect reads the handle.
+    let binding: SourceBinding = stream.sourceRevision;
+    if (spaceOf(binding) !== space) {
+      rebind((n) => n + 1);
+      return;
+    }
+    // The handle's run this effect reads. A session call hands results to the host's
+    // callbacks, and a callback may start another run on the handle: every step below
+    // that follows such a call looks again and does nothing more for a run that is gone.
+    // `handleRun`: the handle's run (its local count) that `revision` below stands for.
+    const readAt = stream.revision;
+    let handleRun = readAt;
+    let revision = numberOf(binding);
     // The session knows this revision (something of it was given to it).
     let begun = false;
     // The revision on screen ended as cancelled / error.
     let ended = false;
+    // A run began that this session surface cannot take (see "reset" below): nothing more
+    // is fed from here; the surface that replaces this one reads the handle from its start.
+    let handedOver = false;
     /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
     const abandon = (state: "cancelled" | "error", message: string | undefined) => {
+      const of = handleRun;
+      const mine = revision;
       // A revision of which nothing arrived yet is made known first, so that it can end.
-      if (!begun) call("source", surface, (s) => s.setSource({ revision, source: stream.text, finished: false }));
+      if (!begun) call("source", surface, (s) => s.setSource({ revision: mine, source: stream.text, finished: false }));
+      // That call's callbacks started another run on the handle: this end is not that run's.
+      if (handleRun !== of || stream.revision !== of) return;
       begun = true;
       ended = true;
       call("abandon", surface, (s) => s.abandonSource({ revision, state, ...(message === undefined ? {} : { message }) }));
@@ -473,15 +580,40 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
           call("source", surface, (s) => s.setSource({ revision, source: text, finished: false }));
           begun = true;
         }
-        if (stream.state === "finished") call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
-        else if (stream.state !== "open") abandon(stream.state, stream.message);
+        if (stream.revision === readAt) {
+          if (stream.state === "finished") call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
+          else if (stream.state !== "open") abandon(stream.state, stream.message);
+        }
       } finally {
         inLifecycle.current--;
       }
     }
+    // A callback of the calls above moved the handle on before this effect subscribed: it
+    // was not told. Read the handle again from its start (a new session surface).
+    if (stream.revision !== readAt) {
+      rebind((n) => n + 1);
+      return;
+    }
     return stream.subscribe((event) => {
+      if (handedOver) return;
       if (event.type === "reset") {
-        revision = ++revisionRef.current;
+        // The new run's binding is the event's: fixed when the run started, not read later.
+        const next: SourceBinding = event.sourceRevision;
+        // Another space (a preview that got its revision, an authority's run after a local
+        // one): its numbers are not this session surface's. And the SAME host revision
+        // again after it ended here as cancelled / failed (a reconnect of that revision):
+        // the session keeps an abandoned revision terminal. Both: a new session surface.
+        if (spaceOf(next) !== space || (typeof next === "number" && next === binding && ended)) {
+          handedOver = true;
+          // Outside React (a transport callback): at once, like a frame, so that the new
+          // surface is there for the run's first text.
+          if (inLifecycle.current > 0) rebind((n) => n + 1);
+          else flushSync(() => rebind((n) => n + 1));
+          return;
+        }
+        handleRun = stream.revision;
+        binding = next;
+        revision = numberOf(next);
         begun = false;
         if (ended) {
           // A new run after a stopped or failed one: the block must stop saying
@@ -505,7 +637,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
     });
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effect above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, source, stream, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, source, sourceRevision, stream, call]);
 
   // ---- confirmed state from elsewhere -----------------------------------------------------
   const subscribeState = props.host?.subscribeState;
@@ -520,7 +652,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
 
   // ---- motion: the host's policy, or the platform's preference -------------------------------
   const [systemReduced, setSystemReduced] = useState(() => environment.prefersReducedMotion?.() ?? false);
@@ -548,7 +680,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effects above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
 
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
@@ -572,7 +704,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       stopListening?.();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report]);
 
   // ---- DOM event -> guest handler -> (maybe) a new frame, inside the event's task ------------
   const dispatch = useCallback<Dispatch>((node, name, payload) => {
@@ -596,24 +728,145 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     return result !== null && !result.diagnostics.some((d) => d.code === "INVALID_EVENT" || d.code === "STALE_EVENT") && !(result.inert && result.inertReason === "frame-rejected" && !result.changed);
   }, [call, report]);
 
+  // THE gate to the host's openLink: an <a> of the tree, a catalog component's anchor or
+  // its own call (useSproutSurface().openLink) and the guest's raft.openLink all end
+  // here, and nothing else calls the adapter. A preview (no source revision) opens
+  // nothing by any of them, whatever adapter the host has: the same refusal the session
+  // gives the guest's raft.openLink there (UNSUPPORTED_CAPABILITY, phase "action").
   const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {
     if (viewRef.current.inert) return;
-    if (isSafeUrl(url) && !latest.current.host?.openLink) report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface has no host adapter for navigation", origin: "host" }], "renderer");
-    else if (isSafeUrl(url)) latest.current.host?.openLink?.(url, { surfaceId: latest.current.surfaceId, from });
-    else report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
+    if (!isSafeUrl(url)) report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
+    else if (spaceRef.current === "preview") report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface is a preview without a source revision (nothing is sent or opened from it)", origin: "host" }], "renderer");
+    else if (!latest.current.host?.openLink) report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface has no host adapter for navigation", origin: "host" }], "renderer");
+    else latest.current.host.openLink(url, { surfaceId: latest.current.surfaceId, from });
   }, [report]);
+  openLinkRef.current = openLink;
 
-  // A link never navigates the page, whatever drew it (a web-open <a>, a catalog
-  // component's anchor): the click is stopped here, before any handler, and the URL goes
-  // to the host. The guest's own click handler on the element still runs.
-  const interceptLink = useCallback((event: SyntheticEvent) => {
+  // ---- links ----------------------------------------------------------------------------
+  // A link never navigates the page, whatever drew it (an <a> / <area> of the tree, a
+  // catalog component's anchor): its activation is stopped at the root, before any
+  // handler, and the URL goes to the gate above. The guest's own click handler on the
+  // element still runs. `click` is also what a keyboard activation and a click with a
+  // modifier key are; `auxclick` is the middle button. `target` has nothing to act on.
+  //
+  // In a PREVIEW no link has an address in the document, so that what the browser does
+  // with a link by itself, past any handler (the context menu's "open in a new tab", a
+  // drag to the tab bar, the status bar), has nothing to follow. Three layers, none of
+  // which trusts the document:
+  //   1. by construction: an anchor of the tree is rendered without href / target
+  //      (renderTree, `linksHeld`), and a catalog component that draws its own anchor
+  //      gets the same from `useSproutSurface().linkProps(href)`;
+  //   2. a backstop for trusted components that write a raw <a href> anyway, at any
+  //      time (their own state update, an effect, lazy content): every commit of the
+  //      surface and a MutationObserver on the root take href / xlink:href / target off
+  //      (`neutralise`), before a task in which a person could act on it;
+  //   3. guards that do not depend on timing: pointerdown, mousedown, contextmenu,
+  //      focus, keydown and dragstart, captured at the root, neutralise the anchor they
+  //      are on first. React hands a portal's events to its React parents, so an anchor
+  //      a component portals out of the root's DOM is guarded here too (and click /
+  //      auxclick are stopped for it like for any other).
+  // What is taken off, and what an anchor of layer 1 stands for, is kept in `heldLinks`:
+  // this surface's memory, keyed by the element, used ONLY to say what a click did not
+  // open. Nothing is ever written back to an element: when the surface gets its
+  // revision the whole tree is mounted anew (the Boundary's key is the revision space
+  // and the instance), so each anchor is written by React, or by its component, from
+  // the props of the program that runs then. No attribute name or value comes from the
+  // document or from this memory.
+  // A WeakMap: it is only ever asked about one element (the one an event is on) and
+  // never listed, so it holds no anchor alive. A component that replaces its anchor a
+  // thousand times in its own commits leaves nothing behind here. An anchor that leaves
+  // the document is also forgotten at once where that is seen (the observer below), and
+  // the whole table is thrown away when the surface instance is retired.
+  const heldLinks = useRef(new WeakMap<Element, HeldLink>());
+  useLayoutEffect(
+    () => () => {
+      heldLinks.current = new WeakMap();
+    },
+    [space, instance],
+  );
+  const holdLink = useCallback((element: Element | null, href: string | undefined) => {
+    if (element && href !== undefined) heldLinks.current.set(element, { ...heldLinks.current.get(element), href });
+  }, []);
+  /** Take the address and the target off one anchor (a preview). */
+  const neutralise = useCallback((anchor: Element) => {
+    const held = heldLinks.current;
+    for (const name of HELD_ATTRIBUTES) {
+      const value = anchor.getAttribute(name);
+      if (value === null) continue;
+      held.set(anchor, { ...held.get(anchor), [name]: value });
+      anchor.removeAttribute(name);
+    }
+    if (held.has(anchor) && !anchor.hasAttribute(HELD_MARK)) anchor.setAttribute(HELD_MARK, "");
+  }, []);
+  /** The link an event is on, when it is this surface's: inside the root, or in a portal
+   *  of one of its components (the event came here through React). Not an anchor of the
+   *  host's that the surface itself stands in. */
+  const linkOf = (event: SyntheticEvent): Element | null => {
     const target = event.target as Element | null;
-    const anchor = target && typeof target.closest === "function" ? target.closest("a") : null;
-    if (!anchor || !event.currentTarget.contains(anchor)) return;
+    const anchor = target && typeof target.closest === "function" ? target.closest(LINKS) : null;
+    if (!anchor) return null;
+    return event.currentTarget.contains(target) && !event.currentTarget.contains(anchor) ? null : anchor;
+  };
+  const interceptLink = useCallback((event: SyntheticEvent) => {
+    const anchor = linkOf(event);
+    if (!anchor) return;
     event.preventDefault();
-    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? "";
+    if (spaceRef.current === "preview") neutralise(anchor);
+    // In a preview the address is not in the document: it is what the surface holds for this element.
+    const kept = anchor.isConnected ? heldLinks.current.get(anchor) : undefined;
+    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? kept?.href ?? kept?.["xlink:href"] ?? "";
     if (url !== "" && !url.startsWith("#")) openLink(url);
-  }, [openLink]);
+  }, [openLink, neutralise]);
+  /** Layer 3: before the browser can do anything with the link under the pointer or the focus. */
+  const guardLink = useCallback((event: SyntheticEvent) => {
+    if (spaceRef.current !== "preview") return;
+    const anchor = linkOf(event);
+    if (!anchor) return;
+    neutralise(anchor);
+    // Enter on a link and a drag of one are the browser's own ways to open it.
+    if (event.type === "dragstart" || (event.type === "keydown" && (event as unknown as { key?: string }).key === "Enter")) event.preventDefault();
+  }, [neutralise]);
+  // Layer 2, with the surface's own commits (also the way back when it has its revision).
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || space !== "preview") return;
+    // Not a preview: nothing is held and NOTHING IS PUT BACK. The tree was mounted anew
+    // when the surface left the preview (its key, below), so every anchor in the
+    // document is one React wrote from the present props.
+    for (const anchor of root.querySelectorAll(LINKS)) neutralise(anchor);
+  });
+  // Layer 2, between the surface's commits: a component that renders by itself.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || space !== "preview" || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "attributes") {
+          if (record.target instanceof Element && record.target.matches(LINKS)) neutralise(record.target);
+          continue;
+        }
+        // An anchor that left the document is not held any more (its element may come
+        // back by someone else's hand: it is then an anchor without an address, not a held link).
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches(LINKS)) heldLinks.current.delete(node);
+          for (const anchor of node.querySelectorAll(LINKS)) heldLinks.current.delete(anchor);
+        }
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches(LINKS)) neutralise(node);
+          for (const anchor of node.querySelectorAll(LINKS)) neutralise(anchor);
+        }
+      }
+    });
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [...HELD_ATTRIBUTES] });
+    return () => observer.disconnect();
+  }, [space, instance, neutralise]);
+  const linkProps = useCallback((href: string | undefined, target = "_blank"): SproutLinkProps => {
+    if (href === undefined) return { ref: () => {} };
+    if (spaceRef.current === "preview") return { [HELD_MARK]: "", ref: (element) => holdLink(element, href) };
+    return { href, target, rel: "noopener noreferrer", ref: () => {} };
+  }, [holdLink]);
   // Nor does a form submit, whatever drew it.
   const interceptSubmit = useCallback((event: SyntheticEvent) => event.preventDefault(), []);
 
@@ -621,10 +874,10 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, catalog, profile, ...(primitivesVersion === undefined ? {} : { primitivesVersion }), dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, catalog, profile, primitivesVersion, dispatch, onUndrawable, renderNotice, reducedMotion],
+    () => ({ components, catalog, profile, ...(primitivesVersion === undefined ? {} : { primitivesVersion }), linksHeld: space === "preview", holdLink, dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, primitivesVersion, space, holdLink, dispatch, onUndrawable, renderNotice, reducedMotion],
   );
-  const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
+  const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link"), linksHeld: space === "preview", linkProps }), [surfaceId, profile, idPrefix, openLink, space, linkProps]);
 
   const onTreeError = useCallback((message: string) => {
     const problem: Diagnostic = { code: "RUNTIME_ERROR", phase: "render", message: `the renderer could not draw the tree: ${message}`, origin: "host" };
@@ -679,6 +932,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-surface": surfaceId,
         "data-sprout-status": view.status,
         "data-sprout-profile": profile,
+        // Whose numbers the frame's source revision is (a preview's and a local one's are the surface's own).
+        "data-sprout-revision-space": space,
         "data-sprout-primitives": profile === "portable/1" ? (primitivesVersion ?? PRIMITIVES_VERSION) : undefined,
         "data-sprout-inert": view.inert ? (view.inertReason ?? "") : undefined,
         // An old preview: the newest text drew nothing (ruling 7). Not the current frame.
@@ -703,10 +958,17 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         style={{ minWidth: 0, containerType: "inline-size", ...(view.inert ? { opacity: 0.6 } : null) }}
         onClickCapture={interceptLink}
         onAuxClickCapture={interceptLink}
+        onPointerDownCapture={guardLink}
+        onMouseDownCapture={guardLink}
+        onContextMenuCapture={guardLink}
+        onFocusCapture={guardLink}
+        onKeyDownCapture={guardLink}
+        onDragStartCapture={guardLink}
         onSubmitCapture={interceptSubmit}
       >
         <SurfaceContext.Provider value={surfaceContext}>
-          <Boundary resetKey={tree} onError={onTreeError} fallback={null}>
+          {/* The key: leaving or entering a preview mounts the tree anew (see "links" above). */}
+          <Boundary key={`${space}:${instance}`} resetKey={tree} onError={onTreeError} fallback={null}>
             {elements}
           </Boundary>
         </SurfaceContext.Provider>

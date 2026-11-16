@@ -6,6 +6,7 @@
  * ProposeStateOutcome, EmitActionInput, EmitActionOutcome, SurfaceIdentity); this file
  * adds the envelopes around them and the events of the server's SSE stream.
  */
+import type { PrimitivesVersion } from "@genui/protocol";
 import type { EmitActionInput, EmitActionOutcome, JsonObject, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity } from "@sprout-ui/state-action";
 
 export const MAX_ID_CHARS = 200;
@@ -177,6 +178,16 @@ export type ServerEvent =
   | { type: "turn-text"; scopeId: string; turnId: string; text: string }
   | { type: "turn-tool"; scopeId: string; turnId: string; line: string }
   | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string }
+  /**
+   * The server HALTED: a commit was renamed into place and could not be made durable
+   * (app.ts, persist). Sent once to every scope that is being read when it happens, and
+   * at the end of what a connect is owed for as long as it lasts. From here until the
+   * server is started again no write is taken (503 NOT_READY) and no turn runs; a message
+   * that was `running` gets no further event. What the reader holds is NOT thereby wrong
+   * (it is what the file under its name holds), but the last change it saw, or sent, is
+   * unconfirmed: after the restart the log is read again and is what it is.
+   */
+  | { type: "halted"; scopeId: string; code: "DURABILITY_UNCONFIRMED"; message: string }
   /** The channel's whole message log, oldest first. Sent on connect BEFORE `hello`, and
    *  only when the channel has messages: a `hello` without it means "no messages". */
   | { type: "messages"; scopeId: string; messages: ChatMessage[]; logId?: string }
@@ -198,7 +209,16 @@ export type GenerateEvent =
   | { type: "text"; seq: number; offset: number; text: string }
   | { type: "tool"; line: string }
   | { type: "done"; length: number }
-  | { type: "error"; message: string }
+  /**
+   * The turn failed. `code`, when there, says that the SERVER halted under the stream (a
+   * commit was renamed into place and could not be made durable; app.ts, persist), and
+   * that this is not an ordinary failure of the answer:
+   *   "RESULT_UNCONFIRMED": this answer's own end was written and is not confirmed kept;
+   *   "NOT_READY": another commit went unconfirmed; this answer was stopped, its end not saved.
+   * Either way nothing can be sent until the server is started again (every write: 503
+   * NOT_READY), and what the channel holds then is what the file held: read the log again.
+   */
+  | { type: "error"; message: string; code?: "RESULT_UNCONFIRMED" | "NOT_READY" }
   /** The turn was stopped on request (POST /api/generate/<streamId>/cancel) or because
    *  nobody polled its stream any more. Like `error`, it completes nothing. */
   | { type: "cancelled"; reason: "stop" | "abandoned" };
@@ -267,6 +287,8 @@ export interface GenerateResync {
   reason?: "stop" | "abandoned";
   /** error */
   message?: string;
+  /** error: the `error` event's code, when it had one (the server halted under the stream). */
+  code?: "RESULT_UNCONFIRMED" | "NOT_READY";
 }
 
 // ---- the WebSocket transport (GET /api/ws, upgraded) ----------------------------------------
@@ -329,6 +351,15 @@ export function sameIdentity(a: SurfaceIdentity, b: SurfaceIdentity): boolean {
 }
 
 /** An injective text of (scopeId, surfaceId): a JSON array, never a joined string. */
+/**
+ * The version of the portable primitives this host draws every surface with, and the one
+ * its agent is told about: ONE choice for both sides. The page mounts each SproutSurface
+ * with it (demo/src/primitives.ts, which also checks that the renderer draws it) and the
+ * system prompt's guide is generated for it (systemPrompt.ts), so the model is told exactly
+ * what the page will draw. /2 adds `opacity` on a span to /1.
+ */
+export const HOST_PRIMITIVES_VERSION = "portable-primitives/2" as const satisfies PrimitivesVersion;
+
 export function surfaceKey(scopeId: string, surfaceId: string): string {
   return JSON.stringify([scopeId, surfaceId]);
 }

@@ -10,7 +10,7 @@ import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import { readSse } from "../src/sse";
 import type { EventsPollResponse, GenerateEvent, GeneratePollResponse } from "../src/wire";
-import { GESTURE, act, cleanDirs, ident, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, GESTURE, act, cleanDirs, ident, set, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 afterEach(async () => {
@@ -28,7 +28,7 @@ const until = async (test: () => boolean, what: string) => {
 };
 
 async function start(options: Partial<ServerOptions> = {}) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 16 }), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 16 }), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

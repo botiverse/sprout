@@ -1,39 +1,50 @@
 /**
- * One pane's host adapter: between a SproutSurface (the session's effects and receipts)
- * and demo-server, through @sprout-ui/state-action's ClientStateSession.
+ * One pane's state bridge: the library's shared bridge (@sprout-ui/state-action,
+ * createSurfaceHostBridge) between a SproutSurface and demo-server, over this page's
+ * connection. This file is the TRANSPORT and the wiring, and nothing else.
  *
- * What the coordinator does here: the full identity on every request and every answer,
- * one write in flight, answers and pushes applied only forward by revision, gesture
- * tokens bound to this mount and the committed frame, the action request.
- * What this file adds (each is listed for the package's author in NOTES.md):
- *   - a push of revision 0 is never given to the coordinator (it would end the in-flight
- *     write and suppress the create-if-absent initialisation);
- *   - the echo of this pane's own write (a push that arrives before the answer) is
- *     skipped: the coordinator would take it for someone else's write;
- *   - an action is not prepared while a write is unanswered (prepareAction would send
- *     that write a second time as saveOperations): the gesture is verified at once, the
- *     action waits for the write's answer and goes out on the revision it confirmed, or
- *     is not sent when the write was not accepted;
- *   - the session's proposeState effect may carry several one-key operations under one
- *     id, which must be ONE compare-and-set batch; the coordinator takes one key per call
- *     and has no batch entry, so such an effect is refused whole (UNSUPPORTED_CAPABILITY,
- *     nothing saved) rather than split into a chain that could half-apply;
- *   - a request that could not be answered (network) is repeated with the same id and
- *     body until it is; nothing else is sent meanwhile and the page says so;
- *   - a pane belongs to the server log it was made under (ServerConnection.logEpoch). Once
- *     that log was replaced by another one, the pane takes no push and no answer and sends
- *     nothing more: its surface id may exist again in the new log and is not this surface.
- * Nothing here re-sends a write after a conflict or a newer snapshot.
+ * What the shared bridge owns (and this file therefore does not have): the coordinator,
+ * the queue of writes and the one that is in flight, an action that waits for a write,
+ * one dispatch's writes and its action as ONE atomic save-and-submit, the gesture token
+ * and its verification, the binding to the host's source revision (taken from committed
+ * frames in the host's numbers; a preview or a local surface is unbound, and unbinding
+ * withdraws what was never handed to the transport), "no answer" as an UNCERTAIN request
+ * that is retried only on request and only as the same envelope, and the receipts the
+ * surface is given.
+ *
+ * What is here:
+ *   - `sendStateProposal`: POST /api/state/propose { viewerId, input } -> the outcome;
+ *   - `sendAction`: POST /api/action { viewerId, input, gesture } -> the outcome (with
+ *     `input.saveOperations` when the bridge merged a dispatch's writes into it: the server
+ *     commits both or neither);
+ *   - `subscribeStatePush`: the connection's snapshots of this surface;
+ *   - the rules of THIS page's transport. An ANSWER TO A REQUEST is only: the engine's
+ *     outcome, which the bridge checks to be one of that route's for that request's id and
+ *     this surface (`outcomeIn` below), or the server's refusal of that request's body
+ *     (`refusesBody` below). Everything else says nothing about the request and is thrown,
+ *     which the bridge turns into an uncertain request that keeps its id: no answer, a 5xx
+ *     (also 503 RESULT_UNCONFIRMED and NOT_READY of a halted server), a 401/403 (the server
+ *     does not accept THIS PAGE now: the request may well have been committed before, its
+ *     answer lost), a 404/409/429 without an outcome, an error that is not this server's
+ *     JSON, an outcome of another id. While the server refuses the page's access
+ *     (ServerConnection.accessRefused) nothing is sent from the pane: the bridge is
+ *     suspended (its suspendExternalCapabilities / resumeExternalCapabilities), and the
+ *     transport itself sends nothing either;
+ *   - a pane belongs to the server log it was made under (ServerConnection.logEpoch) and,
+ *     once that log was replaced, neither sends nor hands on an answer or a snapshot, and
+ *     is disposed;
+ *   - how often an unanswered request may be asked again (`PAGE_RETRY_BUDGET`);
+ *   - the simulated latency (tests, the old page): a wait INSIDE the transport, before the
+ *     request. For the bridge the write is out from the moment it calls the transport.
  */
-import type { JsonValue as ProtocolJson } from "@genui/protocol";
-import type { SproutCallKind, SproutHostAdapters } from "@genui/renderer-react";
-import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
-import { ClientStateSession, verifyUserActivationToken } from "@sprout-ui/state-action";
-import type { EmitActionInput, EmitActionOutcome, JsonObject, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity, UserActivationToken } from "@sprout-ui/state-action";
-import type { ActionResponse, ProposeResponse, StatePush } from "../../demo-server/src/wire";
+import type { SproutCallKind, SproutHostAdapters, SproutResultInfo } from "@genui/renderer-react";
+import type { FrameResult } from "@genui/session";
+import { attachDomActivation, createSurfaceHostBridge } from "@sprout-ui/state-action";
+import type { BridgeFrameResultLike, BridgeInteractionOutcomeEvent, BridgeResultReceipt, EmitActionOutcome, ProposeStateOutcome, SurfaceHostBridge, SurfaceHostTransport, SurfaceIdentity, UncertainRetryResult } from "@sprout-ui/state-action";
 import { sameIdentity } from "../../demo-server/src/wire";
+import { accessWords } from "./access";
 import { ServerError } from "./serverClient";
-import type { ServerConnection } from "./serverClient";
+import type { AccessCause, ServerConnection } from "./serverClient";
 
 export interface StateLogEntry {
   at: number;
@@ -43,290 +54,259 @@ export interface StateLogEntry {
 
 export interface PaneHost {
   adapters: Pick<SproutHostAdapters, "proposeState" | "subscribeState" | "emitAction">;
-  /** Give it every session result of the pane's surface (SproutSurface onResult). */
-  onResult(result: FrameResult, kind: SproutCallKind): void;
-  /** The element the surface is drawn in: real input events inside it are the gestures. */
+  /** Give it every session result of the pane's surface, with the surface's third argument
+   *  (whose numbers the source revision is): the bridge binds to the host's revision from
+   *  committed authoritative frames and unbinds on a preview or a local surface. */
+  onResult(result: FrameResult, kind: SproutCallKind, info: SproutResultInfo): void;
+  /** The element the surface is drawn in: trusted input events inside it are the gestures. */
   attach(element: HTMLElement | null): void;
+  /**
+   * Ask again for an action whose answer never came: the SAME request (id, body, gesture).
+   * Not asked, by the bridge's code: "FORBIDDEN" (the server does not accept this page),
+   * "RETRY_BUDGET_EXHAUSTED" (the bounds for asking by itself are used up),
+   * "STALE_RECEIPT" (the bridge holds no such request as unanswered).
+   * `byPerson`: the person asked; the bounds are opened again for this request first.
+   */
+  retryAction(requestId?: string, onResult?: (receipt: BridgeResultReceipt) => void, options?: { byPerson?: boolean }): UncertainRetryResult;
+  /**
+   * The person asks again: opens the bounds again for whatever of this pane is without an
+   * answer (a change, a request to the agent), each still the request it was. Call it
+   * before the surface's own retry of a change. Not ok: the bridge is suspended, and for
+   * what cause (the library's, frozen on its answer to this call).
+   */
+  rearm(): { ok: true } | { ok: false; cause: AccessCause | null };
+  /**
+   * Why the BRIDGE is suspended at this moment (its own `suspensionCause`; null: it is
+   * not). For a decision the bridge reports without its cause (a change's retry that it
+   * declines says only FORBIDDEN on the receipt): read it inside that same call, where it
+   * is the cause of that decision.
+   */
+  suspensionCause(): AccessCause | null;
+  /**
+   * Whether this pane ever put that change ("write", its operation id) or that request to the
+   * agent ("action", its request id) ON THE WIRE: the page's own record, made at the one
+   * place a request is made. false: whatever was said of it, the server never saw it.
+   * A change that was saved WITH a request to the agent travels inside that request under
+   * an id the bridge makes for the save, and is answered under its own: each such change is
+   * recorded under its own id too, when (and only when) that request is really made. Which
+   * changes those are is said by the bridge with the request (`gesture.coalescedOperationIds`).
+   */
+  wasSent(kind: "write" | "action", id: string): boolean;
+  /** The shared bridge itself (tests; nothing in the page reaches into it). */
+  bridge: SurfaceHostBridge;
   dispose(): void;
+}
+
+/**
+ * The host's own fact about a request, taken when the bridge reports its end: whether it
+ * was put on the wire (wasSent). WHY a request was refused before it left is not the
+ * host's to record any more: the bridge freezes its suspension cause on the event.
+ */
+export interface PaneOutcomeFacts {
+  sent: boolean;
 }
 
 export interface PaneHostOptions {
   connection: ServerConnection;
   identity: SurfaceIdentity;
   viewerId: string;
-  /** ms to wait before a write is sent (makes conflicts reproducible). */
+  /** ms the transport waits before a request is made (makes conflicts reproducible). */
   latency(): number;
   log(entry: StateLogEntry): void;
+  /**
+   * How each write and action of the person ended, as the bridge says it (blockNotice.ts),
+   * with what THIS HOST knows of that request at the moment the bridge says it (`facts`,
+   * frozen then: what changes afterwards does not change them).
+   */
+  onOutcome?(event: BridgeInteractionOutcomeEvent, facts: PaneOutcomeFacts): void;
+  /** A request with no answer after this long is "uncertain". Default 10 s. */
+  uncertainAfterMs?: number;
+  /** How often and for how long an unanswered request may be asked again. Default: PAGE_RETRY_BUDGET. */
+  retryBudget?: { maxAttempts?: number; maxElapsedMs?: number };
 }
 
-type Reply<T> = (receipt: T) => void;
-interface Chain {
-  /** The session's operation id, and the coordinator's ids that stand for it, in order. */
-  effectId: string;
-  ids: string[];
-  reply: Reply<StateReceipt>;
-  /** A newer snapshot took its operations back: whatever answer comes next for it ends it. */
-  broken?: boolean;
-}
-interface WaitingAction {
-  input: Omit<EmitActionInput, "expectedStateRevision">;
-  reply: Reply<ResultReceipt>;
-  discards: number;
-}
+/**
+ * The bounds for asking again BY ITSELF for a request without an answer (the library's
+ * `retryBudget`: attempts, and time since the first "no answer"). The page asks by itself
+ * only once per event: when a server that had stopped is confirmed ready again, or when it
+ * accepts the page again. The library's default window is 30 s, and a server is seldom
+ * back that fast: this page gives itself ten minutes and the library's five attempts.
+ * Beyond them it stops asking by itself and says so; the PERSON can always ask
+ * ("Check again"), which re-opens the bounds for that same request first
+ * (`rearm` / `resetBudget`: the library's way; the id, the body and the revisions stay,
+ * and the server answers from its record of that id, which demo-server keeps for the life
+ * of its log). So the page needs no unlimited budget of its own.
+ */
+export const PAGE_RETRY_BUDGET = { maxAttempts: 5, maxElapsedMs: 10 * 60_000 } as const;
 
-const GESTURE_EVENTS = ["click", "input", "change", "keydown", "pointerup"] as const;
+/**
+ * The server's refusal of THIS request's body. demo-server answers so only after it has
+ * accepted the page's token (server.ts: the token is checked before any /api route), only
+ * in its own JSON error body, and on these two routes only from reading and validating the
+ * body of the request it is answering (readJson, parsePropose / parseAction / parseGesture
+ * / parseViewer in validate.ts): the engine was never asked. The same body is refused the
+ * same way every time. A 400 or 413 without that code (a proxy's, not JSON) proves nothing.
+ */
+const refusesBody = (error: unknown): error is ServerError =>
+  error instanceof ServerError && ((error.status === 400 && error.code === "INVALID_REQUEST") || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE"));
+
+/**
+ * The outcome in a body the server gave for a request (200, or 429 / 507 with an outcome).
+ * WHETHER IT IS ONE is the bridge's check, at its entry: a kind that route returns, every
+ * field that kind requires, the request's own id, this surface's identity, a denial code
+ * from the library's lists. A body that fails it (also: no outcome at all) makes that
+ * attempt unconfirmed at once, under its id, with what waits behind it held. This
+ * transport used to make the same check itself; it would be a copy now, and is gone
+ * (paneAnswers.test.ts holds the cases, through whichever layer decides). What stays here
+ * is what the bridge cannot know: that an HTTP exchange failed around the request.
+ */
+const outcomeIn = <T>(answer: unknown): T => (typeof answer === "object" && answer !== null ? (answer as { outcome?: unknown }).outcome : undefined) as T;
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const asState = (state: JsonObject) => state as unknown as Record<string, ProtocolJson>;
+/** An answer that is never given: of a pane whose log was replaced. */
+const never = <T>() => new Promise<T>(() => undefined);
 
 export function createPaneHost(options: PaneHostOptions): PaneHost {
   const { connection, identity, viewerId } = options;
-  const actorId = `viewer:${viewerId}`;
-  const sessionInstanceId = crypto.randomUUID();
-  const coordinator = new ClientStateSession({ identity, sessionInstanceId });
-  const where = { surfaceId: identity.surfaceId, surfaceGeneration: identity.surfaceGeneration };
-  const log = (what: string) => options.log({ at: Date.now(), client: viewerId, what });
-
-  /** The log this pane was made under. A fake connection of a test has none: never replaced. */
+  /** The log this pane was made under. */
   const born = connection.logEpoch;
-  const replaced = () => connection.logEpoch !== born;
   let disposed = false;
-  let listener: Reply<StateReceipt> | null = null;
-  let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
-  /** The frame the coordinator's tokens are bound to, and the newest committed one. */
-  let committed = { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 0 };
-  let bound = committed;
-  let token: UserActivationToken | null = null;
-  let element: HTMLElement | null = null;
-  /** How many times pending writes were taken back (a conflict, a denial, a newer snapshot). */
-  let discards = 0;
-  const sent = new Set<string>();
-  const chains = new Map<string, Chain>();
-  const waiting: WaitingAction[] = [];
-
-  const drain = () => {
-    for (const diagnostic of coordinator.drainDiagnostics()) {
-      if (diagnostic.code === "STATE_CONFLICT") discards++;
-      log(`${diagnostic.code}: ${diagnostic.message}`);
+  let detach: () => void = () => undefined;
+  let bridge: SurfaceHostBridge | null = null;
+  let unwatch: () => void = () => undefined;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    unwatch();
+    detach();
+    bridge?.dispose();
+  };
+  /** The log was replaced: this pane is over (its surface id may exist again in the new log and is not this surface). */
+  const replaced = () => {
+    if (connection.logEpoch === born) return false;
+    queueMicrotask(dispose);
+    return true;
+  };
+  /** What a request's end means: an outcome, the server's refusal of that body, or not known (thrown). */
+  /** What was put on the wire ("w:<operationId>" / "a:<requestId>"), noted just before the request is made. */
+  const wired = new Set<string>();
+  const wire = (ids: readonly string[]) => {
+    for (const id of ids) wired.add(id);
+    for (const id of wired) {
+      if (wired.size <= 512) break;
+      wired.delete(id);
     }
   };
-  const bind = () => {
-    bound = committed;
-    coordinator.advanceFrame(bound);
-  };
-
-  // ---- gestures ---------------------------------------------------------------------------
-  // A token exists only from a trusted input event inside this pane's element until the
-  // end of that event's task, for this mount, this identity and the frame committed then.
-  const onGesture = (event: Event) => {
-    if (!event.isTrusted) return;
-    token = coordinator.mintActivationToken();
-    setTimeout(() => (token = null), 0);
-  };
-
-  // ---- writes -----------------------------------------------------------------------------
-  /** One request until it is answered: the same id and body again after a failure. */
-  async function untilAnswered<T>(what: string, run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T | null> {
-    for (let attempt = 1; !disposed && !replaced(); attempt++) {
-      try {
-        const answer = await run();
-        // Of the log that is gone (the connection refuses such an answer itself; this is the same rule, held here too).
-        return replaced() ? null : answer;
-      } catch (error) {
-        if (replaced()) return null;
-        // A 4xx is the server's answer to this body: repeating it cannot change it.
-        if (error instanceof ServerError && error.status >= 400 && error.status < 500) return refused(error);
-        log(`UNCONFIRMED ${what}: ${error instanceof Error ? error.message : "no answer"}. Its result is not known; the same request is repeated (attempt ${attempt + 1}) and nothing else is sent until it is answered.`);
-        await sleep(Math.min(500 * 2 ** (attempt - 1), 8000));
-      }
-    }
-    return null;
-  }
-
-  function pump(): void {
-    const proposal = coordinator.currentOutboundProposal();
-    if (!proposal || sent.has(proposal.operationId) || disposed || replaced()) return;
-    sent.add(proposal.operationId);
-    void transmit(proposal);
-  }
-
-  async function transmit(input: ProposeStateInput): Promise<void> {
+  async function asked<T>(ids: () => readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
+    if (disposed || replaced()) return never();
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
-    const outcome = await untilAnswered<ProposeStateOutcome>(
-      `write ${input.operationId}`,
-      // 507: the server's record quota, with a denied outcome in the body.
-      async () => (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507])).outcome,
-      (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
-    );
-    if (outcome && !disposed) onOutcome(outcome);
-  }
-
-  function onOutcome(outcome: ProposeStateOutcome): void {
-    const before = discards;
-    if (outcome.kind !== "accepted") discards++;
-    coordinator.applyServerOutcome(outcome);
-    drain();
-    log(outcome.kind === "denied" ? `denied ${outcome.operationId}: ${outcome.code}` : `${outcome.kind} ${outcome.operationId} -> revision ${outcome.revision}`);
-    const chain = chains.get(outcome.operationId);
-    if (!chain) {
-      // The create-if-absent initialisation: the session takes its answer as a snapshot.
-      if (initReply?.id === outcome.operationId) {
-        if (outcome.kind !== "denied") initReply.reply({ type: "snapshot", ...where, operationId: outcome.operationId, revision: outcome.revision, state: asState(outcome.state) });
-        initReply = null;
-      }
-    } else if (outcome.kind === "accepted" && discards === before && !chain.broken) {
-      if (outcome.operationId === chain.ids[chain.ids.length - 1]) {
-        for (const id of chain.ids) chains.delete(id);
-        chain.reply({ type: "accepted", ...where, operationId: chain.effectId, revision: outcome.revision, state: asState(outcome.state) });
-      }
-    } else {
-      for (const id of chain.ids) chains.delete(id);
-      if (outcome.kind === "denied") chain.reply({ type: "denied", ...where, operationId: chain.effectId, code: outcome.code });
-      else chain.reply({ type: outcome.kind === "accepted" ? "accepted" : "conflict", ...where, operationId: chain.effectId, revision: outcome.revision, state: asState(outcome.state) });
-    }
-    pump();
-    flushActions();
-  }
-
-  function onPush(push: StatePush): void {
-    if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
-    // This pane's own write: its answer comes (or came) on the request itself.
-    if (push.origin && push.origin.actorId === actorId && sent.has(push.origin.operationId)) return;
-    // Revision 0 says "nothing saved yet": it confirms nothing and must not end a write that is out.
-    if (push.revision === 0 || push.revision <= coordinator.currentStateRevision) return;
-    coordinator.applyAuthoritativePush(push.revision, push.state, push.identity);
-    drain();
-    for (const chain of chains.values()) chain.broken = true;
-    log(`snapshot revision ${push.revision}${push.origin ? ` (written by ${push.origin.actorId})` : ""}`);
-    listener?.({ type: "snapshot", ...where, revision: push.revision, state: asState(push.state) });
-    flushActions();
-  }
-
-  // ---- actions ------------------------------------------------------------------------------
-  function flushActions(): void {
-    if (coordinator.pendingCount > 0) return;
-    for (const action of waiting.splice(0)) {
-      if (action.discards !== discards) action.reply({ requestId: action.input.requestId, ...where, status: "not sent: the change it was made with was not saved" });
-      else void sendAction({ ...action.input, expectedStateRevision: coordinator.currentStateRevision }, action.reply);
+    if (disposed || replaced()) return never();
+    // The server does not accept this page: nothing is sent. (The bridge is suspended for as
+    // long, below, and hands nothing over; this is the same rule at the last step before the
+    // wire.) Whether the page is accepted again is asked by the page, not from here.
+    // (The bridge, suspended, hands nothing over; this is the same rule at the last step before the wire.)
+    if (connection.accessRefused) throw new ServerError(0, "ACCESS_REFUSED", `not sent: ${accessWords(connection.accessCause).action}`);
+    // Here, and only here, the request is really made: what it carries is on the wire from now.
+    wire(ids());
+    try {
+      const outcome = await run();
+      return replaced() ? never() : outcome;
+    } catch (error) {
+      if (replaced()) return never();
+      // The server read this body and refused it: repeating it cannot change that.
+      if (refusesBody(error)) return refused(error);
+      // Anything else (no answer, a 5xx, a refusal of the page's access, an answer that is not
+      // about this request): whether it was applied is not known. The bridge keeps the request,
+      // under its id, as uncertain.
+      throw error;
     }
   }
 
-  async function sendAction(input: EmitActionInput, reply: Reply<ResultReceipt>): Promise<void> {
-    const gesture = { sessionInstanceId, runtimeEpoch: bound.runtimeEpoch, frameRevision: bound.frameRevision };
-    const outcome = await untilAnswered<EmitActionOutcome>(
-      `action ${input.requestId}`,
-      // 429: over the quota, with a denied outcome in the body.
-      async () => (await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture }, [200, 429, 507])).outcome,
-      (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
-    );
-    if (!outcome || disposed) return;
-    if (outcome.kind === "receipt") {
-      // Accepted and saved, waiting for the agent. Not "the agent has read it": that is the turn that follows.
-      log(`action ${input.action} ${outcome.actionId}: ${outcome.status === "queued" ? "accepted and queued for the agent" : "already accepted (same request)"}, on state revision ${outcome.committedStateRevision}`);
-      reply({ requestId: input.requestId, ...where, status: outcome.status === "queued" ? "queued for the agent" : "duplicate (already queued)", committedStateRevision: outcome.committedStateRevision, state: asState(outcome.state) });
-    } else if (outcome.kind === "conflict") {
-      log(`action ${input.action} NOT sent to the agent: the state is at revision ${outcome.currentStateRevision}, the action stood on ${input.expectedStateRevision}`);
-      if (outcome.currentStateRevision > coordinator.currentStateRevision) {
-        coordinator.applyAuthoritativePush(outcome.currentStateRevision, outcome.state, identity);
-        drain();
-      }
-      reply({ requestId: input.requestId, ...where, status: "conflict: the state changed first; not sent", committedStateRevision: outcome.currentStateRevision, state: asState(outcome.state) });
-    } else {
-      log(`action ${input.action} denied: ${outcome.code}: ${outcome.message}`);
-      reply({ requestId: input.requestId, ...where, status: `denied: ${outcome.code}` });
-    }
-  }
+  const transport: SurfaceHostTransport = {
+    sendStateProposal: (input) =>
+      asked<ProposeStateOutcome>(
+        () => [`w:${input.operationId}`],
+        // 507: the server's record quota, with a denied outcome in the body.
+        async () => outcomeIn<ProposeStateOutcome>(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507])),
+        (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
+      ),
+    sendAction: (input, gesture) =>
+      asked<EmitActionOutcome>(
+        // Changes saved with the action travel in it: the bridge's id for the save, and each change's own id, which the bridge names (`coalescedOperationIds`).
+        () => [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`, ...(gesture.coalescedOperationIds ?? []).map((id) => `w:${id}`)] : [])],
+        // 429: over the quota, with a denied outcome in the body.
+        async () => outcomeIn<EmitActionOutcome>(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507])),
+        (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
+      ),
+    // demo-server commits an action's saveOperations with the action, or neither.
+    atomicSaveWithAction: true,
+    subscribeStatePush: (listener) =>
+      connection.onPush(identity.scopeId, identity.surfaceId, (push) => {
+        if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
+        listener({ identity: push.identity, revision: push.revision, state: push.state, origin: push.origin ?? null });
+      }),
+  };
 
-  const unsubscribePush = connection.onPush(identity.scopeId, identity.surfaceId, onPush);
+  const made = createSurfaceHostBridge({
+    identity,
+    actorId: `viewer:${viewerId}`,
+    sessionInstanceId: crypto.randomUUID(),
+    transport,
+    uncertainAfterMs: options.uncertainAfterMs ?? 10_000,
+    // demo-server's request validators take exactly the fields of its wire and refuse any
+    // other (validate.ts, parsePropose / parseAction): the envelopes go out without the
+    // library's optional `clientSessionId`, as its option for such a wire provides.
+    sessionOptions: { includeClientSessionId: false, retryBudget: { ...PAGE_RETRY_BUDGET, ...options.retryBudget } },
+    onLog: (entry) => options.log({ at: entry.at, client: viewerId, what: entry.message }),
+    ...(options.onOutcome ? { onInteractionOutcome: (event: BridgeInteractionOutcomeEvent) => {
+      const key = event.kind === "write" ? `w:${event.operationId}` : `a:${event.requestId}`;
+      // Taken now, while the bridge says it.
+      options.onOutcome!(event, { sent: wired.has(key) });
+    } } : {}),
+  });
+  bridge = made;
+  // The server does not accept this page (ServerConnection.accessRefused): the bridge's own
+  // state for that. While suspended it hands nothing to the transport and asks again for
+  // nothing; what is out and unanswered keeps its id and stays unanswered; a new change or
+  // request is refused at once, locally, with the code FORBIDDEN (the block says it as "not
+  // sent: no access", never as the server's refusal of it). Resumed when access is back.
+  // The cause of the refusal that stands goes to the bridge with the suspension (its
+  // `SuspensionCause`, the same four words as the connection's AccessCause): the bridge
+  // freezes it on every refusal it makes itself while suspended, and the block words that
+  // refusal by the event's cause. The connection tells a cause again when the SAME refusal
+  // is made precise by its body ("unknown" -> "host-policy"), or a newer refusal has
+  // another: the bridge is then suspended again with that cause, which replaces the one it
+  // held (what it refused before keeps the cause frozen on its own event).
+  const access = (refused: boolean, cause: AccessCause | null) => (refused ? made.suspendExternalCapabilities({ cause: cause ?? "unknown", reason: `the server does not accept this page (${cause ?? "unknown"})` }) : made.resumeExternalCapabilities());
+  if (connection.accessRefused) access(true, connection.accessCause);
+  unwatch = connection.onAccess((refused, cause) => {
+    if (!disposed && !replaced()) access(refused, cause);
+  });
+
 
   return {
-    adapters: {
-      proposeState(effect, reply) {
-        if (effect.type === "initState") {
-          // Exactly one create-if-absent per finished source, with its own operation id.
-          const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
-          drain();
-          if (!proposal) return;
-          initReply = { id: proposal.operationId, reply };
-          pump();
-          return;
-        }
-        // One effect is ONE compare-and-set batch (K5 decision). The coordinator carries one
-        // key per write and has no batch entry, and a second queue beside it is not an
-        // option, so an effect with several keys is refused here, whole and visibly: it is
-        // never sent as a chain whose partial success could be reported as the batch's.
-        // (demo-server itself commits a batch atomically: POST /api/state/propose.)
-        if (effect.operations.length !== 1) {
-          log(`UNSUPPORTED_CAPABILITY: one interaction changed ${effect.operations.length} shared keys (${effect.operations.map((o) => o.key).join(", ")}); this page's coordinator saves one key per write, so nothing was saved. Change one key per handler.`);
-          reply({ type: "denied", ...where, operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
-          return;
-        }
-        const ids = [effect.operationId];
-        const chain: Chain = { effectId: effect.operationId, ids, reply };
-        for (const [index, operation] of effect.operations.entries()) {
-          const proposed = coordinator.proposeSet(operation.key, operation.value, ids[index]);
-          if (!proposed.ok) {
-            drain();
-            for (const id of ids) chains.delete(id);
-            reply({ type: "denied", ...where, operationId: effect.operationId, code: proposed.diagnostic.code });
-            return;
-          }
-          chains.set(ids[index]!, chain);
-        }
-        pump();
-      },
-      subscribeState(_surfaceId, receive) {
-        listener = receive;
-        // What the coordinator already holds (a snapshot that came before the surface subscribed).
-        if (coordinator.currentStateRevision > 0) receive({ type: "snapshot", ...where, revision: coordinator.currentStateRevision, state: asState(coordinator.effectiveState()) });
-        return () => {
-          if (listener === receive) listener = null;
-        };
-      },
-      emitAction(effect, reply) {
-        const used = token;
-        token = null;
-        const refuse = (why: string) => {
-          log(`action ${effect.action} not sent: ${why}`);
-          reply({ requestId: effect.requestId, ...where, status: `not sent: ${why}` });
-        };
-        if (coordinator.pendingCount === 0) {
-          const prepared = coordinator.prepareAction({ action: effect.action, payload: effect.payload, requestId: effect.requestId, activationToken: used });
-          drain();
-          if (!prepared.ok) return refuse(prepared.diagnostic.code);
-          void sendAction(prepared.request, reply);
-          return;
-        }
-        // A write of this pane is unanswered (temporary guard, see the header): the gesture is
-        // checked and used up now, the action goes out when the write is confirmed.
-        const gesture = verifyUserActivationToken(used, { identity, sessionInstanceId, ...bound, action: effect.action });
-        if (!gesture.ok) return refuse(gesture.code);
-        waiting.push({ input: { identity, sourceRevision: bound.sourceRevision, action: effect.action, requestId: effect.requestId, payload: effect.payload as EmitActionInput["payload"] }, reply, discards });
-        log(`action ${effect.action} waits for this pane's unanswered write`);
-      },
+    adapters: made.adapters as unknown as PaneHost["adapters"],
+    onResult(result, kind, info) {
+      if (disposed || replaced()) return;
+      made.onResult(result as unknown as BridgeFrameResultLike, kind, info);
     },
-    onResult(result, kind) {
-      const envelope = result.frame?.envelope;
-      if (envelope) committed = { sourceRevision: envelope.sourceRevision, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
-      if (result.status === "ready") coordinator.markSourceFinished(committed.sourceRevision);
-      else coordinator.markSourceStreaming(committed.sourceRevision);
-      // An event's own result is handed over before its effects: the frame the gesture was
-      // made on stays bound until they are through. Every other frame binds at once, so a
-      // token never outlives the frame it was minted on.
-      if (kind === "dispatch") queueMicrotask(bind);
-      else bind();
+    attach(element) {
+      detach();
+      detach = attachDomActivation(made, element as never);
     },
-    attach(next) {
-      if (element) for (const name of GESTURE_EVENTS) element.removeEventListener(name, onGesture, true);
-      element = next;
-      if (element) for (const name of GESTURE_EVENTS) element.addEventListener(name, onGesture, true);
+    retryAction: (requestId, onResult, retry) =>
+      disposed || replaced()
+        ? { ok: false, code: "STALE_RECEIPT", message: "this pane is over" }
+        : made.retryUncertainActionWithStatus(requestId, onResult, retry?.byPerson ? { resetBudget: true } : undefined),
+    rearm: () => {
+      if (disposed || replaced()) return { ok: false, cause: null };
+      const opened = made.rearmUncertainRecovery();
+      return opened.ok ? { ok: true } : { ok: false, cause: opened.suspensionCause ?? null };
     },
-    dispose() {
-      disposed = true;
-      unsubscribePush();
-      if (element) for (const name of GESTURE_EVENTS) element.removeEventListener(name, onGesture, true);
-      element = null;
-      listener = null;
-    },
+    suspensionCause: () => (disposed ? null : made.session.suspensionCause ?? null),
+    wasSent: (kind, id) => wired.has(`${kind === "write" ? "w" : "a"}:${id}`),
+    bridge: made,
+    dispose,
   };
 }

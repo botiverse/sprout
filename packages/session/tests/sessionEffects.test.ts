@@ -192,8 +192,8 @@ describe("effects of a finished surface", () => {
     expect(codes(conflict)).toEqual(["STATE_CONFLICT"]);
     expect(conflict.diagnostics[0]!.message).toContain(waiting.operationId);
     expect(conflict.droppedOperations).toEqual([
-      { operationId: first.operationId, operations: [{ op: "set", key: "done", value: ["a"] }] },
-      { operationId: waiting.operationId, operations: [{ op: "set", key: "done", value: ["a", "b"] }] },
+      { operationId: first.operationId, operations: [{ op: "set", key: "done", value: ["a"] }], reason: "conflict" },
+      { operationId: waiting.operationId, operations: [{ op: "set", key: "done", value: ["a", "b"] }], reason: "conflict" },
     ]);
     expect(conflict.effects).toEqual([]);
     expect(label(surface)).toBe("theirs:z");

@@ -39,9 +39,12 @@ import type { SproutHostAdapters } from "@genui/renderer-react";
 import type { Prepared } from "@genui/session";
 import type { ChatAgentMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
 import { trace, traceNow } from "../trace";
+import { accessWords } from "../access";
 import { LOG_REPLACED, ServerConnection, ServerError } from "../serverClient";
 import type { ConnectionStatus, Transport } from "../serverClient";
-import { EMPTY_CHAT, agentActivity, applySent, pendingSend, reduceChat, timeline } from "./chatStore";
+import { NO_HOLD, holdWords, isUnconfirmed, reduceHold, saysNotTakingChanges } from "../durability";
+import type { HealthAnswer, HoldEvent, ServerHold } from "../durability";
+import { EMPTY_CHAT, agentActivity, applySent, pendingSend, reduceChat, sendStates, timeline } from "./chatStore";
 import type { ChatState, PendingSend } from "./chatStore";
 import { SUGGESTIONS, composerKey, composerStatus, deliveryOf, newClientMessageId } from "./composer";
 import { sendFailure } from "./errors";
@@ -62,6 +65,8 @@ const LIVE_BLOCKS = 8;
 const TAB = Math.random().toString(36).slice(2, 8);
 
 export interface ServerInfo {
+  /** The server is up but takes no changes (durability.ts), or null. */
+  hold: ServerHold | null;
   link: ConnectionStatus;
   detail?: string;
   transport: Transport;
@@ -114,6 +119,26 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   /** The send that is out, if one is: its words, and whether a log change has retired it
    *  (its answer, when it comes, then ends nothing but itself). */
   const out = useRef<{ text: string; retired: boolean } | null>(null);
+  /** Sends that were answered "unconfirmed", by clientMessageId: the whole first intent (id,
+   *  words, interface, delivery), kept so that "Send again" is that SAME message. */
+  const unconfirmed = useRef(new Map<string, SendAttempt>());
+  /** What the server said about taking changes (durability.ts): set and cleared by its word only. */
+  const [holding, setHolding] = useState(NO_HOLD);
+  const holdingRef = useRef(holding);
+  const heard = useCallback((event: HoldEvent) => {
+    const next = reduceHold(holdingRef.current, event);
+    holdingRef.current = next;
+    setHolding(next);
+  }, []);
+  /** GET /api/health, judged by when and on which connection attempt it was asked. `afterHello`:
+   *  this attempt has just greeted (its log was read again), so "ready" may resume operation. */
+  const askHealth = useCallback((afterHello: boolean, generation = connection.connectionGeneration) => {
+    const asked = holdingRef.current.clock;
+    connection.request<HealthAnswer>("GET", "/api/health", undefined, [200, 503]).then((answer) => {
+      if (typeof answer.provider === "string") setHealth({ provider: answer.provider, model: answer.model ?? null });
+      heard({ type: "health", generation, asked, afterHello, notReady: answer.notReady ?? null });
+    }, () => undefined);
+  }, [connection, heard]);
 
   /** Every change of the log goes through here, outside React's render: the surfaces'
    *  stream handles are fed first, then the page is told. */
@@ -135,12 +160,17 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
       // when (or if) its answer comes: its echo goes with the old rows, the composer is free,
       // and its words are back in the box (unless the person has written something since).
       const task = out.current;
+      // An unconfirmed send was made to the old log too: its words come back the same way.
+      const lost = task && !task.retired ? task.text : ([...unconfirmed.current.values()].at(-1)?.text ?? null);
+      unconfirmed.current.clear();
+      setPending([]);
       if (task && !task.retired) {
         task.retired = true;
         out.current = null;
-        setPending([]);
         setSending(false);
-        setDraft((held) => (held === "" ? task.text : held));
+      }
+      if (lost !== null) {
+        setDraft((held) => (held === "" ? lost : held));
         const failure = sendFailure({ status: 409, code: LOG_REPLACED });
         toast.warning(failure.title, { description: failure.description });
       }
@@ -151,19 +181,25 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   useEffect(() => connection.onTransport(setTransport), [connection]);
   useEffect(() => {
     if (!connection.token) return;
-    const onEvent = (event: ServerEvent) => {
-      // A (re)connect: who answers may have changed with the server.
-      if (event.type === "hello") connection.request<{ provider: string; model: string | null }>("GET", "/api/health").then(setHealth, () => undefined);
+    const onEvent = (event: ServerEvent, generation: number) => {
+      // A (re)connect: who answers may have changed with the server, and whether it is ready.
+      // Asked AFTER this attempt's greeting has put the log here again (it comes before `hello`).
+      if (event.type === "hello") askHealth(true, generation);
+      // The host stopped taking writes. Nothing held is changed by that (no message is
+      // failed, no request resent); it is this connection attempt's word (durability.ts).
+      if (event.type === "halted") heard({ type: "halted", generation, code: event.code, reason: event.message });
       put(reduceChat(chatRef.current, event));
     };
     return connection.connect(CHANNEL_SCOPE, viewerId, onEvent, (status, detail) => {
       setLink({ status, ...(detail ? { detail } : {}) });
       if (status === "live") setNotice((held) => (held?.place === "banner" ? null : held));
+      // No event stream: a server that is up and not ready says so at its health (it has no stream at all).
+      if (status === "unreachable") askHealth(false);
     });
-  }, [connection, put, viewerId]);
+  }, [connection, put, viewerId, askHealth, heard]);
   useEffect(() => {
-    onServer?.({ link: link.status, ...(link.detail ? { detail: link.detail } : {}), transport, provider: health?.provider ?? null, model: health?.model ?? null, hasToken: connection.token !== null });
-  }, [onServer, link, transport, health, connection]);
+    onServer?.({ hold: holding.hold, link: link.status, ...(link.detail ? { detail: link.detail } : {}), transport, provider: health?.provider ?? null, model: health?.model ?? null, hasToken: connection.token !== null });
+  }, [onServer, link, transport, health, connection, holding.hold]);
 
   // ---- the timeline's scroll --------------------------------------------------------------
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -172,8 +208,30 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [away, setAway] = useState<{ stuck: boolean; unseen: number }>({ stuck: true, unseen: 0 });
   // The log's rows and what is left of the local echoes, under keys that do not change
   // when the server's message takes an echo's place (chatStore, timeline).
-  const rows = useMemo(() => timeline(chat, pending), [chat, pending]);
-  const echoing = rows.some((row) => row.echo);
+  const hold = holding.hold;
+  // The server does not accept this page's access token (said by its answers: ServerConnection.accessRefused).
+  // And why: the cause of the refusal that stands (null: accepted). The token hint is for "authentication" only (access.ts).
+  const [accessCause, setAccessCause] = useState(connection.accessRefused ? connection.accessCause ?? "unknown" : null);
+  useEffect(() => {
+    setAccessCause(connection.accessRefused ? connection.accessCause ?? "unknown" : null);
+    return connection.onAccess((refused, cause) => setAccessCause(refused ? cause ?? "unknown" : null));
+  }, [connection]);
+  const accessRefused = accessCause !== null;
+  // The sends that went unconfirmed: unconfirmed until a server is confirmed ready, then what the re-read log says.
+  const sends = useMemo(() => sendStates(chat.messages, pending, holding.readyCount, hold !== null), [chat.messages, pending, holding.readyCount, hold]);
+  const notKept = useMemo(() => new Set([...sends.states].filter(([, state]) => state === "not-kept").map(([id]) => id)), [sends]);
+  const rows = useMemo(() => timeline(chat, pending, notKept), [chat, pending, notKept]);
+  // An echo whose answer is awaited (a send that is out, or just answered); not one that waits for a confirmation.
+  const echoing = pending.some((p) => !p.unconfirmed && rows.some((row) => row.echo && row.message.id === p.agent.id));
+  useEffect(() => {
+    // Kept: the log has the message, so it is an ordinary one. Its echo and its retry identity have done their work.
+    if (sends.settled.length === 0) return;
+    for (const id of sends.settled) {
+      unconfirmed.current.delete(id);
+      if (lastAttempt.current?.id === id) lastAttempt.current = null;
+    }
+    setPending((held) => held.filter((p) => !sends.settled.includes(p.clientMessageId)));
+  }, [sends]);
   const count = rows.length;
   const countRef = useRef(count);
   countRef.current = count;
@@ -255,8 +313,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
 
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
-  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft });
+  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft, hold: hold ? holdWords(hold).composer : null, accessRefused, accessCause });
   const target = useMemo(() => resolveChoice(chat, choice), [chat, choice]);
+  /** A message the server came back without can be sent again when a message could be sent at all. */
+  const canResend = !hold && !accessRefused && link.status === "live" && !activity.busy && !echoing && !sending;
   const onChange = useCallback((messageId: string) => {
     // A choice of the log as it is now.
     setChoice({ messageId, epoch: chatRef.current.epoch });
@@ -269,13 +329,14 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     // The strip (and the button that was pressed) goes: the place to be is the textbox.
     inputRef.current?.focus();
   }, []);
-  const send = useCallback(async (text: string, chosen: TargetChoice | null = null) => {
+  const send = useCallback(async (text: string, chosen: TargetChoice | null = null, again: SendAttempt | null = null) => {
     const about = chosen?.messageId ?? null;
     /** The log this send is made in. An answer that comes back into another one is not used. */
     const epoch = chatRef.current.epoch;
     // The same words about the same interface again after a failure are the same message: its
     // id AND the delivery it was first sent with, whatever the switch says now (target.ts, sendAttempt).
-    const attempt = sendAttempt(lastAttempt.current, text, about, deliveryOf(streaming), newClientMessageId);
+    // `again`: "Send again" of a message the server came back without: that attempt itself, whole.
+    const attempt = again ?? sendAttempt(lastAttempt.current, text, about, deliveryOf(streaming), newClientMessageId);
     lastAttempt.current = attempt;
     const task = { text, retired: false };
     out.current = task;
@@ -288,6 +349,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     setDraft((held) => (held.trim() === text ? "" : held));
     stick.stuck = true;
     let outcome: SendOutcome = { ok: true };
+    let kept = false;
     try {
       const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery, targetId: about }));
       // Retired by a log change (above): whatever the old server answered is nobody's business now.
@@ -296,16 +358,30 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
       if (chatRef.current.epoch !== epoch) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this message was on its way");
       put(applySent(chatRef.current, sent));
       setTargetLost(false);
+      unconfirmed.current.delete(attempt.id);
     } catch (error) {
       // Retired: the words went back and the person was told when the log changed. This late
       // end touches nothing of the new log's composer (its draft, its own send, its notices).
       if (task.retired) return;
       outcome = error instanceof ServerError ? { ok: false, status: error.status, code: error.code } : { ok: false };
-      // Not sent: the echo goes, the words come back to the composer.
-      setDraft((held) => (held === "" ? text : held));
-      const failure = sendFailure(error instanceof ServerError ? error : {});
-      if (failure.place === "banner") setNotice(failure);
-      else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
+      // The server says it takes no changes: its health says why (the banner), whatever became of this send.
+      if (saysNotTakingChanges(outcome)) askHealth(false);
+      if (isUnconfirmed(outcome)) {
+        // UNCONFIRMED: the message may be saved. It is not failed and not "not sent": its two
+        // rows stay, marked; the words do NOT go back into the box (they would be written a
+        // second time); the attempt is kept whole, so whatever is sent later for it is the same
+        // message under the same id; nothing is sent again by itself.
+        kept = true;
+        unconfirmed.current.set(attempt.id, attempt);
+        const readyCount = holdingRef.current.readyCount;
+        setPending((held) => held.map((p) => (p.clientMessageId === attempt.id ? { ...p, unconfirmed: { readyCount } } : p)));
+      } else {
+        // Not sent: the echo goes, the words come back to the composer.
+        setDraft((held) => (held === "" ? text : held));
+        const failure = sendFailure(error instanceof ServerError ? error : {});
+        if (failure.place === "banner") setNotice(failure);
+        else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
+      }
     } finally {
       // A retired send ends here and nowhere else: `sending`, the echoes and the choice are the new log's.
       if (!task.retired) {
@@ -313,12 +389,19 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
         if (lastAttempt.current === attempt) lastAttempt.current = attemptAfterSend(attempt, outcome);
         // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
         // It never puts one back, and never touches a choice made since (choiceAfterSend).
-        setChoice((held) => choiceAfterSend(held, chosen, outcome));
-        setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
+        // (An unconfirmed send has taken its target with it, in its attempt: the strip goes as for a sent one.)
+        setChoice((held) => choiceAfterSend(held, chosen, kept ? { ok: true } : outcome));
+        if (!kept) setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
         setSending(false);
       }
     }
-  }, [connection, viewerId, streaming, put, stick]);
+  }, [connection, viewerId, streaming, put, stick, askHealth]);
+  /** "Send again" of a message that was not kept: the same message, under the same id. */
+  const resend = useCallback((clientMessageId: string) => {
+    const attempt = unconfirmed.current.get(clientMessageId);
+    if (!attempt) return;
+    void send(attempt.text, attempt.targetId === null ? null : { messageId: attempt.targetId, epoch: chatRef.current.epoch }, attempt);
+  }, [send]);
   const submit = () => {
     if (status.canSend) void send(draft.trim(), target ? choice : null);
   };
@@ -354,19 +437,30 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const empty = chat.loaded && count === 0;
   const first = rows[0]?.message;
   let banner: ReactNode = null;
-  if (!connection.token) {
+  if (connection.token && hold) {
+    // The server answers, and says it takes no changes: its own state, not "can't be reached",
+    // and apart from any one request's "unconfirmed" (those are said on their rows).
+    const words = holdWords(hold);
+    banner = (
+      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-hold" data-hold={hold.kind} data-code={hold.code}>
+        <BannerTitle>{words.title}</BannerTitle>
+        <BannerDescription>{words.description}{hold.kind === "not-ready" ? <> What it says: <span data-testid="banner-hold-reason">{hold.reason}</span> (<code>{hold.code}</code>)</> : null}</BannerDescription>
+      </Banner>
+    );
+  } else if (!connection.token) {
     banner = (
       <Banner status="info" size="sm" className="chat-banner" data-testid="banner-no-token">
         <BannerTitle>This page was opened without the demo's access link</BannerTitle>
         <BannerDescription>You can look around, but nothing can be sent or saved. Open the address the server printed when it started (it ends in <code>#token=…</code>).</BannerDescription>
       </Banner>
     );
-  } else if (link.status === "unreachable") {
-    const auth = /token/i.test(link.detail ?? "");
+  } else if (accessRefused || link.status === "unreachable") {
+    // By the server's answer and its cause (serverClient.ts, accessCauseOf), not by the words of its message.
+    const words = accessCause ? accessWords(accessCause) : null;
     banner = (
-      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable">
-        <BannerTitle>{auth ? "This link's access token was not accepted" : "Can't reach the demo server"}</BannerTitle>
-        <BannerDescription>{auth ? "The server may have been restarted with a new token. Open the page again with the address it printed." : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
+      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable" data-access={words ? "refused" : undefined} data-cause={accessCause ?? undefined}>
+        <BannerTitle>{words ? words.bannerTitle : "Can't reach the demo server"}</BannerTitle>
+        <BannerDescription>{words ? words.bannerDescription : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
       </Banner>
     );
   } else if (notice) {
@@ -431,6 +525,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
             {rows.map(({ key, message }) => {
               // What a person's message was about: the message says it; an echo's answer row carries it until then.
               const aboutId = message.kind === "user" ? (message.targetMessageId ?? about.get(message.id) ?? echoAbout.get(message.clientMessageId)) : undefined;
+              // The person's message of a send that went unconfirmed, and the row of its answer.
+              const asked = message.kind === "user" ? message : message.cause.kind === "generate" ? byId.get(message.cause.userMessageId) : undefined;
+              const sentAs = asked?.kind === "user" ? asked.clientMessageId : /^pending-a-/.test(message.id) ? message.id.slice("pending-a-".length) : null;
+              const sendState = sentAs === null ? undefined : sends.states.get(sentAs);
               return (
                 <MessageRow
                   key={key}
@@ -448,6 +546,9 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                   aboutId={aboutId}
                   aboutAt={aboutId === undefined ? undefined : byId.get(aboutId)?.at}
                   onChange={connection.token ? onChange : undefined}
+                  hold={hold}
+                  sendState={sendState}
+                  onResend={sendState === "not-kept" && message.kind === "user" && canResend ? () => resend(message.clientMessageId) : undefined}
                 />
               );
             })}
@@ -533,7 +634,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                 </ComposerActions>
                 <ComposerMeta>
                   {/* One button in one place: it stops while an answer is being written, else it sends. */}
-                  {activity.stoppable
+                  {activity.stoppable && !hold
                     ? <Button type="button" variant="default" size="icon-md" className="chat-stop" aria-label="Stop the answer" title="Stop the answer" data-testid="stop-button" onClick={() => stop(activity.stoppable!)}><StopIcon width={14} height={14} /></Button>
                     : <ComposerSubmit size="icon-md" aria-label="Send" data-testid="send-button" disabled={!status.canSend}><SendIcon /></ComposerSubmit>}
                 </ComposerMeta>

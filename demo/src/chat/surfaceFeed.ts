@@ -11,9 +11,13 @@
  * Which one a message uses:
  *   - delivery "oneshot": nothing until the answer has finished, then "source";
  *   - delivery "stream", watched while it is written: "stream" (and it stays the stream
- *     this viewer saw, finished);
+ *     this viewer saw, finished). While it is written the run has NO source revision: the
+ *     server has published nothing yet, so the surface is a preview and sends nothing.
+ *     When the turn ends the finished text is published under the message's revision
+ *     (`stream.publish`): from then on the surface is bound to the host's number;
  *   - a finished message met later (a reload, a second viewer who joins): "source", from
- *     the stored source;
+ *     the stored source, with the message's `sourceRevision` (the host's: 1, or what later
+ *     versions made it). The view passes that number to the surface unchanged;
  *   - a new version from the agent (sourceRevision > 1): "source". Same surface, same
  *     saved state: only the program changes;
  *   - stopped or failed before it finished: the unfinished text as a cancelled / failed
@@ -93,7 +97,16 @@ export class SurfaceFeed {
         this.ended = true;
         this.parser!.end();
         // Only the server's end of the turn finishes a source, and only a block it closed.
-        if (this.closed && message.source !== undefined) this.run.finishSource({ length: message.source.length });
+        // Until here the run had no revision (the server had published nothing: a preview,
+        // which sends nothing). Now the message has its source and the HOST's revision of
+        // it: the finished text is published under that number, as a new run bound to it
+        // (the surface runs the program anew at that revision; what was tried in the
+        // preview is not carried over). The handle stays the one this viewer watched.
+        if (this.closed && message.source !== undefined) {
+          const check = { length: message.source.length };
+          this.run.finishSource(check);
+          if (message.sourceRevision > 0) this.stream!.publish(message.sourceRevision, check);
+        }
         else if (this.blocks > 0) this.run.fail("the answer ended before its block was closed");
       } else if (message.status === "cancelled") {
         this.ended = true;

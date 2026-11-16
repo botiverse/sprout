@@ -125,11 +125,101 @@ export interface FrameResult {
   uncertain?: { operationId: string; attempts: number; withdrawn: boolean };
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
-  /** Shared-state operations that lost their place in this call (a concurrent snapshot, a
-   *  conflict, a denial): no longer shown, not sent again. A host may keep them as an
-   *  unsaved draft; the session does not recompute or replay them. */
-  droppedOperations?: { operationId: string; operations: StateOperation[] }[];
+  /** Shared-state operations that lost their place in this call (a source switch, a
+   *  concurrent state, a conflict, a denial): no longer shown, not sent again. A host may
+   *  keep them as an unsaved draft; the session does not recompute or replay them. Each
+   *  says why (DroppedOperation.reason). */
+  droppedOperations?: DroppedOperation[];
 }
+
+/**
+ * Why a local edit was withdrawn. Fixed when the session DECIDES to drop it (never worked
+ * out afterwards from a diagnostic's text or from the call the entry happens to come back
+ * in):
+ *  - "source-switched": another source revision started; the edits of the previous
+ *    program that were not confirmed are not carried into the new one;
+ *  - "concurrent-state": a confirmed state arrived that is not the proven continuation
+ *    of this surface's own edits (a snapshot from elsewhere, an action's committed state,
+ *    a late receipt, or an `accepted` whose state is not this surface's own next state:
+ *    then the LATER edits go, not the accepted one): edits computed on older data are not
+ *    put on top of it;
+ *  - "conflict": the host answered the edit with `conflict`; it and the edits behind it go;
+ *  - "denied": the host answered the edit with `denied`; it and the edits that depended
+ *    on it go;
+ *  - "source-unbound": the surface has no binding an edit can be committed under (the
+ *    host unbound its source, or the same revision went back to being written). Nothing
+ *    replaced the program: a consumer must not say "a new version", only that the
+ *    interface cannot save now and the change was not sent.
+ * The first four are every reason the SESSION itself ever decides (SESSION_DROP_REASONS).
+ * "source-unbound" is decided by the host's bridge, which owns the binding, and reaches
+ * the session in a `withdrawn` receipt; the session knows what it means and never gives
+ * it on its own. An entry can also carry a reason this session does not know: another
+ * word a host gave in a `withdrawn` receipt (DroppedReason, below). A consumer tells
+ * them apart with `isDropReason`; for a value
+ * that fails it, or an entry without a reason (a result made by an older session), it
+ * shows a neutral "your local change was withdrawn, for a reason this host does not
+ * know" and nothing more specific: in particular it never guesses "replaced by a new
+ * version".
+ */
+export const SESSION_DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
+export const DROP_REASONS = [...SESSION_DROP_REASONS, "source-unbound"] as const;
+export type DropReason = (typeof DROP_REASONS)[number];
+/** A reason the session decides itself (drop()): never "source-unbound". */
+export type SessionDropReason = (typeof SESSION_DROP_REASONS)[number];
+/** Is `value` one of the reasons this session knows the meaning of (DROP_REASONS)? */
+export function isDropReason(value: unknown): value is DropReason {
+  return typeof value === "string" && (DROP_REASONS as readonly string[]).includes(value);
+}
+
+/** The reason of a host-withdrawn edit whose receipt gave none that can be passed on. */
+export const UNSPECIFIED_DROP_REASON = "unspecified";
+
+/**
+ * What the `reason` of a dropped entry (and of a `withdrawn` receipt) may hold, truthfully:
+ *  - one of DROP_REASONS: always, when the session decided the drop; and when a host's
+ *    `withdrawn` receipt gave one of them;
+ *  - another string, from a `withdrawn` receipt only: the word of a host that knows more
+ *    reasons than this session, passed on UNCHANGED when it is a string of 1 to 64
+ *    UTF-16 units;
+ *  - "unspecified" (UNSPECIFIED_DROP_REASON), from a `withdrawn` receipt only: what the
+ *    receipt gave was not such a string (not a string at all, empty, or longer than 64).
+ * The type is `string` with the known values kept for completion: a `switch` over it is
+ * not exhaustive without a `default` (the compiler says so), which is the branch for
+ * "withdrawn, reason not known to this host". Use `isDropReason` to narrow.
+ */
+export type DroppedReason = DropReason | typeof UNSPECIFIED_DROP_REASON | (string & {});
+
+/** The reason a `withdrawn` receipt gives, as a DroppedReason: validated, never guessed. */
+export function droppedReasonOf(given: unknown): DroppedReason {
+  return typeof given === "string" && given.length >= 1 && given.length <= 64 ? given : UNSPECIFIED_DROP_REASON;
+}
+
+/**
+ * One withdrawn local edit: its id, its operations (for the host's unsaved draft) and why
+ * the LOCAL EDIT was withdrawn (its overlay is gone and the session will not send it).
+ * The reason is not the server's verdict on the request. An entry may be an operation
+ * that was already handed to the host as a `proposeState` effect and is still in flight
+ * (a source switch or a concurrent state withdraws it while it is unanswered): whether
+ * THAT request was saved is said only by its own answer (the receipt for its
+ * operationId), which the host still owes and the session still reconciles. "conflict"
+ * and "denied" on the answered operation itself are the two cases where the reason and
+ * the request's outcome coincide. In-memory only: not part of a persisted snapshot or of
+ * the tree protocol.
+ */
+export interface DroppedOperation {
+  operationId: string;
+  operations: StateOperation[];
+  /** One of DROP_REASONS when the session decided the drop. For an edit the HOST withdrew
+   *  (a `withdrawn` receipt) it is the receipt's reason after validation (DroppedReason):
+   *  possibly a string outside the list, or "unspecified". `isDropReason(reason)` says
+   *  whether it is one whose meaning is known here. */
+  reason: DroppedReason;
+  /** Only for the operation a `withdrawn` receipt named: the edit as the host kept it
+   *  (its own copy of the operations), for offering the person their draft back. The
+   *  edits that went with it have their `operations`. */
+  draftOperations?: StateOperation[];
+}
+
 
 // ---- effects ---------------------------------------------------------------------------
 
@@ -183,6 +273,23 @@ export type StateReceipt = ReceiptIdentity &
     /** `operationId`: present when the snapshot answers an initState request (its id). A
      *  snapshot without one synchronises the state and answers no particular request. */
     | { type: "snapshot"; revision: number; state: Record<string, JsonValue>; operationId?: string }
+    /**
+     * The HOST withdrew a local edit before it left the host: an operation the surface
+     * handed over (or still holds behind one) that the host's own queue dropped and never
+     * sent to the server. NOT an answer of the server: nothing was refused and nothing was
+     * saved. The session takes the named operation and the edits made after it (they were
+     * computed on it) out of what it shows and hands them back as `droppedOperations`
+     * with `reason` (DroppedReason: one of the DropReason values, or the host's own
+     * word of 1 to 64 UTF-16 units passed on as it is; anything else becomes
+     * "unspecified"). An operation that is in flight AHEAD of the named one is
+     * not touched: it is still waited for and answered by its own receipt. `revision` /
+     * `state`: the confirmed state the host holds; a newer one than the surface's is taken
+     * as a confirmed state from elsewhere (the rules of a snapshot, and its fence), an
+     * equal or older one moves nothing. `draftOperations`: the edit as the host kept it,
+     * handed on with the dropped entry for the person's draft. No STATE_DENIED: an id
+     * that is not waiting is a STALE_RECEIPT and changes nothing.
+     */
+    | { type: "withdrawn"; operationId: string; reason: DroppedReason; draftOperations?: readonly StateOperation[]; revision: number; state: Record<string, JsonValue> }
   );
 
 /** The answer to an emitAction. `state` (with `committedStateRevision`) is applied like a snapshot. */

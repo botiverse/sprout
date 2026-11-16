@@ -38,6 +38,8 @@
 import type { SurfaceIdentity } from "@sprout-ui/state-action";
 import { FenceParser } from "../../demo-server/src/fence";
 import type { GenerateEvent, GenerateResync } from "../../demo-server/src/wire";
+import { streamEndWords } from "./durability";
+import { ServerError } from "./serverClient";
 import type { ServerConnection } from "./serverClient";
 
 export interface ModelStreamEvents {
@@ -190,7 +192,7 @@ export class ServerModelStream implements ModelStream {
         if (!live) return;
         if (event.state === "completed") finish(event.length ?? -1);
         else if (event.state === "cancelled") cancelled(event.reason);
-        else if (event.state === "error") fail(event.message ?? "the turn failed");
+        else if (event.state === "error") fail(streamEndWords(event.code) ?? event.message ?? "the turn failed");
         return;
       }
       if (event.type === "start") {
@@ -219,14 +221,15 @@ export class ServerModelStream implements ModelStream {
         if (event.length > received.length) return void (pendingDone = { length: event.length });
         if (ahead.size > 0) return fail(`the stream said it is complete at ${event.length} characters; ${received.length} arrived`);
         finish(event.length);
-      } else if (event.type === "error") fail(event.message);
+      } else if (event.type === "error") fail(streamEndWords(event.code) ?? event.message); // The server halted under the stream: said as that, not as a failed answer.
       else if (event.type === "cancelled") cancelled(event.reason);
     };
     this.connection
       .generate({ viewerId: this.viewerId, prompt: request.prompt, ...(request.surface ? { surface: request.surface } : {}) }, controller.signal, onEvent)
       // The response ended. Without `done` that is not a completion.
       .then(() => void (completed || fail("the stream ended before it was complete")))
-      .catch((error: unknown) => fail(error instanceof Error ? error.message : "the stream failed"));
+      // Refused at its start with the same codes (503): the same words.
+      .catch((error: unknown) => fail((error instanceof ServerError ? streamEndWords(error.code) : null) ?? (error instanceof Error ? error.message : "the stream failed")));
     return {
       cancel() {
         live = false;

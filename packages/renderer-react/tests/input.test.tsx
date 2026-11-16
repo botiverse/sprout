@@ -61,7 +61,7 @@ function remoteState() {
 
 describe("text fields", () => {
   it("typing reaches the guest and the field shows the guest's value in the same task", () => {
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={createEphemeralState()} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={createEphemeralState()} />);
     const field = m.container.querySelector("input")!;
     typeInto(field, "ab");
     expect(text(m.container)).toBe("[ab]");
@@ -73,7 +73,7 @@ describe("text fields", () => {
   it("the input-method rule: during a composition the native text is kept, the guest is not told, a remote update does not overwrite it; compositionend sends the value once", () => {
     const remote = remoteState();
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={remote.host} onResult={seen.onResult} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={remote.host} onResult={seen.onResult} />);
     const field = m.container.querySelector("input")!;
     typeInto(field, "a");
     expect(text(m.container)).toBe("[a]");

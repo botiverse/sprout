@@ -16,7 +16,8 @@ import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer } from "../src/server";
 import type { ServerEvent, StatePush } from "../src/wire";
-import { cleanDirs, ident, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, set, tempDir } from "./helpers";
+import { driveSurface } from "./paneDriver";
 
 const servers: DemoServer[] = [];
 const proxies: Server[] = [];
@@ -45,7 +46,7 @@ const revisions = (receipts: readonly (StateReceipt | StatePush)[]) => receipts.
 
 /** A real server on a new, empty data directory. `port` / `accessToken`: those of the one it stands in for. */
 async function serverOn(port = 0, accessToken?: string) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider(), ...(accessToken ? { accessToken } : {}) });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), ...(accessToken ? { accessToken } : {}) });
   servers.push(server);
   const address = await server.listen(port);
   return { server, ...address, read: () => server.app.read("viewer:test", identity) };
@@ -78,13 +79,14 @@ function pane(connection: ServerConnection, name: string) {
   const host = createPaneHost({ connection, identity, viewerId: name, latency: () => 0, log: (entry) => void log.push(entry.what) });
   stops.push(() => host.dispose());
   const receipts: StateReceipt[] = [];
-  const pushed: StateReceipt[] = [];
-  host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
-  host.onResult(frame(1), "finish");
+  // The pane's surface, as a real one drives the bridge (paneDriver.ts): at the host's revision 1.
+  const surface = driveSurface(host, identity);
+  surface.source(1);
   let op = 0;
   return {
-    receipts, pushed, log,
-    write: (key: string, value: unknown) => host.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId: `${name}.${++op}`, baseRevision: 0, operations: [{ op: "set" as const, key, value: value as never }] }, (r) => receipts.push(r)),
+    receipts, log,
+    pushed: surface.pushed,
+    write: (key: string, value: unknown) => surface.dispatch({ write: [[key, value]], id: `${name}.${++op}`, reply: (r) => receipts.push(r) }),
   };
 }
 

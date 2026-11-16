@@ -46,6 +46,11 @@ export interface NoticeInfo {
 export interface RenderContext {
   components: RendererMap;
   profile: Profile;
+  /** The surface is a preview without a source revision: an `<a>` / `<area>` of the tree
+   *  is drawn WITHOUT href and target (not drawn and then stripped), and the element is
+   *  told to the surface with the address it stands for (`holdLink`). */
+  linksHeld?: boolean;
+  holdLink?(element: Element | null, href: string | undefined): void;
   /** The primitives version of the surface (the host's choice; default
    *  "portable-primitives/1"). A span's opacity is drawn under /2 only: under /1 the
    *  validator dropped it, and a tree that carries one anyway is not drawn with it. */
@@ -213,7 +218,9 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
   if (context.profile !== "web-open/1") return undrawable(node, context);
   const props: Record<string, unknown> = { key: node.i };
   for (const name of Object.keys(node.p)) {
-    if (NEVER_PROPS.has(name) || /^on/i.test(name)) continue;
+    // `data-sprout-*` is the host's: its markers (the frame's state, a notice, a held
+    // link) are what host code and host CSS act on. A guest element never carries one.
+    if (NEVER_PROPS.has(name) || /^on/i.test(name) || /^data-sprout-/i.test(name)) continue;
     const value = node.p[name]!;
     props[name] = typeof value === "object" ? { ...value } : value;
   }
@@ -223,6 +230,19 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
     handlers[handlerProp(name)] = (event: SyntheticEvent) => context.dispatch(node, name, { args: [eventArgument(event, kind)] });
   }
   const tag = node.t;
+  if (context.linksHeld && (tag === "a" || tag === "area")) {
+    // A preview: the link is never in the document. Decided here, at render.
+    const href = typeof props.href === "string" ? props.href : typeof props.xlinkHref === "string" ? props.xlinkHref : typeof props["xlink:href"] === "string" ? (props["xlink:href"] as string) : undefined;
+    delete props.href;
+    delete props.xlinkHref;
+    delete props["xlink:href"];
+    delete props.target;
+    if (href !== undefined) {
+      props["data-sprout-link-held"] = "";
+      const hold = context.holdLink;
+      props.ref = (element: Element | null) => hold?.(element, href);
+    }
+  }
   if (tag === "form") {
     // A form never submits; its submit handler still runs in the guest.
     const agentSubmit = handlers.onSubmit;

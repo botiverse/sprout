@@ -6,6 +6,7 @@ import {
   AvatarFallback,
   AvatarImage,
   Badge,
+  Button,
   MessageItem,
   MessageItemAvatarSlot,
   MessageItemBody,
@@ -22,7 +23,10 @@ import type { Prepared } from "@genui/session";
 import type { ChatAgentMessage, ChatMessage } from "../../../demo-server/src/wire";
 import type { ServerConnection } from "../serverClient";
 import { ChatBlock } from "./ChatBlock";
+import { ANSWER_PAUSED, ANSWER_WAITS, SEND_NOT_KEPT, SEND_UNCONFIRMED } from "../durability";
+import type { ServerHold } from "../durability";
 import { authorOf } from "./chatStore";
+import type { SendState } from "./chatStore";
 import { AGENT_AVATAR, AlertIcon, ReplyIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
@@ -61,6 +65,12 @@ export interface MessageRowProps {
   aboutAt?: number | undefined;
   /** "Change this interface" was pressed on this message's block. Absent: it cannot be (no access link). */
   onChange?: ((messageId: string) => void) | undefined;
+  /** The server is up but takes no changes (durability.ts). Nothing of the message is changed by it. */
+  hold?: ServerHold | null | undefined;
+  /** A person's message whose send went unconfirmed, and the row of its answer (chatStore, sendStates). */
+  sendState?: SendState | undefined;
+  /** "Send again" of a message that was not kept: the SAME message (its id). Absent: not possible now. */
+  onResend?: (() => void) | undefined;
 }
 
 /** "About the interface from 10:42", with the way to it. */
@@ -87,7 +97,7 @@ function Typing({ label }: { label: string }) {
 
 const STATUS_WORD: Record<ChatAgentMessage["status"], string | null> = { queued: "Waiting…", running: "Writing…", done: null, cancelled: "Stopped", failed: "Failed" };
 
-function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump, onLink, onChange }: MessageRowProps & { message: ChatAgentMessage }) {
+function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump, onLink, onChange, hold, sendState }: MessageRowProps & { message: ChatAgentMessage }) {
   const open = message.status === "running" || message.status === "queued";
   const segments = useMemo(() => splitMessage(message.text, !open), [message.text, open]);
   // One-shot: nothing of the answer is shown until all of it is there, then all of it at once.
@@ -101,7 +111,12 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
   const revealing = !held && revealed < prose.length;
   // The caret stands where the next character comes: after the prose, not on an interface that is being drawn.
   const caretAt = (open || revealing) && message.delivery === "stream" ? view.tail : null;
-  const typing = held ? "Working on the whole answer" : open && shown.length === 0 ? "Thinking" : null;
+  // The message this answers is not confirmed: nobody is thinking about it.
+  const waits = sendState === "unconfirmed";
+  // The server stopped while this was open. It is NOT failed (and is not shown as that):
+  // it gets no further event until the server is back, and then the log says what it is.
+  const paused = !waits && open && !!hold;
+  const typing = waits || paused ? null : held ? "Working on the whole answer" : open && shown.length === 0 ? "Thinking" : null;
   const cause = message.cause;
   /** The message whose interface this answer speaks about, when it is not its own. */
   const about = cause.kind === "action" ? cause.messageId : targetOf(message);
@@ -122,7 +137,7 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
         // What a block's place shows (target.ts). Only the message's OWN interface is ever a live
         // surface: a new version of another message's interface is drawn there, not here.
         const draw = blockDraw(message, segment);
-        if (draw === "surface") return <ChatBlock key="block" engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} autoLive={autoLive} onChange={onChange} />;
+        if (draw === "surface") return <ChatBlock key="block" engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} autoLive={autoLive} onChange={onChange} hold={hold} />;
         if (draw === "revising") {
           return (
             // oxlint-disable-next-line react/no-array-index-key -- As above.
@@ -156,6 +171,8 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
         return draw === "extra" ? <div key={index} className="chat-note">This answer carried another block that this page does not draw (one interface per message).</div> : null;
       })}
       {typing ? <Typing label={typing} /> : null}
+      {waits ? <div className="chat-notice" data-testid="answer-waits" role="status"><AlertIcon width={14} height={14} />{ANSWER_WAITS}</div> : null}
+      {paused ? <div className="chat-notice" data-testid="answer-paused" role="status"><AlertIcon width={14} height={14} />{ANSWER_PAUSED}</div> : null}
       {!open && !revealing && prose.trim() ? (
         <div className="chat-actions" data-testid="message-actions">
           <CopyButton label="Copy" text={() => plainText(toMarkdownAst(prose)).trim()} />
@@ -191,7 +208,7 @@ function Row(props: MessageRowProps) {
   if (message.kind === "user") {
     const author = authorOf(message.actorId);
     return (
-      <MessageItem data-testid="message" data-kind="user" data-message-id={message.id} data-pending={message.version === 0 ? "" : undefined}>
+      <MessageItem data-testid="message" data-kind="user" data-message-id={message.id} data-pending={message.version === 0 ? "" : undefined} data-send-state={props.sendState}>
         <MessageItemAvatarSlot>
           <Avatar size="md" type="human"><AvatarFallback>{author.initials}</AvatarFallback></Avatar>
         </MessageItemAvatarSlot>
@@ -203,15 +220,24 @@ function Row(props: MessageRowProps) {
           <MessageItemBody>
             {props.aboutId ? <About messageId={props.aboutId} at={props.aboutAt} onJump={props.onJump} /> : null}
             <Prose text={message.text} />
+            {/* Its send was answered "unconfirmed": said as that. Never "failed", never "not sent". */}
+            {props.sendState === "unconfirmed" ? <div className="chat-notice" data-testid="send-unconfirmed" role="status"><AlertIcon width={14} height={14} />{SEND_UNCONFIRMED}</div> : null}
+            {props.sendState === "not-kept" ? (
+              <div className="chat-notice chat-notice-row" data-testid="send-not-kept" role="status">
+                <AlertIcon width={14} height={14} />
+                <span>{SEND_NOT_KEPT}</span>
+                <Button type="button" variant="outline" size="md" data-testid="send-again" disabled={!props.onResend} onClick={() => props.onResend?.()}>Send again</Button>
+              </div>
+            ) : null}
           </MessageItemBody>
         </MessageItemContent>
       </MessageItem>
     );
   }
   const open = message.status === "running" || message.status === "queued";
-  const word = message.status === "running" && message.delivery === "oneshot" ? "Working…" : STATUS_WORD[message.status];
+  const word = props.sendState === "unconfirmed" ? "Unconfirmed" : open && props.hold ? "Paused" : message.status === "running" && message.delivery === "oneshot" ? "Working…" : STATUS_WORD[message.status];
   return (
-    <MessageItem data-testid="message" data-kind="agent" data-message-id={message.id} data-status={message.status} data-delivery={message.delivery} data-cause={message.cause.kind} data-pending={message.version === 0 ? "" : undefined}>
+    <MessageItem data-testid="message" data-kind="agent" data-message-id={message.id} data-send-state={props.sendState} data-status={message.status} data-delivery={message.delivery} data-cause={message.cause.kind} data-pending={message.version === 0 ? "" : undefined}>
       <MessageItemAvatarSlot>
         <Avatar size="md" type="agent">
           <AvatarImage src={AGENT_AVATAR} alt="" />
@@ -236,4 +262,4 @@ function Row(props: MessageRowProps) {
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((item, index) => item === b[index]);
 
-export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && a.onLink === b.onLink && a.aboutId === b.aboutId && a.aboutAt === b.aboutAt && a.onChange === b.onChange && sameList(a.replies, b.replies));
+export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && a.onLink === b.onLink && a.aboutId === b.aboutId && a.aboutAt === b.aboutAt && a.onChange === b.onChange && a.hold === b.hold && a.sendState === b.sendState && !a.onResend === !b.onResend && sameList(a.replies, b.replies));

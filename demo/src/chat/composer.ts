@@ -3,7 +3,8 @@
  * what the person is told when it cannot, and the "Streaming" preference.
  */
 import type { ChatDelivery } from "../../../demo-server/src/wire";
-import type { ConnectionStatus } from "../serverClient";
+import { accessWords } from "../access";
+import type { AccessCause, ConnectionStatus } from "../serverClient";
 
 export interface KeyLike {
   key: string;
@@ -34,7 +35,15 @@ export interface ComposerInput {
   /** This composer's own send has no answer yet. */
   sending: boolean;
   text: string;
+  /** The server is up but takes no changes (durability.ts): the sentence for it. */
+  hold?: string | null | undefined;
+  /** The server answers, and does not accept this page (ServerConnection.accessRefused). */
+  accessRefused?: boolean | undefined;
+  /** Why (ServerConnection.accessCause): the token hint is said only for "authentication". */
+  accessCause?: AccessCause | null | undefined;
 }
+/** Under the composer while the server does not accept this page's access token ("authentication"). The other causes: access.ts. */
+export const ACCESS_REFUSED = accessWords("authentication").composer;
 export interface ComposerStatus {
   /** The text field cannot be typed in. */
   disabled: boolean;
@@ -46,6 +55,10 @@ export interface ComposerStatus {
 export function composerStatus(input: ComposerInput): ComposerStatus {
   const blocked = (reason: string, disabled = true): ComposerStatus => ({ disabled, canSend: false, reason });
   if (!input.hasToken) return blocked("You need the demo's access link to write here: open the page with the #token=… address the server printed when it started.");
+  // Said before "can't be reached": a server that answers, and says why it takes nothing, is not unreachable.
+  if (input.hold) return blocked(input.hold);
+  // Also a server that answers: it is not "unreachable", it does not accept this page.
+  if (input.accessRefused) return blocked(accessWords(input.accessCause).composer);
   if (input.link === "connecting") return blocked("Connecting to the demo server…");
   if (input.link === "unreachable" || input.link === "no-token") return blocked("The demo server can't be reached right now. You can write again when it is back.");
   if (input.sending) return blocked("Sending…");

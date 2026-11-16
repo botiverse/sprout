@@ -16,7 +16,8 @@ import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import type { ServerEvent } from "../src/wire";
-import { cleanDirs, ident, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
+import { driveSurface } from "./paneDriver";
 
 const servers: DemoServer[] = [];
 const proxies: Server[] = [];
@@ -88,7 +89,7 @@ async function bufferingProxy(target: string, options: ProxyOptions = {}) {
 }
 
 async function setup(options: Partial<ServerOptions> = {}) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 7, delayMs: 2 }), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 7, delayMs: 2 }), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const identity = ident("editor-block", "demo-message-1");
@@ -103,18 +104,17 @@ async function setup(options: Partial<ServerOptions> = {}) {
     const host = createPaneHost({ connection, identity, viewerId: name, latency: () => 0, log: () => undefined });
     stops.push(() => host.dispose());
     const receipts: StateReceipt[] = [];
-    const pushed: StateReceipt[] = [];
     const results: ResultReceipt[] = [];
-    host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
-    let listener: ((event: { isTrusted: boolean }) => void) | null = null;
-    host.attach({ addEventListener: (_: string, handler: typeof listener) => void (listener = handler), removeEventListener: () => undefined } as unknown as HTMLElement);
-    host.onResult(frame(1), "finish");
+    // The pane's surface, as a real one drives the bridge (paneDriver.ts): at the host's revision 1.
+    const surface = driveSurface(host, identity);
+    surface.source(1);
     let op = 0;
     return {
-      connection, statuses, events, receipts, pushed, results,
-      gesture: () => listener!({ isTrusted: true }),
-      write: (key: string, value: unknown) => host.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId: `${name}.${++op}`, baseRevision: 0, operations: [{ op: "set" as const, key, value: value as never }] }, (r) => receipts.push(r)),
-      action: (text: string, requestId: string) => host.adapters.emitAction!({ type: "emitAction", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId, expectedStateRevision: 0, payload: { text } }, (r) => results.push(r)),
+      connection, statuses, events, receipts, results,
+      pushed: surface.pushed,
+      gesture: () => surface.gesture(),
+      write: (key: string, value: unknown) => surface.dispatch({ write: [[key, value]], id: `${name}.${++op}`, reply: (r) => receipts.push(r) }),
+      action: (text: string, requestId: string) => surface.dispatch({ action: text, id: requestId, reply: (r) => results.push(r) }),
     };
   };
   const generate = (connection: ServerConnection) => {

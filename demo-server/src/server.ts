@@ -40,8 +40,10 @@ import { extname, resolve, sep } from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
-import { CapError, DemoApp, DurabilityError } from "./app";
+import { CapError, DemoApp, DurabilityError, HaltedError, UnconfirmedError } from "./app";
 import type { AppOptions, ChatTurn } from "./app";
+import { DataFileError } from "./dataFile";
+import type { DataFileErrorCode } from "./dataFile";
 import { EventLog } from "./pollLog";
 import { sseEvent } from "./sse";
 import { RequestError, isRecord, parseAction, parseChatSend, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
@@ -151,7 +153,24 @@ export function staticFile(root: string, urlPath: string): string | null {
 }
 
 export interface DemoServer {
+  /** The host. NOT READY (below): there is none, and reading this throws. */
   readonly app: DemoApp;
+  /**
+   * null when the server works. Else why it does not, until the process is started again:
+   *
+   *   - the data file could not be loaded or migrated (dataFile.ts, DataFileError). There
+   *     is no host: every route but the health answers 503 NOT_READY, no turn runs, and
+   *     this server writes nothing to the data directory. (What the failed load itself
+   *     left there, the error says: nothing, a backup, or with
+   *     LEGACY_MIGRATION_UNCONFIRMED the migrated file in the original's place.)
+   *   - DURABILITY_UNCONFIRMED: a commit of the running host was renamed into place and
+   *     could not be made durable (app.ts, persist). The host halted: the request of that
+   *     commit got 503 RESULT_UNCONFIRMED, every write and turn after it 503 NOT_READY,
+   *     reads still answer.
+   *
+   * GET /api/health answers 503 with this, to a caller with the token.
+   */
+  readonly notReady: { code: DataFileErrorCode | "DURABILITY_UNCONFIRMED"; reason: string } | null;
   readonly accessToken: string;
   /** Listens on 127.0.0.1. Port 0: any free port. */
   listen(port?: number): Promise<{ port: number; url: string }>;
@@ -202,8 +221,87 @@ function startSse(response: ServerResponse): void {
   response.write(`: ${" ".repeat(2048)}\n\n`);
 }
 
+/** A page of another site (or a name that resolves here) is not a client of this server:
+ *  the one rule for every HTTP request and for the WebSocket upgrade. */
+function originRule(publicHost: string | undefined): (request: IncomingMessage) => boolean {
+  const allowedName = (name: string): boolean => LOOPBACK.test(name) || (publicHost !== undefined && name.toLowerCase() === publicHost);
+  return (request) => {
+    const origin = request.headers.origin;
+    return allowedName(request.headers.host ?? "") && (origin === undefined || allowedName(origin.replace(/^(https?|wss?):\/\//, "")));
+  };
+}
+
+/**
+ * The server when its data file could not be loaded. It has NO host and no engine: there
+ * is nothing behind it that could take a write, run a turn or touch the data directory.
+ *
+ * WHY IT STAYS UP instead of ending with an error: under a service manager that restarts
+ * what fails, an exit is a loop of starts that each fail the same way, with the reason
+ * scrolling by in a log; the page then sees a connection that is refused, which looks
+ * like any outage. Up, the reason is ONE log line and is there for as long as the state
+ * lasts: GET /api/health (503, with the code and the reason, for a caller with the token),
+ * and every request of the page gets 503 NOT_READY instead of a dead socket. What must not
+ * happen cannot: no empty engine exists that a write could land in. The price is that the
+ * process looks alive to a supervisor; the health route is what a check must read.
+ */
+function notReadyServer(options: ServerOptions, error: DataFileError): DemoServer {
+  const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
+  const allowedRequest = originRule(options.publicHost);
+  const notReady = { code: error.code, reason: error.reason };
+  let address = "";
+  options.log?.(`NOT READY (${error.code}): ${error.message}. The server stays up and answers 503 NOT_READY; it takes no write and runs no turn. See GET /api/health.`);
+  const server: Server = createServer((request, response) => {
+    const path = (request.url ?? "/").split("?")[0]!;
+    const fail = (status: number, code: string, message: string) => json(response, status, { error: { code, message } } satisfies ErrorBody);
+    request.resume();
+    if (!allowedRequest(request)) return fail(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+    // The reason names a file of this machine: only for a caller with the token. (The
+    // turn secret of /api/agent-tool belongs to no turn here: there is none.)
+    if (!path.startsWith("/api/") || !equalSecret(request.headers["x-sprout-token"], accessToken)) return fail(503, "NOT_READY", "the demo server is not ready: its data could not be loaded (the operator finds the reason at /api/health)");
+    if (path === "/api/health" && request.method === "GET") return json(response, 503, { ok: false, ready: false, provider: options.provider.name, model: options.provider.model, notReady });
+    fail(503, "NOT_READY", `the demo server is not ready (${notReady.code}): ${notReady.reason}`);
+  });
+  server.on("upgrade", (_request: IncomingMessage, socket: Duplex) => {
+    socket.on("error", () => socket.destroy());
+    socket.end("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+  });
+  const stop = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  return {
+    get app(): DemoApp {
+      throw new Error(`the server is not ready (${notReady.code}): it has no host`);
+    },
+    notReady,
+    accessToken,
+    url: () => address,
+    listen: (port = 0) =>
+      new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", () => {
+          const bound = (server.address() as AddressInfo).port;
+          address = `http://127.0.0.1:${bound}`;
+          resolve({ port: bound, url: address });
+        });
+      }),
+    close: stop,
+    kill: stop,
+  };
+}
+
 export function createDemoServer(options: ServerOptions): DemoServer {
-  const app = new DemoApp(options);
+  let loaded: DemoApp;
+  try {
+    loaded = new DemoApp(options);
+  } catch (error) {
+    // Only what dataFile.ts refused (what is true of the file then, the error says). Anything
+    // else that stops a host from being made is not known to be safe to stay up over.
+    if (!(error instanceof DataFileError)) throw error;
+    return notReadyServer(options, error);
+  }
+  const app = loaded;
   const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
   const maxPrompt = options.maxPromptChars ?? 4000;
   const holdMs = options.pollHoldMs ?? 20_000;
@@ -216,13 +314,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   const wsMaxBuffered = options.wsMaxBufferedBytes ?? 4 << 20;
   const open = new Set<ServerResponse>();
   const sockets = new Set<WebSocket>();
-  /** A page of another site (or a name that resolves here) is not a client of this server:
-   *  the one rule for every HTTP request and for the WebSocket upgrade. */
-  const allowedName = (name: string): boolean => LOOPBACK.test(name) || (options.publicHost !== undefined && name.toLowerCase() === options.publicHost);
-  const allowedRequest = (request: IncomingMessage): boolean => {
-    const origin = request.headers.origin;
-    return allowedName(request.headers.host ?? "") && (origin === undefined || allowedName(origin.replace(/^(https?|wss?):\/\//, "")));
-  };
+  const allowedRequest = originRule(options.publicHost);
   /** streamId -> the turn: running ones (to cancel), and polled ones until they are dropped. */
   const turns = new Map<string, Turn>();
   let address = "";
@@ -300,7 +392,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (!end) return { ...base, state: "running" };
     if (end.type === "done") return { ...base, state: "completed", length: end.length };
     if (end.type === "cancelled") return { ...base, state: "cancelled", reason: end.reason };
-    return { ...base, state: "error", message: end.type === "error" ? end.message : "the turn failed" };
+    return { ...base, state: "error", message: end.type === "error" ? end.message : "the turn failed", ...(end.type === "error" && end.code ? { code: end.code } : {}) };
   };
 
   const queryIdentity = (query: URLSearchParams) =>
@@ -340,7 +432,11 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
     if (!equalSecret(request.headers["x-sprout-token"], accessToken)) throw new RequestError(401, "UNAUTHORIZED", "the demo access token is missing or wrong (open the page with the #token=... the server printed)");
 
-    if (path === "/api/health" && method === "GET") return json(response, 200, { ok: true, provider: app.provider.name, model: app.provider.model });
+    if (path === "/api/health" && method === "GET") {
+      // A commit that could not be confirmed halted the host (app.ts, persist): said here, as a server that never became ready says it.
+      if (app.halted) return json(response, 503, { ok: false, ready: false, provider: app.provider.name, model: app.provider.model, notReady: app.halted });
+      return json(response, 200, { ok: true, provider: app.provider.name, model: app.provider.model });
+    }
 
     if (path === "/api/state" && method === "GET") {
       const snapshot = app.read(parseViewer(url.searchParams.get("viewerId")), queryIdentity(url.searchParams));
@@ -399,7 +495,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       if (body.poll) {
         const { turn, finished } = startTurn(body, () => undefined);
         if (turn.streamId === null) {
-          // A cap: thrown here, 429, as on the streamed path. Else the turn could not even be recorded.
+          // A cap (429) or the first commit's own error (not applied / unconfirmed), thrown here as it is.
           await finished;
           throw new DurabilityError("the turn could not be started");
         }
@@ -439,6 +535,11 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (path === "/api/chat/send" && method === "POST") {
       const body = parseChatSend(await readJson(request));
       if (body.text.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the message is over ${maxPrompt} characters`);
+      // A halted host confirms no write, a resend neither: the messages memory holds may be
+      // the ones of the very commit that could not be confirmed. (Reads stay what they are:
+      // GET /api/chat/messages shows what the file under its name holds and promises
+      // nothing about a send; a "duplicate: true" here would be that promise.)
+      app.refuseWhenHalted();
       const answer = (duplicate: boolean) => {
         const known = app.chatFind(body.scopeId, body.actorId, body.clientMessageId);
         if (!known) return null;
@@ -457,7 +558,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       if (body.target && !app.chatInterface(body.scopeId, body.target.messageId)) throw new RequestError(404, "NOT_FOUND", "target: no message with an interface has this id in this channel");
       const { turn, finished } = startTurn({ viewerId: body.viewerId, actorId: body.actorId, prompt: body.text }, () => undefined, { scopeId: body.scopeId, clientMessageId: body.clientMessageId, delivery: body.delivery ?? "stream", ...(body.target ? { target: body.target } : {}) });
       if (turn.streamId === null) {
-        // A cap (429), thrown here before any message was made; else the first file write failed.
+        // Thrown here, as it is: a cap (429) before any message was made; the first commit
+        // "not applied" (DURABILITY_FAILED) or unconfirmed (RESULT_UNCONFIRMED: the file may
+        // hold the two messages; app.ts, generate). Never "not sent" for what may be there.
         await finished;
         throw new DurabilityError("the message could not be saved; it was not sent");
       }
@@ -506,8 +609,13 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       ? [error.status, error.code, error.message]
       : error instanceof CapError
         ? [429, "LIMIT_EXCEEDED", error.message]
-        : error instanceof DurabilityError
-          ? [503, "DURABILITY_FAILED", error.message]
+        : error instanceof UnconfirmedError
+          ? // Written, renamed, not confirmed durable: neither applied-for-sure nor refused.
+            [503, "RESULT_UNCONFIRMED", error.message]
+          : error instanceof HaltedError
+            ? [503, "NOT_READY", error.message]
+            : error instanceof DurabilityError
+              ? [503, "DURABILITY_FAILED", error.message]
           : [500, "INTERNAL", "the server failed to handle the request"];
 
   // ---- the WebSocket transport ---------------------------------------------------------------
@@ -718,6 +826,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
   return {
     app,
+    get notReady() {
+      return app.halted;
+    },
     accessToken,
     url: () => address,
     listen: (port = 0) =>

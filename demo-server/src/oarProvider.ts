@@ -59,6 +59,18 @@
  * session id and its mark. When the runtime does not know an id any more
  * (SessionNotFoundError), a new session is opened and gets the full text.
  *
+ * TRANSCRIPTS. Resuming needs claude's own record of a session: one file,
+ * `~/.claude/projects/<the session's directory, every character that is not a letter or a
+ * digit written as "-">/<session id>.jsonl` (claude 2.1.322; OAR has no call that names
+ * it). It holds the conversation, so it is removed when its session is dropped FOR GOOD:
+ * replaced by a new session (the host shows another log), or a turn without a conversation
+ * that has ended. Only that one file is removed, only for a session id this provider
+ * opened itself, in the directory this provider gave the session, and only when it is a
+ * plain file there; a path that does not look like that is left alone. NOT removed: the
+ * transcript of a conversation that merely stopped (its id is still in the session file:
+ * it can be resumed), and one whose drop a crash interrupted. A conversation's transcript
+ * therefore lives as long as the data directory's session file names it.
+ *
  * LIFETIME. A waiting process nobody used for `idleMs` (10 min) is ended (the next turn
  * opens its own); `dispose()` ends them all.
  *
@@ -66,7 +78,8 @@
  * package only when this provider is chosen; tests pass OAR's scripted runtime).
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AvailableInstallation, HostTool, HostToolResult, InstallationSnapshot, PromptRun, PromptRunOptions, ServeMcpToolsOptions, ServedMcpTools, Session, SessionOptions } from "@botiverse/oar";
 import { ProviderError } from "./claudeCliProvider";
@@ -100,6 +113,9 @@ export interface OarOptions {
   log?: (line: string) => void;
   /** The environment the sessions are cut from. Default process.env. */
   inheritedEnv?: Readonly<Record<string, string | undefined>>;
+  /** Where the runtime keeps its transcripts (TRANSCRIPTS above). Default `<HOME>/.claude/projects`
+   *  of the sessions' HOME. null: transcripts are never looked for. */
+  transcripts?: string | null;
 }
 
 const FILE = "oar-sessions.json";
@@ -248,6 +264,7 @@ export class OarProvider implements ModelProvider {
         if (stale) await this.end(stale);
         delete this.saved[scopeId];
         this.persist();
+        this.forget(known.sessionId, this.cwdOf(scopeId));
       }
       // This turn's process: the one that waits for it, or one opened now. From here it is
       // this turn's alone, and it is ended with the turn whatever happens.
@@ -255,12 +272,16 @@ export class OarProvider implements ModelProvider {
       const waited = live !== null;
       this.waiting.delete(scopeId);
       live ??= await this.openFor(scopeId, request.system);
+      const first = live;
       let taken: { settle: () => void };
       try {
         if (io.signal.aborted) throw new ProviderError(CANCELLED);
         const text = () => {
           const saved = this.saved[scopeId]!;
-          return memory !== undefined && saved.logId === memory.logId && (saved.seen === memory.before || saved.seen === memory.after) ? memory.userText : request.userText;
+          const short = memory !== undefined && saved.logId === memory.logId && (saved.seen === memory.before || saved.seen === memory.after);
+          // Which of the two, never the text: what a check of a live server reads.
+          this.options.log?.(`oar: a turn is sent the ${short ? "short form (its session has the rest)" : "full text"}, to a process that ${waited && live === first ? "waited for it" : "was opened for it"}`);
+          return short ? memory.userText : request.userText;
         };
         try {
           taken = await this.prompt(live, text(), io);
@@ -385,10 +406,35 @@ export class OarProvider implements ModelProvider {
     }
   }
 
+  private cwdOf(scopeId: string): string {
+    return join(this.options.dataDir, CWD_ROOT, createHash("sha256").update(scopeId).digest("hex").slice(0, 32));
+  }
+
+  /**
+   * Removes the runtime's transcript of a session that is dropped for good (TRANSCRIPTS
+   * above). `sessionId` is one this provider opened, `cwd` the directory it gave it. Never
+   * throws: a transcript that is not found where it is expected stays where it is.
+   */
+  private forget(sessionId: string, cwd: string): void {
+    try {
+      const root = this.options.transcripts === undefined ? join((this.options.inheritedEnv ?? process.env).HOME || homedir(), ".claude", "projects") : this.options.transcripts;
+      if (root === null || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) return;
+      const real = existsSync(cwd) ? realpathSync(cwd) : cwd;
+      const directory = join(root, real.replace(/[^A-Za-z0-9]/g, "-"));
+      const file = join(directory, `${sessionId}.jsonl`);
+      if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+      unlinkSync(file);
+      this.options.log?.("oar: the transcript of a dropped session was removed");
+      // The directory too when that was all it held (it fails, and stays, when it holds more).
+      rmdirSync(directory);
+    } catch {
+      // Left where it is.
+    }
+  }
+
   /** A process for a conversation's next turn: its session resumed, or a new session when it has none (any more). */
   private async openFor(scopeId: string, system: string): Promise<Live> {
-    const cwd = join(this.options.dataDir, CWD_ROOT, createHash("sha256").update(scopeId).digest("hex").slice(0, 32));
-    const { live, resumed } = await this.start(cwd, system, this.saved[scopeId]?.sessionId);
+    const { live, resumed } = await this.start(this.cwdOf(scopeId), system, this.saved[scopeId]?.sessionId);
     try {
       if (this.disposed) throw new ProviderError("the oar provider has been shut down");
       if (!resumed || this.saved[scopeId]?.sessionId !== live.session.id) {
@@ -417,6 +463,7 @@ export class OarProvider implements ModelProvider {
         (await this.prompt(live, request.userText, io)).settle();
       } finally {
         await this.end(live);
+        this.forget(live.session.id, cwd);
       }
     } finally {
       rmSync(cwd, { recursive: true, force: true });

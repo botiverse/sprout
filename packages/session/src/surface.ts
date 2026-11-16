@@ -28,6 +28,9 @@ import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
   CompilerApi,
   DispatchInput,
+  SessionDropReason,
+  DroppedOperation,
+  DroppedReason,
   Effect,
   FrameResult,
   GuestRuntimeFactory,
@@ -46,6 +49,7 @@ import type {
   SurfaceStatus,
   Visibility,
 } from "./types";
+import { droppedReasonOf } from "./types";
 
 /** The longest catch-up a host may choose for a resumed clock (ruling 7). */
 export const MAX_CATCH_UP_MS = 1000;
@@ -122,7 +126,8 @@ interface Call {
   diagnostics: SessionDiagnostic[];
   effects: Effect[];
   /** Operations that lost their overlay in this call. */
-  dropped: PendingOperation[];
+  /** With the reason each was dropped for, fixed in drop(). */
+  dropped: DroppedOperation[];
   frame: SurfaceFrame | null;
   /** The guest was called: its schedule may have changed. */
   guest: boolean;
@@ -159,6 +164,18 @@ function findNode(tree: readonly VNode[], id: string): VElement | null {
 }
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+/** The host's copy of a withdrawn edit, as operations (a bounded copy); null when it is not a list of them. */
+function draftOf(raw: unknown): StateOperation[] | null {
+  if (!Array.isArray(raw) || raw.length > 256) return null;
+  const operations: StateOperation[] = [];
+  for (const item of raw as unknown[]) {
+    const o = item as { op?: unknown; key?: unknown; value?: unknown } | null;
+    if (!o || typeof o !== "object" || o.op !== "set" || typeof o.key !== "string") return null;
+    operations.push({ op: "set", key: o.key, value: o.value as JsonValue });
+  }
+  return operations;
+}
 
 /** The diagnostic a log line of the guest runtime itself is (phase "timer"), or null. */
 const guestLogDiagnostic = (level: string, message: string): "RUNTIME_ERROR" | "TIMERS_DROPPED" | null =>
@@ -384,7 +401,7 @@ export class SurfaceImpl implements Surface {
     const out = this.shared.out;
     if (out?.uncertain && !this.disposed) result.uncertain = { operationId: out.operationId, attempts: out.attempts, withdrawn: out.withdrawn };
     if (call.deferred) result.deferred = true;
-    if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
+    if (call.dropped.length) result.droppedOperations = call.dropped;
     return result;
   }
 
@@ -735,7 +752,7 @@ export class SurfaceImpl implements Surface {
       const from = this.revision;
       const sent = this.shared.out && !this.shared.out.withdrawn ? this.shared.out.operationId : null;
       const withdrawn = this.shared.withdrawAll();
-      if (withdrawn.length) this.drop(withdrawn, "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
+      if (withdrawn.length) this.drop(withdrawn, "source-switched", "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
     }
     // After the withdrawal: the new instance is loaded with the confirmed state alone.
     const hadOverlay = this.cur !== null && this.cur.dropped.length > 0;
@@ -1238,11 +1255,66 @@ export class SurfaceImpl implements Surface {
     return other;
   }
 
-  /** Operations lose their overlay: reported, handed back, never sent again. */
-  private drop(operations: PendingOperation[], code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+  /**
+   * Operations lose their overlay: reported, handed back, never sent again. `reason` is
+   * the caller's: the decision that is being made here, as data. The diagnostic (`code`,
+   * `why`) is words for a person and a log; nothing reads the reason out of it.
+   */
+  private drop(operations: PendingOperation[], reason: SessionDropReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+    this.handBack(operations, reason, code, why);
+  }
+
+  /** The list is written here and nowhere else. `reason`: the session's own (drop(),
+   *  one of SESSION_DROP_REASONS), or a host's from a `withdrawn` receipt, validated (droppedReasonOf). */
+  private handBack(operations: PendingOperation[], reason: DroppedReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
     if (operations.length === 0) return;
-    this.cur!.dropped.push(...operations);
+    for (const p of operations) this.cur!.dropped.push({ operationId: p.operationId, operations: p.operations, reason });
     this.report(code, "state", `${why}; taken back, not sent again: ${operations.map((p) => p.operationId).join(", ")}`);
+  }
+
+  /**
+   * The host withdrew a local edit before it left the host (StateReceipt "withdrawn").
+   * Not an answer of the server: no denial, no conflict of a request. The named
+   * operation and the edits after it lose their overlay with the receipt's reason; an
+   * operation that is out AHEAD of it stays out and is answered by its own receipt.
+   */
+  private withdrawnByHost(receipt: Extract<StateReceipt, { type: "withdrawn" }>): void {
+    const shared = this.shared;
+    const id = receipt.operationId;
+    const at = shared.pending.findIndex((p) => p.operationId === id);
+    const out = shared.out;
+    if (at < 0) {
+      if (out && out.operationId === id && out.withdrawn) {
+        // Its overlay went earlier (and was handed back then); the host now says it never
+        // left: nothing is waited for any more. Nothing to hand back a second time.
+        shared.out = null;
+      } else if (!shared.fenced.delete(id)) {
+        // Not waiting: settled before, withdrawn before (a repeated receipt), or never this surface's.
+        this.report("STALE_RECEIPT", "state", `operation ${String(id).slice(0, 80)} is not waiting`);
+        return;
+      }
+    } else {
+      // The named one is the request that is out: the host says it was never sent on, so
+      // no answer will come for it.
+      if (out && out.operationId === id) shared.out = null;
+      // The receipt's reason as data: one of DROP_REASONS, or (a newer host) its own word
+      // passed on as it is; what is not a short string is "unspecified". Never a guess.
+      const reason = droppedReasonOf(receipt.reason);
+      const gone = shared.pending.splice(at);
+      this.handBack(gone, reason, "STATE_CONFLICT", `the host withdrew ${String(id).slice(0, 80)} before it was sent (${reason})${gone.length > 1 ? ` and the ${gone.length - 1} later change${gone.length === 2 ? "" : "s"} made on it` : ""}`);
+      const draft = draftOf(receipt.draftOperations);
+      const entry = this.cur!.dropped.find((d) => d.operationId === id);
+      if (draft && entry) entry.draftOperations = draft;
+    }
+    // The confirmed state the host holds: newer is a confirmed state from elsewhere (what
+    // is still unconfirmed here was computed on older data); equal or older moves nothing.
+    if (receipt.revision > shared.revision) {
+      this.concurrent(receipt.revision, receipt.state);
+      this.sendNext();
+    } else {
+      this.sendNext();
+      this.rerenderFromState();
+    }
   }
 
   /**
@@ -1252,7 +1324,7 @@ export class SurfaceImpl implements Surface {
    */
   private concurrent(revision: number, state: SharedObject): void {
     if (!this.shared.advance(revision, state)) return;
-    this.drop(this.shared.withdrawAll(), "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
+    this.drop(this.shared.withdrawAll(), "concurrent-state", "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
     // The revision fence (ruling 5), only with the host's declared guarantee: this
     // confirmed revision is above what the unanswered request expected, so that request
     // can add no write after it. It stops blocking; new interactions start from here.
@@ -1308,6 +1380,10 @@ export class SurfaceImpl implements Surface {
       else this.concurrent(receipt.revision, receipt.state);
       return this.close(call);
     }
+    if (receipt.type === "withdrawn") {
+      this.withdrawnByHost(receipt);
+      return this.close(call);
+    }
     const out = shared.out;
     if (!out || out.operationId !== receipt.operationId) {
       if (shared.fenced.delete(receipt.operationId)) {
@@ -1335,12 +1411,12 @@ export class SurfaceImpl implements Surface {
       // operations were computed on: the confirmed state plus this operation.
       const proven = receipt.revision > shared.revision && sameJson(receipt.state, applyOperations(shared.confirmed, head.operations));
       shared.advance(receipt.revision, receipt.state);
-      if (!proven) this.drop(shared.pending.splice(0), "STATE_CONFLICT", `${head.operationId} was accepted as revision ${receipt.revision} with a state that is not this surface's own next state`);
+      if (!proven) this.drop(shared.pending.splice(0), "concurrent-state", "STATE_CONFLICT", `${head.operationId} was accepted as revision ${receipt.revision} with a state that is not this surface's own next state`);
     } else if (receipt.type === "conflict") {
       shared.advance(receipt.revision, receipt.state);
-      this.drop([head, ...shared.pending.splice(0)], "STATE_CONFLICT", `the state changed to revision ${receipt.revision} before ${head.operationId}`);
+      this.drop([head, ...shared.pending.splice(0)], "conflict", "STATE_CONFLICT", `the state changed to revision ${receipt.revision} before ${head.operationId}`);
     } else {
-      this.drop([head, ...shared.pending.splice(0)], "STATE_DENIED", String(receipt.code).slice(0, 80));
+      this.drop([head, ...shared.pending.splice(0)], "denied", "STATE_DENIED", String(receipt.code).slice(0, 80));
     }
     this.sendNext();
     this.rerenderFromState();

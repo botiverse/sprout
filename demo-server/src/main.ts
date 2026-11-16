@@ -40,6 +40,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { accessTokenFromFile } from "./accessToken";
 import { ClaudeCliProvider } from "./claudeCliProvider";
+import { legacyEngineMigration } from "./legacyMigration";
 import { appendFileSync } from "node:fs";
 import { ScriptedProvider, TOKEN_CADENCE, parseCadence } from "./provider";
 import type { ModelProvider } from "./provider";
@@ -92,6 +93,7 @@ async function main(): Promise<void> {
   // Read before anything listens; a file that is not private stops the start.
   const tokenFile = env.SPROUT_ACCESS_TOKEN_FILE ? resolve(env.SPROUT_ACCESS_TOKEN_FILE) : null;
   const stableToken = tokenFile ? accessTokenFromFile(tokenFile) : null;
+  const migrate = legacyEngineMigration();
   server = createDemoServer({
     ...(stableToken ? { accessToken: stableToken.token } : {}),
     maxRecords: int("SPROUT_MAX_RECORDS", 20_000),
@@ -105,9 +107,15 @@ async function main(): Promise<void> {
     ...(env.SPROUT_PUBLIC_HOST ? { publicHost: env.SPROUT_PUBLIC_HOST.toLowerCase() } : {}),
     log: (line) => console.log(line),
     ...(trace ? { trace } : {}),
+    // A data file from before the engine's snapshot format V2 (dataFile.ts). undefined
+    // until the engine's package has the conversion: such a file is then refused, and kept.
+    ...(migrate ? { migrateLegacyEngineSnapshot: migrate } : {}),
   });
   const { url } = await server.listen(int("SPROUT_PORT", 8787));
-  console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})`);
+  // The data file could not be loaded (the reason was logged, once, when the server was
+  // made): the process stays up, not ready, so that the reason can be read at /api/health
+  // instead of scrolling by in a restart loop. It takes no write and runs no turn.
+  console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})${server.notReady ? " — NOT READY, see above" : ""}`);
   if (stableToken) {
     // A token from a file is never written to the log, in any form.
     console.log(`demo access token: in ${tokenFile} (${stableToken.created ? "made now" : "kept"}, mode 0600; not printed)`);

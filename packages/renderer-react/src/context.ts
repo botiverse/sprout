@@ -13,6 +13,30 @@ export interface SproutSurfaceContext {
   idPrefix: string;
   /** Hand a link to the host. The host shows the real target and decides; nothing navigates here. */
   openLink(url: string): void;
+  /**
+   * true while the surface is a preview without a source revision: no link may open, and
+   * an anchor must not carry an address the browser could follow by itself. A component
+   * that draws its own anchor spreads `linkProps(href)` on it and need not look at this.
+   */
+  linksHeld: boolean;
+  /**
+   * The attributes of an anchor this component draws for `href`: spread them on the
+   * `<a>`. Live: `href`, `target` (default "_blank") and `rel`. In a preview: no `href`
+   * and no `target` at all (nothing to follow, nothing to strip), the surface's mark
+   * `data-sprout-link-held`, and a `ref` that tells the surface which address the
+   * element stands for (kept in the surface's memory, so that a click can say what was
+   * not opened). A click goes through the surface's gate either way.
+   */
+  linkProps(href: string | undefined, target?: string): SproutLinkProps;
+}
+
+/** What `linkProps` returns: spread on an `<a>`. */
+export interface SproutLinkProps {
+  href?: string;
+  target?: string;
+  rel?: string;
+  "data-sprout-link-held"?: "";
+  ref(element: Element | null): void;
 }
 
 export const SurfaceContext = createContext<SproutSurfaceContext | null>(null);

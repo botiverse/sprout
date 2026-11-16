@@ -46,7 +46,7 @@ import {
   TabsTab,
   TextLink,
 } from "@botiverse/raft-ui";
-import { useTextInputGuard } from "@genui/renderer-react";
+import { useSproutSurface, useTextInputGuard } from "@genui/renderer-react";
 import type { RendererMap } from "@genui/renderer-react";
 import type { AVATAR_SIZES, AVATAR_TYPES, BADGE_APPEARANCE, BADGE_VARIANTS, BUTTON_SIZES, BUTTON_VARIANTS, CELL_ALIGN, LINK_VARIANTS, PROGRESS_SIZES, PROGRESS_VARIANTS, SEPARATOR_ORIENTATION, TABS_VARIANTS } from "./catalog";
 import { INPUT_VALUE_MAX, RAFT_UI_SVG_EXTRAS } from "./catalog";
@@ -219,14 +219,19 @@ const GAvatar = ({ name = "", size = "md", type = "human" }: { name?: string; si
 
 const GSeparator = ({ orientation }: { orientation?: (typeof SEPARATOR_ORIENTATION)[number] }) => <Separator orientation={orientation} />;
 
-const GLink = ({ href, variant, onClick, children }: Kids & { href?: string; variant?: (typeof LINK_VARIANTS)[number]; onClick?: Handler }) =>
-  href ? (
-    // An http(s) page (the `url` schema). The click does not navigate: the surface stops
-    // it at its root and hands the URL to the host (SproutHostAdapters.openLink).
-    <MarkdownLink href={href} target="_blank" rel="noopener noreferrer" onClick={() => onClick?.()}>{children}</MarkdownLink>
-  ) : (
-    <TextLink variant={variant} onClick={() => onClick?.()}>{children}</TextLink>
-  );
+const GLink = ({ href, variant, onClick, children }: Kids & { href?: string; variant?: (typeof LINK_VARIANTS)[number]; onClick?: Handler }) => {
+  const surface = useSproutSurface();
+  if (!href) return <TextLink variant={variant} onClick={() => onClick?.()}>{children}</TextLink>;
+  // An http(s) page (the `url` schema). The click does not navigate: the surface stops
+  // it at its root and hands the URL to the host (SproutHostAdapters.openLink).
+  // The anchor's address comes from the surface (linkProps): href, target "_blank" and
+  // rel "noopener noreferrer" when links are live; in a preview without a source
+  // revision NO href and NO target are rendered at all (the surface keeps the address
+  // in its own memory), so there is never an address in the document to follow.
+  // Outside a surface (the component drawn on its own) it is the plain external link.
+  const link = surface ? surface.linkProps(href, "_blank") : { href, target: "_blank", rel: "noopener noreferrer" };
+  return <MarkdownLink {...link} onClick={() => onClick?.()}>{children}</MarkdownLink>;
+};
 
 // ---- SVG elements beyond the portable primitives ------------------------------------------
 type SvgProps = Record<string, unknown> & { children?: ReactNode; onClick?: Handler };

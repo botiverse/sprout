@@ -1,0 +1,826 @@
+{
+ "fixture": "legacy-unfinished-action",
+ "about": "As legacy-quiet, then one more write, then a SECOND action that was accepted and whose agent turn had not finished when the server process was killed (SIGKILL).",
+ "producedBy": {
+  "script": "demo-server/scripts/make-legacy-fixtures.mjs",
+  "arguments": "--old=<the old checkout> --out=test-fixtures/engine-snapshots",
+  "oldCommit": "02a79658220affb8c7185672df846f4a39461bf0",
+  "oldServerBuild": {
+   "file": "demo-server/dist/server.mjs",
+   "sha256": "cd8074beda858b1ba10586f845ff6d5de621d309d8fe8df2787905e9fdde1468"
+  },
+  "oldEngine": {
+   "package": "@sprout-ui/state-action",
+   "version": "0.1.0",
+   "source": "packages/state-action (bundled into the server build)"
+  }
+ },
+ "dataFile": {
+  "name": "legacy-unfinished-action.json",
+  "shape": "{ format: 1, engine: <JSON text of the engine's snapshot>, host: <the demo host's records> }",
+  "bytes": "exactly as the old server wrote sprout-demo.json",
+  "sha256": "88441b741a8f48a129a0554883b87bc1426868879c066919cb24b256b9621785",
+  "length": 16036
+ },
+ "notDeterministic": [
+  "every `at` (the old server's clock)",
+  "host.logId (random, made with the file)",
+  "the bytes and sha256 of the data file, for those two reasons"
+ ],
+ "fixedByTheScript": {
+  "scopeId": "channel-generative-ui",
+  "viewers": [
+   "fixture-a",
+   "fixture-b"
+  ],
+  "gesture": {
+   "sessionInstanceId": "fixture-session-1",
+   "runtimeEpoch": 1,
+   "frameRevision": 3
+  },
+  "ids": "clientMessageId m-fixture-000N, operationId op-*, requestId act-req-N"
+ },
+ "phases": [
+  {
+   "note": "the conversation of legacy-quiet and one more write, then a clean stop",
+   "server": {
+    "build": "demo-server/dist/server.mjs",
+    "environment": {
+     "SPROUT_PROVIDER": "scripted",
+     "SPROUT_SCRIPTED_CADENCE": "200-400:1-2"
+    }
+   },
+   "requests": [
+    {
+     "n": 1,
+     "method": "POST",
+     "path": "/api/chat/send",
+     "body": {
+      "viewerId": "fixture-a",
+      "scopeId": "channel-generative-ui",
+      "clientMessageId": "m-fixture-0001",
+      "text": "a to-do list",
+      "delivery": "stream"
+     },
+     "status": 200,
+     "response": {
+      "userMessage": {
+       "kind": "user",
+       "id": "u_1",
+       "seq": 1,
+       "version": 1,
+       "at": 1794845359861,
+       "actorId": "viewer:fixture-a",
+       "clientMessageId": "m-fixture-0001",
+       "text": "a to-do list"
+      },
+      "agentMessage": {
+       "kind": "agent",
+       "id": "a_1",
+       "seq": 2,
+       "version": 1,
+       "at": 1794845359861,
+       "turnId": "gen_1",
+       "cause": {
+        "kind": "generate",
+        "userMessageId": "u_1"
+       },
+       "status": "running",
+       "text": "Here is a shared to-do list.\n\n```genui id=ui-1\nconst ITEMS = [\"Draft the spec\",\"Extract the compiler\",\"Write the renderer\",\"Run it on a phone\"];\n\nexport default function Todos() {\n  const [done, setDone] = useSharedState(\"done\", {});\n  const [note, setNote] = useSharedState(\"note\", \"\");\n  const [summary] = useSharedState(\"summary\", \"\");\n  const count = ITEMS",
+       "tools": [],
+       "delivery": "stream",
+       "provider": "scripted",
+       "surface": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 0
+      },
+      "duplicate": false
+     }
+    },
+    {
+     "n": 2,
+     "method": "POST",
+     "path": "/api/chat/send",
+     "body": {
+      "viewerId": "fixture-a",
+      "scopeId": "channel-generative-ui",
+      "clientMessageId": "m-fixture-0002",
+      "text": "a counter",
+      "delivery": "stream"
+     },
+     "status": 200,
+     "response": {
+      "userMessage": {
+       "kind": "user",
+       "id": "u_2",
+       "seq": 3,
+       "version": 1,
+       "at": 1794845359912,
+       "actorId": "viewer:fixture-a",
+       "clientMessageId": "m-fixture-0002",
+       "text": "a counter"
+      },
+      "agentMessage": {
+       "kind": "agent",
+       "id": "a_2",
+       "seq": 4,
+       "version": 1,
+       "at": 1794845359912,
+       "turnId": "gen_2",
+       "cause": {
+        "kind": "generate",
+        "userMessageId": "u_2"
+       },
+       "status": "running",
+       "text": "Here is a shared counter.\n\n```genui id=ui-2\nexport default function Counter() {\n  const [n, setN] = useSharedState(\"count\", 0);\n  return (\n    <Row gap=\"sm\" wrap>\n      <Button onClick={() => setN(n - 1)}>-</Button>\n      <Text>{n}</Text>\n      <Button variant=\"primary\" onClick={() => setN(n + 1)}>+</Button>\n      <Button onClick={() => raft.reply(\"summarize",
+       "tools": [],
+       "delivery": "stream",
+       "provider": "scripted",
+       "surface": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-2",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 0
+      },
+      "duplicate": false
+     }
+    },
+    {
+     "n": 3,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 0,
+       "operationId": "op-init-1",
+       "operations": [
+        {
+         "op": "init",
+         "initialState": {
+          "done": {},
+          "note": ""
+         }
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "accepted",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 1,
+       "state": {
+        "done": {},
+        "note": ""
+       },
+       "operationId": "op-init-1"
+      }
+     }
+    },
+    {
+     "n": 4,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 1,
+       "operationId": "op-set-1",
+       "operations": [
+        {
+         "op": "set",
+         "key": "done",
+         "value": {
+          "Draft the spec": true
+         }
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "accepted",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 2,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": ""
+       },
+       "operationId": "op-set-1"
+      }
+     }
+    },
+    {
+     "n": 5,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 2,
+       "operationId": "op-set-2",
+       "operations": [
+        {
+         "op": "set",
+         "key": "note",
+         "value": "synthetic note"
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "accepted",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 3,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note"
+       },
+       "operationId": "op-set-2"
+      }
+     }
+    },
+    {
+     "n": 6,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-b",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 1,
+       "operationId": "op-stale-1",
+       "operations": [
+        {
+         "op": "set",
+         "key": "note",
+         "value": "a late write"
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "conflict",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 3,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note"
+       },
+       "operationId": "op-stale-1"
+      }
+     }
+    },
+    {
+     "n": 7,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 2,
+       "operationId": "op-set-2",
+       "operations": [
+        {
+         "op": "set",
+         "key": "note",
+         "value": "synthetic note"
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "accepted",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 3,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note"
+       },
+       "operationId": "op-set-2"
+      }
+     }
+    },
+    {
+     "n": 8,
+     "method": "POST",
+     "path": "/api/action",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "action": "reply",
+       "requestId": "act-req-1",
+       "expectedStateRevision": 3,
+       "payload": {
+        "text": "summarize"
+       }
+      },
+      "gesture": {
+       "sessionInstanceId": "fixture-session-1",
+       "runtimeEpoch": 1,
+       "frameRevision": 3
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "receipt",
+       "actionId": "act_1",
+       "requestId": "act-req-1",
+       "committedStateRevision": 3,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note"
+       },
+       "status": "queued"
+      }
+     }
+    },
+    {
+     "n": 9,
+     "method": "POST",
+     "path": "/api/action",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "action": "reply",
+       "requestId": "act-req-1",
+       "expectedStateRevision": 3,
+       "payload": {
+        "text": "summarize"
+       }
+      },
+      "gesture": {
+       "sessionInstanceId": "fixture-session-1",
+       "runtimeEpoch": 1,
+       "frameRevision": 3
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "receipt",
+       "actionId": "act_1",
+       "requestId": "act-req-1",
+       "committedStateRevision": 3,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note"
+       },
+       "status": "duplicate"
+      }
+     }
+    },
+    {
+     "n": 10,
+     "method": "GET",
+     "path": "/api/state?viewerId=fixture-a&scopeId=channel-generative-ui&surfaceId=ui-1&surfaceGeneration=1&stateSchemaVersion=1",
+     "status": 200,
+     "response": {
+      "snapshot": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 4,
+       "state": {
+        "done": {
+         "Draft the spec": true
+        },
+        "note": "synthetic note",
+        "summary": "1 done (Draft the spec); note: \"synthetic note\""
+       }
+      }
+     }
+    },
+    {
+     "n": 11,
+     "method": "GET",
+     "path": "/api/chat/messages?scopeId=channel-generative-ui",
+     "status": 200,
+     "response": {
+      "messages": [
+       {
+        "kind": "user",
+        "id": "u_1",
+        "seq": 1,
+        "version": 1,
+        "at": 1794845359861,
+        "actorId": "viewer:fixture-a",
+        "clientMessageId": "m-fixture-0001",
+        "text": "a to-do list"
+       },
+       {
+        "kind": "agent",
+        "id": "a_1",
+        "seq": 2,
+        "version": 2,
+        "at": 1794845359861,
+        "turnId": "gen_1",
+        "cause": {
+         "kind": "generate",
+         "userMessageId": "u_1"
+        },
+        "status": "done",
+        "text": "Here is a shared to-do list.\n\n```genui id=ui-1\nconst ITEMS = [\"Draft the spec\",\"Extract the compiler\",\"Write the renderer\",\"Run it on a phone\"];\n\nexport default function Todos() {\n  const [done, setDone] = useSharedState(\"done\", {});\n  const [note, setNote] = useSharedState(\"note\", \"\");\n  const [summary] = useSharedState(\"summary\", \"\");\n  const count = ITEMS.filter((item) => done[item]).length;\n  return (\n    <Card>\n      <CardHeader>\n        <CardTitle>Shared to-do list</CardTitle>\n        <CardDescription>{count} of {ITEMS.length} done. Ticks, the note and the agent's summary are shared state on the server.</CardDescription>\n      </CardHeader>\n      <CardContent>\n        <Stack gap=\"sm\">\n          <Progress value={count} max={ITEMS.length} label=\"Progress\" showValue />\n          {ITEMS.map((item) => (\n            <Checkbox key={item} label={item} checked={done[item] === true} onCheckedChange={(c) => setDone({ ...done, [item]: c })} />\n          ))}\n          <Input label=\"Note\" value={note} onChange={(e) => setNote(e.target.value)} />\n          <Text>{summary ? \"Agent's summary: \" + summary : \"No summary yet.\"}</Text>\n          <Row gap=\"sm\" wrap>\n            <Button variant=\"primary\" onClick={() => raft.reply(\"summarize\")}>Ask the agent to summarize</Button>\n            <Button onClick={() => raft.reply(\"restyle\")}>Ask for a new version</Button>\n          </Row>\n        </Stack>\n      </CardContent>\n    </Card>\n  );\n}\n```\n\nScripted provider: no model was called.\n",
+        "tools": [],
+        "delivery": "stream",
+        "provider": "scripted",
+        "surface": {
+         "scopeId": "channel-generative-ui",
+         "surfaceId": "ui-1",
+         "surfaceGeneration": 1,
+         "stateSchemaVersion": 1
+        },
+        "sourceRevision": 1,
+        "source": "const ITEMS = [\"Draft the spec\",\"Extract the compiler\",\"Write the renderer\",\"Run it on a phone\"];\n\nexport default function Todos() {\n  const [done, setDone] = useSharedState(\"done\", {});\n  const [note, setNote] = useSharedState(\"note\", \"\");\n  const [summary] = useSharedState(\"summary\", \"\");\n  const count = ITEMS.filter((item) => done[item]).length;\n  return (\n    <Card>\n      <CardHeader>\n        <CardTitle>Shared to-do list</CardTitle>\n        <CardDescription>{count} of {ITEMS.length} done. Ticks, the note and the agent's summary are shared state on the server.</CardDescription>\n      </CardHeader>\n      <CardContent>\n        <Stack gap=\"sm\">\n          <Progress value={count} max={ITEMS.length} label=\"Progress\" showValue />\n          {ITEMS.map((item) => (\n            <Checkbox key={item} label={item} checked={done[item] === true} onCheckedChange={(c) => setDone({ ...done, [item]: c })} />\n          ))}\n          <Input label=\"Note\" value={note} onChange={(e) => setNote(e.target.value)} />\n          <Text>{summary ? \"Agent's summary: \" + summary : \"No summary yet.\"}</Text>\n          <Row gap=\"sm\" wrap>\n            <Button variant=\"primary\" onClick={() => raft.reply(\"summarize\")}>Ask the agent to summarize</Button>\n            <Button onClick={() => raft.reply(\"restyle\")}>Ask for a new version</Button>\n          </Row>\n        </Stack>\n      </CardContent>\n    </Card>\n  );\n}\n"
+       },
+       {
+        "kind": "user",
+        "id": "u_2",
+        "seq": 3,
+        "version": 1,
+        "at": 1794845359912,
+        "actorId": "viewer:fixture-a",
+        "clientMessageId": "m-fixture-0002",
+        "text": "a counter"
+       },
+       {
+        "kind": "agent",
+        "id": "a_2",
+        "seq": 4,
+        "version": 2,
+        "at": 1794845359912,
+        "turnId": "gen_2",
+        "cause": {
+         "kind": "generate",
+         "userMessageId": "u_2"
+        },
+        "status": "done",
+        "text": "Here is a shared counter.\n\n```genui id=ui-2\nexport default function Counter() {\n  const [n, setN] = useSharedState(\"count\", 0);\n  return (\n    <Row gap=\"sm\" wrap>\n      <Button onClick={() => setN(n - 1)}>-</Button>\n      <Text>{n}</Text>\n      <Button variant=\"primary\" onClick={() => setN(n + 1)}>+</Button>\n      <Button onClick={() => raft.reply(\"summarize\")}>Summarize</Button>\n    </Row>\n  );\n}\n```\n\nScripted provider: no model was called.\n",
+        "tools": [],
+        "delivery": "stream",
+        "provider": "scripted",
+        "surface": {
+         "scopeId": "channel-generative-ui",
+         "surfaceId": "ui-2",
+         "surfaceGeneration": 1,
+         "stateSchemaVersion": 1
+        },
+        "sourceRevision": 1,
+        "source": "export default function Counter() {\n  const [n, setN] = useSharedState(\"count\", 0);\n  return (\n    <Row gap=\"sm\" wrap>\n      <Button onClick={() => setN(n - 1)}>-</Button>\n      <Text>{n}</Text>\n      <Button variant=\"primary\" onClick={() => setN(n + 1)}>+</Button>\n      <Button onClick={() => raft.reply(\"summarize\")}>Summarize</Button>\n    </Row>\n  );\n}\n"
+       },
+       {
+        "kind": "agent",
+        "id": "r_act_1",
+        "seq": 5,
+        "version": 3,
+        "at": 1794845359984,
+        "turnId": "act_1",
+        "cause": {
+         "kind": "action",
+         "actionId": "act_1",
+         "action": "reply",
+         "label": "summarize",
+         "actorId": "viewer:fixture-a",
+         "messageId": "a_1",
+         "surfaceId": "ui-1"
+        },
+        "status": "done",
+        "text": "Summary saved to ui-1 (state revision 4): 1 done (Draft the spec); note: \"synthetic note\".\n",
+        "tools": [
+         "read_state(ui-1) -> ok",
+         "patch_state(ui-1, summary, expectedRevision 3) -> ok"
+        ],
+        "delivery": "stream",
+        "provider": "scripted",
+        "surface": null,
+        "sourceRevision": 0
+       }
+      ]
+     }
+    },
+    {
+     "n": 12,
+     "method": "POST",
+     "path": "/api/state/propose",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "expectedRevision": 4,
+       "operationId": "op-set-3",
+       "operations": [
+        {
+         "op": "set",
+         "key": "done",
+         "value": {
+          "Draft the spec": true,
+          "Review the plan": true
+         }
+        }
+       ]
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "accepted",
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "revision": 5,
+       "state": {
+        "done": {
+         "Draft the spec": true,
+         "Review the plan": true
+        },
+        "note": "synthetic note",
+        "summary": "1 done (Draft the spec); note: \"synthetic note\""
+       },
+       "operationId": "op-set-3"
+      }
+     }
+    }
+   ],
+   "stopped": {
+    "signal": "SIGTERM",
+    "exit": {
+     "code": 0,
+     "signal": null
+    }
+   }
+  },
+  {
+   "note": "started again, slow; the second action is accepted; the process is killed while its turn runs",
+   "server": {
+    "build": "demo-server/dist/server.mjs",
+    "environment": {
+     "SPROUT_PROVIDER": "scripted",
+     "SPROUT_SCRIPTED_DELAY_MS": "5000"
+    }
+   },
+   "requests": [
+    {
+     "n": 13,
+     "method": "POST",
+     "path": "/api/action",
+     "body": {
+      "viewerId": "fixture-a",
+      "input": {
+       "identity": {
+        "scopeId": "channel-generative-ui",
+        "surfaceId": "ui-1",
+        "surfaceGeneration": 1,
+        "stateSchemaVersion": 1
+       },
+       "sourceRevision": 1,
+       "action": "reply",
+       "requestId": "act-req-2",
+       "expectedStateRevision": 5,
+       "payload": {
+        "text": "summarize"
+       }
+      },
+      "gesture": {
+       "sessionInstanceId": "fixture-session-1",
+       "runtimeEpoch": 1,
+       "frameRevision": 3
+      }
+     },
+     "status": 200,
+     "response": {
+      "outcome": {
+       "kind": "receipt",
+       "actionId": "act_2",
+       "requestId": "act-req-2",
+       "committedStateRevision": 5,
+       "state": {
+        "done": {
+         "Draft the spec": true,
+         "Review the plan": true
+        },
+        "note": "synthetic note",
+        "summary": "1 done (Draft the spec); note: \"synthetic note\""
+       },
+       "status": "queued"
+      }
+     }
+    }
+   ],
+   "stopped": {
+    "signal": "SIGKILL",
+    "exit": {
+     "code": null,
+     "signal": "SIGKILL"
+    }
+   }
+  }
+ ],
+ "checkedInTheSavedFile": {
+  "pending": "the action act_2 (requestId act-req-2) is accepted and NOT finished",
+  "what shows it": {
+   "engine.outbox": "has the entry with actionId act_2 (1 entries: act_2)",
+   "host.deliveries[\"act_2\"].status": "running",
+   "host.deliveries[\"act_2\"].attempts": 1,
+   "host.deliveries[\"act_2\"].journal": [
+    "read_state {\"surfaceId\":\"ui-1\"}",
+    "patch_state {\"surfaceId\":\"ui-1\",\"key\":\"summary\",\"value\":\"2 done (Draft the spec, Review the plan); note: \\\"synthetic note\\\"\",\"expectedRevision\":5}"
+   ],
+   "host.messages[scope] r_act_2": {
+    "status": "running",
+    "text": "",
+    "tools": [
+     "read_state(ui-1) -> ok",
+     "patch_state(ui-1, summary, expectedRevision 5) -> ok"
+    ]
+   },
+   "host.turns[scope] act_2": [
+    "running"
+   ]
+  },
+  "the surface in the file": {
+   "revision": 6,
+   "state": {
+    "done": {
+     "Draft the spec": true,
+     "Review the plan": true
+    },
+    "note": "synthetic note",
+    "summary": "2 done (Draft the spec, Review the plan); note: \"synthetic note\""
+   }
+  },
+  "note": "The turn's patch of `summary` (its second tool call) is already saved: the state is at the revision above. Only the turn's end is missing.",
+  "the first action, for comparison": {
+   "actionId": "act_1",
+   "status": "done"
+  }
+ },
+ "restartControl": {
+  "what": "The OLD server was started on a COPY of this fixture (fast scripted provider) and left to itself. The copy is not kept.",
+  "observed": {
+   "redelivered": "the action act_2 was delivered to the agent again, once",
+   "delivery after": {
+    "status": "done",
+    "attempts": 2,
+    "journal": [
+     "read_state",
+     "patch_state"
+    ]
+   },
+   "reply message after": {
+    "id": "r_act_2",
+    "status": "done",
+    "text": "Summary saved to ui-1 (state revision 6): 2 done (Draft the spec, Review the plan); note: \"synthetic note\".\n",
+    "tools": [
+     "read_state(ui-1) -> ok",
+     "patch_state(ui-1, summary, expectedRevision 5) -> ok"
+    ]
+   },
+   "state after": {
+    "revision": 6,
+    "state": {
+     "done": {
+      "Draft the spec": true,
+      "Review the plan": true
+     },
+     "note": "synthetic note",
+     "summary": "2 done (Draft the spec, Review the plan); note: \"synthetic note\""
+    }
+   },
+   "state revision changed by the second run": false,
+   "the same action sent again afterwards": {
+    "kind": "receipt",
+    "status": "duplicate",
+    "actionId": "act_2"
+   },
+   "turn entries for the action": [
+    "done"
+   ],
+   "messages after": [
+    "u_1 user",
+    "a_1 agent done",
+    "u_2 user",
+    "a_2 agent done",
+    "r_act_1 agent done",
+    "r_act_2 agent done"
+   ],
+   "clean stop": {
+    "code": 0,
+    "signal": null
+   }
+  }
+ },
+ "secrets": "no run's access token, no string of 32+ hex or 43+ base64 characters, no token or secret named"
+}

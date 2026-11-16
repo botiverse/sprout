@@ -22,8 +22,17 @@ export const A = "viewer:a";
 export const B = "viewer:b";
 export const GESTURE: GestureClaim = { sessionInstanceId: "sess-1", runtimeEpoch: 1, frameRevision: 3 };
 
+/**
+ * Most tests write to surfaces no turn of the server made (`ident("todos", ...)`): the
+ * source of such a surface is "published" by the test, as a host around this server would
+ * (AppOptions.externalSourceAuthority), at revision 1, which is the `sourceRevision` the
+ * request makers below send. A surface the server itself holds a source for (a chat
+ * message's interface) is never asked here: its own record decides.
+ */
+export const SOURCES_AT_1 = { externalSourceAuthority: () => 1 } satisfies Partial<AppOptions>;
+
 export function makeApp(dataDir: string, options: Partial<AppOptions> = {}): DemoApp {
-  return new DemoApp({ dataDir, provider: new ScriptedProvider(), ...options });
+  return new DemoApp({ dataDir, provider: new ScriptedProvider(), ...SOURCES_AT_1, ...options });
 }
 export const set = (identity: SurfaceIdentity, operationId: string, expectedRevision: number, key: string, value: JsonValue): ProposeStateInput => ({ identity, sourceRevision: 1, expectedRevision, operationId, operations: [{ op: "set", key, value }] });
 export const init = (identity: SurfaceIdentity, operationId: string, initialState: Record<string, JsonValue>): ProposeStateInput => ({ identity, sourceRevision: 1, expectedRevision: 0, operationId, operations: [{ op: "init", initialState }] });

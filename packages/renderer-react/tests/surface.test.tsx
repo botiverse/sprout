@@ -386,6 +386,51 @@ describe("a stream handle that ends without a completion (ruling 15(2))", () => 
     m.unmount();
   });
 
+  it("a new run after a cancelled or failed one: the block stops saying stopped / failed at once, before the new run's first text", () => {
+    const { stream, m, box } = streaming();
+    const first = stream.start();
+    first.appendSource(HELLO.slice(0, CUT));
+    first.cancel("stopped here");
+    expect(box().getAttribute("data-sprout-status")).toBe("cancelled");
+
+    // Generate again: nothing has arrived yet.
+    const second = stream.start();
+    expect(box().getAttribute("data-sprout-status")).toBe("preview");
+    expect(box().getAttribute("data-sprout-inert")).toBe("source-replaced");
+    expect(box().querySelector("[data-sprout-problems]")!.textContent).not.toContain("stopped");
+    expect(box().querySelector("[data-code]")).toBe(null);
+    // The old preview is still the picture, and still read-only.
+    expect(text(m.container)).toBe("count 0");
+    expect(tree(m.container).hasAttribute("inert")).toBe(true);
+    // The old run's late data does nothing; the new run draws and finishes.
+    expect(first.appendSource(HELLO.slice(CUT))).toBe(false);
+    second.appendSource(HELLO);
+    expect(second.finishSource({ length: HELLO.length })).toBe(true);
+    expect([box().getAttribute("data-sprout-status"), box().getAttribute("data-sprout-inert")]).toEqual(["ready", null]);
+    button(m.container, "add").click();
+    expect(text(m.container)).toBe("count 1add");
+
+    // The same after a failure, and when the failed run had drawn nothing.
+    const third = stream.start();
+    third.fail("the connection was lost");
+    expect(box().getAttribute("data-sprout-status")).toBe("error");
+    stream.start();
+    expect(box().getAttribute("data-sprout-status")).not.toBe("error");
+    expect(box().textContent).not.toContain("the connection was lost");
+    m.unmount();
+
+    const empty = streaming("e2");
+    empty.stream.start().cancel();
+    expect(empty.box().getAttribute("data-sprout-status")).toBe("cancelled");
+    const again = empty.stream.start();
+    expect(empty.box().getAttribute("data-sprout-status")).not.toBe("cancelled");
+    expect(empty.box().querySelector("[data-sprout-problems]")).toBe(null);
+    again.appendSource(HELLO);
+    again.finishSource({ length: HELLO.length });
+    expect(empty.box().getAttribute("data-sprout-status")).toBe("ready");
+    empty.m.unmount();
+  });
+
   it("a surface that mounts after the cancel shows the cancelled preview; cancelled before anything arrived says so", () => {
     const stream = createSourceStream();
     const run = stream.start();

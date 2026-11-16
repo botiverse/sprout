@@ -445,11 +445,14 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     let revision = ++revisionRef.current;
     // The session knows this revision (something of it was given to it).
     let begun = false;
+    // The revision on screen ended as cancelled / error.
+    let ended = false;
     /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
     const abandon = (state: "cancelled" | "error", message: string | undefined) => {
       // A revision of which nothing arrived yet is made known first, so that it can end.
       if (!begun) call("source", surface, (s) => s.setSource({ revision, source: stream.text, finished: false }));
       begun = true;
+      ended = true;
       call("abandon", surface, (s) => s.abandonSource({ revision, state, ...(message === undefined ? {} : { message }) }));
     };
     // What the handle already holds: at once, in this commit. Also its end: a surface
@@ -472,6 +475,16 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       if (event.type === "reset") {
         revision = ++revisionRef.current;
         begun = false;
+        if (ended) {
+          // A new run after a stopped or failed one: the block must stop saying
+          // "generation was stopped" NOW, not when the new run's first text arrives
+          // (seen in Chromium: seconds of "stopped" beside the page's "generating").
+          // The new revision is made known with no text yet: the old preview stays as
+          // the previous picture, read-only, of a source that is being replaced.
+          ended = false;
+          begun = true;
+          call("source", surface, (s) => s.setSource({ revision, source: "", finished: false }));
+        }
       } else if (event.type === "append") {
         begun = true;
         call("append", surface, (s) => s.appendSource({ revision, offset: event.offset, text: event.text }));

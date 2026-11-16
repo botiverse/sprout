@@ -144,7 +144,9 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
       onCompositionStart={guard.onCompositionStart}
       onCompositionEnd={guard.onCompositionEnd}
       // The last change was refused (the text is over the limit): the field keeps it and says so.
-      {...(guard.unsent ? { "aria-invalid": true, "data-sprout-unsent": "" } : {})}
+      // raft-ui's Input sets aria-invalid itself, from data-invalid (an aria-invalid
+      // passed to it is overwritten with nothing): the invalid state is given its way.
+      {...(guard.unsent ? { "data-invalid": true, "data-sprout-unsent": "" } : {})}
     />
   );
   // Said at the field: the text is kept as typed (never cut) and was not sent.

@@ -21,7 +21,7 @@ export default defineConfig({
     },
   },
   // demo-server (127.0.0.1:8787 unless SPROUT_PORT says otherwise): the page calls /api on its own origin.
-  server: { proxy: { "/api": { target: `http://127.0.0.1:${process.env.SPROUT_PORT ?? "8787"}`, changeOrigin: false } } },
+  server: { proxy: { "/api": { target: `http://127.0.0.1:${process.env.SPROUT_PORT ?? "8787"}`, changeOrigin: false, ws: true } } },
   oxc: { jsx: { runtime: "automatic" } },
   build: { target: "es2022", sourcemap: false },
 });

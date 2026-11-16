@@ -148,6 +148,9 @@ export interface SproutSurfaceProps {
   renderNotice?(info: NoticeInfo): ReactNode;
   /** A host's own text for the block's error state. Default: the diagnostics' messages. */
   renderProblems?(problems: readonly Diagnostic[], state: ProblemState): ReactNode;
+  /** A host's own notice for a shared-state request without an answer (ruling 5). It must
+   *  offer `retry` (the same request again). Default: an English sentence and a button. */
+  renderUncertain?(info: { attempts: number; retry(): void }): ReactNode;
   /** A host's own words for the label of a block whose state is ephemeral (host.ephemeral).
    *  The label itself cannot be removed: null / undefined gives the default sentence. */
   renderEphemeralNote?(): ReactNode;
@@ -171,6 +174,8 @@ interface View {
   inertReason: InertReason | null;
   /** The picture is an earlier preview than the text received (FrameResult.stalePreview). */
   stalePreview?: boolean;
+  /** A shared-state request has no answer (FrameResult.uncertain). */
+  uncertain?: { operationId: string; attempts: number } | null;
   /** What the block's error state shows. */
   problems: readonly Diagnostic[];
 }
@@ -194,7 +199,7 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
-const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT"]);
+const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
@@ -277,9 +282,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // found a problem or drew a frame.
     const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "abandon" || kind === "deferred";
     const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
-    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, stalePreview: result.stalePreview === true, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
+    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, stalePreview: result.stalePreview === true, uncertain: result.uncertain ? (before.uncertain && before.uncertain.operationId === result.uncertain.operationId && before.uncertain.attempts === result.uncertain.attempts ? before.uncertain : { operationId: result.uncertain.operationId, attempts: result.uncertain.attempts }) : null, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
     let commitMs = 0;
-    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.stalePreview !== (before.stalePreview === true) || next.problems !== before.problems) {
+    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.stalePreview !== (before.stalePreview === true) || next.uncertain !== (before.uncertain ?? null) || next.problems !== before.problems) {
       viewRef.current = next;
       committed.current = next.frame;
       const t0 = environment.now();
@@ -570,8 +575,24 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
   const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;
   const note = streaming && tree !== null && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
+  // Ruling 5: a write without an answer is said for as long as it lasts, with the way
+  // to try the SAME request again. It is not shown as saved and not as failed.
+  const retry = useCallback(() => {
+    const surface = surfaceRef.current;
+    if (surface) call("state", surface, (s) => s.retryState());
+  }, [call]);
+  const uncertain = view.uncertain ? (
+    <div data-sprout-uncertain="" role="status">
+      {props.renderUncertain?.({ attempts: view.uncertain.attempts, retry }) ?? (
+        <>
+          A change was sent and has no answer yet: it is not known whether it was saved. Later changes wait and are not sent.{" "}
+          <button type="button" data-sprout-retry="" onClick={retry}>Try again</button>
+        </>
+      )}
+    </div>
+  ) : null;
   const ephemeral = props.host?.ephemeral === true ? <div data-sprout-ephemeral-note="">{props.renderEphemeralNote?.() ?? EPHEMERAL_NOTE}</div> : null;
-  const status = problems || note || ephemeral ? <>{ephemeral}{note}{problems}</> : null;
+  const status = problems || note || ephemeral || uncertain ? <>{ephemeral}{note}{uncertain}{problems}</> : null;
 
   return (
     <SproutFrame

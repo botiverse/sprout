@@ -340,6 +340,8 @@ export class SurfaceImpl implements Surface {
     const why = this.inertReason();
     if (why !== null) result.inertReason = why;
     if (this.previewStale && this.statusValue === "preview") result.stalePreview = true;
+    const out = this.shared.out;
+    if (out?.uncertain && !this.disposed) result.uncertain = { operationId: out.operationId, attempts: out.attempts, withdrawn: out.withdrawn };
     if (call.deferred) result.deferred = true;
     if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
     return result;
@@ -1160,7 +1162,29 @@ export class SurfaceImpl implements Surface {
   private concurrent(revision: number, state: SharedObject): void {
     if (!this.shared.advance(revision, state)) return;
     this.drop(this.shared.withdrawAll(), "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
+    // The revision fence (ruling 5), only with the host's declared guarantee: this
+    // confirmed revision is above what the unanswered request expected, so that request
+    // can add no write after it. It stops blocking; new interactions start from here.
+    if (this.options.stateGuarantees?.revisionFence === true) this.shared.fence(revision);
     this.rerenderFromState();
+  }
+
+  uncertainOperation() {
+    const out = this.shared.out;
+    return out?.uncertain ? { operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })), attempts: out.attempts, withdrawn: out.withdrawn } : null;
+  }
+
+  retryState(): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const out = this.shared.out;
+    if (out?.uncertain) {
+      // The same request: its id, its expected revision, its body. Nothing is recomputed.
+      out.uncertain = false;
+      out.attempts++;
+      call.effects.push({ type: "proposeState", ...this.effectBase(), operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })) });
+    }
+    return this.close(call);
   }
 
   applyState(receipt: StateReceipt): FrameResult {
@@ -1168,6 +1192,19 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     const shared = this.shared;
     if (this.foreign(receipt, "state")) return this.close(call);
+    if (receipt.type === "uncertain") {
+      const waiting = shared.out;
+      if (!waiting || waiting.operationId !== receipt.operationId) {
+        // Not the request that is out (answered meanwhile, or released by the fence): nothing to hold.
+        if (!shared.fenced.has(receipt.operationId)) this.report("STALE_RECEIPT", "state", `operation ${String(receipt.operationId).slice(0, 80)} is not waiting`);
+        return this.close(call);
+      }
+      waiting.uncertain = true;
+      const why = typeof receipt.reason === "string" && receipt.reason !== "" ? ` (${receipt.reason.slice(0, 80)})` : "";
+      const behind = shared.pending.length - (waiting.withdrawn ? 0 : 1);
+      this.report("STATE_UNCERTAIN", "state", `no answer for ${waiting.operationId}${why}, attempt ${waiting.attempts}: it is not known whether it was saved. Nothing is shown as saved and nothing else is sent${behind > 0 ? ` (${behind} later change${behind === 1 ? "" : "s"} wait)` : ""}; retry sends the same request again`);
+      return this.close(call);
+    }
     if (receipt.type !== "denied" && !(Number.isSafeInteger(receipt.revision) && receipt.revision >= 0 && receipt.state !== null && typeof receipt.state === "object" && !Array.isArray(receipt.state))) {
       this.report("STALE_RECEIPT", "state", "a receipt needs a revision that is an integer in 0..MAX_SAFE_INTEGER and a state object");
       return this.close(call);
@@ -1180,6 +1217,13 @@ export class SurfaceImpl implements Surface {
     }
     const out = shared.out;
     if (!out || out.operationId !== receipt.operationId) {
+      if (shared.fenced.delete(receipt.operationId)) {
+        // The late receipt of a request the fence released: reconciled only. Whatever it
+        // says, it brings no overlay back and moves nothing backwards; a state that is
+        // really newer is taken like any confirmed state from elsewhere.
+        if (receipt.type !== "denied") this.concurrent(receipt.revision, receipt.state);
+        return this.close(call);
+      }
       this.report("STALE_RECEIPT", "state", `operation ${String(receipt.operationId).slice(0, 80)} is not waiting`);
       return this.close(call);
     }

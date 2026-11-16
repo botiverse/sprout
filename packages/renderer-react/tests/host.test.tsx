@@ -2,7 +2,8 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
 import { SproutSurface, createEphemeralState } from "../src/index";
-import type { EmitActionEffect, SproutHostAdapters } from "../src/index";
+import type { StateReceipt } from "@genui/session";
+import type { EmitActionEffect, ProposeStateEffect, SproutHostAdapters } from "../src/index";
 import { TEST_CATALOG, TEST_COMPONENTS, fakeEnvironment, frame, mount, recorder, text, tree } from "./helpers";
 
 let prepared: Prepared;
@@ -317,6 +318,46 @@ describe("shared state and actions through the host adapters", () => {
     expect(frame(own.container).querySelector("[data-sprout-ephemeral-note]")!.textContent).toBe("仅此窗口，未保存");
     expect(own.container.querySelector("button")!.textContent).toBe("n 7");
     own.unmount();
+  });
+
+  it("a write without an answer (ruling 5): said on the block with a retry entry; the retry is the same request; its receipt ends the notice", () => {
+    const sent: ProposeStateEffect[] = [];
+    let answer: ((receipt: StateReceipt) => void) | null = null;
+    const host: SproutHostAdapters = {
+      proposeState(effect, reply) {
+        if (effect.type === "initState") return reply({ type: "snapshot", revision: 1, state: effect.defaults });
+        sent.push(effect);
+        answer = reply;
+      },
+    };
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={seen.onDiagnostics} />);
+    const first = m.container.querySelector("button")!;
+    first.click();
+    first.click();
+    expect(first.textContent).toBe("n 2");
+    expect(sent.length).toBe(1);
+    // The host's transport gave up waiting: unknown, not refused.
+    answer!({ type: "uncertain", operationId: sent[0]!.operationId, reason: "timeout" });
+    expect(seen.codes()).toEqual(["STATE_UNCERTAIN"]);
+    const notice = frame(m.container).querySelector("[data-sprout-uncertain]")!;
+    expect(notice.textContent).toContain("it is not known whether it was saved");
+    expect(frame(m.container).querySelector("[data-sprout-content]")!.contains(notice)).toBe(false);
+    // Still shown as typed, nothing confirmed, nothing else sent; a later click only waits.
+    first.click();
+    expect([first.textContent, sent.length]).toEqual(["n 3", 1]);
+    expect(frame(m.container).querySelector("[data-sprout-uncertain]")).not.toBe(null);
+    // The retry entry: the same id, base and body go out again.
+    frame(m.container).querySelector<HTMLButtonElement>("[data-sprout-retry]")!.click();
+    expect(sent.length).toBe(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(frame(m.container).querySelector("[data-sprout-uncertain]")).toBe(null);
+    // Its answer: the chain goes on with the NEXT write under its own id.
+    answer!({ type: "accepted", operationId: sent[1]!.operationId, revision: 2, state: { n: 1 } });
+    expect(sent.length).toBe(3);
+    expect(sent[2]!.operationId).not.toBe(sent[0]!.operationId);
+    expect(sent[2]).toMatchObject({ baseRevision: 2, operations: [{ op: "set", key: "n", value: 2 }] });
+    m.unmount();
   });
 
   it("two surfaces on one store: a change in one is in the other at once; a conflict is shown", () => {

@@ -2,7 +2,7 @@
  "format": "genui.session-vectors/1",
  "protocol": "genui.tree/1",
  "handDerived": true,
- "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / abandon (abandonSource: `revision`, `state` cancelled or error, an optional `message`) / append (one appendSource: `revision`, `offset`, `text`) / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, inertReason, stalePreview (true: the result is marked as an old preview; false: it is not), changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), generation (surfaceGeneration of its envelope; null means the field is absent), pending (operations not answered), droppedCount (operations the call handed back as dropped), allIdsDistinct (the number of operation and request ids emitted so far, which must all differ). What a step does not state is not compared.",
+ "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / abandon (abandonSource: `revision`, `state` cancelled or error, an optional `message`) / append (one appendSource: `revision`, `offset`, `text`) / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / retry (retryState) / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: uncertain (true: the result says a request has no answer; false: it does not), status, inert, inertReason, stalePreview (true: the result is marked as an old preview; false: it is not), changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), generation (surfaceGeneration of its envelope; null means the field is absent), pending (operations not answered), droppedCount (operations the call handed back as dropped), allIdsDistinct (the number of operation and request ids emitted so far, which must all differ). What a step does not state is not compared.",
  "scenarios": [
   {
    "name": "a module body and an effect cannot write shared state or act; local state they may change",
@@ -928,6 +928,548 @@
      "expect": {
       "codes": [],
       "pending": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "no answer is not a cancellation: the request keeps its id and body, later writes wait, retry sends the same request, its receipt goes on",
+   "ruling": "5 (uncertain; same-id retry)",
+   "description": "Two clicks: the first write is out (expected revision 4), the second waits and is shown. The host reports that the first request got no answer. Ruling 5: unknown is not cancelled. STATE_UNCERTAIN; nothing new is sent, nothing is dropped, both values are still shown and neither is confirmed. A third click only queues. retry emits the SAME request: the same operation id, the same base revision, the same operations. The accepted receipt for it then continues the chain: the second write goes out on revision 5 with a NEW id of its own.",
+   "options": {
+    "initialState": {
+     "revision": 4,
+     "state": {
+      "v": 0,
+      "w": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [w, setW] = useSharedState(\"w\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Button onClick={() => setW(w + 1)}>w</Button><Text> v {v} w {w}</Text></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "vw v 0 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 4,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 1 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "uncertain",
+      "operationId": "$op:0",
+      "reason": "timeout"
+     },
+     "expect": {
+      "codes": [
+       "STATE_UNCERTAIN"
+      ],
+      "effects": [],
+      "uncertain": true,
+      "pending": 2,
+      "changed": false,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 3,
+      "uncertain": true,
+      "text": "vw v 1 w 2"
+     }
+    },
+    {
+     "do": "retry",
+     "expect": {
+      "codes": [],
+      "uncertain": false,
+      "effects": [
+       {
+        "type": "proposeState",
+        "operationId": "$op:0",
+        "baseRevision": 4,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 3
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 5,
+      "state": {
+       "v": 1,
+       "w": 0
+      }
+     },
+     "expect": {
+      "codes": [],
+      "uncertain": false,
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 5,
+        "operations": [
+         {
+          "op": "set",
+          "key": "w",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 2,
+      "text": "vw v 1 w 2"
+     }
+    }
+   ]
+  },
+  {
+   "name": "WITHOUT the fence guarantee a newer snapshot does not release the unanswered request: overlays go, later writes still wait for its own answer",
+   "ruling": "5 (uncertain; no version fence)",
+   "description": "As above up to the missing answer. Then a confirmed snapshot of revision 6 arrives from elsewhere. The host declared no guarantee about its store, so the unanswered request (expected revision 4) may still not be assumed dead: the overlays computed on old data are withdrawn (STATE_CONFLICT, two operations handed back) and the snapshot is shown, but the request is still the one that is out and still uncertain. A new click is shown and queued, and NOT sent. Only the request's own receipt (here: conflict, with the state it lost against) releases the queue: the new write goes out on the confirmed revision.",
+   "options": {
+    "initialState": {
+     "revision": 4,
+     "state": {
+      "v": 0,
+      "w": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [w, setW] = useSharedState(\"w\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Button onClick={() => setW(w + 1)}>w</Button><Text> v {v} w {w}</Text></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "vw v 0 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 4,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 1 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "uncertain",
+      "operationId": "$op:0",
+      "reason": "timeout"
+     },
+     "expect": {
+      "codes": [
+       "STATE_UNCERTAIN"
+      ],
+      "effects": [],
+      "uncertain": true,
+      "pending": 2,
+      "changed": false,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 6,
+      "state": {
+       "v": 7,
+       "w": 0
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "droppedCount": 2,
+      "effects": [],
+      "uncertain": true,
+      "pending": 0,
+      "text": "vw v 7 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 1,
+      "uncertain": true,
+      "text": "vw v 7 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "conflict",
+      "operationId": "$op:0",
+      "revision": 6,
+      "state": {
+       "v": 7,
+       "w": 0
+      }
+     },
+     "expect": {
+      "uncertain": false,
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 6,
+        "operations": [
+         {
+          "op": "set",
+          "key": "w",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 7 w 1"
+     }
+    }
+   ]
+  },
+  {
+   "name": "WITH the declared fence a confirmed snapshot above the request's expected revision releases it; its late receipt is only reconciled",
+   "ruling": "5 (version fence)",
+   "description": "The host declared stateGuarantees.revisionFence: every write is one monotonic compare-and-set on the revision and a repeated id is never executed twice. The first write (expected revision 4) has no answer. A confirmed snapshot of revision 6 arrives: 6 > 4, so that request can add no write after it. It is released: its dependent overlays are withdrawn (STATE_CONFLICT, handed back as drafts), the snapshot is the base, and the result no longer says uncertain. A new click is sent at once on revision 6. The old request's receipt arrives late saying it WAS accepted as revision 5 (so the snapshot already contained it): it is reconciled without a diagnostic, moves nothing back (the state stays revision 6's with the new overlay) and does not bring v 1 back. A retry now has nothing to send.",
+   "options": {
+    "initialState": {
+     "revision": 4,
+     "state": {
+      "v": 0,
+      "w": 0
+     }
+    },
+    "stateGuarantees": {
+     "revisionFence": true
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [w, setW] = useSharedState(\"w\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Button onClick={() => setW(w + 1)}>w</Button><Text> v {v} w {w}</Text></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "vw v 0 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 4,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 1 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "uncertain",
+      "operationId": "$op:0",
+      "reason": "timeout"
+     },
+     "expect": {
+      "codes": [
+       "STATE_UNCERTAIN"
+      ],
+      "effects": [],
+      "uncertain": true,
+      "pending": 2,
+      "changed": false,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 6,
+      "state": {
+       "v": 7,
+       "w": 0
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "droppedCount": 2,
+      "effects": [],
+      "uncertain": false,
+      "pending": 0,
+      "text": "vw v 7 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 6,
+        "operations": [
+         {
+          "op": "set",
+          "key": "w",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 7 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 5,
+      "state": {
+       "v": 1,
+       "w": 0
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "changed": false,
+      "pending": 1,
+      "text": "vw v 7 w 1"
+     }
+    },
+    {
+     "do": "retry",
+     "expect": {
+      "codes": [],
+      "effects": []
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:1",
+      "revision": 7,
+      "state": {
+       "v": 7,
+       "w": 1
+      }
+     },
+     "expect": {
+      "codes": [],
+      "pending": 0,
+      "text": "vw v 7 w 1"
+     }
+    }
+   ]
+  },
+  {
+   "name": "the fence needs a revision strictly above the expected one: a snapshot of the same revision releases nothing",
+   "ruling": "5 (version fence)",
+   "description": "With the guarantee declared. The write is out on expected revision 4 and unanswered. A snapshot of revision 4 (the state it was computed on, sent again) proves nothing about it: it is not newer, nothing changes, the request stays out and uncertain, and a later click waits.",
+   "options": {
+    "initialState": {
+     "revision": 4,
+     "state": {
+      "v": 0,
+      "w": 0
+     }
+    },
+    "stateGuarantees": {
+     "revisionFence": true
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [w, setW] = useSharedState(\"w\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Button onClick={() => setW(w + 1)}>w</Button><Text> v {v} w {w}</Text></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "vw v 0 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 4,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "vw v 1 w 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "w",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "uncertain",
+      "operationId": "$op:0",
+      "reason": "timeout"
+     },
+     "expect": {
+      "codes": [
+       "STATE_UNCERTAIN"
+      ],
+      "effects": [],
+      "uncertain": true,
+      "pending": 2,
+      "changed": false,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 4,
+      "state": {
+       "v": 0,
+       "w": 0
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "uncertain": true,
+      "pending": 2,
+      "text": "vw v 1 w 1"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [],
+      "uncertain": true,
+      "pending": 3
      }
     }
    ]

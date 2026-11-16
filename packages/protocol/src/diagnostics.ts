@@ -56,6 +56,11 @@ export const DIAGNOSTIC_CODES = [
   "STATE_CONFLICT",
   "STATE_DENIED",
   "STATE_QUEUE_FULL",
+  /** A shared-state request got NO answer (a timeout, a lost connection, a 5xx): it is
+   *  not known whether it was saved. Its id and body are kept, nothing later is sent,
+   *  nothing is reported as saved; the host retries THE SAME request (or asks for its
+   *  receipt). Not a failure of the write and not a cancellation. */
+  "STATE_UNCERTAIN",
   "LINK_BLOCKED",
   /** A URL the page would fetch (an image, a poster, a media source, a CSS url(), a font)
    *  was not let through: remote resources are denied unless the host's resolver returns

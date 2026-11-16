@@ -11,7 +11,9 @@ export type { SchedulingPolicy } from "./scheduling";
 export { collectBindings, staleEventReason } from "./eventValidity";
 export type { EventValidityInput, LiveBindings, SurfaceEvent } from "./eventValidity";
 export { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
-export type { PendingOperation, SharedObject } from "./sharedOps";
+export type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
+export { STATE_COORDINATOR_REQUIREMENTS } from "./coordinator";
+export type { CoordinatorChange, CoordinatorRequestState, CoordinatorView, StateCoordinator, StateIntent } from "./coordinator";
 export type {
   CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, GuestRuntimeIdentity, HostScheduler, InertReason, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
   SessionDiagnosticPhase, StateOperation, StateReceipt, Surface, SurfaceEnvelope, SurfaceFrame, SurfaceHost, SurfaceLimits, SurfaceOptions,

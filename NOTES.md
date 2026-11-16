@@ -414,6 +414,77 @@ renderer `surface` +1. Suites: session 301, renderer 54; typecheck 12.
 Not done: the stale mark is not shown as a separate note when the picture still responds
 (only the attribute); with `coalescePerFrame` the mark comes with the deferred result.
 
+## 7. Item 5 in the session: uncertain, the same-id retry, the revision fence; the coordinator interface
+
+**Partly done.** Done: the session's own queue has the uncertain state, the retry entry
+and the fence exactly as ruled, with vectors for with / without the fence. NOT done: the
+session delegating to ONE host coordinator (the interface is written, not wired), and
+the demo's adapter using any of it.
+
+- **Uncertain** (`StateReceipt` `{ type: "uncertain", operationId, reason? }`, given by
+  the host when its transport has no answer: its deadline, a lost connection, a 5xx; the
+  session has no timer for it). The request stays THE one that is out. Its id, its
+  expected revision and its body as sent are kept in `SharedState.out` (also when its
+  overlay is withdrawn later). Nothing else is sent; later writes are shown and wait
+  (bounded by `maxPendingOperations`, then `STATE_QUEUE_FULL`); nothing is reported as
+  saved. New code **`STATE_UNCERTAIN`** (list, schema, README) on every such receipt;
+  `FrameResult.uncertain` on every result while it lasts; `surface.uncertainOperation()`.
+- **Retry entry**: `surface.retryState()` emits the same `proposeState` effect again:
+  same `operationId`, same `baseRevision`, same operations. Never a new id, never a
+  recomputed body (the test withdraws the overlay first and the retry still carries the
+  body of the first send). `attempts` counts. No automatic retry and no backoff in the
+  session: that is the host's policy (CONTRACT E).
+- **Fence**, only with `SurfaceOptions.stateGuarantees.revisionFence: true` (the host's
+  declaration that every write is one monotonic compare-and-set on the revision and a
+  repeated id is never executed twice): a confirmed state (a snapshot, or the state an
+  action committed) whose revision is STRICTLY greater than the unanswered request's
+  expected revision releases it. Its overlays were already withdrawn by that snapshot
+  (`STATE_CONFLICT`, handed back as drafts), new interactions go out from the new base,
+  and the old request's late receipt is reconciled only: no diagnostic, nothing moves
+  back, no old value returns (a state that really is newer is taken like any confirmed
+  one). Released ids are remembered (32). Without the declaration nothing changes: the
+  request blocks until its own answer; no local timeout releases it.
+- **Renderer**: `data-sprout-uncertain` in the block's status line with a "Try again"
+  button (`data-sprout-retry`) that calls `retryState()`; `renderUncertain` for a host's
+  own notice. `STATE_UNCERTAIN` is a shown problem.
+- **Coordinator interface** (`packages/session/src/coordinator.ts`, exported):
+  `StateCoordinator` (`proposeOperations(intent)` -> sent / queued / refused, `view()`
+  with `shown` and per-request state incl. uncertain, `subscribe`, `retry`,
+  `revisionFence`), `StateIntent`, `CoordinatorView`, `CoordinatorChange`. **For Kate
+  (state-action, not touched):** v7 lacks (1) a batch entry with one id for
+  `operations[]`, (2) the sent / queued answer, (3) a view with the shown state and the
+  per-request state including uncertain + `retry(operationId)`, (4) ordered change
+  events with the dropped batches' bodies, (5) own-commit echo reduced like `accepted`,
+  (6) the fence as an option that is off unless the host declares the guarantee. The
+  list is also in the file (`STATE_COORDINATOR_REQUIREMENTS`).
+
+**Where the contract and the code still differ (honest):** CONTRACT-step6 A says one
+client state machine per mounted surface, the session delegating to it. The session
+does NOT delegate yet: its queue is the one that decides what is sent, and a host that
+also runs `ClientStateSession` still holds a second overlay (as in step 6b). What was
+done is to make the session's queue behave as the contract asks and to fix the interface
+both sides can meet. Wiring it needs the six points above in the package.
+
+Chosen: (1) the fence also applies to a request that is out but not (yet) reported
+uncertain: the ruling's argument does not depend on a timeout having passed. (2) A
+snapshot that is the surface's own write coming back is still treated as "from
+elsewhere" (overlays withdrawn, `STATE_CONFLICT`): the session has no commit cause to
+tell it by, and CONTRACT B forbids guessing by content. A host should answer its own
+write with `accepted`, or filter its echo, until the coordinator does K2.
+
+Not done: `initState` and `emitAction` have no uncertain state (the host repeats an
+initialisation itself; an action without an answer stays in `pendingRequests`);
+`getRequestStatus`; the demo adapter still repeats an unanswered request by itself for
+ever instead of answering `uncertain` after a deadline.
+
+Tests: vectors `session-semantic.json` +4 (30 scenarios; new step `retry`, new
+`expect.uncertain`, `options.stateGuarantees`): no answer + retry + receipt; WITHOUT the
+fence a newer snapshot releases nothing; WITH it the snapshot releases and the late
+accepted receipt is reconciled; a snapshot of the same revision releases nothing. All
+four were written from the ruling before they were run and passed unchanged. session
+`sessionUncertain` 2; renderer `host` +1 (notice, wait, retry = identical effect, next
+write under a new id). Suites: session 307, renderer 55, protocol 16, demo-server 76.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

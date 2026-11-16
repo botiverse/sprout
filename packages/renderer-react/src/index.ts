@@ -12,7 +12,7 @@ export { browserEnvironment, defaultEnvironment } from "./environment";
 export type { SproutEnvironment } from "./environment";
 export { createTickScheduler } from "./scheduler";
 export type { TickScheduler, TickTarget } from "./scheduler";
-export { eventArgument, eventFields, handlerProp, toHandlerArgs } from "./events";
+export { eventArgument, eventFields, handlerProp, kindOfEvent, toHandlerArgs } from "./events";
 export { GuardedTextInput, useTextInputGuard } from "./textInput";
 export type { GuardedTextInputProps, TextInputGuard } from "./textInput";
 export { SurfaceContext, useSproutSurface } from "./context";

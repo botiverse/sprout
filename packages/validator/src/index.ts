@@ -6,7 +6,8 @@ export type { FrameEnvelope, TreeStats, ValidateOptions, ValidatedFrame } from "
 export { MissingPartError, TreeRefs } from "./treeRefs";
 export type { PartStats, TreePart } from "./treeRefs";
 export { shareTree } from "./shareTree";
-export { boundHandlerArguments } from "./eventArgs";
+export { checkHandlerArguments, eventArgumentsKind } from "./eventArgs";
+export type { CheckedArguments } from "./eventArgs";
 export { NAMED_COLORS, bool, checkPaint, checkProp, component, en, id, idRef, isSafeUrl, length, num, paint, pattern, str, url } from "./propSchema";
 export type { CheckContext, CheckedProp } from "./propSchema";
 export {

@@ -44,6 +44,8 @@ export const DIAGNOSTIC_CODES = [
   "SURFACE_DISPOSED",
   // events, state, actions (session and the state / action package)
   "STALE_EVENT",
+  /** The arguments of an event do not fit the event's schema: the whole dispatch is refused, the guest is not called. */
+  "INVALID_EVENT",
   "STALE_RECEIPT",
   "EFFECT_SUPPRESSED",
   "STATE_CONFLICT",

@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import type { JsonValue } from "@genui/protocol";
+import type { EventArgumentsKind, JsonValue } from "@genui/protocol";
+import { checkHandlerArguments, eventArgumentsKind } from "@genui/validator";
 import { prepare } from "../src/index";
 import type { Effect, FrameResult, Prepared, StateReceipt, Surface, SurfaceOptions } from "../src/index";
 import { PROTOTYPE_CATALOG, find, textOf } from "./helpers";
@@ -141,4 +142,17 @@ function run(scenario: Scenario): void {
 describe("vectors/session-semantic.json (hand-derived)", () => {
   expect(vectors.handDerived).toBe(true);
   it.each((vectors.scenarios as unknown as Scenario[]).map((s) => [`${s.ruling}: ${s.name}`, s] as const))("%s", (_name, scenario) => run(scenario));
+});
+
+describe("vectors/session-semantic.json: event arguments (hand-derived)", () => {
+  const table = vectors.eventArguments;
+  it.each(Object.entries(table.kinds))("the arguments of %s are of kind %s", (name, kind) => {
+    expect(eventArgumentsKind({ components: {} }, "h", "div", name)).toBe(kind);
+  });
+  it.each(table.cases.map((c, index) => [index, c.kind, JSON.stringify(c.args).slice(0, 60), c] as const))("case %i: %s %s", (_i, _k, _a, c) => {
+    const checked = checkHandlerArguments(c.kind as EventArgumentsKind, c.args);
+    expect(checked.ok, checked.ok ? "" : checked.reason).toBe(c.valid);
+    // Valid arguments cross exactly as given: nothing is cut or left out.
+    if (checked.ok) expect(checked.args).toEqual(c.args);
+  });
 });

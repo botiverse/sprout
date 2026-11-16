@@ -20,6 +20,7 @@
       "properties": {
         "props": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } },
         "events": { "type": "array", "items": { "type": "string" }, "description": "Event names: click for the JSX prop onClick." },
+        "eventArgs": { "type": "object", "additionalProperties": { "enum": ["boolean", "string", "input", "pointer", "wheel", "key", "generic"] }, "description": "The argument schema of an event, by kind (genui.tree.v1.schema.json, x-genui-event-arguments), where it is not the protocol's default for the name." },
         "children": { "type": "boolean", "description": "false: children from the agent are ignored." },
         "svg": { "enum": ["root", "child"], "description": "root: svg itself. child: exists only inside one." },
         "content": {

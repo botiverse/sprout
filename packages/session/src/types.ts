@@ -230,11 +230,16 @@ export interface SurfaceSchedule {
   frozen: boolean;
 }
 
-/** An event of the committed frame: which node, which event, and the binding it had there. */
+/**
+ * An event of the committed frame: which node, which event, the binding it had there,
+ * and the handler's arguments. THE one form (SPEC section 15, item 10): surfaceId +
+ * surfaceGeneration (the surface's own when left out), epoch, frameRevision, nodeId, name,
+ * handler, args. `args` is always an array (absent = []); an event-like value in it is
+ * `{ $event: fields }`. Each event has one argument schema (@genui/protocol events.ts);
+ * arguments that do not fit refuse the whole dispatch with INVALID_EVENT and the guest is
+ * not called: nothing is cut or partly passed.
+ */
 export interface DispatchInput extends SurfaceEvent {
-  /** The fields of an input / pointer / key event (`value`, `checked`, `key`, ...). */
-  event?: unknown;
-  /** Instead of `event`: the plain arguments of a component event (`onCheckedChange(true)`). */
   args?: readonly unknown[];
 }
 

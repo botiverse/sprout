@@ -3,7 +3,7 @@ import { prepare } from "@genui/session";
 import type { Prepared, StateReceipt } from "@genui/session";
 import { SproutSurface, eventFields, toHandlerArgs } from "../src/index";
 import type { SproutHostAdapters } from "../src/index";
-import { TEST_CATALOG, TEST_COMPONENTS, composition, mount, recorder, text, typeInto } from "./helpers";
+import { TEST_CATALOG, TEST_COMPONENTS, composition, frame, mount, recorder, text, typeInto } from "./helpers";
 
 let prepared: Prepared;
 beforeAll(async () => {
@@ -156,23 +156,52 @@ describe("text fields", () => {
 });
 
 describe("the $event payload", () => {
-  it("has the protocol's fields only, strings cut, nothing that is a node", () => {
+  it("has the fields of the event's kind only, nothing that is a node, and nothing cut", () => {
     const target = document.createElement("input");
     target.value = "x".repeat(5000);
-    const fields = eventFields({
+    const event = {
       type: "keydown",
       target,
       nativeEvent: { key: "Enter", code: "Enter", clientX: 3, clientY: Number.NaN, shiftKey: true, button: "left", view: window, target, isTrusted: true, detail: 2 },
-    });
-    expect(fields).toEqual({ type: "keydown", key: "Enter", code: "Enter", clientX: 3, shiftKey: true, value: "x".repeat(4000), checked: false });
+    };
+    // A key event: key, code and the modifiers. No pointer position, no value.
+    expect(eventFields(event, "key")).toEqual({ type: "keydown", key: "Enter", code: "Enter", shiftKey: true });
+    // A pointer event: the finite numbers of the right type (clientY is NaN, button a string: left out).
+    expect(eventFields(event, "pointer")).toEqual({ type: "keydown", clientX: 3, shiftKey: true });
+    // An input event: the field's whole value. Step 5: it is not cut here; over the
+    // limit the session refuses the dispatch as a whole (INVALID_EVENT).
+    expect(eventFields(event, "input")).toEqual({ type: "keydown", value: "x".repeat(5000), checked: false });
+    expect(eventFields(event, "generic")).toEqual({ type: "keydown" });
   });
 
-  it("a React event a component handed through becomes $event fields; plain values pass", () => {
+  it("a React event a component handed through becomes $event fields of that event's kind; plain values pass", () => {
     const target = document.createElement("input");
     target.type = "checkbox";
     target.checked = true;
-    const args = toHandlerArgs([{ type: "change", target, nativeEvent: {} }, true, "a", 3, null, { $event: { value: "v" } }]);
+    const args = toHandlerArgs([{ type: "change", target, nativeEvent: {} }, true, "a", 3, null, { $event: { value: "v" } }], "input");
     expect(args).toEqual([{ $event: { type: "change", value: "on", checked: true } }, true, "a", 3, null, { $event: { value: "v" } }]);
+  });
+
+  it("a text over the limit is not sent, not cut, and stays in the field as an unsent draft", () => {
+    const seen = recorder();
+    const source = `export default function A() {\n  const [v, setV] = useState("");\n  return <Stack><Input label="f" value={v} onChange={(e) => setV(e.target.value)} /><Text>{v.length}</Text></Stack>;\n}\n`;
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={source} onDiagnostics={seen.onDiagnostics} />);
+    const field = m.container.querySelector<HTMLInputElement>("input")!;
+    typeInto(field, "abc");
+    expect(text(m.container)).toBe("3");
+    // 4001 characters: the session refuses the whole event; the guest still has "abc".
+    const long = "y".repeat(4001);
+    typeInto(field, long);
+    expect(seen.codes("dispatch")).toEqual(["INVALID_EVENT"]);
+    expect(text(m.container)).toBe("3");
+    // The field keeps every character the person typed, and the frame says why it was not sent.
+    expect(m.container.querySelector<HTMLInputElement>("input")!.value).toBe(long);
+    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("longer than 4000 characters");
+    // Shorter again: delivered, and the draft is the guest's value again.
+    typeInto(m.container.querySelector<HTMLInputElement>("input")!, "abcd");
+    expect(text(m.container)).toBe("4");
+    expect(m.container.querySelector<HTMLInputElement>("input")!.value).toBe("abcd");
+    m.unmount();
   });
 
   it("a component event with a plain argument (onCheckedChange(true)) and one that hands the DOM event through", () => {

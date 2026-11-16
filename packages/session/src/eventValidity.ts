@@ -5,8 +5,8 @@
  * guest holds now; that table is replaced by every render. It is never enough to call
  * the guest. An event is live exactly when all of these hold:
  *  1. the surface is not disposed, is not inert (a finishSource that failed leaves the
- *     old picture with every interaction off), and the event names this surface (when
- *     it names one);
+ *     old picture with every interaction off), and the event names this surface and its
+ *     generation (when it names them);
  *  2. the guest's handler table is the one of the committed tree (it is not after a
  *     render whose tree the session did not commit);
  *  3. the event's runtime epoch is the epoch of the current guest instance, which is
@@ -40,8 +40,11 @@ export function collectBindings(tree: readonly VNode[], into: LiveBindings = new
 }
 
 export interface SurfaceEvent {
-  /** When given it must be the surface's id. */
+  /** When given it must be the surface's id. An adapter that routes events to surfaces
+   *  gives it (and the generation): a Surface object checks them against itself. */
   surfaceId?: string;
+  /** When given it must be the surface's persistent generation. */
+  surfaceGeneration?: number;
   /** `runtimeEpoch` of the frame the event comes from (the binding's `e`). */
   epoch: number;
   frameRevision: number;
@@ -55,6 +58,8 @@ export interface SurfaceEvent {
 export interface EventValidityInput {
   disposed: boolean;
   surfaceId: string;
+  /** The surface's persistent generation (undefined for a local-only surface). */
+  surfaceGeneration?: number;
   /** The epoch of the guest instance the surface runs now. */
   runtimeEpoch: number;
   /** The committed frame, null when the surface has none. */
@@ -73,6 +78,7 @@ export function staleEventReason(input: EventValidityInput): string | null {
   const { event, frame } = input;
   if (input.disposed) return "the surface is disposed";
   if (event.surfaceId !== undefined && event.surfaceId !== input.surfaceId) return `the event is for surface ${String(event.surfaceId).slice(0, 60)}`;
+  if (event.surfaceGeneration !== undefined && event.surfaceGeneration !== input.surfaceGeneration) return `the event is for generation ${String(event.surfaceGeneration).slice(0, 20)} of the surface`;
   if (input.inert) return "the finished source is invalid: the tree on screen is inert until a new source revision";
   if (!frame || !input.bindings) return "the surface has no frame";
   if (frame.runtimeEpoch !== input.runtimeEpoch || !input.tableIsCurrent) return "the handlers of the frame on screen are gone (the guest was replaced, or rendered a tree that was not shown)";

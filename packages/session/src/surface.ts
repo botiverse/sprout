@@ -14,11 +14,11 @@
  * something the source, the guest or a receipt did: that is a diagnostic.
  */
 import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PROTOCOL } from "@genui/protocol";
-import type { JsonValue, VNode } from "@genui/protocol";
+import type { JsonValue, VElement, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
 import type { SandboxBlock } from "@genui/runtime";
-import { TreeRefs, boundHandlerArguments, isSafeUrl, parseFrameText, shareTree, validateFrame } from "@genui/validator";
+import { TreeRefs, checkHandlerArguments, eventArgumentsKind, isSafeUrl, parseFrameText, shareTree, validateFrame } from "@genui/validator";
 import type { ValidatedFrame } from "@genui/validator";
 import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
@@ -87,6 +87,17 @@ const ORIGIN_TEXT: Record<string, string> = {
   timer: "a timer or frame callback",
   none: "code that is not an event handler",
 };
+
+/** The node with this id (ids are opaque: compared, never parsed). */
+function findNode(tree: readonly VNode[], id: string): VElement | null {
+  for (const node of tree) {
+    if (typeof node === "string") continue;
+    if (node.i === id) return node;
+    const inside = findNode(node.c, id);
+    if (inside) return inside;
+  }
+  return null;
+}
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
 
@@ -846,6 +857,7 @@ export class SurfaceImpl implements Surface {
     const validity = {
       disposed: this.disposed,
       surfaceId: this.options.surfaceId,
+      surfaceGeneration: this.options.surfaceGeneration,
       runtimeEpoch: this.runtimeEpoch,
       frame: this.frame?.envelope ?? null,
       tableIsCurrent: this.tableIsCurrent,
@@ -865,11 +877,17 @@ export class SurfaceImpl implements Surface {
       this.report("STALE_EVENT", "event", stale);
       return this.close(call);
     }
-    const event = input.event;
-    const raw = input.args ?? (event === undefined ? [] : [event !== null && typeof event === "object" && !("$event" in event) ? { $event: event } : event]);
+    // The arguments, against the event's own schema: all of them or none (ruling 10).
+    const node = findNode(this.frame!.tree, input.nodeId)!;
+    const checked = checkHandlerArguments(eventArgumentsKind(this.options.catalog, node.g, node.t, input.name), input.args ?? []);
+    if (!checked.ok) {
+      const diagnostic: SessionDiagnostic = { code: "INVALID_EVENT", phase: "event", message: `${input.name} of <${node.t}> was not delivered: ${checked.reason}`.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS), nodeId: node.i };
+      call.diagnostics.push(diagnostic);
+      return this.close(call);
+    }
     let json = "";
     try {
-      json = this.guest().dispatch(input.handler, JSON.stringify(boundHandlerArguments(raw)));
+      json = this.guest().dispatch(input.handler, JSON.stringify(checked.args));
     } catch (e) {
       this.fail(e, "event");
     }

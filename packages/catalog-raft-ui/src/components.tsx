@@ -52,7 +52,8 @@ import type { AVATAR_SIZES, AVATAR_TYPES, BADGE_APPEARANCE, BADGE_VARIANTS, BUTT
 import { RAFT_UI_SVG_EXTRAS } from "./catalog";
 
 type Kids = { children?: ReactNode };
-type Handler = (...args: unknown[]) => void;
+/** An event prop the renderer gives: false means the event was not delivered. */
+type Handler = (...args: unknown[]) => boolean | void;
 
 // ---- layout primitives (inline styles picked from fixed maps) -----------------------
 const GAP_PX: Record<string, number> = { none: 0, xs: 4, sm: 8, md: 12, lg: 20 };
@@ -129,6 +130,7 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
   // The input-method rule (renderer-react, textInput.tsx): while a composition is open
   // the field keeps the native text and the guest is not told; compositionend sends it.
   // The handler gets an event-like object built in the guest ({ target: { value }, value }).
+  // What the handler returns (false: the session refused the change) keeps the text in the field.
   const guard = useTextInputGuard<HTMLInputElement>(value, (event) => onChange?.({ $event: { value: event.currentTarget.value } }));
   const input = (
     <Input
@@ -141,6 +143,8 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
       onChange={guard.onChange}
       onCompositionStart={guard.onCompositionStart}
       onCompositionEnd={guard.onCompositionEnd}
+      // The last change was refused (the text is over the limit): the field keeps it and says so.
+      {...(guard.unsent ? { "aria-invalid": true, "data-sprout-unsent": "" } : {})}
     />
   );
   if (!label) return input;

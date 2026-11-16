@@ -134,7 +134,7 @@ const EMPTY_VIEW: View = { frame: null, status: "empty", inert: false, problems:
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
-const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "TIMERS_PAUSED"]);
+const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "TIMERS_PAUSED", "INVALID_EVENT"]);
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
@@ -239,17 +239,18 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
 
   /** Run one session call and apply its result. The session does not throw for what a
    *  source, a guest or a receipt did; if anything throws anyway it stays in the block. */
-  const call = useCallback((kind: SproutCallKind, surface: Surface, run: (surface: Surface) => FrameResult) => {
-    if (surfaceRef.current !== surface) return;
+  const call = useCallback((kind: SproutCallKind, surface: Surface, run: (surface: Surface) => FrameResult): FrameResult | null => {
+    if (surfaceRef.current !== surface) return null;
     const t0 = environment.now();
     let result: FrameResult;
     try {
       result = run(surface);
     } catch (e) {
       report([{ code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" }], kind);
-      return;
+      return null;
     }
     apply(result, kind, environment.now() - t0, surface);
+    return result;
   }, [apply, environment, report]);
 
   const handleEffect = (effect: Effect, surface: Surface): void => {
@@ -426,13 +427,18 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     const surface = surfaceRef.current;
     const frame = committed.current;
     const binding = Object.hasOwn(node.e, name) ? node.e[name] : undefined;
-    if (!surface || !frame || !binding) return;
+    if (!surface || !frame || !binding) return false;
     if (viewRef.current.inert) {
-      // A failed finish left a picture: nothing of it is sent.
-      report([{ code: "STALE_EVENT", phase: "event", message: `the block is inert (its finished source is invalid): "${name}" was not sent`, nodeId: node.i, origin: "host" }], "renderer");
-      return;
+      // The picture on screen is not live (a failed finish, a rejected frame): nothing of it is sent.
+      report([{ code: "STALE_EVENT", phase: "event", message: `the block is not interactive right now: "${name}" was not sent`, nodeId: node.i, origin: "host" }], "renderer");
+      return false;
     }
-    call("dispatch", surface, (s) => s.dispatch({ surfaceId: latest.current.surfaceId, epoch: binding.e, frameRevision: frame.envelope.frameRevision, nodeId: node.i, name, handler: binding.h, ...payload }));
+    const generation = latest.current.surfaceGeneration;
+    const result = call("dispatch", surface, (s) =>
+      s.dispatch({ surfaceId: latest.current.surfaceId, ...(generation === undefined ? {} : { surfaceGeneration: generation }), epoch: binding.e, frameRevision: frame.envelope.frameRevision, nodeId: node.i, name, handler: binding.h, args: payload.args }),
+    );
+    // Not delivered: a text field keeps what was typed (textInput.tsx).
+    return result !== null && !result.diagnostics.some((d) => d.code === "INVALID_EVENT" || d.code === "STALE_EVENT");
   }, [call, report]);
 
   const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {
@@ -459,8 +465,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, profile, dispatch, onUndrawable, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, profile, dispatch, onUndrawable, renderNotice],
+    () => ({ components, catalog, profile, dispatch, onUndrawable, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, dispatch, onUndrawable, renderNotice],
   );
   const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
 

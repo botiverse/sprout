@@ -9,6 +9,19 @@
     "eventBinding": { "h": "handler", "e": "epoch" },
     "kind": { "c": "component", "p": "primitive", "h": "html" }
   },
+  "x-genui-event-arguments": {
+    "description": "Every event has one argument schema, named by a kind. boolean: exactly one boolean. string: exactly one string of at most 4000 code points. Every other kind: no argument, or one { $event } holding only the listed fields. An event's kind is the component's own (catalog eventArgs), else events[name], else generic.",
+    "kinds": {
+      "boolean": [],
+      "string": [],
+      "input": ["type", "value", "checked"],
+      "pointer": ["type", "clientX", "clientY", "offsetX", "offsetY", "button", "shiftKey", "ctrlKey", "altKey", "metaKey"],
+      "wheel": ["type", "clientX", "clientY", "offsetX", "offsetY", "button", "shiftKey", "ctrlKey", "altKey", "metaKey", "deltaX", "deltaY"],
+      "key": ["type", "key", "code", "shiftKey", "ctrlKey", "altKey", "metaKey"],
+      "generic": ["type"]
+    },
+    "events": {"checkedChange": "boolean", "valueChange": "string", "change": "input", "input": "input", "click": "pointer", "doubleClick": "pointer", "contextMenu": "pointer", "mouseDown": "pointer", "mouseUp": "pointer", "mouseEnter": "pointer", "mouseLeave": "pointer", "mouseMove": "pointer", "mouseOver": "pointer", "mouseOut": "pointer", "pointerDown": "pointer", "pointerUp": "pointer", "pointerMove": "pointer", "pointerEnter": "pointer", "pointerLeave": "pointer", "pointerOver": "pointer", "pointerOut": "pointer", "pointerCancel": "pointer", "dragStart": "pointer", "drag": "pointer", "dragEnd": "pointer", "dragEnter": "pointer", "dragLeave": "pointer", "dragOver": "pointer", "drop": "pointer", "wheel": "wheel", "keyDown": "key", "keyUp": "key", "keyPress": "key"}
+  },
   "x-genui-primitive-tags": ["div", "span", "svg", "path", "circle", "rect", "g", "text", "linearGradient", "stop"],
   "type": "object",
   "required": ["protocol", "runtimeEpoch", "frameRevision", "root"],
@@ -97,7 +110,7 @@
         "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "INVALID_NODE", "UNKNOWN_COMPONENT", "UNSUPPORTED_CAPABILITY", "PROP_DROPPED", "EVENT_DROPPED", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "MISSING_REFERENCE", "FRAME_BASE_MISMATCH", "LIMIT_EXCEEDED",
         "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_STALE", "SOURCE_DIGEST_MISMATCH", "SOURCE_DIGEST_UNCHECKED",
         "MISSING_SURFACE_ID", "DUPLICATE_SURFACE_ID", "SURFACE_DISPOSED",
-        "STALE_EVENT", "STALE_RECEIPT", "EFFECT_SUPPRESSED", "STATE_CONFLICT", "STATE_DENIED", "STATE_QUEUE_FULL", "LINK_BLOCKED", "NOT_VISIBLE",
+        "STALE_EVENT", "INVALID_EVENT", "STALE_RECEIPT", "EFFECT_SUPPRESSED", "STATE_CONFLICT", "STATE_DENIED", "STATE_QUEUE_FULL", "LINK_BLOCKED", "NOT_VISIBLE",
         "MODULE_NOT_READY", "MODULE_ASYNC_INIT_UNSUPPORTED"
       ]
     },
@@ -114,7 +127,7 @@
       }
     },
     "handlerArguments": {
-      "description": "Host to guest: the arguments of one handler call.",
+      "description": "Host to guest: the arguments of one handler call, always an array. Which arguments an event takes is x-genui-event-arguments; arguments that do not fit are refused as a whole (INVALID_EVENT), never cut or partly kept. String lengths count Unicode code points.",
       "type": "array",
       "items": { "$ref": "#/$defs/handlerArgument" }
     },
@@ -131,15 +144,15 @@
       "additionalProperties": false,
       "properties": {
         "$event": {
-          "description": "Flat plain fields of an input / pointer / key event. The guest reads value and checked into event.target and copies the other fields onto the event object.",
+          "description": "Flat plain fields of an input / pointer / key event: only the fields of the event's kind (x-genui-event-arguments) and nothing else. The guest reads value and checked into event.target and copies the other fields onto the event object.",
           "type": "object",
           "maxProperties": 24,
           "properties": {
             "value": { "type": "string", "maxLength": 4000 },
             "checked": { "type": "boolean" },
-            "type": { "type": "string" },
-            "key": { "type": "string" },
-            "code": { "type": "string" },
+            "type": { "type": "string", "maxLength": 64 },
+            "key": { "type": "string", "maxLength": 64 },
+            "code": { "type": "string", "maxLength": 64 },
             "clientX": { "type": "number" },
             "clientY": { "type": "number" },
             "offsetX": { "type": "number" },
@@ -152,7 +165,7 @@
             "altKey": { "type": "boolean" },
             "metaKey": { "type": "boolean" }
           },
-          "additionalProperties": { "oneOf": [{ "type": ["boolean", "number"] }, { "type": "string", "maxLength": 4000 }] }
+          "additionalProperties": false
         }
       }
     },

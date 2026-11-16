@@ -3,6 +3,8 @@
  * validation, and is what a capability list is made from. No component implementations.
  */
 
+import type { EventArgumentsKind } from "./events";
+
 /** What a prop may be. A value that does not fit is dropped, never repaired into another. */
 export type PropSchema =
   | { kind: "enum"; values: readonly string[] }
@@ -54,6 +56,9 @@ export interface ComponentSpec {
   props: Record<string, PropSchema>;
   /** Event names the component has (`click` for the JSX prop `onClick`). */
   events?: readonly string[];
+  /** The argument schema of an event, by kind (events.ts), where it is not the protocol's
+   *  default for that name (EVENT_ARGUMENTS, else "generic"). */
+  eventArgs?: Readonly<Record<string, EventArgumentsKind>>;
   /** false: children from the agent are ignored (inputs, dividers). */
   children?: boolean;
   /** An SVG element: "root" is `svg` itself, "child" exists only inside one. */

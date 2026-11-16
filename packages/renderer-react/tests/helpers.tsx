@@ -106,6 +106,7 @@ export function fakeEnvironment() {
 export function recordingEngine(prepared: Prepared): { engine: Prepared; surfaces: Surface[] } {
   const surfaces: Surface[] = [];
   const engine: Prepared = {
+    sessionInstanceId: prepared.sessionInstanceId,
     engine: prepared.engine,
     isolated: prepared.isolated,
     prepareMs: prepared.prepareMs,

@@ -14,9 +14,9 @@
 import { createElement } from "react";
 import type { ComponentType, KeyboardEvent, ReactNode, SyntheticEvent } from "react";
 import { NOTICE_TYPE, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES } from "@genui/protocol";
-import type { DiagnosticCode, Profile, VElement, VNode } from "@genui/protocol";
-import { VOID_ELEMENTS } from "@genui/validator";
-import { eventArgument, handlerProp, toHandlerArgs } from "./events";
+import type { Catalog, DiagnosticCode, Profile, VElement, VNode } from "@genui/protocol";
+import { VOID_ELEMENTS, eventArgumentsKind } from "@genui/validator";
+import { eventArgument, handlerProp, kindOfEvent, toHandlerArgs } from "./events";
 import { ITEM_STYLE, TEXT_ITEM_STYLE, portableBoxStyle, portableTextStyle, svgRootSize } from "./portable";
 import { GuardedTextInput } from "./textInput";
 
@@ -24,8 +24,13 @@ import { GuardedTextInput } from "./textInput";
 // oxlint-disable-next-line typescript/no-explicit-any -- Each implementation has its own props; the validator, not this type, is what checks them.
 export type RendererMap = Readonly<Record<string, ComponentType<any>>>;
 
-export type DispatchPayload = { event: unknown } | { args: readonly unknown[] };
-export type Dispatch = (node: VElement, name: string, payload: DispatchPayload) => void;
+/** The handler's arguments: always an array (an event-like value in it is `{ $event }`). */
+export interface DispatchPayload {
+  args: readonly unknown[];
+}
+/** Returns false when the event was not delivered (stale, inert, or its arguments were
+ *  refused as a whole): a text field then keeps what was typed and says so. */
+export type Dispatch = (node: VElement, name: string, payload: DispatchPayload) => boolean;
 
 export interface NoticeInfo {
   code: DiagnosticCode | string;
@@ -44,6 +49,8 @@ export interface RenderContext {
   dispatch: Dispatch;
   /** A host's own notice (localized). Default: the fallback text in a dashed box. */
   renderNotice?: (info: NoticeInfo) => ReactNode;
+  /** The catalog: an event's argument kind may be the component's own (`eventArgs`). */
+  catalog?: Catalog;
   /** A node the renderer could not draw though the validator passed it (no implementation). */
   onUndrawable(info: NoticeInfo): void;
   /** The element drawn for a node object: a node the session kept from the previous
@@ -94,7 +101,8 @@ function renderComponent(node: VElement, context: RenderContext): ReactNode {
   const props: Record<string, unknown> = { key: node.i };
   for (const name of Object.keys(node.p)) if (!NEVER_PROPS.has(name)) props[name] = node.p[name];
   for (const name of Object.keys(node.e)) {
-    props[handlerProp(name)] = (...args: unknown[]) => context.dispatch(node, name, { args: toHandlerArgs(args) });
+    const kind = context.catalog ? eventArgumentsKind(context.catalog, "c", node.t, name) : kindOfEvent(name);
+    props[handlerProp(name)] = (...args: unknown[]) => context.dispatch(node, name, { args: toHandlerArgs(args, kind) });
   }
   return createElement(implementation, props, ...children(node, context));
 }
@@ -103,7 +111,7 @@ function renderComponent(node: VElement, context: RenderContext): ReactNode {
 function activation(node: VElement, context: RenderContext): Record<string, unknown> {
   if (!Object.hasOwn(node.e, "click")) return {};
   // The DOM event stays on the host: the handler is called without arguments.
-  const fire = () => context.dispatch(node, "click", { args: [] });
+  const fire = () => void context.dispatch(node, "click", { args: [] });
   return {
     onClick: fire,
     role: "button",
@@ -194,9 +202,10 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
     const value = node.p[name]!;
     props[name] = typeof value === "object" ? { ...value } : value;
   }
-  const handlers: Record<string, (event: SyntheticEvent) => void> = {};
+  const handlers: Record<string, (event: SyntheticEvent) => boolean | void> = {};
   for (const name of Object.keys(node.e)) {
-    handlers[handlerProp(name)] = (event: SyntheticEvent) => context.dispatch(node, name, { event: eventArgument(event) });
+    const kind = kindOfEvent(name);
+    handlers[handlerProp(name)] = (event: SyntheticEvent) => context.dispatch(node, name, { args: [eventArgument(event, kind)] });
   }
   const tag = node.t;
   if (tag === "form") {
@@ -204,7 +213,7 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
     const agentSubmit = handlers.onSubmit;
     handlers.onSubmit = (event) => {
       event.preventDefault();
-      agentSubmit?.(event);
+      return agentSubmit?.(event);
     };
   }
   if (tag === "button" && props.type === undefined) props.type = "button";

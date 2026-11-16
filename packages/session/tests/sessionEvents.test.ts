@@ -155,7 +155,7 @@ describe("dispatch", () => {
     surface.dispose();
   });
 
-  it("passes bounded event fields and plain arguments to the handler", () => {
+  it("passes the event's declared arguments to the handler, or nothing at all", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({
       revision: 1,
@@ -164,8 +164,15 @@ describe("dispatch", () => {
     });
     const input = () => surface.current()!.tree.flatMap((n) => (typeof n === "string" ? [] : n.c)).find((n) => typeof n !== "string" && n.t === "Input") as Exclude<VNode, string>;
     const toggle = () => surface.current()!.tree.flatMap((n) => (typeof n === "string" ? [] : n.c)).find((n) => typeof n !== "string" && n.t === "Switch") as Exclude<VNode, string>;
-    surface.dispatch({ ...eventOf(surface.current()!, input(), "change"), event: { value: "héllo", node: { no: 1 } } });
-    surface.dispatch({ ...eventOf(surface.current()!, toggle(), "checkedChange"), args: [true, { not: "passed" }] });
+    surface.dispatch({ ...eventOf(surface.current()!, input(), "change"), args: [{ $event: { value: "héllo" } }] });
+    surface.dispatch({ ...eventOf(surface.current()!, toggle(), "checkedChange"), args: [true] });
+    expect(allText(surface.current()!.tree)).toBe("héllo:true");
+    // Step 5 (ruling 10): arguments that do not fit refuse the whole dispatch; nothing is
+    // dropped or cut and the guest is not called. (The cases are in session-semantic.json.)
+    const extraField = surface.dispatch({ ...eventOf(surface.current()!, input(), "change"), args: [{ $event: { value: "x", node: { no: 1 } } }] });
+    const extraArgument = surface.dispatch({ ...eventOf(surface.current()!, toggle(), "checkedChange"), args: [false, { not: "passed" }] });
+    expect([codes(extraField), codes(extraArgument)]).toEqual([["INVALID_EVENT"], ["INVALID_EVENT"]]);
+    expect(extraField.diagnostics[0]).toMatchObject({ phase: "event", nodeId: input().i });
     expect(allText(surface.current()!.tree)).toBe("héllo:true");
     surface.dispose();
   });

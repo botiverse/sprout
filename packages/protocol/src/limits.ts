@@ -65,9 +65,12 @@ export const MAX_STYLE_PROPERTIES = 200;
 export const MAX_STYLE_VALUE_CHARS = 2000;
 export const MAX_STYLE_TEXT = 20000;
 
-/** Handler arguments, host to guest. */
+/** Handler arguments, host to guest. A text over a limit refuses the whole call (INVALID_EVENT): it is never cut. */
 export const MAX_EVENT_FIELDS = 24;
+/** Code points of `value` and of a "string" event's argument. */
 export const MAX_EVENT_STRING_CHARS = 4000;
+/** Code points of `type`, `key` and `code`. */
+export const MAX_EVENT_NAME_CHARS = 64;
 
 /** Guest: timers, shared state, log lines, host function arguments. */
 export const MIN_TIMER_DELAY_MS = 4;
@@ -83,6 +86,6 @@ export const LIMITS = {
   DEFAULT_STRING_CHARS, MAX_URL_CHARS, MAX_PAINT_CHARS, MAX_LENGTH_CHARS, MAX_COORDINATE, MAX_BOX_LENGTH, MAX_ARIA_LABEL_CHARS, MAX_PATH_CHARS, MAX_ID_CHARS,
   MAX_TRANSFORM_CHARS, MAX_TRANSFORM_FUNCTIONS, MAX_TITLE_CHARS,
   MAX_TAG_CHARS, MAX_ATTRIBUTE_TEXT, MAX_STYLE_PROPERTIES, MAX_STYLE_VALUE_CHARS, MAX_STYLE_TEXT,
-  MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS,
+  MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_EVENT_NAME_CHARS,
   MIN_TIMER_DELAY_MS, MAX_TIMERS, MAX_SHARED_STATE_CHARS, MAX_LOG_CHARS, MAX_HOST_ARGUMENT_CHARS,
 } as const;

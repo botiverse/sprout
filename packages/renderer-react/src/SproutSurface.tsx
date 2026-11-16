@@ -772,7 +772,18 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   // and the instance), so each anchor is written by React, or by its component, from
   // the props of the program that runs then. No attribute name or value comes from the
   // document or from this memory.
-  const heldLinks = useRef(new Map<Element, HeldLink>());
+  // A WeakMap: it is only ever asked about one element (the one an event is on) and
+  // never listed, so it holds no anchor alive. A component that replaces its anchor a
+  // thousand times in its own commits leaves nothing behind here. An anchor that leaves
+  // the document is also forgotten at once where that is seen (the observer below), and
+  // the whole table is thrown away when the surface instance is retired.
+  const heldLinks = useRef(new WeakMap<Element, HeldLink>());
+  useLayoutEffect(
+    () => () => {
+      heldLinks.current = new WeakMap();
+    },
+    [space, instance],
+  );
   const holdLink = useCallback((element: Element | null, href: string | undefined) => {
     if (element && href !== undefined) heldLinks.current.set(element, { ...heldLinks.current.get(element), href });
   }, []);
@@ -802,7 +813,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     event.preventDefault();
     if (spaceRef.current === "preview") neutralise(anchor);
     // In a preview the address is not in the document: it is what the surface holds for this element.
-    const kept = heldLinks.current.get(anchor);
+    const kept = anchor.isConnected ? heldLinks.current.get(anchor) : undefined;
     const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? kept?.href ?? kept?.["xlink:href"] ?? "";
     if (url !== "" && !url.startsWith("#")) openLink(url);
   }, [openLink, neutralise]);
@@ -818,18 +829,11 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   // Layer 2, with the surface's own commits (also the way back when it has its revision).
   useLayoutEffect(() => {
     const root = rootRef.current;
-    const held = heldLinks.current;
-    if (!root) return;
-    // An element that is gone (React replaced or removed it) is forgotten; a new one is held afresh.
-    for (const anchor of [...held.keys()]) if (!anchor.isConnected) held.delete(anchor);
-    if (space === "preview") {
-      for (const anchor of root.querySelectorAll(LINKS)) neutralise(anchor);
-      return;
-    }
+    if (!root || space !== "preview") return;
     // Not a preview: nothing is held and NOTHING IS PUT BACK. The tree was mounted anew
     // when the surface left the preview (its key, below), so every anchor in the
     // document is one React wrote from the present props.
-    held.clear();
+    for (const anchor of root.querySelectorAll(LINKS)) neutralise(anchor);
   });
   // Layer 2, between the surface's commits: a component that renders by itself.
   useLayoutEffect(() => {
@@ -840,6 +844,13 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         if (record.type === "attributes") {
           if (record.target instanceof Element && record.target.matches(LINKS)) neutralise(record.target);
           continue;
+        }
+        // An anchor that left the document is not held any more (its element may come
+        // back by someone else's hand: it is then an anchor without an address, not a held link).
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches(LINKS)) heldLinks.current.delete(node);
+          for (const anchor of node.querySelectorAll(LINKS)) heldLinks.current.delete(anchor);
         }
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;

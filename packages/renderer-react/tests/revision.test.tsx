@@ -934,6 +934,52 @@ describe("a preview: links of components that render by themselves", () => {
     m.unmount();
   });
 
+  it("a component that replaces its anchor many times in its own commits (the surface never commits): only the anchor in the document is held, an old one is not", async () => {
+    function Churn() {
+      const [n, setN] = useState(0);
+      return (
+        <span>
+          <button type="button" onClick={() => setN(n + 1)}>churn</button>
+          <a key={n} href={`https://example.com/churn/${n}`}>churn link {n}</a>
+        </span>
+      );
+    }
+    const opened: string[] = [];
+    const w = watcher();
+    const churnCatalog: Catalog = { ...TEST_CATALOG, components: { ...TEST_CATALOG.components, Churn: { props: {} } } };
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={churnCatalog} components={{ ...TEST_COMPONENTS, Churn }} source={`export default function A() {\n  return <Churn />;\n}\n`} host={{ openLink: (url) => void opened.push(url) }} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />);
+    const root = m.container.querySelector<HTMLElement>("[data-sprout-tree]")!;
+    const link = () => m.container.querySelector("a")!;
+    const results = w.results.length;
+    const old: Element[] = [];
+    for (let i = 0; i < 300; i++) {
+      old.push(link());
+      flushSync(() => press(m.container, "churn"));
+      // Each replacement is a new element; half of them are touched before the observer runs, half are left to it.
+      if (i % 2 === 0) fire(link(), "pointerdown");
+      else await settle();
+      expect(link()).not.toBe(old[i]);
+      expect(link().hasAttribute("href")).toBe(false);
+    }
+    await settle();
+    // The surface made no session call and no commit of its own in all that.
+    expect(w.results.length).toBe(results);
+    expect(old.every((element) => !element.isConnected)).toBe(true);
+    // The anchor in the document is held: a click says what was not opened.
+    expect(fire(link(), "click").defaultPrevented).toBe(true);
+    expect(refused(w)).toBe(1);
+    // An old one is not: put back into the document by hand (not by its component), it
+    // is an anchor without an address. A click on it is stopped and names no link.
+    for (const element of [old[0]!, old[150]!, old[299]!]) {
+      root.appendChild(element);
+      expect(fire(element, "click").defaultPrevented).toBe(true);
+      element.remove();
+    }
+    expect(refused(w)).toBe(1);
+    expect(opened).toEqual([]);
+    m.unmount();
+  });
+
   it("a link a component draws in a PORTAL (outside the surface's DOM): guarded through React, opens nothing, and loses its address at the first touch", () => {
     const opened: string[] = [];
     const w = watcher();

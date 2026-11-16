@@ -27,10 +27,18 @@ import type { Faults } from "./faultFs";
 import { cleanDirs, tempDir } from "./helpers";
 
 /** The bounds the pane is given for asking again; undefined: the page's own (hostAdapter.ts, PAGE_RETRY_BUDGET). */
-const budget = vi.hoisted(() => ({ current: undefined as { maxAttempts?: number; maxElapsedMs?: number } | undefined }));
+const budget = vi.hoisted(() => ({
+  current: undefined as { maxAttempts?: number; maxElapsedMs?: number } | undefined,
+  /** Every pane the blocks made (their bridges), for a test that plays the HOST towards one. */
+  panes: [] as { bridge: { suspendExternalCapabilities(options: { cause: "authentication" | "authorization" | "host-policy" | "unknown"; reason: string }): void; resumeExternalCapabilities(): void } }[],
+}));
 vi.mock("../../demo/src/hostAdapter", async (original) => {
   const real = await original<typeof import("../../demo/src/hostAdapter")>();
-  return { ...real, createPaneHost: (options: Parameters<typeof real.createPaneHost>[0]) => real.createPaneHost({ ...options, ...(budget.current ? { retryBudget: budget.current } : {}) }) };
+  return { ...real, createPaneHost: (options: Parameters<typeof real.createPaneHost>[0]) => {
+    const made = real.createPaneHost({ ...options, ...(budget.current ? { retryBudget: budget.current } : {}) });
+    budget.panes.push(made);
+    return made;
+  } };
 });
 
 const SCOPE = "channel-generative-ui";
@@ -83,6 +91,7 @@ beforeEach(() => {
   fake.release = null;
   fake.refuse = new Map();
   budget.current = undefined;
+  budget.panes.length = 0;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
@@ -511,6 +520,103 @@ describe("the block speaks by the CAUSE of the refusal, and only 'authentication
     expect(block.actionCheck()).toBe("Still unconfirmed. It cannot be checked right now: the host does not allow this page to ask from here. Nothing was sent again.");
     expect(block.line()).toBe(ACTION_UNCONFIRMED);
     expect(people().filter((request) => request.what === "action")).toHaveLength(1);
+  });
+});
+
+describe("'Check again' declined because the SURFACE is suspended (the connection is accepted): each check says the cause of ITS OWN decision", () => {
+  // INJECTED: this file plays a host that suspends the surface through the bridge's public
+  // `suspendExternalCapabilities({ cause })` (this demo's own wiring suspends only for the connection).
+  const WORDS = {
+    authorization: "Still unconfirmed. It cannot be checked right now: this page has no permission here. Nothing was sent again.",
+    "host-policy": "Still unconfirmed. It cannot be checked right now: the host does not allow this page to ask from here. Nothing was sent again.",
+    authentication: "Still unconfirmed. It cannot be checked right now: the server does not accept this page's access token. Nothing was sent again.",
+    unknown: "Still unconfirmed. It cannot be checked right now. Nothing was sent again.",
+  };
+  /** A click that saved a text and asked the agent, with no answer: the change's "unconfirmed" note and the request's line, each with its "Check again". */
+  async function unconfirmedBoth() {
+    const { a } = await withForm();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Submit") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    lose.action = true;
+    block.button("Submit")!.click();
+    await until(() => block.line() === ACTION_UNCONFIRMED && block.data("block-uncertain") !== null, "the unconfirmed change and request", block.container);
+    const bridge = budget.panes.at(-1)!.bridge;
+    const sentSoFar = people().length;
+    return { a, block, bridge, sentSoFar };
+  }
+  const press = async (block: ReturnType<typeof mountBlock>, which: "block-action-retry" | "block-uncertain-retry", shown: () => string | null) => {
+    const before = shown();
+    block.data(which)!.click();
+    await until(() => shown() !== null && shown() !== "Checking with the server…" && shown() !== before, "the check's result", block.container);
+  };
+
+  it("suspended for 'authorization': the request's check AND the change's check say 'no permission' (not the token, not the neutral words); when the cause changes afterwards (another suspension, then a 401 on the connection) both lines keep their words", async () => {
+    const { block, bridge, sentSoFar } = await unconfirmedBoth();
+    bridge.suspendExternalCapabilities({ cause: "authorization", reason: "the host revoked this surface's permission (injected by the test)" });
+    expect(block.connection.accessRefused).toBe(false);
+
+    await press(block, "block-action-retry", block.actionCheck);
+    expect(block.actionCheck()).toBe(WORDS.authorization);
+    await press(block, "block-uncertain-retry", block.writeCheck);
+    expect(block.writeCheck()).toBe(WORDS.authorization);
+    for (const line of [block.actionCheck()!, block.writeCheck()!]) {
+      expect(line).not.toMatch(/token/);
+      expect(line).not.toBe(WORDS.unknown);
+    }
+    // Still unconfirmed, nothing refused, nothing sent by the checks.
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(people()).toHaveLength(sentSoFar);
+
+    // The cause changes: resumed and suspended for the host's rule...
+    bridge.resumeExternalCapabilities();
+    bridge.suspendExternalCapabilities({ cause: "host-policy", reason: "injected" });
+    await sleep(150);
+    expect(block.actionCheck()).toBe(WORDS.authorization);
+    expect(block.writeCheck()).toBe(WORDS.authorization);
+    // ...and the connection is refused for authentication (a real 401 of another request).
+    fake.refuse.set("/api/conversation", true);
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    expect(block.connection.accessCause).toBe("authentication");
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's pause line", block.container);
+    expect(block.actionCheck()).toBe(WORDS.authorization);
+    expect(block.writeCheck()).toBe(WORDS.authorization);
+  });
+
+  it("the change's check is declined under 'host-policy'; the cause changes; the request's check is declined under 'authentication': the change's line still says the host's rule, the request's line the access token", async () => {
+    const { block, bridge, sentSoFar } = await unconfirmedBoth();
+    bridge.suspendExternalCapabilities({ cause: "host-policy", reason: "injected" });
+    await press(block, "block-uncertain-retry", block.writeCheck);
+    expect(block.writeCheck()).toBe(WORDS["host-policy"]);
+    expect(block.actionCheck()).toBeNull();
+
+    bridge.resumeExternalCapabilities();
+    bridge.suspendExternalCapabilities({ cause: "authentication", reason: "injected" });
+    await press(block, "block-action-retry", block.actionCheck);
+    expect(block.actionCheck()).toBe(WORDS.authentication);
+    // The earlier line is of its own check.
+    expect(block.writeCheck()).toBe(WORDS["host-policy"]);
+    expect(block.writeCheck()).not.toMatch(/token/);
+    expect(people()).toHaveLength(sentSoFar);
+
+    // And the other way round: the change is checked again now, under the present cause; the request's line stays its own.
+    bridge.resumeExternalCapabilities();
+    bridge.suspendExternalCapabilities({ cause: "authorization", reason: "injected" });
+    await press(block, "block-uncertain-retry", block.writeCheck);
+    expect(block.writeCheck()).toBe(WORDS.authorization);
+    expect(block.actionCheck()).toBe(WORDS.authentication);
+  });
+
+  it("declined by itself (a server that is back while the surface is suspended): the change's line has the bridge's cause at that decision", async () => {
+    const { a, block, bridge } = await unconfirmedBoth();
+    bridge.suspendExternalCapabilities({ cause: "authorization", reason: "injected" });
+    // The channel says the server stopped, then that it is ready again: the block asks by itself, once.
+    block.render(a.owner(), HALTED);
+    await until(() => block.holdLine() !== null, "the hold line", block.container);
+    block.render(a.owner(), null);
+    await until(() => block.writeCheck() !== null && block.actionCheck() !== null, "the results of asking by itself", block.container);
+    expect(block.writeCheck()).toBe(WORDS.authorization);
+    expect(block.actionCheck()).toBe(WORDS.authorization);
   });
 });
 

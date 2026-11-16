@@ -1190,8 +1190,6 @@ describe("a server that answers and does not accept the page's access token (the
     const banner = () => page.one('[data-testid="banner-unreachable"]');
     const reason = () => page.one('[data-testid="composer-reason"]')?.textContent ?? null;
     const noTokenTalk = () => expect(page.container.textContent).not.toMatch(/token|address/i);
-    /** What stands under the composer when nothing is wrong. */
-    const idle = reason();
 
     // A request of the page carries another site's Origin: the server refuses it by its own rule.
     sends.origin = "http://elsewhere.example";
@@ -1222,6 +1220,7 @@ describe("a server that answers and does not accept the page's access token (the
     sends.origin = null;
     expect(await connection.probeAccess()).toBe(true);
     await until(() => banner() === null && !page.box().disabled, "the banner to go and the composer to come back");
-    expect(reason()).toBe(idle);
+    // Under the composer: its ordinary hint again (which one depends on what the page knows of the server), none of the refusal's words.
+    for (const cause of ["authentication", "authorization", "host-policy", "unknown"] as const) expect(reason()).not.toBe(accessWords(cause).composer);
   });
 });

@@ -71,10 +71,17 @@ export interface PaneHost {
   /**
    * The person asks again: opens the bounds again for whatever of this pane is without an
    * answer (a change, a request to the agent), each still the request it was. Call it
-   * before the surface's own retry of a change. false: not while the server does not
-   * accept this page.
+   * before the surface's own retry of a change. Not ok: the bridge is suspended, and for
+   * what cause (the library's, frozen on its answer to this call).
    */
-  rearm(): boolean;
+  rearm(): { ok: true } | { ok: false; cause: AccessCause | null };
+  /**
+   * Why the BRIDGE is suspended at this moment (its own `suspensionCause`; null: it is
+   * not). For a decision the bridge reports without its cause (a change's retry that it
+   * declines says only FORBIDDEN on the receipt): read it inside that same call, where it
+   * is the cause of that decision.
+   */
+  suspensionCause(): AccessCause | null;
   /**
    * Whether this pane ever put that change ("write", its operation id) or that request to the
    * agent ("action", its request id) ON THE WIRE: the page's own record, made at the one
@@ -292,7 +299,12 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       disposed || replaced()
         ? { ok: false, code: "STALE_RECEIPT", message: "this pane is over" }
         : made.retryUncertainActionWithStatus(requestId, onResult, retry?.byPerson ? { resetBudget: true } : undefined),
-    rearm: () => !disposed && !replaced() && made.rearmUncertainRecovery().ok,
+    rearm: () => {
+      if (disposed || replaced()) return { ok: false, cause: null };
+      const opened = made.rearmUncertainRecovery();
+      return opened.ok ? { ok: true } : { ok: false, cause: opened.suspensionCause ?? null };
+    },
+    suspensionCause: () => (disposed ? null : made.session.suspensionCause ?? null),
     wasSent: (kind, id) => wired.has(`${kind === "write" ? "w" : "a"}:${id}`),
     bridge: made,
     dispose,

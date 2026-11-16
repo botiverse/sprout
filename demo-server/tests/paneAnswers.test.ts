@@ -268,7 +268,9 @@ describe("what is an answer to a request", () => {
     // Again, by itself or by the person: declined by the bridge, with its code. Nothing leaves the page.
     expect(a.host.retryAction()).toMatchObject({ ok: false, code: "FORBIDDEN" });
     expect(a.host.retryAction(undefined, undefined, { byPerson: true })).toMatchObject({ ok: false, code: "FORBIDDEN" });
-    expect(a.host.rearm()).toBe(false);
+    // ...and not opened again either: the bridge says for what cause it is suspended (the connection's, handed to it).
+    expect(a.host.rearm()).toEqual({ ok: false, cause: "authentication" });
+    expect(a.host.suspensionCause()).toBe("authentication");
     // A new change: refused at once and locally, with the bridge's code for "suspended".
     const id = a.write([["x", 1]]);
     expect(a.receipts).toHaveLength(1);
@@ -476,7 +478,7 @@ describe("how often an unanswered request may be asked again", () => {
     expect(a.actions()).toBe(0);
     expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent") || o.includes("withdrawn"))).toBe(false);
     // The person asks: the window is opened again, and the surface's retry of the change sends the one request both are.
-    expect(a.host.rearm()).toBe(true);
+    expect(a.host.rearm()).toEqual({ ok: true });
     a.surface.retry(saved, (r) => again.push(r));
     await until(() => a.actions() === 1, "the action at the server");
     await until(() => again.some((r) => r.type === "accepted"), "the change's receipt");
@@ -497,7 +499,7 @@ describe("how often an unanswered request may be asked again", () => {
     expect(late[0]).toMatchObject({ type: "uncertain", operationId: id, code: "RETRY_BUDGET_EXHAUSTED" });
     expect(b.outcomes.at(-1)).toBe("write:uncertain:RETRY_BUDGET_EXHAUSTED");
     expect(sent.map((s) => s.id)).toEqual([id]);
-    expect(b.host.rearm()).toBe(true);
+    expect(b.host.rearm()).toEqual({ ok: true });
     b.surface.retry(id, (r) => late.push(r));
     await until(() => late.length === 2, "the answer");
     expect(late[1]).toMatchObject({ type: "accepted", operationId: id, revision: 1 });
@@ -521,7 +523,7 @@ describe("who checks an outcome's shape: the bridge, at its entry (the transport
       onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}${"code" in event && event.code ? `:${event.code}` : ""}`),
     });
     stops.push(() => bridge.dispose());
-    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => false, wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
+    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => ({ ok: false, cause: null }), suspensionCause: () => null, wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
     surface.source(1);
     const receipts: StateReceipt[] = [];
     surface.dispatch({ write: [["x", 1]], id: "w.1", reply: (r) => receipts.push(r) });

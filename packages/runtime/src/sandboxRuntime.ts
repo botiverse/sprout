@@ -19,8 +19,19 @@
  *   is the user's and is kept. (2) useMemo/useCallback are recomputed after every
  *   __load, because their closures may capture data that grew. Effects are NOT re-run
  *   by a re-load (only by their deps), so a mount effect does not fire once per chunk.
- * - Function props never leave the sandbox. They are replaced by { $fn: id } and kept in
- *   a handler table that is rebuilt on each render; the host calls `__dispatch(id, args)`.
+ * - What a render returns is a frame of the protocol "genui.tree/1" (@genui/protocol):
+ *     { protocol, runtimeEpoch, frameRevision, references?, diagnostics?, root: [item] }
+ *   an item being a string (text), a node { i, g, t, p, e?, c } (id, kind, type, props,
+ *   events, children) or, with references on, { r: part }. `i` is the node's path from
+ *   the root, `g` is "c" for a host component and "p" / "h" for a lower-case tag (a
+ *   claim: the host's validator sets it). runtimeEpoch is the number of program loads,
+ *   frameRevision counts the frames that came out. surfaceId, sourceRevision and
+ *   stateRevision are the host's to add.
+ * - Function props never leave the sandbox. A function under an event prop name
+ *   (onClick) is kept in a handler table that is rebuilt on each render, and the node
+ *   gets e: { click: { h: id, e: runtimeEpoch } }; the host calls `__dispatch(id, args)`.
+ *   A function under any other prop name is left out and reported in the frame's
+ *   diagnostics (PROP_DROPPED), as is a key two siblings share (DUPLICATE_KEY).
  * - Handler arguments are plain JSON values, with one exception: the host sends an input
  *   change as { $event: { value, checked } } and `__dispatch` turns it into a small
  *   event-like object before calling the handler:
@@ -73,9 +84,9 @@
  * - References (only when the host asked for them, __delta). An element that came out of
  *   a cell and is rendered again at the same place is not walked again: its components
  *   are not called, and the tree carries { r: id } where the host already has the nodes
- *   (they were sent once with "i": id). Handlers inside such a part keep their ids
+ *   (they were sent once with "d": id). Handlers inside such a part keep their ids
  *   (negative numbers, apart from the positional ids of the rest). The ids are valid for
- *   one "refEpoch", named by the first entry of every tree ({ $e: n }); it ends with the
+ *   one "refEpoch", named by every frame (references: { epoch: n }); it ends with the
  *   cellEpoch, when a render fails, and when too many ids are no longer in use.
  * - Lower-case JSX tags (`<svg>`, `<circle>`) arrive as strings and leave as node names;
  *   the host's registry decides which of them exist (a fixed set of SVG elements).
@@ -103,7 +114,18 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var gen = 0;               // render generation, for sweeping unmounted instances
   var pendingEffects = [];
   var nodeCount = 0;
-  var codeVersion = 0;       // bumped by every __load
+  var codeVersion = 0;       // bumped by every __load; the frame's runtimeEpoch
+  var frameSeq = 0;          // frames that came out; the frame's frameRevision
+  var PROTOCOL = "genui.tree/1";
+  var PRIMITIVES = { div: 1, span: 1, svg: 1, path: 1, circle: 1, rect: 1, g: 1, text: 1, linearGradient: 1, stop: 1 }; // @genui/protocol PRIMITIVE_TAGS
+  var notes = [];            // diagnostics of the render pass in progress
+  var MAX_NOTES = 8;
+  function note(code, message, nodeId) {
+    if (notes.length >= MAX_NOTES) return;
+    var d = { code: code, phase: "render", message: message.slice(0, 300) };
+    if (nodeId !== undefined) d.nodeId = nodeId;
+    notes.push(d);
+  }
   var MAX_NODES = 20000;     // hard stop; the host enforces the real (lower) limit
   var MAX_DEPTH = 120;
 
@@ -335,15 +357,26 @@ export const SANDBOX_RUNTIME: string = String.raw`
     });
   }
 
-  // ---- render: element tree -> plain { t, k, p, c } tree -------------------
-  function serializeProps(props) {
+  // ---- render: element tree -> plain { i, g, t, p, e, c } tree -------------
+  // onClick -> "click"; null for a name that is not on + capital letter.
+  function eventName(k) {
+    var c = k.charCodeAt(2);
+    return k.charCodeAt(0) === 111 && k.charCodeAt(1) === 110 && c >= 65 && c <= 90 ? k.charAt(2).toLowerCase() + k.slice(3) : null;
+  }
+  var events = null;         // the events of the props serialized last, or null
+  function serializeProps(props, tag, id) {
     var p = {};
+    events = null;
     for (var k in props) {
       if (k === "key" || k === "children") continue;
       var v = props[k], t = typeof v;
       if (t === "function") {
-        if (owner > 0) { stable.set(--stableSeq, { f: v, e: refEpoch }); p[k] = { $fn: stableSeq }; }
-        else { building.push(v); p[k] = { $fn: building.length - 1 }; }
+        var name = eventName(k), fnId;
+        if (name === null) { note("PROP_DROPPED", "<" + tag + ">: the function in prop \"" + k + "\" is not an event handler (on...) and was left out", id); continue; }
+        if (owner > 0) { stable.set(--stableSeq, { f: v, e: refEpoch }); fnId = stableSeq; }
+        else { building.push(v); fnId = building.length - 1; }
+        if (events === null) events = {};
+        events[name] = { h: fnId, e: codeVersion };
       }
       else if (v && v.$evt === true) p[k] = String(v);
       else if (t === "string" || t === "number" || t === "boolean") p[k] = v;
@@ -354,9 +387,9 @@ export const SANDBOX_RUNTIME: string = String.raw`
     }
     return p;
   }
-  // "path" identifies the instance globally (hook state key). "seg" is the same path but
-  // relative to the nearest host element; it becomes the host React key, so a child that
-  // renders null does not shift the keys of its later siblings.
+  // "path" identifies the instance globally (hook state key); for a host element it is
+  // the node id ("i") of the frame. "seg" is the same path but relative to the nearest
+  // host element: a part that is sent as a reference must come again at the same one.
   function emit(node, path, seg, out, depth, hd) {
     if (node == null || typeof node === "boolean") return;
     if (typeof node === "string") { out.push(node); return; }
@@ -369,7 +402,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
         var s = child && child.$el && child.key != null ? "k:" + child.key : String(i);
         // Duplicate keys (easy to hit mid-stream: key={s.na -> key={s}) would merge two
         // instances into one path; make the later one unique by position.
-        if (used[s] === true) s += "#" + i;
+        if (used[s] === true) { note("DUPLICATE_KEY", "Two children have the key \"" + String(child && child.key).slice(0, 60) + "\"; the later one is told apart by its position (under " + (path || "/") + ")"); s += "#" + i; }
         used[s] = true;
         emit(child, path + "/" + s, seg === "" ? s : seg + "/" + s, out, depth, hd);
       }
@@ -399,7 +432,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     for (j = o0; j < out.length; j++) {
       var it = out[j];
       if (typeof it === "string" || it.r !== undefined) items.push(it);
-      else { if (it.i === undefined) { it.i = ++refSeq; refDefs++; } items.push({ r: it.i }); }
+      else { if (it.d === undefined) { it.d = ++refSeq; refDefs++; } items.push({ r: it.d }); }
     }
     node.$s = { e: refEpoch, g: gen, path: path, seg: seg, hd: hd, depth: depth, n: nodeCount - n0, items: items, insts: instLog.slice(i0) };
     madeParts.push(node);
@@ -432,7 +465,10 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var tag = typeof type === "string" ? type : type && typeof type.$host === "string" ? type.$host : "?";
     var c = [];
     emit(node.children, path, "", c, depth + 1, hd + 1);
-    out.push({ t: tag, k: seg, p: serializeProps(node.props), c: c });
+    var o = { i: path, g: typeof type !== "string" ? "c" : PRIMITIVES[tag] === 1 ? "p" : "h", t: tag, p: serializeProps(node.props, tag, path) };
+    if (events !== null) o.e = events;
+    o.c = c;
+    out.push(o);
   }
 
   // ---- entry points for the host -------------------------------------------
@@ -482,7 +518,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
   G.__schedule = function () { reportDropped(); return JSON.stringify(schedule()); };
 
-  // Runs what is due at nowMs. Returns { t: tree or null, r, n, c }: the tree only when a
+  // Runs what is due at nowMs. Returns { t: frame or null, r, n, c }: the frame only when a
   // callback changed state (one render for the whole tick).
   G.__tick = function (nowMs) {
     if (runningTimer) { timers.delete(runningTimer); runningTimer = 0; }
@@ -637,9 +673,9 @@ export const SANDBOX_RUNTIME: string = String.raw`
         // A second pass: state was set while rendering or by an effect.
         if (loops > 0) agentRan();
         dirty = false; cur = null; hookIdx = 0; gen++; building = []; pendingEffects = []; nodeCount = 0;
-        owner = 0; instLog = []; madeParts = [];
+        owner = 0; instLog = []; madeParts = []; notes = [];
         epoch = refEpoch;
-        out = delta ? [{ $e: epoch }] : [];
+        out = [];
         emit([h(root, null)], "", "", out, 0, 0);
         sweep();
         flushEffects(); // a setState inside an effect sets dirty -> one more pass (max 10)
@@ -662,10 +698,14 @@ export const SANDBOX_RUNTIME: string = String.raw`
       stableSwept = epoch;
       stable.forEach(function (h, id) { if (h.e !== epoch) stable.delete(id); });
     }
-    return out;
+    var frame = { protocol: PROTOCOL, runtimeEpoch: codeVersion, frameRevision: ++frameSeq };
+    if (delta) frame.references = { epoch: epoch };
+    if (notes.length) frame.diagnostics = notes;
+    frame.root = out;
+    return frame;
   }
   G.__render = function (full) { return JSON.stringify(renderTree(full === 1)); };
-  // on: 1 = the host keeps the nodes it was sent with an id and takes { r: id } for them.
+  // on: 1 = the host keeps the nodes it was sent with "d": id and takes { r: id } for them.
   G.__delta = function (on) { delta = on === 1; newRefEpoch(); };
   G.__cellStats = function () { return JSON.stringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); };
 

@@ -4,8 +4,12 @@ import { defineConfig } from "vitest/config";
 // Run as `pnpm exec vitest run <file> --maxWorkers=1` (see the root README).
 export default defineConfig({
   resolve: {
-    // Tests use the compiler's source, so they do not need a build first.
-    alias: { "@genui/compiler": fileURLToPath(new URL("../compiler/src/index.ts", import.meta.url)) },
+    // Tests use the other packages' sources, so they do not need a build first.
+    alias: {
+      "@genui/compiler": fileURLToPath(new URL("../compiler/src/index.ts", import.meta.url)),
+      "@genui/protocol": fileURLToPath(new URL("../protocol/src/index.ts", import.meta.url)),
+      "@genui/validator": fileURLToPath(new URL("../validator/src/index.ts", import.meta.url)),
+    },
   },
   test: {
     environment: "node",

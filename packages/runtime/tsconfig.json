@@ -4,7 +4,11 @@
     "noEmit": true,
     "lib": ["ES2022", "DOM"],
     "types": [],
-    "paths": { "@genui/compiler": ["../compiler/src/index.ts"] }
+    "paths": {
+      "@genui/compiler": ["../compiler/src/index.ts"],
+      "@genui/protocol": ["../protocol/src/index.ts"],
+      "@genui/validator": ["../validator/src/index.ts"]
+    }
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "../../test-fixtures/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "../../test-fixtures/**/*.ts", "../validator/src/url.d.ts"]
 }

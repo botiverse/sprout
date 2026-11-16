@@ -6,12 +6,31 @@
  * no DOM, and no timer of its own: the sandbox keeps a table of callbacks and the host
  * decides when to run them (`tick`).
  *
+ * What render / dispatch / tick / loadShared return is the guest's frame of the protocol
+ * "genui.tree/1" as JSON text (GuestFrame in @genui/protocol), exactly as the guest
+ * wrote it: it is not parsed here.
+ * TODO(session step): the guest does not know surfaceId, sourceRevision and
+ * stateRevision. The session that owns a surface adds them (validateFrame of
+ * @genui/validator takes them as `options.envelope` and returns the complete envelope).
+ * The session is also where an event of an old frame or runtime epoch is refused:
+ * dispatch() here still takes a bare handler id and does not check the binding's epoch.
+ *
  * Engine start is async (wasm instantiation) and happens once; after that every call
  * (load / render / dispatch) is a plain synchronous function call into the interpreter.
  */
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
+import type { GuestFrame } from "@genui/protocol";
 import { SANDBOX_RUNTIME } from "./sandboxRuntime";
+
+/** What `tick()` returns, parsed: the new frame (null when no state changed) and the
+ *  schedule after the tick (a frame callback is pending, the next deadline, the count). */
+export interface TickResult {
+  t: GuestFrame | null;
+  r: boolean;
+  n: number | null;
+  c: number;
+}
 
 export type EngineKind = "wasm" | "asmjs";
 export interface EngineInfo {
@@ -124,20 +143,21 @@ export interface SandboxBlock {
    *  Throws FinishedStatementError when a finished statement fails: the caller then
    *  loads the whole program with load(). */
   loadParts(reset: boolean, appended: ProgramPart[], tail: ProgramPart[], requireDefault?: boolean, staleCells?: boolean, cells?: CellCode[]): void;
-  /** Render from the root, returns the tree as JSON. full: with references on, send every
-   *  node again (the host lost a part it was referred to). */
+  /** Render from the root, returns the frame as JSON (GuestFrame). full: with references
+   *  on, send every node again (the host lost a part it was referred to). */
   render(full?: boolean): string;
-  /** References on or off (sandboxRuntime, "References"): with them on, every tree starts
-   *  with { $e: epoch } and may hold { r: id } for a part sent earlier with "i": id. */
+  /** References on or off (sandboxRuntime, "References"): with them on, every frame has
+   *  references: { epoch } and may hold { r: id } for a part sent earlier with "d": id. */
   setReferences(on: boolean): void;
   /** JSON of { hits, misses, refs, cellEpoch, refEpoch }: what the cells did so far. */
   cellStats(): string;
   /** Put the block's saved shared state in (JSON text of an object); returns the new
-   *  tree JSON, or "" when it changed nothing or no program is loaded yet. */
+   *  frame JSON, or "" when it changed nothing or no program is loaded yet. */
   loadShared(json: string): string;
-  /** Call a handler; returns the new tree JSON, or "" when no state changed. */
+  /** Call a handler by the id of its event binding (`h`); returns the new frame JSON, or
+   *  "" when no state changed. argsJson: a JSON array of handler arguments (@genui/protocol, events.ts). */
   dispatch(fnId: number, argsJson: string): string;
-  /** Run the timer and frame callbacks due at nowMs. JSON of { t, r, n, c }: the new tree
+  /** Run the timer and frame callbacks due at nowMs. JSON of TickResult: the new frame
    *  (null when no state changed) and the schedule after the tick. */
   tick(nowMs: number): string;
   /** JSON of { r, n, c }: a frame callback is pending, the next timer deadline (ms on the

@@ -15,12 +15,14 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@genui/protocol": "workspace:*",
     "@jitl/quickjs-asmjs-mjs-release-sync": "0.32.0",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "quickjs-emscripten-core": "0.32.0"
   },
   "devDependencies": {
     "@genui/compiler": "workspace:*",
+    "@genui/validator": "workspace:*",
     "esbuild": "^0.28.2",
     "sucrase": "3.35.1",
     "typescript": "6.0.3",

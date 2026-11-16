@@ -4,7 +4,9 @@ import { createBlock, initEngine, SandboxError } from "../src/index";
 import type { SandboxBlock } from "../src/index";
 import { TICK_BUDGET_MS, TickBudget } from "../src/index";
 
-type Node = string | { t: string; k: string; p: Record<string, any>; c: Node[] };
+type Node = string | { i: string; g: string; t: string; p: Record<string, any>; e?: Record<string, { h: number; e: number }>; c: Node[] };
+/** The items of a frame (genui.tree/1), from its JSON text. */
+const root = (json: string): Node[] => JSON.parse(json).root;
 interface Tick { t: Node[] | null; r: boolean; n: number | null; c: number }
 const text = (n: Node): string => (typeof n === "string" ? n : n.c.map(text).join(""));
 
@@ -13,13 +15,13 @@ function mount(source: string, logs: string[] = []) {
   let now = 1000;
   const block: SandboxBlock = createBlock(["Stack", "Button", "Text"], { onLog: (level, m) => logs.push(`${level}:${m}`), onReply() {}, onOpenLink() {} }, { now: () => now });
   block.load(compile(source));
-  const tree: Node[] = JSON.parse(block.render());
+  const tree: Node[] = root(block.render());
   return {
     block,
     tree,
     schedule: () => JSON.parse(block.schedule()) as Omit<Tick, "t">,
     /** Move the clock by `ms` and run what is due. */
-    tick: (ms: number) => { now += ms; return JSON.parse(block.tick(now)) as Tick; },
+    tick: (ms: number) => { now += ms; const r = JSON.parse(block.tick(now)); return { ...r, t: r.t ? r.t.root : null } as Tick; },
     now: () => now,
   };
 }
@@ -74,12 +76,12 @@ describe("timers and frames in the sandbox, driven by the host's clock", () => {
         return <Text>{n}</Text>; }
       export default function A() { const [mode, setMode] = useState(1);
         return <Stack><Button onClick={() => setMode(mode + 1)}>next</Button>{mode < 3 ? <Clock step={mode} /> : null}</Stack>; }`);
-    const button = (tree: Node[]) => (tree[0] as any).c[0].p.onClick.$fn as number;
+    const button = (tree: Node[]) => (tree[0] as any).c[0].e.click.h as number;
     expect(text((b.tick(100).t![0] as any).c[1])).toBe("1");
-    let tree: Node[] = JSON.parse(b.block.dispatch(button(b.tree), "[]")); // step 1 -> 2: old interval cleared, a new one set
+    let tree: Node[] = root(b.block.dispatch(button(b.tree), "[]")); // step 1 -> 2: old interval cleared, a new one set
     expect(b.schedule().c).toBe(1);
     expect(text((b.tick(100).t![0] as any).c[1])).toBe("3");
-    tree = JSON.parse(b.block.dispatch(button(tree), "[]")); // Clock unmounts
+    tree = root(b.block.dispatch(button(tree), "[]")); // Clock unmounts
     expect(b.schedule()).toEqual({ r: false, n: null, c: 0 });
     expect(b.tick(1000).t).toBeNull();
     b.block.dispose();
@@ -135,7 +137,7 @@ describe("timers and frames in the sandbox, driven by the host's clock", () => {
     expect(performance.now() - t0).toBeLessThan(500);
     // the next tick drops the interval that was interrupted; the block is usable
     expect(b.tick(50)).toMatchObject({ t: null, c: 0 });
-    expect(JSON.parse(b.block.render())).toHaveLength(1);
+    expect(root(b.block.render())).toHaveLength(1);
     b.block.dispose();
   });
 });

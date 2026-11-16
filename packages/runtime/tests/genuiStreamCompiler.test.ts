@@ -11,6 +11,10 @@ const SOURCES: Record<string, string> = { ...CORPUS, ...ADVERSARIAL_SOURCES };
 const countNodes = (list: unknown[]): number =>
   list.reduce<number>((n, x) => n + (typeof x === "string" ? 0 : 1 + countNodes((x as { c: unknown[] }).c)), 0);
 
+/** The items of a frame as text. The envelope is left out: two blocks that took different
+ *  ways to the same program do not count loads and frames alike. */
+const rootOf = (json: string | null): string | null => (json === null ? null : JSON.stringify((JSON.parse(json) as { root: unknown[] }).root));
+
 beforeAll(async () => {
   await initEngine();
 });
@@ -31,7 +35,7 @@ describe("every prefix of every source", () => {
     const render = (block: SandboxBlock, load: () => void): string | null => {
       try {
         load();
-        return block.render();
+        return rootOf(block.render());
       } catch {
         return null;
       }
@@ -69,11 +73,11 @@ describe("every prefix of every source", () => {
     parts.dispose();
     const reference = createBlock(HOST_NAMES_FOR_TESTS, callbacks);
     reference.load(compile(source));
-    const expected = reference.render();
+    const expected = rootOf(reference.render())!;
     reference.dispose();
     const final = createBlock(HOST_NAMES_FOR_TESTS, callbacks);
     final.load(compileStrict(source));
-    const got = final.render();
+    const got = rootOf(final.render())!;
     final.dispose();
     expect(problems.slice(0, 5)).toEqual([]);
     expect(rendered).toBeGreaterThan(0);

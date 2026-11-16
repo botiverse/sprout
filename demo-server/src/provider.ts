@@ -75,7 +75,81 @@ export interface ScriptedOptions {
   chunkSize?: number;
   /** ms between chunks. Default 0. */
   delayMs?: number;
+  /** In place of the two above: pieces the size and pace of a model's tokens. Each piece
+   *  is `chars[0]..chars[1]` characters, followed by a pause of `ms[0]..ms[1]`, both drawn
+   *  from a seeded generator (the same seed gives the same pieces). */
+  cadence?: Cadence;
 }
+export interface Cadence {
+  chars: readonly [number, number];
+  ms: readonly [number, number];
+  seed?: number;
+}
+/** About what a model writes: 2 to 6 characters every 15 to 40 ms. */
+export const TOKEN_CADENCE: Cadence = { chars: [2, 6], ms: [15, 40] };
+
+/** "2-6:15-40" (characters : ms). null when it is not that. */
+export function parseCadence(text: string): Cadence | null {
+  const match = /^(\d{1,4})-(\d{1,4}):(\d{1,5})-(\d{1,5})$/.exec(text.trim());
+  if (!match) return null;
+  const [a, b, c, d] = match.slice(1).map(Number) as [number, number, number, number];
+  if (a < 1 || b < a || d < c) return null;
+  return { chars: [a, b], ms: [c, d] };
+}
+
+/** mulberry32: small, seeded, good enough to jitter a stand-in. */
+function random(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A text as the pieces a cadence makes of it, with the pause after each. A piece never
+ *  ends between the two halves of a surrogate pair. */
+export function cadencePieces(text: string, cadence: Cadence): { text: string; pauseMs: number }[] {
+  const next = random(cadence.seed ?? 1);
+  const between = ([low, high]: readonly [number, number]) => low + Math.floor(next() * (high - low + 1));
+  const pieces: { text: string; pauseMs: number }[] = [];
+  for (let i = 0; i < text.length; ) {
+    let end = Math.min(text.length, i + Math.max(1, between(cadence.chars)));
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end++;
+    pieces.push({ text: text.slice(i, end), pauseMs: between(cadence.ms) });
+    i = end;
+  }
+  return pieces;
+}
+
+/** The scripted agent's answer to a chat message that asks for "markdown": every kind of
+ *  block the page draws for the agent's words, so that a stream of them can be watched. */
+export const MARKDOWN_ANSWER = [
+  "## What this page draws",
+  "",
+  "The agent's words are **Markdown**, revealed *as they arrive* and never pasted in lumps:",
+  "",
+  "1. Headings, **bold**, *italic* and ~~struck~~ text",
+  "2. Lists, with nested items:",
+  "   - inline code such as `useSharedState`",
+  "   - a [link](https://example.com/sprout) that asks before it opens",
+  "3. Code blocks with a copy button",
+  "",
+  "```ts",
+  'const [count, setCount] = useSharedState("count", 0);',
+  "```",
+  "",
+  "| Transport | Status line |",
+  "| --- | --- |",
+  "| WebSocket | live |",
+  "| long polls | polling |",
+  "",
+  "> Scripted provider: no model was called.",
+  "",
+].join("\n");
 
 /** What the scripted agent writes into `summary`: a function of the state alone. */
 export function summarize(entries: Record<string, JsonValue>): string {
@@ -116,6 +190,14 @@ export class ScriptedProvider implements ModelProvider {
 
   async runTurn(request: TurnRequest, io: TurnIo): Promise<void> {
     const say = async (text: string) => {
+      if (this.options.cadence) {
+        for (const piece of cadencePieces(text, this.options.cadence)) {
+          if (io.signal.aborted) throw new Error("aborted");
+          io.text(piece.text);
+          if (piece.pauseMs > 0) await sleep(piece.pauseMs, io.signal);
+        }
+        return;
+      }
       const size = Math.max(1, this.options.chunkSize ?? 24);
       for (let i = 0; i < text.length; i += size) {
         if (io.signal.aborted) throw new Error("aborted");
@@ -128,6 +210,7 @@ export class ScriptedProvider implements ModelProvider {
 
     if (request.kind === "generate") {
       const prompt = request.prompt ?? "";
+      if (request.chat && /markdown/i.test(prompt)) return say(MARKDOWN_ANSWER);
       // In the chat a prompt this stand-in has nothing canned for is answered honestly, in words.
       if (request.chat && !/to-?do|checklist|task|counter|count\b/i.test(prompt)) {
         await say(`This server runs the scripted provider, so no model read your message. It has two canned interfaces: ask for a \`to-do list\` (or a checklist) or for a \`counter\`.\n\nStart the server with a model provider to have any interface generated:\n\n- \`SPROUT_PROVIDER=claude-cli\` uses this machine's Claude Code login\n- \`SPROUT_PROVIDER=anthropic\` uses an API key\n`);

@@ -174,7 +174,7 @@ export type ServerEvent =
   | { type: "message"; scopeId: string; message: ChatMessage }
   /** More text of a running agent message ("stream" delivery only): `text` starts at the
    *  UTF-16 `offset` of the message's text. */
-  | { type: "message-text"; scopeId: string; messageId: string; offset: number; text: string };
+  | { type: "message-text"; scopeId: string; messageId: string; offset: number; text: string; /** The server's clock (ms) when it published this piece: for measuring, nothing reads it to decide. */ at?: number };
 
 /**
  * The events of POST /api/generate (SSE). One response is one stream: `start` names it,
@@ -258,6 +258,52 @@ export interface GenerateResync {
   /** error */
   message?: string;
 }
+
+// ---- the WebSocket transport (GET /api/ws, upgraded) ----------------------------------------
+//
+// One socket per viewer carries what the other two transports carry in several requests:
+// the scope's events and generate streams. Text frames, one JSON value each. The numbers
+// are the SAME as the long-poll transport's: the scope's event log (`seq`, echoed back as
+// `after` to resume) and a generate stream's positions (`n` = the event's place in the
+// stream's log, 1 = `start`). A socket that dropped is replaced by a new one that says
+// where its reader was; the server answers from the same logs and never runs a model again.
+//
+// The access token is the first frame, not part of the URL: `{ type: "auth", token }`
+// within the server's time limit (3 s), else the socket is closed (4401).
+
+/** Close codes of this protocol. */
+export const WS_CLOSE = { unauthorized: 4401, protocol: 4400, slow: 4408, stale: 4409 } as const;
+
+export type WsClientFrame =
+  | { type: "auth"; token: string }
+  /** The scope's events from now on. Without `after`: the greeting of a fresh connect
+   *  first (messages, hello, snapshots). With `after`: the events after that number, or,
+   *  when the log cannot answer for it, `resync: true` and the greeting. One subscription
+   *  per socket; a second one replaces the first. */
+  | { type: "subscribe"; scopeId: string; viewerId: string; after?: number }
+  /** Starts a generate turn (the body of POST /api/generate). `id` is the caller's name
+   *  for the answers on this socket. */
+  | { type: "generate"; id: string; body: unknown }
+  /** Goes on reading a stream that exists (any transport started it) after position `after`. Never a new run. */
+  | { type: "generate-resume"; id: string; streamId: string; after: number }
+  /** Answer to the server's `beat`. */
+  | { type: "pong" };
+
+export type WsServerFrame =
+  | { type: "ready" }
+  /** The answer to `subscribe`: what a connect is owed first (empty when resumed), and the number to resume after. */
+  | { type: "subscribed"; scopeId: string; resync: boolean; events: ServerEvent[]; next: number }
+  /** One event of the scope's log. */
+  | { type: "event"; seq: number; event: ServerEvent }
+  /** One event of a generate stream, at position `n`. */
+  | { type: "generate"; id: string; n: number; event: GenerateEvent }
+  /** The reader's position is older than the stream's log: the stream as it stands at `n`. */
+  | { type: "generate-resync"; id: string; n: number; resync: GenerateResync }
+  /** The request was refused before any event (a cap, a bad body, no such stream). */
+  | { type: "generate-error"; id: string; status: number; code: string; message: string }
+  /** Sent every heartbeat interval, so a reader can tell a dead socket from a quiet one. */
+  | { type: "beat" }
+  | { type: "error"; code: string; message: string };
 
 export interface ErrorBody {
   error: { code: string; message: string };

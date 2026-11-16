@@ -127,6 +127,8 @@ export interface AppOptions {
    *  `maxAgeMs` (a log nobody polled for that long is dropped whole). Default 500 / 5 min. */
   pollRing?: { maxEvents: number; maxAgeMs: number };
   log?: (line: string) => void;
+  /** Measuring: told about each piece of a chat answer when it is published (sizes only). */
+  trace?: (entry: Record<string, unknown>) => void;
   /** Tests: return true to make the next durable write fail. */
   failWrite?: () => boolean;
   /** Tests: do not deliver actions to the agent (as if the process died right after the write). */
@@ -187,6 +189,7 @@ export class DemoApp {
    *  never waits and never starts beside another turn. */
   private pending = 0;
   private generating: Promise<void> = Promise.resolve();
+  private generatingNow = false;
   /** A model turn is queued or running. */
   get busy(): boolean {
     return this.pending > 0;
@@ -639,14 +642,11 @@ export class DemoApp {
     // Its place in the queue from now on: a send is refused until this turn has ended.
     this.pending++;
     this.chain = this.chain
-      .then(async () => {
-        try {
-          // The generate turn that was running when this link's turn came (no other can start: the queue is not empty).
-          await this.generating;
-          await this.runActionTurn(record);
-        } finally {
-          this.pending--;
-        }
+      .then(() => {
+        // Behind the generate turn that is running when this link's turn comes (no other
+        // can start meanwhile: the queue is not empty). With none, the turn begins in this step.
+        const run = () => this.runActionTurn(record);
+        return (this.generatingNow ? this.generating.then(run) : run()).finally(() => void this.pending--);
       })
       .catch((error: unknown) => void this.options.log?.(`agent turn for ${record.actionId} stopped: ${safeMessage(error)}`));
   }
@@ -724,7 +724,8 @@ export class DemoApp {
       await this.runProvider(request, tools, (chunk) => {
         const message = reply();
         if (message && chunk) {
-          this.publish(scopeId, { type: "message-text", scopeId, messageId: message.id, offset: message.text.length, text: chunk });
+          this.options.trace?.({ hop: "publish", messageId: message.id, offset: message.text.length, chars: chunk.length });
+          this.publish(scopeId, { type: "message-text", scopeId, messageId: message.id, offset: message.text.length, text: chunk, at: Date.now() });
           message.text += chunk;
         }
         entry.text += chunk;
@@ -753,6 +754,7 @@ export class DemoApp {
     this.pending++;
     let release!: () => void;
     this.generating = new Promise<void>((resolve) => (release = resolve));
+    this.generatingNow = true;
     const turnId = `gen_${++this.host.generateSeq}`;
     const identity: SurfaceIdentity | null = chat ? { scopeId: chat.scopeId, surfaceId: `ui-${this.host.generateSeq}`, surfaceGeneration: 1, stateSchemaVersion: 1 } : (request.surface?.identity ?? null);
     const scopeId = identity?.scopeId ?? null;
@@ -795,7 +797,10 @@ export class DemoApp {
         const now = message();
         if (!now) return;
         // "oneshot": nothing is said until the turn has ended (the text is still kept here).
-        if (now.delivery === "stream") this.publish(chat!.scopeId, { type: "message-text", scopeId: chat!.scopeId, messageId, offset: now.text.length, text: chunk });
+        if (now.delivery === "stream") {
+          this.options.trace?.({ hop: "publish", messageId, offset: now.text.length, chars: chunk.length });
+          this.publish(chat!.scopeId, { type: "message-text", scopeId: chat!.scopeId, messageId, offset: now.text.length, text: chunk, at: Date.now() });
+        }
         now.text += chunk;
       }, signal);
       entry.status = "done";
@@ -838,6 +843,7 @@ export class DemoApp {
       send({ type: "error", message: entry.error });
     } finally {
       this.pending--;
+      this.generatingNow = false;
       release();
     }
   }

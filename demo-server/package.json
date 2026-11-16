@@ -13,10 +13,12 @@
     "@anthropic-ai/sdk": "^1.8.0",
     "@genui/catalog-raft-ui": "workspace:*",
     "@genui/protocol": "workspace:*",
-    "@sprout-ui/state-action": "workspace:*"
+    "@sprout-ui/state-action": "workspace:*",
+    "ws": "8.23.0"
   },
   "devDependencies": {
     "@types/node": "^24",
+    "@types/ws": "8.18.1",
     "esbuild": "^0.28.2",
     "typescript": "6.0.3",
     "vitest": "^5.0.3"

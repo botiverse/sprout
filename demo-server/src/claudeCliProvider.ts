@@ -15,12 +15,18 @@
  *   - the turn's text on stdin, not in argv.
  * The child is killed when the turn is cancelled or runs past its deadline (the abort
  * signal). Its stderr is not read into any log.
+ *
+ * STREAMING. The child is started with --output-format stream-json and
+ * --include-partial-messages, so it writes one JSON line per `content_block_delta`. Its
+ * stdout is read as the pipe delivers it (the "data" event; no timer, no batching here):
+ * every complete line in a chunk is parsed and its text delta handed on in the same tick,
+ * one `io.text` call per delta. What is held back is only an unfinished line.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import type { ModelProvider, TurnIo, TurnRequest } from "./provider";
 
 export interface ClaudeCliOptions {
@@ -31,6 +37,8 @@ export interface ClaudeCliOptions {
   mcpScript: string;
   /** This server's base URL (known once it listens). */
   serverUrl: () => string;
+  /** Measuring: told about each stdout chunk and each text delta (sizes only). */
+  trace?: (entry: Record<string, unknown>) => void;
 }
 
 export class ProviderError extends Error {
@@ -103,15 +111,36 @@ export class ClaudeCliProvider implements ModelProvider {
       if (io.signal.aborted) onAbort();
       else io.signal.addEventListener("abort", onAbort, { once: true });
       child.on("error", () => reject(new ProviderError("the claude command could not be started")));
-      createInterface({ input: child.stdout }).on("line", (line) => {
+      const trace = this.options.trace;
+      const onLine = (line: string) => {
+        if (!line) return;
         let parsed: StreamLine;
         try {
           parsed = JSON.parse(line) as StreamLine;
         } catch {
           return;
         }
-        if (parsed.type === "stream_event" && parsed.event?.type === "content_block_delta" && parsed.event.delta?.type === "text_delta" && typeof parsed.event.delta.text === "string") io.text(parsed.event.delta.text);
-        else if (parsed.type === "result") result = parsed;
+        if (parsed.type === "stream_event" && parsed.event?.type === "content_block_delta" && parsed.event.delta?.type === "text_delta" && typeof parsed.event.delta.text === "string") {
+          trace?.({ hop: "cli-delta", chars: parsed.event.delta.text.length });
+          io.text(parsed.event.delta.text);
+        } else if (parsed.type === "result") result = parsed;
+        else if (trace && parsed.type === "stream_event") trace({ hop: "cli-event", event: String(parsed.event?.type ?? "").slice(0, 40), delta: String(parsed.event?.delta?.type ?? "").slice(0, 40) });
+      };
+      // As the pipe delivers it: the decoder keeps a character cut by a chunk, `rest` an unfinished line.
+      const decoder = new StringDecoder("utf8");
+      let rest = "";
+      trace?.({ hop: "cli-spawn" });
+      child.stdout.on("data", (chunk: Buffer) => {
+        const text = rest + decoder.write(chunk);
+        const lines = text.split("\n");
+        rest = lines.pop()!;
+        trace?.({ hop: "cli-stdout", bytes: chunk.length, lines: lines.length });
+        for (const line of lines) onLine(line);
+      });
+      child.stdout.on("end", () => {
+        const tail = rest + decoder.end();
+        rest = "";
+        onLine(tail);
       });
       child.on("close", (code) => {
         if (hard) clearTimeout(hard);

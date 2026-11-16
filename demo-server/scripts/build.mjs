@@ -10,7 +10,10 @@ export async function buildServer(entry = "src/main.ts", outfile = "dist/server.
   await build({
     entryPoints: [join(root, entry)],
     bundle: true,
-    external: ["@anthropic-ai/sdk"],
+    // ws is bundled; its two optional native helpers are not installed and not needed.
+    external: ["@anthropic-ai/sdk", "bufferutil", "utf-8-validate"],
+    // ws is CommonJS and requires node's own modules: an ESM bundle needs a real `require` for them.
+    banner: { js: 'import { createRequire as __sproutCreateRequire } from "node:module";\nconst require = __sproutCreateRequire(import.meta.url);' },
     alias: { "@genui/protocol": src("protocol"), "@sprout-ui/state-action": src("state-action") },
     format: "esm",
     target: "node24",

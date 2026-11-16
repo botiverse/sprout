@@ -20,6 +20,10 @@
  *                             Stop is POST /api/generate/<agentMessage.turnId>/cancel)
  *   GET  /api/chat/messages?scopeId                            JSON { messages } (the channel's log, oldest first)
  *   POST /api/agent-tool      (the claude-cli provider's MCP server; its own per-turn secret)
+ *   GET  /api/ws              upgraded to a WebSocket (the `ws` package): the scope's events and
+ *                             generate streams on ONE socket, with the long-poll transport's
+ *                             numbers (wire.ts, WsClientFrame / WsServerFrame). The token is the
+ *                             first frame, never in the URL; Host and Origin are checked as below.
  *
  * Every /api/* request but the last needs the demo access token in `x-sprout-token`
  * (random, made at start, printed once): a model turn may spend a personal login. A
@@ -33,13 +37,16 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
+import type { Duplex } from "node:stream";
+import { WebSocketServer } from "ws";
+import type { WebSocket } from "ws";
 import { CapError, DemoApp, DurabilityError } from "./app";
 import type { AppOptions, ChatTurn } from "./app";
 import { EventLog } from "./pollLog";
 import { sseEvent } from "./sse";
 import { RequestError, isRecord, parseAction, parseChatSend, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
-import type { ChatMessagesResponse, ChatSendResponse, ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, GenerateResync } from "./wire";
-import { MAX_ID_CHARS } from "./wire";
+import type { ChatMessagesResponse, ChatSendResponse, ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart, GenerateResync, WsClientFrame, WsServerFrame } from "./wire";
+import { MAX_ID_CHARS, WS_CLOSE } from "./wire";
 
 export interface ServerOptions extends AppOptions {
   /** Default: 32 random bytes. */
@@ -68,6 +75,15 @@ export interface ServerOptions extends AppOptions {
   /** Events a generate stream's log keeps (a ring). A poller behind it gets `resync`:
    *  the whole answer so far and the stream's state. Default 2000. */
   generateLogEvents?: number;
+  /** A WebSocket that has not sent its `auth` frame after this long is closed. Default 3 s. */
+  wsAuthMs?: number;
+  /** Every this long a socket is pinged (and sent a `beat`); one that did not answer the
+   *  previous ping is dropped. Default 20 s: it also keeps a tunnel from closing a quiet socket. */
+  wsHeartbeatMs?: number;
+  /** Bytes a socket may have waiting to be written. A reader slower than that is dropped
+   *  (it reconnects and resumes from its number): nothing is queued without bound and
+   *  nothing is skipped. Default 4 MiB. */
+  wsMaxBufferedBytes?: number;
 }
 
 /** One generate turn as the HTTP face knows it, from its `start` event on. */
@@ -90,6 +106,8 @@ interface Turn {
   polls: number;
   /** A streamed response is attached and open. */
   attached: boolean;
+  /** WebSockets reading this stream. */
+  sockets: number;
   /** A chat turn: its readers follow the scope's events, not this stream, so that nobody
    *  polls the stream is not "abandoned" (the turn's deadline still ends it). */
   chat: boolean;
@@ -178,6 +196,8 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 function startSse(response: ServerResponse): void {
   // no-transform and the comment padding keep a proxy or tunnel in front of this server from
   // holding the first small events back (seen through a Cloudflare quick tunnel).
+  // Every event is written to the socket when it is made: no Nagle delay on small writes.
+  response.socket?.setNoDelay(true);
   response.writeHead(200, { "content-type": process.env.SPROUT_STREAM_CONTENT_TYPE || "text/event-stream", "cache-control": "no-cache, no-store, no-transform", connection: "keep-alive", "x-accel-buffering": "no" });
   response.write(`: ${" ".repeat(2048)}\n\n`);
 }
@@ -191,7 +211,18 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   const keepMs = options.pollKeepMs ?? 60_000;
   const graceMs = options.streamGraceMs ?? 5_000;
   const logEvents = options.generateLogEvents ?? 2000;
+  const wsAuthMs = options.wsAuthMs ?? 3000;
+  const wsHeartbeatMs = options.wsHeartbeatMs ?? 20_000;
+  const wsMaxBuffered = options.wsMaxBufferedBytes ?? 4 << 20;
   const open = new Set<ServerResponse>();
+  const sockets = new Set<WebSocket>();
+  /** A page of another site (or a name that resolves here) is not a client of this server:
+   *  the one rule for every HTTP request and for the WebSocket upgrade. */
+  const allowedName = (name: string): boolean => LOOPBACK.test(name) || (options.publicHost !== undefined && name.toLowerCase() === options.publicHost);
+  const allowedRequest = (request: IncomingMessage): boolean => {
+    const origin = request.headers.origin;
+    return allowedName(request.headers.host ?? "") && (origin === undefined || allowedName(origin.replace(/^(https?|wss?):\/\//, "")));
+  };
   /** streamId -> the turn: running ones (to cancel), and polled ones until they are dropped. */
   const turns = new Map<string, Turn>();
   let address = "";
@@ -224,7 +255,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   const startTurn = (body: ReturnType<typeof parseGenerate>, deliver: (event: GenerateEvent, turn: Turn) => void, chat?: ChatTurn): { turn: Turn; finished: Promise<void> } => {
     let count = 0;
     const log = new EventLog<GenerateEvent>({ nextSeq: () => ++count, floor: 0, maxEvents: logEvents, maxAgeMs: Infinity, now: Date.now });
-    const turn: Turn = { streamId: null, abort: new AbortController(), reason: null, ended: false, log, provider: "", text: "", segments: 0, terminal: null, polls: 0, attached: false, chat: chat !== undefined };
+    const turn: Turn = { streamId: null, abort: new AbortController(), reason: null, ended: false, log, provider: "", text: "", segments: 0, terminal: null, polls: 0, attached: false, sockets: 0, chat: chat !== undefined };
     const send = (event: GenerateEvent) => {
       // One terminal event per stream, whatever the engine says after it.
       if (turn.ended) return;
@@ -254,7 +285,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
    *  abandoned after `idleMs`; an ended one is kept for a while, then dropped. */
   const watch = (turn: Turn, idleMs = abandonMs): void => {
     clearTimeout(turn.timer);
-    if (turn.polls > 0 || (turn.attached && !turn.ended) || (turn.chat && !turn.ended)) return;
+    if (turn.polls > 0 || ((turn.attached || turn.sockets > 0) && !turn.ended) || (turn.chat && !turn.ended)) return;
     turn.timer = setTimeout(() => {
       if (turn.ended) return void (turns.get(turn.streamId!) === turn && turns.delete(turn.streamId!));
       turn.reason ??= "abandoned";
@@ -284,10 +315,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
     const method = request.method ?? "GET";
-    // A page of another site (or a name that resolves here) is not a client of this server.
-    const origin = request.headers.origin;
-    const allowed = (name: string): boolean => LOOPBACK.test(name) || (options.publicHost !== undefined && name.toLowerCase() === options.publicHost);
-    if (!allowed(request.headers.host ?? "") || (origin !== undefined && !allowed(origin.replace(/^https?:\/\//, "")))) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+    if (!allowedRequest(request)) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
     if (!path.startsWith("/api/")) {
       if (!options.staticDir || (method !== "GET" && method !== "HEAD")) throw new RequestError(404, "NOT_FOUND", "no such path");
       // The raw path, not URL's: "/a/../b" must be judged as it was sent.
@@ -466,26 +494,217 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     throw new RequestError(404, "NOT_FOUND", "no such path");
   }
 
+  /** A failure as the three things a client is told. */
+  const failureOf = (error: unknown): [status: number, code: string, message: string] =>
+    error instanceof RequestError
+      ? [error.status, error.code, error.message]
+      : error instanceof CapError
+        ? [429, "LIMIT_EXCEEDED", error.message]
+        : error instanceof DurabilityError
+          ? [503, "DURABILITY_FAILED", error.message]
+          : [500, "INTERNAL", "the server failed to handle the request"];
+
+  // ---- the WebSocket transport ---------------------------------------------------------------
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY_BYTES, perMessageDeflate: false });
+  const serveSocket = (ws: WebSocket): void => {
+    sockets.add(ws);
+    let authed = false;
+    let answered = true;
+    /** Stops the scope subscription of this socket. */
+    let unsubscribe: (() => void) | null = null;
+    /** id -> stops this socket's reading of a generate stream. */
+    const reading = new Map<string, () => void>();
+    const send = (frame: WsServerFrame): boolean => {
+      if (ws.readyState !== ws.OPEN) return false;
+      // Backpressure: what the socket has not written yet is bounded. A reader that falls
+      // further behind is dropped whole; it comes back and resumes from its number.
+      if (ws.bufferedAmount > wsMaxBuffered) {
+        ws.terminate();
+        return false;
+      }
+      ws.send(JSON.stringify(frame));
+      return true;
+    };
+    const authTimer = setTimeout(() => ws.close(WS_CLOSE.unauthorized, "no auth frame in time"), wsAuthMs);
+    const beat = setInterval(() => {
+      if (!answered) return ws.terminate();
+      answered = false;
+      ws.ping();
+      if (authed) send({ type: "beat" });
+    }, wsHeartbeatMs);
+    beat.unref();
+    ws.on("pong", () => void (answered = true));
+    ws.on("error", () => ws.terminate());
+    ws.on("close", () => {
+      clearTimeout(authTimer);
+      clearInterval(beat);
+      unsubscribe?.();
+      for (const stop of [...reading.values()]) stop();
+      sockets.delete(ws);
+    });
+
+    const subscribe = (scopeId: string, after: number | undefined) => {
+      unsubscribe?.();
+      const log = app.pollLog(scopeId);
+      let stopped = false;
+      let waiting: () => void = () => undefined;
+      let position = 0;
+      /** The greeting of a fresh connect, as of the log's present number. */
+      const greet = (resync: boolean) => {
+        const fresh = app.pollConnect(scopeId);
+        position = fresh.next;
+        send({ type: "subscribed", scopeId, resync, events: fresh.events.map(({ seq: _seq, ...event }) => event as never), next: position });
+      };
+      const pump = () => {
+        if (stopped) return;
+        const read = log.read(position);
+        // The reader fell out of the ring (it cannot, while it is pumped at every append; a number of another log can).
+        if (read.resync) greet(true);
+        else {
+          for (const entry of read.events) if (!send({ type: "event", seq: entry.seq, event: entry.event })) return;
+          position = read.next;
+        }
+        waiting = log.onAppend(pump);
+      };
+      unsubscribe = () => {
+        stopped = true;
+        waiting();
+      };
+      if (after === undefined) greet(false);
+      else {
+        const read = log.read(after);
+        if (read.resync) greet(true);
+        else {
+          position = after;
+          send({ type: "subscribed", scopeId, resync: false, events: [], next: after });
+        }
+      }
+      pump();
+    };
+
+    /** This socket reads `turn`'s log from position `after` to its terminal event. */
+    const attach = (id: string, turn: Turn, after: number) => {
+      reading.get(id)?.();
+      let position = after;
+      let waiting: () => void = () => undefined;
+      let on = true;
+      turn.sockets++;
+      clearTimeout(turn.timer);
+      const detach = () => {
+        if (!on) return;
+        on = false;
+        waiting();
+        reading.delete(id);
+        turn.sockets--;
+        // As a streamed response that closed: not a cancel; the turn waits a grace time for another reader.
+        watch(turn, turn.ended ? undefined : graceMs);
+      };
+      reading.set(id, detach);
+      const pump = () => {
+        if (!on) return;
+        const read = turn.log.read(position);
+        if (read.resync) send({ type: "generate-resync", id, n: read.next, resync: resyncOf(turn) });
+        else for (const entry of read.events) if (!send({ type: "generate", id, n: entry.seq, event: entry.event })) return;
+        position = read.next;
+        if (turn.ended && position >= turn.log.head) return detach();
+        waiting = turn.log.onAppend(pump);
+      };
+      pump();
+    };
+    const refuse = (id: string, error: unknown) => {
+      const [status, code, message] = failureOf(error);
+      send({ type: "generate-error", id, status, code, message });
+    };
+
+    const take = (frame: WsClientFrame) => {
+      if (frame.type === "pong") return;
+      if (frame.type === "subscribe") {
+        parseViewer(frame.viewerId);
+        if (typeof frame.scopeId !== "string" || !frame.scopeId || frame.scopeId.length > MAX_ID_CHARS) throw new RequestError(400, "INVALID_REQUEST", "scopeId is required");
+        if (frame.after !== undefined && (!Number.isSafeInteger(frame.after) || frame.after < 0)) throw new RequestError(400, "INVALID_REQUEST", "after must be a sequence number");
+        return subscribe(frame.scopeId, frame.after);
+      }
+      if (frame.type !== "generate" && frame.type !== "generate-resume") throw new RequestError(400, "INVALID_REQUEST", "unknown frame type");
+      const id = frame.id;
+      if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new RequestError(400, "INVALID_REQUEST", "a generate frame needs an id");
+      try {
+        if (frame.type === "generate-resume") {
+          const turn = typeof frame.streamId === "string" ? turns.get(frame.streamId) : undefined;
+          if (!turn) throw new RequestError(404, "NOT_FOUND", "no stream has this id (it was never one, or it ended and was dropped)");
+          if (!Number.isSafeInteger(frame.after) || frame.after < 0 || frame.after > turn.log.head) throw new RequestError(400, "INVALID_REQUEST", `after is not a position of the stream (it has ${turn.log.head} events)`);
+          return attach(id, turn, frame.after);
+        }
+        const body = parseGenerate(frame.body);
+        if (body.prompt.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the prompt is over ${maxPrompt} characters`);
+        const { turn, finished } = startTurn(body, () => undefined);
+        if (turn.streamId === null) {
+          // A cap (429), as on the other transports; else the turn could not even be recorded.
+          return void finished.then(() => refuse(id, new DurabilityError("the turn could not be started")), (error: unknown) => refuse(id, error));
+        }
+        void finished.catch(() => undefined);
+        attach(id, turn, 0);
+      } catch (error) {
+        refuse(id, error);
+      }
+    };
+
+    ws.on("message", (data, binary) => {
+      answered = true;
+      let frame: WsClientFrame;
+      try {
+        if (binary) throw new Error("binary");
+        frame = JSON.parse(String(data)) as WsClientFrame;
+        if (!isRecord(frame)) throw new Error("not an object");
+      } catch {
+        return ws.close(WS_CLOSE.protocol, "frames are JSON text");
+      }
+      if (!authed) {
+        // The first frame is the token, and nothing is done for a socket without it.
+        if (frame.type !== "auth" || !equalSecret(frame.token, accessToken)) {
+          send({ type: "error", code: "UNAUTHORIZED", message: "the demo access token is missing or wrong (open the page with the #token=... the server printed)" });
+          return ws.close(WS_CLOSE.unauthorized, "unauthorized");
+        }
+        authed = true;
+        clearTimeout(authTimer);
+        return void send({ type: "ready" });
+      }
+      try {
+        take(frame);
+      } catch (error) {
+        const [status, code, message] = failureOf(error);
+        if (status === 500) options.log?.(`500 ws ${String(frame.type).slice(0, 30)}: ${error instanceof Error ? error.name : "error"}`);
+        send({ type: "error", code, message });
+      }
+    });
+  };
+
   const server: Server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => {
-      const [status, code, message] =
-        error instanceof RequestError
-          ? [error.status, error.code, error.message]
-          : error instanceof CapError
-            ? [429, "LIMIT_EXCEEDED", error.message]
-            : error instanceof DurabilityError
-              ? [503, "DURABILITY_FAILED", error.message]
-              : [500, "INTERNAL", "the server failed to handle the request"];
+      const [status, code, message] = failureOf(error);
       if (status === 500) options.log?.(`500 ${request.method ?? ""} ${(request.url ?? "").split("?")[0]}: ${error instanceof Error ? error.name : "error"}`);
       if (response.headersSent) response.end();
       else json(response, status, { error: { code, message } } satisfies ErrorBody);
     });
   });
 
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const refuse = (status: number, text: string) => {
+      socket.end(`HTTP/1.1 ${status} ${text}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+    };
+    socket.on("error", () => socket.destroy());
+    // The same rule as every HTTP route, before anything else: Host and Origin (a browser always sends Origin here).
+    if (!allowedRequest(request)) return refuse(403, "Forbidden");
+    if ((request.url ?? "").split("?")[0] !== "/api/ws") return refuse(404, "Not Found");
+    (socket as { setNoDelay?: (on: boolean) => void }).setNoDelay?.(true);
+    wss.handleUpgrade(request, socket, head, serveSocket);
+  });
+
   const stop = () =>
     new Promise<void>((resolve) => {
       for (const turn of turns.values()) clearTimeout(turn.timer);
       turns.clear();
+      for (const ws of sockets) ws.terminate();
+      wss.close();
       for (const response of open) response.destroy();
       server.close(() => resolve());
       server.closeAllConnections();

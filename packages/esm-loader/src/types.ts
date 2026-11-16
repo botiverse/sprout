@@ -11,6 +11,8 @@ export type EsmLoaderErrorCode =
   | "DYNAMIC_IMPORT_DENIED"
   | "FORBIDDEN_BUILTIN_MODULE"
   | "INTEGRITY_MISMATCH"
+  | "FETCH_TIMEOUT"
+  | "FETCH_ABORTED"
   | "FETCH_FAILED";
 
 export class EsmLoaderError extends Error {
@@ -48,6 +50,8 @@ export interface EsmFetchConstraints {
   readonly maxBytes: number;
   readonly maxRedirects: number;
   readonly allowedOrigins: readonly string[];
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface EsmFetchResult {
@@ -64,6 +68,10 @@ export interface EsmResolverOptions {
   readonly maxModules?: number;
   readonly maxTotalBytes?: number;
   readonly maxRedirects?: number;
+  /** Default deadline in milliseconds for each module fetch / graph resolution (default: 10,000 ms). */
+  readonly fetchTimeoutMs?: number;
+  /** Maximum concurrent network fetches across this resolver instance (default: 4). */
+  readonly maxConcurrentFetches?: number;
   readonly fetcher?: EsmFetcher;
   /** Optional underlying `fetch` implementation used by the default manual-redirect streaming fetcher. */
   readonly fetchImpl?: typeof fetch;

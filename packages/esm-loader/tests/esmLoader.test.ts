@@ -195,4 +195,46 @@ describe("@sprout-ui/esm-loader (v4 §8)", () => {
     expect(bootstrap).toContain(`import * as __m0 from "https://esm.sh/cycle@1.0.0?target=es2022&external=react%2Creact-dom";`);
     expect(bootstrap).toContain(`globalThis["__registerModule"]("https://esm.sh/cycle@1.0.0", __m0);`);
   });
+
+  it("enforces Spec v9 §18 R5: fetchTimeoutMs deadline, external AbortSignal cancellation, and maxConcurrentFetches across resolveGraph calls", async () => {
+    // 1. Slow fetch exceeding fetchTimeoutMs aborts with FETCH_TIMEOUT!
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+
+    await expect(
+      new EsmModuleResolver({ fetchImpl: hangingFetch, fetchTimeoutMs: 25 }).resolveGraph(["https://esm.sh/hang@1.0.0"]),
+    ).rejects.toMatchObject({ code: "FETCH_TIMEOUT" });
+
+    // 2. Caller AbortController aborts immediately with FETCH_ABORTED!
+    const callerAbort = new AbortController();
+    const pending = new EsmModuleResolver({ fetchImpl: hangingFetch, fetchTimeoutMs: 5_000 }).resolveGraph(
+      ["https://esm.sh/cancel-me@1.0.0"],
+      { signal: callerAbort.signal },
+    );
+    callerAbort.abort();
+    await expect(pending).rejects.toMatchObject({ code: "FETCH_ABORTED" });
+
+    // 3. Concurrent `resolveGraph` calls never exceed `maxConcurrentFetches`!
+    let inFlightNow = 0;
+    let peakInFlight = 0;
+    const boundedFetch: typeof fetch = async (input) => {
+      inFlightNow += 1;
+      peakInFlight = Math.max(peakInFlight, inFlightNow);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlightNow -= 1;
+      return new Response(`export const id = ${JSON.stringify(String(input))};\n`, { status: 200 });
+    };
+
+    const sharedResolver = new EsmModuleResolver({ fetchImpl: boundedFetch, maxConcurrentFetches: 2 });
+    await Promise.all([
+      sharedResolver.resolveGraph(["https://esm.sh/m1@1.0.0"]),
+      sharedResolver.resolveGraph(["https://esm.sh/m2@1.0.0"]),
+      sharedResolver.resolveGraph(["https://esm.sh/m3@1.0.0"]),
+      sharedResolver.resolveGraph(["https://esm.sh/m4@1.0.0"]),
+      sharedResolver.resolveGraph(["https://esm.sh/m5@1.0.0"]),
+    ]);
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+  });
 });

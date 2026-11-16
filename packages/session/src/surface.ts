@@ -48,6 +48,7 @@ import type {
   SurfaceStatus,
   Visibility,
 } from "./types";
+import { UNSPECIFIED_DROP_REASON } from "./types";
 
 /** The longest catch-up a host may choose for a resumed clock (ruling 7). */
 export const MAX_CATCH_UP_MS = 1000;
@@ -162,6 +163,18 @@ function findNode(tree: readonly VNode[], id: string): VElement | null {
 }
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+/** The host's copy of a withdrawn edit, as operations (a bounded copy); null when it is not a list of them. */
+function draftOf(raw: unknown): StateOperation[] | null {
+  if (!Array.isArray(raw) || raw.length > 256) return null;
+  const operations: StateOperation[] = [];
+  for (const item of raw as unknown[]) {
+    const o = item as { op?: unknown; key?: unknown; value?: unknown } | null;
+    if (!o || typeof o !== "object" || o.op !== "set" || typeof o.key !== "string") return null;
+    operations.push({ op: "set", key: o.key, value: o.value as JsonValue });
+  }
+  return operations;
+}
 
 /** The diagnostic a log line of the guest runtime itself is (phase "timer"), or null. */
 const guestLogDiagnostic = (level: string, message: string): "RUNTIME_ERROR" | "TIMERS_DROPPED" | null =>
@@ -1253,6 +1266,52 @@ export class SurfaceImpl implements Surface {
   }
 
   /**
+   * The host withdrew a local edit before it left the host (StateReceipt "withdrawn").
+   * Not an answer of the server: no denial, no conflict of a request. The named
+   * operation and the edits after it lose their overlay with the receipt's reason; an
+   * operation that is out AHEAD of it stays out and is answered by its own receipt.
+   */
+  private withdrawnByHost(receipt: Extract<StateReceipt, { type: "withdrawn" }>): void {
+    const shared = this.shared;
+    const id = receipt.operationId;
+    const at = shared.pending.findIndex((p) => p.operationId === id);
+    const out = shared.out;
+    if (at < 0) {
+      if (out && out.operationId === id && out.withdrawn) {
+        // Its overlay went earlier (and was handed back then); the host now says it never
+        // left: nothing is waited for any more. Nothing to hand back a second time.
+        shared.out = null;
+      } else if (!shared.fenced.delete(id)) {
+        // Not waiting: settled before, withdrawn before (a repeated receipt), or never this surface's.
+        this.report("STALE_RECEIPT", "state", `operation ${String(id).slice(0, 80)} is not waiting`);
+        return;
+      }
+    } else {
+      // The named one is the request that is out: the host says it was never sent on, so
+      // no answer will come for it.
+      if (out && out.operationId === id) shared.out = null;
+      // The receipt's reason as data: one of the four, or (a newer host) its own word
+      // passed on as it is; what is not a short string is "unspecified". Never a guess.
+      const given: unknown = receipt.reason;
+      const reason = (typeof given === "string" && given !== "" && given.length <= 64 ? given : UNSPECIFIED_DROP_REASON) as DropReason;
+      const gone = shared.pending.splice(at);
+      this.drop(gone, reason, "STATE_CONFLICT", `the host withdrew ${String(id).slice(0, 80)} before it was sent (${reason})${gone.length > 1 ? ` and the ${gone.length - 1} later change${gone.length === 2 ? "" : "s"} made on it` : ""}`);
+      const draft = draftOf(receipt.draftOperations);
+      const entry = this.cur!.dropped.find((d) => d.operationId === id);
+      if (draft && entry) entry.draftOperations = draft;
+    }
+    // The confirmed state the host holds: newer is a confirmed state from elsewhere (what
+    // is still unconfirmed here was computed on older data); equal or older moves nothing.
+    if (receipt.revision > shared.revision) {
+      this.concurrent(receipt.revision, receipt.state);
+      this.sendNext();
+    } else {
+      this.sendNext();
+      this.rerenderFromState();
+    }
+  }
+
+  /**
    * A newer confirmed state that is not the proven continuation of this surface's own
    * chain (someone else's write, or a late receipt): it is shown as it is. Operations
    * computed on older data are NOT put on top of it (ruling 6).
@@ -1313,6 +1372,10 @@ export class SurfaceImpl implements Surface {
       // Older: refused. The same revision again: nothing. Neither moves the state back.
       if (receipt.revision < shared.revision) this.report("STALE_RECEIPT", "state", `state revision ${receipt.revision} is older than ${shared.revision}`);
       else this.concurrent(receipt.revision, receipt.state);
+      return this.close(call);
+    }
+    if (receipt.type === "withdrawn") {
+      this.withdrawnByHost(receipt);
       return this.close(call);
     }
     const out = shared.out;

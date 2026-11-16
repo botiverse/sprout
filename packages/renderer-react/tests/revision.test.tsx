@@ -7,7 +7,7 @@ import { createPortal, flushSync } from "react-dom";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { Diagnostic } from "@genui/protocol";
 import { prepare } from "@genui/session";
-import type { FrameResult, Prepared } from "@genui/session";
+import type { FrameResult, Prepared, StateReceipt } from "@genui/session";
 import { SproutSurface, createEphemeralState, createSourceStream, useSproutSurface } from "../src/index";
 import type { EmitActionEffect, InitStateEffect, ProposeStateEffect, RendererMap, SourceStream, SourceStreamEvent, SproutCallKind, SproutHostAdapters, SproutResultInfo } from "../src/index";
 import type { Catalog } from "@genui/protocol";
@@ -204,6 +204,91 @@ describe("onResult hands on why a local edit was withdrawn", () => {
     const reason: "source-switched" | "concurrent-state" | "conflict" | "denied" | undefined = dropped[0]?.reason;
     expect(reason).toBe("source-switched");
     expect(dropped).toEqual([{ operationId: held[0]!.operationId, operations: held[0]!.operations, reason: "source-switched", kind: "source", at: 8 }]);
+    m.unmount();
+  });
+});
+
+describe("a withdrawn receipt from the host's adapter (an edit its own queue dropped before sending)", () => {
+  /** A host that answers the initialisation and keeps every write, to answer by hand. */
+  function holdingHost() {
+    const store = createEphemeralState();
+    const held: { effect: ProposeStateEffect; reply: (receipt: StateReceipt) => void }[] = [];
+    let listener: ((receipt: StateReceipt) => void) | null = null;
+    const host: SproutHostAdapters = {
+      proposeState(effect, reply) {
+        if (effect.type === "initState") store.proposeState(effect, reply);
+        else held.push({ effect, reply });
+      },
+      subscribeState(_surfaceId, next) {
+        listener = next;
+        return () => {
+          listener = null;
+        };
+      },
+    };
+    return { host, held, store, push: (receipt: StateReceipt) => listener!(receipt) };
+  }
+
+  it.each([["the host's revision", 7], ["local numbers", "local"]] as const)("with %s: through the reply, without a cast: the edit is taken back on screen, onResult has the reason and the draft, nothing says denied, the next edit is sent", (_name, revision) => {
+    const h = holdingHost();
+    const w = watcher();
+    const m = mount(<SproutSurface {...base} engine={prepared} source={ONE} sourceRevision={revision} host={h.host} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />);
+    press(m.container, "n ");
+    expect(text(m.container)).toBe("one n 1k 0saygo");
+    const { effect, reply } = h.held[0]!;
+    const confirmed = h.store.read();
+    // The receipt as the state bridge makes it: typed as the session's StateReceipt.
+    const receipt: StateReceipt = { type: "withdrawn", operationId: effect.operationId, reason: "source-switched", draftOperations: effect.operations, revision: confirmed.revision, state: confirmed.state };
+    reply(receipt);
+    expect(text(m.container)).toBe("one n 0k 0saygo");
+    const last = w.results[w.results.length - 1]!;
+    expect(last.kind).toBe("state");
+    expect(last.result.droppedOperations).toEqual([{ operationId: effect.operationId, operations: effect.operations, reason: "source-switched", draftOperations: effect.operations }]);
+    expect(w.codes()).not.toContain("STATE_DENIED");
+    expect(w.codes()).not.toContain("UNSUPPORTED_CAPABILITY");
+    // Not shown as a problem of the block.
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
+    expect(frame(m.container).querySelector("[data-sprout-uncertain]")).toBe(null);
+    // Nothing is waited for: the next edit is handed to the host at once.
+    press(m.container, "n ");
+    expect(h.held).toHaveLength(2);
+    expect(h.held[1]!.effect.operations).toEqual([{ op: "set", key: "n", value: 1 }]);
+    m.unmount();
+  });
+
+  it("through subscribeState, for an edit behind one that is in flight: the in-flight one is still answered by its own reply", () => {
+    const h = holdingHost();
+    const w = watcher();
+    // The surface's own ids are read from the session surface (a recording engine): the second edit is never handed over.
+    const { engine, surfaces } = recordingEngine(prepared);
+    const again = mount(<SproutSurface {...base} engine={engine} source={ONE} sourceRevision={7} host={h.host} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />);
+    const confirmed = h.store.read();
+    press(again.container, "n ");
+    press(again.container, "n ");
+    expect(text(again.container)).toBe("one n 2k 0saygo");
+    expect(h.held).toHaveLength(1);
+    const ids = surfaces[0]!.pendingOperations().map((p) => p.operationId);
+    const results = w.results.length;
+    h.push({ type: "withdrawn", operationId: ids[1]!, reason: "concurrent-state", draftOperations: [{ op: "set", key: "n", value: 2 }], revision: confirmed.revision, state: confirmed.state });
+    expect(text(again.container)).toBe("one n 1k 0saygo");
+    expect(w.results.slice(results).flatMap((r) => r.result.droppedOperations ?? [])).toEqual([{ operationId: ids[1], operations: [{ op: "set", key: "n", value: 2 }], reason: "concurrent-state", draftOperations: [{ op: "set", key: "n", value: 2 }] }]);
+    expect(surfaces[0]!.pendingOperations().map((p) => [p.operationId, p.sent])).toEqual([[ids[0], true]]);
+    // Its own answer, by its own reply.
+    h.held[0]!.reply({ type: "accepted", operationId: ids[0]!, revision: confirmed.revision + 1, state: { ...confirmed.state, n: 1 } });
+    expect(surfaces[0]!.pendingOperations()).toEqual([]);
+    expect(text(again.container)).toBe("one n 1k 0saygo");
+    expect(w.codes()).not.toContain("STATE_DENIED");
+    expect(w.codes()).not.toContain("STALE_RECEIPT");
+    again.unmount();
+  });
+
+  it("a preview has no state adapter: nothing is handed to the host, so nothing can be withdrawn (as before)", () => {
+    const h = holdingHost();
+    const w = watcher();
+    const m = mount(<SproutSurface {...base} engine={prepared} source={ONE} host={h.host} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />);
+    press(m.container, "n ");
+    expect(h.held).toEqual([]);
+    expect(w.results.flatMap((r) => r.result.droppedOperations ?? [])).toEqual([]);
     m.unmount();
   });
 });

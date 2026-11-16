@@ -169,8 +169,20 @@ export type DropReason = (typeof DROP_REASONS)[number];
 export interface DroppedOperation {
   operationId: string;
   operations: StateOperation[];
+  /** One of DROP_REASONS when the session decided the drop. For an edit the HOST withdrew
+   *  (a `withdrawn` receipt) it is the receipt's reason as given: a string outside the
+   *  list (a newer host's) is passed on unchanged, and a reason that is not a short
+   *  string is "unspecified". Neither is in DROP_REASONS: a consumer shows the neutral
+   *  words for them (see DROP_REASONS). */
   reason: DropReason;
+  /** Only for the operation a `withdrawn` receipt named: the edit as the host kept it
+   *  (its own copy of the operations), for offering the person their draft back. The
+   *  edits that went with it have their `operations`. */
+  draftOperations?: StateOperation[];
 }
+
+/** The reason of a host-withdrawn edit whose receipt gave none that can be passed on. */
+export const UNSPECIFIED_DROP_REASON = "unspecified";
 
 // ---- effects ---------------------------------------------------------------------------
 
@@ -224,6 +236,22 @@ export type StateReceipt = ReceiptIdentity &
     /** `operationId`: present when the snapshot answers an initState request (its id). A
      *  snapshot without one synchronises the state and answers no particular request. */
     | { type: "snapshot"; revision: number; state: Record<string, JsonValue>; operationId?: string }
+    /**
+     * The HOST withdrew a local edit before it left the host: an operation the surface
+     * handed over (or still holds behind one) that the host's own queue dropped and never
+     * sent to the server. NOT an answer of the server: nothing was refused and nothing was
+     * saved. The session takes the named operation and the edits made after it (they were
+     * computed on it) out of what it shows and hands them back as `droppedOperations`
+     * with `reason` (the same four values as DropReason; another value is passed on as it
+     * is, see DroppedOperation). An operation that is in flight AHEAD of the named one is
+     * not touched: it is still waited for and answered by its own receipt. `revision` /
+     * `state`: the confirmed state the host holds; a newer one than the surface's is taken
+     * as a confirmed state from elsewhere (the rules of a snapshot, and its fence), an
+     * equal or older one moves nothing. `draftOperations`: the edit as the host kept it,
+     * handed on with the dropped entry for the person's draft. No STATE_DENIED: an id
+     * that is not waiting is a STALE_RECEIPT and changes nothing.
+     */
+    | { type: "withdrawn"; operationId: string; reason: DropReason; draftOperations?: readonly StateOperation[]; revision: number; state: Record<string, JsonValue> }
   );
 
 /** The answer to an emitAction. `state` (with `committedStateRevision`) is applied like a snapshot. */

@@ -153,7 +153,9 @@ describe("the reason is data, decided where the drop is decided", () => {
   it("in the source: drop() is the one place entries are made, every call gives a literal reason, each reason has a call, and nothing reads a diagnostic's message", () => {
     const source = readFileSync(fileURLToPath(new URL("../src/surface.ts", import.meta.url)), "utf8");
     const calls = [...source.matchAll(/this\.drop\(([^;]*?),\s*"([a-z-]+)",\s*"(STATE_CONFLICT|STATE_DENIED)"/g)].map((m) => m[2]!);
-    expect(source.match(/this\.drop\(/g)).toHaveLength(calls.length);
+    // One more call hands on a reason that is not the session's decision: the host's, from a "withdrawn" receipt.
+    expect(source.match(/this\.drop\(gone, reason, "STATE_CONFLICT"/g)).toHaveLength(1);
+    expect(source.match(/this\.drop\(/g)).toHaveLength(calls.length + 1);
     expect(calls.sort()).toEqual(["concurrent-state", "concurrent-state", "conflict", "denied", "source-switched"]);
     for (const reason of calls) expect(DROP_REASONS).toContain(reason);
     // The list is written in drop() and nowhere else.

@@ -5,5 +5,6 @@ export const GUEST_RUNTIME_INFO = {
   "guestRuntimeVersion": "0.0.0+2fff75eaa746",
   "sha256": "2fff75eaa74619b7cbe54bc303472f18078fb9c97eb179fdcb77bd12067d5484",
   "bytes": 38662,
-  "file": "guest-runtime.js"
+  "file": "guest-runtime.js",
+  "abiVersion": 1
 } as const;

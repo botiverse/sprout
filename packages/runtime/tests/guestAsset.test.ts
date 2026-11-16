@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { guestRuntime, writeGuestRuntime } from "../scripts/build-guest.mjs";
+import { ABI_VERSION, guestRuntime, readAbi, writeGuestRuntime } from "../scripts/build-guest.mjs";
 import type { GuestRuntimeManifest } from "../scripts/build-guest.mjs";
 import { GUEST_RUNTIME_INFO, GUEST_RUNTIME_SOURCE, SANDBOX_RUNTIME, createBlock, initEngine } from "../src/index";
 
@@ -39,7 +39,7 @@ describe("dist/guest-runtime.js", () => {
   });
 
   it("the committed identity (GUEST_RUNTIME_INFO) is current; the build is deterministic", async () => {
-    expect(GUEST_RUNTIME_INFO).toEqual(manifest);
+    expect(GUEST_RUNTIME_INFO).toEqual({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256: manifest.sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion });
     const again = await guestRuntime();
     expect(again.manifest).toEqual(manifest);
     expect(again.info).toBe(readFileSync(at("src/guestRuntimeInfo.ts"), "utf8"));
@@ -54,6 +54,44 @@ describe("dist/guest-runtime.js", () => {
     new Function("globalThis", "window", "document", "process", "require", "module", text)(bare, undefined, undefined, undefined, undefined, undefined);
     expect(typeof bare.useState).toBe("function");
     expect(Object.keys(bare.React as object)).toEqual(expect.arrayContaining(["createElement", "Fragment", "useState", "useEffect"]));
+  });
+
+  it("the manifest's ABI lists are the built asset's: entry points, required bindings, hooks, capabilities", () => {
+    const text = readFileSync(at("dist/guest-runtime.js"), "utf8");
+    const abi = manifest.abi;
+    expect(abi.abiVersion).toBe(ABI_VERSION);
+    expect(GUEST_RUNTIME_INFO.abiVersion).toBe(ABI_VERSION);
+    // Enumerated here, independently of the build script: evaluate the asset against a bare global.
+    const store: Record<string, unknown> = {};
+    const read = new Set<string>();
+    const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && !(key in target) && read.add(key), target[key as string]) });
+    new Function("globalThis", text)(bare);
+    const own = Object.getOwnPropertyNames(store);
+    const entries = own.filter((name) => name.startsWith("__") && typeof store[name] === "function" && !Object.getOwnPropertyDescriptor(store, name)!.writable);
+    expect(abi.entryPoints.map((e) => e.name)).toEqual(entries.sort());
+    // Every binding the script reads from the global is listed, and nothing else is.
+    expect(abi.hostBindings).toEqual([...read].sort());
+    // The web host injects exactly those, and calls only listed entry points.
+    const host = readFileSync(at("src/sandbox.ts"), "utf8");
+    expect([...new Set([...host.matchAll(/setProp\(ctx\.global, "([A-Za-z_]+)"/g)].map((m) => m[1]!))].sort()).toEqual(abi.hostBindings);
+    const called = [...new Set([...host.matchAll(/call(?:Within)?\((?:STARTUP_BUDGET_MS, )?"(__\w+)"/g)].map((m) => m[1]!))].sort();
+    expect(called).toEqual(entries);
+    // Each entry point takes what the manifest says (read off the function's own text in the asset).
+    for (const entry of abi.entryPoints) expect(text, entry.name).toContain(`entry("${entry.name}", function (${entry.params.join(", ")})`);
+    // Hooks: listed means callable from a program and present on React; a stub is not listed as a hook.
+    expect(abi.hooks).toEqual(own.filter((name) => /^use[A-Z]/.test(name) && name !== "useAction").sort());
+    for (const hook of abi.hooks) expect((store.React as Record<string, unknown>)[hook], hook).toBe(store[hook]);
+    expect(abi.capabilities).toMatchObject({ useState: "implemented", useSharedState: "implemented", useEffect: "implemented", useAction: "stub (throws UNSUPPORTED_CAPABILITY)", createContext: "absent", useContext: "absent", useLayoutEffect: "absent", useReducedMotion: "absent" });
+    expect(() => (store.useAction as () => void)()).toThrow(/UNSUPPORTED_CAPABILITY/);
+    expect(readAbi(text)).toEqual(abi);
+  });
+
+  it("GUEST-ABI.md is the generated document of this asset", async () => {
+    const doc = readFileSync(at("GUEST-ABI.md"), "utf8");
+    expect(doc).toBe((await guestRuntime()).doc);
+    expect(doc).toContain(manifest.sha256);
+    for (const entry of manifest.abi.entryPoints) expect(doc, entry.name).toContain(`| \`${entry.name}\` |`);
+    for (const binding of manifest.abi.hostBindings) expect(doc, binding).toContain(`- \`${binding}\`:`);
   });
 
   it("a block of the web host runs on it", () => {

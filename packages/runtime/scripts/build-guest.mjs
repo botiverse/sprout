@@ -6,8 +6,9 @@
 //   dist/guest-runtime.js              the script (UTF-8, no imports, no host / DOM / Node)
 //   dist/guest-runtime.manifest.json   { guestRuntimeVersion, sha256, bytes, file }
 //
-// and keeps src/guestRuntimeInfo.ts (generated, committed) equal to the manifest, so the
-// web host can say which guest runtime it runs. Deterministic: the output depends on
+// and keeps src/guestRuntimeInfo.ts and GUEST-ABI.md (generated, committed) equal to the
+// manifest: the web host can say which guest runtime it runs, and another host (Kotlin)
+// has the ABI it must provide: the bindings the script needs, the entry points it offers. Deterministic: the output depends on
 // the source string and the package version only (no time, no path, no machine).
 //
 //   node scripts/build-guest.mjs           write the three files
@@ -28,26 +29,175 @@ async function guestSource() {
   return module.SANDBOX_RUNTIME;
 }
 
+/** The host ABI's version. Raise it when an entry point, a required binding or a calling
+ *  rule changes incompatibly (the lists below are read off the script, this number is not). */
+export const ABI_VERSION = 1;
+
+/** What each entry point is for, takes and returns. The NAMES and PARAMETERS come from the
+ *  script; an entry without a line here, or a line without an entry, fails the build. */
+const ENTRY_NOTES = {
+  __defineHosts: ["once, right after the script is evaluated", "json: JSON array of the catalog's component names (capitalised names become globals that JSX resolves to host components)", "nothing"],
+  __epoch: ["once, after __defineHosts, when the host numbers its guest instances", "n: the runtime epoch (integer) every frame of this instance carries", "nothing"],
+  __sharedLoad: ["before the first load when a confirmed shared state exists, and whenever a newer confirmed state arrives", "json: JSON object, the whole confirmed shared state", "JSON text of a frame when the tree changed, else \"\""],
+  __load: ["a whole compiled program (CommonJS-style: `exports.default = Component`)", "code: string; requireDefault: 1 to fail while the code has no default export yet (a streaming prefix), else 0", "nothing; throws on a program error"],
+  __loadParts: ["a program that arrives in statements (streaming): the appended finished statements and the unfinished tail", "reset: 1 to drop what was loaded; appendedJson, tailJson: JSON arrays of { c: code, n: names }; requireDefault: 0 | 1; stale: 0 | 1 (cells are stale); cellsJson: JSON array of { i, p, c } or \"\"", "nothing; throws (a message starting \"finished statement: \" asks the host to load the program whole)"],
+  __render: ["after a load, and whenever the host wants the current tree", "full: 1 for a complete tree without references, else 0", "JSON text of a genui.tree/1 guest frame { protocol, runtimeEpoch, frameRevision, references?, diagnostics?, root }"],
+  __dispatch: ["one user event of the committed frame", "id: the integer handler id from the frame's binding; argsJson: JSON array of the handler's arguments, an event-like one as { $event: fields }", "JSON text of a frame when the handler changed state, else \"\""],
+  __tick: ["when a timer or a frame callback is due (the host owns the clock)", "nowMs: the host's clock, the same __now answers with", "JSON { t: frame or null, r: a frame callback is pending, n: next timer deadline in ms or null, c: pending callbacks }"],
+  __schedule: ["to learn what to arm without running anything", "none", "JSON { r, n, c } as in __tick"],
+  __sharedDefaults: ["after a render of a finished program, to propose a create-if-absent initial state", "none", "JSON object: for each useSharedState key the last render read, the initial value the code gives it"],
+  __delta: ["to switch tree references on or off (optional feature)", "on: 1 | 0", "nothing"],
+  __cellStats: ["diagnostics of the cells / references caches (optional)", "none", "JSON { hits, misses, refs, cellEpoch, refEpoch }"],
+};
+const BINDING_NOTES = {
+  __log: "function (level: string, message: string): console.* of the program and the runtime's own warnings. Synchronous; the return value is ignored; must not throw.",
+  __now: "function (): number, the host's monotonic clock in ms. Synchronous. performance.now() and timer deadlines follow it.",
+  __enter: "function (): 1 | 0. Called by every entry point before it runs: the host answers 1 exactly once per host call into the guest and 0 otherwise, so program code cannot call an entry point from inside a call. Optional: without it entry points are not guarded.",
+  __denied: "function (what: string, origin: string, detail: string): the program tried a shared write, raft.reply or raft.openLink outside an event handler (origin names where: the render, a timer, the module body ...); the attempt was dropped. Optional: without it a warning goes to __log.",
+  __sharedWrite: "function (json: string): a useSharedState setter ran in an event handler; json is the WHOLE shared object as JSON text (at most 64 KB). Synchronous. Optional: without it setters change the guest's copy only.",
+  raft: "object { reply(text: string), openLink(url: string) }: the program's two requests to the host, called only from an event handler (the guest enforces it). Synchronous, return value ignored. Optional: missing functions are no-ops.",
+};
+/** React-like names a program might reach for: which of them this script really has. */
+const CAPABILITY_PROBES = ["useState", "useReducer", "useMemo", "useCallback", "useRef", "useEffect", "useSharedState", "useAction", "useLayoutEffect", "useContext", "createContext", "useId", "useTransition", "useReducedMotion", "forwardRef", "memo"];
+
+/** Evaluates the script against a bare global and reads the ABI off it. */
+export function readAbi(source) {
+  const store = {};
+  const wanted = new Set();
+  const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && !(key in target) && wanted.add(key), target[key]) });
+  new Function("globalThis", source)(bare);
+  const params = new Map([...source.matchAll(/entry\("(__\w+)", function \(([^)]*)\)/g)].map((m) => [m[1], m[2].split(",").map((p) => p.trim()).filter(Boolean)]));
+  const own = Object.getOwnPropertyNames(store);
+  // An entry point: a non-enumerable, non-writable function the script defined under a __ name.
+  const entryNames = own.filter((name) => name.startsWith("__") && typeof store[name] === "function" && Object.getOwnPropertyDescriptor(store, name).enumerable === false);
+  for (const name of entryNames) if (!ENTRY_NOTES[name] || !params.has(name)) throw new Error(`entry point ${name} has no description in scripts/build-guest.mjs`);
+  for (const name of Object.keys(ENTRY_NOTES)) if (!entryNames.includes(name)) throw new Error(`scripts/build-guest.mjs describes ${name}, which the script does not define`);
+  const bindings = [...wanted].sort();
+  for (const name of bindings) if (!BINDING_NOTES[name]) throw new Error(`the script reads the host binding ${name}, which scripts/build-guest.mjs does not describe`);
+  for (const name of Object.keys(BINDING_NOTES)) if (!bindings.includes(name)) throw new Error(`scripts/build-guest.mjs describes the binding ${name}, which the script does not read`);
+  const capability = (name) => {
+    const value = store[name] ?? (store.React && store.React[name]);
+    if (typeof value !== "function") return "absent";
+    if (name === "useAction") {
+      try {
+        value();
+      } catch (error) {
+        if (/UNSUPPORTED_CAPABILITY/.test(String(error && error.message))) return "stub (throws UNSUPPORTED_CAPABILITY)";
+      }
+    }
+    return "implemented";
+  };
+  return {
+    abiVersion: ABI_VERSION,
+    entryPoints: entryNames.sort().map((name) => ({ name, params: params.get(name) })),
+    hostBindings: bindings,
+    hooks: own.filter((name) => /^use[A-Z]/.test(name) && capability(name) === "implemented").sort(),
+    reactNamespace: Object.keys(store.React).sort(),
+    programGlobals: own.filter((name) => !name.startsWith("__") && !/^use[A-Z]/.test(name)).sort(),
+    compilerGlobals: own.filter((name) => name.startsWith("__") && !entryNames.includes(name)).sort(),
+    capabilities: Object.fromEntries(CAPABILITY_PROBES.map((name) => [name, capability(name)])),
+  };
+}
+
+function abiDoc(manifest) {
+  const abi = manifest.abi;
+  const list = (items) => items.map((item) => `\`${item}\``).join(", ");
+  return `# The guest runtime's host ABI (abiVersion ${abi.abiVersion})
+
+GENERATED by \`scripts/build-guest.mjs\` (a test compares). The names, parameters and lists
+are read off the script itself (it is evaluated against a bare global and enumerated);
+the sentences are kept in the build script and the build fails when they and the script
+disagree. The same data is in \`dist/guest-runtime.manifest.json\` under \`abi\`.
+
+Asset: \`dist/guest-runtime.js\`, ${manifest.bytes} bytes, sha256 \`${manifest.sha256}\`,
+\`guestRuntimeVersion\` \`${manifest.guestRuntimeVersion}\`. One plain script (ES2020, no
+imports, no DOM, no Node): evaluate it once in a fresh context, as a script, before any
+program. Everything is synchronous: the guest never awaits the host and the host never
+runs promise jobs for it.
+
+## 1. What the host must put on the global BEFORE evaluating the script
+
+The script reads these once while it is evaluated, keeps them in closures and deletes
+the \`__\` ones from the global (program code cannot reach them). A binding that is
+called must return at once; one that throws fails the guest call that reached it.
+
+${abi.hostBindings.map((name) => `- \`${name}\`: ${BINDING_NOTES[name]}`).join("\n")}
+
+The host also owns: the memory and stack limits of the context, an interrupt for a call
+that runs past its budget, and the clock. The script arms no real timer: it only records
+callbacks, and the host calls \`__tick\` when one is due.
+
+## 2. Entry points the host calls
+
+Each is a non-writable function on the global. Arguments and results are strings and
+numbers only (JSON text for anything structured); a failure is a thrown Error whose
+message the host reports. With \`__enter\` bound, an entry point runs only when the host
+has just armed it (one entry per host call).
+
+| Entry | Parameters | When the host calls it | Returns |
+|---|---|---|---|
+${abi.entryPoints.map((e) => `| \`${e.name}\` | ${e.params.length ? list(e.params) : "none"}: ${ENTRY_NOTES[e.name][1]} | ${ENTRY_NOTES[e.name][0]} | ${ENTRY_NOTES[e.name][2]} |`).join("\n")}
+
+## 3. Order of calls
+
+1. Create the context; put the bindings of section 1 on its global; evaluate the script.
+2. \`__defineHosts(json)\`, then \`__epoch(n)\`.
+3. \`__sharedLoad(json)\` when the host already holds a confirmed shared state.
+4. Load: \`__load(code, requireDefault)\` for a whole program, or \`__loadParts(...)\` per
+   streamed update. Then \`__render(full)\`: the first frame. Validate it on the host
+   (the guest's \`g\` kinds and props are claims) before anything is drawn.
+5. Any number of, in any order, each from the host's own event loop, one at a time:
+   \`__dispatch(id, argsJson)\` for a user event of the COMMITTED frame (the host checks
+   epoch, frame revision, node and handler first); \`__tick(nowMs)\` when \`__schedule()\`
+   or the last \`__tick\` said something is due and the surface is visible;
+   \`__sharedLoad(json)\` for a newer confirmed state ("applyState"); a further load.
+   A non-empty result is the next frame.
+6. After a finished program's render: \`__sharedDefaults()\` once, to propose the initial state.
+7. Dispose: there is no entry point. The host stops calling and frees the context (and
+   its runtime); pending timers die with it. A new source revision or a finish that
+   needs a clean instance is a NEW context with the next epoch.
+
+A shared write, \`raft.reply\` and \`raft.openLink\` leave the guest only through the
+bindings, only during \`__dispatch\`. What the host does with them (queue, confirm,
+refuse) is the host's; the guest shows its own copy until \`__sharedLoad\` replaces it.
+
+## 4. What a program may use (implemented in this script)
+
+- Hooks (globals, and on \`React\`): ${list(abi.hooks)}.
+- \`React\`: ${list(abi.reactNamespace)}.
+- Other globals for programs: ${list(abi.programGlobals)}.
+- Globals for COMPILED code only (the compiler emits them; not an API for authors): ${list(abi.compilerGlobals)}.
+
+| Name | In this script |
+|---|---|
+${Object.entries(abi.capabilities).map(([name, state]) => `| \`${name}\` | ${state} |`).join("\n")}
+
+\`require\` is not a global: the host passes a function to the loaded program's wrapper,
+and this script's own rejects every module (\`import\` is not supported yet).
+`;
+}
+
 export async function guestRuntime() {
   const source = await guestSource();
   const bytes = Buffer.from(source, "utf8");
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
-  const manifest = { guestRuntimeVersion: `${version}+${sha256.slice(0, 12)}`, sha256, bytes: bytes.length, file: "guest-runtime.js" };
+  const manifest = { guestRuntimeVersion: `${version}+${sha256.slice(0, 12)}`, sha256, bytes: bytes.length, file: "guest-runtime.js", abi: readAbi(source) };
   const info = `// GENERATED by scripts/build-guest.mjs from src/sandboxRuntime.ts. Do not edit: run
 // \`node scripts/build-guest.mjs\` after the guest runtime changed (a test compares).
 /** Which guest runtime this package evaluates: the identity of dist/guest-runtime.js. */
-export const GUEST_RUNTIME_INFO = ${JSON.stringify(manifest, null, 2)} as const;
+export const GUEST_RUNTIME_INFO = ${JSON.stringify({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion }, null, 2)} as const;
 `;
-  return { source, manifest, info };
+  return { source, manifest, info, doc: abiDoc(manifest) };
 }
 
 export async function writeGuestRuntime() {
-  const { source, manifest, info } = await guestRuntime();
+  const { source, manifest, info, doc } = await guestRuntime();
   mkdirSync(join(root, "dist"), { recursive: true });
   writeFileSync(join(root, "dist/guest-runtime.js"), source);
   writeFileSync(join(root, "dist/guest-runtime.manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   writeFileSync(join(root, "src/guestRuntimeInfo.ts"), info);
+  writeFileSync(join(root, "GUEST-ABI.md"), doc);
   return manifest;
 }
 

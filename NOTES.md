@@ -110,10 +110,11 @@ test; three tests added. BENCH.md was not regenerated.
 ## Spec points NOT implemented (renderer, catalog, demo)
 
 - **Section 7, resources.** Under `web-open/1` an `<img src="https://...">` (and `srcSet`,
-  `poster`, a CSS `url()` in a `<style>` that the scoper lets through as an image) is
-  loaded by the browser directly: a network request the host does not see, i.e. a way to
-  signal out. There is no resource policy, proxy or allow-list. Fonts and `@import` are
-  refused by the validator; images are not. `portable/1` has no `img`.
+  `poster`, any other URL attribute the floor allows with http(s)) is loaded by the
+  browser directly: a network request the host does not see, i.e. a way to signal out.
+  There is no resource policy, proxy or allow-list. A CSS `url()` that is not
+  `data:image/` and `@import` are refused by the validator (so no remote fonts or
+  background images); element URL attributes are not. `portable/1` has no `img`.
 - **Section 7, real gestures.** The renderer does not check `event.isTrusted`: whatever
   reaches a React handler is dispatched. The guest cannot synthesize a DOM event; other
   script in the host page can.

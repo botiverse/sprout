@@ -636,8 +636,9 @@ export class SurfaceImpl implements Surface {
       if (input.finished) this.finish();
       else this.textArrived();
     } else if (this.finished) {
-      // The same revision again: a duplicate when it is the same text.
-      if (source !== this.text) this.report("SOURCE_STALE", "source", `revision ${revision} is finished: an edit needs a new revision`);
+      // The same finished revision again: the same text is a duplicate (nothing runs, the
+      // state the person has reached stays); another text is a conflict, never a restart.
+      if (source !== this.text) this.report("SOURCE_CONFLICT", "source", `revision ${revision} is finished with another text: an edit needs a new revision`);
     } else if (!source.startsWith(this.text)) {
       this.report("SOURCE_CONFLICT", "source", `the source does not continue revision ${revision} (${this.text.length} characters received): an edit needs a new revision`);
     } else {
@@ -673,7 +674,7 @@ export class SurfaceImpl implements Surface {
       } else if (known.length === text.length) {
         // A duplicate segment: nothing to do.
       } else if (this.finished) {
-        this.report("SOURCE_STALE", "source", `revision ${revision} is finished: more text needs a new revision`);
+        this.report("SOURCE_CONFLICT", "source", `revision ${revision} is finished: more text needs a new revision`);
       } else if (!this.tooLarge(offset + text.length)) {
         this.text += text.slice(known.length);
         this.textArrived();
@@ -689,6 +690,17 @@ export class SurfaceImpl implements Surface {
       this.report("SOURCE_STALE", "source", `revision ${input.revision} is not the current revision ${this.revision ?? "(none)"}`);
     } else if (!this.finished) {
       this.finish(input);
+    } else {
+      // A repeated completion of the finished revision (a re-sent event, a second
+      // viewer's replay) is idempotent: the terminal state as it is, with whatever the
+      // person did since. No program runs, no epoch, no initState, no effect. It must
+      // describe the text that was finished; another length or digest is a conflict.
+      const digest = this.options.host.digest;
+      if (input.length !== undefined && input.length !== this.text.length) {
+        this.report("SOURCE_CONFLICT", "source", `revision ${input.revision} was finished with ${this.text.length} characters, this completion says ${input.length}: another source needs a new revision`);
+      } else if (input.digest !== undefined && digest && digest(this.text) !== input.digest) {
+        this.report("SOURCE_CONFLICT", "source", `revision ${input.revision} was finished with another digest: another source needs a new revision`);
+      }
     }
     return this.close(call);
   }

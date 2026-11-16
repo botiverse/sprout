@@ -79,11 +79,57 @@ describe("appendSource: offsets", () => {
   it("more text for a finished revision is refused; the same text again is a duplicate", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({ revision: 1, source: HELLO, finished: true });
-    expect(codes(surface.appendSource({ revision: 1, offset: HELLO.length, text: "more" }))).toEqual(["SOURCE_STALE"]);
+    expect(codes(surface.appendSource({ revision: 1, offset: HELLO.length, text: "more" }))).toEqual(["SOURCE_CONFLICT"]);
+    expect(codes(surface.setSource({ revision: 1, source: HELLO.replace("one", "uno"), finished: true }))).toEqual(["SOURCE_CONFLICT"]);
+    expect(allText(surface.current()!.tree)).toBe("onetwo");
     expect(surface.appendSource({ revision: 1, offset: 0, text: HELLO }).diagnostics).toEqual([]);
     expect(surface.setSource({ revision: 1, source: HELLO }).diagnostics).toEqual([]);
     expect(surface.finishSource({ revision: 1 })).toMatchObject({ changed: false, status: "ready", diagnostics: [] });
     surface.dispose();
+  });
+
+  it("a repeated finish of the same revision is idempotent after the person used the surface (DECISIONS-step5 item 6)", () => {
+    for (const how of ["stream", "whole"] as const) {
+      const surface = surfaceOf(prepared, { host: { now: () => 0, digest: (text) => `len:${text.length}` } });
+      if (how === "stream") {
+        feed(surface, COUNTER_SOURCE, 64);
+        surface.finishSource({ revision: 1, length: COUNTER_SOURCE.length });
+      } else surface.setSource({ revision: 1, source: COUNTER_SOURCE, finished: true });
+      click(surface, "Clicked 0 times");
+      click(surface, "Clicked 1 times");
+      const before = surface.current()!;
+      expect(allText(before.tree)).toBe("Clicked 2 times");
+      const calls = { ...counters };
+
+      // The same completion again, in every form a transport may repeat it.
+      for (const again of [
+        () => surface.finishSource({ revision: 1 }),
+        () => surface.finishSource({ revision: 1, length: COUNTER_SOURCE.length, digest: `len:${COUNTER_SOURCE.length}` }),
+        () => surface.setSource({ revision: 1, source: COUNTER_SOURCE, finished: true }),
+        () => surface.appendSource({ revision: 1, offset: 0, text: COUNTER_SOURCE }),
+      ]) {
+        expect(again(), how).toMatchObject({ changed: false, status: "ready", inert: false, diagnostics: [], effects: [] });
+      }
+      // Nothing ran: the same instance, the same frame, the count the person reached.
+      expect(counters, how).toEqual(calls);
+      expect(surface.current()).toBe(before);
+      expect(allText(surface.current()!.tree)).toBe("Clicked 2 times");
+      expect(click(surface, "Clicked 2 times").changed).toBe(true);
+      expect(allText(surface.current()!.tree)).toBe("Clicked 3 times");
+
+      // A completion that describes another text is a conflict; the surface stays as it is.
+      for (const other of [
+        () => surface.finishSource({ revision: 1, length: COUNTER_SOURCE.length + 1 }),
+        () => surface.finishSource({ revision: 1, digest: "len:1" }),
+        () => surface.setSource({ revision: 1, source: `${COUNTER_SOURCE}\n// edited`, finished: true }),
+      ]) {
+        const result = other();
+        expect(codes(result), how).toEqual(["SOURCE_CONFLICT"]);
+        expect(result).toMatchObject({ changed: false, status: "ready", inert: false, effects: [] });
+      }
+      expect(allText(surface.current()!.tree)).toBe("Clicked 3 times");
+      surface.dispose();
+    }
   });
 
   it("a source over the limit is refused", () => {
@@ -257,7 +303,7 @@ export default function A() {
     expect(end.inert).toBe(true);
     expect(surface.inert()).toBe(true);
     // The revision is over; a corrected source is a new revision.
-    expect(codes(surface.appendSource({ revision: 1, offset: broken.length, text: " />" }))).toEqual(["SOURCE_STALE"]);
+    expect(codes(surface.appendSource({ revision: 1, offset: broken.length, text: " />" }))).toEqual(["SOURCE_CONFLICT"]);
     const fixed = surface.setSource({ revision: 2, source: HELLO, finished: true });
     expect(fixed.status).toBe("ready");
     expect(fixed.inert).toBe(false);

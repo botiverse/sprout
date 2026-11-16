@@ -25,7 +25,7 @@ export default function Todos() {
           ))}
           <Input label="Note" value={note} onChange={(e) => setNote(e.target.value)} />
           <Text>{summary ? "Agent's summary: " + summary : "No summary yet."}</Text>
-          <Row gap="sm">
+          <Row gap="sm" wrap>
             <Button variant="primary" onClick={() => raft.reply("summarize")}>Ask the agent to summarize</Button>
             <Button onClick={() => raft.reply("restyle")}>Ask for a new version</Button>
           </Row>
@@ -42,7 +42,7 @@ export const TODO_SOURCE_REVISED = TODO_SOURCE.replace("<CardTitle>Shared to-do 
 export const COUNTER_SOURCE = `export default function Counter() {
   const [n, setN] = useSharedState("count", 0);
   return (
-    <Row gap="sm">
+    <Row gap="sm" wrap>
       <Button onClick={() => setN(n - 1)}>-</Button>
       <Text>{n}</Text>
       <Button variant="primary" onClick={() => setN(n + 1)}>+</Button>

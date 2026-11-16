@@ -156,13 +156,15 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
         onResult={onResult}
       />
       </div>
-      <div className="readout">
-        <div>
+      <details className="readout" open={openDiagnostics}>
+        <summary>
+          <span data-testid="block-status" data-status={info.current.status} data-nodes={info.current.nodes} data-codes={[...new Set(shown.map((entry) => entry.diagnostic.code))].join(",")}>
           status <b>{info.current.status}</b> · {info.current.nodes} nodes · {info.current.frames} frames · runtime epoch {info.current.epoch} · profile {options.profile}
           {options.cells ? " · cells + references" : ""}
           {options.coalesce ? " · coalescePerFrame" : ""}{" "}
-          <button type="button" className="plain-button" onClick={clear}>clear readout</button>
-        </div>
+          </span>
+        </summary>
+        <button type="button" className="plain-button" onClick={clear}>clear readout</button>
         <TimingTable rows={stats.current.rows()} />
         <details className="diag" open={openDiagnostics}>
           <summary>
@@ -175,7 +177,7 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
             </div>
           ))}
         </details>
-      </div>
+      </details>
     </div>
   );
 }

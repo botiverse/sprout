@@ -62,6 +62,9 @@ function useEngine(): { engine: Prepared | null; error: string | null } {
   return state;
 }
 
+/** Prose around a block: the gap the block left (several blank lines) is one blank line. */
+const tidy = (prose: string): string => prose.trim().replace(/\n{3,}/g, "\n\n");
+
 type Phase = { kind: "idle" } | { kind: "streaming" } | { kind: "cancelled" } | { kind: "failed"; message: string };
 
 /** How a source reaches a block: whole (the `source` prop), or through a stream handle. */
@@ -149,6 +152,7 @@ export function App() {
   ownImagesRef.current = ownImages;
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
   const [stateLog, setStateLog] = useState<StateLogEntry[]>([]);
+  const [more, setMore] = useState(false);
 
   const options = useMemo<BlockOptions>(() => ({ profile, cells, coalesce }), [profile, cells, coalesce]);
   const main = useSourceInput(SAMPLES[0]!.source);
@@ -227,28 +231,81 @@ export function App() {
   // A new surface (and with it a new coordinator) whenever the surface would be remade.
   const paneKey = `${profile}:${cells}:${coalesce}`;
 
-  if (error) return <div className="demo"><div className="panel">The engine could not start: {error}</div></div>;
-  if (!engine) return <div className="demo"><div className="panel">Starting the engine (QuickJS, WebAssembly)...</div></div>;
+  if (error) return <div className="page"><div className="panel">The engine could not start: {error}</div></div>;
+  if (!engine) return <div className="page"><div className="panel">Starting the engine (QuickJS, WebAssembly)...</div></div>;
 
   const serverLine =
     link.status === "no-token"
-      ? "No server: this page was opened without the #token=... the demo server prints at start. Shared state, actions and the model stream are unavailable; nothing is saved."
+      ? "No server: open this page with the #token=... the demo server prints at start. Nothing is saved."
       : link.status === "live"
-        ? `Connected to the demo server${health ? ` (provider ${health.provider}${health.model ? `, model ${health.model}` : ""})` : ""}.`
+        ? `Connected${health ? ` · ${health.provider}${health.model ? ` · ${health.model}` : ""}` : ""}`
         : link.status === "connecting"
-          ? "Connecting to the demo server..."
-          : `The demo server is not reachable: ${link.detail ?? ""}. Writes that are out stay unconfirmed and are repeated; nothing new is saved.`;
+          ? "Connecting..."
+          : `Server not reachable: ${link.detail ?? ""}. Nothing new is saved.`;
 
+  const canAsk = link.status === "live" && main.phase.kind !== "streaming";
   return (
-    <div className="demo">
-      <div className="panel editor">
-        <h1>Sprout demo</h1>
-        <div className="muted">
-          Engine: {engine.engine}, one QuickJS runtime per surface: {String(engine.isolated)}, prepare {engine.prepareMs} ms.
+    <div className="page">
+      <header className="top">
+        <div>
+          <h1>Sprout</h1>
+          <div className="muted">An agent answers with a working interface, drawn natively inside the message. Its state is shared, and its buttons can call the agent back.</div>
         </div>
-        <div className="banner">{serverLine}</div>
+        <div className={`status status-${link.status}`} data-testid="server-status">{serverLine}</div>
+      </header>
 
-        <h2>1. Source</h2>
+      <section className="ask panel">
+        <label htmlFor="prompt"><b>Ask the agent for an interface</b></label>
+        <div className="ask-row">
+          <input id="prompt" data-testid="prompt-input" value={prompt} maxLength={4000} placeholder="a small to-do list with a button that asks you to summarize it" onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => {
+            if (e.key === "Enter" && canAsk) main.streamIt(fromServer, { prompt, surface: { identity: EDITOR_SURFACE, currentSource: text } });
+          }} />
+          <button type="button" className="primary" data-testid="generate-button" disabled={!canAsk} title="POST /api/generate: the agent's answer is streamed and the block's source is cut out of it as it arrives." onClick={() => main.streamIt(fromServer, { prompt, surface: { identity: EDITOR_SURFACE, currentSource: text } })}>Generate</button>
+          <button type="button" disabled={main.phase.kind !== "streaming"} onClick={main.stop}>Stop</button>
+        </div>
+        <div className="muted">
+          {health?.provider === "scripted"
+            ? "This server runs the scripted provider (no model): a prompt that names a to-do list or a counter gets that canned source; any other prompt replays the source in the developer tools below."
+            : health
+              ? `Answered by ${health.provider}${health.model ? ` (${health.model})` : ""}. One request at a time; a request may take a minute.`
+              : "The answer streams into the block below."}
+        </div>
+      </section>
+
+      <main className="message" data-testid="message">
+        <div className="author">Agent's message</div>
+        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }} data-testid="prose">{tidy(main.prose)}</p> : <p className="muted">The block below is a generated interface. Two readers are shown side by side: what one of them changes is saved on the server and appears for the other.</p>}
+        {connection.token ? null : <div className="banner" data-testid="no-server">No server connection: shared state and actions are unavailable in this page. Nothing is saved, and nothing pretends to be.</div>}
+        <div data-testid="phase-note" data-phase={main.phase.kind}><PhaseNote phase={main.phase} /></div>
+        <div className="panes">
+          <div data-testid="pane-a">
+            <div className="pane-title">Reader A</div>
+            <Block key={`a:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader A" source={main.source} stream={main.stream} options={options} host={serverA ? base : offline} server={serverA} />
+          </div>
+          {viewer ? (
+            <div data-testid="pane-b">
+              <div className="pane-title">Reader B (a second viewer of the same block)</div>
+              <Block key={`b:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader B" source={main.source} stream={main.stream} options={options} host={serverB ? base : offline} server={serverB} />
+            </div>
+          ) : null}
+        </div>
+
+        <div className="turns" data-testid="agent-turns">
+          {turns.filter((turn) => turn.cause.kind === "action").map((turn) => (
+            <div key={turn.turnId} className="turn" data-testid="agent-turn" data-status={turn.status}>
+              <div className="author">Agent's reply <span className="muted">· after "{turn.cause.kind === "action" ? turn.cause.action : ""}" from the block · {turn.status === "running" ? "working..." : turn.status}{turn.error ? `: ${turn.error}` : ""}</span></div>
+              {/* The agent's words are text, never markup. */}
+              <div style={{ whiteSpace: "pre-wrap" }} data-testid="agent-reply">{tidy(parseFences(turn.text).prose)}</div>
+              {turn.tools.length ? <div className="muted">{turn.tools.join(" · ")}</div> : null}
+            </div>
+          ))}
+        </div>
+      </main>
+
+      <details className="panel dev" data-testid="dev-tools">
+        <summary><b>Developer tools</b> <span className="muted">source, samples, toggles, logs, more blocks</span></summary>
+        <div className="muted">Engine: {engine.engine}, one QuickJS runtime per surface: {String(engine.isolated)}, prepare {engine.prepareMs} ms.</div>
+        <h2>Source of the block</h2>
         <div className="controls">
           <label>
             sample
@@ -261,20 +318,9 @@ export function App() {
         </div>
         {sample?.note ? <div className="muted">{sample.note}</div> : null}
         {sample?.needs && sample.needs !== profile ? <div className="banner">This sample needs profile {sample.needs}; the page is on {profile}.</div> : null}
-        <textarea value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} aria-label="source" />
+        <textarea value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} aria-label="source" data-testid="source-editor" />
         <div className="controls">
-          <label style={{ flex: 1 }}>
-            ask the agent
-            <input style={{ flex: 1, minWidth: 0, font: "inherit" }} value={prompt} maxLength={4000} onChange={(e) => setPrompt(e.target.value)} aria-label="prompt" />
-          </label>
-        </div>
-        <div className="controls">
-          <button type="button" className="primary" disabled={link.status !== "live"} title="POST /api/generate: the agent's answer, streamed; the block's source is cut out of it as it arrives. The source above is sent along as context (the scripted provider replays it unless the prompt names a to-do list or a counter)." onClick={() => main.streamIt(fromServer, { prompt, surface: { identity: EDITOR_SURFACE, currentSource: text } })}>Stream it (server)</button>
-          <button type="button" onClick={() => main.sendWhole(text)}>Send whole</button>
-          <button type="button" disabled={main.phase.kind !== "streaming"} onClick={main.stop}>Stop (cancels; leaves it unfinished)</button>
-          <span className="muted">{main.phase.kind === "streaming" ? "streaming..." : `${text.length} characters`}</span>
-        </div>
-        <div className="controls">
+          <button type="button" data-testid="send-whole" onClick={() => main.sendWhole(text)}>Send whole</button>
           <button type="button" title="No server, no model: the text above cut into chunks on a timer in this page." onClick={() => main.streamIt(replay(text), { prompt: "(replay)" })}>Replay locally (offline)</button>
           <label>
             chunk
@@ -292,9 +338,10 @@ export function App() {
               ))}
             </select>
           </label>
+          <span className="muted">{text.length} characters</span>
         </div>
 
-        <h2>5. Toggles (a change makes new surfaces)</h2>
+        <h2>Toggles (a change makes new surfaces)</h2>
         <div className="controls">
           <label>
             profile
@@ -305,10 +352,7 @@ export function App() {
           </label>
           <label><input type="checkbox" checked={cells} onChange={(e) => setCells(e.target.checked)} /> cells</label>
           <label><input type="checkbox" checked={coalesce} onChange={(e) => setCoalesce(e.target.checked)} /> coalescePerFrame</label>
-          <label title="In this build the session turns tree references on together with cells, and only while a source streams."><input type="checkbox" checked={cells} disabled readOnly /> references (off by default; they follow "cells")</label>
-        </div>
-        <div className="controls">
-          <label><input type="checkbox" checked={viewer} onChange={(e) => setViewer(e.target.checked)} /> second viewer pane</label>
+          <label><input type="checkbox" checked={viewer} onChange={(e) => setViewer(e.target.checked)} /> second reader</label>
           <label>
             delay before a write is sent
             <select value={latency} onChange={(e) => setLatency(Number(e.target.value))}>
@@ -319,98 +363,55 @@ export function App() {
           </label>
         </div>
 
-        <h2>4. Shared state and actions (demo server)</h2>
-        <div className="log">
+        <h2>Shared state and actions (log)</h2>
+        <div className="log" data-testid="state-log">
           {stateLog.length === 0 ? <span className="muted">no writes yet</span> : null}
           {stateLog.map((entry, index) => (
             // oxlint-disable-next-line react/no-array-index-key -- An append-only log.
             <div key={index}>{entry.client}: {entry.what}</div>
           ))}
         </div>
-        <h2>The agent's turns</h2>
-        <div className="log" style={{ maxHeight: 260 }}>
-          {turns.length === 0 ? <span className="muted">none yet. An action from the block (a button that calls raft.reply) wakes the agent.</span> : null}
+        <h2>All agent turns</h2>
+        <div className="log">
+          {turns.length === 0 ? <span className="muted">none yet</span> : null}
           {turns.map((turn) => (
-            <div key={turn.turnId} style={{ marginBottom: 6 }}>
-              <div>
-                <b>{turn.turnId}</b> · {turn.cause.kind === "action" ? `woken by action "${turn.cause.action}" from ${turn.cause.surfaceId} (${turn.cause.actorId})` : "generate"} · {turn.status}{turn.error ? `: ${turn.error}` : ""}
-              </div>
-              {turn.tools.map((line, index) => (
-                // oxlint-disable-next-line react/no-array-index-key -- An append-only list.
-                <div key={index} className="muted">tool: {line}</div>
-              ))}
-              {/* The agent's words are text, never markup. */}
-              <div style={{ whiteSpace: "pre-wrap" }}>{parseFences(turn.text).prose.trim()}</div>
-            </div>
+            <div key={turn.turnId}><b>{turn.turnId}</b> · {turn.cause.kind === "action" ? `action "${turn.cause.action}" from ${turn.cause.surfaceId} (${turn.cause.actorId})` : "generate"} · {turn.status}{turn.error ? `: ${turn.error}` : ""}{turn.tools.length ? ` · ${turn.tools.join(" · ")}` : ""}</div>
           ))}
         </div>
-      </div>
 
-      <div className="message">
-        <p>
-          This column is a message: ordinary paragraphs with generated blocks between them. Each block is drawn by the host inside a frame the host draws; the label on top of each frame is the host's, and nothing inside can cover or restyle it.
-        </p>
-        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }}>{main.prose.trim()}</p> : null}
-        <p>
-          <b>Block 1</b> is the source on the left. Pane A and the viewer pane are two surfaces with the same surface id reading the same source; each has its own QuickJS runtime and its own local state. Their shared state is on the demo server: each pane is a separate viewer of it, a write is accepted only on the revision it was made on, and a reload or a server restart keeps it.
-        </p>
-        {connection.token ? null : <div className="banner">No server connection: shared state and actions are unavailable in this page. Nothing is saved, and nothing pretends to be.</div>}
-        <PhaseNote phase={main.phase} />
-        <div className="panes">
+        <h2>More blocks</h2>
+        <label><input type="checkbox" checked={more} data-testid="more-blocks" onChange={(e) => setMore(e.target.checked)} /> show a fixture block and the hostile samples (untrusted code that misbehaves)</label>
+        {more ? (
           <div>
-            <div className="pane-title">Pane A</div>
-            <Block key={`a:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated by: the editor (pane A)" source={main.source} stream={main.stream} options={options} host={serverA ? base : offline} server={serverA} />
-          </div>
-          {viewer ? (
-            <div>
-              <div className="pane-title">Pane B: a second viewer of the same surface id</div>
-              <Block key={`b:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated by: the editor (pane B, viewer)" source={main.source} stream={main.stream} options={options} host={serverB ? base : offline} server={serverB} />
+            <p className="muted">A fixture sent whole (no server connection: a shared write or an action from it is refused), so that a failing neighbour can be seen not to affect it.</p>
+            <Block engine={engine} surfaceId="dashboard" label="Fixture (dashboard), sent whole" source={DASHBOARD_SOURCE} options={options} host={offline} />
+            <p className="muted">A hostile sample. What should happen is written next to it; the diagnostics the surface reported are under the block.</p>
+            <div className="hostile-list">
+              {HOSTILE_SAMPLES.map((s) => (
+                <button key={s.id} type="button" className="plain-button" aria-pressed={s.id === hostileId} onClick={() => {
+                  setHostileId(s.id);
+                  hostileInput.sendWhole(s.source);
+                }}>
+                  {s.title}{s.needs ? ` (meant for ${s.needs})` : ""}
+                </button>
+              ))}
             </div>
-          ) : null}
-        </div>
-
-        <p>
-          A paragraph between two blocks. Selecting text, scrolling and typing here are not affected by what the blocks do: every session call is synchronous and bounded (50 ms per guest call at most; the readouts under each block show what the calls actually took on this machine).
-        </p>
-        <p>
-          <b>Block 2</b> is a fixture sent whole (the dashboard of the prototype's corpus), always present, so that a failing neighbour can be seen not to affect it. It has no server connection: a shared write or an action from it is refused.
-        </p>
-        <Block engine={engine} surfaceId="dashboard" label="Generated by: fixture (dashboard), sent whole" source={DASHBOARD_SOURCE} options={options} host={offline} />
-
-        <p>
-          <b>Block 3</b> runs a hostile sample. Pick one; what should happen is written next to it, and the diagnostics the surface reported are listed under the block.
-        </p>
-        <div className="panel">
-          <div className="hostile-list">
-            {HOSTILE_SAMPLES.map((s) => (
-              <button key={s.id} type="button" className="plain-button" aria-pressed={s.id === hostileId} onClick={() => {
-                setHostileId(s.id);
-                hostileInput.sendWhole(s.source);
-              }}>
-                {s.title}{s.needs ? ` (meant for ${s.needs})` : ""}
-              </button>
-            ))}
+            <div className="controls">
+              <button type="button" onClick={() => hostileInput.sendWhole(hostile.source)}>Send whole</button>
+              <button type="button" onClick={() => hostileInput.streamIt(replay(hostile.source), { prompt: "(replay)" })}>Replay locally</button>
+              <button type="button" onClick={() => setText(hostile.source)}>Copy to the editor</button>
+              <label title="The page's resolveResource adapter: off, every remote resource is blocked; on, an image whose URL is on this page's own origin is let through unchanged.">
+                <input type="checkbox" checked={ownImages} onChange={(e) => setOwnImages(e.target.checked)} /> allow images from the demo's own origin
+              </label>
+            </div>
+            <div className="banner"><b>Expected:</b> {hostile.expect}</div>
+            {hostile.needs && hostile.needs !== profile ? <div className="banner">This sample is meant for {hostile.needs}; under {profile} its tags are simply refused.</div> : null}
+            <PhaseNote phase={hostileInput.phase} />
+            <Block key={`${hostileId}:${ownImages}`} engine={engine} surfaceId={`hostile-${hostileId}`} label={`Hostile sample "${hostile.title}" (untrusted)`} source={hostileInput.source} stream={hostileInput.stream} options={options} host={offline} openDiagnostics />
           </div>
-          <div className="controls">
-            <button type="button" onClick={() => hostileInput.sendWhole(hostile.source)}>Send whole</button>
-            <button type="button" onClick={() => hostileInput.streamIt(replay(hostile.source), { prompt: "(replay)" })}>Replay locally</button>
-            <button type="button" onClick={() => setText(hostile.source)}>Copy to the editor</button>
-          </div>
-          <div className="controls">
-            <label title="The page's resolveResource adapter: off, every remote resource is blocked; on, an image whose URL is on this page's own origin is let through unchanged.">
-              <input type="checkbox" checked={ownImages} onChange={(e) => setOwnImages(e.target.checked)} /> allow images from the demo's own origin
-            </label>
-          </div>
-          <div className="banner"><b>Expected:</b> {hostile.expect}</div>
-          {hostile.needs && hostile.needs !== profile ? <div className="banner">This sample is meant for {hostile.needs}; under {profile} its tags are simply refused.</div> : null}
-          <PhaseNote phase={hostileInput.phase} />
-          <Block key={`${hostileId}:${ownImages}`} engine={engine} surfaceId={`hostile-${hostileId}`} label={`Generated by: hostile sample "${hostile.title}" (untrusted)`} source={hostileInput.source} stream={hostileInput.stream} options={options} host={offline} openDiagnostics />
-        </div>
-        <p>
-          The last paragraph of the message. If you can read it, select it and the buttons on the left still answer, the hostile block above did not take the page with it.
-        </p>
-        <div style={{ height: pendingLink ? 80 : 0 }} />
-      </div>
+        ) : null}
+      </details>
+      <div style={{ height: pendingLink ? 80 : 0 }} />
 
       {pendingLink ? (
         <div className="hostbar" role="dialog" aria-label="Open link">

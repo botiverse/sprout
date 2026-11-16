@@ -29,6 +29,8 @@ interface Expect {
   effects?: Record<string, unknown>[];
   /** runtimeEpoch of the frame the surface holds. */
   epoch?: number;
+  /** surfaceGeneration of the held frame's envelope; null: the envelope has no such field. */
+  generation?: number | null;
   /** Operations not answered yet (sent or waiting to be sent). */
   pending?: number;
   /** How many operations the call handed back as dropped (FrameResult.droppedOperations). */
@@ -128,6 +130,10 @@ function run(scenario: Scenario): void {
       expected.effects.forEach((effect, i) => expect(result.effects[i], `${at}: effect ${i}`).toMatchObject(resolve(effect) as object));
     }
     if (expected.epoch !== undefined) expect(surface.current()!.envelope.runtimeEpoch, at).toBe(expected.epoch);
+    if (expected.generation !== undefined) {
+      const envelope = surface.current()!.envelope;
+      expect("surfaceGeneration" in envelope ? envelope.surfaceGeneration : null, at).toBe(expected.generation);
+    }
     if (expected.pending !== undefined) expect(surface.pendingOperations().length, at).toBe(expected.pending);
     if (expected.droppedCount !== undefined) expect(result.droppedOperations?.length ?? 0, at).toBe(expected.droppedCount);
     if (expected.allIdsDistinct !== undefined) {

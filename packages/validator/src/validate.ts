@@ -160,10 +160,19 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   if (catalog.id !== undefined) envelope.catalogId = catalog.id;
   if (catalog.version !== undefined) envelope.catalogVersion = catalog.version;
   envelope.profile = profile;
+  // The host's fields: what the caller gives wins; a field of the same name in the frame
+  // never overrides it. A counter that is present must be an exact integer (a frame
+  // with a fractional generation is not a frame); absent stays absent (a local-only
+  // surface has no generation, which is not generation 0).
   const surfaceId = options.envelope?.surfaceId ?? frame.surfaceId;
+  const surfaceGeneration = options.envelope?.surfaceGeneration ?? frame.surfaceGeneration;
   const sourceRevision = options.envelope?.sourceRevision ?? frame.sourceRevision;
   const stateRevision = options.envelope?.stateRevision ?? frame.stateRevision;
+  for (const [name, value] of [["surfaceGeneration", surfaceGeneration], ["sourceRevision", sourceRevision], ["stateRevision", stateRevision]] as const) {
+    if (value !== undefined && !isCount(value)) return refused("INVALID_FRAME", `${name} must be an integer`);
+  }
   if (typeof surfaceId === "string" && surfaceId) envelope.surfaceId = surfaceId;
+  if (isCount(surfaceGeneration)) envelope.surfaceGeneration = surfaceGeneration;
   if (isCount(sourceRevision)) envelope.sourceRevision = sourceRevision;
   if (isCount(stateRevision)) envelope.stateRevision = stateRevision;
   if (reference) envelope.references = reference;

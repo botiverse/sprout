@@ -61,6 +61,22 @@ describe("the frame the guest emits", () => {
     b.dispose();
   });
 
+  it.each(semantic.idCases.cases.map((c) => [c.name, c] as const))("vectors/semantic.json, idCases (hand-derived): %s", (_name, c) => {
+    const b = mount();
+    b.load(compile(c.source));
+    const ids: string[] = [];
+    const walk = (items: unknown[]): void => {
+      for (const item of items) {
+        if (typeof item === "string") continue;
+        ids.push(el(item).i);
+        walk(el(item).c ?? []);
+      }
+    };
+    walk(frame(b.render()).root);
+    expect(ids).toEqual(c.expectIds);
+    b.dispose();
+  });
+
   it("a render that fails takes no frame revision", () => {
     const b = mount();
     b.load(compile(`export default function A() { return <Text>ok</Text>; }`));

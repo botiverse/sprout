@@ -1,7 +1,7 @@
 {
   "format": "genui.semantic-vectors/1",
   "protocol": "genui.tree/1",
-  "description": "Hand-derived vectors. Every expected value in this file was written by reasoning from the protocol's rules, not produced by running an implementation; no script writes this file. An implementation that disagrees with it is wrong, or the rule is. ids: what the guest runtime names a keyed child. frames: what a validator makes of a frame (catalog.basic.json, profile portable/1; one reference table per case with references: true); only rejected, needsFullSnapshot, codes and, when present, tree are compared. events: whether an event may reach the guest, given the frame the session has committed.",
+  "description": "Hand-derived vectors. Every expected value in this file was written by reasoning from the protocol's rules, not produced by running an implementation; no script writes this file. An implementation that disagrees with it is wrong, or the rule is. ids: what the guest runtime names a keyed child. idCases: the three kinds of path segment (n:, k:, r) on nested components, fragments and explicit keys. envelopes: the complete frame's envelope (surfaceGeneration and runtimeEpoch are independent; the host's fields win). frames: what a validator makes of a frame (catalog.basic.json, profile portable/1; one reference table per case with references: true); only rejected, needsFullSnapshot, codes and, when present, tree are compared. events: whether an event may reach the guest, given the frame the session has committed.",
   "catalog": "catalog.basic.json",
   "ids": {
     "description": "A component renders <Stack>{keys.map((k) => <Text key={k}>x</Text>)}<Text>no key</Text></Stack>. The root component is item 0 of the root (/n:0), what it returns is /n:0/r (the Stack). The Stack has two children: the array of keyed texts (child 0, /n:0/r/n:0) and the text without a key (child 1). A keyed child is k:<key> with ~ written ~0 and / written ~1 (first ~, then /), so no key can add a level or spell another segment. The sixth key repeats the first: its identity is its position in the array, n:5, and the guest reports DUPLICATE_KEY.",
@@ -18,6 +18,71 @@
       "/n:0/r/n:1"
     ],
     "expectGuestCodes": ["DUPLICATE_KEY"]
+  },
+  "idCases": {
+    "description": "Hand-derived (SPEC section 15, item 12). The path grammar has exactly three kinds of segment: /n:<integer> (a child without a key, by its index), /k:<key escaped as in a JSON Pointer> (a child with a key) and /r (the fixed 'what a component returned' boundary). r is never a user key: a key that is the text r is k:r, a key that is the text n:0 is k:n:0. Rules used below: the root component is item 0 of the root list (/n:0); what a function component returns is at its path + /r; a fragment adds no segment of its own (its children are named under the fragment's path); the children of an element are a list, each named n:<index> or k:<key>; a list a component returns is named the same way under its /r. `expectIds` are the ids of every NODE of the frame (host elements; a function component and a text are not nodes), in document order.",
+    "cases": [
+      {
+        "name": "nested function components: one r per component boundary",
+        "source": "function Inner() { return <Text>in</Text>; }\nfunction Outer() { return <Stack><Inner /></Stack>; }\nexport default function App() { return <Outer />; }",
+        "why": "App is /n:0. It returns <Outer />: /n:0/r. Outer returns the Stack: /n:0/r/r. The Stack's only child is <Inner />: /n:0/r/r/n:0, which returns the Text: /n:0/r/r/n:0/r.",
+        "expectIds": ["/n:0/r/r", "/n:0/r/r/n:0/r"]
+      },
+      {
+        "name": "a fragment adds no segment; an explicit key r or n:0 is a k: segment",
+        "source": "export default function App() { return <><Text>a</Text><Text key=\"r\">b</Text><Text key=\"n:0\">c</Text></>; }",
+        "why": "App is /n:0 and returns the fragment at /n:0/r. Its three children are named under that path: the first by its index (n:0), the second by its key r (k:r, not the boundary segment r), the third by its key n:0 (k:n:0, not the index segment n:0 of the first).",
+        "expectIds": ["/n:0/r/n:0", "/n:0/r/k:r", "/n:0/r/k:n:0"]
+      },
+      {
+        "name": "a component with the key r, next to the r boundary",
+        "source": "function Leaf() { return <Text>leaf</Text>; }\nexport default function App() { return <Stack><Leaf key=\"r\" /><Leaf /></Stack>; }",
+        "why": "The Stack is what App returned: /n:0/r. Its children: the Leaf with key r is /n:0/r/k:r and returns its Text at /n:0/r/k:r/r; the second Leaf is /n:0/r/n:1 and returns its Text at /n:0/r/n:1/r. k:r and r are different segments in the same id.",
+        "expectIds": ["/n:0/r", "/n:0/r/k:r/r", "/n:0/r/n:1/r"]
+      },
+      {
+        "name": "a component that returns a list",
+        "source": "function Two() { return [<Text key=\"a\">a</Text>, <Text>b</Text>]; }\nexport default function App() { return <Stack><Two /></Stack>; }",
+        "why": "The Stack is /n:0/r; <Two /> is its child 0: /n:0/r/n:0. What Two returned is a list at /n:0/r/n:0/r: the keyed Text is k:a under it, the other is n:1.",
+        "expectIds": ["/n:0/r", "/n:0/r/n:0/r/k:a", "/n:0/r/n:0/r/n:1"]
+      }
+    ]
+  },
+  "envelopes": {
+    "description": "Hand-derived (SPEC section 15, item 11): the COMPLETE frame's envelope. surfaceGeneration is the host's persistent generation of a surface id; runtimeEpoch is the epoch of one guest instance. They are independent: a new guest instance (cases 1 and 2) does not change the generation, and a new generation (case 3) may start at any epoch. A case gives the frame as it reaches the validator, the host's own envelope fields when it has them (they win: a field of the same name in the frame never overrides the host's), and the envelope the validator hands on, compared exactly (catalog.basic.json has no id, so there is no catalogId; the profile is the host's). `schemaComplete`: whether the frame passes $defs/completeFrame. A local-only surface has no surfaceGeneration at all: absent is not 0 (case 5), and 0 is a value (case 6). A host counter that is present and not an exact integer in 0..MAX_SAFE_INTEGER refuses the frame (INVALID_FRAME), like runtimeEpoch.",
+    "cases": [
+      { "name": "1: generation 7, first guest instance", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 7, "sourceRevision": 1, "stateRevision": 12, "runtimeEpoch": 1, "frameRevision": 18, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 7, "sourceRevision": 1, "stateRevision": 12, "runtimeEpoch": 1, "frameRevision": 18, "profile": "portable/1" } } },
+      { "name": "2: the guest instance was replaced (epoch 2, frames from 1): the generation is still 7", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 7, "sourceRevision": 1, "stateRevision": 12, "runtimeEpoch": 2, "frameRevision": 1, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 7, "sourceRevision": 1, "stateRevision": 12, "runtimeEpoch": 2, "frameRevision": 1, "profile": "portable/1" } } },
+      { "name": "3: the id was reused (generation 8); its first guest instance is epoch 1 again", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 8, "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "todos-7", "surfaceGeneration": 8, "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "profile": "portable/1" } } },
+      { "name": "4: the host's values win over fields of the same name in the frame", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "guest-claims", "surfaceGeneration": 99, "sourceRevision": 77, "stateRevision": 78, "catalogId": "claimed", "catalogVersion": "9", "profile": "web-open/1", "runtimeEpoch": 3, "frameRevision": 4, "root": [] },
+        "host": { "surfaceId": "s1", "surfaceGeneration": 2, "sourceRevision": 5, "stateRevision": 6 },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "s1", "surfaceGeneration": 2, "sourceRevision": 5, "stateRevision": 6, "runtimeEpoch": 3, "frameRevision": 4, "profile": "portable/1" } } },
+      { "name": "5: a local-only surface has no generation: absent, not 0", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "local", "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "local", "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "profile": "portable/1" } } },
+      { "name": "6: generation 0 is a generation", "schemaComplete": true,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "s", "surfaceGeneration": 0, "sourceRevision": 0, "stateRevision": 0, "runtimeEpoch": 0, "frameRevision": 1, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "surfaceId": "s", "surfaceGeneration": 0, "sourceRevision": 0, "stateRevision": 0, "runtimeEpoch": 0, "frameRevision": 1, "profile": "portable/1" } } },
+      { "name": "7: the guest's frame alone is not a complete frame", "schemaComplete": false,
+        "frame": { "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "envelope": { "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1, "profile": "portable/1" } } },
+      { "name": "8: a generation that is a fraction refuses the frame", "schemaComplete": false,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "s", "surfaceGeneration": 1.5, "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "rejected": true, "codes": ["INVALID_FRAME"] } },
+      { "name": "9: a negative generation refuses the frame", "schemaComplete": false,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "s", "surfaceGeneration": -1, "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "rejected": true, "codes": ["INVALID_FRAME"] } },
+      { "name": "10: a generation that is a string refuses the frame", "schemaComplete": false,
+        "frame": { "protocol": "genui.tree/1", "surfaceId": "s", "surfaceGeneration": "7", "sourceRevision": 1, "stateRevision": 0, "runtimeEpoch": 1, "frameRevision": 1, "root": [] },
+        "expect": { "rejected": true, "codes": ["INVALID_FRAME"] } }
+    ]
   },
   "frames": [
     {

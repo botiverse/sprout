@@ -46,3 +46,20 @@ describe("an explicit null item", () => {
     expect(r.diagnostics.map((d) => d.code)).toEqual(["INVALID_NODE", "INVALID_NODE"]);
   });
 });
+
+// Hand-derived (ruling 11): the complete frame's envelope.
+interface EnvelopeCase {
+  name: string;
+  frame: unknown;
+  host?: { surfaceId?: string; surfaceGeneration?: number; sourceRevision?: number; stateRevision?: number };
+  expect: { envelope?: unknown; rejected?: boolean; codes?: string[] };
+}
+describe("vectors/semantic.json: envelopes (hand-derived)", () => {
+  it.each((semantic.envelopes.cases as unknown as EnvelopeCase[]).map((c) => [c.name, c] as const))("%s", (_name, c) => {
+    const r = validateFrame(c.frame, catalog as unknown as Catalog, { idPrefix: "t-", profile: "portable/1", ...(c.host ? { envelope: c.host } : {}) });
+    expect(r.rejected).toBe(c.expect.rejected === true);
+    if (c.expect.envelope !== undefined) expect(r.envelope).toEqual(c.expect.envelope);
+    else expect(r.envelope).toBeNull();
+    if (c.expect.codes) expect(r.diagnostics.map((d) => d.code)).toEqual(c.expect.codes);
+  });
+});

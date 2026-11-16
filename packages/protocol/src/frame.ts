@@ -77,9 +77,14 @@ export type WireItem = string | WireNode | WireReference;
 /** The fields the guest runtime knows. */
 export interface GuestFrame {
   protocol: typeof PROTOCOL;
-  /** Program loads into this guest so far. Handler ids are issued under it. */
+  /** The epoch of the guest INSTANCE that rendered the frame. The session assigns it when
+   *  it creates the instance (1 for a surface's first, one more for each replacement: a
+   *  new source revision, a finished source that starts in a new instance), tells the
+   *  guest, and the guest echoes it. A load into the same instance (a streamed chunk) does
+   *  not change it: it is not a load count. Handler ids are issued under it. It says
+   *  nothing about the surface's persistent identity: that is surfaceGeneration. */
   runtimeEpoch: number;
-  /** Frames this guest produced so far, from 1. */
+  /** Frames this guest instance produced so far, from 1. It restarts with a new runtimeEpoch. */
   frameRevision: number;
   /** Present exactly when the frame is in reference mode: the epoch of the reference
    *  table, and the `frameRevision` of the reference frame this one is based on (the one
@@ -91,9 +96,14 @@ export interface GuestFrame {
   /** The top-level items, in order (a root component may return several, or text). */
   root: WireItem[];
 }
-/** The fields the host adds. */
+/** The fields the host adds. A field of the same name in a guest's frame never overrides the host's. */
 export interface HostEnvelope {
   surfaceId: string;
+  /** The host's PERSISTENT generation of this surface id (a reused id starts a new one).
+   *  It does not change when the guest instance is replaced, and is independent of
+   *  runtimeEpoch. A local-only surface has none: absent is not generation 0, and gives
+   *  no persistence or collaboration. An exact integer in 0..MAX_SAFE_INTEGER. */
+  surfaceGeneration?: number;
   sourceRevision: number;
   stateRevision: number;
   /** The identity of the catalog and the profile the frame was validated under (fixed for the surface). */

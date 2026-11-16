@@ -13,6 +13,7 @@ import open from "../vectors/open.json";
 import portable from "../vectors/portable.json";
 import primitivesJson from "../schema/genui.primitives.v1.json";
 import references from "../vectors/references.json";
+import semantic from "../vectors/semantic.json";
 import valid from "../vectors/valid.json";
 
 // The schemas, the TypeScript constants and the vector files say the same thing. ajv
@@ -93,6 +94,15 @@ describe("the frame schema", () => {
     const complete: Frame = { ...guest, surfaceId: "todos-7", sourceRevision: 1, stateRevision: 12 };
     expect(isFrame(complete)).toBe(true);
     expect(isCompleteFrame(complete)).toBe(true);
+  });
+  it("the complete envelope: surfaceGeneration is optional, an exact integer, and independent of runtimeEpoch (hand-derived cases)", () => {
+    const properties = treeSchema.properties;
+    // The TypeScript type and the schema name the same host fields.
+    const host: Required<Omit<Frame, keyof GuestFrame>> = { surfaceId: "s", surfaceGeneration: 1, sourceRevision: 1, stateRevision: 1, catalogId: "c", catalogVersion: "1", profile: "portable/1" };
+    for (const name of Object.keys(host)) expect(properties, name).toHaveProperty(name);
+    expect(Object.keys(properties).sort()).toEqual([...Object.keys(host), "protocol", "runtimeEpoch", "frameRevision", "references", "diagnostics", "root"].sort());
+    expect(properties.runtimeEpoch.description).not.toMatch(/load count|loads so far/i);
+    for (const c of semantic.envelopes.cases) expect(isCompleteFrame(c.frame), c.name).toBe(c.schemaComplete);
   });
   it("a reference or a part definition needs the envelope's references field", () => {
     expect(isFrame({ ...guest, root: [{ r: 1 }] })).toBe(false);

@@ -2,7 +2,7 @@
  "format": "genui.session-vectors/1",
  "protocol": "genui.tree/1",
  "handDerived": true,
- "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), pending (operations not answered), droppedCount (operations the call handed back as dropped), allIdsDistinct (the number of operation and request ids emitted so far, which must all differ). What a step does not state is not compared.",
+ "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), generation (surfaceGeneration of its envelope; null means the field is absent), pending (operations not answered), droppedCount (operations the call handed back as dropped), allIdsDistinct (the number of operation and request ids emitted so far, which must all differ). What a step does not state is not compared.",
  "scenarios": [
   {
    "name": "a module body and an effect cannot write shared state or act; local state they may change",
@@ -1691,6 +1691,66 @@
       "changed": true,
       "text": "n 0 +",
       "epoch": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "the persistent generation does not move when the guest instance is replaced",
+   "ruling": "11 (host envelope)",
+   "description": "A surface created with surfaceGeneration 7. Its first guest instance is epoch 1; the finish runs the strict program in a new instance (epoch 2); a new source revision is another (epoch 3). Ruling 1 and 11: the persistent surfaceGeneration does not change with a VM switch, and the complete envelope's generation and runtime epoch are independent: 7 in every frame.",
+   "options": {
+    "surfaceGeneration": 7
+   },
+   "steps": [
+    {
+     "do": "feed",
+     "revision": 1,
+     "chunk": 32,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "preview",
+      "epoch": 1,
+      "generation": 7
+     }
+    },
+    {
+     "do": "finish",
+     "revision": 1,
+     "expect": {
+      "status": "ready",
+      "epoch": 2,
+      "generation": 7
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>m {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "epoch": 3,
+      "generation": 7,
+      "text": "m 0 +"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a local-only surface has no generation in its envelope",
+   "ruling": "11 (host envelope)",
+   "description": "No surfaceGeneration was given: the envelope has none. Absent is not generation 0.",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Text>n {n} </Text><Button onClick={() => setN(n + 1)}>+</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "epoch": 1,
+      "generation": null
      }
     }
    ]

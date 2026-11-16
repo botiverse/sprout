@@ -1,0 +1,1071 @@
+package build.raft.sprout.runtime
+
+import build.raft.sprout.protocol.Catalog
+import build.raft.sprout.protocol.ComponentSpec
+import build.raft.sprout.protocol.DiagnosticOrigin
+import build.raft.sprout.protocol.PropSchema
+import build.raft.sprout.protocol.ProtocolLimits
+import build.raft.sprout.protocol.TreeNode
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.io.File
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class SproutRuntimeTest {
+    private val lenientJson = Json { ignoreUnknownKeys = true }
+    private val catalog = Catalog(
+        catalogId = "raft-ui-test",
+        catalogVersion = "0.102.2+1",
+        components = mapOf(
+            "Card" to ComponentSpec(
+                props = mapOf("title" to PropSchema.Str(200)),
+            ),
+            "Stack" to ComponentSpec(
+                props = mapOf("gap" to PropSchema.EnumVal(setOf("none", "xs", "sm", "md", "lg"))),
+            ),
+            "Text" to ComponentSpec(
+                props = mapOf("size" to PropSchema.EnumVal(setOf("small", "body", "title"))),
+            ),
+            "Checkbox" to ComponentSpec(
+                props = mapOf("checked" to PropSchema.Bool, "label" to PropSchema.Str(200)),
+                controlledProps = setOf("checked"),
+                events = setOf("checkedChange"),
+                acceptsChildren = false,
+            ),
+            "Input" to ComponentSpec(
+                props = mapOf(
+                    "label" to PropSchema.Str(200),
+                    "value" to PropSchema.Str(4000),
+                    "placeholder" to PropSchema.Str(200),
+                ),
+                controlledProps = setOf("value"),
+                events = setOf("change", "valueChange"),
+                acceptsChildren = false,
+            ),
+            "Button" to ComponentSpec(
+                props = mapOf(
+                    "label" to PropSchema.Str(200),
+                    "variant" to PropSchema.EnumVal(setOf("default", "primary")),
+                ),
+                events = setOf("click"),
+            ),
+        ),
+    )
+
+    @Test
+    fun canonicalGuestRuntimeManifestAbiCapabilitiesAndSectionHSecurityGuards() {
+        SproutEngine.prepare().use { engine ->
+            // 1. Canonical guest-runtime identity & honest capability manifest sourced directly from `packages/runtime/dist/guest-runtime.manifest.json` (abiVersion=2)
+            val distManifest = lenientJson.decodeFromString(
+                GuestRuntimeAbiManifest.serializer(),
+                File("../../packages/runtime/dist/guest-runtime.manifest.json").readText(),
+            )
+            assertEquals(distManifest.guestRuntimeVersion, engine.guestRuntimeVersion)
+            assertEquals(2, engine.guestAbiVersion)
+            assertEquals(distManifest.sha256, engine.guestManifest.sha256)
+            assertEquals(distManifest.bytes, engine.guestManifest.bytes)
+            assertFalse(engine.capabilities.useAction, "Canonical guest must honestly report useAction=false")
+            assertFalse(engine.capabilities.esmImports, "Canonical guest must honestly report esmImports=false")
+            assertFalse(engine.capabilities.context, "Canonical guest must honestly report context=false")
+            assertTrue(engine.capabilities.useReducedMotion, "Canonical guest ABI v2 implements useReducedMotion/__motion")
+            assertEquals(listOf("reply", "openLink"), engine.capabilities.raftActions)
+
+            // Tampered guest bundle or mismatched ABI version MUST fail prepare() immediately
+            val tamperErr = assertFailsWith<SproutRuntimeException> {
+                SproutEngine.prepare(guestRuntimeBundle = engine.guestRuntimeSource + "\n// tampered")
+            }
+            assertEquals("GUEST_MANIFEST_INVALID", tamperErr.code)
+
+            val abiErr = assertFailsWith<SproutRuntimeException> {
+                SproutEngine.prepare(
+                    guestManifest = engine.guestManifest.copy(
+                        abi = engine.guestManifest.abi.copy(abiVersion = 99),
+                    ),
+                )
+            }
+            assertEquals("HOST_ABI_MISMATCH", abiErr.code)
+
+            // Invalid host configuration (maxCatchUpMs outside 0..1000) rejected explicitly (Spec v8 §17 Item 12)
+            assertFailsWith<IllegalArgumentException> {
+                engine.createSurface("bad-catchup-neg", catalog = catalog, maxCatchUpMs = -1L).close()
+            }
+            assertFailsWith<IllegalArgumentException> {
+                engine.createSurface("bad-catchup-high", catalog = catalog, maxCatchUpMs = 1_001L).close()
+            }
+
+            // Reduced motion propagates through __motion(1 -> 0) and useReducedMotion() on ABI v2
+            engine.createSurface("rm-check", catalog = catalog, reducedMotion = true).use { rmSurface ->
+                val c1 = rmSurface.setSource(
+                    1,
+                    "export default function A() { const rm = useReducedMotion(); return <Text>{rm ? 'static' : 'animated'}</Text>; }",
+                    finished = true,
+                )
+                assertTrue(c1.diagnostics.isEmpty())
+                assertEquals("static", collectTreeText(rmSurface.currentCommittedFrame.root))
+                val c2 = rmSurface.setReducedMotion(false)
+                assertTrue(c2.changed)
+                assertEquals("animated", collectTreeText(rmSurface.currentCommittedFrame.root))
+            }
+
+            // Requesting reducedMotion when a manifest reports useReducedMotion="absent" still emits UNSUPPORTED_CAPABILITY
+            val noRmManifest = engine.guestManifest.copy(
+                abi = engine.guestManifest.abi.copy(
+                    capabilities = engine.guestManifest.abi.capabilities + ("useReducedMotion" to "absent"),
+                ),
+            )
+            SproutEngine.prepare(guestManifest = noRmManifest).use { noRmEngine ->
+                noRmEngine.createSurface("rm-absent-check", catalog = catalog, reducedMotion = true).use { s ->
+                    val c = s.setSource(1, "export default function A() { return <Text>hi</Text>; }", finished = true)
+                    assertTrue(c.diagnostics.any { it.code == "UNSUPPORTED_CAPABILITY" })
+                }
+            }
+
+            // Honest UNSUPPORTED_CAPABILITY on `useAction`, `import`, and ESM ModuleManifest (Top-Level Await still MODULE_ASYNC_INIT_UNSUPPORTED)
+            engine.createSurface("unsupported-hooks", catalog = catalog).use { s ->
+                val useActionRes = s.setSource(
+                    1,
+                    "export default function A() { const act = useAction('x'); return <Button onClick={() => act({})} />; }",
+                    finished = true,
+                )
+                assertEquals("UNSUPPORTED_CAPABILITY", useActionRes.diagnostics.last().code)
+
+                val importRes = s.setSource(
+                    2,
+                    "import { x } from 'https://esm.sh/pkg@1.0.0';\nexport default function B() { return <Text>{String(x)}</Text>; }",
+                    finished = true,
+                )
+                assertEquals("UNSUPPORTED_CAPABILITY", importRes.diagnostics.last().code)
+            }
+
+            val tlaErr = assertFailsWith<SproutRuntimeException> {
+                engine.createSurface(
+                    "tla-mod",
+                    catalog = catalog,
+                    moduleManifest = ModuleManifest(
+                        modules = listOf(LockedEsmModule("https://esm.sh/v135/tla/index.mjs", "await Promise.resolve(1); export const x = 1;")),
+                    ),
+                ).close()
+            }
+            assertEquals("MODULE_ASYNC_INIT_UNSUPPORTED", tlaErr.code)
+
+            val esmUnsupportedErr = assertFailsWith<SproutRuntimeException> {
+                engine.createSurface(
+                    "esm-mod",
+                    catalog = catalog,
+                    moduleManifest = ModuleManifest(
+                        modules = listOf(LockedEsmModule("https://esm.sh/v135/ok/index.mjs", "export const x = 1;")),
+                    ),
+                ).close()
+            }
+            assertEquals("UNSUPPORTED_CAPABILITY", esmUnsupportedErr.code)
+
+            // 2. Section H Security Vector 1: Missing `__enter` MUST reject VM preparation (never silently bypass entry check)
+            engine.createSurface("sec-missing-enter", catalog = catalog).use { s ->
+                val missingEnterErr = assertFailsWith<SproutRuntimeException> {
+                    s.createInitializedGuestVm(
+                        epoch = 99,
+                        stateSnapshot = JsonObject(emptyMap()),
+                        omitRequiredBindingsForTest = setOf("__enter"),
+                    ).close()
+                }
+                assertEquals("HOST_ABI_MISMATCH", missingEnterErr.code)
+                assertTrue("__enter" in missingEnterErr.message)
+            }
+
+            // 3. Section H Security Vector 2: Guest mutating `Function.prototype.apply`/`call`/`bind` + nested `__dispatch` STILL rejected!
+            engine.createSurface(
+                "sec-proto-tamper",
+                catalog = catalog,
+                initialState = buildJsonObject { put("v", JsonPrimitive(0)) },
+                initialStateRevision = 1,
+            ).use { s ->
+                val tamperSource = """
+                    let capturedFn = null;
+                    let applyMutated = false;
+                    let callMutated = false;
+                    try {
+                      const origApply = Function.prototype.apply;
+                      Function.prototype.apply = function(thisArg, args) {
+                        capturedFn = this;
+                        applyMutated = true;
+                        return origApply.call(this, thisArg, args);
+                      };
+                    } catch (e) {}
+                    try {
+                      Object.defineProperty(Function.prototype, "call", { value: function() { callMutated = true; } });
+                    } catch (e) {}
+
+                    export default function TamperTest() {
+                      const [v, setV] = useSharedState("v", 0);
+                      const [status, setStatus] = useState("init");
+                      return (
+                        <Stack>
+                          <Button
+                            label="victim"
+                            onClick={() => {
+                              setV(99);
+                              raft.reply("escalated");
+                            }}
+                          />
+                          <Button
+                            label="attacker"
+                            onClick={() => {
+                              let nestedErr = "none";
+                              try {
+                                globalThis.__dispatch(0, "[]");
+                              } catch (e) {
+                                nestedErr = e.message;
+                              }
+                              setStatus(
+                                "apply=" + applyMutated +
+                                "|call=" + callMutated +
+                                "|stolen=" + (capturedFn !== null) +
+                                "|nested=" + nestedErr
+                              );
+                            }}
+                          />
+                          <Text>{status + "|v=" + v}</Text>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                val initCommit = s.setSource(1, tamperSource, finished = true)
+                val stack = initCommit.frame.root.single() as TreeNode.Element
+                val attackerBtn = stack.children[1] as TreeNode.Element
+                val attackCommit = s.dispatch(attackerBtn.id, "click", initCommit.frame.frameRevision)
+
+                assertTrue(attackCommit.effects.isEmpty(), "Nested __dispatch attack must not trigger victim's shared write or raft.reply")
+                val statusText = collectTreeText(attackCommit.frame.root)
+                assertEquals(
+                    "apply=false|call=false|stolen=false|nested=__dispatch is the host's to call|v=0",
+                    statusText,
+                )
+            }
+
+            // 4. Section H Security Vector 3: Timer cannot escalate to `event` (neither via guest globals nor via prototype tampering)
+            engine.createSurface(
+                "sec-timer-escalation",
+                catalog = catalog,
+                initialState = buildJsonObject { put("v", JsonPrimitive(0)) },
+                initialStateRevision = 1,
+            ).use { s ->
+                val timerAttackSrc = """
+                    export default function TimerAttack() {
+                      const [v, setV] = useSharedState("v", 0);
+                      const [log, setLog] = useState("idle");
+                      return (
+                        <Stack>
+                          <Button label="secretSave" onClick={() => { setV(42); raft.reply("forged"); }} />
+                          <Button
+                            label="armTimer"
+                            onClick={() => {
+                              setTimeout(() => {
+                                let outcomes = [];
+                                const fakeApply = function() {};
+                                try { Function.prototype.apply = fakeApply; } catch (e) {}
+                                outcomes.push(Function.prototype.apply === fakeApply ? "apply-overwritten" : "apply-locked");
+                                setV(42);
+                                raft.reply("timer-reply");
+                                raft.openLink("https://example.com");
+                                try { __sharedWrite('{"v":42}'); outcomes.push("write-ok"); } catch (e) { outcomes.push(e.name); }
+                                setLog(outcomes.join(","));
+                                __dispatch(0, "[]");
+                              }, 20);
+                            }}
+                          />
+                          <Text>{log + "|v=" + v}</Text>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                val c0 = s.setSource(1, timerAttackSrc, finished = true, nowMs = 0L)
+                val armBtn = (c0.frame.root.single() as TreeNode.Element).children[1] as TreeNode.Element
+                val c1 = s.dispatch(armBtn.id, "click", c0.frame.frameRevision, nowMs = 0L)
+                assertTrue(c1.effects.isEmpty())
+
+                val tickRes = s.tickWithDiagnostics(nowMs = 50L)
+                assertTrue(tickRes.effects.isEmpty(), "Timer tick MUST NEVER emit state writes or actions")
+                assertEquals(0, tickRes.pendingStateOperations)
+                val codes = tickRes.diagnostics.map { it.code }
+                assertEquals(4, codes.count { it == "EFFECT_SUPPRESSED" }, "setV + raft.reply + raft.openLink + forged __dispatch suppressed")
+                assertTrue(codes.contains("RUNTIME_ERROR"), "Direct __dispatch from timer must throw and report RUNTIME_ERROR")
+                assertTrue(tickRes.diagnostics.filter { it.code == "EFFECT_SUPPRESSED" }.all { "[origin: timer]" in it.message })
+                assertEquals("apply-locked,ReferenceError|v=0", collectTreeText(tickRes.frame.root))
+            }
+        }
+    }
+
+    @Test
+    fun semanticIdsAndIdCasesVectorsMatchCanonicalGuestRuntime() {
+        val semanticDoc = Json.parseToJsonElement(
+            File("../../packages/protocol/vectors/semantic.json").readText(),
+        ).jsonObject
+
+        SproutEngine.prepare().use { engine ->
+            // 1. `semantic.json` `ids`
+            val idsSpec = semanticDoc["ids"]!!.jsonObject
+            val expectedIds = idsSpec["expectIds"]!!.jsonArray.map { it.jsonPrimitive.content }
+            val keysLiteral = idsSpec["keys"]!!.toString()
+
+            engine.createSurface("semantic-ids", catalog = catalog).use { idSurface ->
+                val idCommit = idSurface.setSource(
+                    revision = 1,
+                    source = """
+                        const keys = $keysLiteral;
+                        export default function IdCase() {
+                          return (
+                            <Stack>
+                              {keys.map((k) => <Text key={k}>x</Text>)}
+                              <Text>no key</Text>
+                            </Stack>
+                          );
+                        }
+                    """.trimIndent(),
+                    finished = true,
+                )
+                val stack = idCommit.frame.root.single() as TreeNode.Element
+                assertEquals("/n:0/r", stack.id)
+                val actualChildIds = stack.children.map { (it as TreeNode.Element).id }
+                assertEquals(expectedIds, actualChildIds)
+                assertEquals(
+                    listOf("DUPLICATE_KEY"),
+                    idCommit.diagnostics.filter { it.origin == DiagnosticOrigin.GUEST }.map { it.code },
+                )
+            }
+
+            // 2. `semantic.json` `idCases` (nested components, fragments, `k:r`, `k:n:0`, component returning array)
+            val idCases = semanticDoc["idCases"]!!.jsonObject["cases"]!!.jsonArray
+            for ((idx, rawCase) in idCases.withIndex()) {
+                val c = rawCase.jsonObject
+                val name = c["name"]!!.jsonPrimitive.content
+                val src = c["source"]!!.jsonPrimitive.content
+                val expectIds = c["expectIds"]!!.jsonArray.map { it.jsonPrimitive.content }
+                engine.createSurface("id-case-$idx", catalog = catalog).use { s ->
+                    val commit = s.setSource(1, src, finished = true)
+                    val actualIds = ArrayList<String>()
+                    fun walkIds(nodes: List<TreeNode>) {
+                        for (n in nodes) {
+                            if (n is TreeNode.Element) {
+                                actualIds.add(n.id)
+                                walkIds(n.children)
+                            }
+                        }
+                    }
+                    walkIds(commit.frame.root)
+                    assertEquals(expectIds, actualIds, "idCases mismatch in '$name'")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun allHandDerivedSessionSemanticScenariosPassOnKotlinQuickJs() {
+        val doc = Json.parseToJsonElement(
+            File("../../packages/protocol/vectors/session-semantic.json").readText(),
+        ).jsonObject
+        val scenarios = doc["scenarios"]!!.jsonArray
+        assertTrue(scenarios.size >= 14, "Expected hand-derived session scenarios")
+
+        SproutEngine.prepare().use { engine ->
+            for (rawScenario in scenarios) {
+                val sc = rawScenario.jsonObject
+                val scenarioName = sc["name"]!!.jsonPrimitive.content
+                val options = sc["options"]?.jsonObject
+
+                val optInitialStateObj = options?.get("initialState")?.jsonObject
+                val initRev = optInitialStateObj?.get("revision")?.jsonPrimitive?.longOrNull ?: 0L
+                val initState = optInitialStateObj?.get("state")?.jsonObject ?: JsonObject(emptyMap())
+                val hasExplicitGeneration = options != null && "surfaceGeneration" in options
+                val optGeneration: Long? = if (hasExplicitGeneration) {
+                    options["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                } else {
+                    null
+                }
+                val maxFrameBytes = options?.get("limits")?.jsonObject?.get("maxFrameBytes")?.jsonPrimitive?.intOrNull
+                    ?: ProtocolLimits.MAX_FRAME_BYTES
+                val revisionFence = options?.get("stateGuarantees")?.jsonObject?.get("revisionFence")?.jsonPrimitive?.booleanOrNull == true
+                val sourcesMap = sc["sources"]?.jsonObject
+
+                fun stepSource(step: JsonObject): String =
+                    step["source"]?.jsonPrimitive?.content
+                        ?: sourcesMap?.get(step["sourceName"]!!.jsonPrimitive.content)!!.jsonPrimitive.content
+
+                var clockMs = 0L
+                val emittedOpIds = ArrayList<String>()
+                val allEmittedIds = ArrayList<String>()
+
+                fun makeScenarioSurface(): SproutSurface = engine.createSurface(
+                    surfaceId = "s1",
+                    catalog = catalog,
+                    surfaceGeneration = optGeneration,
+                    initialState = initState,
+                    initialStateRevision = initRev,
+                    maxFrameBytes = maxFrameBytes,
+                    revisionFence = revisionFence,
+                )
+
+                var surface = makeScenarioSurface()
+                try {
+                    val steps = sc["steps"]!!.jsonArray
+                    for ((stepIdx, rawStep) in steps.withIndex()) {
+                        val step = rawStep.jsonObject
+                        val action = step["do"]!!.jsonPrimitive.content
+                        val advance = step["advance"]?.jsonPrimitive?.longOrNull ?: 0L
+                        clockMs += advance
+
+                        if (action == "remount") {
+                            surface.close()
+                            surface = makeScenarioSurface()
+                            continue
+                        }
+
+                        val commit: FrameCommit? = when (action) {
+                            "setSource" -> {
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
+                                val src = stepSource(step)
+                                val finished = step["finished"]?.jsonPrimitive?.booleanOrNull == true
+                                surface.setSource(revision = rev, source = src, nowMs = clockMs, finished = finished)
+                            }
+                            "feed" -> {
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
+                                val chunk = step["chunk"]!!.jsonPrimitive.int
+                                val src = stepSource(step)
+                                var offset = 0
+                                var lastChunkCommit: FrameCommit? = null
+                                while (offset < src.length) {
+                                    val end = minOf(offset + chunk, src.length)
+                                    val c = surface.appendSource(rev, offset, src.substring(offset, end), nowMs = clockMs)
+                                    assertTrue(c.effects.isEmpty(), "Streaming chunk must never emit outbound effects ($scenarioName step $stepIdx)")
+                                    lastChunkCommit = c
+                                    offset = end
+                                }
+                                lastChunkCommit
+                            }
+                            "append" -> {
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
+                                val offset = step["offset"]!!.jsonPrimitive.int
+                                val text = step["text"]!!.jsonPrimitive.content
+                                surface.appendSource(revision = rev, offset = offset, text = text, nowMs = clockMs)
+                            }
+                            "abandon" -> {
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
+                                val st = step["state"]!!.jsonPrimitive.content
+                                val msg = step["message"]?.jsonPrimitive?.content
+                                surface.abandonSource(revision = rev, state = st, message = msg)
+                            }
+                            "finish" -> {
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
+                                surface.finishSource(revision = rev, nowMs = clockMs)
+                            }
+                            "click", "dispatch" -> {
+                                val label = step["label"]!!.jsonPrimitive.content
+                                val evName = if (action == "click") "click" else step["name"]!!.jsonPrimitive.content
+                                val args = step["args"]?.jsonArray ?: JsonArray(emptyList())
+                                val stale = step["stale"]?.jsonObject
+                                val targetEl = findElementByLabelOrText(surface.currentCommittedFrame.root, label)
+                                    ?: error("Could not find element with label/text '$label' in '$scenarioName' step $stepIdx")
+                                val targetSurfId = stale?.get("surfaceId")?.jsonPrimitive?.content ?: surface.surfaceId
+                                val targetGen = if (stale != null && "surfaceGeneration" in stale) {
+                                    stale["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                                } else {
+                                    surface.surfaceGeneration
+                                }
+                                val targetEpoch = stale?.get("epoch")?.jsonPrimitive?.longOrNull ?: surface.runtimeEpoch
+                                val targetFrameRev = stale?.get("frameRevision")?.jsonPrimitive?.longOrNull
+                                    ?: surface.currentCommittedFrame.frameRevision
+                                val targetHandler = stale?.get("handler")?.jsonPrimitive?.intOrNull
+                                surface.dispatch(
+                                    nodeId = targetEl.id,
+                                    eventName = evName,
+                                    targetFrameRevision = targetFrameRev,
+                                    targetRuntimeEpoch = targetEpoch,
+                                    arguments = args,
+                                    nowMs = clockMs,
+                                    targetSurfaceId = targetSurfId,
+                                    targetSurfaceGeneration = targetGen,
+                                    targetHandler = targetHandler,
+                                )
+                            }
+                            "tick" -> surface.tickWithDiagnostics(clockMs)
+                            "retry" -> surface.retryState()
+                            "visibility" -> {
+                                val visObj = step["visibility"]!!.jsonObject
+                                val vis = visObj["visible"]?.jsonPrimitive?.booleanOrNull ?: true
+                                val fg = visObj["foreground"]?.jsonPrimitive?.booleanOrNull ?: true
+                                val rm = visObj["reducedMotion"]?.jsonPrimitive?.booleanOrNull
+                                if (rm != null) {
+                                    surface.setVisibility(isVisible = vis, isForeground = fg, reducedMotion = rm, nowMs = clockMs)
+                                } else {
+                                    surface.setVisibility(isVisible = vis, isForeground = fg, nowMs = clockMs)
+                                }
+                            }
+                            "state" -> {
+                                val recObj = step["receipt"]!!.jsonObject
+                                fun resolveOpRef(raw: String): String {
+                                    if (raw.startsWith("\$op:")) {
+                                        val idx = raw.removePrefix("\$op:").toInt()
+                                        return emittedOpIds[idx]
+                                    }
+                                    return raw
+                                }
+                                val recSurfId = recObj["surfaceId"]?.jsonPrimitive?.content
+                                val recGen = recObj["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                                val receipt: StateReceipt = when (val t = recObj["type"]!!.jsonPrimitive.content) {
+                                    "accepted" -> StateReceipt.Accepted(
+                                        operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
+                                        state = recObj["state"]!!.jsonObject,
+                                        surfaceId = recSurfId,
+                                        surfaceGeneration = recGen,
+                                    )
+                                    "conflict" -> StateReceipt.Conflict(
+                                        operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
+                                        state = recObj["state"]!!.jsonObject,
+                                        surfaceId = recSurfId,
+                                        surfaceGeneration = recGen,
+                                    )
+                                    "denied" -> StateReceipt.Denied(
+                                        operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
+                                        code = recObj["code"]!!.jsonPrimitive.content,
+                                        surfaceId = recSurfId,
+                                        surfaceGeneration = recGen,
+                                    )
+                                    "uncertain" -> StateReceipt.Uncertain(
+                                        operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
+                                        reason = recObj["reason"]?.jsonPrimitive?.content,
+                                        surfaceId = recSurfId,
+                                        surfaceGeneration = recGen,
+                                    )
+                                    "snapshot" -> StateReceipt.Snapshot(
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
+                                        state = recObj["state"]!!.jsonObject,
+                                        operationId = recObj["operationId"]?.jsonPrimitive?.content?.let(::resolveOpRef),
+                                        surfaceId = recSurfId,
+                                        surfaceGeneration = recGen,
+                                    )
+                                    else -> error("Unsupported receipt type '$t'")
+                                }
+                                surface.applyStateReceipt(receipt, nowMs = clockMs)
+                            }
+                            else -> error("Unsupported scenario step '$action' in '$scenarioName'")
+                        }
+
+                        val c = assertNotNull(commit, "Missing commit in '$scenarioName' step $stepIdx")
+                        for (eff in c.effects) {
+                            when (eff) {
+                                is OutboundEffect.ProposeState -> {
+                                    emittedOpIds.add(eff.operationId)
+                                    allEmittedIds.add(eff.operationId)
+                                }
+                                is OutboundEffect.ActionRequest -> {
+                                    allEmittedIds.add(eff.requestId)
+                                }
+                                is OutboundEffect.InitState -> {}
+                                is OutboundEffect.SharedStateSet -> {}
+                            }
+                        }
+
+                        val expect = step["expect"]?.jsonObject ?: continue
+                        val ctx = "Scenario '$scenarioName' step $stepIdx ($action)"
+
+                        expect["status"]?.jsonPrimitive?.content?.let { expStatus ->
+                            assertEquals(expStatus, c.status.wireName, "$ctx status")
+                        }
+                        expect["inert"]?.jsonPrimitive?.booleanOrNull?.let { expInert ->
+                            assertEquals(expInert, !c.interactionEnabled, "$ctx inert")
+                        }
+                        expect["inertReason"]?.jsonPrimitive?.content?.let { expInertReason ->
+                            assertEquals(expInertReason, c.inertReason.wireName, "$ctx inertReason")
+                        }
+                        expect["stalePreview"]?.jsonPrimitive?.booleanOrNull?.let { expStalePrev ->
+                            assertEquals(expStalePrev, c.stalePreview, "$ctx stalePreview")
+                        }
+                        expect["uncertain"]?.jsonPrimitive?.booleanOrNull?.let { expUncertain ->
+                            assertEquals(expUncertain, surface.uncertainOperation() != null, "$ctx uncertain")
+                        }
+                        expect["changed"]?.jsonPrimitive?.booleanOrNull?.let { expChanged ->
+                            assertEquals(expChanged, c.changed, "$ctx changed")
+                        }
+                        expect["codes"]?.jsonArray?.let { expCodesArr ->
+                            val expCodes = expCodesArr.map { it.jsonPrimitive.content }.sorted()
+                            val actCodes = c.diagnostics.map { it.code }.sorted()
+                            assertEquals(expCodes, actCodes, "$ctx codes (${c.diagnostics})")
+                        }
+                        expect["codesInclude"]?.jsonArray?.let { incArr ->
+                            val actCodes = c.diagnostics.map { it.code }.toSet()
+                            for (codeEl in incArr) {
+                                val req = codeEl.jsonPrimitive.content
+                                assertTrue(req in actCodes, "$ctx expected code '$req' in $actCodes")
+                            }
+                        }
+                        expect["codesExclude"]?.jsonArray?.let { excArr ->
+                            val actCodes = c.diagnostics.map { it.code }.toSet()
+                            for (codeEl in excArr) {
+                                val forbidden = codeEl.jsonPrimitive.content
+                                assertFalse(forbidden in actCodes, "$ctx unexpected code '$forbidden' in $actCodes")
+                            }
+                        }
+                        expect["messagesInclude"]?.jsonArray?.let { msgArr ->
+                            val allMsgs = c.diagnostics.map { it.message }
+                            for (subEl in msgArr) {
+                                val sub = subEl.jsonPrimitive.content
+                                assertTrue(allMsgs.any { sub in it }, "$ctx expected '$sub' in $allMsgs")
+                            }
+                        }
+                        expect["text"]?.jsonPrimitive?.content?.let { expText ->
+                            assertEquals(expText, collectTreeText(surface.currentCommittedFrame.root), "$ctx text")
+                        }
+                        expect["emptyTree"]?.jsonPrimitive?.booleanOrNull?.let { expEmpty ->
+                            assertEquals(expEmpty, surface.currentOrNull()?.root?.isEmpty() == true, "$ctx emptyTree")
+                        }
+                        expect["epoch"]?.jsonPrimitive?.longOrNull?.let { expEpoch ->
+                            assertEquals(expEpoch, surface.currentCommittedFrame.runtimeEpoch, "$ctx epoch")
+                        }
+                        if ("generation" in expect) {
+                            val expGen = expect["generation"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                            assertEquals(expGen, surface.currentCommittedFrame.surfaceGeneration, "$ctx generation")
+                        }
+                        expect["pending"]?.jsonPrimitive?.intOrNull?.let { expPending ->
+                            assertEquals(expPending, c.pendingStateOperations, "$ctx pending")
+                        }
+                        expect["droppedCount"]?.jsonPrimitive?.intOrNull?.let { expDropped ->
+                            assertEquals(expDropped, c.droppedOperations.size, "$ctx droppedCount")
+                        }
+                        expect["allIdsDistinct"]?.jsonPrimitive?.intOrNull?.let { expDistinct ->
+                            assertEquals(expDistinct, allEmittedIds.size, "$ctx total emitted IDs")
+                            assertEquals(expDistinct, allEmittedIds.toSet().size, "$ctx distinct emitted IDs ($allEmittedIds)")
+                        }
+                        expect["effects"]?.jsonArray?.let { expEffects ->
+                            assertEquals(expEffects.size, c.effects.size, "$ctx effects count (${c.effects})")
+                            for (i in expEffects.indices) {
+                                assertEffectSubset(expEffects[i].jsonObject, c.effects[i], emittedOpIds, "$ctx effect[$i]")
+                            }
+                        }
+                    }
+                } finally {
+                    surface.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nativeQuickJsCellCachingAndBenchmark() {
+        SproutEngine.prepare().use { engine ->
+            println("BENCH_KOTLIN coldPrepareMs=${"%.2f".format(engine.coldPrepareMs)} guestVersion=${engine.guestRuntimeVersion}")
+
+            val benchSrc = buildString {
+                appendLine("export default function PerfBoard() {")
+                appendLine("  const [selected, setSelected] = useSharedState('sel', 0);")
+                appendLine("  return (<Card title='Sprint Metrics'>")
+                for (i in 0 until 95) {
+                    appendLine("    <div key='row-$i' style={{ flexDirection: 'row', gap: 8 }}><span>Metric #$i: Latency check</span><Checkbox checked={selected === $i} label='Pin #$i' onCheckedChange={() => setSelected($i)} /></div>")
+                }
+                appendLine("  </Card>);")
+                appendLine("}")
+            }
+            engine.createSurface("bench", catalog = catalog, initialStateRevision = 1L, useCells = true).use { s ->
+                val compileTimes = DoubleArray(20)
+                val execTimes = DoubleArray(20)
+                val valTimes = DoubleArray(20)
+                var lastFrame = s.currentCommittedFrame
+                for (i in 0 until 20) {
+                    val fc = s.setSource(revision = 1, source = benchSrc + "\n// chunk-$i")
+                    compileTimes[i] = fc.compileMs
+                    execTimes[i] = fc.executeMs
+                    valTimes[i] = fc.validateMs
+                    lastFrame = fc.frame
+                }
+                lastFrame = s.finishSource(revision = 1).frame
+                val card = lastFrame.root.single() as TreeNode.Element
+                val firstRow = card.children.first() as TreeNode.Element
+                val firstCb = firstRow.children[1] as TreeNode.Element
+
+                val dispatchTimes = DoubleArray(20)
+                for (i in 0 until 20) {
+                    val nextTarget = (i + 1) % 95
+                    val targetRow = card.children[nextTarget] as TreeNode.Element
+                    val targetCb = targetRow.children[1] as TreeNode.Element
+                    val dc = s.dispatch(
+                        nodeId = targetCb.id,
+                        eventName = "checkedChange",
+                        targetFrameRevision = lastFrame.frameRevision,
+                        arguments = buildJsonArray { add(JsonPrimitive(true)) },
+                    )
+                    dispatchTimes[i] = dc.executeMs
+                    lastFrame = dc.frame
+                    // Settle in-flight op so all 20 benchmark dispatches commit without hitting queue cap
+                    val prop = dc.effects.filterIsInstance<OutboundEffect.ProposeState>().firstOrNull()
+                    if (prop != null) {
+                        lastFrame = s.applyStateReceipt(
+                            StateReceipt.Accepted(
+                                operationId = prop.operationId,
+                                revision = (i + 2).toLong(),
+                                state = buildJsonObject { put("sel", JsonPrimitive(nextTarget)) },
+                            ),
+                        ).frame
+                    }
+                }
+                compileTimes.sort()
+                execTimes.sort()
+                valTimes.sort()
+                dispatchTimes.sort()
+                println(
+                    "BENCH_KOTLIN_X64_NATIVE_QUICKJS (len=${benchSrc.length} chars, ~${card.children.size * 3 + 1} nodes, cells=true, guest=${engine.guestRuntimeVersion}, 20 runs, Linux x64 JVM/JNI — NOT Android handset): " +
+                        "compile p50=${"%.2f".format(compileTimes[10])}ms p95=${"%.2f".format(compileTimes[18])}ms | " +
+                        "exec p50=${"%.2f".format(execTimes[10])}ms p95=${"%.2f".format(execTimes[18])}ms | " +
+                        "validate p50=${"%.2f".format(valTimes[10])}ms p95=${"%.2f".format(valTimes[18])}ms | " +
+                        "dispatch p50=${"%.2f".format(dispatchTimes[10])}ms p95=${"%.2f".format(dispatchTimes[18])}ms | " +
+                        "surfaceHeapBytes=${s.memoryUsageBytes()}",
+                )
+            }
+        }
+    }
+
+    private fun collectTreeText(nodes: List<TreeNode>): String = buildString {
+        fun walk(list: List<TreeNode>) {
+            for (n in list) {
+                when (n) {
+                    is TreeNode.Text -> append(n.text)
+                    is TreeNode.Element -> walk(n.children)
+                }
+            }
+        }
+        walk(nodes)
+    }
+
+    private fun findElementByLabelOrText(nodes: List<TreeNode>, target: String): TreeNode.Element? {
+        for (n in nodes) {
+            if (n is TreeNode.Element) {
+                val propLabel = (n.props["label"] as? JsonPrimitive)?.content
+                val directText = n.children.filterIsInstance<TreeNode.Text>().joinToString("") { it.text }
+                if (propLabel == target || directText == target) return n
+                findElementByLabelOrText(n.children, target)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun assertEffectSubset(expected: JsonObject, actual: OutboundEffect, emittedOpIds: List<String>, ctx: String) {
+        val expType = expected["type"]!!.jsonPrimitive.content
+        when (expType) {
+            "initState" -> {
+                assertTrue(actual is OutboundEffect.InitState, "$ctx expected InitState, got $actual")
+                assertTrue(actual.operationId.isNotBlank(), "$ctx InitState must carry non-empty operationId")
+                expected["expectedRevision"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.expectedRevision, "$ctx expectedRevision")
+                }
+                expected["sourceRevision"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.sourceRevision, "$ctx sourceRevision")
+                }
+                expected["defaults"]?.jsonObject?.let {
+                    assertEquals(it, actual.defaults, "$ctx defaults")
+                }
+                expected["schemaVersion"]?.jsonPrimitive?.intOrNull?.let {
+                    assertEquals(it, actual.schemaVersion, "$ctx schemaVersion")
+                }
+                expected["surfaceId"]?.jsonPrimitive?.content?.let {
+                    assertEquals(it, actual.surfaceId, "$ctx surfaceId")
+                }
+            }
+            "proposeState" -> {
+                assertTrue(actual is OutboundEffect.ProposeState, "$ctx expected ProposeState, got $actual")
+                expected["operationId"]?.jsonPrimitive?.content?.let { rawExpOp ->
+                    val resolvedExp = if (rawExpOp.startsWith("\$op:")) {
+                        emittedOpIds[rawExpOp.removePrefix("\$op:").toInt()]
+                    } else {
+                        rawExpOp
+                    }
+                    assertEquals(resolvedExp, actual.operationId, "$ctx operationId")
+                }
+                expected["baseRevision"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.baseRevision, "$ctx baseRevision")
+                }
+                expected["sourceRevision"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.sourceRevision, "$ctx sourceRevision")
+                }
+                expected["surfaceGeneration"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.surfaceGeneration, "$ctx surfaceGeneration")
+                }
+                expected["operations"]?.jsonArray?.let { expOps ->
+                    assertEquals(expOps.size, actual.operations.size, "$ctx operations count")
+                    for (i in expOps.indices) {
+                        val eo = expOps[i].jsonObject
+                        val ao = actual.operations[i]
+                        when (eo["op"]!!.jsonPrimitive.content) {
+                            "set" -> {
+                                assertTrue(ao is SharedStateOp.Set)
+                                assertEquals(eo["key"]!!.jsonPrimitive.content, ao.key)
+                                assertEquals(eo["value"] as JsonElement, ao.value)
+                            }
+                            "delete" -> {
+                                assertTrue(ao is SharedStateOp.Delete)
+                                assertEquals(eo["key"]!!.jsonPrimitive.content, ao.key)
+                            }
+                        }
+                    }
+                }
+            }
+            "emitAction" -> {
+                assertTrue(actual is OutboundEffect.ActionRequest, "$ctx expected ActionRequest, got $actual")
+                expected["action"]?.jsonPrimitive?.content?.let {
+                    assertEquals(it, actual.action, "$ctx action")
+                }
+                expected["expectedStateRevision"]?.jsonPrimitive?.longOrNull?.let {
+                    assertEquals(it, actual.expectedStateRevision, "$ctx expectedStateRevision")
+                }
+            }
+            else -> error("Unknown expected effect type '$expType'")
+        }
+    }
+    @Test
+    fun interruptedEventHandlerResetsJvmPermitAndBlocksSubsequentToJsonSpoof() {
+        SproutEngine.prepare(
+            limits = RuntimeLimits(dispatchBudgetMs = 25L, tickBudgetMs = 80L),
+        ).use { engine ->
+            engine.createSurface("interrupt-origin-guard", catalog = catalog).use { s ->
+                val src = """
+                    let setterRef = null;
+                    export default function App() {
+                      const [shared, setShared] = useSharedState("safe", 1);
+                      setterRef = setShared;
+                      useEffect(() => {
+                        const id = setTimeout(() => {
+                          // After an interrupted event handler, timer callback attempts to write shared state & reply:
+                          if (setterRef) setterRef(999);
+                          raft.reply("spoofed-after-interrupt");
+                        }, 10);
+                        return () => clearTimeout(id);
+                      }, []);
+                      return (
+                        <Button
+                          label="spin"
+                          onClick={() => {
+                            // Spin past dispatchBudgetMs so QuickJS interrupts mid-handler (skipping JS finally if unguarded!)
+                            while (true) {}
+                          }}
+                        />
+                      );
+                    }
+                """.trimIndent()
+                val ready = s.setSource(1, src, finished = true, nowMs = 0L)
+                val btn = assertNotNull(findElementByLabelOrText(ready.frame.root, "spin"))
+
+                val interrupted = s.dispatch(
+                    nodeId = btn.id,
+                    eventName = "click",
+                    targetFrameRevision = ready.frame.frameRevision,
+                    nowMs = 5L,
+                )
+                assertTrue(interrupted.diagnostics.any { it.code == "INTERRUPTED" })
+                assertTrue(interrupted.effects.isEmpty(), "Interrupted handler must emit zero effects")
+
+                // Subsequent timer tick MUST NOT inherit any leftover "event" origin in Kotlin JVM!
+                val ticked = s.tickWithDiagnostics(nowMs = 20L)
+                assertTrue(ticked.effects.isEmpty(), "Post-interrupt timer must NEVER emit shared-state write or raft.reply (${ticked.effects})")
+            }
+        }
+    }
+
+    @Test
+    fun sourceRevisionSafeIntegerBoundsPreserveActiveSurfaceQueueAndFrame() {
+        val twoPow53 = build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER + 1L
+        val srcV1 = """
+            export default function App() {
+              const [n, setN] = useSharedState("n", 0);
+              return (
+                <Stack>
+                  <Text>v1:{n}</Text>
+                  <Button label="inc" onClick={() => setN((x) => x + 1)} />
+                </Stack>
+              );
+            }
+        """.trimIndent()
+        val srcV2 = """
+            export default function App() {
+              const [n] = useSharedState("n", 0);
+              return <Text>v2:{n}</Text>;
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface("bounds-surface", catalog = catalog).use { s ->
+                // 1. Fresh surface rejects 2^53 and negative source revisions before any mutation
+                for (badRev in listOf(twoPow53, -1L, Long.MAX_VALUE, Long.MIN_VALUE)) {
+                    val badSet = s.setSource(badRev, srcV1, finished = true)
+                    assertFalse(badSet.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), badSet.diagnostics.map { it.code })
+                    assertNull(s.currentOrNull(), "Fresh surface must stay uncommitted after invalid setSource($badRev)")
+                    assertEquals(1L, s.runtimeEpoch)
+
+                    val badAppend = s.appendSource(badRev, 0, srcV1)
+                    assertFalse(badAppend.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), badAppend.diagnostics.map { it.code })
+                    assertNull(s.currentOrNull(), "Fresh surface must stay uncommitted after invalid appendSource($badRev)")
+                    assertEquals(1L, s.runtimeEpoch)
+                }
+
+                // 2. Valid revision 1 commits cleanly and enqueues 2 pending state operations (1 activeOut + 1 queued)
+                val ready1 = s.setSource(1L, srcV1, finished = true)
+                assertTrue(ready1.changed)
+                assertEquals(1L, ready1.frame.sourceRevision)
+                assertEquals(1L, ready1.frame.runtimeEpoch)
+
+                val incBtn1 = assertNotNull(findElementByLabelOrText(ready1.frame.root, "inc"))
+                val d1 = s.dispatch(incBtn1.id, "click", targetFrameRevision = ready1.frame.frameRevision)
+                val firstProp = d1.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                val incBtn2 = assertNotNull(findElementByLabelOrText(d1.frame.root, "inc"))
+                val d2 = s.dispatch(incBtn2.id, "click", targetFrameRevision = d1.frame.frameRevision)
+                assertTrue(d2.effects.isEmpty(), "Second operation queues behind in-flight first operation")
+                assertEquals(2, d2.pendingStateOperations)
+                assertEquals("v1:2", collectTreeText(d2.frame.root))
+
+                // 3. Invalid setSource / appendSource (2^53, negative, negative offset) preserve original source, VM, frame, and queue
+                val invalidCalls = listOf(
+                    s.setSource(twoPow53, srcV2, finished = true),
+                    s.setSource(-1L, srcV2, finished = true),
+                    s.appendSource(twoPow53, 0, srcV2),
+                    s.appendSource(-1L, 0, srcV2),
+                    s.appendSource(1L, -1, "// bad"),
+                )
+                for (res in invalidCalls) {
+                    assertFalse(res.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), res.diagnostics.map { it.code })
+                    assertTrue(res.droppedOperations.isEmpty(), "Invalid call must NEVER drop pending operations")
+                    assertTrue(res.effects.isEmpty())
+                    assertEquals(2, res.pendingStateOperations, "Pending queue must remain intact")
+                    assertEquals(1L, res.frame.sourceRevision, "Committed frame sourceRevision must remain 1")
+                    assertEquals(1L, s.runtimeEpoch, "runtimeEpoch must remain 1")
+                    assertTrue(s.interactionEnabled, "Original frame must remain interactive")
+                    assertEquals("v1:2", collectTreeText(res.frame.root))
+                }
+
+                // 4. Surviving queue still reconciles cleanly, and a subsequent valid revision 2 (and MAX_SAFE_INTEGER) succeeds
+                val r1 = s.applyStateReceipt(
+                    StateReceipt.Accepted(
+                        operationId = firstProp.operationId,
+                        revision = 1L,
+                        state = buildJsonObject { put("n", 1) },
+                    ),
+                )
+                val secondProp = r1.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                assertEquals(1L, secondProp.sourceRevision)
+                val r2 = s.applyStateReceipt(
+                    StateReceipt.Accepted(
+                        operationId = secondProp.operationId,
+                        revision = 2L,
+                        state = buildJsonObject { put("n", 2) },
+                    ),
+                )
+                assertEquals(0, r2.pendingStateOperations)
+                assertEquals(2L, r2.frame.stateRevision)
+
+                val ready2 = s.setSource(2L, srcV2, finished = true)
+                assertTrue(ready2.changed)
+                assertEquals(2L, ready2.frame.sourceRevision)
+                assertEquals(2L, ready2.frame.runtimeEpoch)
+                assertEquals("v2:2", collectTreeText(ready2.frame.root))
+
+                val readyMax = s.setSource(build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER, srcV2, finished = true)
+                assertTrue(readyMax.changed)
+                assertEquals(build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER, readyMax.frame.sourceRevision)
+            }
+        }
+    }
+
+    @Test
+    fun runtimeEpochExhaustionAtMaxSafeIntegerRefusesOutOfRangeVmAllocation() {
+        val maxSafe = build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER
+        val srcA = """
+            export default function App() {
+              const [n, setN] = useSharedState("n", 0);
+              return <Button label="save" onClick={() => setN(n + 1)} />;
+            }
+        """.trimIndent()
+        val srcB = """
+            export default function App() {
+              return <Text>next</Text>;
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            // 1. Fresh whole-program load at MAX_JS_SAFE_INTEGER succeeds; subsequent source switch is refused without mutating state/queue
+            engine.createSurface(
+                surfaceId = "max-epoch-switch",
+                catalog = catalog,
+                initialRuntimeEpoch = maxSafe,
+            ).use { s ->
+                val ready = s.setSource(1L, srcA, finished = true)
+                assertTrue(ready.changed)
+                assertEquals(maxSafe, ready.frame.runtimeEpoch)
+                assertEquals(maxSafe, s.runtimeEpoch)
+
+                val btn = assertNotNull(findElementByLabelOrText(ready.frame.root, "save"))
+                val clicked = s.dispatch(btn.id, "click", targetFrameRevision = ready.frame.frameRevision)
+                assertEquals(1, clicked.pendingStateOperations)
+
+                val switchSet = s.setSource(2L, srcB, finished = true)
+                assertFalse(switchSet.changed)
+                assertEquals(listOf("LIMIT_EXCEEDED"), switchSet.diagnostics.map { it.code })
+                assertEquals("engine", switchSet.diagnostics.single().phase)
+                assertTrue(switchSet.droppedOperations.isEmpty())
+                assertEquals(1, switchSet.pendingStateOperations)
+                assertEquals(maxSafe, s.runtimeEpoch)
+                assertEquals(1L, switchSet.frame.sourceRevision)
+                assertTrue(s.interactionEnabled)
+
+                val switchAppend = s.appendSource(2L, 0, srcB)
+                assertFalse(switchAppend.changed)
+                assertEquals(listOf("LIMIT_EXCEEDED"), switchAppend.diagnostics.map { it.code })
+                assertTrue(switchAppend.droppedOperations.isEmpty())
+                assertEquals(1, switchAppend.pendingStateOperations)
+                assertEquals(maxSafe, s.runtimeEpoch)
+            }
+
+            // 2. Streaming preview at MAX_JS_SAFE_INTEGER works, and finishSource refuses installing an out-of-range candidate VM
+            engine.createSurface(
+                surfaceId = "max-epoch-finish",
+                catalog = catalog,
+                initialRuntimeEpoch = maxSafe,
+            ).use { s ->
+                val preview = s.appendSource(1L, 0, srcB)
+                assertTrue(preview.changed)
+                assertEquals(maxSafe, preview.frame.runtimeEpoch)
+
+                val finished = s.finishSource(1L)
+                assertFalse(finished.changed)
+                assertEquals(SurfaceStatus.FINAL_INVALID, finished.status)
+                assertEquals(InertReason.FINAL_INVALID, finished.inertReason)
+                assertFalse(finished.interactionEnabled)
+                assertEquals(listOf("LIMIT_EXCEEDED"), finished.diagnostics.map { it.code })
+                assertEquals("engine", finished.diagnostics.single().phase)
+                assertEquals(maxSafe, s.runtimeEpoch, "runtimeEpoch must NOT advance past MAX_SAFE_INTEGER")
+                assertEquals(maxSafe, finished.frame.runtimeEpoch)
+            }
+        }
+    }
+}

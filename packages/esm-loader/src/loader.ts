@@ -15,6 +15,8 @@ const DEFAULT_ALLOWED_ORIGINS = ["https://esm.sh"] as const;
 const DEFAULT_MAX_MODULES = 16;
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024;
 const DEFAULT_MAX_REDIRECTS = 4;
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_CONCURRENT_FETCHES = 4;
 
 const FORBIDDEN_BUILTINS = new Set([
   "fs",
@@ -31,6 +33,12 @@ const FORBIDDEN_BUILTINS = new Set([
   "process",
 ]);
 
+/**
+ * Literal URL hostname blocklist for loopback/private IPv4/IPv6/local suffixes.
+ * NOTE (Spec v9 §18 R5): This checks URL hostname literals only — it is NOT DNS resolution.
+ * Default `allowedOrigins` remains strictly pinned to `["https://esm.sh"]`. Any host widening
+ * `allowedOrigins` MUST enforce DNS/socket-level private-IP filtering and cancellation in its transport layer.
+ */
 function isPrivateOrLocalHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   if (
@@ -59,6 +67,7 @@ export const Fragment = R.Fragment;
 export const useState = R.useState;
 export const useSharedState = globalThis.useSharedState;
 export const useAction = globalThis.useAction;
+export const useReducedMotion = globalThis.useReducedMotion;
 export const useReducer = R.useReducer;
 export const useMemo = R.useMemo;
 export const useCallback = R.useCallback;
@@ -146,9 +155,10 @@ async function readBodyWithinByteBudget(res: Response, maxBytes: number, urlForE
 }
 
 /**
- * Credential-free manual-redirect streaming fetcher (Cody 0bfc12c0):
- * - Uses `redirect: "manual"` and validates EVERY redirect target against `allowedOrigins` + private-IP blocklist
+ * Credential-free manual-redirect streaming fetcher (Cody 0bfc12c0 & Spec v9 §18 R5):
+ * - Uses `redirect: "manual"` and validates EVERY redirect target against `allowedOrigins` + private-IP literal blocklist
  *   BEFORE issuing the next HTTP request (never letting `fetch` follow redirects to disallowed/internal origins).
+ * - Enforces a per-fetch deadline (`timeoutMs`, default 10,000 ms) + optional caller `AbortSignal` via `AbortController`.
  * - Checks `Content-Length` up front and cancels the `ReadableStream` mid-flight the instant accumulated bytes exceed `maxBytes`.
  */
 function defaultCredentialFreeFetcher(
@@ -156,74 +166,121 @@ function defaultCredentialFreeFetcher(
   defaultAllowedOrigins: readonly string[] = DEFAULT_ALLOWED_ORIGINS,
   defaultMaxBytes: number = DEFAULT_MAX_TOTAL_BYTES,
   defaultMaxRedirects: number = DEFAULT_MAX_REDIRECTS,
+  defaultTimeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
 ): EsmFetcher {
   return async (initialUrl: string, constraints?: EsmFetchConstraints) => {
     const allowedOrigins = constraints?.allowedOrigins ?? defaultAllowedOrigins;
     const maxBytes = constraints?.maxBytes ?? defaultMaxBytes;
     const maxRedirects = constraints?.maxRedirects ?? defaultMaxRedirects;
+    const timeoutMs = constraints?.timeoutMs ?? defaultTimeoutMs;
+    const externalSignal = constraints?.signal;
 
     let currentUrl = validateAllowedUrl(initialUrl, allowedOrigins).toString();
-
-    for (let hop = 0; ; hop += 1) {
-      const res = await fetchImpl(currentUrl, {
-        method: "GET",
-        credentials: "omit",
-        redirect: "manual",
-        referrerPolicy: "no-referrer",
-      });
-
-      if (res.type === "opaqueredirect" || res.status === 0) {
-        await res.body?.cancel().catch(() => {});
-        throw new EsmLoaderError(
-          "DISALLOWED_ORIGIN",
-          `Opaque redirect from ${currentUrl} cannot be verified before following`,
-          currentUrl,
-        );
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw new EsmLoaderError("FETCH_ABORTED", `Fetch aborted before starting ${currentUrl}`, currentUrl);
       }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timer =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error("ESM fetch timeout"));
+          }, timeoutMs)
+        : null;
 
-      if (REDIRECT_STATUSES.has(res.status)) {
-        await res.body?.cancel().catch(() => {});
-        if (hop + 1 > maxRedirects) {
+    try {
+      for (let hop = 0; ; hop += 1) {
+        let res: Response;
+        try {
+          res = await fetchImpl(currentUrl, {
+            method: "GET",
+            credentials: "omit",
+            redirect: "manual",
+            referrerPolicy: "no-referrer",
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (timedOut) {
+            throw new EsmLoaderError("FETCH_TIMEOUT", `Module fetch timed out after ${timeoutMs}ms: ${currentUrl}`, currentUrl);
+          }
+          if (externalSignal?.aborted || controller.signal.aborted) {
+            throw new EsmLoaderError("FETCH_ABORTED", `Module fetch aborted: ${currentUrl}`, currentUrl);
+          }
+          throw err;
+        }
+
+        if (res.type === "opaqueredirect" || res.status === 0) {
+          await res.body?.cancel().catch(() => {});
           throw new EsmLoaderError(
-            "REDIRECT_LIMIT_EXCEEDED",
-            `Redirect limit (${maxRedirects}) exceeded while fetching ${initialUrl}`,
+            "DISALLOWED_ORIGIN",
+            `Opaque redirect from ${currentUrl} cannot be verified before following`,
             currentUrl,
           );
         }
-        const location = res.headers.get("location");
-        if (!location) {
-          throw new EsmLoaderError("FETCH_FAILED", `HTTP ${res.status} redirect missing Location header`, currentUrl);
-        }
-        let resolvedNext: string;
-        try {
-          resolvedNext = new URL(location, currentUrl).toString();
-        } catch {
-          throw new EsmLoaderError("DISALLOWED_MODULE_SPECIFIER", `Invalid redirect Location "${location}"`, currentUrl);
-        }
-        // Validate redirect target BEFORE issuing the next network request!
-        currentUrl = validateAllowedUrl(resolvedNext, allowedOrigins).toString();
-        continue;
-      }
 
-      if (res.status < 200 || res.status >= 300) {
-        await res.body?.cancel().catch(() => {});
+        if (REDIRECT_STATUSES.has(res.status)) {
+          await res.body?.cancel().catch(() => {});
+          if (hop + 1 > maxRedirects) {
+            throw new EsmLoaderError(
+              "REDIRECT_LIMIT_EXCEEDED",
+              `Redirect limit (${maxRedirects}) exceeded while fetching ${initialUrl}`,
+              currentUrl,
+            );
+          }
+          const location = res.headers.get("location");
+          if (!location) {
+            throw new EsmLoaderError("FETCH_FAILED", `HTTP ${res.status} redirect missing Location header`, currentUrl);
+          }
+          let resolvedNext: string;
+          try {
+            resolvedNext = new URL(location, currentUrl).toString();
+          } catch {
+            throw new EsmLoaderError("DISALLOWED_MODULE_SPECIFIER", `Invalid redirect Location "${location}"`, currentUrl);
+          }
+          // Validate redirect target BEFORE issuing the next network request!
+          currentUrl = validateAllowedUrl(resolvedNext, allowedOrigins).toString();
+          continue;
+        }
+
+        if (res.status < 200 || res.status >= 300) {
+          await res.body?.cancel().catch(() => {});
+          return {
+            finalUrl: currentUrl,
+            status: res.status,
+            bodyText: "",
+            redirectCount: hop,
+          };
+        }
+
+        // If `res.url` is populated and differs, verify it too before reading body
+        const finalUrl = res.url ? validateAllowedUrl(res.url, allowedOrigins).toString() : currentUrl;
+        let bodyText: string;
+        try {
+          bodyText = await readBodyWithinByteBudget(res, maxBytes, finalUrl);
+        } catch (err) {
+          if (timedOut) {
+            throw new EsmLoaderError("FETCH_TIMEOUT", `Module body read timed out after ${timeoutMs}ms: ${finalUrl}`, finalUrl);
+          }
+          if (externalSignal?.aborted || controller.signal.aborted) {
+            throw new EsmLoaderError("FETCH_ABORTED", `Module body read aborted: ${finalUrl}`, finalUrl);
+          }
+          throw err;
+        }
         return {
-          finalUrl: currentUrl,
+          finalUrl,
           status: res.status,
-          bodyText: "",
+          bodyText,
           redirectCount: hop,
         };
       }
-
-      // If `res.url` is populated and differs, verify it too before reading body
-      const finalUrl = res.url ? validateAllowedUrl(res.url, allowedOrigins).toString() : currentUrl;
-      const bodyText = await readBodyWithinByteBudget(res, maxBytes, finalUrl);
-      return {
-        finalUrl,
-        status: res.status,
-        bodyText,
-        redirectCount: hop,
-      };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
     }
   };
 }
@@ -309,10 +366,46 @@ export class EsmModuleResolver {
   private readonly maxModules: number;
   private readonly maxTotalBytes: number;
   private readonly maxRedirects: number;
+  private readonly fetchTimeoutMs: number;
+  private readonly maxConcurrentFetches: number;
   private readonly fetcher: EsmFetcher;
   private readonly integrityPins: Readonly<Record<string, string>>;
   private readonly sourceCache = new Map<string, EsmFetchResult>();
   private cachedBytes = 0;
+  private activeFetchCount = 0;
+  private readonly fetchWaitQueue: Array<() => void> = [];
+
+  private async acquireFetchSlot(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      throw new EsmLoaderError("FETCH_ABORTED", "Module resolution aborted while waiting for fetch concurrency slot");
+    }
+    if (this.activeFetchCount < this.maxConcurrentFetches) {
+      this.activeFetchCount += 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = this.fetchWaitQueue.indexOf(wake);
+          if (idx >= 0) this.fetchWaitQueue.splice(idx, 1);
+          reject(new EsmLoaderError("FETCH_ABORTED", "Module resolution aborted while queued for fetch slot"));
+        };
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        this.fetchWaitQueue.push(wake);
+      });
+      this.activeFetchCount += 1;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeFetchCount = Math.max(0, this.activeFetchCount - 1);
+      const next = this.fetchWaitQueue.shift();
+      if (next) next();
+    };
+  }
 
   private putCacheBounded(url: string, result: EsmFetchResult): void {
     // R5: Never cache failed HTTP responses, and bound total cache entries & bytes!
@@ -338,6 +431,8 @@ export class EsmModuleResolver {
     this.maxModules = options?.maxModules ?? DEFAULT_MAX_MODULES;
     this.maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
     this.maxRedirects = options?.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+    this.fetchTimeoutMs = options?.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+    this.maxConcurrentFetches = Math.max(1, options?.maxConcurrentFetches ?? DEFAULT_MAX_CONCURRENT_FETCHES);
     this.fetcher =
       options?.fetcher ??
       defaultCredentialFreeFetcher(
@@ -345,18 +440,27 @@ export class EsmModuleResolver {
         this.allowedOrigins,
         this.maxTotalBytes,
         this.maxRedirects,
+        this.fetchTimeoutMs,
       );
     this.integrityPins = options?.integrityPins ?? {};
   }
 
-  async resolveGraph(entrySpecifiers: readonly string[]): Promise<LockedModuleGraph> {
+  async resolveGraph(
+    entrySpecifiers: readonly string[],
+    callOptions?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<LockedModuleGraph> {
     const entryMap: Record<string, string> = {};
     const modules: Record<string, LockedModuleEntry> = {};
     let totalBytes = 0;
     let needsReactShim = false;
     let needsJsxShim = false;
+    const effectiveTimeoutMs = callOptions?.timeoutMs ?? this.fetchTimeoutMs;
+    const callSignal = callOptions?.signal;
 
     const visitUrl = async (targetUrl: string): Promise<string> => {
+      if (callSignal?.aborted) {
+        throw new EsmLoaderError("FETCH_ABORTED", `Resolution aborted before visiting ${targetUrl}`, targetUrl);
+      }
       const checked = validateAllowedUrl(targetUrl, this.allowedOrigins);
       const normalizedUrl = checked.toString();
       if (modules[normalizedUrl]) return normalizedUrl;
@@ -382,11 +486,14 @@ export class EsmModuleResolver {
         );
       }
       if (!fetched) {
+        const releaseSlot = await this.acquireFetchSlot(callSignal);
         try {
           fetched = await this.fetcher(normalizedUrl, {
             maxBytes: remainingBytes,
             maxRedirects: this.maxRedirects,
             allowedOrigins: this.allowedOrigins,
+            timeoutMs: effectiveTimeoutMs,
+            signal: callSignal,
           });
         } catch (err) {
           if (err instanceof EsmLoaderError) {
@@ -397,6 +504,8 @@ export class EsmModuleResolver {
             `Failed to fetch ${normalizedUrl}: ${err instanceof Error ? err.message : String(err)}`,
             normalizedUrl,
           );
+        } finally {
+          releaseSlot();
         }
         this.putCacheBounded(normalizedUrl, fetched);
       }

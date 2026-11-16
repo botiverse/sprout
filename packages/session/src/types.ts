@@ -74,11 +74,15 @@ export type SurfaceStatus =
  *    receipts); the next valid frame makes the surface live again. Nothing is retried;
  *  - "source-replaced": a new source revision started; the old picture stays until the
  *    new program's first frame;
+ *  - "stale-preview": a streaming preview whose newest text drew nothing (its completion
+ *    is an empty tree while the text is not a complete program) keeps the EARLIER
+ *    preview's picture, and the guest's handler table is no longer that picture's: the
+ *    picture is read-only until the next preview frame is drawn (ruling 7);
  *  - "source-cancelled" / "source-error": the revision's stream ended without a
  *    completion (abandonSource). Nothing runs until a new source revision;
  *  - "disposed".
  */
-export type InertReason = "final-invalid" | "frame-rejected" | "source-replaced" | "source-cancelled" | "source-error" | "disposed";
+export type InertReason = "final-invalid" | "frame-rejected" | "source-replaced" | "stale-preview" | "source-cancelled" | "source-error" | "disposed";
 
 export interface FrameResult {
   /** A new frame came out of this call. false: the tree the host holds stays as it is. */
@@ -96,6 +100,13 @@ export interface FrameResult {
    *  a frame of a new source revision). */
   inert: boolean;
   inertReason?: InertReason;
+  /** Status "preview" only: the tree the host holds is of an EARLIER text of this
+   *  revision than the one received: the newest preview update drew nothing (an empty
+   *  completion tree, or its completion failed). It is an old preview, not the current
+   *  frame and not a committed empty one (ruling 7). It ends with the next frame. Whether
+   *  the picture still responds is `inert`: it does not when the guest's handler table
+   *  is no longer the picture's (`inertReason` "stale-preview"). */
+  stalePreview?: boolean;
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
   /** Shared-state operations that lost their place in this call (a concurrent snapshot, a

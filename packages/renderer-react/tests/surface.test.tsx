@@ -200,6 +200,37 @@ describe("a stream handle", () => {
   });
 });
 
+describe("an old preview (ruling 7)", () => {
+  it("a chunk whose completion draws nothing keeps the earlier picture, marked as an old preview and read-only; the next frame ends it", () => {
+    const stream = createSourceStream();
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} stream={stream} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
+    stream.appendSource(HELLO);
+    button(m.container, "add").click();
+    expect(text(m.container)).toBe("count 1add");
+    expect(frame(m.container).hasAttribute("data-sprout-stale-preview")).toBe(false);
+    // The stream goes on with another root that has no return yet.
+    stream.appendSource("export default function B() {\n  const x = 1;\n");
+    const box = frame(m.container);
+    expect(box.getAttribute("data-sprout-status")).toBe("preview");
+    expect(box.hasAttribute("data-sprout-stale-preview")).toBe(true);
+    expect(box.getAttribute("data-sprout-inert")).toBe("stale-preview");
+    expect(tree(m.container).hasAttribute("inert")).toBe(true);
+    expect(text(m.container)).toBe("count 1add");
+    expect(box.querySelector("[data-sprout-problems]")!.textContent).toContain("What is shown is an earlier preview and does not respond until the next one is drawn.");
+    // jsdom has no `inert`: the click reaches the renderer, which sends nothing.
+    const calls = seen.results.length;
+    button(m.container, "add").click();
+    expect(seen.results.length).toBe(calls);
+    expect(text(m.container)).toBe("count 1add");
+    stream.appendSource("  return <Text>b</Text>;\n}\n");
+    expect(text(m.container)).toBe("b");
+    expect(frame(m.container).hasAttribute("data-sprout-stale-preview")).toBe(false);
+    expect(frame(m.container).hasAttribute("data-sprout-inert")).toBe(false);
+    m.unmount();
+  });
+});
+
 describe("a stream handle that ends without a completion (ruling 15(2))", () => {
   const CUT = HELLO.indexOf("<Button");
   const streaming = (id = "s") => {

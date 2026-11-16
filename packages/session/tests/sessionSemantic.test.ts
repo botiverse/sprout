@@ -27,6 +27,8 @@ interface Expect {
   emptyTree?: boolean;
   /** The effects of the call, in order: each a subset the real effect must match. */
   effects?: Record<string, unknown>[];
+  inertReason?: string;
+  stalePreview?: boolean;
   /** runtimeEpoch of the frame the surface holds. */
   epoch?: number;
   /** surfaceGeneration of the held frame's envelope; null: the envelope has no such field. */
@@ -124,6 +126,8 @@ function run(scenario: Scenario): void {
     for (const part of expected.messagesInclude ?? []) expect(result.diagnostics.some((d) => d.message.includes(part)), `${at}: a message with "${part}" in ${JSON.stringify(result.diagnostics.map((d) => d.message))}`).toBe(true);
     if (expected.status !== undefined) expect(result.status, at).toBe(expected.status);
     if (expected.inert !== undefined) expect(result.inert, at).toBe(expected.inert);
+    if (expected.inertReason !== undefined) expect(result.inertReason, at).toBe(expected.inertReason);
+    if (expected.stalePreview !== undefined) expect(result.stalePreview === true, at).toBe(expected.stalePreview);
     if (expected.changed !== undefined) expect(result.changed, at).toBe(expected.changed);
     if (expected.text !== undefined) expect((surface.current()?.tree ?? []).map(textOf).join(""), at).toBe(expected.text);
     if (expected.emptyTree !== undefined) expect(surface.current() !== null && surface.current()!.tree.length === 0, at).toBe(expected.emptyTree);

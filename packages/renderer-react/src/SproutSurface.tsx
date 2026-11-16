@@ -169,6 +169,8 @@ interface View {
   status: SurfaceStatus;
   inert: boolean;
   inertReason: InertReason | null;
+  /** The picture is an earlier preview than the text received (FrameResult.stalePreview). */
+  stalePreview?: boolean;
   /** What the block's error state shows. */
   problems: readonly Diagnostic[];
 }
@@ -180,6 +182,7 @@ const INERT_TEXT: Record<InertReason, string> = {
   "final-invalid": "This block could not be finished. What is shown is its last preview and does not respond.",
   "frame-rejected": "This block's last update could not be shown. What is shown is the picture before it and does not respond until the block updates again.",
   "source-replaced": "A new version of this block is being generated. What is shown is the previous one and does not respond.",
+  "stale-preview": "Still being generated. What is shown is an earlier preview and does not respond until the next one is drawn.",
   "source-cancelled": "Generation was stopped. What is shown is an unfinished preview, not the finished block, and does not respond.",
   "source-error": "Generation failed before it was complete. What is shown is an unfinished preview, not the finished block, and does not respond.",
   disposed: "This block is closed.",
@@ -274,9 +277,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // found a problem or drew a frame.
     const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "abandon" || kind === "deferred";
     const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
-    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
+    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, stalePreview: result.stalePreview === true, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
     let commitMs = 0;
-    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.problems !== before.problems) {
+    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.inertReason !== before.inertReason || next.stalePreview !== (before.stalePreview === true) || next.problems !== before.problems) {
       viewRef.current = next;
       committed.current = next.frame;
       const t0 = environment.now();
@@ -582,6 +585,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-status": view.status,
         "data-sprout-profile": profile,
         "data-sprout-inert": view.inert ? (view.inertReason ?? "") : undefined,
+        // An old preview: the newest text drew nothing (ruling 7). Not the current frame.
+        "data-sprout-stale-preview": view.stalePreview ? "" : undefined,
         "data-sprout-paused": paused ? "" : undefined,
       }}
     >

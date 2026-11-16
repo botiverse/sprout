@@ -373,6 +373,47 @@ Tests: session `sessionAbandon` 3; `session-semantic.json` +2 scenarios (new ste
 fail; a late completion of an old run; late mount and cancelled-before-anything).
 Suites: session 296, renderer 53, protocol 16, demo-server 76, raft-ui 23; typecheck 12.
 
+## 6. Item 7: an empty completion tree keeps the earlier picture as an OLD preview; read-only when the handler table changed
+
+**RESOLVED.**
+
+Before: a preview whose completion rendered an empty tree (the text is not a complete
+program) reported `EMPTY_TREE` and treated the kept picture like a rejected frame:
+always inert, reason `frame-rejected`, and nothing said that it was an OLDER preview.
+
+Now (`session/src/surface.ts`, `show` and `runPreview`):
+
+- `FrameResult.stalePreview` (status `preview` only): the tree the host holds is of an
+  earlier text of this revision; the newest preview update ran the guest and drew
+  nothing. It is not reported as a frame (`changed: false`, `frame: null`) and not as a
+  committed empty one. It ends with the next committed frame, a new revision or the
+  finish. It is set for both ways an update draws nothing: the empty completion tree
+  (the ruling's case) and a completion that fails to load or render.
+- **Read-only exactly when the table changed.** After an empty completion tree the guest
+  HAS rendered, so its handler table is that (empty) tree's: a picture that has any
+  event binding becomes inert with the new `InertReason` **`stale-preview`** and its
+  events are refused (`STALE_EVENT`), not delivered to whatever now has that id. A
+  picture without any binding stays as it is (nothing to protect), only marked. After a
+  FAILED render the guest keeps the table of its last good render (`handlers` is only
+  replaced on success; read in `sandboxRuntime.ts`), so the picture still responds and
+  is only marked. The session does not ask the guest whether the table changed: it
+  uses these two facts about the guest runtime.
+- A legal empty tree of a complete program is still committed (unchanged), and
+  `NO_ROOT_COMPONENT` is still a different thing from it.
+- Renderer: `data-sprout-stale-preview` on the frame; when inert, the status line says
+  "Still being generated. What is shown is an earlier preview and does not respond until
+  the next one is drawn."
+
+Tests: session `sessionStalePreview` 4 (empty completion after a picture with a handler:
+marked, read-only, click refused, next frame ends both; a picture without handlers:
+marked, not inert; a failed finish is final-invalid, not stale; a failing completion:
+marked, still responds, the click reaches its own handler); vector
+`session-semantic.json` +1 (26 scenarios; `expect.inertReason`, `expect.stalePreview`);
+renderer `surface` +1. Suites: session 301, renderer 54; typecheck 12.
+
+Not done: the stale mark is not shown as a separate note when the picture still responds
+(only the attribute); with `coalescePerFrame` the mark comes with the deferred result.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -803,7 +844,7 @@ Line numbers are `packages/state-action/src/coordinator.ts` as copied.
 | 4 controlledProps, whole frame rejected, Input 4000 | **Done in step 7 (item 3).** Before: `Input.value` is still `str(2000)` against a 4000 change event; an over-limit `value` is still dropped (the field turns uncontrolled) |
 | 5 single in-flight, uncertain, same-id retry, fence | Session unchanged (strict reading, as ruled). The demo adapter repeats an unanswered request with the same id (above). **Not done:** a visible retry entry / deadline in the session itself; the fence exception as a session rule with vectors for both cases |
 | 6 repeated finish | **Done** `b0043ee`: idempotent at the same revision (no run, no epoch, no initState, no effect, after interaction too); another text / length / digest at a finished revision is `SOURCE_CONFLICT` |
-| 7 stale preview read-only when bindings changed | **NOT DONE** |
+| 7 stale preview read-only when bindings changed | **Done in step 7 (item 6)** |
 | 9 failed gradient reference | **Done** `82308a0`: `fill` / `stroke` becomes `"none"`; a duplicated id is no gradient for a reference. Not done: colour interpolation contract (stated open in the ruling) |
 | 11, 15(11) resolver result checks, className namespacing | **NOT DONE** |
 | 12 invalid host configuration | **Done** `0bb9d54`: `ConfigurationError` from `createSurface` / `prepare`. Not checked: that `SproutSurface` shows such an error well (it is the host's own bug, thrown in the host's call) |

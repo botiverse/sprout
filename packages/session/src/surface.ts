@@ -168,7 +168,11 @@ export class SurfaceImpl implements Surface {
   /** The current revision's stream ended without a completion (abandonSource). */
   private abandoned: "cancelled" | "error" | null = null;
   /** Why the handlers of the tree on screen are not the guest's (`tableIsCurrent` false). */
-  private staleWhy: "frame-rejected" | "source-replaced" = "frame-rejected";
+  private staleWhy: "frame-rejected" | "source-replaced" | "stale-preview" = "frame-rejected";
+  /** The picture is of an earlier text of the unfinished revision (FrameResult.stalePreview). */
+  private previewStale = false;
+  /** A preview update ran the guest in this call. */
+  private previewRan = false;
   /** A person's event or a tick reached this guest instance: it is not at its initial baseline any more. */
   private touched = false;
   /** Diagnostics made when the surface was created, handed out with the first call. */
@@ -335,6 +339,7 @@ export class SurfaceImpl implements Surface {
     const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue, inert: this.inert() };
     const why = this.inertReason();
     if (why !== null) result.inertReason = why;
+    if (this.previewStale && this.statusValue === "preview") result.stalePreview = true;
     if (call.deferred) result.deferred = true;
     if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
     return result;
@@ -460,7 +465,14 @@ export class SurfaceImpl implements Surface {
     // tree is the compiler's completion, not the program's, and is reported as EMPTY_TREE.
     if (preview && valid.tree.length === 0 && !this.sourceIsComplete()) {
       this.report("EMPTY_TREE", "render", "Nothing to render yet: the source is not a complete program");
-      this.notShown();
+      // The earlier picture stays, as an OLD preview (runPreview marks it). The guest did
+      // render: its handler table is now the empty tree's. If the picture has handlers,
+      // they are not the guest's any more: the picture is read-only until the next frame.
+      // (A picture without any binding has nothing a click could reach.)
+      if (this.frame && collectBindings(this.frame.tree).size > 0) {
+        if (this.tableIsCurrent) this.staleWhy = "stale-preview";
+        this.tableIsCurrent = false;
+      }
       return false;
     }
     const tree: VNode[] = this.incremental ? shareTree(this.frame?.tree ?? null, valid.tree, this.refs ?? undefined).nodes : valid.tree;
@@ -646,6 +658,7 @@ export class SurfaceImpl implements Surface {
     this.initSent = false;
     this.finalInvalid = false;
     this.abandoned = null;
+    this.previewStale = false;
     this.statusValue = this.frame ? "preview" : "empty";
   }
 
@@ -796,9 +809,13 @@ export class SurfaceImpl implements Surface {
   private runPreview(): void {
     const diagnostics = this.cur!.diagnostics;
     const from = diagnostics.length;
+    this.previewRan = false;
     try {
       this.runPreviewUpdate();
     } finally {
+      // The guest ran this text and no frame came out: what is on screen (if anything)
+      // is the picture of an earlier text.
+      if (this.previewRan) this.previewStale = this.cur!.frame === null && this.frame !== null;
       for (let i = from; i < diagnostics.length; i++) {
         const d = diagnostics[i]!;
         if (d.phase !== "compile" && d.phase !== "load" && d.phase !== "render") continue;
@@ -844,6 +861,7 @@ export class SurfaceImpl implements Surface {
     let json = "";
     this.guestUsed = true;
     this.shownLoad = false;
+    this.previewRan = true;
     try {
       if (!stream.whole) {
         try {
@@ -918,6 +936,7 @@ export class SurfaceImpl implements Surface {
   private finish(check: { digest?: string; length?: number } = {}): void {
     this.gate?.cancel();
     this.finished = true;
+    this.previewStale = false;
     const invalid = (code?: SessionDiagnostic["code"], phase?: SessionDiagnosticPhase, message?: string, line?: number) => {
       this.statusValue = "final-invalid";
       this.finalInvalid = true;

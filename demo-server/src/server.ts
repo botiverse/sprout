@@ -442,8 +442,12 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       const answer = (duplicate: boolean) => {
         const known = app.chatFind(body.scopeId, body.actorId, body.clientMessageId);
         if (!known) return null;
-        // The same id with another text is not the same message, and never a new turn.
+        // A clientMessageId stands for the whole intent it was first sent with: the text,
+        // the interface it was about (or none) and the delivery. Anything else under the
+        // same id is not the same message: refused, and never a new turn.
         if (known.user.text !== body.text) throw new RequestError(409, "ID_REUSED", "this clientMessageId was used for another message");
+        if ((known.user.targetMessageId ?? null) !== (body.target?.messageId ?? null)) throw new RequestError(409, "ID_REUSED", "this clientMessageId was used for a message about another interface (or about none)");
+        if (known.agent.delivery !== (body.delivery ?? "stream")) throw new RequestError(409, "ID_REUSED", "this clientMessageId was used with another delivery");
         return { userMessage: known.user, agentMessage: known.agent, duplicate } satisfies ChatSendResponse;
       };
       // A resend (the first answer was lost): the messages it made then; no second turn, no cap spent.

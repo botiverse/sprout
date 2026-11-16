@@ -417,13 +417,24 @@ describe("the chat's message log", () => {
     // A resend is the same messages.
     expect((await s.send("restyle it", ID2, { target: { messageId: first.id } })).body).toMatchObject({ duplicate: true, agentMessage: { id: reply.id } });
 
+    // The id stands for the whole first intent: another target, no target or another delivery is refused, and no turn runs.
+    const second = await s.ask("a counter", "client-msg-0003");
+    const turnsBefore = seen.length;
+    for (const more of [{ target: { messageId: second.id } }, {}, { target: { messageId: first.id }, delivery: "oneshot" }]) {
+      const refused = await s.send("restyle it", ID2, more);
+      expect([refused.status, refused.body.error.code]).toEqual([409, "ID_REUSED"]);
+    }
+    expect((await s.send("a counter", "client-msg-0003", { target: { messageId: first.id } })).status).toBe(409);
+    expect(seen.length).toBe(turnsBefore);
+    expect((await s.messages()).find((m) => m.kind === "user" && m.clientMessageId === ID2)).toMatchObject({ targetMessageId: first.id });
+
     // The target must be a message of this channel that has an interface.
     for (const messageId of ["nope", reply.id, (await s.messages())[0]!.id]) {
       const refused = await s.send("change it", `client-msg-9${messageId.length}${messageId.slice(0, 3)}xx`, { target: { messageId } });
       expect([refused.status, refused.body.error.code]).toEqual([404, "NOT_FOUND"]);
     }
     expect((await s.send("change it", "client-msg-0077", { target: { messageId: 5 } })).status).toBe(400);
-    expect((await s.messages()).length).toBe(4);
+    expect((await s.messages()).length).toBe(6);
   });
 
   it("the conversation context keeps the newest messages and counts what it left out", async () => {

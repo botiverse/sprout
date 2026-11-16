@@ -111,6 +111,9 @@ export interface ChatUserMessage extends ChatMessageBase {
   actorId: string;
   clientMessageId: string;
   text: string;
+  /** The message was sent about the interface of this earlier message (ChatSendRequest.target).
+   *  Part of what a clientMessageId stands for: a resend must name the same target. */
+  targetMessageId?: string;
 }
 export type ChatCause =
   /** The answer to a person's message. `targetMessageId`: the earlier message whose

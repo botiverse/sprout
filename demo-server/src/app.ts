@@ -841,7 +841,7 @@ export class DemoApp {
       if (scopeId && !chat) this.upsertTurn(scopeId, entry);
       if (chat) {
         const at = this.now();
-        const user: ChatUserMessage = { kind: "user", id: `u_${this.host.generateSeq}`, seq: ++this.host.messageSeq, version: 1, at, actorId, clientMessageId: chat.clientMessageId, text: request.prompt };
+        const user: ChatUserMessage = { kind: "user", id: `u_${this.host.generateSeq}`, seq: ++this.host.messageSeq, version: 1, at, actorId, clientMessageId: chat.clientMessageId, text: request.prompt, ...(target ? { targetMessageId: target.id } : {}) };
         const agent: ChatAgentMessage = { kind: "agent", id: messageId, seq: ++this.host.messageSeq, version: 1, at, turnId, cause: { kind: "generate", userMessageId: user.id, ...(target ? { targetMessageId: target.id } : {}) }, status: "running", text: "", tools: [], delivery: chat.delivery, provider: this.provider.name, surface: target ? null : identity, sourceRevision: 0 };
         (this.host.messages[chat.scopeId] ??= []).push(user, agent);
         this.persist();

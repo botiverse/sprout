@@ -14,6 +14,13 @@ action -> agent -> reply, reload, server restart, no token. Results per step and
 provider, and the bugs it found, are in the root `NOTES.md`, "Notes for step 6b". What
 follows about "never opened" describes steps 4 to 6.
 
+**Step 7b: step 7 was opened in Chromium** with the same job (long poll asked for and by
+fallback behind a buffering proxy, Stop, reduced motion, blocked resources with a request
+counter, class isolation, the Input limit, rewritten built-ins, the token file, one run
+with the real model). Results and what it found: root `NOTES.md`, "Notes for step 7b".
+The job takes `--server=` / `--static=` so that a build in `dist-next` can be checked
+while `dist` is being served.
+
 **Step 6:** `src/hostAdapter.ts` and `ServerModelStream` (`src/modelStream.ts`) are tested
 in node against a real server (`demo-server/tests/adapter.test.ts`, 11 tests). The React
 wiring around them, the gesture listeners on a real DOM and the Vite `/api` proxy have

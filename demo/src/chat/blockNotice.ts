@@ -458,15 +458,20 @@ type Tracked = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
 export interface Waiting {
   started(request: string): void;
   answered(request: string): void;
-  /** A request is (still) without an answer. `code`: the bridge's, when its receipt has one (FORBIDDEN, RETRY_BUDGET_EXHAUSTED: it did not ask). */
-  unsure?(request: string, code: string | undefined): void;
+  /**
+   * A request is (still) without an answer. `code`: the bridge's, when its receipt has one
+   * (FORBIDDEN, RETRY_BUDGET_EXHAUSTED: it did not ask). `cause`: with FORBIDDEN, why the
+   * bridge was suspended at that decision, frozen on the receipt (absent on a receipt that
+   * has none).
+   */
+  unsure?(request: string, code: string | undefined, cause?: AccessCause | undefined): void;
   /**
    * The interface's own initialisation (`initState`, its operation id): it has no answer
    * (`unsure`; `code` as above), or it was answered (`settled`: a receipt that ends it;
    * `refused`: that receipt is a denial, with its code).
    * It is not a request of the person and is in none of the lists above.
    */
-  init?(operationId: string, how: "unsure" | "settled" | "refused", code?: string): void;
+  init?(operationId: string, how: "unsure" | "settled" | "refused", code?: string, cause?: AccessCause | undefined): void;
 }
 /**
  * The same adapters, with a note of which requests of the person are unanswered: from the
@@ -480,8 +485,8 @@ export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting):
     out.proposeState = (effect, reply) => {
       if (effect.type === "initState") {
         return propose(effect, (receipt) => {
-          const told = receipt as { type: string; code?: unknown };
-          waiting.init?.(effect.operationId, told.type === "uncertain" ? "unsure" : told.type === "denied" ? "refused" : "settled", typeof told.code === "string" ? told.code : undefined);
+          const told = receipt as { type: string; code?: unknown; suspensionCause?: unknown };
+          waiting.init?.(effect.operationId, told.type === "uncertain" ? "unsure" : told.type === "denied" ? "refused" : "settled", typeof told.code === "string" ? told.code : undefined, isSuspensionCause(told.suspensionCause) ? told.suspensionCause : undefined);
           reply(receipt);
         });
       }
@@ -490,9 +495,9 @@ export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting):
       waiting.started(request);
       propose(effect, (receipt) => {
         // The bridge's receipts, which have two forms the session's type does not name: "withdrawn", and a code on "uncertain".
-        const told = receipt as { type: string; code?: unknown };
+        const told = receipt as { type: string; code?: unknown; suspensionCause?: unknown };
         if (told.type === "accepted" || told.type === "conflict" || told.type === "denied" || told.type === "withdrawn") waiting.answered(request);
-        else if (told.type === "uncertain") waiting.unsure?.(request, typeof told.code === "string" ? told.code : undefined);
+        else if (told.type === "uncertain") waiting.unsure?.(request, typeof told.code === "string" ? told.code : undefined, isSuspensionCause(told.suspensionCause) ? told.suspensionCause : undefined);
         reply(receipt);
       });
     };

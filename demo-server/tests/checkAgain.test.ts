@@ -67,6 +67,9 @@ const lose = {
   /** The interface's own initialisation: the next N of them do not reach the server ("request": the connection broke), or reach it and their answer is lost ("answer"). */
   init: 0,
   initHow: "request" as "request" | "answer",
+  /** The next initialisation that is NOT lost is kept back on its way to the server until `releaseInit()`. */
+  holdInit: false,
+  releaseInit: null as (() => void) | null,
 };
 /**
  * This file answers in the server's place: the next change of a person (`set`: with this
@@ -93,6 +96,8 @@ beforeEach(() => {
   lose.action = false;
   lose.init = 0;
   lose.initHow = "request";
+  lose.holdInit = false;
+  lose.releaseInit = null;
   fake.set = fake.action = null;
   fake.hold = true;
   fake.release = null;
@@ -114,6 +119,10 @@ beforeEach(() => {
       lose.init--;
       if (lose.initHow === "answer") await realFetch(input as string, init);
       throw new TypeError("the connection broke (test)");
+    }
+    if (what === "init" && lose.holdInit) {
+      lose.holdInit = false;
+      await new Promise<void>((release) => (lose.releaseInit = release));
     }
     const played = what === "set" ? fake.set : what === "action" ? fake.action : null;
     if (played) {
@@ -146,6 +155,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   fake.release?.();
+  lose.releaseInit?.();
   for (const unmount of unmounts.splice(0)) unmount();
   for (const server of servers.splice(0)) await server.kill();
   vi.unstubAllGlobals();
@@ -175,10 +185,25 @@ const FORM_SOURCE = `export default function Form() {
   );
 }
 `;
+/** Its second version: another program, with one more saved value of its own (`mood`). */
+const FORM_SOURCE_V2 = `export default function FormTwo() {
+  const [savedNote, setSavedNote] = useSharedState("savedNote", "");
+  const [ticked, setTicked] = useSharedState("ticked", false);
+  const [mood, setMood] = useSharedState("mood", "calm");
+  return (
+    <Stack gap="sm">
+      <Text>Version two.</Text>
+      <Text>{"Mood: " + mood}</Text>
+      <Text>{ticked ? "Ticked." : "Not ticked."}</Text>
+      <Button onClick={() => setTicked(true)}>Tick</Button>
+    </Stack>
+  );
+}
+`;
 const provider = (): ModelProvider => {
   const scripted = new ScriptedProvider({ chunkSize: 60, delayMs: 1 });
   return { name: "scripted", model: null, runTurn: async (turn, io) => {
-    if (turn.kind === "generate") return void io.text(`A form.\n\n\`\`\`genui id=${turn.surfaceId}\n${FORM_SOURCE}\`\`\`\n`);
+    if (turn.kind === "generate") return void io.text(`A form.\n\n\`\`\`genui id=${turn.surfaceId}\n${/second version/.test(turn.prompt ?? "") ? FORM_SOURCE_V2 : FORM_SOURCE}\`\`\`\n`);
     return scripted.runTurn(turn, io);
   } };
 };
@@ -213,9 +238,10 @@ async function withForm(more: Partial<ServerOptions> = {}) {
 }
 
 /** The real ChatBlock of a message, on its own page (connection). `hold`: what the channel would tell it about the server. */
-function mountBlock(url: string, token: string, message: ChatAgentMessage) {
+function mountBlock(url: string, token: string, message: ChatAgentMessage, events = true) {
   const connection = new ServerConnection(url, token);
-  const stopEvents = connection.connect(SCOPE, "you-test", () => undefined, () => undefined);
+  // `events` false: a page whose event stream is behind (it is told of no state by the server's pushes); its requests work.
+  const stopEvents = events ? connection.connect(SCOPE, "you-test", () => undefined, () => undefined) : () => undefined;
   const registry = new FeedRegistry(createSourceStream as never);
   const container = document.createElement("div");
   document.body.append(container);
@@ -726,12 +752,12 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
   const initLine = (block: ReturnType<typeof mountBlock>) => block.data("block-init")?.textContent ?? null;
   const initCheck = (block: ReturnType<typeof mountBlock>) => block.data("block-init-check")?.textContent ?? null;
   /** A server with the form, whose state was never initialised (no page has drawn it yet), and a block whose initialisation gets no answer. */
-  async function uninitialised(how: "request" | "answer" = "request", failures = 1) {
+  async function uninitialised(how: "request" | "answer" = "request", failures = 1, events = true) {
     const { dir, a } = await withForm();
     expect(a.read()?.revision ?? 0).toBe(0);
     lose.init = failures;
     lose.initHow = how;
-    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    const block = mountBlock(a.url, a.server.accessToken, a.owner(), events);
     await until(() => initLine(block) !== null, "the line about the initialisation", block.container);
     return { dir, a, block };
   }
@@ -844,26 +870,139 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     expect(a.read()).toMatchObject({ revision: 1 });
   });
 
-  it("the interface gets a NEWER VERSION while its initialisation is unanswered: the old request is asked once more (the same id) and the server refuses it as the old version's; the block says that it was refused, not that the starting state is confirmed; a change afterwards is sent", async () => {
-    const { a, block } = await uninitialised("request");
-    const id = inits()[0]!.id;
-    // Someone's message makes the server publish version 2 of the interface.
-    const response = await fetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: SCOPE, clientMessageId: "m-other-message-0002", text: "again", target: { messageId: "a_1" } }) });
+  /** Someone's message makes the server publish version 2 of the interface (another program, with one more saved value). */
+  async function publishSecondVersion(a: Running) {
+    const response = await fetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: SCOPE, clientMessageId: "m-other-message-0002", text: "a second version", target: { messageId: "a_1" } }) });
     expect(response.status).toBe(200);
     await until(() => a.owner().sourceRevision === 2 && a.owner().status === "done", "revision 2");
     await a.server.app.idle();
+  }
+  const wire = (id: string) => sent.map((request) => `${request.what}:${request.what === "init" ? (request.id === id ? "old" : "NEW") : "own"}:${request.status}`);
+  const CONFLICT = "That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.";
+
+  it("the old initialisation never reached the server, and the interface gets a NEWER VERSION: the old request is reconciled under its id (refused as the old version's, which is not said as a refusal), the new version's own initialisation creates ALL its starting values, a change made meanwhile waits and is then saved on top of them, and the new version is drawn with them", async () => {
+    const { a, block } = await uninitialised("request");
+    const id = inits()[0]!.id;
+    await publishSecondVersion(a);
+    // The old request, asked again when the new version starts, is kept back on its way: nothing is settled yet.
+    lose.holdInit = true;
     block.render(a.owner());
-    await until(() => block.revision() === "2", "the interface at revision 2", block.container);
-    await until(() => initLine(block) === null, "the unconfirmed line to go", block.container);
-    // What this library head does: the new program's initialisation waits on the OLD frozen request, which is sent again and refused (STALE_EVENT).
-    expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:lost", "same:200"]);
+    await until(() => block.revision() === "2" && block.text().includes("Version two."), "version 2, drawn", block.container);
+    await until(() => lose.releaseInit !== null, "the old request, on its way again");
+    // While it is unanswered: the line stands, and a change made in the new version waits (it is not sent on an unconfirmed state).
+    expect(initLine(block)).toBe(STARTING);
+    block.button("Tick")!.click();
+    await sleep(250);
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:lost"]);
+    expect(initLine(block)).toBe(STARTING);
+    expect(block.line()).toBeNull();
     expect(a.read()?.revision ?? 0).toBe(0);
+
+    lose.releaseInit!();
+    lose.releaseInit = null;
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the change that waited, at the server", block.container);
+    // On the wire, in this order: the old request again (its own id), the NEW version's initialisation (another id), then the change.
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:200", "init:NEW:200", "set:own:200"]);
+    // The server has EVERY starting value of the new version (also the one only it has), and the change on top of them.
+    expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true, mood: "calm" } });
+    expect(Object.keys(a.read()!.state).sort()).toEqual(["mood", "savedNote", "ticked"]);
+    // Drawn: the new program, with its values.
+    await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
+    expect(block.text()).toContain("Version two.");
+    expect(block.text()).toContain("Mood: calm");
+    expect(block.text()).not.toContain("Not submitted yet.");
+    // Nothing is said as refused or withdrawn: the old request's end is not news, and nothing of the person's was lost.
+    expect(block.data("block-init-refused")).toBeNull();
+    expect(block.line()).toBeNull();
+    expect(block.earlier()).toBeNull();
+    expect(initCheck(block)).toBeNull();
+  });
+
+  it("the server TOOK the old initialisation and its answer was lost, the page has heard nothing of that state (its event stream is behind), and the interface gets a NEWER VERSION: the new version gets the state the server has (no second initialisation on the wire); a change made in the new version before that is withdrawn, and said as 'the saved state was updated first'; the new version is drawn on that state", async () => {
+    const { a, block } = await uninitialised("answer", 1, false);
+    const id = inits()[0]!.id;
+    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    await publishSecondVersion(a);
+    lose.holdInit = true;
+    block.render(a.owner());
+    await until(() => block.revision() === "2" && block.text().includes("Version two."), "version 2, drawn", block.container);
+    await until(() => lose.releaseInit !== null, "the old request, on its way again");
+    // Unanswered still: the line stands; a change made now is made on a state that is not the saved one, and waits.
+    expect(initLine(block)).toBe(STARTING);
+    block.button("Tick")!.click();
+    await sleep(250);
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:lost"]);
+    expect(block.line()).toBeNull();
+
+    lose.releaseInit!();
+    lose.releaseInit = null;
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    await until(() => block.line() !== null, "the line for the change that was made too early", block.container);
+    // Withdrawn, not sent: the state it was made on was not the saved one. By the reason, in the page's sentence for it.
+    expect(block.line()).toBe(CONFLICT);
+    await sleep(200);
+    // One initialisation id ever; the new version sent none; the change was never sent.
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:200"]);
+    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    expect(block.data("block-init-refused")).toBeNull();
+    // Drawn: the new program on the saved state (not ticked), with its own starting value where the saved state has none.
+    expect(block.text()).toContain("Version two.");
+    expect(block.text()).toContain("Not ticked.");
+    expect(block.text()).toContain("Mood: calm");
+    // The person does it again: sent and saved, and the line goes.
+    block.button("Tick")!.click();
+    await until(() => a.read()?.state.ticked === true, "the change, made again", block.container);
+    await until(() => block.text().includes("Ticked.") && block.line() === null, "the tick in the interface, and the line gone", block.container);
+    expect(wire(id).slice(2)).toEqual(["set:own:200"]);
+  });
+
+  it("the same order on a page whose event stream is LIVE: the server's push has already told it the saved state, so the new version starts on it at once (the line goes without a request), a change made then is made on the saved state: it waits for the old request's end and is saved; nothing is withdrawn, and no second initialisation is sent", async () => {
+    const { a, block } = await uninitialised("answer");
+    const id = inits()[0]!.id;
+    await publishSecondVersion(a);
+    lose.holdInit = true;
+    block.render(a.owner());
+    await until(() => block.revision() === "2" && block.text().includes("Version two."), "version 2, drawn", block.container);
+    await until(() => lose.releaseInit !== null, "the old request, on its way again");
+    // The new version was given the saved state (a snapshot): its starting state IS confirmed, and the line is gone.
+    expect(initLine(block)).toBeNull();
+    expect(block.text()).toContain("Not ticked.");
+    block.button("Tick")!.click();
+    await sleep(250);
+    // The old request is still out: the change waits behind it.
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:lost"]);
+    lose.releaseInit!();
+    lose.releaseInit = null;
+    await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the change at the server", block.container);
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:200", "set:own:200"]);
+    expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
+    await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
+    expect(block.line()).toBeNull();
+    expect(block.earlier()).toBeNull();
+    expect(block.data("block-init-refused")).toBeNull();
+  });
+
+  it("the ONE case in which the 'refused' line is still said: the server has a newer version that this page has NOT drawn yet, and the person checks: the old request is really refused (STALE_EVENT), and no initialisation of a newer version of this page stands behind it", async () => {
+    const { a, block } = await uninitialised("request");
+    const id = inits()[0]!.id;
+    await publishSecondVersion(a);
+    // The block still runs version 1 (the page has not been given the new message).
+    expect(block.revision()).toBe("1");
+    block.data("block-init-retry")!.click();
+    await until(() => initLine(block) === null, "the unconfirmed line to go", block.container);
+    await until(() => block.data("block-init-refused") !== null, "the line about the refusal", block.container);
     expect(block.data("block-init-refused")!.textContent).toBe("The server refused the request for this interface's starting state, so nothing was saved by it. What you change here is no longer held back.");
     expect(block.data("block-init-refused")!.dataset.code).toBe("STALE_EVENT");
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:200"]);
+    expect(a.read()?.revision ?? 0).toBe(0);
     expect(block.data("block-init-retry")).toBeNull();
-    // True to its word: a change is sent now.
-    block.button("Tick")!.click();
-    await until(() => a.read()?.state.ticked === true, "the change at the server", block.container);
-    expect(sent.at(-1)).toMatchObject({ what: "set", status: 200 });
+    // When the page is given the new version, it initialises itself (its own request, all its starting values), and the line about the old refusal goes.
+    block.render(a.owner());
+    await until(() => block.revision() === "2" && block.text().includes("Version two."), "version 2, drawn", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the new version's starting state at the server", block.container);
+    expect(a.read()).toMatchObject({ state: { savedNote: "", ticked: false, mood: "calm" } });
+    expect(wire(id)).toEqual(["init:old:lost", "init:old:200", "init:NEW:200"]);
+    await until(() => block.data("block-init-refused") === null, "the refusal line to go", block.container);
   });
 });

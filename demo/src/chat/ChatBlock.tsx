@@ -228,7 +228,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    */
   const without = useCallback((kind: CheckKind) => (connection.accessRefused ? checked(kind, "no-access", connection.accessCause) : checked(kind, "still")), [connection, checked]);
   const [waiting] = useState((): Waiting => ({
-    init(operationId: string, how: "unsure" | "settled" | "refused", code?: string) {
+    init(operationId: string, how: "unsure" | "settled" | "refused", code?: string, cause?: AccessCause) {
       if (how !== "unsure") {
         // Answered: there is no initialisation without an answer any more. A refusal of one
         // that HAD been unconfirmed is said (its line just went; silence would read as "confirmed").
@@ -248,19 +248,20 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       // A later initialisation of the surface waits on the first request: the block holds ONE as unanswered.
       unsure.current.init = operationId;
       setInitOpen(true);
-      // As for a change: declined by the bridge (its code; for FORBIDDEN its cause, read inside this call), or asked and no answer again.
-      if (code === "FORBIDDEN") checked("init", "no-access", paneRef.current?.suspensionCause() ?? null);
+      // As for a change: declined by the bridge (its code; for FORBIDDEN the cause frozen on this receipt), or asked and no answer again.
+      if (code === "FORBIDDEN") checked("init", "no-access", cause ?? paneRef.current?.suspensionCause() ?? null);
       else if (code === "RETRY_BUDGET_EXHAUSTED") checked("init", checkResultOf(code));
       else if (!first && checking.current) without("init");
     },
-    unsure(request: string, code: string | undefined) {
+    unsure(request: string, code: string | undefined, cause?: AccessCause) {
       if (!request.startsWith("w:")) return;
       const first = !unsure.current.write.has(request);
       unsure.current.write.add(request);
       // The bridge did not ask the server, and says why by its code (no access; its bounds for asking by itself).
-      // FORBIDDEN: the bridge is suspended; its receipt has no cause, so the bridge's cause is read
-      // HERE, inside the call in which it declined (it is the cause of this decision).
-      if (code === "FORBIDDEN") checked("write", "no-access", paneRef.current?.suspensionCause() ?? null);
+      // FORBIDDEN: the bridge is suspended, and its receipt says for what cause (frozen at that
+      // decision). Only a receipt without one (an older bridge) falls back to the bridge's
+      // cause read HERE, inside the call in which it declined.
+      if (code === "FORBIDDEN") checked("write", "no-access", cause ?? paneRef.current?.suspensionCause() ?? null);
       else if (code === "RETRY_BUDGET_EXHAUSTED") checked("write", checkResultOf(code));
       // Asked, and no answer again. (The first "no answer" of a request is not the result of a check.)
       else if (!first && checking.current) without("write");

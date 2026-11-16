@@ -6,8 +6,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 import type { Diagnostic } from "@genui/protocol";
 import { prepare } from "@genui/session";
 import type { FrameResult, Prepared } from "@genui/session";
-import { SproutSurface, createEphemeralState, createSourceStream } from "../src/index";
-import type { EmitActionEffect, InitStateEffect, ProposeStateEffect, SourceStream, SourceStreamEvent, SproutCallKind, SproutHostAdapters, SproutResultInfo } from "../src/index";
+import { SproutSurface, createEphemeralState, createSourceStream, useSproutSurface } from "../src/index";
+import type { EmitActionEffect, InitStateEffect, ProposeStateEffect, RendererMap, SourceStream, SourceStreamEvent, SproutCallKind, SproutHostAdapters, SproutResultInfo } from "../src/index";
+import type { Catalog } from "@genui/protocol";
 import { TEST_CATALOG, TEST_COMPONENTS, frame, mount, recordingEngine, text } from "./helpers";
 
 let prepared: Prepared;
@@ -425,6 +426,304 @@ describe('sourceRevision="local": a host without a source authority', () => {
     expect(text(m.container)).toBe("two n 0k 0saygo");
     expect(w.results[w.results.length - 1]!.info).toEqual({ revisionSpace: "authority", sourceRevision: 1 });
     expect(w.sourceCodes()).toEqual([]);
+    m.unmount();
+  });
+});
+
+// Navigation has ONE gate. In a preview nothing reaches the host's openLink by any way
+// (an <a> of the tree, a catalog component's anchor, a component's own call, the guest's
+// raft.openLink), and the document holds no href for the browser to follow by itself.
+describe("links: one gate to the host, shut in a preview", () => {
+  const LINKS = `export default function A() {
+  const [n, setN] = useState(0);
+  return (
+    <div>
+      <a id="plain" href="https://example.com/plain" target="_blank">plain <b>bold</b></a>
+      <a id="counted" href={"https://example.com/counted/" + n} onClick={() => setN(n + 1)}>counted {n}</a>
+      <Link href="https://example.com/component">component</Link>
+      <Opener />
+      <button id="guest" onClick={() => raft.openLink("https://example.com/from-guest")}>guest</button>
+    </div>
+  );
+}
+`;
+  const catalog: Catalog = { ...TEST_CATALOG, components: { ...TEST_CATALOG.components, Opener: { props: {} } } };
+  // A catalog component that asks the surface itself (what a registered Link may do).
+  function Opener() {
+    const surface = useSproutSurface();
+    return <button type="button" id="direct" onClick={() => surface?.openLink("https://example.com/direct")}>direct</button>;
+  }
+  const components: RendererMap = { ...TEST_COMPONENTS, Opener };
+  const HELD = "data-sprout-held-href";
+  const ui = (opened: [string, string][], w: ReturnType<typeof watcher>, revision?: number | "local") => (
+    <SproutSurface engine={prepared} surfaceId="s" catalog={catalog} components={components} profile="web-open/1" source={LINKS} {...(revision === undefined ? {} : { sourceRevision: revision })} host={{ openLink: (url, info) => void opened.push([info.from, url]) }} onResult={w.onResult} onDiagnostics={w.onDiagnostics} />
+  );
+  const anchor = (container: HTMLElement, label: string) => [...container.querySelectorAll("a")].find((a) => a.textContent!.startsWith(label))!;
+  /** Every way a person activates a link: a click (also what Enter on a focused link is), with modifier keys, the middle button. */
+  const activations = (): MouseEvent[] => [
+    new MouseEvent("click", { bubbles: true, cancelable: true }),
+    new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }),
+    new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
+    new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }),
+    new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }),
+  ];
+
+  it("a preview: a plain anchor, a registered Link, a component's own openLink and raft.openLink open nothing; no href is in the document", () => {
+    const opened: [string, string][] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    expect(space(m.container)).toBe("preview");
+    // What the reader has: the words, without an address to follow and without a target.
+    for (const a of m.container.querySelectorAll("a")) {
+      expect([a.hasAttribute("href"), a.hasAttribute("target"), a.href]).toEqual([false, false, ""]);
+    }
+    expect(anchor(m.container, "plain").getAttribute(HELD)).toBe("https://example.com/plain");
+    expect(anchor(m.container, "component").getAttribute(HELD)).toBe("https://example.com/component");
+    const said = () => w.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY" && d.phase === "action");
+    for (const label of ["plain", "component"]) {
+      for (const event of activations()) {
+        const before = said().length;
+        // On a child of the anchor too.
+        (anchor(m.container, label).querySelector("b") ?? anchor(m.container, label)).dispatchEvent(event);
+        expect(event.defaultPrevented, `${label} ${event.type}`).toBe(true);
+        expect(said().length).toBe(before + 1);
+        expect(said()[before]!.message).toBe("the link was not opened: this surface is a preview without a source revision (nothing is sent or opened from it)");
+      }
+    }
+    press(m.container, "direct");
+    expect(said().at(-1)!.message).toContain("is a preview without a source revision");
+    press(m.container, "guest");
+    // The guest's call is refused by the session, with the same code and phase.
+    expect(said().at(-1)).toMatchObject({ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: expect.stringContaining("raft.openLink was not sent") });
+    expect(opened).toEqual([]);
+    expect(w.results.flatMap((r) => r.result.effects)).toEqual([]);
+    m.unmount();
+  });
+
+  it("a preview: an anchor React draws again with another href is without one again (after every commit)", () => {
+    const opened: [string, string][] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    const counted = () => anchor(m.container, "counted");
+    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, "https://example.com/counted/0"]);
+    // The guest's own handler still runs (local state), and its new href does not reach the document.
+    counted().click();
+    expect(counted().textContent).toBe("counted 1");
+    expect([counted().hasAttribute("href"), counted().getAttribute(HELD)]).toEqual([false, "https://example.com/counted/1"]);
+    expect(opened).toEqual([]);
+    m.unmount();
+  });
+
+  it.each([["the host's revision", 7], ["local numbers", "local"]] as const)("with %s the same four ways all end at the host's openLink, through the gate, and the hrefs are in the document", (_name, revision) => {
+    const opened: [string, string][] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w, revision));
+    expect(anchor(m.container, "plain").getAttribute("href")).toBe("https://example.com/plain");
+    expect(anchor(m.container, "plain").getAttribute("target")).toBe("_blank");
+    expect(m.container.querySelectorAll(`[${HELD}]`)).toHaveLength(0);
+    for (const event of activations()) {
+      anchor(m.container, "plain").dispatchEvent(event);
+      // Never the browser's own navigation, also not with a target or a modifier key.
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(opened).toEqual(Array.from({ length: 5 }, () => ["link", "https://example.com/plain"]));
+    anchor(m.container, "component").click();
+    press(m.container, "direct");
+    press(m.container, "guest");
+    expect(opened.slice(5)).toEqual([["link", "https://example.com/component"], ["link", "https://example.com/direct"], ["guest", "https://example.com/from-guest"]]);
+    expect(w.diagnostics.filter((d) => d.phase === "action")).toEqual([]);
+    m.unmount();
+  });
+
+  it("a preview that gets its revision: the addresses and the target are back in the document and the links open", () => {
+    const opened: [string, string][] = [];
+    const w = watcher();
+    const m = mount(ui(opened, w));
+    expect(anchor(m.container, "plain").hasAttribute("href")).toBe(false);
+    m.render(ui(opened, w, 5));
+    expect(space(m.container)).toBe("authority");
+    for (const [label, url] of [["plain", "https://example.com/plain"], ["counted", "https://example.com/counted/0"], ["component", "https://example.com/component"]] as const) {
+      expect(anchor(m.container, label).getAttribute("href"), label).toBe(url);
+    }
+    expect(anchor(m.container, "plain").getAttribute("target")).toBe("_blank");
+    expect(m.container.querySelectorAll(`[${HELD}], [data-sprout-held-target], [data-sprout-held-href-attribute]`)).toHaveLength(0);
+    anchor(m.container, "plain").click();
+    expect(opened).toEqual([["link", "https://example.com/plain"]]);
+    // And back to a preview (the source is edited again, not published yet): shut again.
+    m.render(ui(opened, w));
+    expect(anchor(m.container, "plain").hasAttribute("href")).toBe(false);
+    anchor(m.container, "plain").click();
+    expect(opened).toHaveLength(1);
+    m.unmount();
+  });
+});
+
+// A listener may call the handle from inside a notification. A run's steps stay on that
+// run: a publication that is overtaken stops, and never writes into the run that replaced it.
+describe("the handle under re-entrant listeners", () => {
+  const finishedPreview = () => {
+    const stream = createSourceStream();
+    const run = stream.start();
+    run.appendSource(ONE);
+    run.finishSource({ length: ONE.length });
+    return stream;
+  };
+  const snapshot = (stream: SourceStream) => ({ sourceRevision: stream.sourceRevision, text: stream.text, state: stream.state, finishCheck: stream.finishCheck });
+
+  it("start(8) from inside the reset notification of publish(7): publish says false; run 8 is empty and open", () => {
+    const stream = finishedPreview();
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    stream.subscribe((event) => {
+      if (event.type === "reset" && event.sourceRevision === 7) eight = stream.start({ sourceRevision: 8 });
+    });
+    expect(stream.publish(7)).toBe(false);
+    expect(snapshot(stream)).toEqual({ sourceRevision: 8, text: "", state: "open", finishCheck: undefined });
+    expect([eight!.sourceRevision, eight!.live]).toEqual([8, true]);
+    // Run 8 is its writer's: it takes its own text and its own end.
+    expect(eight!.appendSource(TWO)).toBe(true);
+    expect(eight!.finishSource()).toBe(true);
+    expect(snapshot(stream)).toMatchObject({ sourceRevision: 8, text: TWO, state: "finished" });
+  });
+
+  it("start(8) from inside the append notification of publish(7): the old text is not finished into run 8", () => {
+    const stream = finishedPreview();
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    stream.subscribe((event) => {
+      if (event.type === "append" && stream.sourceRevision === 7) eight = stream.start({ sourceRevision: 8 });
+    });
+    expect(stream.publish(7)).toBe(false);
+    expect(snapshot(stream)).toEqual({ sourceRevision: 8, text: "", state: "open", finishCheck: undefined });
+    expect(eight!.live).toBe(true);
+  });
+
+  it("reset() and cancel() from inside the reset notification of publish(7): nothing more of the publication happens", () => {
+    const reset = finishedPreview();
+    reset.subscribe((event) => {
+      if (event.type === "reset" && event.sourceRevision === 7) reset.reset();
+    });
+    expect(reset.publish(7)).toBe(false);
+    expect(snapshot(reset)).toEqual({ sourceRevision: undefined, text: "", state: "open", finishCheck: undefined });
+
+    const cancelled = finishedPreview();
+    cancelled.subscribe((event) => {
+      if (event.type === "reset" && event.sourceRevision === 7) cancelled.cancel("no");
+    });
+    expect(cancelled.publish(7)).toBe(false);
+    // Run 7 was stopped before its text: it is a cancelled run without text, not a finished one.
+    expect(snapshot(cancelled)).toEqual({ sourceRevision: 7, text: "", state: "cancelled", finishCheck: undefined });
+    expect(cancelled.message).toBe("no");
+  });
+
+  it("a listener that does not re-enter: publish is the whole publication, as before", () => {
+    const stream = finishedPreview();
+    const events: string[] = [];
+    stream.subscribe((event) => events.push(event.type));
+    expect(stream.publish(7)).toBe(true);
+    expect(events).toEqual(["reset", "append", "finish"]);
+    expect(snapshot(stream)).toEqual({ sourceRevision: 7, text: ONE, state: "finished", finishCheck: { length: ONE.length } });
+  });
+
+  it("start(8) from inside the reset notification of start(7): the writer returned for 7 is 7's (not live), never run 8's", () => {
+    const stream = createSourceStream();
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    stream.subscribe((event) => {
+      if (event.type === "reset" && event.sourceRevision === 7) eight = stream.start({ sourceRevision: 8 });
+    });
+    const seven = stream.start({ sourceRevision: 7 });
+    expect([seven.sourceRevision, seven.live, seven.revision < eight!.revision]).toEqual([7, false, true]);
+    expect([seven.appendSource(ONE), seven.finishSource(), seven.cancel(), seven.fail("x")]).toEqual([false, false, false, false]);
+    expect(snapshot(stream)).toEqual({ sourceRevision: 8, text: "", state: "open", finishCheck: undefined });
+    expect(eight!.live).toBe(true);
+  });
+
+  it("an event of a run is not told to the listeners that were already told of the next run", () => {
+    const stream = createSourceStream();
+    const second: string[] = [];
+    // The first listener starts run 8 when run 7's text arrives; the second only records.
+    stream.subscribe((event) => {
+      if (event.type === "append" && stream.sourceRevision === 7) stream.start({ sourceRevision: 8 });
+    });
+    stream.subscribe((event) => second.push(event.type === "reset" ? `reset:${String(event.sourceRevision)}` : event.type === "append" ? `append:${event.text}` : event.type));
+    const seven = stream.start({ sourceRevision: 7 });
+    seven.appendSource("of seven");
+    // Not [..., "reset:8", "append:of seven"]: that would be seven's text read as eight's.
+    expect(second).toEqual(["reset:7", "reset:8"]);
+    // The same for a reset that is overtaken inside its own notification.
+    const third = createSourceStream();
+    const told: string[] = [];
+    third.subscribe((event) => {
+      if (event.type === "reset" && event.sourceRevision === 7) third.start({ sourceRevision: 8 });
+    });
+    third.subscribe((event) => told.push(event.type === "reset" ? `reset:${String(event.sourceRevision)}` : event.type));
+    third.start({ sourceRevision: 7 });
+    expect(told).toEqual(["reset:8"]);
+  });
+});
+
+describe("a surface whose host starts the next run from a callback", () => {
+  it("onResult of revision 7's finish starts run 8: the surface ends on 8 with 8's text; nothing of 7 is applied to 8", () => {
+    const w = watcher();
+    const stream = createSourceStream();
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    const onResult = (result: FrameResult, kind: SproutCallKind, info: SproutResultInfo) => {
+      w.onResult(result, kind, info);
+      if (kind === "finish" && info.sourceRevision === 7 && eight === null) eight = stream.start({ sourceRevision: 8 });
+    };
+    const m = mount(<SproutSurface {...base} engine={prepared} stream={stream} onResult={onResult} onDiagnostics={w.onDiagnostics} />);
+    const seven = stream.start({ sourceRevision: 7 });
+    seven.appendSource(ONE);
+    seven.finishSource();
+    expect(stream.sourceRevision).toBe(8);
+    expect(text(m.container)).toBe("one n 0k 0saygo");
+    eight!.appendSource(TWO);
+    eight!.finishSource();
+    expect(text(m.container)).toBe("two n 0k 0saygo");
+    expect(w.frameRevisions()).toEqual([7, 8]);
+    expect(w.sourceCodes()).toEqual([]);
+    m.unmount();
+  });
+
+  it("a publication overtaken from the surface's own callback: publish(7) is false, the surface follows run 8", () => {
+    const w = watcher();
+    const stream = createSourceStream();
+    const preview = stream.start();
+    preview.appendSource(ONE);
+    preview.finishSource();
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    const onResult = (result: FrameResult, kind: SproutCallKind, info: SproutResultInfo) => {
+      w.onResult(result, kind, info);
+      // The first result of the formal instance (revision 7's text arriving): the host has a newer one already.
+      if (info.revisionSpace === "authority" && eight === null) eight = stream.start({ sourceRevision: 8 });
+    };
+    const m = mount(<SproutSurface {...base} engine={prepared} stream={stream} onResult={onResult} onDiagnostics={w.onDiagnostics} />);
+    expect(stream.publish(7)).toBe(false);
+    expect([stream.sourceRevision, stream.text, stream.state]).toEqual([8, "", "open"]);
+    eight!.appendSource(TWO);
+    eight!.finishSource();
+    expect(text(m.container)).toBe("two n 0k 0saygo");
+    expect(w.results[w.results.length - 1]!.info).toEqual({ revisionSpace: "authority", sourceRevision: 8 });
+    expect(w.sourceCodes()).toEqual([]);
+    m.unmount();
+  });
+
+  it("a cancelled run of which nothing had arrived, and a callback that starts the next run while it is made known: the next run is not the one that is ended", () => {
+    const w = watcher();
+    const stream = createSourceStream({ sourceRevision: 7 });
+    let eight: ReturnType<SourceStream["start"]> | null = null;
+    const onResult = (result: FrameResult, kind: SproutCallKind, info: SproutResultInfo) => {
+      w.onResult(result, kind, info);
+      if (kind === "source" && eight === null) eight = stream.start({ sourceRevision: 8 });
+    };
+    const m = mount(<SproutSurface {...base} engine={prepared} stream={stream} onResult={onResult} onDiagnostics={w.onDiagnostics} />);
+    // Revision 7 is stopped before any text: the surface makes it known ("source") and then ends it ("abandon").
+    stream.cancel("stopped");
+    expect(stream.sourceRevision).toBe(8);
+    expect(w.results.filter((r) => r.kind === "abandon")).toEqual([]);
+    eight!.appendSource(TWO);
+    eight!.finishSource();
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
+    expect(text(m.container)).toBe("two n 0k 0saygo");
+    expect(w.results[w.results.length - 1]!.info).toEqual({ revisionSpace: "authority", sourceRevision: 8 });
     m.unmount();
   });
 });

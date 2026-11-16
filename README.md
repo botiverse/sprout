@@ -202,7 +202,13 @@ transport.onDone = () => run.finishSource();
   A preview has no state, action or navigation adapter whatever `host` holds: a shared
   write is not accepted, a reply or a link is not delivered, each said as
   `UNSUPPORTED_CAPABILITY` (and one `EFFECT_SUPPRESSED` when the surface is made with
-  adapters it does not use); `info.sourceRevision` is null and `data-sprout-revision-space`
+  adapters it does not use). Navigation has one gate (`SproutSurface.tsx`, `openLink`):
+  an `<a>` of the tree, a catalog component's anchor or its own
+  `useSproutSurface().openLink`, and the guest's `raft.openLink` all end there, and in a
+  preview none of them reaches `host.openLink`. A preview's anchors also have no `href`
+  and no `target` in the document (kept as `data-sprout-held-href` / `-target`, put back
+  when the surface gets its revision), so the browser has nothing to follow by itself
+  (context menu, drag, middle click): the reader sees the link's words without a link; `info.sourceRevision` is null and `data-sprout-revision-space`
   is `preview`. When the source is published, give it its revision: `stream.publish(n)`
   (the finished preview's text as a new run that is revision n), any
   `stream.start({ sourceRevision: n })`, or `source` + `sourceRevision={n}`. The surface

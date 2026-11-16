@@ -44,6 +44,18 @@
  *   - `sourceRevision: "local"`: the surface numbers the revisions itself and sends
  *     effects under those numbers. Only for a host WITHOUT a source authority (a lab, a
  *     test, a document page): against an authoritative host such numbers are wrong.
+ *
+ * RE-ENTRANCY. Listeners are called synchronously, and a listener may call the handle
+ * (a surface's callback that starts the next run). Two rules keep a run's steps on that
+ * run:
+ *   - an event is OF the run that was current when it was made. Once a listener has
+ *     moved the handle to another run, the listeners that have not been told yet are not
+ *     told that event any more: they got the new run's `reset` (and what followed)
+ *     already, and an old run's text or end after that would be read as the new run's;
+ *   - a method of several steps (`start`, `publish`) holds the number of the run IT made
+ *     and looks again after every notification: when that run has been replaced it stops
+ *     and touches nothing of the replacer (`publish` returns false; the writer `start`
+ *     returns is the replaced run's and is not live).
  */
 /** A run's source revision: the host's number, "local" (surface-numbered, no authority), or none (a preview). */
 export type SourceBinding = number | "local" | undefined;
@@ -96,7 +108,9 @@ export interface SourceStream {
    * same completion check, or `check`). For a finished preview run; it also re-binds a
    * finished run of another binding. Returns false and does nothing when the current run
    * is not finished (an open, cancelled or failed run has no source to publish) or
-   * `sourceRevision` is not an integer >= 0.
+   * `sourceRevision` is not an integer >= 0. Also false when a listener replaced the
+   * run of this publication while it was being made (it started another run from a
+   * notification): the publication stops there and the other run is left as it is.
    */
   publish(sourceRevision: number, check?: { digest?: string; length?: number }): boolean;
   /** The binding of the current run (see the header). */
@@ -122,7 +136,24 @@ export function createSourceStream(initial: { text?: string; finished?: boolean;
   let finishCheck: { digest?: string; length?: number } | undefined;
   const listeners = new Set<(event: SourceStreamEvent) => void>();
   const emit = (event: SourceStreamEvent) => {
-    for (const listener of [...listeners]) listener(event);
+    // The event is of the run that is current now (a reset's: the run it began).
+    const of = revision;
+    for (const listener of [...listeners]) {
+      // A listener moved the handle on: the rest have the new run's events already.
+      if (revision !== of) return;
+      listener(event);
+    }
+  };
+  /** A new run; returns ITS number (after the notification the handle may be on a later one). */
+  const begin = (next: { sourceRevision?: number | "local" } | undefined): number => {
+    text = "";
+    state = "open";
+    message = undefined;
+    finishCheck = undefined;
+    const mine = ++revision;
+    binding = next?.sourceRevision;
+    emit(binding === undefined ? { type: "reset" } : { type: "reset", sourceRevision: binding });
+    return mine;
   };
   const end = (next: "cancelled" | "error", why: string | undefined): void => {
     if (state !== "open") return;
@@ -156,27 +187,27 @@ export function createSourceStream(initial: { text?: string; finished?: boolean;
       end("error", why);
     },
     reset(next) {
-      text = "";
-      state = "open";
-      message = undefined;
-      finishCheck = undefined;
-      revision++;
-      binding = next?.sourceRevision;
-      emit(binding === undefined ? { type: "reset" } : { type: "reset", sourceRevision: binding });
+      begin(next);
     },
     publish(sourceRevision, check) {
       if (state !== "finished" || !Number.isSafeInteger(sourceRevision) || sourceRevision < 0) return false;
       const published = text;
       const completion = check ?? finishCheck;
-      stream.reset({ sourceRevision });
+      // Every step is of the run made here. A listener may start another run from inside
+      // a notification: then this publication is over, and the other run is not written to.
+      const mine = begin({ sourceRevision });
+      const still = () => revision === mine && state === "open";
+      if (!still()) return false;
       stream.appendSource(published, 0);
+      if (!still()) return false;
       stream.finishSource(completion);
       return true;
     },
     start(next) {
-      stream.reset(next);
-      const mine = revision;
-      const bound = binding;
+      const bound = next?.sourceRevision;
+      // The run made here, also when a listener replaced it before this returns (the
+      // writer is then that replaced run's: not live, and never the replacer's).
+      const mine = begin(next);
       const live = () => revision === mine && state === "open";
       const when = (run: () => void): boolean => {
         if (!live()) return false;

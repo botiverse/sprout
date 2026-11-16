@@ -277,6 +277,11 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
 const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
+/** A preview's anchors: where the address, the attribute it was in and the target are kept while they are out of the document. */
+const HELD_HREF = "data-sprout-held-href";
+const HELD_NAME = "data-sprout-held-href-attribute";
+const HELD_TARGET = "data-sprout-held-target";
+
 const spaceOf = (binding: SourceBinding): SproutRevisionSpace => (typeof binding === "number" ? "authority" : binding === "local" ? "local" : "preview");
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
@@ -344,6 +349,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const space = spaceOf(stream ? stream.sourceRevision : sourceRevision);
   const spaceRef = useRef(space);
   spaceRef.current = space;
+  /** The link gate (declared below), for the effect handler above it. */
+  const openLinkRef = useRef<(url: string, from: "link" | "guest") => void>(() => {});
   /** > 0 while a call runs inside a React lifecycle: its frames are set, not flushed. */
   const inLifecycle = useRef(0);
   // Callbacks and adapters in a ref: the surface outlives any single render.
@@ -420,7 +427,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       if (host?.emitAction) host.emitAction(effect, reply);
       else reply({ requestId: effect.requestId, status: "unsupported" });
     } else if (effect.type === "navigate") {
-      host?.openLink?.(effect.url, { surfaceId: effect.surfaceId, from: "guest" });
+      // The same gate as a link of the tree (below): one way to the host's openLink.
+      openLinkRef.current(effect.url, "guest");
     }
   };
 
@@ -528,6 +536,12 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       rebind((n) => n + 1);
       return;
     }
+    // The handle's run this effect reads. A session call hands results to the host's
+    // callbacks, and a callback may start another run on the handle: every step below
+    // that follows such a call looks again and does nothing more for a run that is gone.
+    // `handleRun`: the handle's run (its local count) that `revision` below stands for.
+    const readAt = stream.revision;
+    let handleRun = readAt;
     let revision = numberOf(binding);
     // The session knows this revision (something of it was given to it).
     let begun = false;
@@ -538,8 +552,12 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     let handedOver = false;
     /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
     const abandon = (state: "cancelled" | "error", message: string | undefined) => {
+      const of = handleRun;
+      const mine = revision;
       // A revision of which nothing arrived yet is made known first, so that it can end.
-      if (!begun) call("source", surface, (s) => s.setSource({ revision, source: stream.text, finished: false }));
+      if (!begun) call("source", surface, (s) => s.setSource({ revision: mine, source: stream.text, finished: false }));
+      // That call's callbacks started another run on the handle: this end is not that run's.
+      if (handleRun !== of || stream.revision !== of) return;
       begun = true;
       ended = true;
       call("abandon", surface, (s) => s.abandonSource({ revision, state, ...(message === undefined ? {} : { message }) }));
@@ -554,11 +572,19 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
           call("source", surface, (s) => s.setSource({ revision, source: text, finished: false }));
           begun = true;
         }
-        if (stream.state === "finished") call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
-        else if (stream.state !== "open") abandon(stream.state, stream.message);
+        if (stream.revision === readAt) {
+          if (stream.state === "finished") call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
+          else if (stream.state !== "open") abandon(stream.state, stream.message);
+        }
       } finally {
         inLifecycle.current--;
       }
+    }
+    // A callback of the calls above moved the handle on before this effect subscribed: it
+    // was not told. Read the handle again from its start (a new session surface).
+    if (stream.revision !== readAt) {
+      rebind((n) => n + 1);
+      return;
     }
     return stream.subscribe((event) => {
       if (handedOver) return;
@@ -577,6 +603,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
           else flushSync(() => rebind((n) => n + 1));
           return;
         }
+        handleRun = stream.revision;
         binding = next;
         revision = numberOf(next);
         begun = false;
@@ -693,24 +720,69 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     return result !== null && !result.diagnostics.some((d) => d.code === "INVALID_EVENT" || d.code === "STALE_EVENT") && !(result.inert && result.inertReason === "frame-rejected" && !result.changed);
   }, [call, report]);
 
+  // THE gate to the host's openLink: an <a> of the tree, a catalog component's anchor or
+  // its own call (useSproutSurface().openLink) and the guest's raft.openLink all end
+  // here, and nothing else calls the adapter. A preview (no source revision) opens
+  // nothing by any of them, whatever adapter the host has: the same refusal the session
+  // gives the guest's raft.openLink there (UNSUPPORTED_CAPABILITY, phase "action").
   const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {
     if (viewRef.current.inert) return;
-    if (isSafeUrl(url) && !latest.current.host?.openLink) report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface has no host adapter for navigation", origin: "host" }], "renderer");
-    else if (isSafeUrl(url)) latest.current.host?.openLink?.(url, { surfaceId: latest.current.surfaceId, from });
-    else report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
+    if (!isSafeUrl(url)) report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
+    else if (spaceRef.current === "preview") report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface is a preview without a source revision (nothing is sent or opened from it)", origin: "host" }], "renderer");
+    else if (!latest.current.host?.openLink) report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface has no host adapter for navigation", origin: "host" }], "renderer");
+    else latest.current.host.openLink(url, { surfaceId: latest.current.surfaceId, from });
   }, [report]);
+  openLinkRef.current = openLink;
 
   // A link never navigates the page, whatever drew it (a web-open <a>, a catalog
   // component's anchor): the click is stopped here, before any handler, and the URL goes
-  // to the host. The guest's own click handler on the element still runs.
+  // to the host. The guest's own click handler on the element still runs. `click` is
+  // also what a keyboard activation and a click with a modifier key are; `auxclick` is
+  // the middle button. `target` has nothing to act on: the default is prevented.
   const interceptLink = useCallback((event: SyntheticEvent) => {
     const target = event.target as Element | null;
     const anchor = target && typeof target.closest === "function" ? target.closest("a") : null;
     if (!anchor || !event.currentTarget.contains(anchor)) return;
     event.preventDefault();
-    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? "";
+    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? anchor.getAttribute(HELD_HREF) ?? "";
     if (url !== "" && !url.startsWith("#")) openLink(url);
   }, [openLink]);
+  // In a preview an anchor has NO href in the document (and no target): what the browser
+  // does with a link by itself, past any click handler (the context menu's "open in a
+  // new tab", a drag to the tab bar, the status bar, the visited style), has nothing to
+  // follow. The address is kept on the element (data-sprout-held-href) so that a click
+  // can still say what was not opened, and it is put back when the surface gets its
+  // revision (React keeps the element when its props did not change). Whatever drew the
+  // anchor: the tree, or a catalog component's own markup. After every commit.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    if (space === "preview") {
+      for (const anchor of root.querySelectorAll("a")) {
+        for (const name of ["href", "xlink:href"]) {
+          const value = anchor.getAttribute(name);
+          if (value === null) continue;
+          anchor.setAttribute(HELD_HREF, value);
+          anchor.setAttribute(HELD_NAME, name);
+          anchor.removeAttribute(name);
+        }
+        const opens = anchor.getAttribute("target");
+        if (opens !== null) {
+          anchor.setAttribute(HELD_TARGET, opens);
+          anchor.removeAttribute("target");
+        }
+      }
+    } else {
+      for (const anchor of root.querySelectorAll(`a[${HELD_NAME}]`)) {
+        const name = anchor.getAttribute(HELD_NAME)!;
+        const value = anchor.getAttribute(HELD_HREF);
+        if (value !== null && anchor.getAttribute(name) === null) anchor.setAttribute(name, value);
+        const opens = anchor.getAttribute(HELD_TARGET);
+        if (opens !== null && anchor.getAttribute("target") === null) anchor.setAttribute("target", opens);
+        for (const held of [HELD_HREF, HELD_NAME, HELD_TARGET]) anchor.removeAttribute(held);
+      }
+    }
+  });
   // Nor does a form submit, whatever drew it.
   const interceptSubmit = useCallback((event: SyntheticEvent) => event.preventDefault(), []);
 

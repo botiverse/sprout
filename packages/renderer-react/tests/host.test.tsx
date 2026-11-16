@@ -194,7 +194,8 @@ describe("remote resources are denied unless the host's resolver returns a URL",
 `;
   it("no resolver: nothing remote is in the DOM; an image is its alt text; the block is drawn", () => {
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} onDiagnostics={seen.onDiagnostics} />);
+    // (With a revision of its own: a preview without one would hold the link's href back too.)
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} onDiagnostics={seen.onDiagnostics} />);
     const root = tree(m.container);
     expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
     // The only attribute anywhere that holds a remote URL is the link's href (a link fetches nothing).

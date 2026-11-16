@@ -1,0 +1,227 @@
+{
+ "format": "genui.session-vectors/1",
+ "protocol": "genui.tree/1",
+ "handDerived": true,
+ "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), pending (operations not answered). What a step does not state is not compared.",
+ "scenarios": [
+  {
+   "name": "a module body and an effect cannot write shared state or act; local state they may change",
+   "ruling": "4 (effect origins)",
+   "description": "The module body calls raft.reply; a mount effect calls the shared setter, raft.reply and a local setter. Ruling 4: render, module initialisation and useEffect may not submit shared writes, actions or replies; useEffect may update local state. So: no proposeState, no emitAction; three EFFECT_SUPPRESSED (the module's reply, the effect's write, the effect's reply), each naming its origin; the shared value stays 0 and the local value shows the effect ran. The only effect is the session's own initState (ruling 5).",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "raft.reply(\"from the module body\");\nexport default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [local, setLocal] = useState(\"idle\");\n  useEffect(() => { setV(1); raft.reply(\"from an effect\"); setLocal(\"ran\"); }, []);\n  return <Text>v {v} {local}</Text>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "codes": [
+       "EFFECT_SUPPRESSED",
+       "EFFECT_SUPPRESSED",
+       "EFFECT_SUPPRESSED"
+      ],
+      "messagesInclude": [
+       "[origin: module]",
+       "[origin: effect]"
+      ],
+      "text": "v 0 ran",
+      "effects": [
+       {
+        "type": "initState"
+       }
+      ],
+      "pending": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "a timer changes local state only; a click afterwards still writes",
+   "ruling": "4 (effect origins)",
+   "description": "A click starts a timer; the click itself asks for nothing. 200 ms later the timer callback calls the shared setter, a local setter, raft.reply and raft.openLink. Ruling 4: a timer may update local state within its budget and may not submit a shared write, an action, a reply or a navigation; an asynchronous callback does not inherit the click. So the tick emits no effect, queues nothing (pending 0), reports three EFFECT_SUPPRESSED naming the timer, and the tree shows the local change with the shared value unchanged. A later click on save is a real interaction: one proposeState on the confirmed revision 1.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [ticks, setTicks] = useState(0);\n  return (\n    <Stack>\n      <Text>v {v} ticks {ticks} </Text>\n      <Button onClick={() => { setTimeout(() => { setV(5); setTicks((t) => t + 1); raft.reply(\"later\"); raft.openLink(\"https://example.com/x\"); }, 100); }}>start</Button>\n      <Button onClick={() => setV(7)}>save</Button>\n    </Stack>\n  );\n}\n",
+     "expect": {
+      "status": "ready",
+      "codes": [],
+      "effects": [],
+      "text": "v 0 ticks 0 startsave"
+     }
+    },
+    {
+     "do": "click",
+     "label": "start",
+     "expect": {
+      "codes": [],
+      "effects": []
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 200,
+     "expect": {
+      "codes": [
+       "EFFECT_SUPPRESSED",
+       "EFFECT_SUPPRESSED",
+       "EFFECT_SUPPRESSED"
+      ],
+      "messagesInclude": [
+       "[origin: timer]"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "v 0 ticks 1 startsave"
+     }
+    },
+    {
+     "do": "click",
+     "label": "save",
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 1,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 7
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v 7 ticks 1 startsave"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a write in a component body is dropped, and does not loop",
+   "ruling": "4 (effect origins)",
+   "description": "The component calls the shared setter while it renders. Ruling 4: render may not submit a shared write. One EFFECT_SUPPRESSED naming the render; the value stays 0 (nothing was written, so nothing renders again).",
+   "options": {
+    "initialState": {
+     "revision": 3,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  if (v === 0) setV(1);\n  return <Text>v {v}</Text>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "codes": [
+       "EFFECT_SUPPRESSED"
+      ],
+      "messagesInclude": [
+       "[origin: render]"
+      ],
+      "effects": [],
+      "text": "v 0",
+      "pending": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "an effect that runs in the render after a click is not the click",
+   "ruling": "4 (effect origins)",
+   "description": "The click handler only sets local state; an effect that depends on it then calls the shared setter and raft.reply, inside the same dispatch. Ruling 4: only the formal interaction callback may propose a shared write or an external intent; useEffect may not. So the dispatch emits nothing and reports two EFFECT_SUPPRESSED naming the effect; the local state did change.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [armed, setArmed] = useState(false);\n  useEffect(() => { if (armed) { setV(9); raft.reply(\"auto\"); } }, [armed]);\n  return <Stack><Text>v {v} {armed ? \"armed\" : \"idle\"} </Text><Button onClick={() => setArmed(true)}>arm</Button></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v 0 idle arm"
+     }
+    },
+    {
+     "do": "click",
+     "label": "arm",
+     "expect": {
+      "codes": [
+       "EFFECT_SUPPRESSED",
+       "EFFECT_SUPPRESSED"
+      ],
+      "messagesInclude": [
+       "[origin: effect]"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "v 0 armed arm"
+     }
+    }
+   ]
+  },
+  {
+   "name": "agent code cannot dispatch to itself or reach the host's write function",
+   "ruling": "4 (effect origins)",
+   "description": "A timer tries to look like an interaction: it calls the runtime's dispatch entry point with the id of the save button's handler, and the host's write function by name. Ruling 4: timers do not gain the right through a general mechanism, and an asynchronous callback cannot inherit a gesture. The entry point refuses a call that does not come from the host (the callback throws: RUNTIME_ERROR); the write function is not a global at all (the callback records a ReferenceError in local state). No effect leaves, nothing is pending, v stays 0.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  const [note, setNote] = useState(\"-\");\n  useEffect(() => {\n    setTimeout(() => { try { __sharedWrite('{\"v\":3}'); } catch (e) { setNote(e.name); } }, 50);\n    setTimeout(() => { __dispatch(0, \"[]\"); }, 60);\n  }, []);\n  return <Stack><Button onClick={() => setV(7)}>save</Button><Text> v {v} {note}</Text></Stack>;\n}\n",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "save v 0 -"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 100,
+     "expect": {
+      "codes": [
+       "RUNTIME_ERROR"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "save v 0 ReferenceError"
+     }
+    }
+   ]
+  }
+ ]
+}

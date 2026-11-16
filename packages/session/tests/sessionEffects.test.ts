@@ -218,11 +218,11 @@ describe("effects of a finished surface", () => {
     surface.dispose();
   });
 
-  it("a render and a module body cannot send anything; a timer can write state but not act", () => {
+  it("a render, a module body, an effect and a timer cannot send anything (ruling 4): only an event can", () => {
     const fromRender = surfaceOf(prepared);
     const r = fromRender.setSource({ revision: 1, finished: true, source: `raft.reply("from the module body");\nexport default function A() {\n  const [v, setV] = useSharedState("v", 0);\n  useEffect(() => { setV(1); raft.reply("from an effect"); }, []);\n  return <Text>v {v}</Text>;\n}\n` });
     expect(r.effects.filter((e) => e.type !== "initState")).toEqual([]);
-    expect(codes(r).filter((c) => c === "EFFECT_SUPPRESSED").length).toBeGreaterThanOrEqual(2);
+    expect(r.diagnostics.filter((d) => d.code === "EFFECT_SUPPRESSED").map((d) => /\[origin: (\w+)\]/.exec(d.message)?.[1])).toEqual(["module", "effect", "effect"]);
     expect(allText(fromRender.current()!.tree)).toBe("v 0");
     fromRender.dispose();
 
@@ -232,9 +232,11 @@ describe("effects of a finished surface", () => {
     click(timed, "start");
     now = 200;
     const tick = timed.tick();
-    expect(tick.effects).toMatchObject([{ type: "proposeState", operations: [{ op: "set", key: "v", value: 5 }], baseRevision: 1 }]);
-    expect(codes(tick)).toEqual(["EFFECT_SUPPRESSED"]);
-    expect(allText(timed.current()!.tree)).toBe("v 5start");
+    // Step 5: a timer's write is dropped in the guest (it was a proposeState before), named by its origin, and not queued.
+    expect(tick.effects).toEqual([]);
+    expect(tick.diagnostics.map((d) => [d.code, d.phase, /\[origin: (\w+)\]/.exec(d.message)?.[1]])).toEqual([["EFFECT_SUPPRESSED", "state", "timer"], ["EFFECT_SUPPRESSED", "action", "timer"]]);
+    expect(timed.pendingOperations()).toEqual([]);
+    expect(allText(timed.current()!.tree)).toBe("v 0start");
     timed.dispose();
   });
 });

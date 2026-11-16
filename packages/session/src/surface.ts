@@ -63,6 +63,8 @@ interface Call {
   /** The guest was called: its schedule may have changed. */
   guest: boolean;
   deferred: boolean;
+  /** What the guest dropped by origin in this call, reported once each. */
+  denied: Set<string>;
   /** Raw requests of the guest during this call, in order. */
   writes: string[];
   replies: string[];
@@ -71,6 +73,15 @@ interface Call {
 
 /** Where a guest call came from, for what may leave the sandbox. */
 type Origin = "render" | "event" | "timer";
+
+/** The guest's own account of what agent code was running (sandboxRuntime.ts, "origins"). */
+const ORIGIN_TEXT: Record<string, string> = {
+  render: "a render",
+  module: "the module body",
+  effect: "an effect (useEffect body or cleanup)",
+  timer: "a timer or frame callback",
+  none: "code that is not an event handler",
+};
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
 
@@ -179,6 +190,19 @@ export class SurfaceImpl implements Surface {
         onReply: (text) => void this.cur?.replies.push(text),
         onOpenLink: (url) => void this.cur?.links.push(url),
         onSharedWrite: (json) => void this.cur?.writes.push(json),
+        // Ruling 4: only a dispatched, validated event may propose a shared-state write
+        // or an action. The guest dropped this one before anything changed; it is named
+        // here by its origin and nothing is kept for later.
+        onDenied: (what, origin, detail) => {
+          const from = ORIGIN_TEXT[origin] ?? ORIGIN_TEXT.none!;
+          const message =
+            what === "state"
+              ? `shared state write (${detail}) was dropped [origin: ${origin}]: ${from} may change local state only; only an event handler may write shared state`
+              : `raft.${what} was dropped [origin: ${origin}]: ${from} may not ask for an action; only an event handler may`;
+          if (!this.cur || this.cur.denied.has(message)) return;
+          this.cur.denied.add(message);
+          this.report("EFFECT_SUPPRESSED", what === "state" ? "state" : "action", message);
+        },
       },
       { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs, epoch: ++this.runtimeEpoch },
     );
@@ -213,7 +237,7 @@ export class SurfaceImpl implements Surface {
   // ---- the frame of a call ----------------------------------------------------------
 
   private open(): Call {
-    const call: Call = { diagnostics: [], effects: [], frame: null, guest: false, deferred: false, writes: [], replies: [], links: [] };
+    const call: Call = { diagnostics: [], effects: [], frame: null, guest: false, deferred: false, denied: new Set(), writes: [], replies: [], links: [] };
     this.cur = call;
     return call;
   }
@@ -352,14 +376,19 @@ export class SurfaceImpl implements Surface {
    * given the session's view back and the frame of that render replaces it.
    *
    *  - Before the strict program of this revision has rendered (streaming preview,
-   *    final-invalid, error): nothing leaves and nothing is kept for later.
-   *  - From a render or a module body (origin "render"): nothing leaves.
-   *  - From a timer: shared-state writes leave; reply / openLink do not (no person acted).
-   *  - From an event: all leave.
+   *    final-invalid): nothing leaves and nothing is kept for later.
+   *  - Only a call that is a dispatched event (origin "event") lets anything leave. In a
+   *    render (source, state) or a tick nothing leaves: a timer and an effect change
+   *    local state only (SPEC section 15, item 4).
+   * The guest runtime applies the same rule per piece of agent code (a useEffect body
+   * that runs in the render after a click is not the click) and drops such a request
+   * before it changes anything (onDenied above). What arrives here from a call that is
+   * not an event got past that, so it is checked again by the kind of call, and a write
+   * is taken back.
    */
   private settle(origin: Origin, json: string): string {
     const call = this.cur!;
-    const why = !this.effectsOpen ? "the source is not finished: interact again when it is" : origin === "render" ? "a render or the module body may not do this" : null;
+    const why = !this.effectsOpen ? "the source is not finished: interact again when it is" : origin === "render" ? "[origin: render] a render or the module body may not do this" : origin === "timer" ? "[origin: timer] a timer may change local state only" : null;
     let resync = false;
     if (call.writes.length) {
       const operations: StateOperation[] = [];
@@ -385,7 +414,7 @@ export class SurfaceImpl implements Surface {
         }
       }
     }
-    const actionWhy = why ?? (origin === "timer" ? "a timer may not do this" : null);
+    const actionWhy = why;
     for (const text of call.replies) {
       if (actionWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${actionWhy}`);
       else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);

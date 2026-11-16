@@ -89,6 +89,11 @@
  *   (negative numbers, apart from the positional ids of the rest). The ids are valid for
  *   one "refEpoch", named by every frame (references: { epoch: n }); it ends with the
  *   cellEpoch, when a render fails, and when too many ids are no longer in use.
+ * - Origins. Only a handler the host dispatched (a real interaction) may write shared
+ *   state or call raft.reply / raft.openLink. A component body, a module body, a
+ *   useEffect body or cleanup and a timer / frame callback may change LOCAL state only: a
+ *   shared-state setter or an action called there does nothing and the host is told
+ *   (__denied -> EFFECT_SUPPRESSED). See "origins" in the code.
  * - Lower-case JSX tags (`<svg>`, `<circle>`) arrive as strings and leave as node names;
  *   the host's registry decides which of them exist (a fixed set of SVG elements).
  *
@@ -102,6 +107,37 @@ export const SANDBOX_RUNTIME: string = String.raw`
   delete G.__log;
   var hostNow = G.__now;
   delete G.__now;
+  // Host functions are taken out of the global object: agent code cannot call them.
+  var hostEnter = G.__enter;
+  delete G.__enter;
+  var hostDenied = G.__denied;
+  delete G.__denied;
+
+  // ---- origins: what agent code is running, for what it may ask of the host ----------
+  // "module" (a program or statement body), "render" (a component body), "effect" (a
+  // useEffect body or cleanup), "timer" (a setTimeout / setInterval / frame callback),
+  // "event" (a handler the host dispatched), "none" (no agent code). ONLY "event" may
+  // write shared state or ask for an action (reply, openLink): everything else may change
+  // local state only. A request from another origin is dropped here, before anything
+  // changes, and the host is told (__denied) so that it can report it. A callback started
+  // by a handler (a timer, a promise) does not inherit the handler's origin.
+  var origin = "none";
+  function denied(what, detail) {
+    if (typeof hostDenied === "function") hostDenied(what, origin, String(detail).slice(0, 200));
+    else hostLog("warn", what + " from " + origin + " was dropped: only an event handler may do this");
+  }
+  // Every entry point below is the host's to call. The host function __enter answers 1
+  // once per call the host makes; agent code that calls an entry point itself (it runs
+  // inside such a call) gets 0 and an error. So agent code cannot dispatch to itself to
+  // look like an event, or load / tick / set the epoch.
+  function entry(name, fn) {
+    var guarded = function () {
+      if (typeof hostEnter === "function" && hostEnter() !== 1) throw new Error(name + " is the host's to call");
+      var before = origin;
+      try { return fn.apply(undefined, arguments); } finally { origin = before; }
+    };
+    Object.defineProperty(G, name, { value: guarded, writable: false, configurable: false, enumerable: false });
+  }
 
   var instances = new Map(); // path -> { name, hooks: [], gen }
   var handlers = [];         // fn id -> function, of the last render that succeeded
@@ -275,6 +311,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
   // ---- shared state (useSharedState) ----------------------------------------
   var hostShared = G.__sharedWrite;
+  delete G.__sharedWrite;
   var SHARED_MAX = 65536;
   var shared = {};           // key -> value: the block's saved object
   function hasShared(key) { return Object.prototype.hasOwnProperty.call(shared, key); }
@@ -282,7 +319,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // last load read. The host reads it (__sharedDefaults) to create a saved state that
   // does not exist yet; nothing in here changes what a hook returns.
   var sharedDefaults = {}, sharedDefaultsVer = -1;
-  G.__sharedDefaults = function () {
+  entry("__sharedDefaults", function () {
     var out = {};
     for (var k in sharedDefaults) {
       var json;
@@ -290,13 +327,15 @@ export const SANDBOX_RUNTIME: string = String.raw`
       if (typeof json === "string") out[k] = JSON.parse(json);
     }
     return JSON.stringify(out);
-  };
+  });
   function useSharedState(key, init) {
     if (typeof key !== "string" || key === "") throw new Error("useSharedState(key, initial): key must be a non-empty string");
     var s = slot("shared", function () {
       var st = { key: key, initV: undefined, ver: -1 };
       st.set = function (action) {
         var k = st.key;
+        // Only an event handler writes shared state (see "origins"): nothing changes otherwise.
+        if (origin !== "event") { denied("state", k); return; }
         var prev = hasShared(k) ? shared[k] : st.initV;
         var next = typeof action === "function" ? action(prev) : action;
         var json = JSON.stringify(next === undefined ? null : next);
@@ -309,7 +348,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
           throw new Error("useSharedState: the block's shared state would be " + whole.length + " characters, the limit is " + SHARED_MAX);
         }
         dirty = true;
-        hostShared(whole);
+        if (typeof hostShared === "function") hostShared(whole);
       };
       return st;
     });
@@ -324,15 +363,15 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
   // The host's saved object (JSON text). Returns the new tree, or "" when nothing changed
   // (or nothing is loaded yet).
-  G.__sharedLoad = function (json) {
+  entry("__sharedLoad", function (json) {
     var next = JSON.parse(json);
     if (!next || typeof next !== "object" || Array.isArray(next)) return "";
     if (JSON.stringify(next) === JSON.stringify(shared)) return "";
     shared = next;
     agentRan();
     cur = null; dirty = false;
-    return root ? G.__render() : "";
-  };
+    return root ? JSON.stringify(renderTree(false)) : "";
+  });
 
   function useMemo(fn, deps) {
     var s = slot("memo", function () { return { deps: null, v: undefined, ver: -1 }; });
@@ -355,18 +394,25 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
   function runCleanup(s) {
     var c = s.cleanup; s.cleanup = null;
-    if (typeof c === "function") { agentRan(); c(); }
+    if (typeof c === "function") {
+      agentRan();
+      var before = origin; origin = "effect";
+      try { c(); } finally { origin = before; }
+    }
   }
   // Effects run synchronously right after the render that scheduled them.
   function flushEffects() {
     var list = pendingEffects; pendingEffects = [];
     if (list.length) agentRan();
-    for (var i = 0; i < list.length; i++) {
-      var s = list[i];
-      runCleanup(s);
-      s.ran = true;
-      s.cleanup = s.fn();
-    }
+    var before = origin; origin = "effect";
+    try {
+      for (var i = 0; i < list.length; i++) {
+        var s = list[i];
+        runCleanup(s);
+        s.ran = true;
+        s.cleanup = s.fn();
+      }
+    } finally { origin = before; }
   }
   function unmount(inst) {
     for (var i = 0; i < inst.hooks.length; i++) if (inst.hooks[i].kind === "effect") runCleanup(inst.hooks[i]);
@@ -498,13 +544,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // ---- entry points for the host -------------------------------------------
   // The runtime epoch of this guest instance: the session assigns it when it creates the
   // instance. A load does not change it.
-  G.__epoch = function (n) { runtimeEpoch = n; };
-  G.__defineHosts = function (json) {
+  entry("__epoch", function (n) { runtimeEpoch = n; });
+  entry("__defineHosts", function (json) {
     var names = JSON.parse(json);
     // Capitalized names become globals; lower-case ones (svg elements) are plain JSX
     // strings and need none.
     for (var i = 0; i < names.length; i++) if (/^[A-Z]/.test(names[i])) G[names[i]] = Object.freeze({ $host: names[i] });
-  };
+  });
 
   // ---- timers and frames: a table of callbacks, run by the host's clock -------------
   var MIN_DELAY = 4, MAX_TIMERS = 64;
@@ -543,11 +589,11 @@ export const SANDBOX_RUNTIME: string = String.raw`
     });
     return { r: raf, n: next, c: timers.size };
   }
-  G.__schedule = function () { reportDropped(); return JSON.stringify(schedule()); };
+  entry("__schedule", function () { reportDropped(); return JSON.stringify(schedule()); });
 
   // Runs what is due at nowMs. Returns { t: frame or null, r, n, c }: the frame only when a
   // callback changed state (one render for the whole tick).
-  G.__tick = function (nowMs) {
+  entry("__tick", function (nowMs) {
     if (runningTimer) { timers.delete(runningTimer); runningTimer = 0; }
     cur = null; dirty = false;
     var due = [];
@@ -559,8 +605,10 @@ export const SANDBOX_RUNTIME: string = String.raw`
       if (t.every) t.at = nowMs + t.every; // one call however many periods were missed
       else timers.delete(id);
       runningTimer = t.every ? id : 0;
+      origin = "timer";
       try { t.fn(t.raf ? nowMs : undefined); }
       catch (e) { hostLog("error", "timer callback: " + (e && e.message ? e.message : String(e))); }
+      origin = "none";
       runningTimer = 0;
     }
     var tree = dirty && root ? renderTree() : null;
@@ -568,7 +616,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var s = schedule();
     s.t = tree;
     return JSON.stringify(s);
-  };
+  });
 
   // A capitalized name used as a JSX tag that is not defined anywhere (an unknown
   // <Iframe>) resolves to a host marker too instead of throwing a ReferenceError, so the
@@ -587,7 +635,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // "exports.default = X" and "import" became require(), which we reject.
   // requireDefault (streaming): a prefix of the program may only contain helper
   // components so far; rendering one of them as the root would flash a wrong UI.
-  G.__load = function (code, requireDefault) {
+  entry("__load", function (code, requireDefault) {
     var m, tags = {}, tagRe = /\bh\(\s*([A-Z][\w$]*)\s*[,)]/g;
     while ((m = tagRe.exec(code))) tags[m[1]] = true;
     jsxNames = tags;
@@ -601,8 +649,8 @@ export const SANDBOX_RUNTIME: string = String.raw`
     // Timers the previous run of the module body started are this body's to start again.
     timers.forEach(function (t, id) { if (t.load) timers.delete(id); });
     var cands;
-    loading = 1;
-    try { cands = fn(exportsObj, moduleObj, requireStub, scope); } finally { loading = 0; }
+    loading = 1; origin = "module";
+    try { cands = fn(exportsObj, moduleObj, requireStub, scope); } finally { loading = 0; origin = "none"; }
     var next = typeof exportsObj.default === "function" ? exportsObj.default : null;
     // No default export: the LAST top-level capitalized function is the root.
     if (!next && requireDefault) throw new Error("Waiting for the default export");
@@ -612,7 +660,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     codeVersion++;
     // Every value of the program is new: nothing a cell holds can be compared.
     agentRan();
-  };
+  });
 
   // ---- a program that arrives statement by statement ------------------------------
   // While a block streams, its top-level statements arrive one after the other and only
@@ -634,8 +682,8 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var fn = new Function("exports", "module", "require", "__scope", "__mod",
       "with (__scope) { with (__mod) {\n" + part.c + "\n;return {" + ret.join(",") + "};\n} }");
     var vals;
-    loading = kind;
-    try { vals = fn(modExports, { exports: modExports }, requireStub, scope, mod); } finally { loading = 0; }
+    loading = kind; origin = "module";
+    try { vals = fn(modExports, { exports: modExports }, requireStub, scope, mod); } finally { loading = 0; origin = "none"; }
     for (var j = 0; j < names.length; j++) {
       mod[names[j]] = vals[names[j]];
       if (modOrder.indexOf(names[j]) < 0) modOrder.push(names[j]);
@@ -649,7 +697,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // cellsJson: array of { i: id, p: [parameter names], c: code } for the cells the parts
   // call by id. Each becomes a function once; like the parts it sees the names of the
   // program through with (mod).
-  G.__loadParts = function (reset, appendedJson, tailJson, requireDefault, stale, cellsJson) {
+  entry("__loadParts", function (reset, appendedJson, tailJson, requireDefault, stale, cellsJson) {
     var appended = JSON.parse(appendedJson), tail = JSON.parse(tailJson), i;
     if (reset || stale) agentRan();
     if (reset) cellFns = {};
@@ -688,7 +736,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (!next) throw new Error("No root component: export default a function component");
     root = next;
     codeVersion++;
-  };
+  });
 
   function renderTree(full) {
     if (!root) throw new Error("Nothing loaded");
@@ -703,13 +751,15 @@ export const SANDBOX_RUNTIME: string = String.raw`
         owner = 0; instLog = []; madeParts = []; notes = [];
         epoch = refEpoch;
         out = [];
+        origin = "render";
         emit([h(root, null)], "", "", out, 0, 0);
+        origin = "none";
         sweep();
         flushEffects(); // a setState inside an effect sets dirty -> one more pass (max 10)
       } while (dirty && ++loops < 10);
     } catch (e) {
       // Keep the previous program alive so handlers of the tree still on screen keep working.
-      cur = null; root = goodRoot;
+      cur = null; root = goodRoot; origin = "none";
       // The ids given in this render never reach the host: take them back. What the
       // host was sent before stays valid (a prefix that fails keeps the tree on screen).
       for (var j = 0; j < madeParts.length; j++) madeParts[j].$s = undefined;
@@ -736,10 +786,10 @@ export const SANDBOX_RUNTIME: string = String.raw`
     frame.root = out;
     return frame;
   }
-  G.__render = function (full) { return JSON.stringify(renderTree(full === 1)); };
+  entry("__render", function (full) { return JSON.stringify(renderTree(full === 1)); });
   // on: 1 = the host keeps the nodes it was sent with "d": id and takes { r: id } for them.
-  G.__delta = function (on) { delta = on === 1; newRefEpoch(); };
-  G.__cellStats = function () { return JSON.stringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); };
+  entry("__delta", function (on) { delta = on === 1; newRefEpoch(); });
+  entry("__cellStats", function () { return JSON.stringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); });
 
   function noop() {}
   function makeEvent(d) {
@@ -756,7 +806,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     return e;
   }
 
-  G.__dispatch = function (id, argsJson) {
+  entry("__dispatch", function (id, argsJson) {
     var f = id < 0 ? (stable.get(id) || {}).f : handlers[id];
     if (typeof f !== "function") return "";
     cur = null; dirty = false;
@@ -765,9 +815,27 @@ export const SANDBOX_RUNTIME: string = String.raw`
     for (var i = 0; i < args.length; i++) {
       if (args[i] && typeof args[i] === "object" && args[i].$event) args[i] = makeEvent(args[i].$event);
     }
-    f.apply(undefined, args);
-    return dirty ? G.__render() : "";
-  };
+    // The one place agent code runs as "event": the handler itself, not the render or
+    // the effects that follow, and not a timer it starts.
+    origin = "event";
+    try { Function.prototype.apply.call(f, undefined, args); } finally { origin = "none"; }
+    return dirty ? JSON.stringify(renderTree(false)) : "";
+  });
+
+  // raft.reply / raft.openLink: the host's two actions. Only an event handler may ask.
+  (function () {
+    var given = G.raft || {}, hostReply = given.reply, hostOpenLink = given.openLink;
+    function action(name, host) {
+      return function (value) {
+        if (origin !== "event") { denied(name, value); return; }
+        if (typeof host === "function") host(value);
+      };
+    }
+    Object.defineProperty(G, "raft", { value: Object.freeze({ reply: action("reply", hostReply), openLink: action("openLink", hostOpenLink) }), writable: false, configurable: false, enumerable: true });
+  })();
+  // Capabilities this runtime does not have are named, so that a program that uses one
+  // fails with a clear message instead of a ReferenceError.
+  G.useAction = function () { throw new Error("UNSUPPORTED_CAPABILITY: useAction is not available in this host"); };
 
   // ---- globals for agent code ----------------------------------------------
   function fmt(args) {

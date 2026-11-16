@@ -6,7 +6,9 @@
  * WebAssembly module instance, so they share its linear memory (see NOTES.md).
  * The only things a context can reach on the host are: raft.reply(text),
  * raft.openLink(url), the log callback behind console.*, the block's clock and the
- * save of its shared state (useSharedState, onSharedWrite). No fetch,
+ * save of its shared state (useSharedState, onSharedWrite); the first two and the save
+ * only from an event handler (the guest runtime drops them elsewhere and says so through
+ * onDenied; the session checks the kind of call again). No fetch,
  * no DOM, and no timer of its own: the sandbox keeps a table of callbacks and the host
  * decides when to run them (`tick`).
  *
@@ -146,6 +148,10 @@ export interface BlockCallbacks {
   onOpenLink(url: string): void;
   /** useSharedState set a value: the block's whole shared object, as JSON text. */
   onSharedWrite?(json: string): void;
+  /** Agent code that was not an event handler asked for a shared-state write ("state",
+   *  detail = the key) or an action ("reply" / "openLink"): the guest dropped it. `origin`
+   *  is where the code ran: "render", "module", "effect", "timer" or "none". */
+  onDenied?(what: string, origin: string, detail: string): void;
 }
 
 export interface SandboxBlock {
@@ -232,6 +238,19 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     });
   const log = hostFn("__log", (level, msg) => cb.onLog(level, msg));
   ctx.setProp(ctx.global, "__log", log);
+  // One host call into the guest may enter one of the guest's entry points once (the
+  // guest asks through __enter): agent code cannot call them from inside a call.
+  let entered = true;
+  const enter = ctx.newFunction("__enter", () => {
+    if (entered) return ctx.newNumber(0);
+    entered = true;
+    return ctx.newNumber(1);
+  });
+  ctx.setProp(ctx.global, "__enter", enter);
+  enter.dispose();
+  const deniedFn = hostFn("__denied", (what, origin, detail) => cb.onDenied?.(what, origin, detail ?? ""));
+  ctx.setProp(ctx.global, "__denied", deniedFn);
+  deniedFn.dispose();
   const clock = options.now ?? (() => performance.now());
   const now = ctx.newFunction("__now", () => ctx.newNumber(clock()));
   ctx.setProp(ctx.global, "__now", now);
@@ -262,7 +281,13 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     if (!alive) throw new SandboxError("Sandbox context is disposed", false);
     state.hit = false;
     state.at = performance.now() + budget;
-    const res = body();
+    entered = false;
+    let res;
+    try {
+      res = body();
+    } finally {
+      entered = true;
+    }
     if (res.error) {
       const msg = describeError(ctx, res.error);
       if (state.hit) throw new SandboxError(`${what} interrupted after ${budget} ms budget`, true);

@@ -6,9 +6,10 @@
 /** What a prop may be. A value that does not fit is dropped, never repaired into another. */
 export type PropSchema =
   | { kind: "enum"; values: readonly string[] }
-  /** Cut at `max` characters; a number becomes its text. */
+  /** Text of at most `max` Unicode code points; a number becomes its text. A longer text is
+   *  dropped whole: it is never cut into another text. */
   | { kind: "string"; max: number }
-  /** Clamped to [min, max]. */
+  /** A finite JSON number in [min, max]. A number outside is dropped: it is never clamped. */
   | { kind: "number"; min: number; max: number }
   | { kind: "boolean" }
   /** An absolute http(s) URL. */
@@ -26,6 +27,25 @@ export type PropSchema =
   | { kind: "id" }
   /** `url(#id)` of an element of the same block. */
   | { kind: "idRef" }
+  // ---- portable-primitives/1 (primitives.ts says what each means) ----
+  /** #RGB / #RGBA / #RRGGBB / #RRGGBBAA (any case), `transparent`, `black`, `white`: all
+   *  written out as lower-case `#rrggbbaa`; or `currentColor`. Nothing else. */
+  | { kind: "color" }
+  /** An SVG fill / stroke: a `color`, `none`, or `url(#id)` of a linearGradient of the same svg root. */
+  | { kind: "svgPaint" }
+  /** Exactly four finite numbers (separated by spaces and / or commas), width and height > 0; written out as "x y w h". */
+  | { kind: "viewBox" }
+  /** SVG path data that parses as a whole (commands, numbers, arc flags), at most `max` code points. Passed as written. */
+  | { kind: "pathData"; max: number }
+  /** `normal` (400), `bold` (700) or a number 100, 200 ... 900; written out as the number. */
+  | { kind: "fontWeight" }
+  /** A number in 0..1, or "0%" .. "100%"; written out as the number in 0..1. */
+  | { kind: "fraction" }
+  /** A finite number, or a number with "%" (a gradient coordinate). */
+  | { kind: "coordinate" }
+  /** translate(tx[,ty]) / scale(sx[,sy]) / rotate(angle[,cx,cy]) with plain finite numbers
+   *  (no units; the angle in degrees), written out again as an SVG transform list. */
+  | { kind: "svgTransform" }
   /** An object of named style properties, each with its own schema (not nested further).
    *  A property that is not listed or does not fit is dropped with a diagnostic. */
   | { kind: "style"; properties: Record<string, PropSchema> };
@@ -38,6 +58,12 @@ export interface ComponentSpec {
   children?: boolean;
   /** An SVG element: "root" is `svg` itself, "child" exists only inside one. */
   svg?: "root" | "child";
+  /** What the element may hold (portable primitives declare it; absent: anything its
+   *  place allows). `nodes`: the portable primitive tags allowed as children. `text`:
+   *  whether a string child is allowed. `catalog`: catalog components as children: "svg"
+   *  = only catalog entries with `svg: "child"`, "none" = none. A child that is not
+   *  allowed is left out with UNSUPPORTED_CAPABILITY. */
+  content?: { nodes: readonly string[]; text: boolean; catalog: "svg" | "none" };
 }
 
 /** Open mode: lower-case tags are drawn as the HTML / SVG element itself, above this floor. */

@@ -28,13 +28,13 @@ const files = {
       { name: "an empty root", description: "Legal: nothing to show yet. Not rejected, no diagnostic. (Whether a program has a root component is another matter: NO_ROOT_COMPONENT.)",
         steps: [{ schemaValid: true, frame: frame([]) }] },
       { name: "a root of text only", steps: [{ schemaValid: true, frame: frame(["just ", "text"]) }] },
-      { name: "props are checked by the catalog", description: "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
+      { name: "props are checked by the catalog", description: "A number outside its range and a string over its limit are dropped (never clamped, never cut); a number becomes the text of a string prop; false and 0 are values.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Stack", { p: { opacity: 3, width: -5 }, c: [n("/0/0", "Input", { p: { label: 12, value: "x".repeat(30), disabled: false } }), n("/0/1", "Link", { p: { href: "https://example.com/docs" }, c: ["docs"] })] })]) }] },
       { name: "events are separate from props", description: "An event the component has is kept as { h, e }; a handler id may be negative.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { p: { variant: "primary" }, e: { click: { h: 0, e: 1 } }, c: ["go"] }), n("/1", "Input", { e: { change: { h: -4, e: 7 } } })], { runtimeEpoch: 9 }) }] },
       { name: "the kind is set by the validator", description: "The guest's g is a claim and is not read: a catalog component is c, a primitive tag is p, a registered element that is not a primitive tag is c.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { c: ["x"] }, "h"), n("/1", "svg", { c: [n("/1/0", "circle", { p: { r: 3 } }, "c"), n("/1/1", "ellipse", { p: { rx: 3, ry: 2 } }, "p")] }, "c")]) }] },
-      { name: "svg: ids, paints and transforms are rewritten", description: "An id and url(#id) get the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from its title.",
+      { name: "svg: ids, paints and transforms are rewritten", description: "An id gets the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from the catalog's title element. Under portable/1 the primitives' own schema applies: a string is not a coordinate (cy), fill takes no colour name (RED), url(#grad) names no gradient of this svg, clipPath is not a prop.",
         idPrefix: "b1-",
         steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { viewBox: "0 0 10 10", width: 100 }, e: click, c: [n("/0/0", "title", { c: ["A dot"] }), n("/0/1", "circle", { p: { id: "dot", cx: 5, cy: "50%", r: 3, fill: "url(#grad)", clipPath: "url(#clip)", transform: "translate(1,2) rotate(30)" } }), n("/0/2", "circle", { p: { fill: "RED" } })] })]) }] },
       { name: "the complete frame", description: "With the host's envelope fields.",
@@ -153,19 +153,21 @@ const files = {
 };
 
 files["portable.json"] = {
-  description: "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c).",
+  description: "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c). These expected values are written by this validator; vectors/portable-semantic.json holds the hand-derived ones.",
   cases: [
-    { name: "a box and a run of text", description: "Listed style properties that fit are kept; position, a url() and a calc() are dropped one by one, as are className, title and data-x. click is the only event.",
+    { name: "a box and a run of text", description: "Listed style properties that fit are kept (a colour as #rrggbbaa, a font weight as a number); a string length, position, a url() and a calc() are dropped one by one, as are className, title and data-x; a span takes text styles only. click is the only event.",
       steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { className: "card", title: "t", "data-x": 1, id: "box", ariaLabel: "Box", style: { display: "flex", flexDirection: "column", gap: 8, padding: "1em", backgroundColor: "#fff", position: "fixed", backgroundImage: "url(https://example.com/x.png)", width: "calc(100% - 1px)" } }, e: { click: { h: 0, e: 1 }, mouseOver: { h: 1, e: 1 } }, c: [n("/0/0", "span", { p: { style: { fontWeight: "bold", color: "red", display: "flex" } }, c: ["a"] })] })]) }] },
     { name: "a style that is not an object", steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: "color: red" } })]) }] },
     { name: "the catalog cannot replace a primitive, and can add other names as c", description: "svg and circle are primitives (the catalog's entries for them are not used: stroke is in the primitive's schema and not in the catalog's); ellipse is the catalog's (kind c).",
-      steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { viewBox: "0 0 10 10" }, c: [n("/0/0", "circle", { p: { r: 3, stroke: "red" } }), n("/0/1", "ellipse", { p: { rx: 2, ry: 1, stroke: "red" } })] })]) }] },
+      steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { viewBox: "0 0 10 10" }, c: [n("/0/0", "circle", { p: { r: 3, stroke: "#f00" } }), n("/0/1", "ellipse", { p: { rx: 2, ry: 1, stroke: "red" } })] })]) }] },
     { name: "tags that are not primitives are refused, whatever the guest claims", description: "section claims kind p, table kind c: both are UNSUPPORTED_CAPABILITY notices. A capitalised name nobody registered is UNKNOWN_COMPONENT.",
       steps: [{ schemaValid: true, frame: frame([n("/0", "section", {}, "p"), n("/1", "table", {}, "c"), n("/2", "Nope")]) }] },
     { name: "primitives keep their place", description: "A circle outside svg and a div inside svg are refused (inside svg without a notice node).",
       steps: [{ schemaValid: true, frame: frame([n("/0", "circle", { p: { r: 1 } }), n("/1", "svg", { c: [n("/1/0", "div")] })]) }] },
     { name: "the same frame under web-open/1", description: "The profile is the case's, not the frame's: here div is HTML (kind h) and position passes the floor.", profile: "web-open/1",
       steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { position: "fixed" }, title: "t" } })]) }] },
+    { name: "a drawing with a gradient", description: "A linearGradient of the same root is referred to with url(#id) (both get the block prefix); stop offsets as a number and as a percentage; a transform written out again.", idPrefix: "b1-",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { width: 120, viewBox: "0,0 24 24", ariaLabel: "A mark" }, c: [n("/0/0", "linearGradient", { p: { id: "g", x2: 1, y2: "100%" }, c: [n("/0/0/0", "stop", { p: { offset: 0, stopColor: "#F00" } }), n("/0/0/1", "stop", { p: { offset: "100%", stopColor: "white", stopOpacity: 0.5 } })] }), n("/0/1", "g", { p: { transform: "translate(2) rotate(45, 12, 12)" }, c: [n("/0/1/0", "rect", { p: { x: -2, y: 2, width: 20, height: 20, rx: 4, fill: "url(#g)", stroke: "none" } }), n("/0/1/1", "path", { p: { d: "M2 2L22 22a5 5 0 01-3 3z", strokeWidth: 2, strokeLinecap: "round" } }), n("/0/1/2", "text", { p: { x: 12, y: 12, fontSize: 4, fontWeight: 600, textAnchor: "middle" }, c: ["Hi"] })] })] })]) }] },
   ],
 };
 

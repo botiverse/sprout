@@ -2,7 +2,7 @@
  * Catalogs as a host puts them together, and the capability manifest made from one.
  * A catalog comes from the trusted host only; nothing here reads a frame.
  */
-import { LIMITS, PORTABLE_PRIMITIVES, PRIMITIVES_VERSION, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
+import { LIMITS, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { Catalog, ComponentSpec, OpenPolicy, Profile } from "@genui/protocol";
 
 export class CatalogError extends Error {}
@@ -38,6 +38,12 @@ export interface CapabilityManifest {
   /** portable/1 only: the version of the primitive schema and the primitives. */
   primitivesVersion: string | null;
   primitives: Record<string, ComponentSpec>;
+  /** portable/1 only: the defaults, units and rules of portable-primitives/1 (the same for every host). */
+  portable: { defaults: typeof PORTABLE_DEFAULTS; units: typeof PORTABLE_UNITS; styleRules: typeof PORTABLE_STYLE_RULES; svgRules: typeof PORTABLE_SVG_RULES } | null;
+  /** What this host uses where the contract says "the host's": the default font, font
+   *  size and line height (in the text unit), and its catch-up bound for a resumed clock.
+   *  null when the host did not say (a manifest must not claim what it does not know). */
+  hostDefaults: HostDefaults | null;
   /** The catalog's components: props, events, children, placement (`svg`). */
   components: Record<string, ComponentSpec>;
   /** web-open/1 only: the events an element may have. */
@@ -45,8 +51,16 @@ export interface CapabilityManifest {
   limits: typeof LIMITS;
 }
 
+export interface HostDefaults {
+  fontFamily?: string;
+  fontSize?: number;
+  lineHeight?: number;
+  /** 0..1000: how far the guest's clock may jump when a surface is shown again (default 0). */
+  maxCatchUpMs?: number;
+}
+
 /** The manifest is generated from the catalog; it is never written by hand next to it. */
-export function capabilityManifest(catalog: Catalog, profile: Profile): CapabilityManifest {
+export function capabilityManifest(catalog: Catalog, profile: Profile, hostDefaults: HostDefaults | null = null): CapabilityManifest {
   const portable = profile === "portable/1";
   return {
     protocol: PROTOCOL,
@@ -55,6 +69,8 @@ export function capabilityManifest(catalog: Catalog, profile: Profile): Capabili
     profile,
     primitivesVersion: portable ? PRIMITIVES_VERSION : null,
     primitives: portable ? PORTABLE_PRIMITIVES : {},
+    portable: portable ? { defaults: PORTABLE_DEFAULTS, units: PORTABLE_UNITS, styleRules: PORTABLE_STYLE_RULES, svgRules: PORTABLE_SVG_RULES } : null,
+    hostDefaults,
     components: catalog.components,
     openEvents: portable ? null : (catalog.open?.events ?? WEB_OPEN_EVENTS),
     limits: LIMITS,

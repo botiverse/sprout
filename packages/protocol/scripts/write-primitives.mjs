@@ -5,7 +5,7 @@
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PORTABLE_PRIMITIVES, PRIMITIVES_VERSION, PROFILES, PROTOCOL, WEB_OPEN_EVENTS } from "../dist/index.js";
+import { PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PROFILES, PROTOCOL, WEB_OPEN_EVENTS } from "../dist/index.js";
 
 const out = join(dirname(fileURLToPath(import.meta.url)), "../schema/genui.primitives.v1.json");
 const body = {
@@ -14,6 +14,10 @@ const body = {
   version: PRIMITIVES_VERSION,
   profiles: PROFILES,
   primitives: PORTABLE_PRIMITIVES,
+  defaults: PORTABLE_DEFAULTS,
+  units: PORTABLE_UNITS,
+  styleRules: PORTABLE_STYLE_RULES,
+  svgRules: PORTABLE_SVG_RULES,
   webOpenEvents: WEB_OPEN_EVENTS,
 };
 writeFileSync(out, JSON.stringify(body, null, 2) + "\n");

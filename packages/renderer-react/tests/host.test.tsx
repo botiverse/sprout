@@ -136,10 +136,10 @@ describe("the web-open profile inside the frame", () => {
     const source = `export default function A() {
   const [n, setN] = useState(0);
   return (
-    <div id="box" ariaLabel="a box" className="x" style={{ display: "flex", gap: 8, position: "fixed", color: "red" }} onClick={() => setN(n + 1)} onMouseEnter={() => setN(99)}>
+    <div id="box" ariaLabel="a box" className="x" style={{ display: "flex", gap: 8, position: "fixed", color: "#f00" }} onClick={() => setN(n + 1)} onMouseEnter={() => setN(99)}>
       <span style={{ fontWeight: "bold" }}>n {n}</span>
       <p>para</p>
-      <svg width={2000} height={20} viewBox="0 0 10 10"><title>A dot</title><circle cx={5} cy={5} r={3} fill="red" onClick={() => setN(n + 10)} /></svg>
+      <svg width={2000} height={20} viewBox="0 0 10 10"><title>A dot</title><circle cx={5} cy={5} r={3} fill="#f00" onClick={() => setN(n + 10)} /></svg>
     </div>
   );
 }
@@ -151,18 +151,19 @@ describe("the web-open profile inside the frame", () => {
     expect(box.hasAttribute("class")).toBe(false);
     expect(box.style.display).toBe("flex");
     expect(box.style.gap).toBe("8px");
-    expect(box.style.color).toBe("red");
+    expect(box.style.color).not.toBe("");
     expect(box.style.position).toBe("");
     expect(box.id).toMatch(/box$/);
     expect(box.querySelector("p")).toBeNull();
     expect(box.querySelector("[data-sprout-notice]")!.textContent).toBe("<p> is not supported here");
     const svg = box.querySelector("svg")!;
     expect(svg.getAttribute("role")).toBe("img");
-    // <title> is not one of the ten portable primitives: under portable/1 a drawing cannot
-    // be given its name this way (NOTES.md, DECISION NEEDED). It is left out, not drawn.
+    // <title> is not one of the ten portable primitives and this test catalog does not
+    // register it: left out. (Step 5: svg has an ariaLabel prop of its own.)
     expect(svg.querySelector("title")).toBeNull();
     expect(svg.getAttribute("aria-label")).toBeNull();
-    expect(svg.getAttribute("width")).toBe("1200");
+    // Step 5: a width is not capped or scaled; what does not fit is cut by the frame.
+    expect(svg.getAttribute("width")).toBe("2000");
     box.querySelector("circle")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     // The circle's click, then the div's (it bubbles): 10, then 11. mouseEnter is not a primitive's event.
     expect(box.querySelector("span")!.textContent).toBe("n 11");

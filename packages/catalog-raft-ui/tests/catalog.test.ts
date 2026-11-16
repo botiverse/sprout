@@ -106,8 +106,9 @@ describe("the agent guide", () => {
     const portable = agentGuide(RAFT_UI_CATALOG);
     expect(portable).toContain("A fixed set of plain elements");
     expect(portable).not.toContain("Any HTML and SVG element");
-    // 20 more lines than the open guide: the element reference.
-    expect(portable.split("\n").length).toBeLessThanOrEqual(170);
+    // More lines than the open guide: the element reference and the ruled layout / unit rules (step 5).
+    expect(portable.split("\n").length).toBeLessThanOrEqual(190);
+    for (const rule of ["Numbers, not strings", "lays its children out in a **column**", "not a multiplier", "300 x 150"]) expect(portable, rule).toContain(rule);
     // The host's own sentences replace the prototype's.
     expect(agentGuide(RAFT_UI_CATALOG, { catalogName: "Acme", replyNote: "sends `text` to the agent" })).toContain("## Acme components");
   });

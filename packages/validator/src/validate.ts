@@ -14,9 +14,10 @@ import {
   DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_FRAME_BYTES, MAX_ITEMS, RESERVED_KEYS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
   MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
 } from "@genui/protocol";
-import type { Catalog, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
+import type { Catalog, ComponentSpec, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
 import { WEB_OPEN_POLICY, checkBinding, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
 import type { OpenContext } from "./openMode";
+import { brokenStyleRule, checkSvgRoot } from "./portable";
 import { checkProp } from "./propSchema";
 import type { CheckContext } from "./propSchema";
 import { scopeCss } from "./scopeCss";
@@ -71,6 +72,12 @@ export interface ValidatedFrame {
    *  (MISSING_REFERENCE) or is not based on the frame committed last (FRAME_BASE_MISMATCH).
    *  The reference table is as it was; the caller asks the guest for one full snapshot. */
   needsFullSnapshot?: boolean;
+}
+
+/** The parent of the items being walked, when it says what it may hold. */
+interface Within {
+  name: string;
+  content: NonNullable<ComponentSpec["content"]>;
 }
 
 /** Thrown inside the walk to refuse the whole frame; never leaves validateFrame. */
@@ -215,7 +222,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   };
 
   /** A `style` prop: the listed properties that fit; the others are dropped one by one. Undefined when it is not an object. */
-  const checkStyle = (properties: Record<string, PropSchema>, raw: unknown, name: string, key: string): StyleValue | undefined => {
+  const checkStyle = (properties: Record<string, PropSchema>, raw: unknown, name: string, key: string, portable: boolean): StyleValue | undefined => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       stats.droppedProps++;
       report("PROP_DROPPED", `<${name}>: prop "style" was dropped`, key);
@@ -231,11 +238,19 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         report("PROP_DROPPED", `<${name}>: style property "${cutCodePoints(property, MAX_NAME_CHARS)}" was dropped`, key);
       }
     }
+    // portable-primitives/1: values that contradict each other are not resolved here (two
+    // platforms would resolve them differently): the style goes as a whole.
+    const broken = portable ? brokenStyleRule(style) : null;
+    if (broken !== null) {
+      stats.droppedProps++;
+      report("PROP_DROPPED", `<${name}>: prop "style" was dropped: it breaks the rule ${broken}`, key);
+      return undefined;
+    }
     return style;
   };
 
   /** One node that is not a reference: what it becomes goes on `out` (nothing, for some unknown names). */
-  const place = (node: { p?: unknown; e?: unknown; c?: unknown }, name: string, key: string, depth: number, inSvg: boolean, out: VNode[]): void => {
+  const place = (node: { p?: unknown; e?: unknown; c?: unknown }, name: string, key: string, depth: number, inSvg: boolean, out: VNode[], within: Within | null): void => {
     const rawProps = record(node.p);
     const rawEvents = record(node.e);
     if (open && /^[a-z]/.test(name)) {
@@ -264,7 +279,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
           report("EVENT_DROPPED", `<${name}>: event "${cutCodePoints(event, MAX_NAME_CHARS)}" was dropped`, key);
         }
       }
-      out.push({ i: key, g: "h", t: name, p: allowed.props, e: events, c: walk(node.c, depth + 1, name === "foreignObject" ? false : inSvg || name === "svg") });
+      out.push({ i: key, g: "h", t: name, p: allowed.props, e: events, c: walk(node.c, depth + 1, name === "foreignObject" ? false : inSvg || name === "svg", null) });
       return;
     }
     // portable/1: a portable primitive has its own schema, which a catalog does not replace.
@@ -275,11 +290,21 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       refuse(name, entry !== undefined, key, inSvg, out);
       return;
     }
+    // A parent that says what it holds (a span, an svg, a g, a gradient ...): anything
+    // else is left out, without a notice node (it would itself be out of place there).
+    if (within) {
+      const allowed = primitive ? within.content.nodes.includes(name) : within.content.catalog === "svg" && entry.svg === "child";
+      if (!allowed) {
+        stats.unknownComponents++;
+        report("UNSUPPORTED_CAPABILITY", `<${cutCodePoints(name, MAX_NAME_CHARS)}> is not supported inside <${within.name}>`, key);
+        return;
+      }
+    }
     const p: Record<string, PropValue> = {};
     for (const prop of Object.keys(rawProps)) {
       const schema = !RESERVED_KEYS.includes(prop) && Object.hasOwn(entry.props, prop) ? entry.props[prop] : undefined;
       if (schema?.kind === "style") {
-        const style = checkStyle(schema.properties, rawProps[prop], name, key);
+        const style = checkStyle(schema.properties, rawProps[prop], name, key, primitive !== undefined);
         if (style) p[prop] = style;
         continue;
       }
@@ -298,12 +323,22 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         report("EVENT_DROPPED", `<${name}>: event "${cutCodePoints(event, MAX_NAME_CHARS)}" was dropped`, key);
       }
     }
-    const children = entry.children === false ? [] : walk(node.c, depth + 1, inSvg || entry.svg === "root");
-    if (entry.svg === "root") {
+    const children = entry.children === false ? [] : walk(node.c, depth + 1, inSvg || entry.svg === "root", entry.content ? { name, content: entry.content } : null);
+    if (entry.svg === "root" && p.ariaLabel === undefined) {
       const label = titleOf(children);
       if (label) p.ariaLabel = label;
     }
-    out.push({ i: key, g: primitive ? "p" : "c", t: name, p, e: events, c: children });
+    const made: VElement = { i: key, g: primitive ? "p" : "c", t: name, p, e: events, c: children };
+    if (primitive && name === "svg") {
+      const findings = checkSvgRoot(made);
+      for (const finding of findings) {
+        if (finding.code === "PROP_DROPPED") stats.droppedProps++;
+        report(finding.code, finding.message, finding.nodeId);
+      }
+      // A part kept from inside this root was changed after it was defined: no references for this surface.
+      if (findings.length && refs) refs.unsafe = true;
+    }
+    out.push(made);
   };
 
   // Every node id of the frame, references expanded, in the order they were met. An id is
@@ -317,7 +352,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     seenOrder.push(id);
   };
 
-  const walk = (list: unknown, depth: number, inSvg: boolean): VNode[] => {
+  const walk = (list: unknown, depth: number, inSvg: boolean, within: Within | null): VNode[] => {
     const out: VNode[] = [];
     if (!Array.isArray(list) || over) return out;
     // As in the prototype: a children array below the last level is too deep even when it is empty.
@@ -329,6 +364,10 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     for (let i = 0; i < list.length && !over; i++) {
       const n = list[i] as unknown;
       if (typeof n === "string") {
+        if (within && !within.content.text) {
+          report("UNSUPPORTED_CAPABILITY", `Text is not supported inside <${within.name}>`);
+          continue;
+        }
         if (++items > MAX_ITEMS) {
           tooMany();
           break;
@@ -382,7 +421,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         stats.unknownComponents++;
         report("INVALID_NODE", shapeProblem, key);
         if (!inSvg) out.push(notice(key, "INVALID_NODE", "Invalid node", {}));
-      } else place(node, node.t as string, key, depth, inSvg, out);
+      } else place(node, node.t as string, key, depth, inSvg, out, within);
       if (before && refs && !over) {
         const defined = refs.define(node.d as number, {
           nodes: out.slice(before.out),
@@ -400,7 +439,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
 
   let nodes: VNode[];
   try {
-    nodes = walk(frame.root, 1, false);
+    nodes = walk(frame.root, 1, false, null);
   } catch (e) {
     if (e instanceof MissingPartError) return needsFull("MISSING_REFERENCE", `The frame refers to ${e.message}, which this host does not have at that place`);
     if (!(e instanceof Rejection)) throw e;

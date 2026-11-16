@@ -1,12 +1,12 @@
 {
   "format": "genui.vectors/1",
   "protocol": "genui.tree/1",
-  "description": "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c).",
+  "description": "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c). These expected values are written by this validator; vectors/portable-semantic.json holds the hand-derived ones.",
   "catalog": "catalog.basic.json",
   "cases": [
     {
       "name": "a box and a run of text",
-      "description": "Listed style properties that fit are kept; position, a url() and a calc() are dropped one by one, as are className, title and data-x. click is the only event.",
+      "description": "Listed style properties that fit are kept (a colour as #rrggbbaa, a font weight as a number); a string length, position, a url() and a calc() are dropped one by one, as are className, title and data-x; a span takes text styles only. click is the only event.",
       "steps": [
         {
           "schemaValid": true,
@@ -79,8 +79,7 @@
                     "display": "flex",
                     "flexDirection": "column",
                     "gap": 8,
-                    "padding": "1em",
-                    "backgroundColor": "#fff"
+                    "backgroundColor": "#ffffffff"
                   }
                 },
                 "e": {
@@ -96,8 +95,7 @@
                     "t": "span",
                     "p": {
                       "style": {
-                        "fontWeight": "bold",
-                        "color": "red"
+                        "fontWeight": 700
                       }
                     },
                     "e": {},
@@ -116,11 +114,13 @@
               "PROP_DROPPED",
               "PROP_DROPPED",
               "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
               "PROP_DROPPED"
             ],
             "stats": {
               "nodes": 2,
-              "droppedProps": 7,
+              "droppedProps": 9,
               "droppedEvents": 1,
               "unknownComponents": 0
             }
@@ -197,7 +197,7 @@
                     "t": "circle",
                     "p": {
                       "r": 3,
-                      "stroke": "red"
+                      "stroke": "#f00"
                     }
                   },
                   {
@@ -231,7 +231,7 @@
                     "t": "circle",
                     "p": {
                       "r": 3,
-                      "stroke": "red"
+                      "stroke": "#ff0000ff"
                     },
                     "e": {},
                     "c": []
@@ -463,6 +463,230 @@
             "codes": [],
             "stats": {
               "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a drawing with a gradient",
+      "description": "A linearGradient of the same root is referred to with url(#id) (both get the block prefix); stop offsets as a number and as a percentage; a transform written out again.",
+      "idPrefix": "b1-",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "svg",
+                "p": {
+                  "width": 120,
+                  "viewBox": "0,0 24 24",
+                  "ariaLabel": "A mark"
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "linearGradient",
+                    "p": {
+                      "id": "g",
+                      "x2": 1,
+                      "y2": "100%"
+                    },
+                    "c": [
+                      {
+                        "i": "/0/0/0",
+                        "g": "h",
+                        "t": "stop",
+                        "p": {
+                          "offset": 0,
+                          "stopColor": "#F00"
+                        }
+                      },
+                      {
+                        "i": "/0/0/1",
+                        "g": "h",
+                        "t": "stop",
+                        "p": {
+                          "offset": "100%",
+                          "stopColor": "white",
+                          "stopOpacity": 0.5
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "g",
+                    "p": {
+                      "transform": "translate(2) rotate(45, 12, 12)"
+                    },
+                    "c": [
+                      {
+                        "i": "/0/1/0",
+                        "g": "h",
+                        "t": "rect",
+                        "p": {
+                          "x": -2,
+                          "y": 2,
+                          "width": 20,
+                          "height": 20,
+                          "rx": 4,
+                          "fill": "url(#g)",
+                          "stroke": "none"
+                        }
+                      },
+                      {
+                        "i": "/0/1/1",
+                        "g": "h",
+                        "t": "path",
+                        "p": {
+                          "d": "M2 2L22 22a5 5 0 01-3 3z",
+                          "strokeWidth": 2,
+                          "strokeLinecap": "round"
+                        }
+                      },
+                      {
+                        "i": "/0/1/2",
+                        "g": "h",
+                        "t": "text",
+                        "p": {
+                          "x": 12,
+                          "y": 12,
+                          "fontSize": 4,
+                          "fontWeight": 600,
+                          "textAnchor": "middle"
+                        },
+                        "c": [
+                          "Hi"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "svg",
+                "p": {
+                  "width": 120,
+                  "viewBox": "0 0 24 24",
+                  "ariaLabel": "A mark"
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "p",
+                    "t": "linearGradient",
+                    "p": {
+                      "id": "b1-g",
+                      "x2": 1,
+                      "y2": "100%"
+                    },
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/0/0/0",
+                        "g": "p",
+                        "t": "stop",
+                        "p": {
+                          "offset": 0,
+                          "stopColor": "#ff0000ff"
+                        },
+                        "e": {},
+                        "c": []
+                      },
+                      {
+                        "i": "/0/0/1",
+                        "g": "p",
+                        "t": "stop",
+                        "p": {
+                          "offset": 1,
+                          "stopColor": "#ffffffff",
+                          "stopOpacity": 0.5
+                        },
+                        "e": {},
+                        "c": []
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "p",
+                    "t": "g",
+                    "p": {
+                      "transform": "translate(2 0) rotate(45 12 12)"
+                    },
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/0/1/0",
+                        "g": "p",
+                        "t": "rect",
+                        "p": {
+                          "x": -2,
+                          "y": 2,
+                          "width": 20,
+                          "height": 20,
+                          "rx": 4,
+                          "fill": "url(#b1-g)",
+                          "stroke": "none"
+                        },
+                        "e": {},
+                        "c": []
+                      },
+                      {
+                        "i": "/0/1/1",
+                        "g": "p",
+                        "t": "path",
+                        "p": {
+                          "d": "M2 2L22 22a5 5 0 01-3 3z",
+                          "strokeWidth": 2,
+                          "strokeLinecap": "round"
+                        },
+                        "e": {},
+                        "c": []
+                      },
+                      {
+                        "i": "/0/1/2",
+                        "g": "p",
+                        "t": "text",
+                        "p": {
+                          "x": 12,
+                          "y": 12,
+                          "fontSize": 4,
+                          "fontWeight": 600,
+                          "textAnchor": "middle"
+                        },
+                        "e": {},
+                        "c": [
+                          "Hi"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 8,
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0

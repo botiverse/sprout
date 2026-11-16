@@ -36,8 +36,24 @@ function propText(name: string, schema: PropSchema): string {
       return `${name}: id`;
     case "idRef":
       return `${name}: "url(#id)"`;
+    case "color":
+      return `${name}: "#rgb" / "#rrggbb" / "#rrggbbaa" | "currentColor" | "black" | "white" | "transparent"`;
+    case "svgPaint":
+      return `${name}: hex colour | "currentColor" | "none" | "url(#gradientId)"`;
+    case "viewBox":
+      return `${name}: "x y width height"`;
+    case "pathData":
+      return `${name}: SVG path data`;
+    case "fontWeight":
+      return `${name}: "normal" | "bold" | 100..900`;
+    case "fraction":
+      return `${name}: number 0..1 or "0%".."100%"`;
+    case "coordinate":
+      return `${name}: number or "n%"`;
+    case "svgTransform":
+      return `${name}: "translate(x y) scale(n) rotate(deg)" (plain numbers)`;
     case "style":
-      return `${name}: { ${Object.keys(schema.properties).join(", ")} }`;
+      return `${name}: { ${Object.entries(schema.properties).map(([property, inner]) => propText(property, inner)).join("; ")} }`;
   }
 }
 
@@ -106,11 +122,10 @@ const EXAMPLE = `export default function Bounce() {
   const y = 110 - Math.abs(Math.sin(t * 4)) * 80;
   return (
     <Stack gap="sm">
-      <svg viewBox="0 0 300 140" width="300">
-        <title>Bouncing ball</title>
-        <rect x="0" y="0" width="300" height="140" rx="12" fill="#dff1ff" />
-        <ellipse cx={x} cy="128" rx={14 - (110 - y) / 10} ry="4" fill="rgba(0,0,0,0.2)" />
-        <circle cx={x} cy={y} r="14" fill="tomato" stroke="#7a1f10" strokeWidth="2" />
+      <svg viewBox="0 0 300 140" width={300} ariaLabel="Bouncing ball">
+        <rect x={0} y={0} width={300} height={140} rx={12} fill="#dff1ff" />
+        <rect x={x - 12} y={126} width={24} height={4} rx={2} fill="#00000033" />
+        <circle cx={x} cy={y} r={14} fill="#ff6347" stroke="#7a1f10" strokeWidth={2} />
       </svg>
       <Row gap="sm">
         <Button variant="outline" onClick={() => setRunning(!running)}>{running ? "Pause" : "Play"}</Button>
@@ -143,7 +158,12 @@ export function agentGuide(catalog: Catalog, options: AgentGuideOptions = {}): s
     : `- **A fixed set of plain elements** (listed under "Elements" below): \`div\` and \`span\`
   with a \`style\` object of the listed properties, and SVG drawing elements with the
   listed attributes. Any other tag, attribute or style property is not drawn (the reader
-  sees a notice in its place, or the property is ignored). No \`className\`, no \`<style>\`.`;
+  sees a notice in its place, or the property is ignored). No \`className\`, no \`<style>\`.
+- **Numbers, not strings**: every size, coordinate and length is a JSX number
+  (\`width={120}\`, \`cx={5}\`, \`style={{ gap: 8, fontSize: 14 }}\`). \`"120"\`, \`"12px"\`,
+  \`"50%"\`, \`"1em"\` and \`"auto"\` are ignored. Colours are hex (\`"#e11"\`, \`"#11223380"\`),
+  \`"currentColor"\`, \`"black"\`, \`"white"\` or \`"transparent"\`; no other names, no \`rgb()\`.
+  A value outside its range is ignored, not adjusted.`;
   const events = open
     ? `- Events: any \`onClick\`, \`onChange\`, \`onInput\`, \`onKeyDown\`, \`onMouseMove\` ... with a
   function. The handler gets a plain object: \`e.target.value\`, \`e.target.checked\`,
@@ -167,6 +187,22 @@ export function agentGuide(catalog: Catalog, options: AgentGuideOptions = {}): s
 
 Lower-case tags and everything each may have; \`style\` is an object of the listed
 properties. SVG elements exist only inside \`<svg>\`.
+
+- A \`div\` is a box that lays its children out in a **column** (\`flexDirection: "row"\` for
+  a row), stretched across it, with no gap, padding or border unless you give them.
+  There is no margin, no wrapping and nothing grows or shrinks: use \`gap\`, \`padding\`
+  and explicit \`width\` / \`height\`. Lengths are in px; \`lineHeight\` is a height in px
+  too (not a multiplier) and must not be smaller than \`fontSize\`; \`minWidth\` must not
+  exceed \`maxWidth\`; padding must fit inside a given width / height. A \`style\` that
+  breaks one of these is ignored as a whole.
+- Text directly in a \`div\` is one line of text; put differently styled words in
+  \`<span>\`s next to each other, or in one \`<span>\` that holds text and \`<span>\`s. A
+  \`span\` holds only text and \`span\`s and takes only the text styles.
+- \`svg\` holds \`g\`, shapes, \`text\` and \`linearGradient\` (directly: no \`defs\` needed);
+  \`linearGradient\` holds \`stop\`s with offsets that do not decrease; \`fill="url(#id)"\`
+  must name a gradient of the same \`svg\`. Without \`width\` / \`height\` an \`svg\` is
+  300 x 150; with one of them and a \`viewBox\` the other follows the ratio. Shapes are
+  filled with the text colour unless you say otherwise. Name a drawing with \`ariaLabel\`.
 
 ${ELEMENTS_START}
 ${elementReference(catalog)}

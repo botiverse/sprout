@@ -199,12 +199,13 @@ describe("strict mode (the switch off): only the registry", () => {
     }, [node("span", { style: { fontWeight: "bold", display: "flex" } }, ["t"]), node("div", { style: "color: red" })])]);
     const div = first(tree);
     expect(div.g).toBe("p");
-    expect(div.p).toEqual({ style: { display: "flex", flexDirection: "row", gap: 8, padding: "1em", color: "#123456" }, id: "b1-box", ariaLabel: "A box" });
+    // Step 5 (the ruled contract): a string is not a length, a colour is written out as #rrggbbaa, a weight as a number.
+    expect(div.p).toEqual({ style: { display: "flex", flexDirection: "row", gap: 8, color: "#123456ff" }, id: "b1-box", ariaLabel: "A box" });
     expect(div.e).toEqual({ click: binding });
-    expect((div.c[0] as El).p).toEqual({ style: { fontWeight: "bold" } });
+    expect((div.c[0] as El).p).toEqual({ style: { fontWeight: 700 } });
     expect((div.c[1] as El).p).toEqual({});
-    // position, backgroundImage, width (style); title, data-x (props); display (span style); style as a string.
-    expect(tree.stats).toMatchObject({ droppedProps: 7, droppedEvents: 1, unknownComponents: 0 });
+    // padding, position, backgroundImage, width (style); title, data-x (props); display (span style); style as a string.
+    expect(tree.stats).toMatchObject({ droppedProps: 8, droppedEvents: 1, unknownComponents: 0 });
     // The same frame under web-open/1 is HTML: kind h, the floor instead of the schema.
     const html = validateFrame(frame([node("div", { style: { position: "fixed" }, title: "yes" })]), PROTOTYPE_CATALOG, { profile: "web-open/1" });
     expect(html.tree[0]).toMatchObject({ g: "h", t: "div", p: { style: { position: "fixed" }, title: "yes" } });
@@ -214,7 +215,7 @@ describe("strict mode (the switch off): only the registry", () => {
   });
 
   it("names that would name a prototype are never keys, in either profile", () => {
-    const raw = JSON.parse('[{"i":"a","g":"p","t":"div","p":{"__proto__":{"polluted":true},"constructor":"c","style":{"__proto__":{"x":1},"prototype":2,"color":"red"}},"e":{"__proto__":{"h":0,"e":1},"constructor":{"h":0,"e":1}}}]') as unknown;
+    const raw = JSON.parse('[{"i":"a","g":"p","t":"div","p":{"__proto__":{"polluted":true},"constructor":"c","style":{"__proto__":{"x":1},"prototype":2,"color":"#f00"}},"e":{"__proto__":{"h":0,"e":1},"constructor":{"h":0,"e":1}}}]') as unknown;
     for (const profile of ["portable/1", "web-open/1"] as const) {
       const div = validateFrame(frame(raw), PROTOTYPE_OPEN_CATALOG, { profile }).tree[0] as El;
       expect(Object.keys(div.p)).toEqual(["style"]);
@@ -229,10 +230,13 @@ describe("strict mode (the switch off): only the registry", () => {
     expect(codePoints("a\u{1F600}b")).toBe(3);
     expect(cutCodePoints("\u{1F600}\u{1F600}\u{1F600}", 2)).toBe("\u{1F600}\u{1F600}");
     expect(utf8Bytes("a\u00e9\u4e2d\u{1F600}")).toBe(1 + 2 + 3 + 4);
-    // A string prop of at most 120 characters keeps 120 astral characters whole.
-    const label = "\u{1F600}".repeat(130);
-    const input = strict([node("Input", { label })]).nodes[0] as El;
-    expect(codePoints(input.p.label as string)).toBe(120);
+    // A string prop of at most 120 characters keeps 120 astral characters whole; 121 are
+    // dropped, not cut (step 5: a text is never cut into another text).
+    const kept = strict([node("Input", { label: "\u{1F600}".repeat(120) })]);
+    expect(codePoints((kept.nodes[0] as El).p.label as string)).toBe(120);
+    const over = strict([node("Input", { label: "\u{1F600}".repeat(121) })]);
+    expect((over.nodes[0] as El).p.label).toBeUndefined();
+    expect(codes(over)).toEqual(["PROP_DROPPED"]);
     // The frame quota is checked on the text, before it is parsed.
     expect(parseFrameText('{"a":1}').raw).toEqual({ a: 1 });
     expect(parseFrameText("\u4e2d".repeat(10), 29).diagnostic).toMatchObject({ code: "LIMIT_EXCEEDED" });
@@ -294,22 +298,26 @@ describe("strict mode (the switch off): only the registry", () => {
     expect(c.map((n) => n.g)).toEqual(["c", "c", "p", "p", "p", "p", "p"]);
     const gradient = c[1]!.c[0] as El;
     expect(gradient.p).toEqual({ id: "b1-sky", x1: 0, y1: 0, x2: 0, y2: 1 });
+    // "0%" is written out as 0; a colour name other than black / white / transparent is not a colour.
+    expect((gradient.c[0] as El).p).toEqual({ offset: 0 });
     expect((gradient.c[1] as El).p).toEqual({ offset: 1 });
     expect(c[2]!.p).toEqual({ x: 0, y: 0, width: 100, height: 60, fill: "url(#b1-sky)" });
     expect(c[2]!.e).toEqual({ click: binding }); // mouseOver is not an event of rect
     expect(tree.stats.droppedEvents).toBe(1);
-    expect(c[3]!.p).toEqual({ d: "M10 10 C 20 20, 40 20, 50 10 Z", stroke: "#1a2b3c", strokeWidth: 2, fill: "none", transform: "translate(5 5) rotate(30 10 10)" });
+    expect(c[3]!.p).toEqual({ d: "M10 10 C 20 20, 40 20, 50 10 Z", stroke: "#1a2b3cff", strokeWidth: 2, fill: "none", transform: "translate(5 5) rotate(30 10 10)" });
     expect(c[4]!.p).toEqual({});
-    expect(c[5]!.p).toEqual({ cx: 5, cy: "50%", r: 3, fill: "rgb(10, 20, 30)", stroke: "hsl(200 50% 50% / 0.5)", opacity: 1, clipPath: "url(#b1-c)" });
+    // A string is not a coordinate, a colour function is not a colour, an opacity over 1 is not clamped, clipPath and mask are not props.
+    expect(c[5]!.p).toEqual({ cx: 5, r: 3 });
     expect(c[6]!.p).toEqual({ x: 5, y: 5, fontSize: 12, textAnchor: "middle", fill: "currentColor" });
     expect((tree.nodes[1] as El).p).toEqual({ code: "UNSUPPORTED_CAPABILITY", name: "circle" }); // an SVG element outside <svg>
     expect(tree.stats.unknownComponents).toBe(8);
   });
 
-  it("layout primitives take opacity, a parsed transform and a capped size, never style", () => {
+  it("layout components take opacity, a parsed transform and a size in range, never style", () => {
     const tree = strict([node("Box", { width: 5000, height: 120, minHeight: -5, opacity: 0.5, transform: "translate(10px, -4) rotate(45deg) scale(1.5)", clip: true, style: { color: "red" } }, [node("Row", { transform: "matrix(1,0,0,1,0,0)", opacity: 3 })])]);
-    expect((tree.nodes[0] as El).p).toEqual({ width: 1200, height: 120, minHeight: 0, opacity: 0.5, transform: "translate(10px, -4px) rotate(45deg) scale(1.5, 1.5)", clip: true });
-    expect(((tree.nodes[0] as El).c[0] as El).p).toEqual({ opacity: 1 });
+    // Step 5: a number outside its range is dropped (width 5000 > 1200, minHeight -5, opacity 3), never clamped.
+    expect((tree.nodes[0] as El).p).toEqual({ height: 120, opacity: 0.5, transform: "translate(10px, -4px) rotate(45deg) scale(1.5, 1.5)", clip: true });
+    expect(((tree.nodes[0] as El).c[0] as El).p).toEqual({});
   });
 });
 

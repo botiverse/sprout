@@ -1,7 +1,7 @@
 export { parseFrameText, validateFrame } from "./validate";
 export { codePoints, cutCodePoints, utf8Bytes } from "./text";
 export { CatalogError, capabilityManifest, mergeCatalogs } from "./catalog";
-export type { CapabilityManifest } from "./catalog";
+export type { CapabilityManifest, HostDefaults } from "./catalog";
 export type { FrameEnvelope, TreeStats, ValidateOptions, ValidatedFrame } from "./validate";
 export { MissingPartError, TreeRefs } from "./treeRefs";
 export type { PartStats, TreePart } from "./treeRefs";
@@ -18,3 +18,5 @@ export { MAX_STYLE_TEXT, hasUnsafeCssValue, renameAnimations, scopeCss } from ".
 export type { ScopedCss } from "./scopeCss";
 export { parseTransform } from "./motion";
 export type { ParsedTransform } from "./motion";
+export { brokenStyleRule, canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, checkSvgRoot, isPathData, parseSvgTransform, viewBoxNumbers } from "./portable";
+export type { Matrix, SvgFinding, SvgTransform } from "./portable";

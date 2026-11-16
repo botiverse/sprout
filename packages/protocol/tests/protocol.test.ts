@@ -1,6 +1,6 @@
 import Ajv2020 from "ajv/dist/2020";
 import { describe, expect, it } from "vitest";
-import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_BINDING_KEYS, EVENT_FIELDS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PORTABLE_PRIMITIVES, PRIMITIVES_VERSION, PRIMITIVE_TAGS, PROFILES, PROTOCOL, REFERENCE_KEYS, WEB_OPEN_EVENTS } from "../src/index";
+import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_BINDING_KEYS, EVENT_FIELDS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PRIMITIVE_TAGS, PROFILES, PROTOCOL, REFERENCE_KEYS, WEB_OPEN_EVENTS } from "../src/index";
 import type { Frame, GuestFrame } from "../src/index";
 import catalogSchema from "../schema/genui.catalog.v1.schema.json";
 import limitsJson from "../schema/genui.limits.v1.json";
@@ -65,6 +65,10 @@ describe("the schema and the TypeScript constants agree", () => {
     expect(primitivesJson.version).toBe(PRIMITIVES_VERSION);
     expect(primitivesJson.profiles).toEqual(PROFILES);
     expect(primitivesJson.primitives).toEqual(PORTABLE_PRIMITIVES);
+    expect(primitivesJson.defaults).toEqual(PORTABLE_DEFAULTS);
+    expect(primitivesJson.units).toEqual(PORTABLE_UNITS);
+    expect(primitivesJson.styleRules).toEqual(PORTABLE_STYLE_RULES);
+    expect(primitivesJson.svgRules).toEqual(PORTABLE_SVG_RULES);
     expect(primitivesJson.webOpenEvents).toEqual(WEB_OPEN_EVENTS);
     expect(Object.keys(PORTABLE_PRIMITIVES)).toEqual(PRIMITIVE_TAGS);
     expect(isCatalog({ components: PORTABLE_PRIMITIVES }), JSON.stringify(isCatalog.errors?.slice(0, 3))).toBe(true);

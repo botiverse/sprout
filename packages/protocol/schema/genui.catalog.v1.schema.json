@@ -21,7 +21,12 @@
         "props": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } },
         "events": { "type": "array", "items": { "type": "string" }, "description": "Event names: click for the JSX prop onClick." },
         "children": { "type": "boolean", "description": "false: children from the agent are ignored." },
-        "svg": { "enum": ["root", "child"], "description": "root: svg itself. child: exists only inside one." }
+        "svg": { "enum": ["root", "child"], "description": "root: svg itself. child: exists only inside one." },
+        "content": {
+          "description": "What the element may hold. nodes: portable primitive tags allowed as children. text: whether a string child is allowed. catalog: catalog components as children (svg: only entries with svg child; none). A child that is not allowed is left out with UNSUPPORTED_CAPABILITY.",
+          "type": "object", "required": ["nodes", "text", "catalog"], "additionalProperties": false,
+          "properties": { "nodes": { "type": "array", "items": { "type": "string" } }, "text": { "type": "boolean" }, "catalog": { "enum": ["svg", "none"] } }
+        }
       }
     },
     "prop": {
@@ -29,7 +34,8 @@
         { "type": "object", "required": ["kind", "values"], "additionalProperties": false, "properties": { "kind": { "const": "enum" }, "values": { "type": "array", "items": { "type": "string" } } } },
         { "type": "object", "required": ["kind", "max"], "additionalProperties": false, "properties": { "kind": { "const": "string" }, "max": { "type": "integer", "minimum": 0 } } },
         { "type": "object", "required": ["kind", "min", "max"], "additionalProperties": false, "properties": { "kind": { "const": "number" }, "min": { "type": "number" }, "max": { "type": "number" } } },
-        { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "enum": ["boolean", "url", "length", "paint", "id", "idRef"] } } },
+        { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "enum": ["boolean", "url", "length", "paint", "id", "idRef", "color", "svgPaint", "viewBox", "fontWeight", "fraction", "coordinate", "svgTransform"] } } },
+        { "type": "object", "required": ["kind", "max"], "additionalProperties": false, "properties": { "kind": { "const": "pathData" }, "max": { "type": "integer", "minimum": 0 } } },
         { "type": "object", "required": ["kind", "chars", "max"], "additionalProperties": false, "properties": { "kind": { "const": "pattern" }, "chars": { "type": "string", "description": "Source of a regular expression." }, "max": { "type": "integer", "minimum": 0 } } },
         { "type": "object", "required": ["kind", "target"], "additionalProperties": false, "properties": { "kind": { "const": "transform" }, "target": { "enum": ["css", "svg"] } } },
         { "type": "object", "required": ["kind", "properties"], "additionalProperties": false, "properties": { "kind": { "const": "style" }, "properties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } } } }

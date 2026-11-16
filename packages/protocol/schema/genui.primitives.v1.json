@@ -12,24 +12,129 @@
         "style": {
           "kind": "style",
           "properties": {
-            "color": {
-              "kind": "paint"
+            "display": {
+              "kind": "enum",
+              "values": [
+                "flex",
+                "none"
+              ]
+            },
+            "flexDirection": {
+              "kind": "enum",
+              "values": [
+                "row",
+                "column"
+              ]
+            },
+            "alignItems": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end",
+                "stretch"
+              ]
+            },
+            "justifyContent": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end",
+                "space-between"
+              ]
+            },
+            "gap": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "width": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "height": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "minWidth": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "minHeight": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "maxWidth": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "maxHeight": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "padding": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "paddingTop": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "paddingRight": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "paddingBottom": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "paddingLeft": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "borderWidth": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "borderColor": {
+              "kind": "color"
+            },
+            "borderRadius": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
             },
             "backgroundColor": {
-              "kind": "paint"
+              "kind": "color"
             },
             "opacity": {
               "kind": "number",
               "min": 0,
               "max": 1
             },
+            "color": {
+              "kind": "color"
+            },
             "fontSize": {
-              "kind": "length"
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
             },
             "fontWeight": {
-              "kind": "pattern",
-              "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
-              "max": 10
+              "kind": "fontWeight"
             },
             "fontStyle": {
               "kind": "enum",
@@ -47,140 +152,9 @@
               ]
             },
             "lineHeight": {
-              "kind": "length"
-            },
-            "display": {
-              "kind": "enum",
-              "values": [
-                "block",
-                "flex",
-                "none"
-              ]
-            },
-            "flexDirection": {
-              "kind": "enum",
-              "values": [
-                "row",
-                "column"
-              ]
-            },
-            "flexWrap": {
-              "kind": "enum",
-              "values": [
-                "nowrap",
-                "wrap"
-              ]
-            },
-            "alignItems": {
-              "kind": "enum",
-              "values": [
-                "start",
-                "center",
-                "end",
-                "stretch",
-                "baseline"
-              ]
-            },
-            "alignSelf": {
-              "kind": "enum",
-              "values": [
-                "auto",
-                "start",
-                "center",
-                "end",
-                "stretch"
-              ]
-            },
-            "justifyContent": {
-              "kind": "enum",
-              "values": [
-                "start",
-                "center",
-                "end",
-                "space-between",
-                "space-around",
-                "space-evenly"
-              ]
-            },
-            "flexGrow": {
               "kind": "number",
               "min": 0,
-              "max": 1000
-            },
-            "flexShrink": {
-              "kind": "number",
-              "min": 0,
-              "max": 1000
-            },
-            "flexBasis": {
-              "kind": "length"
-            },
-            "gap": {
-              "kind": "length"
-            },
-            "width": {
-              "kind": "length"
-            },
-            "height": {
-              "kind": "length"
-            },
-            "minWidth": {
-              "kind": "length"
-            },
-            "minHeight": {
-              "kind": "length"
-            },
-            "maxWidth": {
-              "kind": "length"
-            },
-            "maxHeight": {
-              "kind": "length"
-            },
-            "padding": {
-              "kind": "length"
-            },
-            "paddingTop": {
-              "kind": "length"
-            },
-            "paddingRight": {
-              "kind": "length"
-            },
-            "paddingBottom": {
-              "kind": "length"
-            },
-            "paddingLeft": {
-              "kind": "length"
-            },
-            "margin": {
-              "kind": "length"
-            },
-            "marginTop": {
-              "kind": "length"
-            },
-            "marginRight": {
-              "kind": "length"
-            },
-            "marginBottom": {
-              "kind": "length"
-            },
-            "marginLeft": {
-              "kind": "length"
-            },
-            "borderWidth": {
-              "kind": "length"
-            },
-            "borderColor": {
-              "kind": "paint"
-            },
-            "borderRadius": {
-              "kind": "length"
-            },
-            "overflow": {
-              "kind": "enum",
-              "values": [
-                "visible",
-                "hidden"
-              ]
+              "max": 1000000
             },
             "textAlign": {
               "kind": "enum",
@@ -213,23 +187,15 @@
           "kind": "style",
           "properties": {
             "color": {
-              "kind": "paint"
-            },
-            "backgroundColor": {
-              "kind": "paint"
-            },
-            "opacity": {
-              "kind": "number",
-              "min": 0,
-              "max": 1
+              "kind": "color"
             },
             "fontSize": {
-              "kind": "length"
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
             },
             "fontWeight": {
-              "kind": "pattern",
-              "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
-              "max": 10
+              "kind": "fontWeight"
             },
             "fontStyle": {
               "kind": "enum",
@@ -247,7 +213,17 @@
               ]
             },
             "lineHeight": {
-              "kind": "length"
+              "kind": "number",
+              "min": 0,
+              "max": 1000000
+            },
+            "textAlign": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end"
+              ]
             }
           }
         },
@@ -264,61 +240,97 @@
       },
       "events": [
         "click"
-      ]
+      ],
+      "content": {
+        "nodes": [
+          "span"
+        ],
+        "text": true,
+        "catalog": "none"
+      }
     },
     "svg": {
       "svg": "root",
       "props": {
         "width": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "height": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "viewBox": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 100
+          "kind": "viewBox"
         },
         "preserveAspectRatio": {
-          "kind": "pattern",
-          "chars": "^[A-Za-z ]*$",
-          "max": 40
+          "kind": "enum",
+          "values": [
+            "none",
+            "xMidYMid meet"
+          ]
         },
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "opacity": {
           "kind": "number",
           "min": 0,
           "max": 1
+        },
+        "id": {
+          "kind": "id"
+        },
+        "ariaLabel": {
+          "kind": "string",
+          "max": 200
+        },
+        "hidden": {
+          "kind": "boolean"
         }
       },
       "events": [
         "click"
-      ]
+      ],
+      "content": {
+        "nodes": [
+          "g",
+          "path",
+          "circle",
+          "rect",
+          "text",
+          "linearGradient"
+        ],
+        "text": false,
+        "catalog": "svg"
+      }
     },
     "path": {
       "props": {
         "d": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eEMmLlHhVvCcSsQqTtAaZz]*$",
+          "kind": "pathData",
           "max": 4000
         },
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "strokeLinecap": {
           "kind": "enum",
@@ -335,14 +347,6 @@
             "round",
             "bevel"
           ]
-        },
-        "strokeDasharray": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 200
-        },
-        "strokeDashoffset": {
-          "kind": "length"
         },
         "opacity": {
           "kind": "number",
@@ -366,51 +370,50 @@
             "evenodd"
           ]
         },
-        "clipRule": {
-          "kind": "enum",
-          "values": [
-            "nonzero",
-            "evenodd"
-          ]
-        },
         "transform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         },
         "id": {
           "kind": "id"
-        },
-        "clipPath": {
-          "kind": "idRef"
-        },
-        "mask": {
-          "kind": "idRef"
         }
       },
       "events": [
         "click"
       ],
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [],
+        "text": false,
+        "catalog": "none"
+      }
     },
     "circle": {
       "props": {
         "cx": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "cy": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "r": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "strokeLinecap": {
           "kind": "enum",
@@ -427,14 +430,6 @@
             "round",
             "bevel"
           ]
-        },
-        "strokeDasharray": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 200
-        },
-        "strokeDashoffset": {
-          "kind": "length"
         },
         "opacity": {
           "kind": "number",
@@ -458,60 +453,65 @@
             "evenodd"
           ]
         },
-        "clipRule": {
-          "kind": "enum",
-          "values": [
-            "nonzero",
-            "evenodd"
-          ]
-        },
         "transform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         },
         "id": {
           "kind": "id"
-        },
-        "clipPath": {
-          "kind": "idRef"
-        },
-        "mask": {
-          "kind": "idRef"
         }
       },
       "events": [
         "click"
       ],
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [],
+        "text": false,
+        "catalog": "none"
+      }
     },
     "rect": {
       "props": {
         "x": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "y": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "width": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "height": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "rx": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "ry": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "strokeLinecap": {
           "kind": "enum",
@@ -528,14 +528,6 @@
             "round",
             "bevel"
           ]
-        },
-        "strokeDasharray": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 200
-        },
-        "strokeDashoffset": {
-          "kind": "length"
         },
         "opacity": {
           "kind": "number",
@@ -559,42 +551,35 @@
             "evenodd"
           ]
         },
-        "clipRule": {
-          "kind": "enum",
-          "values": [
-            "nonzero",
-            "evenodd"
-          ]
-        },
         "transform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         },
         "id": {
           "kind": "id"
-        },
-        "clipPath": {
-          "kind": "idRef"
-        },
-        "mask": {
-          "kind": "idRef"
         }
       },
       "events": [
         "click"
       ],
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [],
+        "text": false,
+        "catalog": "none"
+      }
     },
     "g": {
       "props": {
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "strokeLinecap": {
           "kind": "enum",
@@ -611,14 +596,6 @@
             "round",
             "bevel"
           ]
-        },
-        "strokeDasharray": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 200
-        },
-        "strokeDashoffset": {
-          "kind": "length"
         },
         "opacity": {
           "kind": "number",
@@ -642,47 +619,48 @@
             "evenodd"
           ]
         },
-        "clipRule": {
-          "kind": "enum",
-          "values": [
-            "nonzero",
-            "evenodd"
-          ]
-        },
         "transform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         },
         "id": {
           "kind": "id"
-        },
-        "clipPath": {
-          "kind": "idRef"
-        },
-        "mask": {
-          "kind": "idRef"
         }
       },
       "events": [
         "click"
       ],
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [
+          "g",
+          "path",
+          "circle",
+          "rect",
+          "text"
+        ],
+        "text": false,
+        "catalog": "svg"
+      }
     },
     "text": {
       "props": {
         "x": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "y": {
-          "kind": "length"
+          "kind": "number",
+          "min": -1000000,
+          "max": 1000000
         },
         "fontSize": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "fontWeight": {
-          "kind": "pattern",
-          "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
-          "max": 10
+          "kind": "fontWeight"
         },
         "textAnchor": {
           "kind": "enum",
@@ -692,28 +670,16 @@
             "end"
           ]
         },
-        "dominantBaseline": {
-          "kind": "enum",
-          "values": [
-            "auto",
-            "middle",
-            "central",
-            "hanging",
-            "alphabetic",
-            "ideographic",
-            "mathematical",
-            "text-before-edge",
-            "text-after-edge"
-          ]
-        },
         "fill": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "stroke": {
-          "kind": "paint"
+          "kind": "svgPaint"
         },
         "strokeWidth": {
-          "kind": "length"
+          "kind": "number",
+          "min": 0,
+          "max": 1000000
         },
         "strokeLinecap": {
           "kind": "enum",
@@ -730,14 +696,6 @@
             "round",
             "bevel"
           ]
-        },
-        "strokeDasharray": {
-          "kind": "pattern",
-          "chars": "^[\\d\\s,.\\-+eE%]*$",
-          "max": 200
-        },
-        "strokeDashoffset": {
-          "kind": "length"
         },
         "opacity": {
           "kind": "number",
@@ -761,70 +719,67 @@
             "evenodd"
           ]
         },
-        "clipRule": {
-          "kind": "enum",
-          "values": [
-            "nonzero",
-            "evenodd"
-          ]
-        },
         "transform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         },
         "id": {
           "kind": "id"
-        },
-        "clipPath": {
-          "kind": "idRef"
-        },
-        "mask": {
-          "kind": "idRef"
         }
       },
       "events": [
         "click"
       ],
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [],
+        "text": true,
+        "catalog": "none"
+      }
     },
     "linearGradient": {
       "props": {
-        "x1": {
-          "kind": "length"
-        },
-        "y1": {
-          "kind": "length"
-        },
-        "x2": {
-          "kind": "length"
-        },
-        "y2": {
-          "kind": "length"
-        },
         "id": {
           "kind": "id"
+        },
+        "x1": {
+          "kind": "coordinate"
+        },
+        "y1": {
+          "kind": "coordinate"
+        },
+        "x2": {
+          "kind": "coordinate"
+        },
+        "y2": {
+          "kind": "coordinate"
         },
         "gradientUnits": {
           "kind": "enum",
           "values": [
-            "userSpaceOnUse",
-            "objectBoundingBox"
+            "objectBoundingBox",
+            "userSpaceOnUse"
           ]
         },
         "gradientTransform": {
-          "kind": "transform",
-          "target": "svg"
+          "kind": "svgTransform"
         }
       },
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [
+          "stop"
+        ],
+        "text": false,
+        "catalog": "none"
+      }
     },
     "stop": {
       "props": {
         "offset": {
-          "kind": "length"
+          "kind": "fraction"
         },
         "stopColor": {
-          "kind": "paint"
+          "kind": "color"
         },
         "stopOpacity": {
           "kind": "number",
@@ -832,9 +787,114 @@
           "max": 1
         }
       },
-      "svg": "child"
+      "svg": "child",
+      "content": {
+        "nodes": [],
+        "text": false,
+        "catalog": "none"
+      }
     }
   },
+  "defaults": {
+    "div": {
+      "display": "flex",
+      "flexDirection": "column",
+      "alignItems": "stretch",
+      "justifyContent": "start",
+      "gap": 0,
+      "padding": 0,
+      "borderWidth": 0,
+      "opacity": 1,
+      "boxSizing": "border-box",
+      "margin": 0
+    },
+    "svg": {
+      "width": 300,
+      "height": 150,
+      "preserveAspectRatio": "xMidYMid meet"
+    },
+    "shape": {
+      "fill": "currentColor",
+      "stroke": "none",
+      "strokeWidth": 1,
+      "strokeLinecap": "butt",
+      "strokeLinejoin": "miter",
+      "fillRule": "nonzero",
+      "opacity": 1,
+      "fillOpacity": 1,
+      "strokeOpacity": 1,
+      "x": 0,
+      "y": 0,
+      "cx": 0,
+      "cy": 0,
+      "r": 0,
+      "width": 0,
+      "height": 0,
+      "rx": 0,
+      "ry": 0
+    },
+    "text": {
+      "textAnchor": "start",
+      "baseline": "alphabetic"
+    },
+    "linearGradient": {
+      "gradientUnits": "objectBoundingBox",
+      "x1": "0%",
+      "y1": "0%",
+      "x2": "100%",
+      "y2": "0%"
+    },
+    "stop": {
+      "offset": 0,
+      "stopColor": "#000000ff",
+      "stopOpacity": 1
+    }
+  },
+  "units": {
+    "boxLength": {
+      "web": "CSS px",
+      "compose": "dp"
+    },
+    "textLength": {
+      "web": "CSS px",
+      "compose": "sp"
+    },
+    "lineHeight": "absolute height of a line in the text unit, not a multiplier",
+    "svg": "user units of the viewBox (of the width / height viewport without one)",
+    "angle": "degrees",
+    "fontWeight": {
+      "normal": 400,
+      "bold": 700
+    }
+  },
+  "styleRules": [
+    {
+      "id": "min-max-width",
+      "rule": "minWidth <= maxWidth, when both are given"
+    },
+    {
+      "id": "min-max-height",
+      "rule": "minHeight <= maxHeight, when both are given"
+    },
+    {
+      "id": "line-height",
+      "rule": "lineHeight >= fontSize, when both are given in the same style"
+    },
+    {
+      "id": "padding-width",
+      "rule": "paddingLeft + paddingRight <= width, and <= maxWidth, for each of the two that is given"
+    },
+    {
+      "id": "padding-height",
+      "rule": "paddingTop + paddingBottom <= height, and <= maxHeight, for each of the two that is given"
+    }
+  ],
+  "svgRules": [
+    "unique-id",
+    "local-gradient-reference",
+    "bounding-box-coordinates",
+    "stop-order"
+  ],
   "webOpenEvents": [
     "click",
     "doubleClick",

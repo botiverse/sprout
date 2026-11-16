@@ -1,9 +1,10 @@
 /**
  * What a prop of a catalog component may be (the schema model is in @genui/protocol,
  * catalog.ts), and the one function that decides whether a value from the guest is
- * that. A value that does not fit is dropped, never repaired into something else; a few
- * kinds are rewritten by the host on the way (a transform is parsed and written out
- * again, an id gets the block's prefix).
+ * that. A value that does not fit is dropped, never repaired into something else: a text
+ * over its limit is not cut and a number outside its range is not clamped (SPEC section
+ * 15, item 9). A few kinds are written out in one canonical form (a colour, a transform,
+ * a font weight), and an id gets the block's prefix.
  *
  * Ported from the prototype's propSchema.ts. Differences: no "handler" kind (handlers are
  * not props any more, they are in the node's `e`); a pattern's `chars` is the source text
@@ -11,7 +12,8 @@
  */
 import type { ComponentSpec, PropSchema } from "@genui/protocol";
 import { parseTransform } from "./motion";
-import { codePoints, cutCodePoints } from "./text";
+import { canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, parseSvgTransform } from "./portable";
+import { codePoints } from "./text";
 
 /** A validated prop of a catalog component (an open-mode `style` is the one object, see openMode.ts). */
 export type CheckedProp = string | number | boolean;
@@ -95,10 +97,12 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
     case "enum":
       return typeof v === "string" && schema.values.includes(v) ? v : undefined;
     case "string":
-      if (typeof v === "number") return String(v);
-      return typeof v === "string" ? cutCodePoints(v, schema.max) : undefined;
+      // A text over the limit is dropped whole: cut, it would be another text.
+      if (typeof v === "number") return Number.isFinite(v) ? String(v) : undefined;
+      return typeof v === "string" && (v.length <= schema.max || codePoints(v) <= schema.max) ? v : undefined;
     case "number":
-      return typeof v === "number" && Number.isFinite(v) ? Math.min(schema.max, Math.max(schema.min, v)) : undefined;
+      // Out of range is dropped, never clamped (two hosts must not show two values).
+      return typeof v === "number" && Number.isFinite(v) && v >= schema.min && v <= schema.max ? v : undefined;
     case "boolean":
       return typeof v === "boolean" ? v : undefined;
     case "url":
@@ -122,6 +126,22 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
       const ref = typeof v === "string" ? ID_REF.exec(v.trim()) : null;
       return ref ? `url(#${ctx.idPrefix}${ref[1]})` : undefined;
     }
+    case "color":
+      return canonicalColor(v);
+    case "svgPaint":
+      return canonicalSvgPaint(v, ctx.idPrefix);
+    case "viewBox":
+      return canonicalViewBox(v);
+    case "pathData":
+      return canonicalPathData(v, schema.max);
+    case "fontWeight":
+      return canonicalFontWeight(v);
+    case "fraction":
+      return canonicalFraction(v);
+    case "coordinate":
+      return canonicalCoordinate(v);
+    case "svgTransform":
+      return parseSvgTransform(v)?.text;
     default:
       // A kind this validator does not know (a newer catalog): the prop is dropped.
       return undefined;

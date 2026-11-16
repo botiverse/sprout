@@ -17,5 +17,6 @@ export { GuardedTextInput, useTextInputGuard } from "./textInput";
 export type { GuardedTextInputProps, TextInputGuard } from "./textInput";
 export { SurfaceContext, useSproutSurface } from "./context";
 export type { SproutSurfaceContext } from "./context";
-export { MAX_SVG_WIDTH, renderNode, renderTree } from "./renderTree";
+export { renderNode, renderTree } from "./renderTree";
+export { ITEM_STYLE, TEXT_ITEM_STYLE, portableBoxStyle, portableTextStyle, svgRootSize } from "./portable";
 export type { Dispatch, DispatchPayload, NoticeInfo, RenderContext, RendererMap } from "./renderTree";

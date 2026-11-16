@@ -12,11 +12,12 @@
  * No dangerouslySetInnerHTML anywhere; text is always a React text child.
  */
 import { createElement } from "react";
-import type { ComponentType, ReactNode, SyntheticEvent } from "react";
-import { NOTICE_TYPE, PORTABLE_PRIMITIVES } from "@genui/protocol";
+import type { ComponentType, KeyboardEvent, ReactNode, SyntheticEvent } from "react";
+import { NOTICE_TYPE, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES } from "@genui/protocol";
 import type { DiagnosticCode, Profile, VElement, VNode } from "@genui/protocol";
 import { VOID_ELEMENTS } from "@genui/validator";
 import { eventArgument, handlerProp, toHandlerArgs } from "./events";
+import { ITEM_STYLE, TEXT_ITEM_STYLE, portableBoxStyle, portableTextStyle, svgRootSize } from "./portable";
 import { GuardedTextInput } from "./textInput";
 
 /** Catalog component name -> its implementation. Trusted host code, supplied by a catalog package. */
@@ -49,9 +50,6 @@ export interface RenderContext {
    *  frame (shareTree) is the same element, and React skips it. */
   cache: WeakMap<object, ReactNode>;
 }
-
-/** The widest a drawing is laid out, whatever width it asks for (px). The prototype's. */
-export const MAX_SVG_WIDTH = 1200;
 
 /** Never props of an element made here, whatever a schema lets through. */
 const NEVER_PROPS = new Set(["key", "ref", "children", "dangerouslySetInnerHTML"]);
@@ -101,25 +99,88 @@ function renderComponent(node: VElement, context: RenderContext): ReactNode {
   return createElement(implementation, props, ...children(node, context));
 }
 
-/** A portable primitive: only what the primitive schema lists. */
+/** Enter and Space activate what a click activates (a click must never be mouse-only). */
+function activation(node: VElement, context: RenderContext): Record<string, unknown> {
+  if (!Object.hasOwn(node.e, "click")) return {};
+  // The DOM event stays on the host: the handler is called without arguments.
+  const fire = () => context.dispatch(node, "click", { args: [] });
+  return {
+    onClick: fire,
+    role: "button",
+    tabIndex: 0,
+    onKeyDown: (event: KeyboardEvent) => {
+      if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault();
+      fire();
+    },
+  };
+}
+
+const isRun = (node: VNode): boolean => typeof node !== "string" && node.g === "p" && node.t === "span";
+
+/**
+ * The items of a portable div: neighbouring strings are ONE text item, neighbouring
+ * spans are ONE text item (a block holding inline runs); a div or an svg is its own
+ * item; anything else (a catalog component, a notice) is wrapped in an item box so that
+ * it neither grows nor shrinks either.
+ */
+function boxItems(node: VElement, context: RenderContext): ReactNode[] {
+  const items: ReactNode[] = [];
+  const list = node.c;
+  for (let i = 0; i < list.length; ) {
+    const child = list[i]!;
+    if (typeof child === "string" || isRun(child)) {
+      const strings = typeof child === "string";
+      let end = i + 1;
+      while (end < list.length && (strings ? typeof list[end] === "string" : isRun(list[end]!))) end++;
+      const run = list.slice(i, end);
+      items.push(
+        <div key={`text:${i}`} data-sprout-text="" style={TEXT_ITEM_STYLE}>
+          {strings ? run.join("") : run.map((part) => renderNode(part, context))}
+        </div>,
+      );
+      i = end;
+      continue;
+    }
+    i++;
+    if (child.g === "p" && child.t.charCodeAt(0) !== 36) items.push(renderNode(child, context));
+    else items.push(<div key={child.i} data-sprout-item="" style={ITEM_STYLE}>{renderNode(child, context)}</div>);
+  }
+  return items;
+}
+
+/** A portable primitive: only what the primitive schema lists, mapped as portable.ts says. */
 function renderPrimitive(node: VElement, context: RenderContext): ReactNode {
   const spec = Object.hasOwn(PORTABLE_PRIMITIVES, node.t) ? PORTABLE_PRIMITIVES[node.t] : undefined;
   if (!spec) return undrawable(node, context);
-  const props: Record<string, unknown> = { key: node.i };
-  for (const name of Object.keys(node.p)) {
-    if (!Object.hasOwn(spec.props, name) && !(spec.svg === "root" && name === "ariaLabel")) continue;
-    const value = node.p[name]!;
-    if (name === "ariaLabel") props["aria-label"] = value;
-    else if (name === "style") props.style = typeof value === "object" ? { ...value } : undefined;
-    else props[name] = value;
+  const p = node.p;
+  const props: Record<string, unknown> = { key: node.i, ...activation(node, context) };
+  if (typeof p.id === "string") props.id = p.id;
+  if (typeof p.ariaLabel === "string") props["aria-label"] = p.ariaLabel;
+  const style = p.style !== null && typeof p.style === "object" ? p.style : {};
+  const hidden = p.hidden === true;
+  if (node.t === "div") {
+    props.style = portableBoxStyle(style, hidden);
+    props["data-sprout-box"] = "";
+    return createElement("div", props, ...boxItems(node, context));
   }
-  // The DOM event stays on the host: the handler is called without arguments (the prototype's rule).
-  for (const name of Object.keys(node.e)) if (spec.events?.includes(name)) props[handlerProp(name)] = () => context.dispatch(node, name, { args: [] });
+  if (node.t === "span") {
+    props.style = { display: hidden ? "none" : "inline", ...portableTextStyle(style) };
+    return createElement("span", props, ...children(node, context));
+  }
+  for (const name of Object.keys(p)) {
+    if (name === "id" || name === "ariaLabel" || name === "hidden" || name === "style" || !Object.hasOwn(spec.props, name)) continue;
+    props[name] = p[name];
+  }
   if (spec.svg === "root") {
-    // An image to assistive technology, never wider than its column or MAX_SVG_WIDTH.
-    props.role = "img";
-    if (typeof props.width === "number") props.width = Math.min(props.width, MAX_SVG_WIDTH);
-    props.style = { display: "block", maxWidth: `min(100%, ${MAX_SVG_WIDTH}px)` };
+    // An image to assistive technology (a button when it has a click). The size is
+    // explicit (svgRootSize); the shapes' default fill is the text colour.
+    if (props.role === undefined) props.role = "img";
+    const size = svgRootSize(p);
+    props.width = size.width;
+    props.height = size.height;
+    if (props.fill === undefined) props.fill = PORTABLE_DEFAULTS.shape.fill;
+    props.style = { ...ITEM_STYLE, display: hidden ? "none" : "block", overflow: "hidden" };
   }
   return createElement(node.t, props, ...children(node, context));
 }

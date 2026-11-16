@@ -171,11 +171,13 @@ describe("raft-ui components through the renderer", () => {
     expect(s.tree.querySelector("table")!.textContent).toBe("hc");
     expect(s.tree.textContent).toContain("AL");
     expect(s.tree.textContent).not.toContain("ignored");
-    // Numbers are clamped to the schema's range before they reach the component.
+    // Step 5: a number outside the schema's range is dropped (never clamped) before it reaches the component.
     const box = [...s.tree.querySelectorAll<HTMLElement>("div")].find((d) => d.textContent === "b" && d.style.overflow === "hidden")!;
-    expect(box.style.width).toBe("1200px");
-    expect(box.style.opacity).toBe("1");
-    expect(s.tree.querySelector("h4")!.textContent).toBe("h");
+    expect(box.style.width).toBe("");
+    expect(box.style.opacity).toBe("");
+    expect(s.diagnostics.filter((d) => d.code === "PROP_DROPPED").map((d) => d.message)).toEqual(expect.arrayContaining(['<Box>: prop "width" was dropped', '<Box>: prop "opacity" was dropped']));
+    // level 9 is outside 1..3: dropped, so the Heading has its default level (2).
+    expect(s.tree.querySelector("h3")!.textContent).toBe("h");
     expect(s.tree.querySelector<HTMLElement>("[data-columns]")!.getAttribute("data-columns")).toBe("3");
     expect(s.tree.querySelector("[data-sprout-notice]")).toBeNull();
     s.unmount();
@@ -190,6 +192,7 @@ describe("raft-ui components through the renderer", () => {
       <defs><radialGradient id="g"><stop offset="0" stopColor="red" /></radialGradient><clipPath id="c"><rect width={50} height={50} /></clipPath></defs>
       <ellipse cx={50} cy={50} rx={20} ry={10} fill="url(#g)" clipPath="url(#c)" onClick={() => setN(n + 1)} href="https://example.com" />
       <line x1={0} y1={0} x2={10} y2={10} stroke="black" />
+      <rect width={5} height={5} fill="tomato" /><circle r={2} fill="black" />
       <polygon points="0,0 10,0 5,8" /><polyline points="0,0 1,1" />
       <text x={5} y={5}>a<tspan fontWeight="bold">b</tspan></text>
       <foreignObject><div>html</div></foreignObject>
@@ -201,7 +204,14 @@ describe("raft-ui components through the renderer", () => {
     expect(s.status()).toBe("ready");
     const svg = s.tree.querySelector("svg")!;
     expect(svg.getAttribute("aria-label")).toBe("Chart 0");
-    expect([...svg.children].map((c) => c.tagName)).toEqual(["title", "defs", "ellipse", "line", "polygon", "polyline", "text"]);
+    expect([...svg.children].map((c) => c.tagName)).toEqual(["title", "defs", "ellipse", "line", "rect", "circle", "polygon", "polyline", "text"]);
+    // Step 5: a primitive takes the ruled colours only ("tomato" is dropped, "black" is #000000ff);
+    // a catalog element keeps its catalog's own schema (the line's stroke stays "black").
+    expect(svg.querySelector("rect")!.hasAttribute("fill")).toBe(false);
+    expect(svg.querySelector("circle")!.getAttribute("fill")).toBe("#000000ff");
+    expect(svg.querySelector("line")!.getAttribute("stroke")).toBe("black");
+    // A primitive <text> holds strings only: the catalog's tspan is left out of it.
+    expect(svg.querySelector("text")!.textContent).toBe("a");
     const ellipse = svg.querySelector("ellipse")!;
     const gradient = svg.querySelector("radialGradient")!;
     expect(gradient.id).toMatch(/^gu.+-g$/);
@@ -211,7 +221,7 @@ describe("raft-ui components through the renderer", () => {
     ellipse.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(svg.getAttribute("aria-label")).toBe("Chart 1");
     // Each frame reports them again (the source frame, then the click's).
-    expect([...new Set(s.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY").map((d) => d.message))]).toEqual(["<foreignObject> is not supported here", "<image> is not supported here"]);
+    expect([...new Set(s.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY").map((d) => d.message))]).toEqual(["<tspan> is not supported inside <text>", "<foreignObject> is not supported here", "<image> is not supported here"]);
     s.unmount();
   });
 

@@ -146,7 +146,7 @@
     },
     {
       "name": "props are checked by the catalog",
-      "description": "A number is clamped, a string is cut, a number becomes the text of a string prop; false and 0 are values.",
+      "description": "A number outside its range and a string over its limit are dropped (never clamped, never cut); a number becomes the text of a string prop; false and 0 are values.",
       "steps": [
         {
           "schemaValid": true,
@@ -195,10 +195,7 @@
                 "i": "/0",
                 "g": "c",
                 "t": "Stack",
-                "p": {
-                  "opacity": 1,
-                  "width": 0
-                },
+                "p": {},
                 "e": {},
                 "c": [
                   {
@@ -207,7 +204,6 @@
                     "t": "Input",
                     "p": {
                       "label": "12",
-                      "value": "xxxxxxxxxxxxxxxxxxxx",
                       "disabled": false
                     },
                     "e": {},
@@ -228,10 +224,14 @@
                 ]
               }
             ],
-            "codes": [],
+            "codes": [
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
             "stats": {
               "nodes": 3,
-              "droppedProps": 0,
+              "droppedProps": 3,
               "droppedEvents": 0,
               "unknownComponents": 0
             }
@@ -425,7 +425,7 @@
     },
     {
       "name": "svg: ids, paints and transforms are rewritten",
-      "description": "An id and url(#id) get the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from its title.",
+      "description": "An id gets the block prefix; a transform is parsed and written out again; the svg root gets ariaLabel from the catalog's title element. Under portable/1 the primitives' own schema applies: a string is not a coordinate (cy), fill takes no colour name (RED), url(#grad) names no gradient of this svg, clipPath is not a prop.",
       "idPrefix": "b1-",
       "steps": [
         {
@@ -519,10 +519,7 @@
                     "p": {
                       "id": "b1-dot",
                       "cx": 5,
-                      "cy": "50%",
                       "r": 3,
-                      "fill": "url(#b1-grad)",
-                      "clipPath": "url(#b1-clip)",
                       "transform": "translate(1 2) rotate(30)"
                     },
                     "e": {},
@@ -532,19 +529,22 @@
                     "i": "/0/2",
                     "g": "p",
                     "t": "circle",
-                    "p": {
-                      "fill": "red"
-                    },
+                    "p": {},
                     "e": {},
                     "c": []
                   }
                 ]
               }
             ],
-            "codes": [],
+            "codes": [
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
             "stats": {
               "nodes": 4,
-              "droppedProps": 0,
+              "droppedProps": 4,
               "droppedEvents": 0,
               "unknownComponents": 0
             }

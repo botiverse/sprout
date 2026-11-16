@@ -15,13 +15,48 @@
  *    "h", also `div` and `svg`. A host that cannot draw HTML does not offer this profile.
  * Catalog components are kind "c" in both.
  *
- * PORTABLE_PRIMITIVES is version "portable-primitives/1". It says what can be declared
- * and validated the same way everywhere; it does not say every platform has implemented
- * it. Adding a primitive, a prop or a style property is a new version, with vectors for
- * both ends. `schema/genui.primitives.v1.json` holds the same data for other languages
+ * PORTABLE_PRIMITIVES is version "portable-primitives/1": the contract ruled in SPEC
+ * section 15, item 9 (a draft until it is frozen). It says what can be declared and
+ * validated the same way everywhere; it does not say every platform has implemented it
+ * (a host that has not answers UNSUPPORTED_CAPABILITY). Adding a primitive, a prop or a
+ * style property is a new version, with vectors for both ends.
+ * `schema/genui.primitives.v1.json` holds the same data for other languages
  * (tests/protocol.test.ts keeps the two equal).
+ *
+ * LAYOUT (div). A div is a border-box flex container: by default a column, its items
+ * stretched across it, packed at the start, no gap, no padding, no border, opaque. There
+ * is no margin, no wrap, no grow / shrink / basis, no alignSelf, no overflow, no block
+ * display: a row does not wrap and does not shrink its items; what does not fit is cut by
+ * the surface's own boundary. A size that is not declared comes from the content and the
+ * parent's constraint. `gap` is between neighbouring items; `space-between` shares the
+ * free space (never negative) between items, and is `start` for one item. A side's padding
+ * (paddingTop ...) wins over `padding`. `hidden: true` is `style.display: "none"`: no
+ * layout, no paint, no events.
+ * TEXT. A string child of a div is a text item; neighbouring strings are ONE text item;
+ * neighbouring spans are ONE text item (a line of runs with their own styles). A span is
+ * a run of text: it holds strings and spans only. Text styles (color, fontSize,
+ * fontWeight, fontStyle, textDecoration, lineHeight, textAlign) are inherited from a div
+ * by the text under it; a span takes only those.
+ * UNITS. Every box length (gap, sizes, padding, border) is a JSON number, finite, in
+ * 0..MAX_BOX_LENGTH: CSS px on the web, dp in Compose. fontSize and lineHeight are
+ * numbers too: CSS px on the web, sp in Compose; lineHeight is the absolute height of a
+ * line, NOT a multiplier. A string ("12px", "50%", "1em", "auto", "calc(...)", also "12")
+ * is not a length. Nothing is clamped or cut: a value outside its range is dropped with
+ * PROP_DROPPED.
+ * COMBINATIONS (PORTABLE_STYLE_RULES). A style whose values contradict each other is
+ * dropped as a whole (the `style` prop, one PROP_DROPPED), so that two platforms never
+ * resolve it differently.
+ * SVG. Coordinates and sizes are user units of the viewBox (a JSON number; coordinates
+ * may be negative; radii, sizes and strokeWidth may not). svg holds g / shapes / text /
+ * linearGradient; g holds g / shapes / text; linearGradient holds stop; text holds
+ * strings. Colours: `color` and `svgPaint` (catalog.ts). `url(#id)` must name a
+ * linearGradient of the same svg root. A transform is translate / scale / rotate with
+ * plain numbers, composed as SVG does (column vectors: "translate(10,0) scale(2)" maps
+ * (1,0) to (12,0)). PORTABLE_DEFAULTS has the values that apply when nothing is given.
  */
+
 import type { ComponentSpec, PropSchema } from "./catalog";
+import { MAX_ARIA_LABEL_CHARS, MAX_BOX_LENGTH, MAX_PATH_CHARS } from "./limits";
 
 export const PROFILES = ["portable/1", "web-open/1"] as const;
 export type Profile = (typeof PROFILES)[number];
@@ -29,112 +64,135 @@ export const PRIMITIVES_VERSION = "portable-primitives/1";
 
 const en = (...values: string[]): PropSchema => ({ kind: "enum", values });
 const num = (min: number, max: number): PropSchema => ({ kind: "number", min, max });
-const pattern = (chars: string, max: number): PropSchema => ({ kind: "pattern", chars, max });
-const length: PropSchema = { kind: "length" };
-const paint: PropSchema = { kind: "paint" };
-const id: PropSchema = { kind: "id" };
-const idRef: PropSchema = { kind: "idRef" };
+/** A box length, a text size, a radius: a number, never negative. */
+const size = num(0, MAX_BOX_LENGTH);
+/** An SVG coordinate in user units: may be negative. */
+const coord = num(-MAX_BOX_LENGTH, MAX_BOX_LENGTH);
 const unit = num(0, 1);
+const color: PropSchema = { kind: "color" };
+const svgPaint: PropSchema = { kind: "svgPaint" };
+const id: PropSchema = { kind: "id" };
+const fontWeight: PropSchema = { kind: "fontWeight" };
+const transform: PropSchema = { kind: "svgTransform" };
 
-const GEOMETRY = "^[\\d\\s,.\\-+eEMmLlHhVvCcSsQqTtAaZz]*$";
-const NUMBER_LIST = "^[\\d\\s,.\\-+eE%]*$";
-const WORDS = "^[A-Za-z ]*$";
-const FONT_WEIGHT = "^(?:normal|bold|bolder|lighter|[1-9]00)$";
-
-/** Text of a box or a run of text. */
+/** Text of a box (inherited by the text under it) or of a run. */
 const TEXT_STYLE: Record<string, PropSchema> = {
-  color: paint,
-  backgroundColor: paint,
-  opacity: unit,
-  fontSize: length,
-  fontWeight: pattern(FONT_WEIGHT, 10),
+  color,
+  fontSize: size,
+  fontWeight,
   fontStyle: en("normal", "italic"),
   textDecoration: en("none", "underline", "line-through"),
-  lineHeight: length,
-};
-/** A box: flex layout (the default direction is the platform's block flow: a column), size, spacing, border. */
-const BOX_STYLE: Record<string, PropSchema> = {
-  ...TEXT_STYLE,
-  display: en("block", "flex", "none"),
-  flexDirection: en("row", "column"),
-  flexWrap: en("nowrap", "wrap"),
-  alignItems: en("start", "center", "end", "stretch", "baseline"),
-  alignSelf: en("auto", "start", "center", "end", "stretch"),
-  justifyContent: en("start", "center", "end", "space-between", "space-around", "space-evenly"),
-  flexGrow: num(0, 1000),
-  flexShrink: num(0, 1000),
-  flexBasis: length,
-  gap: length,
-  width: length,
-  height: length,
-  minWidth: length,
-  minHeight: length,
-  maxWidth: length,
-  maxHeight: length,
-  padding: length,
-  paddingTop: length,
-  paddingRight: length,
-  paddingBottom: length,
-  paddingLeft: length,
-  margin: length,
-  marginTop: length,
-  marginRight: length,
-  marginBottom: length,
-  marginLeft: length,
-  borderWidth: length,
-  borderColor: paint,
-  borderRadius: length,
-  overflow: en("visible", "hidden"),
+  lineHeight: size,
   textAlign: en("start", "center", "end"),
 };
+/** A box: the flex container described at the top of this file. */
+const BOX_STYLE: Record<string, PropSchema> = {
+  display: en("flex", "none"),
+  flexDirection: en("row", "column"),
+  alignItems: en("start", "center", "end", "stretch"),
+  justifyContent: en("start", "center", "end", "space-between"),
+  gap: size,
+  width: size,
+  height: size,
+  minWidth: size,
+  minHeight: size,
+  maxWidth: size,
+  maxHeight: size,
+  padding: size,
+  paddingTop: size,
+  paddingRight: size,
+  paddingBottom: size,
+  paddingLeft: size,
+  borderWidth: size,
+  borderColor: color,
+  borderRadius: size,
+  backgroundColor: color,
+  opacity: unit,
+  ...TEXT_STYLE,
+};
 
+/** What a shape, a group or a text may have besides its geometry. */
 const PRESENTATION: Record<string, PropSchema> = {
-  fill: paint,
-  stroke: paint,
-  strokeWidth: length,
+  fill: svgPaint,
+  stroke: svgPaint,
+  strokeWidth: size,
   strokeLinecap: en("butt", "round", "square"),
   strokeLinejoin: en("miter", "round", "bevel"),
-  strokeDasharray: pattern(NUMBER_LIST, 200),
-  strokeDashoffset: length,
   opacity: unit,
   fillOpacity: unit,
   strokeOpacity: unit,
   fillRule: en("nonzero", "evenodd"),
-  clipRule: en("nonzero", "evenodd"),
-  transform: { kind: "transform", target: "svg" },
+  transform,
   id,
-  clipPath: idRef,
-  mask: idRef,
 };
 const CLICK = ["click"];
-const shape = (props: Record<string, PropSchema>): ComponentSpec => ({ props: { ...props, ...PRESENTATION }, events: CLICK, svg: "child" });
-const A11Y: Record<string, PropSchema> = { id, ariaLabel: { kind: "string", max: 200 }, hidden: { kind: "boolean" } };
+const SHAPES = ["path", "circle", "rect"];
+const NOTHING = { nodes: [], text: false, catalog: "none" } as const;
+const shape = (props: Record<string, PropSchema>, content: ComponentSpec["content"] = NOTHING): ComponentSpec => ({ props: { ...props, ...PRESENTATION }, events: CLICK, svg: "child", content });
+const A11Y: Record<string, PropSchema> = { id, ariaLabel: { kind: "string", max: MAX_ARIA_LABEL_CHARS }, hidden: { kind: "boolean" } };
 
-/** The ten portable primitives (PRIMITIVE_TAGS), each with all it may have. The SVG ones
- *  are the prototype's strict SVG set for those tags, unchanged. */
+/** The ten portable primitives (PRIMITIVE_TAGS), each with all it may have. */
 export const PORTABLE_PRIMITIVES: Record<string, ComponentSpec> = {
   div: { props: { style: { kind: "style", properties: BOX_STYLE }, ...A11Y }, events: CLICK },
-  span: { props: { style: { kind: "style", properties: TEXT_STYLE }, ...A11Y }, events: CLICK },
+  span: { props: { style: { kind: "style", properties: TEXT_STYLE }, ...A11Y }, events: CLICK, content: { nodes: ["span"], text: true, catalog: "none" } },
   svg: {
     svg: "root",
-    props: { width: length, height: length, viewBox: pattern(NUMBER_LIST, 100), preserveAspectRatio: pattern(WORDS, 40), fill: paint, stroke: paint, strokeWidth: length, opacity: unit },
+    props: { width: size, height: size, viewBox: { kind: "viewBox" }, preserveAspectRatio: en("none", "xMidYMid meet"), fill: svgPaint, stroke: svgPaint, strokeWidth: size, opacity: unit, ...A11Y },
     events: CLICK,
+    content: { nodes: ["g", ...SHAPES, "text", "linearGradient"], text: false, catalog: "svg" },
   },
-  path: shape({ d: pattern(GEOMETRY, 4000) }),
-  circle: shape({ cx: length, cy: length, r: length }),
-  rect: shape({ x: length, y: length, width: length, height: length, rx: length, ry: length }),
-  g: shape({}),
-  text: shape({
-    x: length,
-    y: length,
-    fontSize: length,
-    fontWeight: pattern(FONT_WEIGHT, 10),
-    textAnchor: en("start", "middle", "end"),
-    dominantBaseline: en("auto", "middle", "central", "hanging", "alphabetic", "ideographic", "mathematical", "text-before-edge", "text-after-edge"),
-  }),
-  linearGradient: { props: { x1: length, y1: length, x2: length, y2: length, id, gradientUnits: en("userSpaceOnUse", "objectBoundingBox"), gradientTransform: { kind: "transform", target: "svg" } }, svg: "child" },
-  stop: { props: { offset: length, stopColor: paint, stopOpacity: unit }, svg: "child" },
+  path: shape({ d: { kind: "pathData", max: MAX_PATH_CHARS } }),
+  circle: shape({ cx: coord, cy: coord, r: size }),
+  rect: shape({ x: coord, y: coord, width: size, height: size, rx: size, ry: size }),
+  g: shape({}, { nodes: ["g", ...SHAPES, "text"], text: false, catalog: "svg" }),
+  text: shape({ x: coord, y: coord, fontSize: size, fontWeight, textAnchor: en("start", "middle", "end") }, { nodes: [], text: true, catalog: "none" }),
+  linearGradient: {
+    props: { id, x1: { kind: "coordinate" }, y1: { kind: "coordinate" }, x2: { kind: "coordinate" }, y2: { kind: "coordinate" }, gradientUnits: en("objectBoundingBox", "userSpaceOnUse"), gradientTransform: transform },
+    svg: "child",
+    content: { nodes: ["stop"], text: false, catalog: "none" },
+  },
+  stop: { props: { offset: { kind: "fraction" }, stopColor: color, stopOpacity: unit }, svg: "child", content: NOTHING },
 };
+
+/** What applies when a primitive does not say: the same on every platform. Fonts are the
+ *  host's (family, default size, default line height): a host puts them in its manifest. */
+export const PORTABLE_DEFAULTS = {
+  div: { display: "flex", flexDirection: "column", alignItems: "stretch", justifyContent: "start", gap: 0, padding: 0, borderWidth: 0, opacity: 1, boxSizing: "border-box", margin: 0 },
+  svg: { width: 300, height: 150, preserveAspectRatio: "xMidYMid meet" },
+  shape: { fill: "currentColor", stroke: "none", strokeWidth: 1, strokeLinecap: "butt", strokeLinejoin: "miter", fillRule: "nonzero", opacity: 1, fillOpacity: 1, strokeOpacity: 1, x: 0, y: 0, cx: 0, cy: 0, r: 0, width: 0, height: 0, rx: 0, ry: 0 },
+  text: { textAnchor: "start", baseline: "alphabetic" },
+  linearGradient: { gradientUnits: "objectBoundingBox", x1: "0%", y1: "0%", x2: "100%", y2: "0%" },
+  stop: { offset: 0, stopColor: "#000000ff", stopOpacity: 1 },
+} as const;
+
+/** How a number is read. */
+export const PORTABLE_UNITS = {
+  boxLength: { web: "CSS px", compose: "dp" },
+  textLength: { web: "CSS px", compose: "sp" },
+  lineHeight: "absolute height of a line in the text unit, not a multiplier",
+  svg: "user units of the viewBox (of the width / height viewport without one)",
+  angle: "degrees",
+  fontWeight: { normal: 400, bold: 700 },
+} as const;
+
+/** Relations between the values of one `style` object. A style that breaks one is dropped
+ *  as a whole (PROP_DROPPED for "style"): nothing is clamped. A side's padding is
+ *  paddingX when given, else `padding`, else 0. */
+export const PORTABLE_STYLE_RULES = [
+  { id: "min-max-width", rule: "minWidth <= maxWidth, when both are given" },
+  { id: "min-max-height", rule: "minHeight <= maxHeight, when both are given" },
+  { id: "line-height", rule: "lineHeight >= fontSize, when both are given in the same style" },
+  { id: "padding-width", rule: "paddingLeft + paddingRight <= width, and <= maxWidth, for each of the two that is given" },
+  { id: "padding-height", rule: "paddingTop + paddingBottom <= height, and <= maxHeight, for each of the two that is given" },
+] as const;
+
+/** Rules of one svg root, checked after its children (each breaks only what it names):
+ *  an id is unique in the root (a second one is dropped); `url(#id)` must name a
+ *  linearGradient of the same root (else the prop is dropped); with gradientUnits
+ *  objectBoundingBox (the default) a numeric x1 / y1 / x2 / y2 is in 0..1 (else the prop is
+ *  dropped); the offsets of a gradient's stops do not decrease (a stop that does is left
+ *  out with INVALID_NODE). */
+export const PORTABLE_SVG_RULES = ["unique-id", "local-gradient-reference", "bounding-box-coordinates", "stop-order"] as const;
 
 /** The events an element may have in "web-open/1" unless the catalog's policy lists its
  *  own: names as in a node's `e` (the React prop without `on`, first letter lowered). */

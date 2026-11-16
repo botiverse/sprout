@@ -875,9 +875,7 @@
                 "g": "p",
                 "t": "div",
                 "p": {
-                  "style": {
-                    "color": "red"
-                  }
+                  "style": {}
                 },
                 "e": {},
                 "c": []
@@ -887,11 +885,12 @@
               "EVENT_DROPPED",
               "PROP_DROPPED",
               "PROP_DROPPED",
+              "PROP_DROPPED",
               "PROP_DROPPED"
             ],
             "stats": {
               "nodes": 1,
-              "droppedProps": 3,
+              "droppedProps": 4,
               "droppedEvents": 1,
               "unknownComponents": 0
             }

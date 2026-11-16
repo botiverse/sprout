@@ -7,8 +7,9 @@
  *   - JSX becomes `h(Tag, props, ...children)` (the sandbox runtime's h / Fragment),
  *   - TypeScript-only tokens are left out (the parser marks them `isType`),
  *   - `export default` becomes `exports.default = ...`, other `export`s lose the
- *     keyword, and an `import` becomes `require("name")`, which the sandbox rejects with
- *     its own message.
+ *     keyword, and an `import` becomes a `const` that reads its bindings from
+ *     `require("name")` (see importStatement; what `require` answers is the sandbox's:
+ *     without a module table it rejects every name with its own message).
  * Not rewritten, unlike sucrase's transform: optional chaining, `??`, class fields
  * (QuickJS runs them as they are) and TypeScript that needs code of its own (enum,
  * namespace, parameter properties). Source maps are not produced.
@@ -632,22 +633,102 @@ function topLevelNames(from: number, to: number): string[] {
   return names;
 }
 
-/** The module a statement imports or re-exports from, or null. */
-function moduleSource(from: number, to: number): string | null {
+/**
+ * The module string of an import / re-export, only when it is all there: the token ends
+ * inside the real text (a quote the tolerant parser wrote for a string that is still
+ * arriving lies after it). Until then the statement emits nothing, so a half-written
+ * module name is never asked for.
+ */
+function completeModule(from: number, to: number, realLength: number): string | null {
   for (let k = to - 1; k > from; k--) {
     const t = toks[k]!;
     if (t.type === tt.string && !t.isType) {
       const before = toks[k - 1]!;
-      if (before.type === tt._import || before.contextualKeyword === ContextualKeyword._from) return src.slice(t.start, t.end);
+      if (before.type !== tt._import && before.contextualKeyword !== ContextualKeyword._from) continue;
+      const text = src.slice(t.start, t.end);
+      return t.end <= realLength && text.length >= 2 && text[text.length - 1] === text[0] ? text : null;
     }
   }
   return null;
 }
 
 /**
- * Emit the top-level statement whose tokens are [from, to) of `tokens` over `source`.
+ * `import` -> one line of CommonJS that keeps the bindings (tokens [from, to), the first
+ * is `import`, `module` is the module string as written):
+ *   import "m"                    require("m");
+ *   import X from "m"             const X = require("m").default;
+ *   import { a, b as c } from "m" const { a, b: c } = require("m");
+ *   import * as N from "m"        const N = require("m");
+ *   import X, { a } from "m"      const X = require("m").default, { a } = require("m");
+ *   import X, * as N from "m"     const X = require("m").default, N = require("m");
+ * Type-only bindings (`import { type T }`, TypeScript) are left out; an import that has
+ * only those, or `{}`, still asks for the module. The code is one line whatever the
+ * source's line breaks, as every import was before (`require("m");`).
  */
-export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null): CompiledStatement {
+function importStatement(from: number, to: number, module: string): CompiledStatement {
+  const text = (t: Token): string => src.slice(t.start, t.end);
+  const request = `require(${module})`;
+  const names: string[] = [];
+  const parts: string[] = [];
+  let k = from + 1;
+  // `import type { T } from "m"`, `import type * as N from "m"`, `import type T from "m"`:
+  // nothing at run time. (`import type from "m"` imports the default under the name "type".)
+  const second = toks[k]!;
+  const third = toks[k + 1];
+  if (second.contextualKeyword === ContextualKeyword._type && third && k + 1 < to && (third.type === tt.braceL || third.type === tt.star || (third.type === tt.name && third.contextualKeyword !== ContextualKeyword._from))) {
+    return { code: "", names: [], declaration: true };
+  }
+  const end = (): boolean => k >= to || (toks[k]!.type === tt.string && !toks[k]!.isType) || toks[k]!.contextualKeyword === ContextualKeyword._from;
+  while (!end()) {
+    const t = toks[k]!;
+    if (t.isType) {
+      k++;
+    } else if (t.type === tt.name) {
+      // The default binding.
+      names.push(text(t));
+      parts.push(`${text(t)} = ${request}.default`);
+      k++;
+    } else if (t.type === tt.star) {
+      // `* as N`
+      const local = toks[k + 2];
+      if (toks[k + 1]?.contextualKeyword === ContextualKeyword._as && local && local.type === tt.name && k + 2 < to) {
+        names.push(text(local));
+        parts.push(`${text(local)} = ${request}`);
+      }
+      k += 3;
+    } else if (t.type === tt.braceL) {
+      const specifiers: string[] = [];
+      k++;
+      while (k < to && toks[k]!.type !== tt.braceR) {
+        const imported = toks[k]!;
+        if (imported.isType || imported.type === tt.comma) {
+          k++;
+          continue;
+        }
+        const renamed = toks[k + 1]?.contextualKeyword === ContextualKeyword._as && !toks[k + 1]!.isType && k + 2 < to && toks[k + 2]!.type === tt.name;
+        const local = renamed ? toks[k + 2]! : imported;
+        k += renamed ? 3 : 1;
+        // `{ default as X }`, `{ "a-b" as c }`: a name that is not an identifier needs `as`.
+        if (local.type !== tt.name || local.isType) continue;
+        const key = text(imported);
+        names.push(text(local));
+        specifiers.push(renamed ? `${key}: ${text(local)}` : key);
+      }
+      k++;
+      if (specifiers.length > 0) parts.push(`{ ${specifiers.join(", ")} } = ${request}`);
+    } else {
+      k++;
+    }
+  }
+  return { code: parts.length > 0 ? `const ${parts.join(", ")};` : `${request};`, names, declaration: true };
+}
+
+/**
+ * Emit the top-level statement whose tokens are [from, to) of `tokens` over `source`.
+ * `realLength`: where the real text ends in `source` when a tolerant parse wrote more
+ * after it (only an import's module string is checked against it here).
+ */
+export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null, realLength: number = Infinity): CompiledStatement {
   src = source;
   toks = tokens;
   out = [];
@@ -667,9 +748,13 @@ export function emitStatement(source: string, tokens: Token[], from: number, to:
   if (first.type === tt._import && !first.isType) {
     const next = tokens[from + 1];
     if (next && next.type !== tt.parenL && next.type !== tt.dot) {
-      // The sandbox has no modules; its require() says so.
-      const module = moduleSource(from, to);
-      return { code: module === null ? "" : `require(${module});`, names: [], declaration: true };
+      // What require() answers is the sandbox's business (no module table: it says so).
+      const module = completeModule(from, to, realLength);
+      if (module === null) return { code: "", names: [], declaration: true };
+      const statement = importStatement(from, to, module);
+      toks = [];
+      src = "";
+      return statement;
     }
   } else if (first.type === tt._export && !first.isType) {
     const second = tokens[from + 1];
@@ -693,7 +778,7 @@ export function emitStatement(source: string, tokens: Token[], from: number, to:
       }
     } else if (second.type === tt.braceL || second.type === tt.star) {
       // `export { a, b }` exports nothing the sandbox reads; `export ... from` is an import.
-      const module = moduleSource(from, to);
+      const module = completeModule(from, to, realLength);
       return { code: module === null ? "" : `require(${module});`, names: [], declaration: true };
     } else {
       // `export const`, `export function`, ...: the declaration without the keyword.

@@ -56,7 +56,7 @@ describe("compileTolerant: what is completed and what is dropped", () => {
     ["export default of a named function", "export default function Po ", "function Po (){}\nexports.default = Po;\n"],
     ["type annotations are left out", 'const [s, setS] = useState<string>("x"); const n = s!.length as number;', 'const [s, setS] = useState("x");\nconst n = s.length;\n'],
     ["lower-case and dashed tags are element names, not variables", 'const a = <div className="x" data-id="1"><my-tag /><svg:rect {...rest} /><Card.Title>t</Card.Title></div>;', 'const a = h("div", {className: "x", "data-id": "1"}, h("my-tag", null), h("svg:rect", {...rest}), h(Card.Title, null, "t"));\n'],
-    ["an import becomes the sandbox's require", 'import { useState } from "react";\nconst a = 1;', 'require("react");\nconst a = 1;\n'],
+    ["an import keeps its bindings and reads them from the sandbox's require", 'import { useState } from "react";\nconst a = 1;', 'const { useState } = require("react");\nconst a = 1;\n'],
   ];
   it.each(cases)("%s", (_name, source, expected) => {
     const code = compileTolerant(source);

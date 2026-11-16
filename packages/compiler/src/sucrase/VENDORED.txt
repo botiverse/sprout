@@ -18,5 +18,8 @@ Changed against upstream (about 40 places; search the files for "olerant", atInp
 - traverser/base.ts, plugins/jsx/index.ts, parser/tolerant.ts (round 4): ElementMemo, a
   closed JSX element of a statement that is parsed again is taken from the previous
   parse (reuseElement / rememberElement). Off unless the session asks for it.
+- plugins/typescript.ts (extraction step 4): tsParseImportSpecifier / tsParseExportSpecifier
+  return when a name has not arrived (they marked tokens by counting back from the end of
+  the list, and threw a TypeError for `import {` at the end of the input).
 With tolerant mode off (parser/index.ts `parse`, parser/tolerant.ts `parseStrict`) the
 parser behaves as upstream's.

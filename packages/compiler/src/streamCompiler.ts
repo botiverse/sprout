@@ -127,7 +127,7 @@ export class StreamCompiler {
           hoisted: this.cells.hoist === false ? null : cells,
         };
       }
-      const statement = emitStatement(parsed.input, parsed.tokens, starts[k]!, end, context);
+      const statement = emitStatement(parsed.input, parsed.tokens, starts[k]!, end, context, parsed.realLength);
       if (topLevel) {
         topLevelNamesOf(parsed.input, parsed.tokens, starts[k]!, end, topLevel);
         for (const name of statement.names) {

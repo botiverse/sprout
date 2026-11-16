@@ -1343,12 +1343,14 @@ export function tsTryParseExport(): boolean {
  */
 export function tsParseImportSpecifier(): void {
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // import {foo}
     state.tokens[state.tokens.length - 1].identifierRole = IdentifierRole.ImportDeclaration;
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // import {type foo}
     state.tokens[state.tokens.length - 1].identifierRole = IdentifierRole.ImportDeclaration;
@@ -1357,6 +1359,7 @@ export function tsParseImportSpecifier(): void {
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // import {foo as bar}
     state.tokens[state.tokens.length - 3].identifierRole = IdentifierRole.ImportAccess;
@@ -1364,6 +1367,7 @@ export function tsParseImportSpecifier(): void {
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   // import {type foo as bar}
   state.tokens[state.tokens.length - 3].identifierRole = IdentifierRole.ImportAccess;
   state.tokens[state.tokens.length - 1].identifierRole = IdentifierRole.ImportDeclaration;
@@ -1379,12 +1383,14 @@ export function tsParseImportSpecifier(): void {
  */
 export function tsParseExportSpecifier(): void {
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // export {foo}
     state.tokens[state.tokens.length - 1].identifierRole = IdentifierRole.ExportAccess;
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // export {type foo}
     state.tokens[state.tokens.length - 1].identifierRole = IdentifierRole.ExportAccess;
@@ -1393,12 +1399,14 @@ export function tsParseExportSpecifier(): void {
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   if (match(tt.comma) || match(tt.braceR)) {
     // export {foo as bar}
     state.tokens[state.tokens.length - 3].identifierRole = IdentifierRole.ExportAccess;
     return;
   }
   parseIdentifier();
+  if (state.error !== null) return; // Tolerant mode: the name has not arrived; there is no token to mark.
   // export {type foo as bar}
   state.tokens[state.tokens.length - 3].identifierRole = IdentifierRole.ExportAccess;
   state.tokens[state.tokens.length - 4].isType = true;

@@ -1,0 +1,12 @@
+{
+  "name": "@sprout-ui/state-action",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "test": "vitest run --maxWorkers=1"
+  }
+}

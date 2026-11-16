@@ -3,8 +3,8 @@
 // server: the session withdraws the named edit and the ones made on it, with the
 // receipt's reason, and leaves a request that is in flight ahead of it alone.
 import { beforeAll, describe, expect, it } from "vitest";
-import { DROP_REASONS, UNSPECIFIED_DROP_REASON, prepare } from "../src/index";
-import type { DropReason, Effect, FrameResult, Prepared, StateOperation, StateReceipt, Surface } from "../src/index";
+import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason, prepare } from "../src/index";
+import type { DroppedReason, Effect, FrameResult, Prepared, StateOperation, StateReceipt, Surface } from "../src/index";
 import { allText, click, codes, surfaceOf } from "./helpers";
 
 let prepared: Prepared;
@@ -31,7 +31,7 @@ function edited(edits: number) {
   expect(ids[0]).toBe(sent.operationId);
   return { surface, sent, ids };
 }
-const withdrawn = (operationId: string, reason: DropReason, more: Partial<Extract<StateReceipt, { type: "withdrawn" }>> = {}): StateReceipt => ({ type: "withdrawn", operationId, reason, revision: 2, state: { v: 0 }, ...more });
+const withdrawn = (operationId: string, reason: DroppedReason, more: Partial<Extract<StateReceipt, { type: "withdrawn" }>> = {}): StateReceipt => ({ type: "withdrawn", operationId, reason, revision: 2, state: { v: 0 }, ...more });
 const dropped = (result: FrameResult) => (result.droppedOperations ?? []).map((d) => [d.operationId, d.reason]);
 const tracked = (surface: Surface) => surface.pendingOperations().map((p) => [p.operationId, p.sent]);
 
@@ -169,13 +169,28 @@ describe("a withdrawn receipt that names nothing that waits", () => {
 });
 
 describe("the reason and the draft are the host's words: passed on, not interpreted", () => {
-  it("a reason outside the four is handed on as it is; one that is not a short string is \"unspecified\"; neither becomes a guess", () => {
-    for (const [given, expected] of [["superseded-by-policy", "superseded-by-policy"], ["", UNSPECIFIED_DROP_REASON], [undefined, UNSPECIFIED_DROP_REASON], [7, UNSPECIFIED_DROP_REASON], [{ reason: "denied" }, UNSPECIFIED_DROP_REASON], ["x".repeat(65), UNSPECIFIED_DROP_REASON]] as const) {
+  it("a reason outside the four is handed on as it is (typed: no cast); isDropReason says it is not a known one; nothing becomes a guess", () => {
+    for (const given of ["superseded-by-policy", "x", "x".repeat(64), "DENIED"]) {
       const { surface, ids } = edited(2);
-      const result = surface.applyState(withdrawn(ids[1]!, given as never));
-      expect(dropped(result)).toEqual([[ids[1], expected]]);
-      expect((DROP_REASONS as readonly string[]).includes(expected)).toBe(false);
+      // A string is a DroppedReason: the receipt is written without a cast.
+      const result = surface.applyState(withdrawn(ids[1]!, given));
+      expect(dropped(result)).toEqual([[ids[1], given]]);
+      expect(isDropReason(result.droppedOperations![0]!.reason)).toBe(false);
       expect(result.diagnostics.some((d) => d.code === "STATE_DENIED")).toBe(false);
+      surface.dispose();
+    }
+  });
+
+  it("a reason that is not a string of 1 to 64 units (a broken host) is \"unspecified\", and the edit is still withdrawn", () => {
+    // Outside the type on purpose: what a host that does not keep to it could send.
+    const broken: unknown[] = ["", "x".repeat(65), undefined, null, 7, { reason: "denied" }, ["denied"]];
+    for (const given of broken) {
+      const { surface, ids } = edited(2);
+      const receipt = { type: "withdrawn", operationId: ids[1]!, reason: given, revision: 2, state: { v: 0 } } as unknown as StateReceipt;
+      const result = surface.applyState(receipt);
+      expect(dropped(result)).toEqual([[ids[1], UNSPECIFIED_DROP_REASON]]);
+      expect(isDropReason(UNSPECIFIED_DROP_REASON)).toBe(false);
+      expect(tracked(surface)).toEqual([[ids[0], true]]);
       surface.dispose();
     }
   });

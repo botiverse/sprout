@@ -5,8 +5,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { DROP_REASONS, prepare } from "../src/index";
-import type { DropReason, DroppedOperation, Effect, FrameResult, Prepared } from "../src/index";
+import { DROP_REASONS, UNSPECIFIED_DROP_REASON, droppedReasonOf, isDropReason, prepare } from "../src/index";
+import type { DropReason, DroppedOperation, DroppedReason, Effect, FrameResult, Prepared } from "../src/index";
 import { allText, click, codes, surfaceOf } from "./helpers";
 
 let prepared: Prepared;
@@ -113,9 +113,10 @@ describe("DroppedOperation.reason: each reason from its real path", () => {
     const seen = new Set<DropReason>();
     const take = (result: FrameResult) => {
       for (const entry of result.droppedOperations ?? []) {
-        expect(DROP_REASONS).toContain(entry.reason);
+        // What the session decides itself is always one of the four.
+        expect(isDropReason(entry.reason)).toBe(true);
         expect(Object.keys(entry).sort()).toEqual(["operationId", "operations", "reason"]);
-        seen.add(entry.reason);
+        if (isDropReason(entry.reason)) seen.add(entry.reason);
       }
     };
     let s = edited(2);
@@ -153,9 +154,11 @@ describe("the reason is data, decided where the drop is decided", () => {
   it("in the source: drop() is the one place entries are made, every call gives a literal reason, each reason has a call, and nothing reads a diagnostic's message", () => {
     const source = readFileSync(fileURLToPath(new URL("../src/surface.ts", import.meta.url)), "utf8");
     const calls = [...source.matchAll(/this\.drop\(([^;]*?),\s*"([a-z-]+)",\s*"(STATE_CONFLICT|STATE_DENIED)"/g)].map((m) => m[2]!);
-    // One more call hands on a reason that is not the session's decision: the host's, from a "withdrawn" receipt.
-    expect(source.match(/this\.drop\(gone, reason, "STATE_CONFLICT"/g)).toHaveLength(1);
-    expect(source.match(/this\.drop\(/g)).toHaveLength(calls.length + 1);
+    expect(source.match(/this\.drop\(/g)).toHaveLength(calls.length);
+    // Besides drop() itself, ONE call hands back with a reason that is not the session's decision: the host's, from a "withdrawn" receipt, validated.
+    expect(source.match(/this\.handBack\(/g)).toHaveLength(2);
+    expect(source).toContain("const reason = droppedReasonOf(receipt.reason);");
+    expect(source.match(/this\.handBack\(gone, reason, "STATE_CONFLICT"/g)).toHaveLength(1);
     expect(calls.sort()).toEqual(["concurrent-state", "concurrent-state", "conflict", "denied", "source-switched"]);
     for (const reason of calls) expect(DROP_REASONS).toContain(reason);
     // The list is written in drop() and nowhere else.
@@ -169,10 +172,10 @@ describe("the reason is data, decided where the drop is decided", () => {
 });
 
 describe("the type", () => {
-  it("the reason is required, the list of reasons is closed for this version, and a consumer's switch is exhaustive", () => {
-    // What a host shows. `default` is for a value this build does not know (a newer session): neutral words, no guess.
-    const words = (reason: DropReason | (string & {}) | undefined): string => {
-      switch (reason as DropReason) {
+  it("DropReason is the four the session gives; a dropped entry's reason is a DroppedReason: a switch over it needs a default, isDropReason narrows", () => {
+    // Over the session's own four a switch is exhaustive (the compiler knows there is no fifth).
+    const own = (reason: DropReason): string => {
+      switch (reason) {
         case "source-switched":
           return "replaced by a new version";
         case "concurrent-state":
@@ -181,23 +184,63 @@ describe("the type", () => {
           return "someone else's change came first";
         case "denied":
           return "not allowed";
-        default: {
-          // Compile time: every member of DropReason has a case above.
-          const none: never = reason as never as Exclude<DropReason, "source-switched" | "concurrent-state" | "conflict" | "denied">;
-          void none;
-          return "your local change was withdrawn";
-        }
       }
     };
+    // Over an entry's reason it is NOT: a host's `withdrawn` receipt may have given another word.
+    // @ts-expect-error -- not all code paths return a value: the switch has no default
+    const withoutDefault = (reason: DroppedReason): string => {
+      switch (reason) {
+        case "source-switched":
+        case "concurrent-state":
+        case "conflict":
+        case "denied":
+          return "known";
+      }
+    };
+    // What a host does: the four it knows, and neutral words for everything else. No cast.
+    const words = (reason: DroppedReason | undefined): string => (isDropReason(reason) ? own(reason) : "your local change was withdrawn, for a reason this host does not know");
     expect(DROP_REASONS.map(words)).toEqual(["replaced by a new version", "the saved data changed", "someone else's change came first", "not allowed"]);
+    expect([words(undefined), words("something-newer"), words(UNSPECIFIED_DROP_REASON)]).toEqual(Array.from({ length: 3 }, () => "your local change was withdrawn, for a reason this host does not know"));
+    expect(withoutDefault("something-newer")).toBeUndefined();
+    // isDropReason narrows to the four.
+    const narrowed = (reason: DroppedReason): DropReason | null => (isDropReason(reason) ? reason : null);
+    expect([narrowed("denied"), narrowed("unspecified"), narrowed("Denied"), narrowed("")]).toEqual(["denied", null, null, null]);
+    expect([isDropReason(undefined), isDropReason(null), isDropReason(3), isDropReason(["denied"]), isDropReason("toString")]).toEqual([false, false, false, false, false]);
     expect(new Set(DROP_REASONS).size).toBe(4);
-    expect([words(undefined), words("something-newer")]).toEqual(["your local change was withdrawn", "your local change was withdrawn"]);
+    expect((DROP_REASONS as readonly string[]).includes(UNSPECIFIED_DROP_REASON)).toBe(false);
+  });
+
+  it("an entry needs a reason; the known values stay literals for an editor; the session's own drop() takes the four only", () => {
     // @ts-expect-error -- an entry without a reason is not a DroppedOperation
     const missing: DroppedOperation = { operationId: "o", operations: [] };
-    // @ts-expect-error -- nor is one with a reason outside the list
-    const other: DroppedOperation = { operationId: "o", operations: [], reason: "replaced" };
-    const fine: DroppedOperation = { operationId: "o", operations: [], reason: "denied" };
-    const list: FrameResult["droppedOperations"] = [fine];
-    expect([missing, other, list].length).toBe(3);
+    // @ts-expect-error -- a reason is a string
+    const number: DroppedOperation = { operationId: "o", operations: [], reason: 4 };
+    const known: DroppedOperation = { operationId: "o", operations: [], reason: "denied" };
+    const hosts: DroppedOperation = { operationId: "o", operations: [], reason: "superseded-by-policy" };
+    const list: FrameResult["droppedOperations"] = [known, hosts];
+    expect([missing, number, list].length).toBe(3);
+    // @ts-expect-error -- DropReason itself is closed: another word is not one
+    const closed: DropReason = "superseded-by-policy";
+    expect(closed).toBe("superseded-by-policy");
+    // In the source: drop() is typed with DropReason; only the receipt's path goes through handBack with a DroppedReason.
+    const source = readFileSync(fileURLToPath(new URL("../src/surface.ts", import.meta.url)), "utf8");
+    expect(source).toContain("private drop(operations: PendingOperation[], reason: DropReason,");
+    expect(source).toContain("private handBack(operations: PendingOperation[], reason: DroppedReason,");
+    // No cast of a reason anywhere in the session.
+    for (const file of ["surface.ts", "types.ts", "sharedOps.ts"]) {
+      const text = readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), "utf8");
+      expect(text.match(/as (DropReason|DroppedReason)\b/g) ?? [], file).toEqual([]);
+    }
+  });
+
+  it("droppedReasonOf: the validation of a host's reason (1 to 64 UTF-16 units of string, as given; anything else is \"unspecified\")", () => {
+    for (const known of DROP_REASONS) expect(droppedReasonOf(known)).toBe(known);
+    expect(droppedReasonOf("superseded-by-policy")).toBe("superseded-by-policy");
+    expect(droppedReasonOf("x")).toBe("x");
+    expect(droppedReasonOf("x".repeat(64))).toBe("x".repeat(64));
+    for (const bad of ["", "x".repeat(65), undefined, null, 0, 7, true, {}, { reason: "denied" }, ["denied"], Symbol("denied")]) expect(droppedReasonOf(bad)).toBe("unspecified");
+    // As given: not trimmed, not lower-cased, not mapped onto a known one.
+    expect([droppedReasonOf(" denied "), droppedReasonOf("DENIED")]).toEqual([" denied ", "DENIED"]);
+    expect([isDropReason(droppedReasonOf(" denied ")), isDropReason(droppedReasonOf("DENIED"))]).toEqual([false, false]);
   });
 });

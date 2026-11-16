@@ -30,6 +30,7 @@ import type {
   DispatchInput,
   DropReason,
   DroppedOperation,
+  DroppedReason,
   Effect,
   FrameResult,
   GuestRuntimeFactory,
@@ -48,7 +49,7 @@ import type {
   SurfaceStatus,
   Visibility,
 } from "./types";
-import { UNSPECIFIED_DROP_REASON } from "./types";
+import { droppedReasonOf } from "./types";
 
 /** The longest catch-up a host may choose for a resumed clock (ruling 7). */
 export const MAX_CATCH_UP_MS = 1000;
@@ -1260,6 +1261,12 @@ export class SurfaceImpl implements Surface {
    * `why`) is words for a person and a log; nothing reads the reason out of it.
    */
   private drop(operations: PendingOperation[], reason: DropReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+    this.handBack(operations, reason, code, why);
+  }
+
+  /** The list is written here and nowhere else. `reason`: the session's own (drop(),
+   *  one of the four), or a host's from a `withdrawn` receipt, validated (droppedReasonOf). */
+  private handBack(operations: PendingOperation[], reason: DroppedReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
     if (operations.length === 0) return;
     for (const p of operations) this.cur!.dropped.push({ operationId: p.operationId, operations: p.operations, reason });
     this.report(code, "state", `${why}; taken back, not sent again: ${operations.map((p) => p.operationId).join(", ")}`);
@@ -1292,10 +1299,9 @@ export class SurfaceImpl implements Surface {
       if (out && out.operationId === id) shared.out = null;
       // The receipt's reason as data: one of the four, or (a newer host) its own word
       // passed on as it is; what is not a short string is "unspecified". Never a guess.
-      const given: unknown = receipt.reason;
-      const reason = (typeof given === "string" && given !== "" && given.length <= 64 ? given : UNSPECIFIED_DROP_REASON) as DropReason;
+      const reason = droppedReasonOf(receipt.reason);
       const gone = shared.pending.splice(at);
-      this.drop(gone, reason, "STATE_CONFLICT", `the host withdrew ${String(id).slice(0, 80)} before it was sent (${reason})${gone.length > 1 ? ` and the ${gone.length - 1} later change${gone.length === 2 ? "" : "s"} made on it` : ""}`);
+      this.handBack(gone, reason, "STATE_CONFLICT", `the host withdrew ${String(id).slice(0, 80)} before it was sent (${reason})${gone.length > 1 ? ` and the ${gone.length - 1} later change${gone.length === 2 ? "" : "s"} made on it` : ""}`);
       const draft = draftOf(receipt.draftOperations);
       const entry = this.cur!.dropped.find((d) => d.operationId === id);
       if (draft && entry) entry.draftOperations = draft;

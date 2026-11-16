@@ -146,13 +146,43 @@ export interface FrameResult {
  *  - "conflict": the host answered the edit with `conflict`; it and the edits behind it go;
  *  - "denied": the host answered the edit with `denied`; it and the edits that depended
  *    on it go.
- * The list may grow. A consumer that meets a value it does not know, or an entry without
- * one (a result made by an older session), shows a neutral "your local change was
- * withdrawn" and nothing more specific: in particular it never guesses "replaced by a new
+ * These four are every reason the SESSION itself ever gives. An entry can also carry a
+ * reason the session did not decide: the one a host gave in a `withdrawn` receipt
+ * (DroppedReason, below). A consumer tells them apart with `isDropReason`; for a value
+ * that fails it, or an entry without a reason (a result made by an older session), it
+ * shows a neutral "your local change was withdrawn, for a reason this host does not
+ * know" and nothing more specific: in particular it never guesses "replaced by a new
  * version".
  */
 export const DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
 export type DropReason = (typeof DROP_REASONS)[number];
+/** Is `value` one of the four reasons this session knows the meaning of? */
+export function isDropReason(value: unknown): value is DropReason {
+  return typeof value === "string" && (DROP_REASONS as readonly string[]).includes(value);
+}
+
+/** The reason of a host-withdrawn edit whose receipt gave none that can be passed on. */
+export const UNSPECIFIED_DROP_REASON = "unspecified";
+
+/**
+ * What the `reason` of a dropped entry (and of a `withdrawn` receipt) may hold, truthfully:
+ *  - one of DROP_REASONS: always, when the session decided the drop; and when a host's
+ *    `withdrawn` receipt gave one of them;
+ *  - another string, from a `withdrawn` receipt only: the word of a host that knows more
+ *    reasons than this session, passed on UNCHANGED when it is a string of 1 to 64
+ *    UTF-16 units;
+ *  - "unspecified" (UNSPECIFIED_DROP_REASON), from a `withdrawn` receipt only: what the
+ *    receipt gave was not such a string (not a string at all, empty, or longer than 64).
+ * The type is `string` with the known values kept for completion: a `switch` over it is
+ * not exhaustive without a `default` (the compiler says so), which is the branch for
+ * "withdrawn, reason not known to this host". Use `isDropReason` to narrow.
+ */
+export type DroppedReason = DropReason | typeof UNSPECIFIED_DROP_REASON | (string & {});
+
+/** The reason a `withdrawn` receipt gives, as a DroppedReason: validated, never guessed. */
+export function droppedReasonOf(given: unknown): DroppedReason {
+  return typeof given === "string" && given.length >= 1 && given.length <= 64 ? given : UNSPECIFIED_DROP_REASON;
+}
 
 /**
  * One withdrawn local edit: its id, its operations (for the host's unsaved draft) and why
@@ -170,19 +200,16 @@ export interface DroppedOperation {
   operationId: string;
   operations: StateOperation[];
   /** One of DROP_REASONS when the session decided the drop. For an edit the HOST withdrew
-   *  (a `withdrawn` receipt) it is the receipt's reason as given: a string outside the
-   *  list (a newer host's) is passed on unchanged, and a reason that is not a short
-   *  string is "unspecified". Neither is in DROP_REASONS: a consumer shows the neutral
-   *  words for them (see DROP_REASONS). */
-  reason: DropReason;
+   *  (a `withdrawn` receipt) it is the receipt's reason after validation (DroppedReason):
+   *  possibly a string outside the list, or "unspecified". `isDropReason(reason)` says
+   *  whether it is one whose meaning is known here. */
+  reason: DroppedReason;
   /** Only for the operation a `withdrawn` receipt named: the edit as the host kept it
    *  (its own copy of the operations), for offering the person their draft back. The
    *  edits that went with it have their `operations`. */
   draftOperations?: StateOperation[];
 }
 
-/** The reason of a host-withdrawn edit whose receipt gave none that can be passed on. */
-export const UNSPECIFIED_DROP_REASON = "unspecified";
 
 // ---- effects ---------------------------------------------------------------------------
 
@@ -242,8 +269,9 @@ export type StateReceipt = ReceiptIdentity &
      * sent to the server. NOT an answer of the server: nothing was refused and nothing was
      * saved. The session takes the named operation and the edits made after it (they were
      * computed on it) out of what it shows and hands them back as `droppedOperations`
-     * with `reason` (the same four values as DropReason; another value is passed on as it
-     * is, see DroppedOperation). An operation that is in flight AHEAD of the named one is
+     * with `reason` (DroppedReason: one of the four DropReason values, or the host's own
+     * word of 1 to 64 UTF-16 units passed on as it is; anything else becomes
+     * "unspecified"). An operation that is in flight AHEAD of the named one is
      * not touched: it is still waited for and answered by its own receipt. `revision` /
      * `state`: the confirmed state the host holds; a newer one than the surface's is taken
      * as a confirmed state from elsewhere (the rules of a snapshot, and its fence), an
@@ -251,7 +279,7 @@ export type StateReceipt = ReceiptIdentity &
      * handed on with the dropped entry for the person's draft. No STATE_DENIED: an id
      * that is not waiting is a STALE_RECEIPT and changes nothing.
      */
-    | { type: "withdrawn"; operationId: string; reason: DropReason; draftOperations?: readonly StateOperation[]; revision: number; state: Record<string, JsonValue> }
+    | { type: "withdrawn"; operationId: string; reason: DroppedReason; draftOperations?: readonly StateOperation[]; revision: number; state: Record<string, JsonValue> }
   );
 
 /** The answer to an emitAction. `state` (with `committedStateRevision`) is applied like a snapshot. */

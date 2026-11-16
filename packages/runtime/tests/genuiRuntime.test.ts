@@ -31,7 +31,7 @@ describe("sandbox runtime", () => {
   it("renders host components, text and drops null/boolean", () => {
     const b = mount();
     const tree = run(b, `export default function A() { return <Stack gap="md">{null}{false}hi {3}<Text>x</Text></Stack>; }`);
-    expect(tree).toEqual([{ i: "/0/r", g: "c", t: "Stack", p: { gap: "md" }, c: ["hi ", "3", { i: "/0/r/4", g: "c", t: "Text", p: {}, c: ["x"] }] }]);
+    expect(tree).toEqual([{ i: "/n:0/r", g: "c", t: "Stack", p: { gap: "md" }, c: ["hi ", "3", { i: "/n:0/r/n:4", g: "c", t: "Text", p: {}, c: ["x"] }] }]);
     b.dispose();
   });
 
@@ -181,7 +181,7 @@ describe("sandbox runtime", () => {
   it("unknown capitalized names become host markers; function props never leave the sandbox", () => {
     const b = mount();
     const tree = run(b, `export default function A() { return <Iframe src="x" onLoad={() => 1} style={{ color: "red" }} />; }`);
-    expect(tree).toEqual([{ i: "/0/r", g: "c", t: "Iframe", p: { src: "x", style: { color: "red" } }, e: { load: { h: 0, e: 1 } }, c: [] }]);
+    expect(tree).toEqual([{ i: "/n:0/r", g: "c", t: "Iframe", p: { src: "x", style: { color: "red" } }, e: { load: { h: 0, e: 1 } }, c: [] }]);
     b.dispose();
   });
 

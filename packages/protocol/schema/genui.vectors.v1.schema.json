@@ -38,6 +38,7 @@
           "additionalProperties": false,
           "properties": {
             "error": { "const": "MISSING_REFERENCE", "description": "The validator refuses the frame; the host asks the guest for a full snapshot. tree, codes and stats are absent." },
+            "rejected": { "const": true, "description": "The frame is refused as a whole: tree is empty and is not shown; the host keeps the frame it had." },
             "tree": { "$ref": "genui.tree.v1.schema.json#/$defs/validatedItems" },
             "codes": { "type": "array", "items": { "$ref": "genui.tree.v1.schema.json#/$defs/diagnosticCode" }, "description": "The code of every diagnostic of the result. Compare as a multiset (sort both sides)." },
             "stats": {

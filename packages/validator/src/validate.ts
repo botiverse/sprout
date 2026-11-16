@@ -49,8 +49,33 @@ export interface ValidatedFrame {
   tree: VNode[];
   diagnostics: Diagnostic[];
   stats: TreeStats;
-  /** null when the frame itself was refused (UNSUPPORTED_PROTOCOL, INVALID_FRAME). */
+  /** null when the frame itself was refused. */
   envelope: FrameEnvelope | null;
+  /** The frame as a whole was refused (its envelope or the identity of its nodes cannot
+   *  be relied on, or it is over a quota): `tree` is empty and is NOT what to show. The
+   *  caller keeps the frame it had. */
+  rejected: boolean;
+}
+
+/** Thrown inside the walk to refuse the whole frame; never leaves validateFrame. */
+class Rejection {
+  constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string) {}
+}
+
+/** Unicode code points of a string (limits on strings count these, not UTF-16 units). */
+export function codePoints(text: string): number {
+  let n = text.length;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        n--;
+        i++;
+      }
+    }
+  }
+  return n;
 }
 
 const isCount = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
@@ -84,8 +109,8 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     diagnostics.push(nodeId === undefined ? { code, phase: "validate", message: cut(message) } : { code, phase: "validate", message: cut(message), nodeId });
   };
   const refused = (code: DiagnosticCode, message: string): ValidatedFrame => {
-    report(code, message);
-    return { tree: [], diagnostics, stats, envelope: null };
+    report(code, message, undefined, true);
+    return { tree: [], diagnostics, stats, envelope: null, rejected: true };
   };
 
   // ---- the envelope ---------------------------------------------------------------
@@ -120,7 +145,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       }
       const copy: Diagnostic = { code: d.code as DiagnosticCode, phase: d.phase as Diagnostic["phase"], message: cut(d.message) };
       if (isCount(d.line, 1)) copy.line = d.line;
-      if (typeof d.nodeId === "string") copy.nodeId = d.nodeId.slice(0, MAX_NODE_ID_CHARS);
+      if (typeof d.nodeId === "string" && d.nodeId.length <= MAX_NODE_ID_CHARS) copy.nodeId = d.nodeId;
       diagnostics.push(copy);
     }
   }
@@ -217,10 +242,19 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     out.push({ i: key, g: kindOf(name, false), t: name, p, e: events, c: children });
   };
 
+  // Every node id of the frame, references expanded, in the order they were met. An id is
+  // an opaque identity: it is never cut and never changed, and it must be unique in the
+  // whole tree. A frame that breaks that is refused as a whole.
+  const seen = new Set<string>();
+  const seenOrder: string[] = [];
+  const claim = (id: string): void => {
+    if (seen.has(id)) throw new Rejection("INVALID_FRAME", "Two nodes of the frame have the same id", id.slice(0, MAX_NAME_CHARS));
+    seen.add(id);
+    seenOrder.push(id);
+  };
+
   const walk = (list: unknown, depth: number, inSvg: boolean): VNode[] => {
     const out: VNode[] = [];
-    // Ids must be unique among siblings, whatever the guest sent.
-    const keys = new Set<string>();
     if (!Array.isArray(list) || over) return out;
     // As in the prototype: a children array below the last level is too deep even when it is empty.
     if (depth > MAX_DEPTH) {
@@ -251,24 +285,20 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
           tooMany();
           break;
         }
-        let partKey = part.key;
-        if (keys.has(partKey)) partKey += "#" + i;
-        keys.add(partKey);
-        for (const kept of part.nodes) out.push(typeof kept !== "string" && kept.i !== partKey ? { ...kept, i: partKey } : kept);
+        // The ids the part holds were checked when it was sent; here only against this frame's.
+        for (const id of part.ids) claim(id);
+        for (const kept of part.nodes) out.push(kept);
         continue;
       }
-      const before = refs && typeof node.d === "number" ? { nodes: stats.nodes, droppedProps: stats.droppedProps, droppedEvents: stats.droppedEvents, unknownComponents: stats.unknownComponents, out: out.length } : null;
+      const before = refs && typeof node.d === "number" ? { nodes: stats.nodes, droppedProps: stats.droppedProps, droppedEvents: stats.droppedEvents, unknownComponents: stats.unknownComponents, out: out.length, ids: seenOrder.length } : null;
       if (++stats.nodes > MAX_NODES) {
         tooMany();
         break;
       }
-      const rawKey = typeof node.i === "string" && node.i ? node.i.slice(0, MAX_NODE_ID_CHARS) : String(i);
-      let key = rawKey;
-      if (keys.has(key)) {
-        key += "#" + i;
-        report("DUPLICATE_KEY", `Two siblings have the id ${rawKey.slice(0, MAX_NAME_CHARS)}`, key);
-      }
-      keys.add(key);
+      if (typeof node.i !== "string" || node.i === "") throw new Rejection("INVALID_FRAME", "A node without an id");
+      const key = node.i;
+      if (key.length > MAX_NODE_ID_CHARS && codePoints(key) > MAX_NODE_ID_CHARS) throw new Rejection("LIMIT_EXCEEDED", `A node id is longer than ${MAX_NODE_ID_CHARS} characters`);
+      claim(key);
       if (typeof node.t !== "string" || node.t === "") {
         stats.unknownComponents++;
         report("INVALID_NODE", "A node without a type", key);
@@ -277,7 +307,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       if (before && refs && !over) {
         refs.define(node.d as number, {
           nodes: out.slice(before.out),
-          key: rawKey,
+          ids: seenOrder.slice(before.ids),
           inSvg,
           depth,
           stats: { nodes: stats.nodes - before.nodes, droppedProps: stats.droppedProps - before.droppedProps, droppedEvents: stats.droppedEvents - before.droppedEvents, unknownComponents: stats.unknownComponents - before.unknownComponents },
@@ -287,8 +317,15 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     return out;
   };
 
-  const nodes = walk(frame.root, 1, false);
+  let nodes: VNode[];
+  try {
+    nodes = walk(frame.root, 1, false);
+  } catch (e) {
+    if (!(e instanceof Rejection)) throw e;
+    report(e.code, e.message, e.nodeId, true);
+    return { tree: [], diagnostics, stats, envelope: null, rejected: true };
+  }
   if (refs && (keyframes.length > 0 || openContext.animated.length > 0)) refs.unsafe = true;
   if (keyframes.length) renameInlineAnimations(openContext.animated, keyframes, idPrefix);
-  return { tree: over ? [over] : nodes, diagnostics, stats, envelope };
+  return { tree: over ? [over] : nodes, diagnostics, stats, envelope, rejected: false };
 }

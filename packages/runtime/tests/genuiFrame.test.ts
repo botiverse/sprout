@@ -39,6 +39,17 @@ describe("the frame the guest emits", () => {
     later.dispose();
   });
 
+  it("node ids: n:<index> without a key, k:<key> with one, the key escaped like a JSON Pointer", () => {
+    const b = mount();
+    b.load(compile(`export default function A() { return <Stack>{["a/b", "a~1b", "~", "n:0", "plain"].map((k) => <Text key={k}>{k}</Text>)}<Text>last</Text></Stack>; }`));
+    const ids = el(frame(b.render()).root[0]).c!.map((c) => el(c).i);
+    // "a/b" and "a~1b" are different keys and stay different ids; no key can look like a
+    // position or add a level.
+    expect(ids).toEqual(["/n:0/r/n:0/k:a~1b", "/n:0/r/n:0/k:a~01b", "/n:0/r/n:0/k:~0", "/n:0/r/n:0/k:n:0", "/n:0/r/n:0/k:plain", "/n:0/r/n:1"]);
+    expect(new Set(ids).size).toBe(ids.length);
+    b.dispose();
+  });
+
   it("a render that fails takes no frame revision", () => {
     const b = mount();
     b.load(compile(`export default function A() { return <Text>ok</Text>; }`));
@@ -56,11 +67,11 @@ describe("the frame the guest emits", () => {
 export default function A() { return <Stack><Item key="a" label="x" /><Button disabled onClick={() => 1} onValueChange={() => 2}>go</Button><svg><ellipse /></svg></Stack>; }`));
     const [stack] = frame(b.render()).root.map(el);
     expect(stack).toEqual({
-      i: "/0/r", g: "c", t: "Stack", p: {},
+      i: "/n:0/r", g: "c", t: "Stack", p: {},
       c: [
-        { i: "/0/r/k:a/r", g: "c", t: "Text", p: {}, c: ["x"] },
-        { i: "/0/r/1", g: "c", t: "Button", p: { disabled: true }, e: { click: { h: 0, e: 1 }, valueChange: { h: 1, e: 1 } }, c: ["go"] },
-        { i: "/0/r/2", g: "p", t: "svg", p: {}, c: [{ i: "/0/r/2/0", g: "h", t: "ellipse", p: {}, c: [] }] },
+        { i: "/n:0/r/k:a/r", g: "c", t: "Text", p: {}, c: ["x"] },
+        { i: "/n:0/r/n:1", g: "c", t: "Button", p: { disabled: true }, e: { click: { h: 0, e: 1 }, valueChange: { h: 1, e: 1 } }, c: ["go"] },
+        { i: "/n:0/r/n:2", g: "p", t: "svg", p: {}, c: [{ i: "/n:0/r/n:2/n:0", g: "h", t: "ellipse", p: {}, c: [] }] },
       ],
     });
     // Key order on the wire: i, g, t, p, e, c.
@@ -76,10 +87,10 @@ export default function A() { return <Stack><Item key="a" label="x" /><Button di
     expect(el(f.root[0]).e).toBeUndefined();
     expect(f.diagnostics!.map((d) => [d.code, d.phase, d.nodeId])).toEqual([
       ["DUPLICATE_KEY", "render", undefined],
-      ["PROP_DROPPED", "render", "/0/r"],
-      ["PROP_DROPPED", "render", "/0/r"],
+      ["PROP_DROPPED", "render", "/n:0/r"],
+      ["PROP_DROPPED", "render", "/n:0/r"],
     ]);
-    expect(el(f.root[0]).c!.map((c) => el(c).i)).toEqual(["/0/r/k:a", "/0/r/k:a#1"]);
+    expect(el(f.root[0]).c!.map((c) => el(c).i)).toEqual(["/n:0/r/k:a", "/n:0/r/n:1"]);
     // At most MAX_GUEST_DIAGNOSTICS per frame; none on a frame without a problem.
     b.load(compile(`export default function A() { return <Stack>{Array.from({ length: 30 }, (_, i) => <Text key="k">{i}</Text>)}</Stack>; }`));
     expect(frame(b.render()).diagnostics).toHaveLength(MAX_GUEST_DIAGNOSTICS);
@@ -113,7 +124,7 @@ export default function A() { return <Stack><Item key="a" label="x" /><Button di
     b.loadParts(false, [], [{ code: code("ab"), names: [] }], true);
     const second = frame(b.render());
     expect(second.references).toEqual(first.references);
-    expect(el(second.root[0]).c).toEqual([{ r: 1 }, { i: "/0/r/1", g: "c", t: "Text", p: {}, c: ["ab"] }]);
+    expect(el(second.root[0]).c).toEqual([{ r: 1 }, { i: "/n:0/r/n:1", g: "c", t: "Text", p: {}, c: ["ab"] }]);
     // A full render starts a new epoch and sends every node again.
     const full = frame(b.render(true));
     expect(full.references!.epoch).toBeGreaterThan(first.references!.epoch);

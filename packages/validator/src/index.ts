@@ -1,4 +1,4 @@
-export { validateFrame } from "./validate";
+export { codePoints, validateFrame } from "./validate";
 export type { FrameEnvelope, TreeStats, ValidateOptions, ValidatedFrame } from "./validate";
 export { MissingPartError, TreeRefs } from "./treeRefs";
 export type { PartStats, TreePart } from "./treeRefs";

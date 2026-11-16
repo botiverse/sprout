@@ -27,7 +27,8 @@
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
-            }
+            },
+            "rejected": true
           }
         }
       ]
@@ -50,7 +51,8 @@
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
-            }
+            },
+            "rejected": true
           }
         }
       ]
@@ -75,7 +77,8 @@
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
-            }
+            },
+            "rejected": true
           }
         }
       ]
@@ -100,7 +103,8 @@
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
-            }
+            },
+            "rejected": true
           }
         }
       ]
@@ -565,7 +569,7 @@
     },
     {
       "name": "two siblings with one id",
-      "description": "The later one gets #<index> behind its id.",
+      "description": "An id is unique in the whole tree. The frame is refused as a whole (rejected): the host keeps the frame it had.",
       "steps": [
         {
           "schemaValid": true,
@@ -593,37 +597,121 @@
             ]
           },
           "expect": {
-            "tree": [
-              {
-                "i": "/0",
-                "g": "c",
-                "t": "Text",
-                "p": {},
-                "e": {},
-                "c": [
-                  "a"
-                ]
-              },
-              {
-                "i": "/0#1",
-                "g": "c",
-                "t": "Text",
-                "p": {},
-                "e": {},
-                "c": [
-                  "b"
-                ]
-              }
-            ],
+            "tree": [],
             "codes": [
-              "DUPLICATE_KEY"
+              "INVALID_FRAME"
             ],
             "stats": {
               "nodes": 2,
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
+            },
+            "rejected": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "a node without an id",
+      "description": "The identity of the nodes cannot be relied on: the frame is refused as a whole.",
+      "steps": [
+        {
+          "schemaValid": false,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "Stack",
+                "c": [
+                  {
+                    "g": "c",
+                    "t": "Text"
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [],
+            "codes": [
+              "INVALID_FRAME"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            },
+            "rejected": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "an id of 1000 code points is kept whole, one of 1001 refuses the frame",
+      "description": "Ids are never cut. The limit counts Unicode code points: the first id is 1000 astral characters (2000 UTF-16 units).",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "a"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "codes": [],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
             }
+          }
+        },
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "g": "c",
+                "t": "Text",
+                "c": [
+                  "a"
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [],
+            "codes": [
+              "LIMIT_EXCEEDED"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            },
+            "rejected": true
           }
         }
       ]

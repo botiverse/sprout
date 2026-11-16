@@ -57,8 +57,15 @@ const files = {
         steps: [{ schemaValid: true, frame: frame([n("/0", "Button", { p: { className: "fixed", style: { position: "fixed" }, variant: "huge", onClick: "alert(1)", disabled: "yes" }, c: ["x"] }), n("/1", "Link", { p: { href: "javascript:alert(1)" }, c: ["y"] })]) }] },
       { name: "events the component does not have are dropped", description: "An unknown event name, and a binding that is not { h, e } with integers.",
         steps: [{ schemaValid: false, frame: frame([n("/0", "Button", { e: { click: { h: 0, e: 1 }, mouseOver: { h: 1, e: 1 } }, c: ["x"] }), n("/1", "Button", { e: { click: { h: "0", e: 1 } }, c: ["y"] }), n("/2", "Text", { e: { click: { h: 2, e: 1 } }, c: ["z"] })]) }] },
-      { name: "two siblings with one id", description: "The later one gets #<index> behind its id.",
+      { name: "two siblings with one id", description: "An id is unique in the whole tree. The frame is refused as a whole (rejected): the host keeps the frame it had.",
         steps: [{ schemaValid: true, frame: frame([n("/0", "Text", { c: ["a"] }), n("/0", "Text", { c: ["b"] })]) }] },
+      { name: "a node without an id", description: "The identity of the nodes cannot be relied on: the frame is refused as a whole.",
+        steps: [{ schemaValid: false, frame: frame([n("/0", "Stack", { c: [{ g: "c", t: "Text" }] })]) }] },
+      { name: "an id of 1000 code points is kept whole, one of 1001 refuses the frame", description: "Ids are never cut. The limit counts Unicode code points: the first id is 1000 astral characters (2000 UTF-16 units).",
+        steps: [
+          { noTree: true, schemaValid: true, frame: frame([n("\u{1F600}".repeat(1000), "Text", { c: ["a"] })]) },
+          { schemaValid: true, frame: frame([n("x".repeat(1001), "Text", { c: ["a"] })]) },
+        ] },
       { name: "items that are not nodes", description: "A number is left out; a node without a type is a notice.",
         steps: [{ schemaValid: false, frame: frame([7, { i: "/1", g: "c", p: {} }, "text", null]) }] },
       { name: "a reference in a frame without reference mode", description: "The host has no table: it asks the guest for a full snapshot.",
@@ -139,6 +146,7 @@ for (const [name, file] of Object.entries(files)) {
         const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
         const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
         step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
+        if (r.rejected) step.expect.rejected = true;
         // A drawn tree of thousands of nodes is not written out: the counts say enough.
         if (step.noTree) delete step.expect.tree;
         delete step.noTree;

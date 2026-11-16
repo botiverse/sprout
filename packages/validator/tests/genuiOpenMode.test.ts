@@ -12,6 +12,7 @@ import { PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG } from "../../../test-fixture
 type El = Exclude<VNode, string>;
 const fnRef = { $fn: 3 };
 const binding = { h: 3, e: 1 };
+let nodeSeq = 0;
 const node = (t: string, props: Record<string, unknown> = {}, c: unknown[] = []) => {
   const p: Record<string, unknown> = {};
   const e: Record<string, unknown> = {};
@@ -19,7 +20,7 @@ const node = (t: string, props: Record<string, unknown> = {}, c: unknown[] = [])
     if (value === fnRef && /^on[A-Z]/.test(name)) e[name[2]!.toLowerCase() + name.slice(3)] = binding;
     else p[name] = value;
   }
-  return { i: "0", g: /^[a-z]/.test(t) ? "h" : "c", t, p, e, c };
+  return { i: `n${nodeSeq++}`, g: /^[a-z]/.test(t) ? "h" : "c", t, p, e, c };
 };
 const frame = (root: unknown) => ({ protocol: PROTOCOL, runtimeEpoch: 1, frameRevision: 1, root });
 const validateTree = (raw: unknown, catalog: Catalog, idPrefix = "b1-") => {
@@ -58,9 +59,9 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     expect(button!.p).toEqual({ variant: "primary" });
     expect(button!.e).toEqual({ click: binding });
     expect(button!.g).toBe("c");
-    expect(unknown).toEqual({ i: "0#1", g: "c", t: NOTICE_TYPE, p: { code: "UNKNOWN_COMPONENT", name: "Nope" }, e: {}, c: ["Unknown component <Nope>"] });
+    expect(unknown).toEqual({ i: expect.any(String), g: "c", t: NOTICE_TYPE, p: { code: "UNKNOWN_COMPONENT", name: "Nope" }, e: {}, c: ["Unknown component <Nope>"] });
     expect(tree.stats).toMatchObject({ droppedProps: 2, unknownComponents: 1 });
-    expect(codes(tree).sort()).toEqual(["DUPLICATE_KEY", "PROP_DROPPED", "PROP_DROPPED", "UNKNOWN_COMPONENT"]);
+    expect(codes(tree).sort()).toEqual(["PROP_DROPPED", "PROP_DROPPED", "UNKNOWN_COMPONENT"]);
   });
 
   it("the floor: script, iframe, frame, object, embed, link, meta, base, portal are never drawn", () => {
@@ -141,7 +142,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     expect((svg!.c[0] as El).p).toEqual({ id: "b1-g", href: "#b1-base" });
     expect((svg!.c[1] as El).p).toEqual({ fill: "url(#b1-g)", clipPath: "url(#b1-clip)", filter: "url(#b1-blur)" });
     expect(bad!.p).toEqual({});
-    expect(validateTree([node("div", { id: "name" })], PROTOTYPE_OPEN_CATALOG, "b2-").nodes).toEqual([{ i: "0", g: "p", t: "div", p: { id: "b2-name" }, e: {}, c: [] }]);
+    expect(validateTree([node("div", { id: "name" })], PROTOTYPE_OPEN_CATALOG, "b2-").nodes).toEqual([{ i: expect.any(String), g: "p", t: "div", p: { id: "b2-name" }, e: {}, c: [] }]);
   });
 
   it("scopes a <style> element to the block and renames its keyframes, also in inline styles", () => {

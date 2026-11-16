@@ -409,6 +409,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // "path" identifies the instance globally (hook state key); for a host element it is
   // the node id ("i") of the frame. "seg" is the same path but relative to the nearest
   // host element: a part that is sent as a reference must come again at the same one.
+  function escapeKey(key) { return key.indexOf("~") < 0 && key.indexOf("/") < 0 ? key : key.replace(/~/g, "~0").replace(/\//g, "~1"); }
   function emit(node, path, seg, out, depth, hd) {
     if (node == null || typeof node === "boolean") return;
     if (typeof node === "string") { out.push(node); return; }
@@ -418,10 +419,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
       var used = {};
       for (var i = 0; i < node.length; i++) {
         var child = node[i];
-        var s = child && child.$el && child.key != null ? "k:" + child.key : String(i);
+        // A segment is "n:<index>" for a child without a key and "k:<key>" for one with a
+        // key, the key escaped as in a JSON Pointer ("~" -> "~0", "/" -> "~1"): no key
+        // can spell another segment or a separator.
+        var s = child && child.$el && child.key != null ? "k:" + escapeKey(child.key) : "n:" + i;
         // Duplicate keys (easy to hit mid-stream: key={s.na -> key={s}) would merge two
-        // instances into one path; make the later one unique by position.
-        if (used[s] === true) { note("DUPLICATE_KEY", "Two children have the key \"" + String(child && child.key).slice(0, 60) + "\"; the later one is told apart by its position (under " + (path || "/") + ")"); s += "#" + i; }
+        // instances into one path; the later one gets the identity of its position.
+        if (used[s] === true) { note("DUPLICATE_KEY", "Two children have the key \"" + String(child && child.key).slice(0, 60) + "\"; the later one is told apart by its position (under " + (path || "/") + ")"); s = "n:" + i; }
         used[s] = true;
         emit(child, path + "/" + s, seg === "" ? s : seg + "/" + s, out, depth, hd);
       }

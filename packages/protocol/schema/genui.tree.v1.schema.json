@@ -47,7 +47,7 @@
       "required": ["i", "g", "t"],
       "additionalProperties": false,
       "properties": {
-        "i": { "title": "id", "type": "string", "minLength": 1, "description": "Made by the guest: the path of the node from the root (child index or k:<key> per level). Unique within a frame; the same logical node keeps it across frames." },
+        "i": { "title": "id", "type": "string", "minLength": 1, "description": "Made by the guest: the path of the node from the root, one segment per level: n:<index> for a child without a key, k:<key> for one with a key (the key escaped as in a JSON Pointer: ~ is ~0, / is ~1), r for what a component returned. An opaque identity to everyone else: unique in the whole frame (references expanded), at most 1000 Unicode code points, never cut; the same logical node keeps it across frames. A frame that breaks this is refused as a whole." },
         "g": { "title": "kind", "enum": ["c", "p", "h"], "description": "c: registered catalog component. p: cross-platform primitive (x-genui-primitive-tags). h: web open-mode HTML / CSS extension element. From the guest it is a claim; the validator sets it." },
         "t": { "title": "type", "type": "string", "minLength": 1, "description": "Component name or tag." },
         "p": { "title": "props", "type": "object", "description": "JSON values only. Never a handler: those are in e. Absent means empty.", "additionalProperties": { "$ref": "#/$defs/json" } },

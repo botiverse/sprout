@@ -16,7 +16,8 @@ export interface PartStats {
 export interface TreePart {
   /** What the node became: itself, a notice, or nothing. */
   nodes: VNode[];
-  key: string;
+  /** The id of every node the part holds, itself included (checked against each frame that refers to it). */
+  ids: string[];
   /** Where it was validated: the same part elsewhere may validate differently. */
   inSvg: boolean;
   depth: number;

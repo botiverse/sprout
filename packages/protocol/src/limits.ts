@@ -16,8 +16,8 @@ export const GUEST_MAX_DEPTH = 120;
 /** Render passes of one frame (state set while rendering or by an effect). */
 export const MAX_RENDER_PASSES = 10;
 
-/** Characters of a node id kept by the validator. The prototype kept 200 of a key that was
- *  relative to the parent node; the id is now the path from the root, so it is longer. */
+/** Unicode code points a node id may have. An id is never cut: a frame with a longer one
+ *  is refused as a whole (LIMIT_EXCEEDED). */
 export const MAX_NODE_ID_CHARS = 1000;
 /** Characters of an unknown name repeated in a notice or a diagnostic. */
 export const MAX_NAME_CHARS = 60;

@@ -89,7 +89,7 @@ describe("appendSource: offsets", () => {
   it("a source over the limit is refused", () => {
     const surface = surfaceOf(prepared, { limits: { maxSourceChars: 50 } });
     surface.appendSource({ revision: 1, offset: 0, text: HELLO.slice(0, 40) });
-    expect(codes(surface.appendSource({ revision: 1, offset: 40, text: HELLO.slice(40) }))).toEqual(["SOURCE_TOO_LARGE"]);
+    expect(codes(surface.appendSource({ revision: 1, offset: 40, text: HELLO.slice(40) }))).toEqual(["LIMIT_EXCEEDED"]);
     surface.dispose();
   });
 });

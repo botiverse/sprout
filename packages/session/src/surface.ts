@@ -366,8 +366,8 @@ export class SurfaceImpl implements Surface {
     }
     const actionWhy = why ?? (origin === "timer" ? "a timer may not do this" : null);
     for (const text of call.replies) {
-      if (actionWhy) this.report("EFFECT_SUPPRESSED", "event", `raft.reply was not sent: ${actionWhy}`);
-      else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "event", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
+      if (actionWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${actionWhy}`);
+      else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
       else {
         const requestId = this.newId("request");
         this.pendingRequests.add(requestId);
@@ -376,8 +376,8 @@ export class SurfaceImpl implements Surface {
     }
     call.replies = [];
     for (const url of call.links) {
-      if (!isSafeUrl(url)) this.report("LINK_BLOCKED", "event", `raft.openLink: not an http(s) URL: ${url}`);
-      else if (actionWhy) this.report("EFFECT_SUPPRESSED", "event", `raft.openLink was not sent: ${actionWhy}`);
+      if (!isSafeUrl(url)) this.report("LINK_BLOCKED", "action", `raft.openLink: not an http(s) URL: ${url}`);
+      else if (actionWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.openLink was not sent: ${actionWhy}`);
       else call.effects.push({ type: "navigate", surfaceId: this.options.surfaceId, url });
     }
     call.links = [];
@@ -425,7 +425,7 @@ export class SurfaceImpl implements Surface {
 
   private tooLarge(length: number): boolean {
     if (length <= this.limits.maxSourceChars) return false;
-    this.report("SOURCE_TOO_LARGE", "source", `the source would be ${length} characters, the limit is ${this.limits.maxSourceChars}`);
+    this.report("LIMIT_EXCEEDED", "source", `the source would be ${length} characters, the limit is ${this.limits.maxSourceChars}`);
     return true;
   }
 
@@ -773,7 +773,7 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     if (!this.pendingRequests.delete(receipt.requestId)) {
-      this.report("STALE_RECEIPT", "event", `request ${receipt.requestId} is not waiting`);
+      this.report("STALE_RECEIPT", "action", `request ${receipt.requestId} is not waiting`);
     } else if (receipt.state && receipt.committedStateRevision !== undefined && receipt.committedStateRevision > this.shared.revision) {
       this.shared.revision = receipt.committedStateRevision;
       this.shared.confirmed = receipt.state;

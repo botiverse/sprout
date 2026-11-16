@@ -1,6 +1,9 @@
 /**
- * Diagnostics: `{ code, phase, message, line?, nodeId? }`. The code list is closed for
- * genui.tree/1; a consumer that meets a code it does not know treats it as RUNTIME_ERROR.
+ * Diagnostics: `{ code, phase, message, line?, nodeId? }`. The code list grows: a
+ * consumer that meets a code it does not know shows a safe generic text and keeps the
+ * code as it is for the report (it does not rename it to a guest RUNTIME_ERROR). A code
+ * says what happened; it is not a recovery instruction (what to do next is in the result
+ * that carries it: `needsFullSnapshot`, a status).
  */
 export const DIAGNOSTIC_CODES = [
   // source -> program
@@ -25,10 +28,36 @@ export const DIAGNOSTIC_CODES = [
   "TREE_TOO_DEEP",
   "TREE_TOO_LARGE",
   "MISSING_REFERENCE",
+  /** Reference mode: the frame is not based on the frame the host committed last. */
+  "FRAME_BASE_MISMATCH",
+  /** A quota was exceeded (frame bytes, items, id length, source size ...). */
+  "LIMIT_EXCEEDED",
+  // source -> surface (session)
+  "SOURCE_GAP",
+  "SOURCE_CONFLICT",
+  "SOURCE_STALE",
+  "SOURCE_DIGEST_MISMATCH",
+  "SOURCE_DIGEST_UNCHECKED",
+  // surface identity (host)
+  "MISSING_SURFACE_ID",
+  "DUPLICATE_SURFACE_ID",
+  "SURFACE_DISPOSED",
+  // events, state, actions (session and the state / action package)
+  "STALE_EVENT",
+  "STALE_RECEIPT",
+  "EFFECT_SUPPRESSED",
+  "STATE_CONFLICT",
+  "STATE_DENIED",
+  "STATE_QUEUE_FULL",
+  "LINK_BLOCKED",
+  "NOT_VISIBLE",
+  // modules (ESM loader)
+  "MODULE_NOT_READY",
+  "MODULE_ASYNC_INIT_UNSUPPORTED",
 ] as const;
 export type DiagnosticCode = (typeof DIAGNOSTIC_CODES)[number];
 
-export const DIAGNOSTIC_PHASES = ["compile", "load", "render", "validate", "event", "timer", "engine"] as const;
+export const DIAGNOSTIC_PHASES = ["source", "compile", "load", "render", "validate", "event", "timer", "engine", "state", "action", "module"] as const;
 export type DiagnosticPhase = (typeof DIAGNOSTIC_PHASES)[number];
 
 export interface Diagnostic {

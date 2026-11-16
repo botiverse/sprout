@@ -81,12 +81,12 @@ any other shape is left out.
 
 | Code | Meaning | Made by, today |
 |---|---|---|
-| `COMPILE_ERROR` | The source did not compile. | reserved for the session step |
-| `NO_ROOT_COMPONENT` | No default export / no root component (yet). | reserved |
-| `RUNTIME_ERROR` | Agent code threw (load, render, handler, timer). | reserved |
-| `INTERRUPTED` | A call ran over its time budget. | reserved |
-| `EMPTY_TREE` | A render produced nothing. | reserved |
-| `TIMERS_DROPPED`, `TIMERS_PAUSED`, `ENGINE_FAILED` | More than 64 pending timers; timers paused for being too busy; the engine did not start. | reserved |
+| `COMPILE_ERROR` | The source did not compile. | session |
+| `NO_ROOT_COMPONENT` | No default export / no root component (yet). | session |
+| `RUNTIME_ERROR` | Agent code threw (load, render, handler, timer). | session |
+| `INTERRUPTED` | A call ran over its time budget. | session |
+| `EMPTY_TREE` | A render produced nothing. | session |
+| `TIMERS_DROPPED`, `TIMERS_PAUSED`, `ENGINE_FAILED` | More than 64 pending timers; timers paused for being too busy; the engine did not start. | session |
 | `DUPLICATE_KEY` | Two siblings share a React key (guest), or two sibling nodes share an id (validator). The later one is told apart by position. | guest, validator |
 | `PROP_DROPPED` | A prop that is not in the schema or does not fit (validator); a function under a prop name that is not an event (guest). | guest, validator |
 | `EVENT_DROPPED` | An event the component does not have, or a malformed binding. | validator |
@@ -96,6 +96,18 @@ any other shape is left out.
 | `TREE_TOO_DEEP`, `TREE_TOO_LARGE` | Over `MAX_DEPTH` (40) / `MAX_NODES` (5000): the whole tree is one notice. | validator |
 | `UNSUPPORTED_PROTOCOL`, `INVALID_FRAME` | Not `genui.tree/1`; a malformed envelope. The tree is empty. | validator |
 | `MISSING_REFERENCE` | A reference to a part the host does not have. The frame is refused. | validator (as an error) |
+| `FRAME_BASE_MISMATCH` | Reference mode: the frame is not based on the frame the host committed last. | validator |
+| `LIMIT_EXCEEDED` | A quota was exceeded (frame bytes, items, id length, source size). | validator, session |
+| `SOURCE_GAP`, `SOURCE_CONFLICT`, `SOURCE_STALE`, `SOURCE_DIGEST_MISMATCH`, `SOURCE_DIGEST_UNCHECKED` | A source segment skipped text / does not continue the revision / is for an old or finished revision; the finished source is not the one sent; a digest was given and could not be checked. | session |
+| `SURFACE_DISPOSED`, `STALE_EVENT`, `STALE_RECEIPT`, `NOT_VISIBLE` | A call on a disposed surface; an event that is not of the committed frame; a receipt nobody waits for; a tick while the surface is frozen. | session |
+| `EFFECT_SUPPRESSED`, `LINK_BLOCKED` | The guest asked for something that leaves the sandbox where it may not (preview, render, timer); `raft.openLink` with a URL that is not http(s). | session |
+| `STATE_CONFLICT`, `STATE_DENIED`, `STATE_QUEUE_FULL` | A shared-state operation lost its compare-and-set / was refused / was not taken (too many unconfirmed). | session, state package |
+| `MISSING_SURFACE_ID`, `DUPLICATE_SURFACE_ID` | A block without an id / two blocks with one id: no shared state, no actions. | host adapter (reserved: nothing in this repository makes them yet) |
+| `MODULE_NOT_READY`, `MODULE_ASYNC_INIT_UNSUPPORTED` | An imported module is not loaded yet / needs top-level await. | ESM loader (reserved: nothing in this repository makes them yet) |
+
+Phases (`DIAGNOSTIC_PHASES`): `source, compile, load, render, validate, event, timer, engine, state, action, module`.
+A consumer that meets a code it does not know shows a generic text and keeps the code; it
+does not rename it. A code is not a recovery instruction.
 
 ## Test vectors
 

@@ -90,7 +90,11 @@
     "diagnosticCode": {
       "enum": [
         "COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "EMPTY_TREE", "DUPLICATE_KEY", "TIMERS_DROPPED", "TIMERS_PAUSED", "ENGINE_FAILED",
-        "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "INVALID_NODE", "UNKNOWN_COMPONENT", "UNSUPPORTED_CAPABILITY", "PROP_DROPPED", "EVENT_DROPPED", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "MISSING_REFERENCE"
+        "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "INVALID_NODE", "UNKNOWN_COMPONENT", "UNSUPPORTED_CAPABILITY", "PROP_DROPPED", "EVENT_DROPPED", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "MISSING_REFERENCE", "FRAME_BASE_MISMATCH", "LIMIT_EXCEEDED",
+        "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_STALE", "SOURCE_DIGEST_MISMATCH", "SOURCE_DIGEST_UNCHECKED",
+        "MISSING_SURFACE_ID", "DUPLICATE_SURFACE_ID", "SURFACE_DISPOSED",
+        "STALE_EVENT", "STALE_RECEIPT", "EFFECT_SUPPRESSED", "STATE_CONFLICT", "STATE_DENIED", "STATE_QUEUE_FULL", "LINK_BLOCKED", "NOT_VISIBLE",
+        "MODULE_NOT_READY", "MODULE_ASYNC_INIT_UNSUPPORTED"
       ]
     },
     "diagnostic": {
@@ -99,7 +103,7 @@
       "additionalProperties": false,
       "properties": {
         "code": { "$ref": "#/$defs/diagnosticCode" },
-        "phase": { "enum": ["compile", "load", "render", "validate", "event", "timer", "engine"] },
+        "phase": { "enum": ["source", "compile", "load", "render", "validate", "event", "timer", "engine", "state", "action", "module"] },
         "message": { "type": "string", "maxLength": 300 },
         "line": { "type": "integer", "minimum": 1 },
         "nodeId": { "type": "string" }

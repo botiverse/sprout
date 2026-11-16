@@ -2,7 +2,7 @@
  * The public types of @genui/session. Everything here is plain data or a small host
  * interface; nothing refers to React, the DOM, a socket or a message id.
  */
-import type { Catalog, Diagnostic, DiagnosticCode, DiagnosticPhase, JsonValue, PROTOCOL, VNode } from "@genui/protocol";
+import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
 import type { TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
@@ -10,45 +10,9 @@ import type { SchedulingPolicy } from "./scheduling";
 
 // ---- diagnostics ---------------------------------------------------------------------
 
-/** Codes the session makes that are not in the closed list of genui.tree/1 (they never
- *  travel inside a frame; see NOTES.md, DECISION NEEDED). */
-export const SESSION_DIAGNOSTIC_CODES = [
-  /** appendSource skipped text: `offset` is past what the surface has. Nothing was applied. */
-  "SOURCE_GAP",
-  /** The text does not continue the revision's source: an edit needs a new revision. */
-  "SOURCE_CONFLICT",
-  /** An older revision, or more text for a revision that was finished. */
-  "SOURCE_STALE",
-  "SOURCE_TOO_LARGE",
-  /** finishSource: the length or digest the host gave is not that of the text received. */
-  "SOURCE_DIGEST_MISMATCH",
-  /** finishSource got a digest and the host gave no `digest` function: it was not checked. */
-  "SOURCE_DIGEST_UNCHECKED",
-  /** dispatch: the handler is not one of the tree the surface holds now. */
-  "STALE_EVENT",
-  /** A receipt for an operation / request the surface does not wait for, or an older state. */
-  "STALE_RECEIPT",
-  /** The surface is disposed: the call did nothing. */
-  "SURFACE_DISPOSED",
-  /** The guest asked for something that leaves the sandbox where that is not allowed
-   *  (streaming preview, render, module body, a timer for an action): dropped, not queued. */
-  "EFFECT_SUPPRESSED",
-  "STATE_CONFLICT",
-  "STATE_DENIED",
-  /** More than `maxPendingOperations` unconfirmed writes: this one was not taken. */
-  "STATE_QUEUE_FULL",
-  /** raft.openLink with a URL that is not http(s). */
-  "LINK_BLOCKED",
-  /** tick while the surface is not visible / not in the foreground: nothing ran. */
-  "NOT_VISIBLE",
-] as const;
-export type SessionDiagnosticCode = (typeof SESSION_DIAGNOSTIC_CODES)[number];
-export type SessionDiagnosticPhase = DiagnosticPhase | "source" | "state";
-
-export interface SessionDiagnostic extends Omit<Diagnostic, "code" | "phase"> {
-  code: DiagnosticCode | SessionDiagnosticCode;
-  phase: SessionDiagnosticPhase;
-}
+/** A diagnostic of @genui/protocol: the session's codes (SOURCE_*, STALE_*, STATE_*, ...) are in its list. */
+export type SessionDiagnostic = Diagnostic;
+export type SessionDiagnosticPhase = DiagnosticPhase;
 
 // ---- frames ---------------------------------------------------------------------------
 

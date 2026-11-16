@@ -46,10 +46,12 @@ import type { ChatState } from "./chatStore";
 import { SUGGESTIONS, composerKey, composerStatus, deliveryOf, newClientMessageId } from "./composer";
 import { sendFailure } from "./errors";
 import type { Notice } from "./errors";
-import { AlertIcon, ArrowDownIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
-import { MessageRow } from "./MessageRow";
+import { AlertIcon, ArrowDownIcon, CloseIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
+import { MessageRow, timeOf } from "./MessageRow";
 import { StickToEnd } from "./scrollStick";
 import { FeedRegistry } from "./surfaceFeed";
+import { aboutIndex, chatSendBody, escapeClearsTarget, resolveTarget, sameAttempt, targetAfterSend, targetGone } from "./target";
+import type { SendOutcome } from "./target";
 
 /** The demo's one channel. Every message's interface is its own surface inside this scope. */
 export const CHANNEL_SCOPE = "channel-generative-ui";
@@ -96,10 +98,10 @@ interface PendingSend {
   user: ChatUserMessage;
   agent: ChatAgentMessage;
 }
-function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery): PendingSend {
+function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery, targetId: string | null): PendingSend {
   const at = Date.now();
   const user: ChatUserMessage = { kind: "user", id: `pending-u-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER - 1, version: 0, at, actorId: `viewer:${viewerId}`, clientMessageId, text };
-  const agent: ChatAgentMessage = { kind: "agent", id: `pending-a-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER, version: 0, at, turnId: "", cause: { kind: "generate", userMessageId: user.id }, status: "running", text: "", tools: [], delivery, provider: "", surface: null, sourceRevision: 0 };
+  const agent: ChatAgentMessage = { kind: "agent", id: `pending-a-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER, version: 0, at, turnId: "", cause: { kind: "generate", userMessageId: user.id, ...(targetId === null ? {} : { targetMessageId: targetId }) }, status: "running", text: "", tools: [], delivery, provider: "", surface: null, sourceRevision: 0 };
   return { clientMessageId, user, agent };
 }
 const NONE_INPUT = { kind: "none" } as const;
@@ -117,7 +119,11 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
-  const lastAttempt = useRef<{ text: string; id: string } | null>(null);
+  const lastAttempt = useRef<{ text: string; targetId: string | null; id: string } | null>(null);
+  /** "Change this interface": the message the next one is about (target.ts). An id that is
+   *  not a finished interface of this log (any more) is no target: `target` below. */
+  const [targetId, setTargetId] = useState<string | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pending, setPending] = useState<readonly PendingSend[]>([]);
 
   /** Every change of the log goes through here, outside React's render: the surfaces'
@@ -235,35 +241,51 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
   const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoes.length > 0, sending: sending && echoes.length === 0, text: draft });
-  const send = useCallback(async (text: string) => {
+  const target = useMemo(() => resolveTarget(chat.messages, targetId), [chat.messages, targetId]);
+  const onChange = useCallback((messageId: string) => {
+    setTargetId(messageId);
+    inputRef.current?.focus();
+  }, []);
+  const dropTarget = useCallback(() => {
+    setTargetId(null);
+    // The strip (and the button that was pressed) goes: the place to be is the textbox.
+    inputRef.current?.focus();
+  }, []);
+  const send = useCallback(async (text: string, about: string | null = null) => {
     // The same text again after a failure is the same message: the server keeps the id.
-    const attempt = lastAttempt.current?.text === text ? lastAttempt.current : { text, id: newClientMessageId() };
+    const attempt = sameAttempt(lastAttempt.current, text, about) ? lastAttempt.current! : { text, targetId: about, id: newClientMessageId() };
     lastAttempt.current = attempt;
     setSending(true);
     setNotice(null);
     // At once, before the server is asked: the message and the agent's "thinking" row.
     const delivery = deliveryOf(streaming);
     if (trace) trace({ k: "send", t: traceNow(), clientMessageId: attempt.id });
-    setPending((held) => [...held.filter((p) => p.clientMessageId !== attempt.id), pendingSend(attempt.id, text, viewerId, delivery)]);
+    setPending((held) => [...held.filter((p) => p.clientMessageId !== attempt.id), pendingSend(attempt.id, text, viewerId, delivery, about)]);
     setDraft((held) => (held.trim() === text ? "" : held));
     stick.stuck = true;
+    let outcome: SendOutcome = { ok: true };
     try {
-      const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", { viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery });
+      const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery, targetId: about }));
       lastAttempt.current = null;
       put(applySent(chatRef.current, sent));
     } catch (error) {
+      outcome = error instanceof ServerError ? { ok: false, status: error.status, code: error.code } : { ok: false };
+      // The interface it was about is gone: the same words are another message next time.
+      if (targetGone(about, outcome)) lastAttempt.current = null;
       // Not sent: the echo goes, the words come back to the composer.
       setDraft((held) => (held === "" ? text : held));
       const failure = sendFailure(error instanceof ServerError ? error : {});
       if (failure.place === "banner") setNotice(failure);
       else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
     } finally {
+      // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
+      setTargetId((held) => targetAfterSend(held, about, outcome));
       setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
       setSending(false);
     }
   }, [connection, viewerId, streaming, put, stick]);
   const submit = () => {
-    if (status.canSend) void send(draft.trim());
+    if (status.canSend) void send(draft.trim(), target?.id ?? null);
   };
   const stop = useCallback((message: ChatAgentMessage) => {
     connection.request("POST", `/api/generate/${encodeURIComponent(message.turnId)}/cancel`, {}).catch(() => toast.warning("Could not stop the answer", { description: "It may have finished already, or the server can't be reached." }));
@@ -278,6 +300,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   // A link in the agent's words goes the same way as one in an interface: nothing opens until the reader says so.
   const onLink = useCallback((url: string) => setPendingLink({ url, from: "message" }), []);
   const byId = useMemo(() => new Map(chat.messages.map((m) => [m.id, m])), [chat.messages]);
+  const about = useMemo(() => aboutIndex(chat.messages), [chat.messages]);
   const replies = useMemo(() => {
     const map = new Map<string, ChatAgentMessage[]>();
     for (const m of chat.messages) {
@@ -331,6 +354,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   }
 
   const placeholder = `Message #${CHANNEL_NAME}`;
+  const targetLabel = target ? `Say what to change in the interface from ${timeOf(target.at)}` : null;
   return (
     <section className="chat-pane" data-testid={`pane-${role}`} data-loaded={chat.loaded ? "" : undefined} aria-label={role === "you" ? "Your view of the channel" : "Teammate's view of the channel"}>
       {split ? (
@@ -392,12 +416,16 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                 autoLive={liveIds.has(message.id)}
                 onJump={onJump}
                 onLink={onLink}
+                aboutId={message.kind === "user" ? about.get(message.id) : undefined}
+                aboutAt={message.kind === "user" && about.has(message.id) ? byId.get(about.get(message.id)!)?.at : undefined}
+                onChange={connection.token ? onChange : undefined}
               />
             ))}
             {echoes.flatMap((echo) => {
               const shared = { replies: NO_REPLIES, origin: null, input: NONE_INPUT, engine, connection, viewerId, host, autoLive: false, onJump };
+              const echoAbout = echo.agent.cause.kind === "generate" ? echo.agent.cause.targetMessageId : undefined;
               return [
-                <MessageRow key={`${chat.epoch}:u:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.user} {...shared} />,
+                <MessageRow key={`${chat.epoch}:u:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.user} {...shared} aboutId={echoAbout} aboutAt={echoAbout === undefined ? undefined : byId.get(echoAbout)?.at} />,
                 <MessageRow key={`${chat.epoch}:a:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.agent} {...shared} />,
               ];
             })}
@@ -432,20 +460,36 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
               ))}
             </div>
           ) : null}
+          {target ? (
+            <div className="chat-target" id={`chat-target-${role}`} role="group" aria-label="This message is about an interface" data-testid="composer-target" data-target={target.id}>
+              <ReplyIcon width={13} height={13} />
+              <span className="chat-target-text">
+                About <button type="button" className="chat-link" data-testid="composer-target-jump" onClick={() => onJump(target.id)}>the interface from {timeOf(target.at)}</button>
+              </span>
+              <Button type="button" variant="ghost" size="icon-md" className="chat-target-dismiss" aria-label="Stop changing that interface" title="Stop changing that interface" data-testid="composer-target-dismiss" onClick={dropTarget}><CloseIcon width={14} height={14} /></Button>
+            </div>
+          ) : null}
           <ComposerRoot onSubmit={(event) => {
             event.preventDefault();
             submit();
           }}>
             <Composer>
               <ComposerInput
-                aria-label={placeholder}
-                placeholder={status.disabled && connection.token === null ? "Open the page with its access link to write here" : placeholder}
+                ref={inputRef}
+                aria-label={targetLabel ?? placeholder}
+                aria-describedby={target ? `chat-target-${role}` : undefined}
+                placeholder={status.disabled && connection.token === null ? "Open the page with its access link to write here" : target ? "Say what to change…" : placeholder}
                 data-testid="composer-input"
                 value={draft}
                 disabled={status.disabled}
                 rows={1}
                 onChange={(event) => setDraft(event.currentTarget.value)}
                 onKeyDown={(event) => {
+                  if (escapeClearsTarget({ key: event.key, isComposing: event.nativeEvent.isComposing }, draft, target !== null)) {
+                    event.preventDefault();
+                    setTargetId(null);
+                    return;
+                  }
                   if (composerKey({ key: event.key, shiftKey: event.shiftKey, altKey: event.altKey, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }) !== "send") return;
                   event.preventDefault();
                   submit();
@@ -468,7 +512,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
             </Composer>
           </ComposerRoot>
           <div className="chat-reason" data-testid="composer-reason" aria-live="polite">
-            {status.reason ? <><AlertIcon width={12} height={12} />{status.reason}</> : scripted ? <span data-testid="scripted-note">Scripted server, no model: it answers <q>to-do list</q>, <q>checklist</q> and <q>counter</q> with canned interfaces.</span> : <span>Enter to send · Shift+Enter for a new line{streaming ? "" : " · one-shot answers"}</span>}
+            {status.reason ? <><AlertIcon width={12} height={12} />{status.reason}</> : scripted ? <span data-testid="scripted-note">Scripted server, no model: it answers <q>to-do list</q>, <q>checklist</q> and <q>counter</q> with canned interfaces.</span> : <span>Enter to send · Shift+Enter for a new line{target ? " · Esc in the empty box stops changing that interface" : ""}{streaming ? "" : " · one-shot answers"}</span>}
           </div>
         </div>
       </div>

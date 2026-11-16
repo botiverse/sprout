@@ -16,6 +16,8 @@ export function sendFailure(error: { status?: number; code?: string; message?: s
   const upper = sentence ? sentence[0]!.toUpperCase() + sentence.slice(1) : "";
   // The request was out while the server came back with another log (ServerConnection.logEpoch).
   if (error.code === "LOG_REPLACED") return { place: "toast", tone: "warning", title: "Not sent: the server was restarted", description: "It came back with another message log while your message was on its way. Your message is still in the box; send it again." };
+  // The message was sent about an interface (target.ts) that the server does not have in this channel.
+  if (error.status === 404 && error.code === "NOT_FOUND") return { place: "toast", tone: "warning", title: "Not sent: that interface is not there any more", description: "The message it was in is gone from this channel, so there is nothing to change. Your words are still in the box; send them as a new message." };
   switch (error.status) {
     case 0:
       return { place: "banner", tone: "warning", title: "Can't reach the demo server", description: "Your message was not sent. It is still in the box; send it again when the server is back." };

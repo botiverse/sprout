@@ -24,6 +24,12 @@ export const ChevronIcon = (props: SVGProps<SVGSVGElement>) => (
 export const ArrowDownIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><path d="M12 5v14M5 12l7 7 7-7" /></svg>
 );
+export const EditIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="M12 20h9" /><path d="M16.5 3.500a2.100 2.100 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
+);
+export const CloseIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="M18 6 6 18M6 6l12 12" /></svg>
+);
 export const ReplyIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 6 6v5" /></svg>
 );

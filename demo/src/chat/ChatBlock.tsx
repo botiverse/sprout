@@ -5,7 +5,7 @@
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Badge, Skeleton } from "@botiverse/raft-ui";
+import { Badge, Button, Skeleton } from "@botiverse/raft-ui";
 import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "@genui/catalog-raft-ui";
 import type { Diagnostic } from "@genui/protocol";
 import { SproutSurface } from "@genui/renderer-react";
@@ -15,8 +15,9 @@ import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { createPaneHost } from "../hostAdapter";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { ChevronIcon } from "./icons";
+import { ChevronIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
+import { canChange } from "./target";
 
 const COMPILER = { incremental: true, cells: false } as const;
 const SOURCE_KINDS: readonly SproutCallKind[] = ["source", "append", "deferred", "finish"];
@@ -62,6 +63,8 @@ export interface ChatBlockProps {
   host: SproutHostAdapters;
   /** Older blocks are not kept running by themselves (the page's budget of guest instances). */
   autoLive: boolean;
+  /** "Change this interface": the next message is to be about this one. Absent: not offered. */
+  onChange?: ((messageId: string) => void) | undefined;
 }
 
 interface Info {
@@ -117,7 +120,7 @@ function Placeholder({ children }: { children: ReactNode }) {
   );
 }
 
-export const ChatBlock = memo(function ChatBlock({ engine, message, input, connection, viewerId, host, autoLive }: ChatBlockProps) {
+export const ChatBlock = memo(function ChatBlock({ engine, message, input, connection, viewerId, host, autoLive, onChange }: ChatBlockProps) {
   const identity = message.surface!;
   const [opened, setOpened] = useState(false);
   const live = autoLive || opened;
@@ -131,10 +134,10 @@ export const ChatBlock = memo(function ChatBlock({ engine, message, input, conne
       </div>
     );
   }
-  return <LiveBlock key={`${identity.surfaceId}:${identity.surfaceGeneration}`} engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} />;
+  return <LiveBlock key={`${identity.surfaceId}:${identity.surfaceGeneration}`} engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} onChange={onChange} />;
 });
 
-function LiveBlock({ engine, message, input, connection, viewerId, host }: Omit<ChatBlockProps, "autoLive" | "engine"> & { engine: Prepared }) {
+function LiveBlock({ engine, message, input, connection, viewerId, host, onChange }: Omit<ChatBlockProps, "autoLive" | "engine"> & { engine: Prepared }) {
   const identity = message.surface!;
   const lines = useRef<string[]>([]);
   const dirty = useRef(false);
@@ -223,6 +226,14 @@ function LiveBlock({ engine, message, input, connection, viewerId, host }: Omit<
           renderProblems={problemsText}
         />
       </GrowBox>
+      <div className="chat-block-foot">
+      {/* Offered for a finished interface only (the server's rule for a target). Floated to the
+          end of the "Details" line; before it in the document, so it is reached first. */}
+      {onChange && canChange(message) ? (
+        <Button type="button" variant="ghost" size="md" className="chat-change" data-testid="change-interface" onClick={() => onChange(message.id)}>
+          <EditIcon width={13} height={13} />Change this interface
+        </Button>
+      ) : null}
       <details className="chat-details" data-testid="block-details" data-delivery={message.delivery} data-source-frames={sourceFrames} data-frames={info.current.frames} data-status={info.current.status} data-codes={codes.join(",")}>
         <summary>
           <ChevronIcon width={12} height={12} className="chat-details-chevron" />
@@ -273,6 +284,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host }: Omit<
           ) : null}
         </div>
       </details>
+      </div>
     </div>
   );
 }

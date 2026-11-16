@@ -29,6 +29,7 @@ import { plainText, toMarkdownAst } from "./markdown";
 import { Prose } from "./Prose";
 import { cutSegments, proseOf, splitMessage } from "./prose";
 import type { FeedInput } from "./surfaceFeed";
+import { blockDraw, targetOf } from "./target";
 import { useReveal } from "./useReveal";
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -54,6 +55,24 @@ export interface MessageRowProps {
   onJump(messageId: string): void;
   /** A link in the agent's words was pressed: the page decides (it asks the reader). */
   onLink?: ((url: string) => void) | undefined;
+  /** A person's message that was sent about an earlier interface: the message that has it
+   *  (and when that one was written, if it is in the log). */
+  aboutId?: string | undefined;
+  aboutAt?: number | undefined;
+  /** "Change this interface" was pressed on this message's block. Absent: it cannot be (no access link). */
+  onChange?: ((messageId: string) => void) | undefined;
+}
+
+/** "About the interface from 10:42", with the way to it. */
+function About({ messageId, at, onJump }: { messageId: string; at: number | undefined; onJump(messageId: string): void }) {
+  return (
+    <div className="chat-context" data-testid="about-context">
+      <ReplyIcon width={13} height={13} />
+      <span>
+        About <button type="button" className="chat-link" onClick={() => onJump(messageId)}>the interface{at === undefined ? "" : ` from ${timeOf(at)}`}</button>
+      </span>
+    </div>
+  );
 }
 
 /** There from the moment a message is sent until the first word of the answer is visible. */
@@ -68,7 +87,7 @@ function Typing({ label }: { label: string }) {
 
 const STATUS_WORD: Record<ChatAgentMessage["status"], string | null> = { queued: "Waiting…", running: "Writing…", done: null, cancelled: "Stopped", failed: "Failed" };
 
-function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump, onLink }: MessageRowProps & { message: ChatAgentMessage }) {
+function AgentBody({ message, replies, origin, input, engine, connection, viewerId, host, autoLive, onJump, onLink, onChange }: MessageRowProps & { message: ChatAgentMessage }) {
   const open = message.status === "running" || message.status === "queued";
   const segments = useMemo(() => splitMessage(message.text, !open), [message.text, open]);
   // One-shot: nothing of the answer is shown until all of it is there, then all of it at once.
@@ -84,6 +103,8 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
   const caretAt = (open || revealing) && message.delivery === "stream" ? view.tail : null;
   const typing = held ? "Working on the whole answer" : open && shown.length === 0 ? "Thinking" : null;
   const cause = message.cause;
+  /** The message whose interface this answer speaks about, when it is not its own. */
+  const about = cause.kind === "action" ? cause.messageId : targetOf(message);
   return (
     <div className="chat-agent-body" data-testid="agent-body" data-revealed={revealed} data-revealing={revealing ? "" : undefined}>
       {cause.kind === "action" ? (
@@ -98,18 +119,41 @@ function AgentBody({ message, replies, origin, input, engine, connection, viewer
       {shown.map((segment, index) => {
         // oxlint-disable-next-line react/no-array-index-key -- Segments of one text, in order; a segment never moves.
         if (segment.kind === "prose") return <Markdown key={index} text={segment.text} open={(revealing || open) && index === shown.length - 1} caret={caretAt === index} onLink={onLink} />;
-        if (message.surface && segment.index === 0) return <ChatBlock key="block" engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} autoLive={autoLive} />;
-        if (message.revises && segment.complete) {
+        // What a block's place shows (target.ts). Only the message's OWN interface is ever a live
+        // surface: a new version of another message's interface is drawn there, not here.
+        const draw = blockDraw(message, segment);
+        if (draw === "surface") return <ChatBlock key="block" engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} autoLive={autoLive} onChange={onChange} />;
+        if (draw === "revising") {
+          return (
+            // oxlint-disable-next-line react/no-array-index-key -- As above.
+            <div key={index} className="chat-note" data-testid="revision-building" role="status">
+              <span className="chat-building">Writing a new version of that interface…</span> It replaces the one in{" "}
+              <button type="button" className="chat-link" onClick={() => onJump(about!)}>the message above</button> when the answer is finished.
+            </div>
+          );
+        }
+        if (draw === "revision") {
           return (
             // oxlint-disable-next-line react/no-array-index-key -- As above.
             <div key={index} className="chat-note" data-testid="revision-note">
-              Sent version {message.revises.sourceRevision} of that interface. It replaced the one in{" "}
+              Sent version {message.revises!.sourceRevision} of that interface. It replaced the one in{" "}
               <button type="button" className="chat-link" onClick={() => onJump(message.revises!.messageId)}>the message above</button>; what was saved in it is kept.
             </div>
           );
         }
+        if (draw === "unchanged") {
+          return (
+            // oxlint-disable-next-line react/no-array-index-key -- As above.
+            <div key={index} className="chat-note" data-testid="revision-missing" role="status">
+              {segment.complete
+                ? "The agent wrote an interface here, but not as a new version of the one you asked about, so nothing was changed. "
+                : "The new version was not finished, so nothing was changed. "}
+              <button type="button" className="chat-link" onClick={() => onJump(about!)}>That interface</button> is as it was.
+            </div>
+          );
+        }
         // oxlint-disable-next-line react/no-array-index-key -- As above.
-        return open ? null : <div key={index} className="chat-note">This answer carried another block that this page does not draw (one interface per message).</div>;
+        return draw === "extra" ? <div key={index} className="chat-note">This answer carried another block that this page does not draw (one interface per message).</div> : null;
       })}
       {typing ? <Typing label={typing} /> : null}
       {!open && !revealing && prose.trim() ? (
@@ -156,7 +200,10 @@ function Row(props: MessageRowProps) {
             <MessageItemSenderGroup><MessageItemSender>{author.name}</MessageItemSender></MessageItemSenderGroup>
             <Time at={message.at} />
           </MessageItemHeader>
-          <MessageItemBody><Prose text={message.text} /></MessageItemBody>
+          <MessageItemBody>
+            {props.aboutId ? <About messageId={props.aboutId} at={props.aboutAt} onJump={props.onJump} /> : null}
+            <Prose text={message.text} />
+          </MessageItemBody>
         </MessageItemContent>
       </MessageItem>
     );
@@ -189,4 +236,4 @@ function Row(props: MessageRowProps) {
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((item, index) => item === b[index]);
 
-export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && a.onLink === b.onLink && sameList(a.replies, b.replies));
+export const MessageRow = memo(Row, (a, b) => a.message === b.message && a.origin === b.origin && a.input === b.input && a.engine === b.engine && a.connection === b.connection && a.viewerId === b.viewerId && a.host === b.host && a.autoLive === b.autoLive && a.onJump === b.onJump && a.onLink === b.onLink && a.aboutId === b.aboutId && a.aboutAt === b.aboutAt && a.onChange === b.onChange && sameList(a.replies, b.replies));

@@ -180,9 +180,10 @@ export interface SandboxBlock {
   /** JSON of an object: for every useSharedState key the last render read, the initial
    *  value the code gives it (what the host may create the saved state from). */
   sharedDefaults(): string;
-  /** QuickJS's own account of the block's runtime, in bytes (`JS_ComputeMemoryUsage`:
-   *  memory_used_size and malloc_size). Of the shared runtime when the block is not isolated. */
-  memory(): { used: number; malloc: number };
+  /** QuickJS's own account of the block's runtime (`JS_ComputeMemoryUsage`): bytes in use
+   *  (memory_used_size) and the runtime's limit (malloc_limit). Of the shared runtime
+   *  when the block is not isolated. */
+  memory(): { used: number; limit: number };
   dispose(): void;
 }
 
@@ -320,11 +321,11 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     schedule: () => call("__schedule"),
     sharedDefaults: () => call("__sharedDefaults"),
     memory() {
-      if (!alive) return { used: 0, malloc: 0 };
+      if (!alive) return { used: 0, limit: 0 };
       const handle = blockRuntime.computeMemoryUsage();
-      const usage = ctx.dump(handle) as { memory_used_size?: number; malloc_size?: number };
+      const usage = ctx.dump(handle) as { memory_used_size?: number; malloc_limit?: number };
       handle.dispose();
-      return { used: usage.memory_used_size ?? 0, malloc: usage.malloc_size ?? 0 };
+      return { used: usage.memory_used_size ?? 0, limit: usage.malloc_limit ?? 0 };
     },
     dispose() {
       if (!alive) return;

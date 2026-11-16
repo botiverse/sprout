@@ -932,8 +932,8 @@ export class SurfaceImpl implements Surface {
     return this.statusValue;
   }
 
-  memory(): { used: number; malloc: number } {
-    return this.disposed ? { used: 0, malloc: 0 } : this.block.memory();
+  memory(): { used: number; limit: number } {
+    return this.disposed ? { used: 0, limit: 0 } : this.block.memory();
   }
 
   dispose(): void {

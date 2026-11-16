@@ -223,8 +223,8 @@ export interface Surface {
   schedule(): SurfaceSchedule;
   /** Operations sent as effects and not answered yet, oldest first. */
   pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[] }[];
-  /** QuickJS's account of the surface's runtime, bytes. */
-  memory(): { used: number; malloc: number };
+  /** QuickJS's account of the surface's runtime: bytes in use, and its limit. */
+  memory(): { used: number; limit: number };
 }
 
 // ---- prepare -----------------------------------------------------------------------------

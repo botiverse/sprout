@@ -1,0 +1,189 @@
+import { beforeAll, describe, expect, it } from "vitest";
+import { prepare } from "@genui/session";
+import type { Prepared, StateReceipt } from "@genui/session";
+import { SproutSurface, eventFields, toHandlerArgs } from "../src/index";
+import type { SproutHostAdapters } from "../src/index";
+import { TEST_CATALOG, TEST_COMPONENTS, composition, mount, recorder, text, typeInto } from "./helpers";
+
+let prepared: Prepared;
+beforeAll(async () => {
+  prepared = await prepare();
+});
+
+/** A field whose value is shared state: the guest's value can change from outside. */
+const FIELD = `export default function A() {
+  const [v, setV] = useSharedState("v", "");
+  return <Stack><Input label="name" value={v} onChange={(e) => setV(e.target.value)} /><Text>[{v}]</Text></Stack>;
+}
+`;
+const OPEN_FIELD = `export default function A() {
+  const [v, setV] = useState("");
+  const [n, setN] = useState(0);
+  return <div><input id="f" value={v} onChange={(e) => { setV(e.target.value.toUpperCase()); setN(n + 1); }} /><textarea value={v} onChange={(e) => setV(e.target.value)} /><p>[{v}] changes {n}</p></div>;
+}
+`;
+
+/** A host state the test writes to from outside (someone else's save). */
+function remoteState() {
+  let listener: ((receipt: StateReceipt) => void) | null = null;
+  let revision = 0;
+  let state: Record<string, string> = {};
+  const host: SproutHostAdapters = {
+    proposeState(effect, reply) {
+      if (effect.type === "initState") {
+        if (revision === 0) {
+          revision = 1;
+          state = effect.state as Record<string, string>;
+        }
+        reply({ type: "snapshot", revision, state });
+        return;
+      }
+      for (const operation of effect.operations) state = { ...state, [operation.key]: operation.value as string };
+      reply({ type: "accepted", operationId: effect.operationId, revision: ++revision, state });
+    },
+    subscribeState(_surfaceId, onReceipt) {
+      listener = onReceipt;
+      return () => {
+        listener = null;
+      };
+    },
+  };
+  return {
+    host,
+    /** Someone else saved. */
+    push(next: Record<string, string>) {
+      state = next;
+      listener?.({ type: "snapshot", revision: ++revision, state });
+    },
+    subscribed: () => listener !== null,
+  };
+}
+
+describe("text fields", () => {
+  it("typing reaches the guest and the field shows the guest's value in the same task", () => {
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} />);
+    const field = m.container.querySelector("input")!;
+    typeInto(field, "ab");
+    expect(text(m.container)).toBe("[ab]");
+    expect(field.value).toBe("ab");
+    expect(m.container.querySelector("input")).toBe(field);
+    m.unmount();
+  });
+
+  it("the input-method rule: during a composition the native text is kept, the guest is not told, a remote update does not overwrite it; compositionend sends the value once", () => {
+    const remote = remoteState();
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={remote.host} onResult={seen.onResult} />);
+    const field = m.container.querySelector("input")!;
+    typeInto(field, "a");
+    expect(text(m.container)).toBe("[a]");
+    const dispatched = () => seen.kinds().filter((k) => k === "dispatch").length;
+    const before = dispatched();
+
+    composition(field, "compositionstart");
+    typeInto(field, "aに");
+    typeInto(field, "aにほ");
+    // The half-composed text is in the field and nowhere else.
+    expect(field.value).toBe("aにほ");
+    expect(text(m.container)).toBe("[a]");
+    expect(dispatched()).toBe(before);
+
+    // Someone else saves another value while the composition is open.
+    remote.push({ v: "REMOTE" });
+    expect(text(m.container)).toBe("[REMOTE]");
+    expect(field.value).toBe("aにほ");
+    typeInto(field, "aにほん");
+    expect(field.value).toBe("aにほん");
+    expect(dispatched()).toBe(before);
+
+    typeInto(field, "a日本");
+    composition(field, "compositionend", "日本");
+    // One change, with the composed value; from here on the guest's value is the field's.
+    expect(dispatched()).toBe(before + 1);
+    expect(text(m.container)).toBe("[a日本]");
+    expect(field.value).toBe("a日本");
+    // A browser that fires one more input event with the same value after compositionend
+    // does not make a second change.
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(dispatched()).toBe(before + 1);
+    // And remote updates apply again.
+    remote.push({ v: "later" });
+    expect(field.value).toBe("later");
+    typeInto(field, "later!");
+    expect(text(m.container)).toBe("[later!]");
+    m.unmount();
+    expect(remote.subscribed()).toBe(false);
+  });
+
+  it("a field that is unmounted mid-composition sends nothing", () => {
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} onResult={seen.onResult} />);
+    const field = m.container.querySelector("input")!;
+    composition(field, "compositionstart");
+    typeInto(field, "にほ");
+    const calls = seen.results.length;
+    m.unmount();
+    expect(seen.results.length).toBe(calls);
+    expect(seen.kinds()).not.toContain("dispatch");
+  });
+
+  it("web-open <input> and <textarea> are under the same rule, and get the bounded $event", () => {
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={OPEN_FIELD} onResult={seen.onResult} />);
+    const field = m.container.querySelector("input")!;
+    const area = m.container.querySelector("textarea")!;
+    typeInto(field, "ab");
+    // The guest upper-cases: the controlled field shows the guest's value at once.
+    expect(field.value).toBe("AB");
+    expect(m.container.querySelector("p")!.textContent).toBe("[AB] changes 1");
+    composition(field, "compositionstart");
+    typeInto(field, "ABか");
+    expect(field.value).toBe("ABか");
+    expect(field.hasAttribute("data-sprout-composing")).toBe(true);
+    expect(m.container.querySelector("p")!.textContent).toBe("[AB] changes 1");
+    // The other field changes the same state meanwhile: the composing field keeps its text.
+    typeInto(area, "other");
+    expect(m.container.querySelector("p")!.textContent).toBe("[other] changes 1");
+    expect(field.value).toBe("ABか");
+    typeInto(field, "AB漢");
+    composition(field, "compositionend", "漢");
+    expect(m.container.querySelector("p")!.textContent).toBe("[AB漢] changes 2");
+    expect(field.value).toBe("AB漢");
+    expect(field.hasAttribute("data-sprout-composing")).toBe(false);
+    expect(area.value).toBe("AB漢");
+    m.unmount();
+  });
+});
+
+describe("the $event payload", () => {
+  it("has the protocol's fields only, strings cut, nothing that is a node", () => {
+    const target = document.createElement("input");
+    target.value = "x".repeat(5000);
+    const fields = eventFields({
+      type: "keydown",
+      target,
+      nativeEvent: { key: "Enter", code: "Enter", clientX: 3, clientY: Number.NaN, shiftKey: true, button: "left", view: window, target, isTrusted: true, detail: 2 },
+    });
+    expect(fields).toEqual({ type: "keydown", key: "Enter", code: "Enter", clientX: 3, shiftKey: true, value: "x".repeat(4000), checked: false });
+  });
+
+  it("a React event a component handed through becomes $event fields; plain values pass", () => {
+    const target = document.createElement("input");
+    target.type = "checkbox";
+    target.checked = true;
+    const args = toHandlerArgs([{ type: "change", target, nativeEvent: {} }, true, "a", 3, null, { $event: { value: "v" } }]);
+    expect(args).toEqual([{ $event: { type: "change", value: "on", checked: true } }, true, "a", 3, null, { $event: { value: "v" } }]);
+  });
+
+  it("a component event with a plain argument (onCheckedChange(true)) and one that hands the DOM event through", () => {
+    const source = `export default function A() {\n  const [on, setOn] = useState(false);\n  const [kind, setKind] = useState("-");\n  return <Stack><Checkbox checked={on} onCheckedChange={(c) => setOn(c === true)} /><Button onClick={(e) => setKind(String(e && e.type))}>b</Button><Text>{on ? "on" : "off"} {kind}</Text></Stack>;\n}\n`;
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={source} />);
+    const box = m.container.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    box.click();
+    expect(text(m.container)).toBe("bon -");
+    expect(box.checked).toBe(true);
+    m.container.querySelector("button")!.click();
+    expect(text(m.container)).toBe("bon click");
+    m.unmount();
+  });
+});

@@ -1,0 +1,546 @@
+/**
+ * <SproutSurface>: one session Surface, drawn in the host's React tree.
+ *
+ * The component owns a Surface from mount to unmount (it is made in a layout effect and
+ * disposed in its cleanup; a change of engine, surface id, catalog, profile, limits or
+ * compiler options makes a new one). Source comes in one of two ways: `source`, the
+ * whole text at once, or `stream`, a handle the host pushes chunks into.
+ *
+ * Synchronous commit. Every session call returns its frame, and the frame is on screen
+ * before the call that caused it returns to the browser:
+ *   - `source` (and what a stream already holds at mount) is fed from a layout effect:
+ *     React flushes a state update made there synchronously, before paint. No flushSync
+ *     (React refuses it inside a lifecycle);
+ *   - a pushed chunk, finishSource, a DOM event's dispatch, a timer tick, a state receipt
+ *     and a deferred (coalesced) frame arrive from outside React's render: their frame
+ *     is committed inside flushSync. For dispatch this is what lets a controlled field
+ *     see the value its handler set before the DOM event returns (the caret stays).
+ * A host must therefore push chunks from a transport callback, a timer or an event
+ * handler, not from a render or an effect.
+ *
+ * Events go the other way: DOM event -> bounded `$event` fields -> surface.dispatch with
+ * the node's binding and the committed frame's revision. A refused event (STALE_EVENT)
+ * changes nothing on screen and is reported through onDiagnostics.
+ */
+import { Component, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode, SyntheticEvent } from "react";
+// The reason is in the header: frames that arrive outside React's render are committed at once.
+import { flushSync } from "react-dom";
+import type { Catalog, Diagnostic, JsonValue, Profile } from "@genui/protocol";
+import { applyOperations, coalescePerFrame } from "@genui/session";
+import type { CompilerFeatures, Effect, FrameResult, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
+import { isSafeUrl } from "@genui/validator";
+import { SproutFrame } from "./SproutFrame";
+import type { SproutFrameProps } from "./SproutFrame";
+import { SurfaceContext } from "./context";
+import type { SproutSurfaceContext } from "./context";
+import { defaultEnvironment } from "./environment";
+import type { SproutEnvironment } from "./environment";
+import { renderTree } from "./renderTree";
+import type { Dispatch, NoticeInfo, RenderContext, RendererMap } from "./renderTree";
+import { createTickScheduler } from "./scheduler";
+import type { TickScheduler } from "./scheduler";
+import type { SourceStream } from "./sourceStream";
+
+export type ProposeStateEffect = Extract<Effect, { type: "proposeState" }>;
+export type InitStateEffect = Extract<Effect, { type: "initState" }>;
+export type EmitActionEffect = Extract<Effect, { type: "emitAction" }>;
+
+/** The host's side of what a block may ask for. Each is optional; see the defaults. */
+export interface SproutHostAdapters {
+  /**
+   * Shared state, out: a setter ran (proposeState) or the finished program offers its
+   * defaults for a create-if-absent (initState). Answer through `reply`, now or later:
+   * accepted / conflict / denied for a proposal, a snapshot for an init.
+   * Default: an in-memory state of this mount only (every proposal is accepted).
+   */
+  proposeState?(effect: ProposeStateEffect | InitStateEffect, reply: (receipt: StateReceipt) => void): void;
+  /** Shared state, in: confirmed state someone else saved. Returns how to unsubscribe. */
+  subscribeState?(surfaceId: string, listener: (receipt: StateReceipt) => void): () => void;
+  /** An action of the block (raft.reply -> action "reply"). Default: answered "unhandled". */
+  emitAction?(effect: EmitActionEffect, reply: (receipt: ResultReceipt) => void): void;
+  /**
+   * A link was activated: an <a> of the tree was clicked ("link"), or a handler called
+   * raft.openLink ("guest"). Only http(s) URLs arrive. Nothing has navigated and nothing
+   * will: the host shows the real target and opens it, or does not. Default: nothing.
+   */
+  openLink?(url: string, info: { surfaceId: string; from: "link" | "guest" }): void;
+}
+
+export type SproutCallKind = "source" | "append" | "finish" | "dispatch" | "tick" | "state" | "result" | "deferred";
+
+export interface SproutTiming {
+  kind: SproutCallKind;
+  /** Wall time of the session call (compile, guest, validation), on environment.now(). Not the commit, not the paint. */
+  sessionMs: number;
+  /** Wall time of the React commit that followed, 0 when no frame came out. */
+  commitMs: number;
+  changed: boolean;
+}
+
+export interface SproutSurfaceProps {
+  /** `await prepare()` of @genui/session, made once by the host. */
+  engine: Prepared;
+  surfaceId: string;
+  surfaceGeneration?: number;
+  /** The catalog (data) the tree is validated against. Keep the object stable: a new one is a new surface. */
+  catalog: Catalog;
+  /** Catalog component name -> implementation. */
+  components: RendererMap;
+  /** Default "portable/1". Fixed for the surface's life. */
+  profile?: Profile;
+  /** The whole source, at once. A new string is a new source revision. */
+  source?: string;
+  /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`. */
+  stream?: SourceStream;
+  host?: SproutHostAdapters;
+  /** The confirmed shared state, when the host has it at mount. */
+  initialState?: { revision: number; state: Record<string, JsonValue> };
+  limits?: SurfaceLimits;
+  compiler?: CompilerFeatures;
+  /** "immediate" (default): a chunk's frame is committed inside the push. "coalescePerFrame":
+   *  at most one compile + render per animation frame while streaming. */
+  scheduling?: "immediate" | "coalescePerFrame";
+  /** Clock, frames, timers, visibility. Default: the browser's. */
+  environment?: SproutEnvironment;
+  /** Every diagnostic of every call (also the renderer's own: a refused event, a blocked link, a render error). */
+  onDiagnostics?(diagnostics: readonly Diagnostic[], info: { surfaceId: string; kind: SproutCallKind | "renderer" }): void;
+  onTiming?(timing: SproutTiming): void;
+  /** Every session result, after its frame was committed. */
+  onResult?(result: FrameResult, kind: SproutCallKind): void;
+  /** The block's timers were paused for being over their time budget, or resumed. */
+  onPausedChange?(paused: boolean): void;
+  onLog?(level: string, message: string): void;
+  /** The frame's label slot: where this content comes from. */
+  label?: ReactNode;
+  footer?: ReactNode;
+  maxHeight?: SproutFrameProps["maxHeight"];
+  className?: string;
+  /** A host's own notice for a node that cannot be drawn (localization). */
+  renderNotice?(info: NoticeInfo): ReactNode;
+  /** A host's own text for the block's error state. Default: the diagnostics' messages. */
+  renderProblems?(problems: readonly Diagnostic[], state: { status: SurfaceStatus; inert: boolean; hasTree: boolean }): ReactNode;
+}
+
+interface View {
+  frame: SurfaceFrame | null;
+  status: SurfaceStatus;
+  inert: boolean;
+  /** What the block's error state shows. */
+  problems: readonly Diagnostic[];
+}
+
+const EMPTY_VIEW: View = { frame: null, status: "empty", inert: false, problems: [] };
+
+/** Diagnostics that mean the block is not what its author meant (shown in the frame's
+ *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
+const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "TIMERS_PAUSED"]);
+
+const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
+
+/** What React itself refuses (an attribute it throws on, a component that throws) must
+ *  not take the host's tree down: the block shows its error state instead. */
+class Boundary extends Component<{ resetKey: unknown; onError(message: string): void; fallback: ReactNode; children: ReactNode }, { failedKey: unknown; failed: boolean }> {
+  state = { failedKey: null as unknown, failed: false };
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+  componentDidCatch(error: Error): void {
+    this.setState({ failedKey: this.props.resetKey });
+    this.props.onError(firstLine(error));
+  }
+  render(): ReactNode {
+    if (this.state.failed && (this.state.failedKey === null || this.state.failedKey === this.props.resetKey)) return this.props.fallback;
+    return this.props.children;
+  }
+  componentDidUpdate(): void {
+    // Another tree: try again.
+    if (this.state.failed && this.state.failedKey !== null && this.state.failedKey !== this.props.resetKey) this.setState({ failed: false, failedKey: null });
+  }
+}
+
+const PROBLEM_STYLE = { color: "var(--sprout-danger, #b42318)" } as const;
+
+function Problems({ problems, view, render }: { problems: readonly Diagnostic[]; view: { status: SurfaceStatus; inert: boolean; hasTree: boolean }; render?: SproutSurfaceProps["renderProblems"] }): ReactNode {
+  const custom = render?.(problems, view);
+  if (custom !== undefined && custom !== null) return custom;
+  return (
+    <div data-sprout-problems="" role="status" style={PROBLEM_STYLE}>
+      {view.status === "final-invalid" ? <div>{view.hasTree ? "This block could not be finished. What is shown is its last preview and does not respond." : "This block could not be shown."}</div> : null}
+      {problems.map((problem, index) => (
+        // oxlint-disable-next-line react/no-array-index-key -- A list of messages that is replaced as a whole.
+        <div key={index} data-code={problem.code}>
+          {problem.code}
+          {problem.line === undefined ? "" : ` (line ${problem.line})`}: {problem.message}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SurfaceInner(props: SproutSurfaceProps): ReactNode {
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", source, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const environment = props.environment ?? defaultEnvironment();
+  const [view, setView] = useState<View>(EMPTY_VIEW);
+  const [paused, setPaused] = useState(false);
+  // Ids of this block's elements (gradients, clip paths, <style> scope) get this prefix.
+  const reactId = useId();
+  const idPrefix = useMemo(() => `gu${reactId.replace(/[^A-Za-z0-9]/g, "")}-`, [reactId]);
+
+  const surfaceRef = useRef<Surface | null>(null);
+  const schedulerRef = useRef<TickScheduler | null>(null);
+  /** The frame the DOM shows (or is being committed to show): what an event comes from. */
+  const committed = useRef<SurfaceFrame | null>(null);
+  const viewRef = useRef<View>(EMPTY_VIEW);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const revisionRef = useRef(0);
+  /** > 0 while a call runs inside a React lifecycle: its frames are set, not flushed. */
+  const inLifecycle = useRef(0);
+  // Callbacks and adapters in a ref: the surface outlives any single render.
+  const latest = useRef(props);
+  useLayoutEffect(() => {
+    latest.current = props;
+  });
+  /** The default shared state: this mount's own, every proposal accepted. */
+  const localState = useRef<{ revision: number; state: Record<string, JsonValue> }>({ revision: 0, state: {} });
+
+  const report = useCallback((diagnostics: readonly Diagnostic[], kind: SproutCallKind | "renderer") => {
+    if (diagnostics.length) latest.current.onDiagnostics?.(diagnostics, { surfaceId: latest.current.surfaceId, kind });
+  }, []);
+
+  /** A session result: commit its frame, then hand on diagnostics, timing and effects, then arm the timers. */
+  const apply = useCallback((result: FrameResult, kind: SproutCallKind, sessionMs: number, surface: Surface) => {
+    if (surfaceRef.current !== surface) return;
+    const before = viewRef.current;
+    const found = result.diagnostics.filter((d) => PROBLEM_CODES.has(d.code));
+    // The error state follows the last call that said something about the block: a
+    // source call always (it clears what a previous source left), another call when it
+    // found a problem or drew a frame.
+    const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "deferred";
+    const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
+    const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
+    let commitMs = 0;
+    if (next.frame !== before.frame || next.status !== before.status || next.inert !== before.inert || next.problems !== before.problems) {
+      viewRef.current = next;
+      committed.current = next.frame;
+      const t0 = environment.now();
+      if (inLifecycle.current > 0) setView(next);
+      else flushSync(() => setView(next));
+      commitMs = environment.now() - t0;
+    }
+    const now = latest.current;
+    report(result.diagnostics, kind);
+    now.onTiming?.({ kind, sessionMs, commitMs: result.changed ? commitMs : 0, changed: result.changed });
+    now.onResult?.(result, kind);
+    for (const effect of result.effects) handleEffect(effect, surface);
+    schedulerRef.current?.arm();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- handleEffect is declared below and only reads refs.
+  }, [environment, report]);
+
+  /** Run one session call and apply its result. The session does not throw for what a
+   *  source, a guest or a receipt did; if anything throws anyway it stays in the block. */
+  const call = useCallback((kind: SproutCallKind, surface: Surface, run: (surface: Surface) => FrameResult) => {
+    if (surfaceRef.current !== surface) return;
+    const t0 = environment.now();
+    let result: FrameResult;
+    try {
+      result = run(surface);
+    } catch (e) {
+      report([{ code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" }], kind);
+      return;
+    }
+    apply(result, kind, environment.now() - t0, surface);
+  }, [apply, environment, report]);
+
+  const handleEffect = (effect: Effect, surface: Surface): void => {
+    const host = latest.current.host;
+    const alive = () => surfaceRef.current === surface;
+    if (effect.type === "proposeState" || effect.type === "initState") {
+      const reply = (receipt: StateReceipt) => {
+        if (alive()) call("state", surface, (s) => s.applyState(receipt));
+      };
+      if (host?.proposeState) host.proposeState(effect, reply);
+      else {
+        const local = localState.current;
+        if (effect.type === "initState") {
+          if (local.revision === 0) localState.current = { revision: 1, state: effect.state };
+          reply({ type: "snapshot", ...localState.current });
+        } else {
+          localState.current = { revision: local.revision + 1, state: applyOperations(local.state, effect.operations) };
+          reply({ type: "accepted", operationId: effect.operationId, ...localState.current });
+        }
+      }
+    } else if (effect.type === "emitAction") {
+      const reply = (receipt: ResultReceipt) => {
+        if (alive()) call("result", surface, (s) => s.applyResult(receipt));
+      };
+      if (host?.emitAction) host.emitAction(effect, reply);
+      else reply({ requestId: effect.requestId, status: "unhandled" });
+    } else if (effect.type === "navigate") {
+      host?.openLink?.(effect.url, { surfaceId: effect.surfaceId, from: "guest" });
+    }
+  };
+
+  // ---- the surface: made at mount, disposed at unmount --------------------------------
+  const limitsKey = JSON.stringify(props.limits ?? null);
+  const incremental = props.compiler?.incremental ?? true;
+  const cells = props.compiler?.cells ?? false;
+  useLayoutEffect(() => {
+    inLifecycle.current++;
+    let surface: Surface | null = null;
+    try {
+      const now = latest.current;
+      if (now.initialState) localState.current = now.initialState;
+      const created = engine.createSurface({
+        surfaceId,
+        ...(surfaceGeneration === undefined ? {} : { surfaceGeneration }),
+        catalog,
+        profile,
+        idPrefix,
+        ...(now.limits ? { limits: now.limits } : {}),
+        ...(now.initialState ? { initialState: now.initialState } : {}),
+        compiler: { incremental, cells },
+        ...(scheduling === "coalescePerFrame" ? { scheduling: coalescePerFrame(environment) } : {}),
+        host: {
+          now: () => environment.now(),
+          log: (level, message) => latest.current.onLog?.(level, message),
+          // A coalesced source update: its frame comes here, from a frame callback.
+          onFrame: (result) => apply(result, "deferred", 0, created),
+        },
+      });
+      surface = created;
+      surfaceRef.current = created;
+      schedulerRef.current = createTickScheduler(
+        created,
+        environment,
+        (result, ms) => apply(result, "tick", ms, created),
+        (isPaused) => {
+          setPaused(isPaused);
+          latest.current.onPausedChange?.(isPaused);
+        },
+      );
+      viewRef.current = EMPTY_VIEW;
+      committed.current = null;
+      setView(EMPTY_VIEW);
+    } catch (e) {
+      const problem: Diagnostic = { code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
+      viewRef.current = { ...EMPTY_VIEW, status: "final-invalid", inert: true, problems: [problem] };
+      setView(viewRef.current);
+      report([problem], "renderer");
+    } finally {
+      inLifecycle.current--;
+    }
+    return () => {
+      // The guest goes, and every timer in it; nothing of the host's may fire after.
+      schedulerRef.current?.cancel();
+      schedulerRef.current = null;
+      surfaceRef.current = null;
+      committed.current = null;
+      surface?.dispose();
+    };
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- limitsKey stands for props.limits; initialState is read once, at creation.
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+
+  // ---- source -> the surface --------------------------------------------------------------
+  // Declared after the effect above and with its dependencies: it runs again for a new surface.
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    if (!stream) {
+      if (source === undefined || source.trim() === "") return;
+      const revision = ++revisionRef.current;
+      inLifecycle.current++;
+      try {
+        call("source", surface, (s) => s.setSource({ revision, source, finished: true }));
+      } finally {
+        inLifecycle.current--;
+      }
+      return;
+    }
+    let revision = ++revisionRef.current;
+    // What the handle already holds: at once, in this commit.
+    if (stream.text !== "" || stream.finished) {
+      inLifecycle.current++;
+      try {
+        const text = stream.text;
+        if (text !== "") call("source", surface, (s) => s.setSource({ revision, source: text, finished: false }));
+        if (stream.finished) call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
+      } finally {
+        inLifecycle.current--;
+      }
+    }
+    return stream.subscribe((event) => {
+      if (event.type === "reset") revision = ++revisionRef.current;
+      else if (event.type === "append") call("append", surface, (s) => s.appendSource({ revision, offset: event.offset, text: event.text }));
+      else {
+        const check: { digest?: string; length?: number } = {};
+        if (event.digest !== undefined) check.digest = event.digest;
+        if (event.length !== undefined) check.length = event.length;
+        call("finish", surface, (s) => s.finishSource({ revision, ...check }));
+      }
+    });
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effect above).
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, source, stream, call]);
+
+  // ---- confirmed state from elsewhere -----------------------------------------------------
+  const subscribeState = props.host?.subscribeState;
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface || !subscribeState) return;
+    // A host may answer with the state it has from inside subscribe: still a lifecycle.
+    inLifecycle.current++;
+    try {
+      return subscribeState(surfaceId, (receipt) => call("state", surface, (s) => s.applyState(receipt)));
+    } finally {
+      inLifecycle.current--;
+    }
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call]);
+
+  // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    const root = rootRef.current;
+    if (!surface || !root) return;
+    let visible = true;
+    const update = () => {
+      if (surfaceRef.current !== surface) return;
+      surface.setVisibility({ visible, foreground: environment.isForeground?.() ?? true });
+      schedulerRef.current?.arm();
+    };
+    const stopObserving = environment.observeVisibility?.(root, (isVisible) => {
+      visible = isVisible;
+      update();
+    });
+    const stopListening = environment.onForegroundChange?.(update);
+    if (environment.isForeground && !environment.isForeground()) update();
+    return () => {
+      stopObserving?.();
+      stopListening?.();
+    };
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+
+  // ---- DOM event -> guest handler -> (maybe) a new frame, inside the event's task ------------
+  const dispatch = useCallback<Dispatch>((node, name, payload) => {
+    const surface = surfaceRef.current;
+    const frame = committed.current;
+    const binding = Object.hasOwn(node.e, name) ? node.e[name] : undefined;
+    if (!surface || !frame || !binding) return;
+    if (viewRef.current.inert) {
+      // A failed finish left a picture: nothing of it is sent.
+      report([{ code: "STALE_EVENT", phase: "event", message: `the block is inert (its finished source is invalid): "${name}" was not sent`, nodeId: node.i, origin: "host" }], "renderer");
+      return;
+    }
+    call("dispatch", surface, (s) => s.dispatch({ surfaceId: latest.current.surfaceId, epoch: binding.e, frameRevision: frame.envelope.frameRevision, nodeId: node.i, name, handler: binding.h, ...payload }));
+  }, [call, report]);
+
+  const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {
+    if (viewRef.current.inert) return;
+    if (isSafeUrl(url)) latest.current.host?.openLink?.(url, { surfaceId: latest.current.surfaceId, from });
+    else report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
+  }, [report]);
+
+  // A link never navigates the page, whatever drew it (a web-open <a>, a catalog
+  // component's anchor): the click is stopped here, before any handler, and the URL goes
+  // to the host. The guest's own click handler on the element still runs.
+  const interceptLink = useCallback((event: SyntheticEvent) => {
+    const target = event.target as Element | null;
+    const anchor = target && typeof target.closest === "function" ? target.closest("a") : null;
+    if (!anchor || !event.currentTarget.contains(anchor)) return;
+    event.preventDefault();
+    const url = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? "";
+    if (url !== "" && !url.startsWith("#")) openLink(url);
+  }, [openLink]);
+  // Nor does a form submit, whatever drew it.
+  const interceptSubmit = useCallback((event: SyntheticEvent) => event.preventDefault(), []);
+
+  const onUndrawable = useCallback((info: NoticeInfo) => {
+    report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
+  }, [report]);
+  const context = useMemo<RenderContext>(
+    () => ({ components, profile, dispatch, onUndrawable, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, profile, dispatch, onUndrawable, renderNotice],
+  );
+  const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
+
+  const onTreeError = useCallback((message: string) => {
+    const problem: Diagnostic = { code: "RUNTIME_ERROR", phase: "render", message: `the renderer could not draw the tree: ${message}`, origin: "host" };
+    viewRef.current = { ...viewRef.current, problems: [problem] };
+    setView(viewRef.current);
+    report([problem], "renderer");
+  }, [report]);
+
+  const tree = view.frame?.tree ?? null;
+  const elements = useMemo(() => (tree ? renderTree(tree, context) : null), [tree, context]);
+  const streaming = view.status === "preview";
+  // A compile error of a prefix is the normal state of a stream: not shown while it runs.
+  const shown = streaming ? view.problems.filter((p) => p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
+  const status = shown.length > 0 || view.status === "final-invalid" ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, hasTree: tree !== null }} render={props.renderProblems} /> : null;
+
+  return (
+    <SproutFrame
+      label={props.label}
+      status={status}
+      footer={props.footer}
+      maxHeight={props.maxHeight}
+      className={props.className}
+      data={{
+        "data-sprout-surface": surfaceId,
+        "data-sprout-status": view.status,
+        "data-sprout-profile": profile,
+        "data-sprout-inert": view.inert ? "" : undefined,
+        "data-sprout-paused": paused ? "" : undefined,
+      }}
+    >
+      <div
+        ref={rootRef}
+        className={`${idPrefix}scope`}
+        data-sprout-tree=""
+        data-sprout-streaming={streaming ? "" : undefined}
+        // A failed finish: the last preview stays as a picture. `inert` takes it out of
+        // focus, clicks and the accessibility tree; dispatch refuses as well.
+        inert={view.inert}
+        aria-disabled={view.inert ? true : undefined}
+        style={{ minWidth: 0, containerType: "inline-size", ...(view.inert ? { opacity: 0.6 } : null) }}
+        onClickCapture={interceptLink}
+        onAuxClickCapture={interceptLink}
+        onSubmitCapture={interceptSubmit}
+      >
+        <SurfaceContext.Provider value={surfaceContext}>
+          <Boundary resetKey={tree} onError={onTreeError} fallback={null}>
+            {elements}
+          </Boundary>
+        </SurfaceContext.Provider>
+      </div>
+    </SproutFrame>
+  );
+}
+
+/**
+ * The surface in its frame. Nothing that happens inside (a source that does not
+ * compile, a guest that throws, a tree React refuses, a failure of this component
+ * itself) throws into the host's tree: the block shows its own error state.
+ */
+export function SproutSurface(props: SproutSurfaceProps): ReactNode {
+  const { onDiagnostics, surfaceId } = props;
+  const [crash, setCrash] = useState<string | null>(null);
+  const onError = useCallback((message: string) => {
+    setCrash(message);
+    onDiagnostics?.([{ code: "ENGINE_FAILED", phase: "engine", message: `the surface failed: ${message}`, origin: "host" }], { surfaceId, kind: "renderer" });
+  }, [onDiagnostics, surfaceId]);
+  const fallback = (
+    <SproutFrame
+      label={props.label}
+      footer={props.footer}
+      className={props.className}
+      data={{ "data-sprout-surface": surfaceId, "data-sprout-status": "final-invalid", "data-sprout-inert": "" }}
+      status={<Problems problems={[{ code: "ENGINE_FAILED", phase: "engine", message: crash ?? "the surface failed" }]} view={{ status: "final-invalid", inert: true, hasTree: false }} render={props.renderProblems} />}
+    />
+  );
+  return (
+    <Boundary resetKey={null} onError={onError} fallback={fallback}>
+      <SurfaceInner {...props} />
+    </Boundary>
+  );
+}

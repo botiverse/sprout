@@ -1,0 +1,21 @@
+/**
+ * @genui/renderer-react: a session Surface drawn in a host's React tree (React DOM).
+ * No design system: catalog components come in as a map (see @genui/catalog-raft-ui).
+ */
+export { SproutSurface } from "./SproutSurface";
+export type { EmitActionEffect, InitStateEffect, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
+export { FRAME_WALL, SproutFrame } from "./SproutFrame";
+export type { SproutFrameProps } from "./SproutFrame";
+export { createSourceStream } from "./sourceStream";
+export type { SourceStream, SourceStreamEvent } from "./sourceStream";
+export { browserEnvironment, defaultEnvironment } from "./environment";
+export type { SproutEnvironment } from "./environment";
+export { createTickScheduler } from "./scheduler";
+export type { TickScheduler, TickTarget } from "./scheduler";
+export { eventArgument, eventFields, handlerProp, toHandlerArgs } from "./events";
+export { GuardedTextInput, useTextInputGuard } from "./textInput";
+export type { GuardedTextInputProps, TextInputGuard } from "./textInput";
+export { SurfaceContext, useSproutSurface } from "./context";
+export type { SproutSurfaceContext } from "./context";
+export { MAX_SVG_WIDTH, renderNode, renderTree } from "./renderTree";
+export type { Dispatch, DispatchPayload, NoticeInfo, RenderContext, RendererMap } from "./renderTree";

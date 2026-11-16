@@ -186,6 +186,10 @@ export interface SandboxBlock {
   /** Put the block's saved shared state in (JSON text of an object); returns the new
    *  frame JSON, or "" when it changed nothing or no program is loaded yet. */
   loadShared(json: string): string;
+  /** The host's trusted motion policy: true = reduce (frame callbacks pause,
+   *  useReducedMotion() is true). Returns the new frame JSON, or "" when nothing changed
+   *  or no program is loaded. A new block starts without reduction. */
+  setMotion(reduce: boolean): string;
   /** Call a handler by the id of its event binding (`h`); returns the new frame JSON, or
    *  "" when no state changed. argsJson: a JSON array of handler arguments (@genui/protocol, events.ts). */
   dispatch(fnId: number, argsJson: string): string;
@@ -421,6 +425,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     setReferences: (on) => void call("__delta", on ? 1 : 0),
     cellStats: () => call("__cellStats"),
     loadShared: (json) => call("__sharedLoad", json),
+    setMotion: (reduce) => call("__motion", reduce ? 1 : 0),
     dispatch: (id, argsJson) => call("__dispatch", id, argsJson),
     tick: (nowMs) => call("__tick", nowMs),
     schedule: () => call("__schedule"),

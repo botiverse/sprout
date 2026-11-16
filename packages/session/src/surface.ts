@@ -41,9 +41,9 @@ export const MAX_CATCH_UP_MS = 1000;
  *   openLink      raft.openLink -> navigate
  *   timers        setTimeout / setInterval / requestAnimationFrame through tick()
  *   useAction, actionResults (a result reaching the program), modules (import / ESM),
- *   reducedMotion (stored by setVisibility, changes nothing): not implemented.
+ *   reducedMotion useReducedMotion, the frame-callback queue paused: setVisibility({ reducedMotion })
  */
-export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { sharedState: true, reply: true, openLink: true, timers: true, useAction: false, actionResults: false, modules: false, reducedMotion: false };
+export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { sharedState: true, reply: true, openLink: true, timers: true, reducedMotion: true, useAction: false, actionResults: false, modules: false };
 
 /** The page's budget for guest instances has no room (prepare({ budget })). */
 export class BudgetError extends Error {}
@@ -296,6 +296,9 @@ export class SurfaceImpl implements Surface {
     );
     this.lastGuestFrame = 0;
     this.touched = false;
+    // The host's motion policy is the instance's from its first render (a new context
+    // starts without reduction).
+    if (this.visibility.reducedMotion) block.setMotion(true);
     // The saved shared state, if there is one: the first render uses it.
     const view = this.shared.view();
     if (this.shared.revision !== 0 || Object.keys(view).length) block.loadShared(JSON.stringify(view));
@@ -1385,8 +1388,10 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const was = this.frozen;
+    const reduced = this.visibility.reducedMotion;
     this.visibility = { ...this.visibility, ...visibility };
     const now = this.options.host.now();
+    if (this.visibility.reducedMotion !== reduced) this.motionChanged();
     if (!was && this.frozen) {
       this.frozenAt = now;
       this.disarm();
@@ -1400,6 +1405,27 @@ export class SurfaceImpl implements Surface {
       this.arm();
     }
     return this.close(call);
+  }
+
+  /**
+   * The trusted motion policy changed (the reducedMotion ruling): the guest is told at
+   * once. Its frame callbacks pause (or go on, without replaying what was missed), and a
+   * program that reads useReducedMotion() draws its static pose in the frame this
+   * returns. Shared state is untouched: it is a render, not an event (nothing leaves).
+   */
+  private motionChanged(): void {
+    if (this.finalInvalid || this.abandoned) return;
+    const call = this.cur!;
+    call.guest = true;
+    let json = "";
+    try {
+      json = this.guest().setMotion(this.visibility.reducedMotion);
+    } catch (e) {
+      this.fail(e, "render");
+      if (this.frame) this.notShown();
+    }
+    json = this.settle("render", json);
+    if (json) this.show(json, "render", this.statusValue === "preview");
   }
 
   // ---- the rest -------------------------------------------------------------------------------

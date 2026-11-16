@@ -221,7 +221,8 @@ done. For a plain question, answer in plain text: no block.
 ## What you can use
 
 - React: \`export default function Name() { ... }\`, no \`import\`. Globals: \`useState\`,
-  \`useReducer\`, \`useMemo\`, \`useCallback\`, \`useRef\`, \`useEffect\`, \`useSharedState\`. Helper
+  \`useReducer\`, \`useMemo\`, \`useCallback\`, \`useRef\`, \`useEffect\`, \`useSharedState\`,
+  \`useReducedMotion()\` (true: draw the final / still pose; frame callbacks are paused then). Helper
   components and constants above the default export are fine. Plain JavaScript and JSX.
 - **\`const [todos, setTodos] = useSharedState("todos", initial)\`**: like \`useState\`, but
   ${sharedStateNote}.

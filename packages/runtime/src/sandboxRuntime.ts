@@ -431,6 +431,14 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var s = slot("effect", function () { return { deps: null, cleanup: null, fn: null, ran: false }; });
     if (!s.ran || depsChanged(s.deps, deps)) { s.fn = fn; s.deps = deps || null; pendingEffects.push(s); }
   }
+  // useReducedMotion(): the host's motion policy, true when motion is to be reduced. Not
+  // state of the component: the same value on every render until the host changes it
+  // (__motion renders again). A program draws its final / static pose when it is true
+  // instead of waiting for a frame callback that will not come.
+  function useReducedMotion() {
+    if (!cur) throw new ErrorC("Hooks can only be called inside a component");
+    return motionReduced;
+  }
   function runCleanup(s) {
     var c = s.cleanup; s.cleanup = null;
     if (typeof c === "function") {
@@ -598,6 +606,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var loading = 0;          // the module body is running (timers started now belong to this load): 1 whole program or a finished statement, 2 the unfinished tail
   var runningTimer = 0;     // id of the callback being run; still set if the tick was interrupted
   var droppedTimers = 0;
+  // The host's motion policy (__motion): true = reduce. requestAnimationFrame is THE
+  // animation queue of a program: every frame callback is decorative animation that may
+  // be paused. While motion is reduced, frame callbacks stay in the table and are not
+  // run; nothing is counted for them and nothing is replayed later: when motion comes
+  // back each waiting callback runs once, on the clock as it is then. setTimeout and
+  // setInterval are not touched (their purpose cannot be guessed).
+  var motionReduced = false;
   function addTimer(fn, delay, every, raf) {
     if (typeof fn !== "function") return 0;
     var ms = NumberC(delay);
@@ -623,7 +638,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function schedule() {
     var next = null, raf = false;
     mapForEach(timers, function (t) {
-      if (t.raf) raf = true;
+      if (t.raf) { if (!motionReduced) raf = true; }
       else if (next === null || t.at < next) next = t.at;
     });
     return { r: raf, n: next, c: mapSize(timers) };
@@ -636,7 +651,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (runningTimer) { mapDelete(timers, runningTimer); runningTimer = 0; }
     cur = null; dirty = false;
     var due = [];
-    mapForEach(timers, function (t, id) { if (t.raf || t.at <= nowMs) due.push(id); });
+    mapForEach(timers, function (t, id) { if (t.raf ? !motionReduced : t.at <= nowMs) due.push(id); });
     if (due.length) agentRan();
     for (var i = 0; i < due.length; i++) {
       var id = due[i], t = mapGet(timers, id);
@@ -825,6 +840,16 @@ export const SANDBOX_RUNTIME: string = String.raw`
     frame.root = out;
     return frame;
   }
+  // The host's motion policy changed. Returns the new tree (the program reads it with
+  // useReducedMotion), or "" when it is the same policy or nothing is loaded.
+  entry("__motion", function (reduce) {
+    var next = reduce === 1;
+    if (next === motionReduced) return "";
+    motionReduced = next;
+    agentRan();
+    cur = null; dirty = false;
+    return root ? jsonStringify(renderTree(false)) : "";
+  });
   entry("__render", function (full) { return jsonStringify(renderTree(full === 1)); });
   // on: 1 = the host keeps the nodes it was sent with "d": id and takes { r: id } for them.
   entry("__delta", function (on) { delta = on === 1; newRefEpoch(); });
@@ -890,7 +915,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function logger(level) { return function () { hostLog(level, fmt(arguments)); }; }
   G.console = { log: logger("log"), info: logger("log"), warn: logger("warn"), error: logger("error"), debug: logger("log") };
 
-  var hooks = { useState: useState, useSharedState: useSharedState, useReducer: useReducer, useMemo: useMemo, useCallback: useCallback, useRef: useRef, useEffect: useEffect };
+  var hooks = { useState: useState, useSharedState: useSharedState, useReducer: useReducer, useMemo: useMemo, useCallback: useCallback, useRef: useRef, useEffect: useEffect, useReducedMotion: useReducedMotion };
   G.h = h;
   G.__c = cell;
   G.__f = tagFunction;

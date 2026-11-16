@@ -4,7 +4,8 @@ import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
 import { COUNTER_SOURCE, POLL_SOURCE } from "../../../test-fixtures/genuiExamples";
 import { PROTOTYPE_CATALOG } from "../../../test-fixtures/prototypeCatalog";
-import { SproutSurface, createSourceStream } from "../src/index";
+import { flushSync } from "react-dom";
+import { REDUCED_MOTION_CSS, SproutSurface, createSourceStream } from "../src/index";
 import type { RendererMap } from "../src/index";
 import { TEST_CATALOG, TEST_COMPONENTS, fakeEnvironment, frame, mount, recorder, recordingEngine, text, tree } from "./helpers";
 
@@ -197,6 +198,75 @@ describe("a stream handle", () => {
     expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
     m.unmount();
     expect(env.pending()).toBe(0);
+  });
+});
+
+describe("reduced motion", () => {
+  const MOVING = `export default function A() {
+  const reduce = useReducedMotion();
+  return <div className="spin" style={{ animation: "spin 1s linear infinite", transition: "opacity 1s" }}>
+    <style>{"@keyframes spin { to { transform: rotate(360deg) } } .spin { animation: spin 1s infinite !important }"}</style>
+    <svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="2"><animate attributeName="r" values="2;4;2" dur="1s" repeatCount="indefinite" /></circle></svg>
+    <p>{reduce ? "still" : "moving"}</p>
+  </div>;
+}
+`;
+  const preference = (initial: boolean) => {
+    let reduce = initial;
+    const listeners = new Set<() => void>();
+    const environment = { ...fakeEnvironment().environment, prefersReducedMotion: () => reduce, onReducedMotionChange: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)) };
+    return { environment, listeners, set: (next: boolean) => ((reduce = next), flushSync(() => [...listeners].forEach((listener) => listener()))) };
+  };
+
+  it("the host's rule is in a layer declared before the guest's; a guest style is always inside the guest layer", () => {
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={MOVING} reducedMotion={false} />);
+    const host = frame(m.container).querySelector("[data-sprout-host-style]")!;
+    expect(host.textContent).toBe(REDUCED_MOTION_CSS);
+    expect(REDUCED_MOTION_CSS.startsWith("@layer sprout-host, sprout-guest;")).toBe(true);
+    expect(REDUCED_MOTION_CSS).toContain("animation: none !important; transition: none !important");
+    // The host's style precedes the guest's in the document, and is not inside the guest's tree.
+    const guest = tree(m.container).querySelector("style")!;
+    expect(tree(m.container).contains(host)).toBe(false);
+    expect(host.compareDocumentPosition(guest) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(guest.textContent!.startsWith("@layer sprout-guest {")).toBe(true);
+    expect(guest.textContent).toContain("!important");
+    // No reduction: nothing is switched off, the animation element is drawn.
+    expect(tree(m.container).hasAttribute("data-sprout-reduced-motion")).toBe(false);
+    expect(tree(m.container).querySelector("animate")).not.toBe(null);
+    expect(text(m.container)).toContain("moving");
+    m.unmount();
+  });
+
+  it("the platform's preference is followed, also when it changes: the hook, the attribute the host's rule keys on, and SMIL", () => {
+    const system = preference(true);
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={MOVING} environment={system.environment} onResult={seen.onResult} />);
+    expect(tree(m.container).hasAttribute("data-sprout-reduced-motion")).toBe(true);
+    expect(text(m.container)).toContain("still");
+    expect(tree(m.container).querySelector("animate")).toBe(null);
+    expect(tree(m.container).querySelector("circle")!.getAttribute("r")).toBe("2");
+    expect(seen.kinds()).toEqual(["source", "motion"]);
+    // The person switches the preference off while the block is on screen.
+    system.set(false);
+    expect(tree(m.container).hasAttribute("data-sprout-reduced-motion")).toBe(false);
+    expect(text(m.container)).toContain("moving");
+    expect(tree(m.container).querySelector("animate")).not.toBe(null);
+    system.set(true);
+    expect(text(m.container)).toContain("still");
+    expect(tree(m.container).querySelector("animate")).toBe(null);
+    m.unmount();
+    expect(system.listeners.size).toBe(0);
+  });
+
+  it("the host's own setting wins over the platform's", () => {
+    const system = preference(true);
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={MOVING} environment={system.environment} reducedMotion={false} />);
+    expect(tree(m.container).hasAttribute("data-sprout-reduced-motion")).toBe(false);
+    expect(text(m.container)).toContain("moving");
+    m.render(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={MOVING} environment={system.environment} reducedMotion />);
+    expect(tree(m.container).hasAttribute("data-sprout-reduced-motion")).toBe(true);
+    expect(text(m.container)).toContain("still");
+    m.unmount();
   });
 });
 

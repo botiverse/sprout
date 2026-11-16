@@ -313,6 +313,15 @@ export interface SurfaceOptions {
 export interface Visibility {
   visible: boolean;
   foreground: boolean;
+  /**
+   * The host's trusted motion policy (it reads the platform's preference, or its own
+   * setting): true = reduce. The guest's requestAnimationFrame queue is then paused
+   * (callbacks are not run and nothing is replayed when it ends; setTimeout /
+   * setInterval go on) and useReducedMotion() is true, so a program can draw a static
+   * pose. A change renders at once. What CSS and SVG animation do is the renderer's.
+   * This covers the MANAGED animation paths only: a program can still change what it
+   * draws from a timer.
+   */
   reducedMotion: boolean;
 }
 

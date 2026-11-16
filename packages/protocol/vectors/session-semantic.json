@@ -2041,6 +2041,82 @@
    ]
   },
   {
+   "name": "reduced motion: frame callbacks pause without a backlog, timers go on, the hook's value is drawn at once",
+   "ruling": "reducedMotion (supplement to section 17)",
+   "description": "A program animates with requestAnimationFrame (one callback per frame, counting f) and counts t with a 100 ms interval. One tick at 16 ms runs the first frame callback. The host's trusted policy becomes reduce (the visibility step): the surface renders at once and useReducedMotion() is true (still). 300 ms pass in three ticks: the interval ran three times, no frame callback ran. The policy goes back: drawn at once (moving), f is still 1; the next tick runs the waiting callback ONCE: f is 2, not 2 plus the frames that were skipped.",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const reduce = useReducedMotion();\n  const [frames, setFrames] = useState(0);\n  const [ticks, setTicks] = useState(0);\n  useEffect(() => {\n    let id = requestAnimationFrame(function step() { setFrames((v) => v + 1); id = requestAnimationFrame(step); });\n    const timer = setInterval(() => setTicks((v) => v + 1), 100);\n    return () => { cancelAnimationFrame(id); clearInterval(timer); };\n  }, []);\n  return <Text>{reduce ? \"still\" : \"moving\"} f {frames} t {ticks}</Text>;\n}\n",
+     "expect": {
+      "codes": [],
+      "text": "moving f 0 t 0"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 16,
+     "expect": {
+      "changed": true,
+      "text": "moving f 1 t 0"
+     }
+    },
+    {
+     "do": "visibility",
+     "visibility": {
+      "reducedMotion": true
+     },
+     "expect": {
+      "changed": true,
+      "codes": [],
+      "effects": [],
+      "text": "still f 1 t 0"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 100,
+     "expect": {
+      "text": "still f 1 t 1"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 100,
+     "expect": {
+      "text": "still f 1 t 2"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 100,
+     "expect": {
+      "text": "still f 1 t 3"
+     }
+    },
+    {
+     "do": "visibility",
+     "visibility": {
+      "reducedMotion": false
+     },
+     "expect": {
+      "changed": true,
+      "text": "moving f 1 t 3"
+     }
+    },
+    {
+     "do": "tick",
+     "advance": 16,
+     "expect": {
+      "changed": true,
+      "text": "moving f 2 t 3"
+     }
+    }
+   ]
+  },
+  {
    "name": "the finished program is the same whether it came in 16, 64 or 256 character chunks, at once, or with a click in the preview",
    "ruling": "1 (finishSource)",
    "description": "A ref is assigned in the component body: one character earlier that line is `seen.current = seen` (a prefix can leave state a complete program never makes). Ruling 1: an instance that ran a tolerant prefix or statement loads must not be kept; finish runs the strict program in a new guest; a click in the preview is no exemption, and preview-local state may reset. So after finish every run shows exactly what the one-shot shows (seen 1 n 10), also the run where + was clicked in the preview (n was 11 there). The one-shot has epoch 1; every streamed run finished in a new instance (epoch 2).",

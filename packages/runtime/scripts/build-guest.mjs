@@ -34,7 +34,7 @@ async function guestSource() {
 export const ABI_VERSION = 2;
 /** Bindings the script refuses to start without, and entry points a host may leave uncalled. */
 export const REQUIRED_BINDINGS = ["__enter", "__log", "__now"];
-const OPTIONAL_ENTRIES = ["__cellStats", "__delta"];
+const OPTIONAL_ENTRIES = ["__cellStats", "__delta", "__motion"];
 
 /** What each entry point is for, takes and returns. The NAMES and PARAMETERS come from the
  *  script; an entry without a line here, or a line without an entry, fails the build. */
@@ -49,6 +49,7 @@ const ENTRY_NOTES = {
   __tick: ["when a timer or a frame callback is due (the host owns the clock)", "nowMs: the host's clock, the same __now answers with", "JSON { t: frame or null, r: a frame callback is pending, n: next timer deadline in ms or null, c: pending callbacks }"],
   __schedule: ["to learn what to arm without running anything", "none", "JSON { r, n, c } as in __tick"],
   __sharedDefaults: ["after a render of a finished program, to propose a create-if-absent initial state", "none", "JSON object: for each useSharedState key the last render read, the initial value the code gives it"],
+  __motion: ["when the host's motion policy is known to differ from the default (no reduction), and whenever it changes", "reduce: 1 = reduce motion (frame callbacks are paused, useReducedMotion() is true), 0 = no reduction", "JSON text of a frame when the policy changed and a program is loaded, else \"\""],
   __delta: ["to switch tree references on or off (optional feature)", "on: 1 | 0", "nothing"],
   __cellStats: ["diagnostics of the cells / references caches (optional)", "none", "JSON { hits, misses, refs, cellEpoch, refEpoch }"],
 };
@@ -193,7 +194,9 @@ action arrived in.
    \`__dispatch(id, argsJson)\` for a user event of the COMMITTED frame (the host checks
    epoch, frame revision, node and handler first); \`__tick(nowMs)\` when \`__schedule()\`
    or the last \`__tick\` said something is due and the surface is visible;
-   \`__sharedLoad(json)\` for a newer confirmed state ("applyState"); a further load.
+   \`__sharedLoad(json)\` for a newer confirmed state ("applyState"); \`__motion(reduce)\`
+   when the trusted motion policy changes (a host that never calls it runs without
+   reduction; a new context starts without reduction and is told again); a further load.
    A non-empty result is the next frame.
 6. After a finished program's render: \`__sharedDefaults()\` once, to propose the initial state.
 7. Dispose: there is no entry point. The host stops calling and frees the context (and
@@ -214,6 +217,12 @@ refuse) is the host's; the guest shows its own copy until \`__sharedLoad\` repla
 | Name | In this script |
 |---|---|
 ${Object.entries(abi.capabilities).map(([name, state]) => `| \`${name}\` | ${state} |`).join("\n")}
+
+Motion: \`requestAnimationFrame\` is the program's animation queue. Under \`__motion(1)\`
+frame callbacks are kept and not run, \`__schedule\` / \`__tick\` report no pending frame
+for them, and nothing is replayed when motion returns (each waiting callback then runs
+once). \`setTimeout\` / \`setInterval\` are not affected. \`useReducedMotion()\` returns the
+policy. What CSS and SVG do under reduction is the host renderer's.
 
 \`require\` is not a global: the host passes a function to the loaded program's wrapper,
 and this script's own rejects every module (\`import\` is not supported yet).

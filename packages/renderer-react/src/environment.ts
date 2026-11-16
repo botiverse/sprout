@@ -16,7 +16,14 @@ export interface SproutEnvironment {
   isForeground?(): boolean;
   /** Call `listener` when isForeground() may have changed; returns how to stop. */
   onForegroundChange?(listener: () => void): () => void;
+  /** The platform's motion preference: true = the person asked for reduced motion.
+   *  Absent: no reduction. A host's own setting overrides it (SproutSurface reducedMotion). */
+  prefersReducedMotion?(): boolean;
+  /** Call `listener` when prefersReducedMotion() may have changed; returns how to stop. */
+  onReducedMotionChange?(listener: () => void): () => void;
 }
+
+const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 
 /** The browser's own: performance.now, requestAnimationFrame, setTimeout,
  *  IntersectionObserver and document.visibilityState. Read when called, not when made. */
@@ -38,6 +45,13 @@ export function browserEnvironment(): SproutEnvironment {
       if (typeof document === "undefined") return () => {};
       document.addEventListener("visibilitychange", listener);
       return () => document.removeEventListener("visibilitychange", listener);
+    },
+    prefersReducedMotion: () => typeof matchMedia === "function" && matchMedia(REDUCED_MOTION).matches,
+    onReducedMotionChange(listener) {
+      if (typeof matchMedia !== "function") return () => {};
+      const query = matchMedia(REDUCED_MOTION);
+      query.addEventListener?.("change", listener);
+      return () => query.removeEventListener?.("change", listener);
     },
   };
 }

@@ -559,6 +559,65 @@ WebP sizes, animated files, the page URL never a base, class selectors); rendere
 +1 (the policy and the published classes through `SproutSurface`). Suites: validator
 267, session 307, renderer 56, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
 
+## 9. reducedMotion (the ruling's minimal design)
+
+**RESOLVED for the managed paths, in Node / jsdom only.** The ruling asks for browser
+evidence (the switch changing live, rAF / CSS / SMIL paused, the static path usable,
+hide and return): NOT produced here (no browser was started). The CSS-layer argument
+below is from the cascade specification and was not observed in a browser.
+
+- **Guest** (the asset changed again): `requestAnimationFrame` is THE pausable animation
+  queue. `__motion(reduce)` (new entry, optional: a host that never calls it runs without
+  reduction; **`abiVersion` stays 2**, the addition breaks no host) sets the policy. While
+  reduced, frame callbacks stay in the table and are not run; `__schedule` / `__tick`
+  report no pending frame for them, so the host arms nothing; nothing is counted and
+  nothing is replayed: when motion returns each waiting callback runs once. Hidden /
+  background was already "no tick at all". `setTimeout` / `setInterval` are untouched.
+  **`useReducedMotion()`** (global and on `React`) returns the policy; `__motion` returns
+  a frame when the policy changed, so the static pose is drawn in the same call. In the
+  ABI's hook list and capability table (`implemented`).
+  **Asset now: 42,811 bytes, sha256
+  `2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b`, version
+  `0.0.0+2cad9da79d23`, abiVersion 2** (item 1's was 41,320 / `695fde69...`).
+- **Session**: `Visibility.reducedMotion` is the host's trusted policy
+  (`setVisibility({ reducedMotion })`); a change tells the guest and commits its frame
+  as a render (no effect leaves, shared state is not touched); every NEW guest instance
+  (a new revision, the candidate of a finish) is told before its first render.
+  `capabilities().reducedMotion` is true.
+- **Renderer**: `SproutSurface` `reducedMotion?: boolean` (the host's setting) else the
+  platform's (`environment.prefersReducedMotion` / `onReducedMotionChange`; the browser
+  environment reads `matchMedia("(prefers-reduced-motion: reduce)")` and follows it).
+  Under reduction: `data-sprout-reduced-motion` on the tree root; the host rule
+  `animation: none !important; transition: none !important; scroll-behavior: auto
+  !important` for everything inside, in the cascade layer `sprout-host`, which is
+  declared BEFORE `sprout-guest`; every guest `<style>` text is always wrapped in
+  `@layer sprout-guest { ... }` (a layer the guest declares is a sub-layer of it). For
+  `!important` an earlier layer beats a later one and a layered rule an unlayered one,
+  and guest inline styles are normal declarations: no guest class, selector or
+  `!important` can switch the host's rule off. SVG SMIL elements (`animate`,
+  `animateMotion`, `animateTransform`, `animateColor`, `set`) are not drawn at all under
+  reduction: the drawing shows its base values. Ordinary state updates still draw.
+- Agent guide: one sentence on `useReducedMotion()`.
+
+What this does NOT cover (and the manifest should say so): a program that changes its
+picture from `setInterval`; catalog components' own animations (raft-ui's are its own
+matter; nothing was added there); `<video autoplay>`, animated images, the Web
+Animations API (not reachable from a guest); a host stylesheet that puts its own
+`!important` animation in a layer declared before `sprout-host`.
+
+Chosen: the session does not pass the policy at `createSurface`; a host sets it with
+`setVisibility` (the renderer does, in the same commit as the mount). The unlayered
+styles of the host page inside the block lose to the host's motion rule too (intended:
+the override is "above" everything in the block).
+
+Tests: session `sessionMotion` 3 (pause, no replay, interval goes on, an event still
+saves, the hook's value in the same call; reduced before the source and across the
+finish's new instance; hidden vs reduced); vector `session-semantic.json` +1 (31
+scenarios); renderer `surface` +3 (the layers and the wrapped guest style; the
+platform's preference followed live: hook, attribute, SMIL; the host's setting wins);
+runtime `guestAsset` updated (the entry, the hook, the capability). Suites: runtime 97,
+session 311, renderer 59, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

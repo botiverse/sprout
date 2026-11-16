@@ -37,7 +37,7 @@ import { SurfaceContext } from "./context";
 import type { SproutSurfaceContext } from "./context";
 import { defaultEnvironment } from "./environment";
 import type { SproutEnvironment } from "./environment";
-import { renderTree } from "./renderTree";
+import { REDUCED_MOTION_CSS, renderTree } from "./renderTree";
 import type { Dispatch, NoticeInfo, RenderContext, RendererMap } from "./renderTree";
 import { createTickScheduler } from "./scheduler";
 import type { TickScheduler } from "./scheduler";
@@ -104,7 +104,7 @@ export interface SproutHostAdapters {
   publicClasses?: Readonly<Record<string, string>>;
 }
 
-export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "dispatch" | "tick" | "state" | "result" | "deferred";
+export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "motion" | "dispatch" | "tick" | "state" | "result" | "deferred";
 
 export interface SproutTiming {
   kind: SproutCallKind;
@@ -138,6 +138,16 @@ export interface SproutSurfaceProps {
   /** "immediate" (default): a chunk's frame is committed inside the push. "coalescePerFrame":
    *  at most one compile + render per animation frame while streaming. */
   scheduling?: "immediate" | "coalescePerFrame";
+  /**
+   * The host's trusted motion policy: true = reduce, false = do not. Absent: the
+   * platform's preference (`environment.prefersReducedMotion`, the browser's
+   * prefers-reduced-motion), followed when it changes. Under reduction the guest's
+   * requestAnimationFrame callbacks pause, `useReducedMotion()` is true, CSS animations
+   * and transitions inside the block are off (a host rule above every guest style) and
+   * SVG SMIL elements are not drawn. Catalog components adapt by their own means.
+   * Managed animation paths only: a program can still change its picture from a timer.
+   */
+  reducedMotion?: boolean;
   /** Clock, frames, timers, visibility. Default: the browser's. */
   environment?: SproutEnvironment;
   /** Every diagnostic of every call (also the renderer's own: a refused event, a blocked link, a render error). */
@@ -491,6 +501,34 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
   }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
 
+  // ---- motion: the host's policy, or the platform's preference -------------------------------
+  const [systemReduced, setSystemReduced] = useState(() => environment.prefersReducedMotion?.() ?? false);
+  useLayoutEffect(() => {
+    const read = () => setSystemReduced(environment.prefersReducedMotion?.() ?? false);
+    read();
+    return environment.onReducedMotionChange?.(read);
+  }, [environment]);
+  const reducedMotion = props.reducedMotion ?? systemReduced;
+  const motionOf = useRef<{ surface: Surface | null; reduced: boolean }>({ surface: null, reduced: false });
+  // The guest is told in the same commit: its frame (a static pose) and the host's
+  // CSS rule arrive together. Runs again for a new surface.
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    // A new surface starts without reduction: it is told only what differs.
+    if (motionOf.current.surface !== surface) motionOf.current = { surface, reduced: false };
+    if (motionOf.current.reduced === reducedMotion) return;
+    motionOf.current.reduced = reducedMotion;
+    inLifecycle.current++;
+    try {
+      call("motion", surface, (s) => s.setVisibility({ reducedMotion }));
+      schedulerRef.current?.arm();
+    } finally {
+      inLifecycle.current--;
+    }
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effects above).
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
+
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
     const surface = surfaceRef.current;
@@ -562,8 +600,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     report([{ code: "UNSUPPORTED_CAPABILITY", phase: "render", message: `${info.fallback} (this renderer has no implementation for it)`, nodeId: info.nodeId, origin: "host" }], "renderer");
   }, [report]);
   const context = useMemo<RenderContext>(
-    () => ({ components, catalog, profile, dispatch, onUndrawable, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
-    [components, catalog, profile, dispatch, onUndrawable, renderNotice],
+    () => ({ components, catalog, profile, dispatch, onUndrawable, reducedMotion, cache: new WeakMap(), ...(renderNotice ? { renderNotice } : {}) }),
+    [components, catalog, profile, dispatch, onUndrawable, renderNotice, reducedMotion],
   );
   const surfaceContext = useMemo<SproutSurfaceContext>(() => ({ surfaceId, profile, idPrefix, openLink: (url) => openLink(url, "link") }), [surfaceId, profile, idPrefix, openLink]);
 
@@ -622,11 +660,15 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-paused": paused ? "" : undefined,
       }}
     >
+      {/* The layer order and the host's motion rule: in the document before any guest style of this block. */}
+      <style data-sprout-host-style="">{REDUCED_MOTION_CSS}</style>
       <div
         ref={rootRef}
         className={`${idPrefix}scope`}
         data-sprout-tree=""
         data-sprout-streaming={streaming ? "" : undefined}
+        // The host's motion rule keys on this (REDUCED_MOTION_CSS): above every guest style.
+        data-sprout-reduced-motion={reducedMotion ? "" : undefined}
         // A picture only (a failed finish, a rejected frame, a replaced source): `inert`
         // takes it out of focus, clicks and the accessibility tree; dispatch refuses as
         // well. A text field keeps what was typed (the DOM node stays).

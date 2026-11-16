@@ -6,7 +6,15 @@ import { eventTextLimit } from "./eventArgs";
 import { LIMITS, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS, portableDefaults, portablePrimitives } from "@genui/protocol";
 import type { Catalog, ComponentSpec, OpenPolicy, Profile } from "@genui/protocol";
 
-export class CatalogError extends Error {}
+/** `code` "UNSUPPORTED_CAPABILITY": what was asked for is known not to exist here (a primitives version). */
+export class CatalogError extends Error {
+  readonly code: "INVALID_CATALOG" | "UNSUPPORTED_CAPABILITY";
+  constructor(message: string, code: "INVALID_CATALOG" | "UNSUPPORTED_CAPABILITY" = "INVALID_CATALOG") {
+    super(message);
+    this.name = "CatalogError";
+    this.code = code;
+  }
+}
 
 /**
  * One catalog out of several, under a new identity. A name two of them register is an
@@ -73,7 +81,7 @@ export function capabilityManifest(catalog: Catalog, profile: Profile, hostDefau
   const portable = profile === "portable/1";
   const primitives = portable ? portablePrimitives(primitivesVersion) : null;
   const defaults = portable ? portableDefaults(primitivesVersion) : null;
-  if (portable && (primitives === null || defaults === null)) throw new CatalogError(`the primitives version "${primitivesVersion.slice(0, 60)}" is not known here (known: ${PRIMITIVES_VERSIONS.join(", ")})`);
+  if (portable && (primitives === null || defaults === null)) throw new CatalogError(`the primitives version "${primitivesVersion.slice(0, 60)}" is not known here (known: ${PRIMITIVES_VERSIONS.join(", ")})`, "UNSUPPORTED_CAPABILITY");
   return {
     protocol: PROTOCOL,
     catalogId: catalog.id ?? null,

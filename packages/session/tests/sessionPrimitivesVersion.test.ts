@@ -60,6 +60,17 @@ describe("primitivesVersion", () => {
     two.dispose();
   });
 
+  it("other refused configurations keep their own code", () => {
+    let error: unknown;
+    try {
+      surfaceOf(prepared, { surfaceGeneration: -1 });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(ConfigurationError);
+    expect((error as ConfigurationError).code).toBe("INVALID_CONFIGURATION");
+  });
+
   it("a version this session does not know: ConfigurationError at createSurface, naming it and the known ones", () => {
     expect(PRIMITIVES_VERSIONS).toEqual(["portable-primitives/1", "portable-primitives/2"]);
     for (const version of ["portable-primitives/3", "portable/2", "", 2]) {
@@ -71,6 +82,8 @@ describe("primitivesVersion", () => {
       }
       expect(error, String(version)).toBeInstanceOf(ConfigurationError);
       expect((error as Error).message).toContain("portable-primitives/1, portable-primitives/2");
+      // Said as what it is: a capability this session does not have, not a malformed value.
+      expect((error as ConfigurationError).code).toBe("UNSUPPORTED_CAPABILITY");
     }
   });
 });

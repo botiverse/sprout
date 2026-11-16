@@ -68,7 +68,19 @@ export class BudgetError extends Error {}
  *  createSurface(), where the host's own code is: a value is never brought into range
  *  silently, so a host cannot believe a policy is in force that is not. It is not a
  *  diagnostic of a frame: a guest cannot cause it. */
-export class ConfigurationError extends Error {}
+/**
+ * The host's configuration is refused; nothing was created. `code` says which kind:
+ * "UNSUPPORTED_CAPABILITY" when the host asked for something this session knows it does
+ * not have (a primitives version), "INVALID_CONFIGURATION" for a value that is not one.
+ */
+export class ConfigurationError extends Error {
+  readonly code: "INVALID_CONFIGURATION" | "UNSUPPORTED_CAPABILITY";
+  constructor(message: string, code: "INVALID_CONFIGURATION" | "UNSUPPORTED_CAPABILITY" = "INVALID_CONFIGURATION") {
+    super(message);
+    this.name = "ConfigurationError";
+    this.code = code;
+  }
+}
 
 /** A limit's value as the host gave it: finite, an integer where asked, within its range. */
 export function checkLimit(name: string, value: unknown, min: number, max: number, integer = true): void {
@@ -260,7 +272,7 @@ export class SurfaceImpl implements Surface {
     if (options.surfaceGeneration !== undefined) checkLimit("surfaceGeneration", options.surfaceGeneration, 0, max);
     // A primitives version nobody here knows is not drawn as another one.
     if (options.primitivesVersion !== undefined && !isPrimitivesVersion(options.primitivesVersion)) {
-      throw new ConfigurationError(`primitivesVersion "${String(options.primitivesVersion).slice(0, 60)}" is not known to this session (known: ${PRIMITIVES_VERSIONS.join(", ")})`);
+      throw new ConfigurationError(`primitivesVersion "${String(options.primitivesVersion).slice(0, 60)}" is not known to this session (known: ${PRIMITIVES_VERSIONS.join(", ")})`, "UNSUPPORTED_CAPABILITY");
     }
     // A capability that is asked for and does not exist is said so, not accepted and ignored.
     for (const name of Object.keys(options.capabilities ?? {})) {
@@ -1508,15 +1520,19 @@ export class SurfaceImpl implements Surface {
   }
 
   repeatedDiagnostics(): RepeatedDiagnostics {
-    const none: RepeatedDiagnostics = { entries: [], suppressed: 0 };
+    const none: RepeatedDiagnostics = { available: false, entries: [], suppressed: 0 };
     if (this.disposed) return none;
     let raw: unknown;
     try {
-      raw = JSON.parse(this.block.reports());
+      // An injected runtime may have no such method; a guest script without the extension answers null.
+      const text = typeof this.block.reports === "function" ? this.block.reports() : null;
+      if (text === null) return none;
+      raw = JSON.parse(text);
     } catch {
-      // A guest without the table (an injected runtime), or one that is gone.
+      // The guest is gone, or what it answered is not the table.
       return none;
     }
+    if (!raw || typeof raw !== "object" || !Array.isArray((raw as { e?: unknown }).e)) return none;
     const table = raw as { e?: unknown; s?: unknown } | null;
     const entries: RepeatedDiagnostics["entries"] = [];
     for (const item of Array.isArray(table?.e) ? (table.e as { l?: unknown; m?: unknown; n?: unknown }[]) : []) {
@@ -1524,7 +1540,7 @@ export class SurfaceImpl implements Surface {
       const kind = guestLogDiagnostic(item.l, item.m);
       if (kind) entries.push({ code: kind, phase: "timer", message: item.m.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS), count: item.n });
     }
-    return { entries, suppressed: typeof table?.s === "number" ? table.s : 0 };
+    return { available: true, entries, suppressed: typeof table?.s === "number" ? table.s : 0 };
   }
 
   status(): SurfaceStatus {

@@ -35,6 +35,15 @@ export const ABI_VERSION = 2;
 /** Bindings the script refuses to start without, and entry points a host may leave uncalled. */
 export const REQUIRED_BINDINGS = ["__enter", "__log", "__now"];
 const OPTIONAL_ENTRIES = ["__cellStats", "__delta", "__motion", "__reports"];
+/**
+ * Extensions of this ABI version: entry points added AFTER its first asset. A script of
+ * the same abiVersion may not have them (an older asset), so they are never part of what
+ * a host verifies: a host that wants one PROBES for it (is it a function on the global
+ * after evaluating?) and calls it only then; without it the host says the feature is not
+ * available, it does not refuse the script. Everything not listed here is the ABI's
+ * fixed set: removing or changing one of those is a new abiVersion.
+ */
+export const EXTENSION_ENTRIES = ["__reports"];
 
 /** What each entry point is for, takes and returns. The NAMES and PARAMETERS come from the
  *  script; an entry without a line here, or a line without an entry, fails the build. */
@@ -95,7 +104,7 @@ export function readAbi(source) {
   // An entry point: a non-enumerable, non-writable function the script defined under a __ name.
   const entryNames = own.filter((name) => name.startsWith("__") && typeof store[name] === "function" && Object.getOwnPropertyDescriptor(store, name).enumerable === false);
   for (const name of entryNames) if (!ENTRY_NOTES[name] || !params.has(name)) throw new Error(`entry point ${name} has no description in scripts/build-guest.mjs`);
-  for (const name of Object.keys(ENTRY_NOTES)) if (!entryNames.includes(name)) throw new Error(`scripts/build-guest.mjs describes ${name}, which the script does not define`);
+  for (const name of Object.keys(ENTRY_NOTES)) if (!entryNames.includes(name) && !EXTENSION_ENTRIES.includes(name)) throw new Error(`scripts/build-guest.mjs describes ${name}, which the script does not define`);
   const bindings = [...wanted].sort();
   for (const name of bindings) if (!BINDING_NOTES[name]) throw new Error(`the script reads the host binding ${name}, which scripts/build-guest.mjs does not describe`);
   for (const name of Object.keys(BINDING_NOTES)) if (!bindings.includes(name)) throw new Error(`scripts/build-guest.mjs describes the binding ${name}, which the script does not read`);
@@ -113,7 +122,7 @@ export function readAbi(source) {
   };
   return {
     abiVersion: ABI_VERSION,
-    entryPoints: entryNames.sort().map((name) => ({ name, params: params.get(name), required: !OPTIONAL_ENTRIES.includes(name) })),
+    entryPoints: entryNames.sort().map((name) => ({ name, params: params.get(name), required: !OPTIONAL_ENTRIES.includes(name), extension: EXTENSION_ENTRIES.includes(name) })),
     hostBindings: bindings,
     requiredBindings: [...REQUIRED_BINDINGS],
     hooks: own.filter((name) => /^use[A-Z]/.test(name) && capability(name) === "implemented").sort(),
@@ -157,19 +166,23 @@ callbacks, and the host calls \`__tick\` when one is due.
 Each is a non-writable function on the global. Arguments and results are strings and
 numbers only (JSON text for anything structured); a failure is a thrown Error whose
 message the host reports. An entry point runs only when the host has just armed it
-(\`__enter\`: one entry per host call, by name). "Required" means a host must find it on
-the global after evaluating the script and refuse the script otherwise; an optional one
-may be left uncalled.
+(\`__enter\`: one entry per host call, by name). "yes" and "optional" entries are the
+fixed set of this abiVersion: every script of it has them (a host may verify all of them
+and refuse a script without one); an "optional" one may be left uncalled. An "extension"
+was added after this abiVersion's first asset: an older script of the SAME abiVersion
+does not have it. A host never requires an extension: it probes (a function on the global
+after evaluating?) and calls it only then; without it the host reports that feature as
+not available and runs the script as before.
 
 | Entry | Required | Parameters | When the host calls it | Returns |
 |---|---|---|---|---|
-${abi.entryPoints.map((e) => `| \`${e.name}\` | ${e.required ? "yes" : "optional"} | ${e.params.length ? list(e.params) : "none"}: ${ENTRY_NOTES[e.name][1]} | ${ENTRY_NOTES[e.name][0]} | ${ENTRY_NOTES[e.name][2]} |`).join("\n")}
+${abi.entryPoints.map((e) => `| \`${e.name}\` | ${e.extension ? "extension (probe)" : e.required ? "yes" : "optional"} | ${e.params.length ? list(e.params) : "none"}: ${ENTRY_NOTES[e.name][1]} | ${ENTRY_NOTES[e.name][0]} | ${ENTRY_NOTES[e.name][2]} |`).join("\n")}
 
 ### What a host verifies before it makes a surface
 
 1. The file's sha256 is the manifest's (the digest says which file it is, not that it fits).
 2. \`abiVersion\` is the one the host implements.
-3. After evaluating: every required entry point is a function on the global; the
+3. After evaluating: every entry point of the fixed set (not the extensions) is a function on the global; the
    required bindings (${list(abi.requiredBindings)}) are no longer on the global (the script took
    them; evaluation throws when one is missing).
 4. An entry point the host did not arm throws "... is the host's to call".
@@ -239,7 +252,7 @@ export async function guestRuntime() {
   const info = `// GENERATED by scripts/build-guest.mjs from src/sandboxRuntime.ts. Do not edit: run
 // \`node scripts/build-guest.mjs\` after the guest runtime changed (a test compares).
 /** Which guest runtime this package evaluates: the identity of dist/guest-runtime.js. */
-export const GUEST_RUNTIME_INFO = ${JSON.stringify({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.map((e) => e.name), requiredBindings: manifest.abi.requiredBindings }, null, 2)} as const;
+export const GUEST_RUNTIME_INFO = ${JSON.stringify({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.filter((e) => !e.extension).map((e) => e.name), extensionEntryPoints: manifest.abi.entryPoints.filter((e) => e.extension).map((e) => e.name), requiredBindings: manifest.abi.requiredBindings }, null, 2)} as const;
 `;
   return { source, manifest, info, doc: abiDoc(manifest) };
 }

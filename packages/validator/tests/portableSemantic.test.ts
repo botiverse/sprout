@@ -115,5 +115,12 @@ describe("portable-semantic.v2.json: portable-primitives/2 (hand-derived)", () =
     expect((capabilityManifest(catalog as unknown as Catalog, "portable/1").primitives.span!.props.style as { properties: object }).properties).not.toHaveProperty("opacity");
     expect(capabilityManifest(catalog as unknown as Catalog, "web-open/1", null, "portable-primitives/2")).toMatchObject({ primitivesVersion: null, primitivesVersions: null, primitives: {} });
     expect(() => capabilityManifest(catalog as unknown as Catalog, "portable/1", null, "portable-primitives/3")).toThrow(CatalogError);
+    let refused: unknown;
+    try {
+      capabilityManifest(catalog as unknown as Catalog, "portable/1", null, "portable-primitives/3");
+    } catch (e) {
+      refused = e;
+    }
+    expect((refused as CatalogError).code).toBe("UNSUPPORTED_CAPABILITY");
   });
 });

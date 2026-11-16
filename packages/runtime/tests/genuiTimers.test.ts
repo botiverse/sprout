@@ -171,7 +171,7 @@ describe("TickBudget", () => {
 });
 
 interface Reports { e: { l: string; m: string; n: number }[]; s: number }
-const reportsOf = (b: { block: SandboxBlock }): Reports => JSON.parse(b.block.reports());
+const reportsOf = (b: { block: SandboxBlock }): Reports => JSON.parse(b.block.reports()!);
 
 describe("a callback that throws goes on being called; its reports are merged and bounded", () => {
   it("the next call can work: an interval that throws until its data is there recovers; what it did before the throw stays", () => {
@@ -273,6 +273,65 @@ describe("a callback that throws goes on being called; its reports are merged an
     expect(table.s).toBe(26);
     expect(logs).toHaveLength(14);
     b.block.dispose();
+  });
+
+  // The byte bound is counted in the guest and checked here with the HOST's encoder,
+  // which knows nothing of the guest's arithmetic. A surrogate without its other half is
+  // U+FFFD in UTF-8: three bytes, whichever half it is.
+  const filled = (unit: string, count: number) => `let k = 0;
+      export default function A() {
+        useEffect(() => { setInterval(() => { k++; throw new Error(String(k).padStart(2, "0") + " " + ${unit}.repeat(${count})); }, 10); }, []);
+        return <Text>x</Text>; }`;
+  const hostBytes = (table: Reports) => table.e.reduce((sum, r) => sum + new TextEncoder().encode(r.m).length, 0);
+  it.each([
+    // [what, the unit as guest source, units of it per message, bytes of one stored text, entries that fit 8192]
+    ["a lone LOW surrogate", `"\\uDC00"`, 400, 19 + 281 * 3, 9],
+    ["a lone HIGH surrogate", `"\\uD83D"`, 400, 19 + 281 * 3, 9],
+    ["a valid pair", `"\\uD83D\\uDE00"`, 400, 19 + 140 * 4, 14],
+    // low, high, low, high ...: the first low is alone, every high after it has the next low: 1 lone + 140 pairs.
+    ["a lone low and then pairs (a pair written the wrong way round, repeated)", `"\\uDE00\\uD83D"`, 400, 19 + 3 + 140 * 4, 14],
+    // 281 units: 141 times U+00E9 (2 bytes) and 140 lone lows between them (3 bytes each).
+    ["lone low surrogates between BMP characters", `"\\u00e9\\uDC00"`, 400, 19 + 141 * 2 + 140 * 3, 11],
+    ["ASCII", `"a"`, 400, 300, 27],
+  ] as const)("the 8192 bytes hold for %s (the host's TextEncoder counts)", (_what, unit, count, bytesEach, entries) => {
+    const b = mount(filled(unit, count));
+    for (let i = 0; i < 60; i++) b.tick(10);
+    const table = reportsOf(b);
+    for (const r of table.e) {
+      expect(r.m.length).toBeLessThanOrEqual(300);
+      expect(new TextEncoder().encode(r.m).length).toBe(bytesEach);
+    }
+    expect(hostBytes(table)).toBeLessThanOrEqual(8192);
+    expect(table.e).toHaveLength(entries);
+    expect(entries).toBe(Math.min(32, Math.floor(8192 / bytesEach)));
+    expect(table.s).toBe(60 - entries);
+    b.block.dispose();
+  });
+
+  it("the cut at 300 units: a pair across it goes whole (299 units); a lone surrogate at the cut stays; the bytes are what the host counts", () => {
+    // "timer callback: " is 16 units: after 283 more, the next unit is the 300th.
+    const one = (message: string): string => {
+      const b = mount(`export default function A() {
+        useEffect(() => { setTimeout(() => { throw new Error(${message}); }, 10); }, []);
+        return <Text>x</Text>; }`);
+      b.tick(10);
+      const text = reportsOf(b).e[0]!.m;
+      b.block.dispose();
+      return text;
+    };
+    const bytes = (text: string) => new TextEncoder().encode(text).length;
+    // A valid pair whose high half is unit 300: a cut between the halves would leave a lone high (U+FFFD, 3 bytes). The pair goes.
+    const split = one(`"x".repeat(283) + "\\uD83D\\uDE00tail"`);
+    expect([split.length, bytes(split)]).toEqual([299, 299]);
+    // A high surrogate at unit 300 that was alone already (an "a" follows): it stays, as U+FFFD: 299 + 3 bytes.
+    const loneHigh = one(`"x".repeat(283) + "\\uD83Da-tail"`);
+    expect([loneHigh.length, bytes(loneHigh)]).toEqual([300, 302]);
+    // A lone low at unit 300: the same.
+    const loneLow = one(`"x".repeat(283) + "\\uDE00a-tail"`);
+    expect([loneLow.length, bytes(loneLow)]).toEqual([300, 302]);
+    // A whole pair on units 299 and 300 is kept: 298 + 4 bytes.
+    const whole = one(`"x".repeat(282) + "\\uD83D\\uDE00tail"`);
+    expect([whole.length, bytes(whole), whole.endsWith("\u{1F600}")]).toEqual([300, 302, true]);
   });
 
   it("the timer cap is ONE report whatever number it carries: logged once, counted per tick", () => {

@@ -15,6 +15,12 @@ export type SessionDiagnostic = Diagnostic;
 export type SessionDiagnosticPhase = DiagnosticPhase;
 /** Surface.repeatedDiagnostics(). Not a field of a Diagnostic: the protocol's shape is as it was. */
 export interface RepeatedDiagnostics {
+  /** false: this surface's guest keeps no merged counts (a guest runtime script without
+   *  the `__reports` extension, an injected runtime, a disposed surface). `entries` is
+   *  then empty because nothing is known, NOT because nothing repeated: such a guest
+   *  reports every repeat as a diagnostic of its own. true: the table was read; empty
+   *  means nothing was reported. */
+  available: boolean;
   /** In the order they were first reported. `count`: how many times so far (1 = only the reported one). */
   entries: { code: SessionDiagnostic["code"]; phase: SessionDiagnosticPhase; message: string; count: number }[];
   suppressed: number;

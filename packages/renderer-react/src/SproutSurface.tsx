@@ -413,7 +413,10 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       committed.current = null;
       setView(EMPTY_VIEW);
     } catch (e) {
-      const problem: Diagnostic = { code: "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
+      // What the host asked for is known not to exist here (a primitives version): that is
+      // said as what it is, and nothing is drawn. Only what is not such a refusal is ENGINE_FAILED.
+      const unsupported = e instanceof Error && (e as { code?: unknown }).code === "UNSUPPORTED_CAPABILITY";
+      const problem: Diagnostic = { code: unsupported ? "UNSUPPORTED_CAPABILITY" : "ENGINE_FAILED", phase: "engine", message: firstLine(e), origin: "host" };
       viewRef.current = { ...EMPTY_VIEW, status: "final-invalid", inert: true, inertReason: "final-invalid", problems: [problem] };
       setView(viewRef.current);
       report([problem], "renderer");

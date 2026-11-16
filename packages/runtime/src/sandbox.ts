@@ -209,8 +209,10 @@ export interface SandboxBlock {
   cellStats(): string;
   /** The guest's reports that repeat (a timer callback that throws, the timer cap): each
    *  went to onLog the first time only; here is every one with its count, and how many
-   *  did not fit the guest's bounds. JSON of GuestReports. For the life of the instance. */
-  reports(): string;
+   *  did not fit the guest's bounds. JSON of GuestReports. For the life of the instance.
+   *  null: this guest script has no such table (`__reports` is an extension of ABI 2: an
+   *  older script of the same ABI logs every report and merges nothing). */
+  reports(): string | null;
   /** Put the block's saved shared state in (JSON text of an object); returns the new
    *  frame JSON, or "" when it changed nothing or no program is loaded yet. */
   loadShared(json: string): string;
@@ -431,6 +433,8 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
         handle.dispose();
       }
     };
+    // The fixed set of the ABI version. Extensions are not looked for here: a script of
+    // this ABI without one is a good script.
     for (const name of GUEST_RUNTIME_INFO.entryPoints) if (typeOf(name) !== "function") throw new GuestAbiError(`the guest runtime script has no entry point ${name} (host ABI ${GUEST_RUNTIME_INFO.abiVersion})`);
     // A required binding still on the global was not taken by the script: nothing uses
     // it (for __enter: nothing guards the entry points) and a program could call it.
@@ -446,7 +450,11 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
       probing = false;
     }
     if (!refused) throw new GuestAbiError("the guest runtime script does not guard its entry points with the required host binding __enter");
+    // Extensions: probed, never required.
+    for (const name of GUEST_RUNTIME_INFO.extensionEntryPoints) if (typeOf(name) === "function") extensions.add(name);
   };
+  /** The extension entry points THIS script has (probed once, after it was verified). */
+  const extensions = new Set<string>();
 
   try {
     try {
@@ -483,7 +491,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     render: (full = false) => call("__render", full ? 1 : 0),
     setReferences: (on) => void call("__delta", on ? 1 : 0),
     cellStats: () => call("__cellStats"),
-    reports: () => call("__reports"),
+    reports: () => (extensions.has("__reports") ? call("__reports") : null),
     loadShared: (json) => call("__sharedLoad", json),
     setMotion: (reduce) => call("__motion", reduce ? 1 : 0),
     dispatch: (id, argsJson) => call("__dispatch", id, argsJson),

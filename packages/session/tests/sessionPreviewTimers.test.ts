@@ -94,7 +94,7 @@ describe("timers of a preview", () => {
     const end = surface.finishSource({ revision: 1, length: POMODORO.length });
     expect(end).toMatchObject({ status: "ready", inert: false, diagnostics: [] });
     // The finished program runs in an instance of its own: the preview's counts are not its.
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [], suppressed: 0 });
     expect(allText(surface.current()!.tree)).toContain("25:00");
     advance(1000);
     const first = surface.tick();
@@ -106,7 +106,7 @@ describe("timers of a preview", () => {
     advance(5000);
     expect(surface.tick().diagnostics).toEqual([]);
     expect(allText(surface.current()!.tree)).toContain("24:58");
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [], suppressed: 0 });
     surface.dispose();
   });
 
@@ -125,7 +125,7 @@ describe("timers of a preview", () => {
     expect(surface.finishSource({ revision: 1, length: cut }).status).toBe("final-invalid");
     surface.setSource({ revision: 2, finished: true, source: POMODORO });
     expect(surface.status()).toBe("ready");
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [], suppressed: 0 });
     surface.dispose();
   });
 });
@@ -175,7 +175,7 @@ describe("a finished program whose timers throw", () => {
     const seen = ticksOf(surface, clock, 3000, 100);
     expect(seen).toMatchObject([{ code: "RUNTIME_ERROR", phase: "timer", message: "timer callback: 'missing' is not defined" }]);
     expect(allText(surface.current()!.tree)).toBe("n 3000");
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [{ code: "RUNTIME_ERROR", phase: "timer", message: "timer callback: 'missing' is not defined", count: 3000 }], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [{ code: "RUNTIME_ERROR", phase: "timer", message: "timer callback: 'missing' is not defined", count: 3000 }], suppressed: 0 });
     surface.dispose();
   });
 
@@ -225,7 +225,7 @@ describe("a finished program whose timers throw", () => {
     expect(preview.entries[0]!.count).toBeGreaterThan(100);
     // The finish is a new instance: said once more, counted from 1.
     expect(surface.finishSource({ revision: 1, length: leak.length }).status).toBe("ready");
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [], suppressed: 0 });
     expect(ticksOf(surface, clock, 500)).toMatchObject([{ code: "TIMERS_DROPPED", phase: "timer" }]);
     expect(ticksOf(surface, clock, 500)).toEqual([]);
     expect(surface.repeatedDiagnostics().entries).toMatchObject([{ code: "TIMERS_DROPPED" }]);
@@ -243,7 +243,7 @@ describe("a finished program whose timers throw", () => {
     // Revision 2, a program without timers: nothing is scheduled, nothing of revision 1 runs or is counted.
     expect(surface.setSource({ revision: 2, finished: true, source: `export default function A() {\n  return <Text>quiet</Text>;\n}\n` }).status).toBe("ready");
     expect(surface.schedule()).toMatchObject({ frame: false, nextAt: null });
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    expect(surface.repeatedDiagnostics()).toEqual({ available: true, entries: [], suppressed: 0 });
     expect(ticksOf(surface, clock, 50, 100)).toEqual([]);
     expect(allText(surface.current()!.tree)).toBe("quiet");
     expect(logs.filter((m) => m.includes("first"))).toHaveLength(1);
@@ -253,6 +253,7 @@ describe("a finished program whose timers throw", () => {
     expect(surface.repeatedDiagnostics().entries).toEqual([{ code: "RUNTIME_ERROR", phase: "timer", message: "timer callback: first", count: 7 }]);
     expect(allText(surface.current()!.tree)).toBe("first 7");
     surface.dispose();
-    expect(surface.repeatedDiagnostics()).toEqual({ entries: [], suppressed: 0 });
+    // Disposed: nothing is known any more (not "nothing repeated").
+    expect(surface.repeatedDiagnostics()).toEqual({ available: false, entries: [], suppressed: 0 });
   });
 });

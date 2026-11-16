@@ -267,7 +267,8 @@ describe("portable-primitives/2: a span's opacity is CSS opacity on the span ele
     const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={program(`<div><span style={{ opacity: 0.5 }}>x</span></div>`)} onDiagnostics={seen.onDiagnostics} primitivesVersion={"portable-primitives/3" as never} />);
     expect(frame(m.container).getAttribute("data-sprout-status")).toBe("final-invalid");
     expect(spansOf(m.container)).toHaveLength(0);
-    expect(seen.diagnostics).toMatchObject([{ code: "ENGINE_FAILED", message: expect.stringContaining("portable-primitives/3") }]);
+    expect(seen.diagnostics).toMatchObject([{ code: "UNSUPPORTED_CAPABILITY", message: expect.stringContaining("portable-primitives/3") }]);
+    expect(tree(m.container)?.textContent ?? "").not.toContain("x");
     m.unmount();
   });
 });

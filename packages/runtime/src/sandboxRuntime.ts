@@ -166,8 +166,17 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var bytes = 0;
     for (var at = 0; at < s.length; at++) {
       var c = charCode(s, at);
-      // A surrogate pair is one character of four bytes: three here, one for its other half.
-      bytes += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xdc00 && c <= 0xdfff ? 1 : 3;
+      if (c < 0x80) bytes += 1;
+      else if (c < 0x800) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && at + 1 < s.length && charCode(s, at + 1) >= 0xdc00 && charCode(s, at + 1) <= 0xdfff) {
+        // A high surrogate directly followed by a low one: one character, four bytes.
+        bytes += 4;
+        at++;
+      } else {
+        // The rest of the BMP, and a surrogate without its other half: an encoder writes
+        // U+FFFD for that, which is three bytes too.
+        bytes += 3;
+      }
     }
     return bytes;
   }
@@ -175,9 +184,11 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function reportOnce(level, message, key) {
     var text = StringC(message);
     if (text.length > REPORT_TEXT) {
-      // Not half a character at the cut.
-      var last = charCode(text, REPORT_TEXT - 1);
-      text = strSlice(text, 0, last >= 0xd800 && last <= 0xdbff ? REPORT_TEXT - 1 : REPORT_TEXT);
+      // The cut never makes half a character: when it falls inside a pair (a high
+      // surrogate at the last place, its low one just behind the cut) the pair goes as a
+      // whole. A surrogate that was alone already stays (it is three bytes either way).
+      var last = charCode(text, REPORT_TEXT - 1), behind = charCode(text, REPORT_TEXT);
+      text = strSlice(text, 0, last >= 0xd800 && last <= 0xdbff && behind >= 0xdc00 && behind <= 0xdfff ? REPORT_TEXT - 1 : REPORT_TEXT);
     }
     var id = key === undefined ? level + ":" + text : key;
     var known = mapGet(reports, id);

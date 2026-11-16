@@ -39,7 +39,7 @@ describe("dist/guest-runtime.js", () => {
   });
 
   it("the committed identity (GUEST_RUNTIME_INFO) is current; the build is deterministic", async () => {
-    expect(GUEST_RUNTIME_INFO).toEqual({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256: manifest.sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.map((e) => e.name), requiredBindings: manifest.abi.requiredBindings });
+    expect(GUEST_RUNTIME_INFO).toEqual({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256: manifest.sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.filter((e) => !e.extension).map((e) => e.name), extensionEntryPoints: manifest.abi.entryPoints.filter((e) => e.extension).map((e) => e.name), requiredBindings: manifest.abi.requiredBindings });
     const again = await guestRuntime();
     expect(again.manifest).toEqual(manifest);
     expect(again.info).toBe(readFileSync(at("src/guestRuntimeInfo.ts"), "utf8"));

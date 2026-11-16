@@ -5,10 +5,16 @@
  *   SPROUT_DATA_DIR          default ./data next to this package
  *   SPROUT_PUBLIC_HOST       one extra accepted Host/Origin (a tunnel's host name); default none
  *   SPROUT_STATIC_DIR        a directory to serve as the page (the built demo: demo/dist); default none
- *   SPROUT_PROVIDER          scripted | claude-cli | anthropic. Default: anthropic when
- *                            ANTHROPIC_API_KEY is set, else scripted.
- *   SPROUT_MODEL             default claude-opus-5-5 (claude-cli, anthropic)
- *   SPROUT_CLAUDE_BIN        default /home/ubuntu/.local/bin/claude (claude-cli)
+ *   SPROUT_PROVIDER          scripted | claude-cli | oar | anthropic. Default: anthropic when
+ *                            ANTHROPIC_API_KEY is set, else scripted. `oar`: one long-lived
+ *                            claude session per conversation, through @botiverse/oar
+ *                            (oarProvider.ts), on this machine's Claude Code login.
+ *   SPROUT_MODEL             default claude-opus-5-5 (claude-cli, oar, anthropic)
+ *   SPROUT_CLAUDE_BIN        default /home/ubuntu/.local/bin/claude (claude-cli). oar: the
+ *                            binary to use; unset, OAR finds it (OAR_CLAUDE_BIN, PATH,
+ *                            ~/.local/bin/claude)
+ *   SPROUT_OAR_IDLE_MS       default 600000 (oar): a conversation's session nobody used
+ *                            for this long is ended; its next turn resumes it
  *   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL   (anthropic) read here, given to the SDK, never printed
  *   SPROUT_MAX_TURNS_PER_HOUR default 30;  SPROUT_MAX_PROMPT_CHARS default 4000;
  *   SPROUT_TURN_DEADLINE_MS  default 120000
@@ -51,6 +57,7 @@ async function main(): Promise<void> {
   const which = env.SPROUT_PROVIDER || (env.ANTHROPIC_API_KEY ? "anthropic" : "scripted");
   let server: DemoServer | null = null;
   let provider: ModelProvider;
+  const dataDir = env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : join(here, "../data");
   const traceFile = env.SPROUT_TRACE_FILE ? resolve(env.SPROUT_TRACE_FILE) : null;
   const trace = traceFile ? (entry: Record<string, unknown>) => appendFileSync(traceFile, `${JSON.stringify({ t: Date.now(), ...entry })}\n`) : undefined;
   if (which === "scripted") {
@@ -61,12 +68,23 @@ async function main(): Promise<void> {
       provider = new ScriptedProvider({ cadence: { ...cadence, seed: Date.now() } });
     }
   } else if (which === "claude-cli") provider = new ClaudeCliProvider({ command: env.SPROUT_CLAUDE_BIN || "/home/ubuntu/.local/bin/claude", model, mcpScript: resolve(here, "../scripts/mcp-tools.mjs"), serverUrl: () => server!.url(), ...(trace ? { trace } : {}) });
-  else if (which === "anthropic") {
+  else if (which === "oar") {
+    // Loaded only here: the package brings every runtime it knows (about 0.8 s, 160 MB).
+    const [oar, { OarProvider }] = await Promise.all([import("@botiverse/oar"), import("./oarProvider")]);
+    provider = new OarProvider({
+      oar: { runtime: oar.claudeRuntime, serveMcpTools: oar.serveMcpTools, promptAndWait: oar.promptAndWait },
+      dataDir,
+      model,
+      idleMs: int("SPROUT_OAR_IDLE_MS", 600_000),
+      ...(env.SPROUT_CLAUDE_BIN ? { claudeBin: resolve(env.SPROUT_CLAUDE_BIN) } : {}),
+      log: (line) => console.log(line),
+    });
+  } else if (which === "anthropic") {
     if (!env.ANTHROPIC_API_KEY) throw new Error("SPROUT_PROVIDER=anthropic needs ANTHROPIC_API_KEY in the server's environment");
     // Loaded only here, so the other providers run without the SDK being touched.
     const { AnthropicProvider } = await import("./anthropicProvider");
     provider = new AnthropicProvider({ apiKey: env.ANTHROPIC_API_KEY, ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL } : {}), model });
-  } else throw new Error(`SPROUT_PROVIDER must be scripted, claude-cli or anthropic (got ${which.slice(0, 40)})`);
+  } else throw new Error(`SPROUT_PROVIDER must be scripted, claude-cli, oar or anthropic (got ${which.slice(0, 40)})`);
 
   // Read before anything listens; a file that is not private stops the start.
   const tokenFile = env.SPROUT_ACCESS_TOKEN_FILE ? resolve(env.SPROUT_ACCESS_TOKEN_FILE) : null;
@@ -75,7 +93,7 @@ async function main(): Promise<void> {
     ...(stableToken ? { accessToken: stableToken.token } : {}),
     maxRecords: int("SPROUT_MAX_RECORDS", 20_000),
     maxMessages: int("SPROUT_MAX_MESSAGES", 400),
-    dataDir: env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : join(here, "../data"),
+    dataDir,
     provider,
     maxTurnsPerHour: int("SPROUT_MAX_TURNS_PER_HOUR", 30),
     maxPromptChars: int("SPROUT_MAX_PROMPT_CHARS", 4000),
@@ -96,7 +114,17 @@ async function main(): Promise<void> {
     console.log(`demo access token: ${server.accessToken}`);
     console.log(`open the page as  ${env.SPROUT_STATIC_DIR ? url : "http://localhost:5173"}/#token=${server.accessToken}`);
   }
-  const stop = () => void server!.close().then(() => process.exit(0));
+  // The server first (it waits for the turns that run), then what the provider keeps
+  // running between turns (the oar provider's sessions): no claude process outlives us.
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    void server!
+      .close()
+      .then(() => provider.dispose?.())
+      .then(() => process.exit(0), () => process.exit(1));
+  };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }

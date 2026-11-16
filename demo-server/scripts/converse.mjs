@@ -2,7 +2,7 @@
 // the agent does over several messages. Every `say` is one model turn on this machine's
 // Claude Code login: use it sparingly.
 //
-//   node scripts/converse.mjs [--server=dist-next/server.mjs] [--out=<file.json>] step [step ...]
+//   node scripts/converse.mjs [--server=dist-next/server.mjs] [--provider=claude-cli|oar] [--out=<file.json>] step [step ...]
 //
 // Steps, in order:
 //   say=<text>      a person's message; waits for the agent's answer and prints it
@@ -25,6 +25,8 @@ const args = process.argv.slice(2);
 const flag = (name, fallback) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 const serverFile = resolve(here, "..", flag("server", "dist-next/server.mjs"));
 const out = flag("out", "");
+const provider = flag("provider", "claude-cli");
+if (provider !== "claude-cli" && provider !== "oar") throw new Error("--provider is claude-cli or oar");
 const steps = args.filter((a) => !a.startsWith("--")).map((a) => {
   const at = a.indexOf("=");
   const kind = a.slice(0, at);
@@ -49,7 +51,7 @@ const tokenFile = join(dir, "token");
 const port = await freePort();
 const child = spawn(process.execPath, [serverFile], {
   stdio: ["ignore", "pipe", "inherit"],
-  env: { ...process.env, SPROUT_PORT: String(port), SPROUT_DATA_DIR: join(dir, "data"), SPROUT_PROVIDER: "claude-cli", SPROUT_ACCESS_TOKEN_FILE: tokenFile, SPROUT_TURN_DEADLINE_MS: "240000", SPROUT_MAX_TURNS_PER_HOUR: String(steps.length) },
+  env: { ...process.env, SPROUT_PORT: String(port), SPROUT_DATA_DIR: join(dir, "data"), SPROUT_PROVIDER: provider, SPROUT_ACCESS_TOKEN_FILE: tokenFile, SPROUT_TURN_DEADLINE_MS: "240000", SPROUT_MAX_TURNS_PER_HOUR: String(steps.length) },
 });
 let failed = false;
 try {

@@ -21,6 +21,11 @@ export interface TurnRequest {
   userText: string;
   /** The surface the turn is about, when there is one. */
   surfaceId: string | null;
+  /** The conversation the turn belongs to (the channel), when there is one: a provider
+   *  that keeps a session per conversation keys it by this. */
+  scopeId?: string | null;
+  /** Only for a provider that `remembersConversation`, on a turn of a chat: see TurnMemory. */
+  memory?: TurnMemory;
   /** generate: what was asked, and the surface's present source when the page sent it. */
   prompt?: string;
   currentSource?: string;
@@ -28,6 +33,26 @@ export interface TurnRequest {
   chat?: boolean;
   /** action: its declared name and validated payload. Untrusted data. */
   action?: { name: string; payload: JsonValue };
+}
+
+/**
+ * For a provider whose session keeps the conversation itself: the turn's text WITHOUT the
+ * message history, and the marks that say when it is enough. `userText` here holds what a
+ * session cannot know by itself (the state of the earlier interfaces as it is NOW, which
+ * readers change between turns) and the turn's instructions. It is enough only for a
+ * session that was given every turn of this log up to `before`; the provider knows whether
+ * its session is that one, so the provider chooses between this and TurnRequest.userText
+ * (always the full text). The host does not need to know what a session is.
+ */
+export interface TurnMemory {
+  /** The identity of the channel's message log (wire.ts, `hello`). */
+  logId: string;
+  /** The seq of the newest message that came before this turn's own (0: none). Messages
+   *  that only wait for their turn are not counted. */
+  before: number;
+  /** The seq of the newest message once this turn's own are counted. */
+  after: number;
+  userText: string;
 }
 
 export interface TurnIo {
@@ -41,10 +66,16 @@ export interface TurnIo {
 }
 
 export interface ModelProvider {
-  readonly name: "scripted" | "anthropic" | "claude-cli";
+  readonly name: "scripted" | "anthropic" | "claude-cli" | "oar";
   /** The model id, for the health endpoint. Never a credential. */
   readonly model: string | null;
+  /** True when the provider keeps a session per conversation that remembers its earlier
+   *  turns: the host then adds TurnRequest.memory to a chat turn. Absent: every turn is
+   *  given the whole context (TurnRequest.userText), as before. */
+  readonly remembersConversation?: boolean;
   runTurn(request: TurnRequest, io: TurnIo): Promise<void>;
+  /** Shutdown: ends what the provider keeps running between turns (sessions, processes). */
+  dispose?(): Promise<void>;
 }
 
 export const TOOL_DEFINITIONS = [

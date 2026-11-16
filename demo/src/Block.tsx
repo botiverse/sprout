@@ -173,7 +173,7 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
           {shown.length === 0 ? <div className="muted">none</div> : null}
           {shown.map((entry) => (
             <div key={entry.n}>
-              <span className="muted">#{entry.n} {entry.kind}</span> <span className="code">{entry.diagnostic.code}</span> <span className="muted">[{entry.diagnostic.phase}{entry.diagnostic.line === undefined ? "" : `, line ${entry.diagnostic.line}`}{entry.diagnostic.origin ? `, ${entry.diagnostic.origin}` : ""}]</span> {entry.diagnostic.message}
+              <span className="muted">#{entry.n} {entry.kind}</span> <span className="code">{entry.diagnostic.code}</span> <span className="muted">[{entry.diagnostic.phase}{entry.diagnostic.line === undefined ? "" : `, line ${entry.diagnostic.line}`}{entry.diagnostic.origin ? `, ${entry.diagnostic.origin}` : ""}{entry.diagnostic.incomplete ? ", expected: unfinished source" : ""}]</span> {entry.diagnostic.message}
             </div>
           ))}
         </details>

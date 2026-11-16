@@ -514,8 +514,11 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const tree = view.frame?.tree ?? null;
   const elements = useMemo(() => (tree ? renderTree(tree, context) : null), [tree, context]);
   const streaming = view.status === "preview";
-  // A compile error of a prefix is the normal state of a stream: not shown while it runs.
-  const shown = streaming ? view.problems.filter((p) => p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
+  // What the completion of an unfinished source reports (a compile error of a prefix, a
+  // runtime error of a statement that stops half way: the session marks them
+  // `incomplete`) is the normal state of a stream: not shown while it runs. They still
+  // go to onDiagnostics. After the finish nothing is marked and nothing is left out.
+  const shown = streaming ? view.problems.filter((p) => p.incomplete !== true && p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
   const problems = shown.length > 0 || view.inertReason !== null ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, inertReason: view.inertReason, hasTree: tree !== null }} render={props.renderProblems} /> : null;
   // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
   const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;

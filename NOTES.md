@@ -99,6 +99,48 @@ Vectors: `session-semantic.json` 23 scenarios (one changed: the refused entry is
 also `EFFECT_SUPPRESSED`; one new: the replaced built-ins). Whole runtime suite 97,
 session 277, renderer 46; typecheck 12 projects.
 
+## 2. The preview-time `RUNTIME_ERROR` ("cannot read property 'Symbol.iterator' of null")
+
+**RESOLVED: classified, not a bug of the program or the engine.** Reproduced by
+appending the canned sources (`demo-server/src/cannedSources.ts`) one character at a
+time (`sessionPreviewDiagnostics.test.ts`).
+
+Cause: the stream compiler completes an unfinished tail so that it parses. A prefix
+that ends at `const [n, setN] = ` is completed with `null`, and destructuring `null`
+throws exactly that message; one that ends at `useSharedState(` is a call without a key
+("key must be a non-empty string"); `ITEMS.filter(` a call without a function ("not a
+function"); `ITEMS.filter((item)` an expression `(item)` ("'item' is not defined"). In
+the to-do source, one character at a time: 17 such prefixes; `NO_ROOT_COMPONENT` on 81 and `EMPTY_TREE`
+on 58 of them are the same kind (no default export yet / the root's `return` has not
+arrived). Nothing is committed for such a prefix: the last good picture stays.
+
+Chosen: not to teach the compiler better completions (there is no right value for half
+a statement), but to say what these are. `Diagnostic.incomplete?: true` (protocol type
+and README) is set by the session on a preview's `COMPILE_ERROR`, `NO_ROOT_COMPONENT`
+and `EMPTY_TREE`, and on a preview's `RUNTIME_ERROR` (load / render) **only while the
+text so far is not a complete program as it stands** (it does not compile strictly). A
+runtime error of a text that is a complete program is the program's own and is NOT
+marked, also in a preview. Nothing of a finish is ever marked: final-invalid is not
+hidden. `SproutSurface` does not show marked diagnostics while the status is `preview`
+(before: it left out `COMPILE_ERROR` and `NO_ROOT_COMPONENT` by code and showed the
+runtime errors for a chunk or two); they still reach `onDiagnostics`. The demo's list
+labels them "expected: unfinished source".
+
+Cost: one strict compile of the prefix when (and only when) a preview update reported
+a runtime error; the answer is kept per text.
+
+Not done: a count / "n expected diagnostics collapsed" line in the surface itself
+(15(9): "omitted counts have a details entry"): the host gets every diagnostic through
+`onDiagnostics` and the demo lists them; the library's own status line shows no count.
+
+Tests: session `sessionPreviewDiagnostics` 8 (both canned sources at 1 and at 5 / 7
+characters per chunk: every preview diagnostic is marked, the finish is `ready` with
+none; the cause; a complete program that throws is not marked; a finish that stops half
+way and a finished source that throws are final-invalid, unmarked; the last good picture
+stays). renderer `surface` 21 (+1: marked diagnostics are not shown while streaming,
+reach `onDiagnostics`; the program's own error is shown in the preview and after the
+finish). Session suite 285.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -224,7 +266,8 @@ Diagnostics seen while a source streamed, with both providers: `NO_ROOT_COMPONEN
 ("Waiting for the default export"), `EMPTY_TREE` and, for one or two chunks,
 `RUNTIME_ERROR` ("cannot read property 'Symbol.iterator' of null": a prefix that ends
 inside a hook's destructuring). All in previews; none after the finish. The readout
-keeps them in its (closed) diagnostics list. NOT examined further.
+keeps them in its (closed) diagnostics list. Examined in step 7, item 2: expected
+incomplete-source diagnostics, now marked `incomplete`.
 Real model turns used: 2 in step 6, 2 here (4 of the allowed ~8 + 4).
 The first scripted run reported one console error, `ERR_INCOMPLETE_CHUNKED_ENCODING`:
 the page's event stream being cut by the job's own SIGKILL of the server in (f). The

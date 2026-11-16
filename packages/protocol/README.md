@@ -210,7 +210,7 @@ dropped, moved up or partly kept. The guest builds an event-like object from `$e
 
 ## Diagnostics
 
-`{ code, phase, message, line?, nodeId?, origin? }`. `origin` is set by the host on what it hands on: `guest` for a diagnostic the guest put in its frame (at most 8; a claim of untrusted code, nothing is concluded from it), `host` for what the validator or the session found (at most 32 in all; the rest is counted in `stats.diagnosticsOmitted`, with `stats.guestDiagnostics` / `hostDiagnostics` per origin, and a diagnostic about the frame as a whole is never the one left out). Codes (`DIAGNOSTIC_CODES`):
+`{ code, phase, message, line?, nodeId?, origin?, incomplete? }`. `incomplete: true` is set by the session on a diagnostic of a streaming preview that is about the compiler's completion of an unfinished text (a compile error of a prefix, `NO_ROOT_COMPONENT`, `EMPTY_TREE`, a `RUNTIME_ERROR` while the text so far is not a complete program): expected, may be collapsed while the source streams; it is never set after the finish. `origin` is set by the host on what it hands on: `guest` for a diagnostic the guest put in its frame (at most 8; a claim of untrusted code, nothing is concluded from it), `host` for what the validator or the session found (at most 32 in all; the rest is counted in `stats.diagnosticsOmitted`, with `stats.guestDiagnostics` / `hostDiagnostics` per origin, and a diagnostic about the frame as a whole is never the one left out). Codes (`DIAGNOSTIC_CODES`):
 
 | Code | Meaning | Made by, today |
 |---|---|---|

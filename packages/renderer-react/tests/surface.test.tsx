@@ -125,6 +125,27 @@ describe("a stream handle", () => {
     m.unmount();
   });
 
+  it("what the completion of an unfinished source reports is not shown while it streams (it still reaches onDiagnostics); the program's own error is", () => {
+    const stream = createSourceStream();
+    const seen = recorder();
+    const marked: unknown[] = [];
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} stream={stream} onDiagnostics={(list, info) => (marked.push(...list.map((d) => d.incomplete)), seen.onDiagnostics(list, info))} />);
+    // Ends inside a hook's destructuring: the completion throws "... 'Symbol.iterator' of null".
+    stream.appendSource("export default function A() {\n  const [n, setN] = ");
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("preview");
+    expect(seen.diagnostics).toMatchObject([{ code: "RUNTIME_ERROR" }]);
+    expect(marked).toEqual([true]);
+    expect(m.container.querySelector("[data-sprout-problems]")).toBe(null);
+    // The statement goes on to something that really is wrong: a complete program that throws.
+    stream.appendSource("missing.pair;\n  return <Text>x</Text>;\n}\n");
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("preview");
+    expect(m.container.querySelector("[data-sprout-problems]")!.textContent).toContain("RUNTIME_ERROR");
+    stream.finishSource();
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("final-invalid");
+    expect(m.container.querySelector("[data-sprout-problems]")!.textContent).toContain("RUNTIME_ERROR");
+    m.unmount();
+  });
+
   it("a surface that mounts late starts from everything the handle holds", () => {
     const stream = createSourceStream();
     stream.appendSource(HELLO.slice(0, 120));

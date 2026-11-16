@@ -418,13 +418,19 @@ export class SurfaceImpl implements Surface {
 
   /** The text received so far compiles strictly: it is a complete program as it stands. */
   private sourceIsComplete(): boolean {
+    const known = this.completeness;
+    if (known && known.text === this.text) return known.complete;
+    let complete = true;
     try {
       this.compiler.compileStrict(this.text);
-      return true;
     } catch {
-      return false;
+      complete = false;
     }
+    this.completeness = { text: this.text, complete };
+    return complete;
   }
+  /** The answer of sourceIsComplete() for the text it was asked about last. */
+  private completeness: { text: string; complete: boolean } | null = null;
 
   /** The guest rendered a frame (its JSON text): make it the surface's frame. False: it was not kept. */
   private show(text: string, phase: SessionDiagnosticPhase, preview = false): boolean {
@@ -733,8 +739,32 @@ export class SurfaceImpl implements Surface {
     return this.close(call);
   }
 
-  /** One update of a source that is still arriving (the prototype's runSource, streaming). */
+  /**
+   * One update of a source that is still arriving. What its compile, load and render
+   * report is marked `incomplete` when it is about the compiler's completion of an
+   * unfinished text and not about the program (rulings 7 and 15(9)): a compile error of a
+   * prefix, a missing root, the empty tree of a completion, and a runtime error while
+   * the text so far is not a complete program as it stands (`const [a, b] = ` is
+   * completed with null: "cannot read property 'Symbol.iterator' of null"). A runtime
+   * error of a text that IS a complete program is the program's and is not marked; the
+   * finish reports whatever is still wrong, unmarked.
+   */
   private runPreview(): void {
+    const diagnostics = this.cur!.diagnostics;
+    const from = diagnostics.length;
+    try {
+      this.runPreviewUpdate();
+    } finally {
+      for (let i = from; i < diagnostics.length; i++) {
+        const d = diagnostics[i]!;
+        if (d.phase !== "compile" && d.phase !== "load" && d.phase !== "render") continue;
+        if (d.code === "COMPILE_ERROR" || d.code === "NO_ROOT_COMPONENT" || d.code === "EMPTY_TREE" || (d.code === "RUNTIME_ERROR" && !this.sourceIsComplete())) d.incomplete = true;
+      }
+    }
+  }
+
+  /** The update itself (the prototype's runSource, streaming). */
+  private runPreviewUpdate(): void {
     this.statusValue = "preview";
     const block = this.guest();
     if (this.cells && !this.stream && !this.wholeTreesOnly) {

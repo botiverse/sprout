@@ -79,4 +79,10 @@ export interface Diagnostic {
    *  frame (a claim of untrusted code: nothing is concluded from it), "host" for what the
    *  validator or the session found. A frame from the guest must not carry it. */
   origin?: "guest" | "host";
+  /** Set by the session, only on a diagnostic of a streaming PREVIEW: it comes from
+   *  compiling or running the completion of a source that is not a complete program yet
+   *  (a prefix that ends inside a statement), so it is expected and says nothing about
+   *  the program. A consumer may collapse it while the source streams. Never set on a
+   *  diagnostic of a finished source: what is wrong after the finish is never hidden. */
+  incomplete?: true;
 }

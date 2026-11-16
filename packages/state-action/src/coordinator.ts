@@ -18,6 +18,7 @@ import type {
   ProposeStateInput,
   ProposeStateOutcome,
   RequestStatusOutcome,
+  SourceAuthority,
   StateCommitCause,
   StateCoordinator,
   StateDenialCode,
@@ -265,7 +266,7 @@ function isExactSafeNonNegativeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function utf8ByteLength(text: string): number {
+export function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -714,6 +715,7 @@ interface TrackedSubmittedAction {
   committedStateRevision?: number;
   resultRevision?: number;
   result?: JsonValue;
+  code?: string;
   error?: string;
 }
 
@@ -1298,8 +1300,24 @@ export class ClientStateSession {
       ...(tracked.committedStateRevision !== undefined ? { committedStateRevision: tracked.committedStateRevision } : {}),
       ...(tracked.resultRevision !== undefined ? { resultRevision: tracked.resultRevision } : {}),
       ...(tracked.result !== undefined ? { result: tracked.result } : {}),
+      ...(tracked.code !== undefined ? { code: tracked.code } : {}),
       ...(tracked.error !== undefined ? { error: tracked.error } : {}),
     };
+  }
+
+  /**
+   * Records a local transport failure (`status: "not_sent"`) on an outbound submitted action when
+   * no `saveOperations` write is in flight, without fabricating an authoritative server denial.
+   */
+  markSubmittedActionTransportFailed(requestId: string, reason: string, code = "TRANSPORT_ERROR"): void {
+    const tracked = this.trackedActions.get(requestId);
+    if (!tracked || tracked.origin !== "submitted") return;
+    tracked.submissionStatus = "not_sent";
+    if (!tracked.executionStatus) {
+      tracked.status = "not_sent";
+    }
+    tracked.code = code;
+    tracked.error = truncateCodePoints(reason, MAX_DIAGNOSTIC_CODE_POINTS);
   }
 
   drainDiagnostics(): SurfaceDiagnostic[] {
@@ -2467,6 +2485,7 @@ export class ClientStateSession {
         }
       } else {
         tracked.submissionStatus = "denied";
+        tracked.code = outcome.code;
         if (tracked.executionStatus === undefined) {
           tracked.status = "denied";
           tracked.error = outcome.message;
@@ -2487,6 +2506,9 @@ export class ClientStateSession {
         });
       }
       if (outcome.kind === "conflict") {
+        this.diagnostics.push(
+          makeDiagnostic("STATE_CONFLICT", "action", `Action "${outcome.requestId}" conflicted at revision ${outcome.currentStateRevision}`, surfaceId),
+        );
         return this.applyServerOutcome({
           kind: "conflict",
           identity: outcome.identity,
@@ -2495,6 +2517,7 @@ export class ClientStateSession {
           operationId: effectiveSaveOpId,
         });
       }
+      this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
       return this.applyServerOutcome({
         kind: "denied",
         identity: outcome.identity,
@@ -2679,6 +2702,13 @@ export interface AuthoritativeEngineOptions {
   readonly maxRecentSnapshots?: number;
   readonly maxRecentSnapshotBytes?: number;
   readonly allowedActions?: ReadonlySet<string>;
+  /**
+   * Synchronous host-provided authority for the active `sourceRevision` of a persistent surface (`v27 §35`).
+   * When omitted, `null`, or returning `null`/`undefined` for a surface, new state writes and actions are
+   * refused with `UNSUPPORTED_CAPABILITY` (never defaulting to `0`/`1`), while reads and idempotent replays
+   * of already-accepted requests remain available.
+   */
+  readonly sourceAuthority?: SourceAuthority | null;
   /** When true, commits queue into `drainPendingChangeEvents()` so durable hosts publish ONLY after fsync/rename (v12 §20 C2). */
   readonly deferChangeNotifications?: boolean;
 }
@@ -2738,6 +2768,7 @@ export class AuthoritativeStateEngine {
   private readonly maxRecentSnapshotBytes: number;
   private readonly allowedActions: ReadonlySet<string> | null;
   private readonly deferChangeNotifications: boolean;
+  private sourceAuthority: SourceAuthority | null;
   private actionSeq = 0;
 
   constructor(
@@ -2753,7 +2784,48 @@ export class AuthoritativeStateEngine {
     this.maxRecentSnapshots = options?.maxRecentSnapshots ?? DEFAULT_RECENT_SNAPSHOT_RING;
     this.maxRecentSnapshotBytes = options?.maxRecentSnapshotBytes ?? DEFAULT_RECENT_SNAPSHOT_RING_BYTES;
     this.allowedActions = options?.allowedActions ?? null;
+    this.sourceAuthority = options?.sourceAuthority ?? null;
     this.deferChangeNotifications = options?.deferChangeNotifications ?? false;
+  }
+
+  /** Replaces or binds the synchronous `SourceAuthority` consulted on new writes and actions (`v27 §35`). */
+  setSourceAuthority(sourceAuthority: SourceAuthority | null): void {
+    this.sourceAuthority = sourceAuthority;
+  }
+
+  private verifySourceAuthority(
+    identity: SurfaceIdentity,
+    requestSourceRevision: number,
+  ):
+    | { readonly ok: true }
+    | { readonly ok: false; readonly code: "UNSUPPORTED_CAPABILITY" | "STALE_EVENT"; readonly message: string } {
+    if (!this.sourceAuthority) {
+      return {
+        ok: false,
+        code: "UNSUPPORTED_CAPABILITY",
+        message: "Authoritative source revision authority is not configured",
+      };
+    }
+    const authoritativeRevision = this.sourceAuthority.current(cloneIdentity(identity));
+    if (
+      authoritativeRevision === null ||
+      authoritativeRevision === undefined ||
+      !isExactSafeNonNegativeInt(authoritativeRevision)
+    ) {
+      return {
+        ok: false,
+        code: "UNSUPPORTED_CAPABILITY",
+        message: `No authoritative source revision registered for surface "${identity.surfaceId}"`,
+      };
+    }
+    if (requestSourceRevision !== authoritativeRevision) {
+      return {
+        ok: false,
+        code: "STALE_EVENT",
+        message: `Request sourceRevision ${requestSourceRevision} does not match authoritative sourceRevision ${authoritativeRevision}`,
+      };
+    }
+    return { ok: true };
   }
 
   /** Low-level commit hook for server broadcast adapters (SSE/WebSocket/local bus). */
@@ -3488,8 +3560,8 @@ export class AuthoritativeStateEngine {
     return JSON.stringify([scopeId, surfaceId, generation]);
   }
 
-  private totalIdempotencyRecordsForSurface(scopeId: string, surfaceId: string, liveRecord: StoredSurfaceRecord): number {
-    let total = liveRecord.opResults.size + liveRecord.actionReceipts.size;
+  private totalIdempotencyRecordsForSurface(scopeId: string, surfaceId: string, liveRecord?: StoredSurfaceRecord): number {
+    let total = liveRecord ? liveRecord.opResults.size + liveRecord.actionReceipts.size : 0;
     for (const ret of this.retiredRecords.values()) {
       if (ret.scopeId === scopeId && ret.surfaceId === surfaceId) {
         total += ret.opResults.size + ret.actionReceipts.size;
@@ -3744,45 +3816,31 @@ export class AuthoritativeStateEngine {
     }
 
     const key = this.keyOf(rawIdentity.scopeId, rawIdentity.surfaceId);
-    let record = this.records.get(key);
-    if (!record) {
-      record = {
-        scopeId: rawIdentity.scopeId,
-        surfaceId: rawIdentity.surfaceId,
-        surfaceGeneration: rawIdentity.surfaceGeneration,
-        stateSchemaVersion: rawIdentity.stateSchemaVersion,
-        revision: 0,
-        state: {},
-        updatedByActor: null,
-        lastCause: null,
-        recentSnapshots: [],
-        opResults: new Map(),
-        actionReceipts: new Map(),
-      };
-      this.records.set(key, record);
-    }
+    const existing = this.records.get(key);
 
-    if (record.surfaceGeneration !== rawIdentity.surfaceGeneration) {
-      return {
-        kind: "denied",
-        identity: rawIdentity,
-        code: "GENERATION_MISMATCH",
-        message: `Surface generation ${rawIdentity.surfaceGeneration} does not match active generation ${record.surfaceGeneration}`,
-        operationId: rawOpId,
-      };
-    }
-    if (record.revision > 0 && record.stateSchemaVersion !== rawIdentity.stateSchemaVersion) {
-      return {
-        kind: "denied",
-        identity: rawIdentity,
-        code: "SCHEMA_MISMATCH",
-        message: "State schema version mismatch",
-        operationId: rawOpId,
-      };
+    if (existing) {
+      if (existing.surfaceGeneration !== rawIdentity.surfaceGeneration) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          code: "GENERATION_MISMATCH",
+          message: `Surface generation ${rawIdentity.surfaceGeneration} does not match active generation ${existing.surfaceGeneration}`,
+          operationId: rawOpId,
+        };
+      }
+      if (existing.revision > 0 && existing.stateSchemaVersion !== rawIdentity.stateSchemaVersion) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          code: "SCHEMA_MISMATCH",
+          message: "State schema version mismatch",
+          operationId: rawOpId,
+        };
+      }
     }
 
     const actorOpKey = this.actorRequestKey(actorId, rawOpId);
-    if (record.actionReceipts.has(actorOpKey)) {
+    if (existing?.actionReceipts.has(actorOpKey)) {
       return {
         kind: "denied",
         identity: rawIdentity,
@@ -3806,8 +3864,8 @@ export class AuthoritativeStateEngine {
       ]),
     );
 
-    const prior = record.opResults.get(actorOpKey);
-    if (prior) {
+    const prior = existing?.opResults.get(actorOpKey);
+    if (existing && prior) {
       if (prior.fingerprintVersion !== FINGERPRINT_VERSION_V1 || prior.sha256 !== opDigest) {
         return {
           kind: "denied",
@@ -3817,7 +3875,7 @@ export class AuthoritativeStateEngine {
           operationId: rawOpId,
         };
       }
-      const resolved = this.stateForOpReceipt(record, prior.revision);
+      const resolved = this.stateForOpReceipt(existing, prior.revision);
       return {
         kind: "accepted",
         identity: rawIdentity,
@@ -3828,8 +3886,21 @@ export class AuthoritativeStateEngine {
       };
     }
 
+    // v27 §35: Enforce authoritative sourceRevision fence AFTER same-ID intent deduplication and BEFORE
+    // creating any surface record or performing CAS/mutations.
+    const sourceFence = this.verifySourceAuthority(rawIdentity, input.sourceRevision);
+    if (!sourceFence.ok) {
+      return {
+        kind: "denied",
+        identity: rawIdentity,
+        code: sourceFence.code,
+        message: sourceFence.message,
+        operationId: rawOpId,
+      };
+    }
+
     // K4 + C3: NEVER silently evict idempotency records, and count retired generations so `retireSurface` cannot bypass quota!
-    if (this.totalIdempotencyRecordsForSurface(rawIdentity.scopeId, rawIdentity.surfaceId, record) >= this.maxIdempotencyRecordsPerSurface) {
+    if (this.totalIdempotencyRecordsForSurface(rawIdentity.scopeId, rawIdentity.surfaceId, existing) >= this.maxIdempotencyRecordsPerSurface) {
       return {
         kind: "denied",
         identity: rawIdentity,
@@ -3851,22 +3922,42 @@ export class AuthoritativeStateEngine {
       }
     }
 
-    if (record.revision !== input.expectedRevision) {
+    const currentRevision = existing?.revision ?? 0;
+    const currentState: JsonObject = existing ? existing.state : {};
+    if (currentRevision !== input.expectedRevision) {
       return {
         kind: "conflict",
         identity: rawIdentity,
-        revision: record.revision,
-        state: cloneJsonObject(record.state),
+        revision: currentRevision,
+        state: cloneJsonObject(currentState),
         operationId: rawOpId,
       };
     }
 
-    const applied = applyValidatedOperations(record.state, checkedOps.operations, record.revision);
+    const applied = applyValidatedOperations(currentState, checkedOps.operations, currentRevision);
     if (!applied.ok) {
       return { kind: "denied", identity: rawIdentity, code: "INVALID_JSON_VALUE", message: applied.reason, operationId: rawOpId };
     }
     if (utf8ByteLength(JSON.stringify(applied.next)) > this.maxStateBytes) {
       return { kind: "denied", identity: rawIdentity, code: "PAYLOAD_TOO_LARGE", message: "State exceeds maximum UTF-8 byte budget", operationId: rawOpId };
+    }
+
+    let record = existing;
+    if (!record) {
+      record = {
+        scopeId: rawIdentity.scopeId,
+        surfaceId: rawIdentity.surfaceId,
+        surfaceGeneration: rawIdentity.surfaceGeneration,
+        stateSchemaVersion: rawIdentity.stateSchemaVersion,
+        revision: 0,
+        state: {},
+        updatedByActor: null,
+        lastCause: null,
+        recentSnapshots: [],
+        opResults: new Map(),
+        actionReceipts: new Map(),
+      };
+      this.records.set(key, record);
     }
 
     const baseRevision = record.revision;
@@ -4031,47 +4122,42 @@ export class AuthoritativeStateEngine {
         message: `Actor lacks permission to emit action "${input.action}"`,
       };
     }
+    if (checkedSave && !this.authorizer.canWrite(actorId, rawIdentity)) {
+      return {
+        kind: "denied",
+        identity: rawIdentity,
+        requestId: rawReqId,
+        code: "FORBIDDEN",
+        message: "Actor lacks write permission for surface",
+      };
+    }
 
     const key = this.keyOf(rawIdentity.scopeId, rawIdentity.surfaceId);
-    let record = this.records.get(key);
-    if (!record) {
-      record = {
-        scopeId: rawIdentity.scopeId,
-        surfaceId: rawIdentity.surfaceId,
-        surfaceGeneration: rawIdentity.surfaceGeneration,
-        stateSchemaVersion: rawIdentity.stateSchemaVersion,
-        revision: 0,
-        state: {},
-        updatedByActor: null,
-        lastCause: null,
-        recentSnapshots: [],
-        opResults: new Map(),
-        actionReceipts: new Map(),
-      };
-      this.records.set(key, record);
-    }
+    const existing = this.records.get(key);
 
-    if (record.surfaceGeneration !== rawIdentity.surfaceGeneration) {
-      return {
-        kind: "denied",
-        identity: rawIdentity,
-        requestId: rawReqId,
-        code: "GENERATION_MISMATCH",
-        message: "Surface generation mismatch",
-      };
-    }
-    if (record.revision > 0 && record.stateSchemaVersion !== rawIdentity.stateSchemaVersion) {
-      return {
-        kind: "denied",
-        identity: rawIdentity,
-        requestId: rawReqId,
-        code: "SCHEMA_MISMATCH",
-        message: "State schema version mismatch on emitAction",
-      };
+    if (existing) {
+      if (existing.surfaceGeneration !== rawIdentity.surfaceGeneration) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          requestId: rawReqId,
+          code: "GENERATION_MISMATCH",
+          message: "Surface generation mismatch",
+        };
+      }
+      if (existing.revision > 0 && existing.stateSchemaVersion !== rawIdentity.stateSchemaVersion) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          requestId: rawReqId,
+          code: "SCHEMA_MISMATCH",
+          message: "State schema version mismatch on emitAction",
+        };
+      }
     }
 
     const actorReqKey = this.actorRequestKey(actorId, rawReqId);
-    if (record.opResults.has(actorReqKey)) {
+    if (existing?.opResults.has(actorReqKey)) {
       return {
         kind: "denied",
         identity: rawIdentity,
@@ -4097,8 +4183,8 @@ export class AuthoritativeStateEngine {
       ]),
     );
 
-    const prior = record.actionReceipts.get(actorReqKey);
-    if (prior) {
+    const prior = existing?.actionReceipts.get(actorReqKey);
+    if (existing && prior) {
       if (prior.fingerprintVersion !== FINGERPRINT_VERSION_V1 || prior.sha256 !== actionDigest) {
         return {
           kind: "denied",
@@ -4108,7 +4194,7 @@ export class AuthoritativeStateEngine {
           message: `Action requestId "${rawReqId}" cannot be reused with a different request body`,
         };
       }
-      const resolved = this.stateForActionReceipt(record, actorId, prior);
+      const resolved = this.stateForActionReceipt(existing, actorId, prior);
       return {
         kind: "receipt",
         identity: rawIdentity,
@@ -4118,6 +4204,30 @@ export class AuthoritativeStateEngine {
         state: resolved.state,
         status: "duplicate",
         ...(resolved.exact ? {} : { stateRevision: resolved.stateRevision }),
+      };
+    }
+
+    const saveActorOpKey = checkedSave ? this.actorRequestKey(actorId, checkedSave.operationId) : null;
+    if (saveActorOpKey && existing && (existing.opResults.has(saveActorOpKey) || existing.actionReceipts.has(saveActorOpKey))) {
+      return {
+        kind: "denied",
+        identity: rawIdentity,
+        requestId: rawReqId,
+        code: "REQUEST_ID_CONFLICT",
+        message: `saveOperations.operationId "${checkedSave!.operationId}" was already used`,
+      };
+    }
+
+    // v27 §35: Enforce authoritative sourceRevision fence AFTER same-ID intent deduplication and BEFORE
+    // creating any surface record, executing saveOperations, or appending outbox entries.
+    const sourceFence = this.verifySourceAuthority(rawIdentity, input.sourceRevision);
+    if (!sourceFence.ok) {
+      return {
+        kind: "denied",
+        identity: rawIdentity,
+        requestId: rawReqId,
+        code: sourceFence.code,
+        message: sourceFence.message,
       };
     }
 
@@ -4133,7 +4243,7 @@ export class AuthoritativeStateEngine {
     }
     const neededSlots = checkedSave ? 2 : 1;
     if (
-      this.totalIdempotencyRecordsForSurface(rawIdentity.scopeId, rawIdentity.surfaceId, record) + neededSlots >
+      this.totalIdempotencyRecordsForSurface(rawIdentity.scopeId, rawIdentity.surfaceId, existing) + neededSlots >
       this.maxIdempotencyRecordsPerSurface
     ) {
       return {
@@ -4145,49 +4255,106 @@ export class AuthoritativeStateEngine {
       };
     }
 
-    if (record.revision !== input.expectedStateRevision) {
-      return {
-        kind: "conflict",
-        identity: rawIdentity,
-        requestId: rawReqId,
-        currentStateRevision: record.revision,
-        state: cloneJsonObject(record.state),
-      };
-    }
-
-    if (checkedSave) {
-      // C2: Suppress immediate `emitChange` inside `proposeStateInternal` until BOTH `outbox` and `actionReceipts` are committed!
-      const saveOutcome = this.proposeStateInternal(
-        actorId,
-        {
-          identity: rawIdentity,
-          sourceRevision: input.sourceRevision,
-          expectedRevision: input.expectedStateRevision,
-          operationId: checkedSave.operationId,
-          operations: checkedSave.operations,
-          clientSessionId: input.clientSessionId,
-        },
-        "action",
-        false,
-      );
-      if (saveOutcome.kind === "conflict") {
-        return {
-          kind: "conflict",
-          identity: rawIdentity,
-          requestId: rawReqId,
-          currentStateRevision: saveOutcome.revision,
-          state: saveOutcome.state,
-        };
-      }
-      if (saveOutcome.kind === "denied") {
+    const currentRevision = existing?.revision ?? 0;
+    const currentState: JsonObject = existing ? existing.state : {};
+    if (checkedSave && checkedSave.operations.some((o) => o.op === "init")) {
+      if (input.expectedStateRevision !== 0 || checkedSave.operations.length !== 1) {
         return {
           kind: "denied",
           identity: rawIdentity,
           requestId: rawReqId,
-          code: saveOutcome.code,
-          message: saveOutcome.message,
+          code: "INVALID_JSON_VALUE",
+          message: "Operation 'init' requires expectedRevision === 0 and sole operation",
         };
       }
+    }
+
+    if (currentRevision !== input.expectedStateRevision) {
+      return {
+        kind: "conflict",
+        identity: rawIdentity,
+        requestId: rawReqId,
+        currentStateRevision: currentRevision,
+        state: cloneJsonObject(currentState),
+      };
+    }
+
+    let saveAppliedNext: JsonObject | null = null;
+    if (checkedSave) {
+      const applied = applyValidatedOperations(currentState, checkedSave.operations, currentRevision);
+      if (!applied.ok) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          requestId: rawReqId,
+          code: "INVALID_JSON_VALUE",
+          message: applied.reason,
+        };
+      }
+      if (utf8ByteLength(JSON.stringify(applied.next)) > this.maxStateBytes) {
+        return {
+          kind: "denied",
+          identity: rawIdentity,
+          requestId: rawReqId,
+          code: "PAYLOAD_TOO_LARGE",
+          message: "State exceeds maximum UTF-8 byte budget",
+        };
+      }
+      saveAppliedNext = applied.next;
+    }
+
+    let record = existing;
+    if (!record) {
+      record = {
+        scopeId: rawIdentity.scopeId,
+        surfaceId: rawIdentity.surfaceId,
+        surfaceGeneration: rawIdentity.surfaceGeneration,
+        stateSchemaVersion: rawIdentity.stateSchemaVersion,
+        revision: 0,
+        state: {},
+        updatedByActor: null,
+        lastCause: null,
+        recentSnapshots: [],
+        opResults: new Map(),
+        actionReceipts: new Map(),
+      };
+      this.records.set(key, record);
+    }
+
+    if (checkedSave && saveAppliedNext && saveActorOpKey) {
+      const saveOpDigest = sha256HexSync(
+        JSON.stringify([
+          FINGERPRINT_VERSION_V1,
+          actorId,
+          rawIdentity.scopeId,
+          rawIdentity.surfaceId,
+          rawIdentity.surfaceGeneration,
+          rawIdentity.stateSchemaVersion,
+          input.sourceRevision,
+          input.expectedStateRevision,
+          checkedSave.canonical,
+        ]),
+      );
+      const baseRevision = record.revision;
+      record.revision += 1;
+      record.stateSchemaVersion = rawIdentity.stateSchemaVersion;
+      record.state = saveAppliedNext;
+      record.updatedByActor = actorId;
+      const saveCause: StateCommitCause = {
+        actorId,
+        ...(input.clientSessionId ? { clientSessionId: input.clientSessionId } : {}),
+        operationId: checkedSave.operationId,
+        baseRevision,
+        source: "action",
+      };
+      record.lastCause = saveCause;
+      this.pushRecentSnapshot(record, record.revision, record.state);
+      record.opResults.set(saveActorOpKey, {
+        fingerprintVersion: FINGERPRINT_VERSION_V1,
+        sha256: saveOpDigest,
+        revision: record.revision,
+        operationId: checkedSave.operationId,
+      });
     }
 
     const actionId = `act_${++this.actionSeq}`;
@@ -4506,4 +4673,764 @@ export function createSessionCoordinator(
   options?: SessionCoordinatorOptions,
 ): StateCoordinator {
   return session.asStateCoordinator(options);
+}
+
+// ---- Explicit Legacy V1 -> V2 Engine Snapshot Migration (stateless, zero I/O) ----
+
+export type EngineSnapshotFormatClassification = "v2" | "legacy-v1" | "invalid";
+
+export type LegacyEngineMigrationResult =
+  | { readonly ok: true; readonly snapshot: string }
+  | { readonly ok: false; readonly reason: string };
+
+export type LegacySnapshotMigrationResult =
+  | { readonly ok: true; readonly snapshotJson: string }
+  | { readonly ok: false; readonly error: string };
+
+const LEGACY_V1_ROOT_KEYS = new Set(["actionSeq", "outbox", "records"]);
+const LEGACY_V1_RECORD_KEYS = new Set([
+  "tupleKey",
+  "surfaceGeneration",
+  "stateSchemaVersion",
+  "revision",
+  "state",
+  "updatedByActor",
+  "opResults",
+  "actionReceipts",
+]);
+const LEGACY_V1_STORED_ENTRY_KEYS = new Set(["fingerprint", "outcome"]);
+const LEGACY_V1_OP_FINGERPRINT_KEYS = new Set(["actorId", "identity", "sourceRevision", "expectedRevision", "operations"]);
+const LEGACY_V1_ACTION_FINGERPRINT_KEYS = new Set([
+  "actorId",
+  "identity",
+  "sourceRevision",
+  "action",
+  "expectedStateRevision",
+  "payload",
+  "saveOperations",
+]);
+const LEGACY_V1_OUTBOX_KEYS = new Set([
+  "actionId",
+  "requestId",
+  "actorId",
+  "identity",
+  "sourceRevision",
+  "action",
+  "payload",
+  "committedStateRevision",
+  "stateSnapshot",
+]);
+
+function hasExactKeys(obj: Record<string, unknown>, expected: ReadonlySet<string>): boolean {
+  const keys = Object.keys(obj);
+  if (keys.length !== expected.size) return false;
+  for (const key of keys) {
+    if (RESERVED_PROTOTYPE_KEYS.has(key) || !expected.has(key)) return false;
+  }
+  return true;
+}
+
+function isSafePlainObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  for (const key of Object.keys(val)) {
+    if (RESERVED_PROTOTYPE_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+const PERMISSIVE_SNAPSHOT_VALIDATOR: HostAuthorizer = {
+  canRead: () => true,
+  canWrite: () => true,
+  canEmitAction: () => true,
+};
+
+/**
+ * Classifies a serialized engine snapshot root without performing permissive fallback:
+ * - `"v2"`: declares `snapshotFormat === "sprout-engine-snapshot/v2"` and `version === 2`
+ * - `"legacy-v1"`: BOTH `snapshotFormat` and `version` are absent AND root matches the exact pre-v2 shape `{ actionSeq, outbox, records }`
+ * - `"invalid"`: malformed JSON, oversized, corrupted/partial V2, mixed format, or unknown version
+ */
+export function detectEngineSnapshotFormat(
+  snapshotJson: string,
+  options?: { readonly maxSnapshotBytes?: number },
+): EngineSnapshotFormatClassification {
+  if (typeof snapshotJson !== "string" || snapshotJson.length === 0) return "invalid";
+  const maxSnapBytes = options?.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES;
+  if (utf8ByteLength(snapshotJson) > maxSnapBytes) return "invalid";
+  let raw: unknown;
+  try {
+    raw = JSON.parse(snapshotJson);
+  } catch {
+    return "invalid";
+  }
+  if (!isSafePlainObject(raw)) return "invalid";
+  const hasFormat = Object.prototype.hasOwnProperty.call(raw, "snapshotFormat");
+  const hasVersion = Object.prototype.hasOwnProperty.call(raw, "version");
+  if (hasFormat || hasVersion) {
+    if (raw.snapshotFormat === SNAPSHOT_FORMAT_V2 && raw.version === 2) return "v2";
+    return "invalid";
+  }
+  if (!hasExactKeys(raw, LEGACY_V1_ROOT_KEYS)) return "invalid";
+  if (!isExactSafeNonNegativeInt(raw.actionSeq) || !Array.isArray(raw.outbox) || !Array.isArray(raw.records)) {
+    return "invalid";
+  }
+  return "legacy-v1";
+}
+
+/**
+ * Explicitly migrates a pre-V2 `AuthoritativeStateEngine` snapshot JSON string into `sprout-engine-snapshot/v2`
+ * while preserving `AuthoritativeStateEngine.fromSnapshot` strictness:
+ * - Refuses V2, corrupted V2, or mixed/unknown version envelopes (both `snapshotFormat` and `version` must be absent).
+ * - Parses each legacy JSON `fingerprint`, re-validates and canonicalizes operations/payloads under V2 rules,
+ *   cross-checks `(actorId, id, identity, generation, schema, committed revisions, state)` against stored outcomes,
+ *   and computes canonical V2 `sha256` digests so idempotent replays return identical results and mutated intents conflict.
+ * - Preserves `actionSeq`, all idempotency records, verified historical `recentSnapshots`, and unacknowledged `outbox` entries,
+ *   enforcing full referential consistency between `outbox` and `actionReceipts` and validating the final output via `fromSnapshot`.
+ */
+export function migrateLegacyV1SnapshotToV2(
+  snapshotJson: string,
+  options?: AuthoritativeEngineOptions,
+): LegacySnapshotMigrationResult {
+  const maxSnapBytes = options?.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES;
+  if (typeof snapshotJson !== "string" || snapshotJson.length === 0) {
+    return { ok: false, error: "Legacy snapshot JSON must be a non-empty string" };
+  }
+  if (utf8ByteLength(snapshotJson) > maxSnapBytes) {
+    return { ok: false, error: `Legacy snapshot exceeds maximum UTF-8 byte limit (${maxSnapBytes})` };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(snapshotJson);
+  } catch (err) {
+    return { ok: false, error: `Malformed legacy snapshot JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!isSafePlainObject(raw)) {
+    return { ok: false, error: "Legacy snapshot root must be a plain JSON object without reserved keys" };
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "snapshotFormat") ||
+    Object.prototype.hasOwnProperty.call(raw, "version")
+  ) {
+    return {
+      ok: false,
+      error: `Snapshot declares snapshotFormat="${String(raw.snapshotFormat)}" / version="${String(raw.version)}" and cannot be migrated as legacy V1`,
+    };
+  }
+  if (!hasExactKeys(raw, LEGACY_V1_ROOT_KEYS)) {
+    return { ok: false, error: "Legacy V1 snapshot root must contain only { actionSeq, outbox, records }" };
+  }
+  if (!isExactSafeNonNegativeInt(raw.actionSeq)) {
+    return { ok: false, error: "Legacy snapshot 'actionSeq' must be a safe non-negative integer" };
+  }
+  if (!Array.isArray(raw.outbox) || !Array.isArray(raw.records)) {
+    return { ok: false, error: "Legacy snapshot 'outbox' and 'records' must be arrays" };
+  }
+
+  const maxStateBytes = options?.maxStateBytes ?? options?.maxStateChars ?? DEFAULT_MAX_STATE_BYTES;
+  const maxActionPayloadBytes = options?.maxActionPayloadBytes ?? DEFAULT_MAX_ACTION_PAYLOAD_BYTES;
+  const maxOperationsPerCall = options?.maxOperationsPerCall ?? DEFAULT_MAX_OPERATIONS_PER_CALL;
+  const maxIdempotencyPerSurface = options?.maxIdempotencyRecordsPerSurface ?? DEFAULT_MAX_IDEMPOTENCY_RECORDS_PER_SURFACE;
+  const maxOutboxEntries = options?.maxOutboxEntries ?? DEFAULT_MAX_OUTBOX_ENTRIES;
+  const maxRecentSnapshots = options?.maxRecentSnapshots ?? DEFAULT_RECENT_SNAPSHOT_RING;
+  const maxRecentSnapshotBytes = options?.maxRecentSnapshotBytes ?? DEFAULT_RECENT_SNAPSHOT_RING_BYTES;
+
+  if (raw.outbox.length > maxOutboxEntries) {
+    return { ok: false, error: `Legacy outbox length (${raw.outbox.length}) exceeds limit (${maxOutboxEntries})` };
+  }
+
+  const seenTupleKeys = new Set<string>();
+  const seenActionIds = new Set<string>();
+  let maxObservedActionNum = 0;
+
+  interface VerifiedActionMeta {
+    readonly tupleKey: string;
+    readonly actorId: string;
+    readonly requestId: string;
+    readonly actionId: string;
+    readonly identity: SurfaceIdentity;
+    readonly sourceRevision: number;
+    readonly action: string;
+    readonly payloadCanonical: string;
+    readonly committedStateRevision: number;
+    readonly stateCanonical: string;
+  }
+  const verifiedActionsByTupleAndActorReq = new Map<string, VerifiedActionMeta>();
+  const migratedRecords: SerializedSurfaceRecordV2[] = [];
+
+  for (const rawRec of raw.records) {
+    if (!isSafePlainObject(rawRec) || !hasExactKeys(rawRec, LEGACY_V1_RECORD_KEYS)) {
+      return { ok: false, error: "Legacy surface record has invalid or unexpected fields" };
+    }
+    if (typeof rawRec.tupleKey !== "string" || seenTupleKeys.has(rawRec.tupleKey)) {
+      return { ok: false, error: `Missing or duplicate surface tupleKey "${String(rawRec.tupleKey)}"` };
+    }
+    let parsedTuple: unknown;
+    try {
+      parsedTuple = JSON.parse(rawRec.tupleKey);
+    } catch {
+      return { ok: false, error: `Malformed surface tupleKey "${rawRec.tupleKey}"` };
+    }
+    if (
+      !Array.isArray(parsedTuple) ||
+      parsedTuple.length !== 2 ||
+      typeof parsedTuple[0] !== "string" ||
+      !parsedTuple[0] ||
+      parsedTuple[0].length > 256 ||
+      typeof parsedTuple[1] !== "string" ||
+      !parsedTuple[1] ||
+      parsedTuple[1].length > 256 ||
+      JSON.stringify([parsedTuple[0], parsedTuple[1]]) !== rawRec.tupleKey
+    ) {
+      return { ok: false, error: `Non-canonical or out-of-bounds surface tupleKey "${rawRec.tupleKey}"` };
+    }
+    const [scopeId, surfaceId] = parsedTuple as [string, string];
+    seenTupleKeys.add(rawRec.tupleKey);
+
+    if (
+      !isExactSafeNonNegativeInt(rawRec.surfaceGeneration) ||
+      rawRec.surfaceGeneration < 1 ||
+      !isExactSafeNonNegativeInt(rawRec.stateSchemaVersion) ||
+      rawRec.stateSchemaVersion < 1 ||
+      !isExactSafeNonNegativeInt(rawRec.revision) ||
+      (rawRec.updatedByActor !== null &&
+        (typeof rawRec.updatedByActor !== "string" ||
+          rawRec.updatedByActor.length === 0 ||
+          rawRec.updatedByActor.length > 256)) ||
+      !isSafePlainObject(rawRec.state) ||
+      !Array.isArray(rawRec.opResults) ||
+      !Array.isArray(rawRec.actionReceipts)
+    ) {
+      return { ok: false, error: `Malformed fields in surface record "${rawRec.tupleKey}"` };
+    }
+
+    const cleanRecordState = sanitizeAndCanonicalizeJson(rawRec.state);
+    if (!cleanRecordState.ok || cleanRecordState.utf8Bytes > maxStateBytes) {
+      return { ok: false, error: `Surface state in "${rawRec.tupleKey}" failed validation or byte limit` };
+    }
+    if (rawRec.revision === 0 && rawRec.updatedByActor !== null) {
+      return { ok: false, error: `Surface "${rawRec.tupleKey}" at revision 0 cannot have non-null updatedByActor` };
+    }
+
+    const historicalByRev = new Map<number, { state: JsonObject; canonical: string; utf8Bytes: number }>();
+    historicalByRev.set(rawRec.revision, {
+      state: cleanRecordState.value as JsonObject,
+      canonical: cleanRecordState.canonical,
+      utf8Bytes: cleanRecordState.utf8Bytes,
+    });
+
+    const migratedOps = new Map<string, CompactOpReceipt>();
+    let highestCommitCause: { revision: number; cause: StateCommitCause } | null = null;
+
+    for (const pair of rawRec.opResults) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !isSafePlainObject(pair[1])) {
+        return { ok: false, error: `Invalid opResults entry in "${rawRec.tupleKey}"` };
+      }
+      const [actorOpKey, storedOp] = pair;
+      if (migratedOps.has(actorOpKey)) {
+        return { ok: false, error: `Duplicate opResults key "${actorOpKey}" in "${rawRec.tupleKey}"` };
+      }
+      if (!hasExactKeys(storedOp, LEGACY_V1_STORED_ENTRY_KEYS) || typeof storedOp.fingerprint !== "string" || !isSafePlainObject(storedOp.outcome)) {
+        return { ok: false, error: `Malformed opResults value for "${actorOpKey}" in "${rawRec.tupleKey}"` };
+      }
+      let parsedActorOp: unknown;
+      try {
+        parsedActorOp = JSON.parse(actorOpKey);
+      } catch {
+        return { ok: false, error: `Invalid actorOpKey "${actorOpKey}" in "${rawRec.tupleKey}"` };
+      }
+      if (
+        !Array.isArray(parsedActorOp) ||
+        parsedActorOp.length !== 2 ||
+        typeof parsedActorOp[0] !== "string" ||
+        !parsedActorOp[0] ||
+        parsedActorOp[0].length > 256 ||
+        typeof parsedActorOp[1] !== "string" ||
+        !parsedActorOp[1] ||
+        parsedActorOp[1].length > 256 ||
+        JSON.stringify([parsedActorOp[0], parsedActorOp[1]]) !== actorOpKey
+      ) {
+        return { ok: false, error: `Non-canonical actorOpKey "${actorOpKey}" in "${rawRec.tupleKey}"` };
+      }
+      const [actorId, operationId] = parsedActorOp as [string, string];
+
+      let fpRaw: unknown;
+      try {
+        fpRaw = JSON.parse(storedOp.fingerprint);
+      } catch {
+        return { ok: false, error: `Malformed opResults fingerprint JSON for "${actorOpKey}"` };
+      }
+      if (!isSafePlainObject(fpRaw) || !hasExactKeys(fpRaw, LEGACY_V1_OP_FINGERPRINT_KEYS)) {
+        return { ok: false, error: `Unexpected opResults fingerprint shape for "${actorOpKey}"` };
+      }
+      if (
+        fpRaw.actorId !== actorId ||
+        !validateIdentityNumbers(fpRaw.identity) ||
+        fpRaw.identity.scopeId !== scopeId ||
+        fpRaw.identity.surfaceId !== surfaceId
+      ) {
+        return { ok: false, error: `opResults fingerprint identity/actor mismatch for "${actorOpKey}"` };
+      }
+      if (fpRaw.identity.surfaceGeneration !== rawRec.surfaceGeneration) {
+        return {
+          ok: false,
+          error: `opResults "${actorOpKey}" has surfaceGeneration ${fpRaw.identity.surfaceGeneration} != active ${rawRec.surfaceGeneration} (cannot represent without retired generation history)`,
+        };
+      }
+      if (fpRaw.identity.stateSchemaVersion !== rawRec.stateSchemaVersion) {
+        return {
+          ok: false,
+          error: `opResults "${actorOpKey}" has stateSchemaVersion ${fpRaw.identity.stateSchemaVersion} != record ${rawRec.stateSchemaVersion}`,
+        };
+      }
+      if (!isExactSafeNonNegativeInt(fpRaw.sourceRevision) || !isExactSafeNonNegativeInt(fpRaw.expectedRevision)) {
+        return { ok: false, error: `Invalid revision numbers in opResults fingerprint for "${actorOpKey}"` };
+      }
+
+      const checkedOps = validateAndCanonicalizeOperations(
+        fpRaw.operations,
+        maxOperationsPerCall,
+        Math.max(maxStateBytes * 2, 4_096),
+      );
+      if (!checkedOps.ok) {
+        return { ok: false, error: `Invalid operations in opResults "${actorOpKey}": ${checkedOps.reason}` };
+      }
+      if (checkedOps.operations.some((op) => op.op === "init")) {
+        if (fpRaw.expectedRevision !== 0 || checkedOps.operations.length !== 1) {
+          return { ok: false, error: `Invalid 'init' precondition in opResults "${actorOpKey}"` };
+        }
+      }
+
+      const outcome = storedOp.outcome;
+      if (
+        outcome.kind !== "accepted" ||
+        outcome.operationId !== operationId ||
+        !isExactSafeNonNegativeInt(outcome.revision) ||
+        outcome.revision !== fpRaw.expectedRevision + 1 ||
+        outcome.revision < 1 ||
+        outcome.revision > rawRec.revision ||
+        !isSafePlainObject(outcome.state)
+      ) {
+        return { ok: false, error: `Inconsistent opResults outcome for "${actorOpKey}"` };
+      }
+      if (outcome.identity !== undefined) {
+        if (
+          !validateIdentityNumbers(outcome.identity) ||
+          outcome.identity.scopeId !== scopeId ||
+          outcome.identity.surfaceId !== surfaceId ||
+          outcome.identity.surfaceGeneration !== rawRec.surfaceGeneration ||
+          outcome.identity.stateSchemaVersion !== rawRec.stateSchemaVersion
+        ) {
+          return { ok: false, error: `Mismatched outcome.identity in opResults "${actorOpKey}"` };
+        }
+      }
+      const cleanOutState = sanitizeAndCanonicalizeJson(outcome.state);
+      if (!cleanOutState.ok || cleanOutState.utf8Bytes > maxStateBytes) {
+        return { ok: false, error: `Invalid outcome.state in opResults "${actorOpKey}"` };
+      }
+
+      const existingAtRev = historicalByRev.get(outcome.revision);
+      if (existingAtRev && existingAtRev.canonical !== cleanOutState.canonical) {
+        return {
+          ok: false,
+          error: `Conflicting state snapshots at revision ${outcome.revision} in "${rawRec.tupleKey}"`,
+        };
+      }
+      historicalByRev.set(outcome.revision, {
+        state: cleanOutState.value as JsonObject,
+        canonical: cleanOutState.canonical,
+        utf8Bytes: cleanOutState.utf8Bytes,
+      });
+
+      const opDigest = sha256HexSync(
+        JSON.stringify([
+          FINGERPRINT_VERSION_V1,
+          actorId,
+          scopeId,
+          surfaceId,
+          fpRaw.identity.surfaceGeneration,
+          fpRaw.identity.stateSchemaVersion,
+          fpRaw.sourceRevision,
+          fpRaw.expectedRevision,
+          checkedOps.canonical,
+        ]),
+      );
+      migratedOps.set(actorOpKey, {
+        fingerprintVersion: FINGERPRINT_VERSION_V1,
+        sha256: opDigest,
+        revision: outcome.revision,
+        operationId,
+      });
+
+      if (!highestCommitCause || outcome.revision > highestCommitCause.revision) {
+        highestCommitCause = {
+          revision: outcome.revision,
+          cause: {
+            actorId,
+            operationId,
+            baseRevision: fpRaw.expectedRevision,
+          },
+        };
+      }
+    }
+
+    // Cross-check sequential state transitions wherever baseRevision state is also present
+    for (const pair of rawRec.opResults) {
+      const [actorOpKey, storedOp] = pair as [string, { fingerprint: string; outcome: { revision: number } }];
+      const fp = JSON.parse(storedOp.fingerprint) as { expectedRevision: number; operations: unknown };
+      const baseSnap = fp.expectedRevision === 0 ? { state: {} as JsonObject } : historicalByRev.get(fp.expectedRevision);
+      const targetSnap = historicalByRev.get(storedOp.outcome.revision);
+      if (baseSnap && targetSnap) {
+        const checkedOps = validateAndCanonicalizeOperations(
+          fp.operations,
+          maxOperationsPerCall,
+          Math.max(maxStateBytes * 2, 4_096),
+        );
+        if (checkedOps.ok) {
+          const applied = applyValidatedOperations(baseSnap.state, checkedOps.operations, fp.expectedRevision);
+          if (!applied.ok || !canonicalJsonEquals(applied.next, targetSnap.state)) {
+            return {
+              ok: false,
+              error: `State transition mismatch for opResults "${actorOpKey}" (${fp.expectedRevision} -> ${storedOp.outcome.revision})`,
+            };
+          }
+        }
+      }
+    }
+
+    const migratedActions = new Map<string, CompactActionReceipt>();
+    for (const pair of rawRec.actionReceipts) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !isSafePlainObject(pair[1])) {
+        return { ok: false, error: `Invalid actionReceipts entry in "${rawRec.tupleKey}"` };
+      }
+      const [actorReqKey, storedAct] = pair;
+      if (migratedActions.has(actorReqKey)) {
+        return { ok: false, error: `Duplicate actionReceipts key "${actorReqKey}" in "${rawRec.tupleKey}"` };
+      }
+      if (migratedOps.has(actorReqKey)) {
+        return { ok: false, error: `ID collision between opResults and actionReceipts for "${actorReqKey}"` };
+      }
+      if (!hasExactKeys(storedAct, LEGACY_V1_STORED_ENTRY_KEYS) || typeof storedAct.fingerprint !== "string" || !isSafePlainObject(storedAct.outcome)) {
+        return { ok: false, error: `Malformed actionReceipts value for "${actorReqKey}" in "${rawRec.tupleKey}"` };
+      }
+      let parsedActorReq: unknown;
+      try {
+        parsedActorReq = JSON.parse(actorReqKey);
+      } catch {
+        return { ok: false, error: `Invalid actorReqKey "${actorReqKey}" in "${rawRec.tupleKey}"` };
+      }
+      if (
+        !Array.isArray(parsedActorReq) ||
+        parsedActorReq.length !== 2 ||
+        typeof parsedActorReq[0] !== "string" ||
+        !parsedActorReq[0] ||
+        parsedActorReq[0].length > 256 ||
+        typeof parsedActorReq[1] !== "string" ||
+        !parsedActorReq[1] ||
+        parsedActorReq[1].length > 256 ||
+        JSON.stringify([parsedActorReq[0], parsedActorReq[1]]) !== actorReqKey
+      ) {
+        return { ok: false, error: `Non-canonical actorReqKey "${actorReqKey}" in "${rawRec.tupleKey}"` };
+      }
+      const [actorId, requestId] = parsedActorReq as [string, string];
+
+      let fpRaw: unknown;
+      try {
+        fpRaw = JSON.parse(storedAct.fingerprint);
+      } catch {
+        return { ok: false, error: `Malformed actionReceipts fingerprint JSON for "${actorReqKey}"` };
+      }
+      if (!isSafePlainObject(fpRaw) || !hasExactKeys(fpRaw, LEGACY_V1_ACTION_FINGERPRINT_KEYS)) {
+        return { ok: false, error: `Unexpected actionReceipts fingerprint shape for "${actorReqKey}"` };
+      }
+      if (
+        fpRaw.actorId !== actorId ||
+        !validateIdentityNumbers(fpRaw.identity) ||
+        fpRaw.identity.scopeId !== scopeId ||
+        fpRaw.identity.surfaceId !== surfaceId
+      ) {
+        return { ok: false, error: `actionReceipts fingerprint identity/actor mismatch for "${actorReqKey}"` };
+      }
+      if (fpRaw.identity.surfaceGeneration !== rawRec.surfaceGeneration) {
+        return {
+          ok: false,
+          error: `actionReceipts "${actorReqKey}" has surfaceGeneration ${fpRaw.identity.surfaceGeneration} != active ${rawRec.surfaceGeneration}`,
+        };
+      }
+      if (fpRaw.identity.stateSchemaVersion !== rawRec.stateSchemaVersion) {
+        return {
+          ok: false,
+          error: `actionReceipts "${actorReqKey}" has stateSchemaVersion ${fpRaw.identity.stateSchemaVersion} != record ${rawRec.stateSchemaVersion}`,
+        };
+      }
+      if (
+        !isExactSafeNonNegativeInt(fpRaw.sourceRevision) ||
+        !isExactSafeNonNegativeInt(fpRaw.expectedStateRevision) ||
+        typeof fpRaw.action !== "string" ||
+        !fpRaw.action ||
+        fpRaw.action.length > 256 ||
+        RESERVED_PROTOTYPE_KEYS.has(fpRaw.action)
+      ) {
+        return { ok: false, error: `Invalid action envelope in actionReceipts "${actorReqKey}"` };
+      }
+
+      const cleanPayload = sanitizeAndCanonicalizeJson(fpRaw.payload);
+      if (!cleanPayload.ok || cleanPayload.utf8Bytes > maxActionPayloadBytes) {
+        return { ok: false, error: `Invalid or oversized payload in actionReceipts "${actorReqKey}"` };
+      }
+
+      let checkedSave: { operationId: string; canonical: string } | null = null;
+      if (fpRaw.saveOperations !== null && fpRaw.saveOperations !== undefined) {
+        if (!isSafePlainObject(fpRaw.saveOperations)) {
+          return { ok: false, error: `Invalid saveOperations in actionReceipts "${actorReqKey}"` };
+        }
+        const saveOpId = fpRaw.saveOperations.operationId;
+        if (typeof saveOpId !== "string" || !saveOpId || saveOpId.length > 256 || saveOpId === requestId) {
+          return { ok: false, error: `Invalid or conflicting saveOperations.operationId in "${actorReqKey}"` };
+        }
+        const validatedSaveOps = validateAndCanonicalizeOperations(
+          fpRaw.saveOperations.operations,
+          maxOperationsPerCall,
+          Math.max(maxStateBytes * 2, 4_096),
+        );
+        if (!validatedSaveOps.ok) {
+          return { ok: false, error: `Invalid saveOperations in "${actorReqKey}": ${validatedSaveOps.reason}` };
+        }
+        const matchingSaveOp = migratedOps.get(JSON.stringify([actorId, saveOpId]));
+        if (!matchingSaveOp || matchingSaveOp.revision !== fpRaw.expectedStateRevision + 1) {
+          return {
+            ok: false,
+            error: `actionReceipts "${actorReqKey}" saveOperations "${saveOpId}" lacks matching opResults commit`,
+          };
+        }
+        checkedSave = { operationId: saveOpId, canonical: validatedSaveOps.canonical };
+      }
+
+      const outcome = storedAct.outcome;
+      const expectedCommittedRev = checkedSave ? fpRaw.expectedStateRevision + 1 : fpRaw.expectedStateRevision;
+      if (
+        outcome.kind !== "receipt" ||
+        outcome.requestId !== requestId ||
+        typeof outcome.actionId !== "string" ||
+        !outcome.actionId ||
+        seenActionIds.has(outcome.actionId) ||
+        !isExactSafeNonNegativeInt(outcome.committedStateRevision) ||
+        outcome.committedStateRevision !== expectedCommittedRev ||
+        outcome.committedStateRevision > rawRec.revision ||
+        !isSafePlainObject(outcome.state)
+      ) {
+        return { ok: false, error: `Inconsistent actionReceipts outcome for "${actorReqKey}"` };
+      }
+      seenActionIds.add(outcome.actionId);
+      const actNumMatch = /^act_(\d+)$/.exec(outcome.actionId);
+      if (actNumMatch) {
+        maxObservedActionNum = Math.max(maxObservedActionNum, Number(actNumMatch[1]));
+      }
+
+      const cleanActState = sanitizeAndCanonicalizeJson(outcome.state);
+      if (!cleanActState.ok || cleanActState.utf8Bytes > maxStateBytes) {
+        return { ok: false, error: `Invalid outcome.state in actionReceipts "${actorReqKey}"` };
+      }
+      const existingAtCommit = historicalByRev.get(outcome.committedStateRevision);
+      if (existingAtCommit && existingAtCommit.canonical !== cleanActState.canonical) {
+        return {
+          ok: false,
+          error: `Conflicting action outcome state at revision ${outcome.committedStateRevision} in "${rawRec.tupleKey}"`,
+        };
+      }
+      if (outcome.committedStateRevision > 0 && !existingAtCommit) {
+        historicalByRev.set(outcome.committedStateRevision, {
+          state: cleanActState.value as JsonObject,
+          canonical: cleanActState.canonical,
+          utf8Bytes: cleanActState.utf8Bytes,
+        });
+      }
+
+      const actionDigest = sha256HexSync(
+        JSON.stringify([
+          FINGERPRINT_VERSION_V1,
+          actorId,
+          scopeId,
+          surfaceId,
+          fpRaw.identity.surfaceGeneration,
+          fpRaw.identity.stateSchemaVersion,
+          fpRaw.sourceRevision,
+          fpRaw.expectedStateRevision,
+          fpRaw.action,
+          cleanPayload.canonical,
+          checkedSave ? [checkedSave.operationId, checkedSave.canonical] : null,
+        ]),
+      );
+
+      migratedActions.set(actorReqKey, {
+        fingerprintVersion: FINGERPRINT_VERSION_V1,
+        sha256: actionDigest,
+        actionId: outcome.actionId,
+        requestId,
+        committedStateRevision: outcome.committedStateRevision,
+      });
+
+      verifiedActionsByTupleAndActorReq.set(`${rawRec.tupleKey}::${actorReqKey}`, {
+        tupleKey: rawRec.tupleKey,
+        actorId,
+        requestId,
+        actionId: outcome.actionId,
+        identity: cloneIdentity(fpRaw.identity),
+        sourceRevision: fpRaw.sourceRevision,
+        action: fpRaw.action,
+        payloadCanonical: cleanPayload.canonical,
+        committedStateRevision: outcome.committedStateRevision,
+        stateCanonical: cleanActState.canonical,
+      });
+    }
+
+    if (migratedOps.size + migratedActions.size > maxIdempotencyPerSurface) {
+      return {
+        ok: false,
+        error: `Surface "${rawRec.tupleKey}" idempotency entries (${migratedOps.size + migratedActions.size}) exceed limit (${maxIdempotencyPerSurface})`,
+      };
+    }
+
+    const sortedHistory = Array.from(historicalByRev.entries())
+      .filter(([rev]) => rev > 0)
+      .sort(([a], [b]) => a - b);
+    const recentSnapshots: RecentRevisionSnapshot[] = [];
+    for (const [rev, snap] of sortedHistory.slice(-maxRecentSnapshots)) {
+      if (snap.utf8Bytes <= maxRecentSnapshotBytes) {
+        recentSnapshots.push({ revision: rev, state: snap.state, utf8Bytes: snap.utf8Bytes });
+      }
+    }
+    let ringBytes = recentSnapshots.reduce((acc, item) => acc + (item.utf8Bytes ?? 0), 0);
+    while (recentSnapshots.length > 0 && ringBytes > maxRecentSnapshotBytes) {
+      const dropped = recentSnapshots.shift()!;
+      ringBytes -= dropped.utf8Bytes ?? 0;
+    }
+
+    const inferredLastCause: StateCommitCause | null =
+      highestCommitCause &&
+      highestCommitCause.revision === rawRec.revision &&
+      (rawRec.updatedByActor === null || highestCommitCause.cause.actorId === rawRec.updatedByActor)
+        ? highestCommitCause.cause
+        : null;
+
+    migratedRecords.push({
+      tupleKey: rawRec.tupleKey,
+      surfaceGeneration: rawRec.surfaceGeneration,
+      stateSchemaVersion: rawRec.stateSchemaVersion,
+      revision: rawRec.revision,
+      state: cleanRecordState.value as JsonObject,
+      updatedByActor: rawRec.updatedByActor as string | null,
+      lastCause: inferredLastCause,
+      recentSnapshots: recentSnapshots.map(({ revision, state }) => ({ revision, state })),
+      opResults: Array.from(migratedOps.entries()),
+      actionReceipts: Array.from(migratedActions.entries()),
+    });
+  }
+
+  const migratedOutbox: OutboxActionRecord[] = [];
+  const seenOutboxActionIds = new Set<string>();
+  for (const rawOut of raw.outbox) {
+    if (!isSafePlainObject(rawOut) || !hasExactKeys(rawOut, LEGACY_V1_OUTBOX_KEYS)) {
+      return { ok: false, error: "Legacy outbox entry has invalid or unexpected fields" };
+    }
+    if (
+      typeof rawOut.actionId !== "string" ||
+      !rawOut.actionId ||
+      seenOutboxActionIds.has(rawOut.actionId) ||
+      typeof rawOut.requestId !== "string" ||
+      !rawOut.requestId ||
+      typeof rawOut.actorId !== "string" ||
+      !rawOut.actorId ||
+      typeof rawOut.action !== "string" ||
+      !rawOut.action ||
+      RESERVED_PROTOTYPE_KEYS.has(rawOut.action) ||
+      !validateIdentityNumbers(rawOut.identity) ||
+      !isExactSafeNonNegativeInt(rawOut.sourceRevision) ||
+      !isExactSafeNonNegativeInt(rawOut.committedStateRevision) ||
+      !isSafePlainObject(rawOut.stateSnapshot)
+    ) {
+      return { ok: false, error: "Malformed or duplicate legacy outbox entry" };
+    }
+    seenOutboxActionIds.add(rawOut.actionId);
+
+    const tupleKey = JSON.stringify([rawOut.identity.scopeId, rawOut.identity.surfaceId]);
+    const actorReqKey = JSON.stringify([rawOut.actorId, rawOut.requestId]);
+    const matchingReceipt = verifiedActionsByTupleAndActorReq.get(`${tupleKey}::${actorReqKey}`);
+    if (!matchingReceipt) {
+      return {
+        ok: false,
+        error: `Legacy outbox entry "${rawOut.actionId}" lacks matching surface actionReceipt`,
+      };
+    }
+    const cleanOutPayload = sanitizeAndCanonicalizeJson(rawOut.payload);
+    const cleanOutSnap = sanitizeAndCanonicalizeJson(rawOut.stateSnapshot);
+    if (!cleanOutPayload.ok || !cleanOutSnap.ok) {
+      return { ok: false, error: `Legacy outbox entry "${rawOut.actionId}" payload/stateSnapshot invalid` };
+    }
+    if (
+      matchingReceipt.actionId !== rawOut.actionId ||
+      matchingReceipt.identity.surfaceGeneration !== rawOut.identity.surfaceGeneration ||
+      matchingReceipt.identity.stateSchemaVersion !== rawOut.identity.stateSchemaVersion ||
+      matchingReceipt.sourceRevision !== rawOut.sourceRevision ||
+      matchingReceipt.action !== rawOut.action ||
+      matchingReceipt.payloadCanonical !== cleanOutPayload.canonical ||
+      matchingReceipt.committedStateRevision !== rawOut.committedStateRevision ||
+      matchingReceipt.stateCanonical !== cleanOutSnap.canonical
+    ) {
+      return {
+        ok: false,
+        error: `Legacy outbox entry "${rawOut.actionId}" disagrees with stored actionReceipt`,
+      };
+    }
+
+    migratedOutbox.push({
+      actionId: rawOut.actionId,
+      requestId: rawOut.requestId,
+      actorId: rawOut.actorId,
+      identity: cloneIdentity(rawOut.identity),
+      sourceRevision: rawOut.sourceRevision,
+      action: rawOut.action,
+      payload: cleanOutPayload.value,
+      committedStateRevision: rawOut.committedStateRevision,
+      stateSnapshot: cleanOutSnap.value as JsonObject,
+    });
+  }
+
+  if (raw.actionSeq < maxObservedActionNum) {
+    return {
+      ok: false,
+      error: `Legacy snapshot actionSeq (${raw.actionSeq}) is behind observed actionId (${maxObservedActionNum})`,
+    };
+  }
+
+  const v2Snap: SerializedEngineSnapshotV2 = {
+    snapshotFormat: SNAPSHOT_FORMAT_V2,
+    version: 2,
+    actionSeq: raw.actionSeq,
+    outbox: migratedOutbox,
+    records: migratedRecords,
+  };
+  const v2Json = JSON.stringify(v2Snap);
+  try {
+    AuthoritativeStateEngine.fromSnapshot(PERMISSIVE_SNAPSHOT_VALIDATOR, v2Json, options);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Migrated V2 snapshot failed verification: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  return { ok: true, snapshotJson: v2Json };
+}
+
+/**
+ * Canonical host-facing stateless migration entry point (`v27 §33`):
+ * converts a pre-V2 `AuthoritativeStateEngine` JSON string into `sprout-engine-snapshot/v2`
+ * without performing any I/O or guessing `SourceAuthority` state, returning `{ ok: true, snapshot }`
+ * or `{ ok: false, reason }` without throwing on malformed input.
+ */
+export function migrateLegacyEngineSnapshot(
+  legacyEngineText: string,
+  options?: AuthoritativeEngineOptions,
+): LegacyEngineMigrationResult {
+  const res = migrateLegacyV1SnapshotToV2(legacyEngineText, options);
+  return res.ok ? { ok: true, snapshot: res.snapshotJson } : { ok: false, reason: res.error };
 }

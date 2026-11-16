@@ -1,3 +1,180 @@
+# Notes for step 5 (the 13 rulings of SPEC section 15, the ruled portable contract, remote resources)
+
+Design source: `DECISIONS-step3.txt` (= SPEC-latest section 15: 13 rulings on the session
+step, the `portable-primitives/1` contract in item 9, the "two more connections" and the
+minimal acceptance vectors), and one more ruling that arrived during the step: remote
+resources must not bypass the host. **Where the notes of steps 1 to 4 below say something
+else, this section holds** (in particular: who may write shared state, how pending
+operations behave, the dispatch input, `maxCatchUpMs`, the primitive schema, cutting and
+clamping, what `inert` means, an empty tree in a preview, remote images under web-open/1).
+
+**Not run in a browser.** Everything is vitest (node, jsdom); the demo was built once and
+not opened. No Kotlin. No model API, no server state, no ESM loader (not started, as asked).
+
+## Ruling by ruling
+
+Commits: `bec5a47` (9), `4da55f8` (4), `90b43cb` (5, 6), `8ceb7d9` (10), `b4f5f6d`
+(1, 2, 3, 7, 13, extras), `ccc2a66` (11, 12), `9bab7c4` (resources); this file, the
+READMEs and BENCH.md in the commit after them.
+
+| # | Ruling (short) | Status | What / where | Not done, and why |
+|---|---|---|---|---|
+| 1 | finishSource: a new guest unless the instance only ever ran the same strict program whole; transactional; failure keeps the picture, read-only; candidate counts in the page budget; generation unchanged | **Already matched** (step 4), with two real differences fixed in `b4f5f6d` | (a) Reuse is now refused when an event or a tick reached the instance (`touched`): the stricter reading of "compatible initial baseline"; step 4 kept such an instance. (b) `prepare({ budget: { maxGuests, maxGuestMemoryBytes } })`: the candidate needs room, else `LIMIT_EXCEEDED` and `final-invalid`; `createSurface` throws `BudgetError`. Hand-derived: session-semantic "1 (finishSource)" x4 | The budget counts guest instances and their memory LIMITS only: not source size, frames or compile work across a page (ruling 8 names them). "Fixed random source" for a semantic comparison: there is none (`Math.random` is QuickJS's own) |
+| 2 | Preview interaction and edits: no heap migration; external operations closed in a preview; a non-prefix edit is a new revision and epoch; the host says that a preview is one | **Matched** (steps 3, 4) + `b4f5f6d` | The renderer shows a preview note (`data-sprout-preview-note`, `renderPreviewNote`); the old picture of a replaced source is inert with reason `source-replaced` and says so | "The host saves native input drafts and selection across a source switch": not done. A field keeps its DOM node (and text) only while its node id stays; nothing is saved across revisions. Text in composition is not sent (step 4), and is lost with the field |
+| 3 | Preview writes: suppressed and rolled back in the same frame; `EFFECT_SUPPRESSED`; no queue, no replay; if the render after the rollback fails the old picture is read-only | **Matched** (step 3) + `b4f5f6d` | New: when the rollback's render fails the frame with the unsaved value is not shown and the picture is inert (`frame-rejected`). Hand-derived: "streaming sends nothing; the rebuild at finish proposes the initial state exactly once" | "The renderer shows controls that need persistence as not submittable": the renderer cannot know which control writes; it marks the whole block as a preview instead |
+| 4 | Effect origins: only a formal interaction may propose shared writes and external intents; render, module, useEffect / cleanup, timers may not; a callback does not inherit a click | **Implemented** `4da55f8` | Guest: `origin` (module / render / effect / timer / event); a setter or `raft.reply` / `raft.openLink` outside "event" does nothing and calls `__denied`; host functions are captured and deleted from the global; every entry point asks the host (`__enter`) and refuses a call from agent code. Session: `EFFECT_SUPPRESSED` with `[origin: ...]`, nothing queued; a write arriving in a call that is not an event is taken back. Step 3 let a timer write: gone. Hand-derived: "4 (effect origins)" x5 | Promise jobs still never run, so "a promise started by a click" cannot be observed either way |
+| 5 | initState is a proposal with `defaults`, `schemaVersion`; ids unrepeatable across mounts; ids checked inside scope + surface + generation; no silent colliding default | **Implemented** `90b43cb` | `initState { expectedRevision: 0, defaults, schemaVersion }` (was `state`); default id `<sessionInstanceId>.<n>` (128 random bits from `crypto.getRandomValues` in `prepare()`, one counter per `prepare()`); an id that repeats / is empty / no crypto and no `host.newId`: `UNSUPPORTED_CAPABILITY`, the write is taken back. Receipts may carry `surfaceId` / `surfaceGeneration` | "The same request retried keeps its id, a different body is refused": the session emits each effect once; retrying is the outbox's (not in this repository). `schemaVersion` is an option echoed, nothing reads it. "scope" is not a session concept: only surface id and generation are checked |
+| 6 | Pending overlay: one write out per surface; accepted own predecessor keeps valid followers and sends the next; a concurrent snapshot does not get the old next values (`STATE_CONFLICT`, not recomputed, not resent); late receipts converge by revision | **Implemented** `90b43cb` | `sharedOps.ts` (`out`, `withdrawAll`, `next`), `surface.ts` `applyState` / `concurrent`; `FrameResult.droppedOperations` is the "unsaved draft" hand-back. Step 3 kept pending operations on top of a newer snapshot: gone. Hand-derived: "6 (pending overlay)" x4 | A host that never answers the request that is out stalls the surface's queue (bounded: 32, then `STATE_QUEUE_FULL`): there is no timeout. See DECISION NEEDED 5 |
+| 7 | Clock: paused while hidden / background, `maxCatchUpMs` 0 by default, host may choose 0..1000; overdue interval once. reducedMotion: do not claim it until wired | **Implemented** `b4f5f6d` (clock); reducedMotion **NOT implemented** | Default 0 (was 1000); a value outside 0..1000 is brought into the range; `capabilityManifest(..., hostDefaults)` can state `maxCatchUpMs`. Hand-derived: "7 (clock)" | reducedMotion is stored and changes nothing: it is `false` in `surface.capabilities()` and a host that asks for it gets `UNSUPPORTED_CAPABILITY`. No "pausable animation" marking, no CSS / SMIL switch in the renderer. Reason: it needs the animation marking the ruling asks for, which is a design step, not a wiring one |
+| 8 | Isolation: a runtime per surface in one wasm instance is the stated v1 Web boundary; do not call it per-block wasm / process | **Already matched** (wording checked in README, BENCH.md, demo) | BENCH.md now says that "QuickJS used" is one heap's account, not the browser's total | Linear memory and peak are still not measured; no wasm pool (the ruling makes it optional) |
+| 9 | portable-primitives/1: the narrow contract (props, layout, units, SVG), no clamp / cut | **Implemented** `bec5a47` | Protocol `primitives.ts` (+ defaults, units, rules as data), validator `portable.ts`, renderer `portable.ts`, the guide. Hand-derived: `portable-semantic.json` (108 checks), renderer `portable.test.tsx` | No Kotlin run ("TS / Kotlin same value" is half shown). No layout was measured in a browser (jsdom: declared CSS only). Gradient interpolation is the browser's SVG one, not the ruled premultiplied one. `lineHeight` is checked against `fontSize` only inside one style object. The web host's default font is the page's (not stated as numbers unless the host passes `hostDefaults`). Text direction for `start` / `end` is the page's, not a host locale setting |
+| 10 | dispatch: one form, `args` always an array, a schema per event, `INVALID_EVENT`; FrameResult shape accepted | **Implemented** `8ceb7d9` | `EVENT_ARGUMENTS`, `checkHandlerArguments`; `DispatchInput.event` is gone; `surfaceGeneration` checked when given. Hand-derived: "10 (dispatch and INVALID_EVENT)" and `eventArguments` (40 cases) | "The input limit is shown while editing": only once it is passed (the field keeps the text, `aria-invalid`, and the frame says "longer than 4000 characters"). No `maxLength` is set (it would cut an input method's text) |
+| 11 | Host envelope: `surfaceGeneration` etc.; TS and schema say the same; complete-frame vectors | **Implemented** `ccc2a66` | `HostEnvelope.surfaceGeneration`; the `runtimeEpoch` comment; a test keeps the type's fields and the schema's properties equal; `semantic.json` `envelopes` (10 cases); session scenario "11 (host envelope)" x2 | "Changing the catalog needs a new instance": true by construction (a surface has one), nothing renegotiates |
+| 12 | The `r` segment: fixed component-return boundary, three segment kinds, vectors | **Already matched** in code; written down and vectors added `ccc2a66` | Protocol README grammar; `semantic.json` `idCases` (nested components, fragment, explicit key `r` and `n:0`, a returned list) | - |
+| 13 | Rejected frame: the picture may stay but must be read-only and say so; no replay; one full-snapshot recovery for references only | **Implemented** `b4f5f6d` | `inertReason` (`frame-rejected`); the guest keeps ticking and the next valid frame restores; the renderer marks and explains. Hand-derived: "13 (rejected frames)" | The optional committed-handler-table optimisation is not done (the ruling says not to claim it) |
+| + | A legal `root: []` is committed; `EMPTY_TREE` must not swallow it | **Implemented** `b4f5f6d` | Committed also in a preview; only a preview whose source does not compile strictly as it stands keeps the old tree (`EMPTY_TREE`). Hand-derived: "extra (empty root)" | See DECISION NEEDED 7 |
+| + | Capabilities are not accepted and ignored | **Implemented** `b4f5f6d` | `SUPPORTED_CAPABILITIES`, `surface.capabilities()`, a diagnostic for an unimplemented one, a guest `useAction` that throws `UNSUPPORTED_CAPABILITY`, `capabilities: { sharedState: false }` switches off | No `useAction`, no ESM, no result callback (not started, as asked) |
+| R | Remote resources do not bypass the host (arrived during the step) | **Implemented** `9bab7c4` | Validator `openMode.ts` "RESOURCES", prop kind `resource`, `RESOURCE_BLOCKED`, `MAX_DATA_IMAGE_CHARS`; `SurfaceHost.resolveResource`, `SproutHostAdapters.resolveResource`; demo sample + toggle. Hand-derived: `resources-semantic.json` (14 cases) | CSS is never resolved (always denied), also with a resolver. The renderer does not check URLs a second time (it draws the validated tree). A resolver's answer is only refused when it is a script URL. Never watched in a browser's network panel |
+| - | Performance record (appended to the ruling) | Bench re-run once | `packages/session/BENCH.md`; step 3's numbers kept in `scripts/bench-history.md` | Desktop only, no renderer, no Android |
+
+## What changed for a caller (breaking)
+
+- `surface.dispatch({ ..., args })`: `event` is gone; arguments are checked, not cut.
+- `Effect` `initState`: `defaults` + `schemaVersion` instead of `state`. `proposeState`: at most one out; the next one is an effect of the `applyState` call that confirms it.
+- `host.newId` must return ids that never repeat; default ids are `<sessionInstanceId>.<n>`.
+- `FrameResult.inert` is also true for a rejected frame and a replaced source (`inertReason`); `FrameResult.droppedOperations`.
+- `Prepared.sessionInstanceId`; `prepare({ budget, sessionInstanceId })`; `Surface.inertReason()`, `Surface.capabilities()`.
+- `limits.maxCatchUpMs` default 0, at most 1000.
+- Validator: `boundHandlerArguments` -> `checkHandlerArguments`; a `string` prop over its max and a `number` prop out of range are DROPPED (every catalog); `capabilityManifest` has `portable` and `hostDefaults`; `ValidateOptions.resolveResource`.
+- Renderer: `Dispatch` returns a boolean; `MAX_SVG_WIDTH` is gone (an svg is not capped or scaled); `eventFields(event, kind)`.
+- Portable programs: sizes and coordinates are numbers; colours are hex / `currentColor` / black / white / transparent. `cx="12"`, `fill="tomato"`, `padding: "1em"`, `margin`, `flexGrow` are dropped with `PROP_DROPPED`. The guide says so and its example was rewritten.
+- web-open/1: a remote `<img>` is its alt text unless the host resolves it.
+
+## Hand-derived vectors, and the two times a vector was wrong
+
+`portable-semantic.json`, `resources-semantic.json`, `session-semantic.json` and the new
+parts of `semantic.json` were written from the rulings' text before being run. They were
+typed through a helper that only stores literals (and repeats a character for the long
+strings); no expectation in them was computed. Outcomes of the first runs:
+
+- A frame in `portable-semantic.json` ("transforms and events of a drawing") was typed
+  with its event object in the `g` field: malformed input, corrected.
+- "an instance is kept only if ..." first expected a declarations-only preview to keep
+  its instance at finish. Such a preview is loaded statement by statement, which ruling 1
+  names as a reason to rebuild: the vector's premise was wrong and it says so now.
+- `resources-semantic.json` found a real gap: a `data:image/` URL over the limit was
+  dropped as a too-long attribute (`PROP_DROPPED`, the `<img>` left without `src`)
+  instead of blocked with its fallback. Fixed in the validator.
+- The preview case of "a legal empty tree ..." led to the rule under DECISION NEEDED 7
+  (a renderer test showed an unfinished prefix blanking the previous picture).
+- Everything else passed on the first run.
+
+## DECISION NEEDED (step 5; the stricter reading is implemented in each)
+
+1. **A digit string is not a number under portable/1** (`cx="12"`, `width="100"` are
+   dropped). The ruling excludes px / % / em / auto / calc strings for box lengths and
+   says "number"; it does not mention plain digit strings, nor strings for SVG
+   coordinates. Other reading: `"12"` is 12. Agents write `cx="12"` all the time.
+2. **An invalid combination drops the whole `style` prop.** Other reading of "reject the
+   corresponding style": drop only the properties involved. Also mine: padding is
+   compared with `width` and `maxWidth` (`height`, `maxHeight`); borders are not counted.
+3. **Text items**: a run of strings is one item and a run of spans is one item, so
+   `text <span>x</span> text` in a div is three items. Other reading: any run of strings
+   and spans is one inline text item.
+4. **No cutting or clamping in ANY catalog**, not only in the primitives (the ruling's
+   last bullet of 9b read broadly). Consequence: raft-ui `Input` has `value: str(2000)`
+   while a change event carries up to 4000 characters, so a controlled field between
+   2001 and 4000 characters loses its `value` prop. Other reading: primitives only.
+5. **One write out per surface includes a request whose overlay was withdrawn**: nothing
+   else is sent until it is answered. Other reading: after a concurrent snapshot the next
+   write may go at once (two requests in flight).
+6. **No reuse of an instance at finish after an event or a tick** (ruling 1). Other
+   reading (step 4's): keep it when all it ever ran is the strict program.
+7. **An empty tree in a preview is committed only when the source so far is a complete
+   program** (it compiles strictly); otherwise the old tree stays (`EMPTY_TREE`). Other
+   readings: always commit (an unfinished `return` blanks the previous picture for a
+   moment), or never in a preview (a legal clearing is swallowed until finish).
+8. **Canonical forms are mine**: `#rrggbbaa`, the transform text, `"x y w h"`, font weight
+   as a number, colour names case-sensitive, coordinates within +-1,000,000, a
+   `data:image/` limit of 8000 characters, `type` / `key` / `code` at most 64.
+9. **A `url(#id)` that names no gradient drops the prop** (the shape then has the default
+   fill `currentColor`). Alternative: paint nothing.
+10. **`source-replaced` is inert**: the previous picture dims as soon as a new revision
+    starts streaming. Alternative: only say so, without the inert styling.
+11. **An image with one blocked candidate (`srcSet`) is replaced whole**; a relative URL is
+    never offered to the resolver; a resolver's answer is trusted except for script URLs.
+12. **A host's `maxCatchUpMs` outside 0..1000 is brought into the range** silently (it is
+    host configuration, not guest data). Alternative: refuse to create the surface.
+13. **`initState` carries no operation id** (the answer is a snapshot).
+14. The catalog's `tspan` cannot be used any more: a primitive `text` holds strings only.
+15. Still open from step 4: 1, 2, 6 to 9, 11 to 13 of that list. Its items 3, 4, 5 and 10
+    are answered by rulings 1, 9 and the resource ruling.
+
+## Not done in this step
+
+- Everything in the last column of the table.
+- No browser, no Kotlin, no Android; the demo was built and not opened.
+- `packages/compiler` did not change: `compiler.iife.js` was not rebuilt.
+- The protocol's catalog JSON Schema was still not run against `RAFT_UI_CATALOG`.
+- No test removes a defence and shows the corresponding case failing.
+
+## Tests (step 5)
+
+Each run as `pnpm exec vitest run <file> --maxWorkers=1` in the package directory, one
+file at a time, after the last source change. **763 tests in 33 files, all passing, no
+failures** (step 4: 541 in 28).
+
+| File | Tests passed |
+|---|---|
+| `packages/compiler/tests/genuiCells.test.ts` | 18 / 18 |
+| `packages/compiler/tests/genuiImports.test.ts` | 36 / 36 |
+| `packages/compiler/tests/genuiStreamCompiler.test.ts` | 57 / 57 |
+| `packages/compiler/tests/genuiStreamText.test.ts` | 3 / 3 |
+| `packages/protocol/tests/protocol.test.ts` | 16 / 16 |
+| `packages/validator/tests/genuiOpenMode.test.ts` | 20 / 20 |
+| `packages/validator/tests/portableSemantic.test.ts` | 108 / 108 |
+| `packages/validator/tests/resourcesSemantic.test.ts` | 14 / 14 |
+| `packages/validator/tests/semantic.test.ts` | 17 / 17 |
+| `packages/validator/tests/shareTree.test.ts` | 3 / 3 |
+| `packages/validator/tests/vectors.test.ts` | 56 / 56 |
+| `packages/runtime/tests/genuiCells.test.ts` | 29 / 29 |
+| `packages/runtime/tests/genuiFrame.test.ts` | 13 / 13 |
+| `packages/runtime/tests/genuiRuntime.test.ts` | 12 / 12 |
+| `packages/runtime/tests/genuiSharedState.test.ts` | 3 / 3 |
+| `packages/runtime/tests/genuiStreamCompiler.test.ts` | 13 / 13 |
+| `packages/runtime/tests/genuiTimers.test.ts` | 9 / 9 |
+| `packages/session/tests/contract.test.ts` | 60 / 60 |
+| `packages/session/tests/frameGate.test.ts` | 6 / 6 |
+| `packages/session/tests/semantic.test.ts` | 12 / 12 |
+| `packages/session/tests/sessionCapabilities.test.ts` | 3 / 3 |
+| `packages/session/tests/sessionEffects.test.ts` | 14 / 14 |
+| `packages/session/tests/sessionEvents.test.ts` | 15 / 15 |
+| `packages/session/tests/sessionSemantic.test.ts` | 70 / 70 |
+| `packages/session/tests/sessionSource.test.ts` | 17 / 17 |
+| `packages/session/tests/sessionStreaming.test.ts` | 64 / 64 |
+| `packages/session/tests/sessionTimers.test.ts` | 8 / 8 |
+| `packages/renderer-react/tests/host.test.tsx` | 12 / 12 |
+| `packages/renderer-react/tests/input.test.tsx` | 8 / 8 |
+| `packages/renderer-react/tests/portable.test.tsx` | 6 / 6 |
+| `packages/renderer-react/tests/surface.test.tsx` | 20 / 20 |
+| `packages/catalog-raft-ui/tests/catalog.test.ts` | 14 / 14 |
+| `packages/catalog-raft-ui/tests/render.test.tsx` | 7 / 7 |
+
+Typecheck: `tsrs --noEmit -p tsconfig.json` passes in the seven packages and in `demo`.
+The six changed packages build (`pnpm run build` in each). Demo:
+`NODE_OPTIONS=--max-old-space-size=2048 timeout 600 pnpm exec vite build`, run once, built
+in 976 ms, no errors (the `"use client"` warnings of step 4 again); `index-*.js` 758,794
+bytes (223,570 gzip; step 4: 731,526 / 214,642).
+
+Bench (`pnpm run bench`, once): no material change against step 3. p95, step 3 -> now:
+appendSource large / 64 3.40 -> 3.37 ms; finishSource large 6.69 -> 6.52 ms, small
+2.78 -> 3.01 ms; dispatch large 2.76 -> 2.74 ms (still over the 2 ms draft target);
+tick (242 nodes) 1.80 -> 1.78 ms; one-shot large 4.16 -> 4.08 ms; `createSurface`
+p50 2.08 -> 2.21 ms (p95 2.95 -> 3.85 ms, 40 samples); QuickJS heap per surface
+176 -> 181 KiB (the guest runtime grew). One run each: differences of this size are noise.
+
+---
+
 # Notes for step 4 (web renderer, raft-ui catalog, demo; three changes to existing packages)
 
 Design source: SPEC-latest (v0.5) sections 2, 3, 7, 8, 9, 12, 14, and the architect's ruling

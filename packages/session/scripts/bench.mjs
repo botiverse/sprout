@@ -1,7 +1,7 @@
 // Measures the session on this machine and writes packages/session/BENCH.md.
 //   pnpm run bench        (= node scripts/build-bench.mjs && node --expose-gc dist-bench/bench.mjs)
 // One process, no workers. Not a test: nothing here passes or fails.
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import { dirname, join } from "node:path";
@@ -222,6 +222,8 @@ say();
 say("- **Desktop, not a phone.** Nothing here says anything about Android, a native QuickJS, a Kotlin bridge or a renderer.");
 say("- **Which engine runs what.** The compiler (`@genui/compiler`: tolerant per append, strict at finish), the validator, `shareTree` and the session itself run in the **host's V8** (Node). The guest runtime and the agent's program (load, render, handlers, timers) run in **QuickJS compiled to WebAssembly** (quickjs-emscripten, release-sync), one QuickJS runtime per surface inside one WebAssembly instance. On Kotlin the compiler would run in a QuickJS of its own: that cost is not in these numbers.");
 say("- **What a call includes.** Wall time of one synchronous session call, from the call to the returned `FrameResult`: compile, guest load and render, JSON text out of the guest, parse, validation against the prototype's catalog (profile portable/1), tree sharing, envelope. **No renderer, no DOM commit, no paint**: input-to-visible time is not measured here.");
+say("- **Settings.** Every surface uses the session's defaults: `maxCatchUpMs` 0 (a resumed clock does not jump), no page budget, no resource resolver. Since step 5 a finished stream ALWAYS runs the strict program in a new guest instance (these samples are loaded by statements while they stream), a dispatch checks its arguments against the event's schema, and the guest runtime guards its entry points and tracks the origin of agent code.");
+say("- **Memory.** \"QuickJS used\" is QuickJS's own account of one runtime's heap. It is not the browser's total: all runtimes share ONE WebAssembly instance whose linear memory is not reported here, and no peak was measured.");
 say("- Timer resolution is `performance.now()`; single process, no warm-up beyond what the order of the sections gives; the first surface of the process is reported separately.");
 say();
 say("## Machine");
@@ -302,5 +304,11 @@ say();
 say("The design's provisional targets are for a 300-node, ~10 KiB sample: source update p95 <= 4 ms, dispatch and tick p95 <= 2 ms each. The tables above are what this desktop measured; whether a row meets a target can be read off it. They are not evidence for a phone, and they contain no renderer.");
 say();
 say(`Total run time of the script: ${((now() - started) / 1000).toFixed(1)} s.`);
+// Numbers of earlier runs, kept by hand next to the script (they are not measured again).
+const history = join(here, "..", "scripts", "bench-history.md");
+if (existsSync(history)) {
+  say();
+  say(readFileSync(history, "utf8").trimEnd());
+}
 writeFileSync(join(here, "..", "BENCH.md"), out.join("\n") + "\n");
 console.log(out.join("\n"));

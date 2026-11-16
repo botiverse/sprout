@@ -15,12 +15,22 @@ emit that format, which is the first intentional behaviour change.
 state -> frame for one surface, without React; and the architect's 17 protocol decisions
 applied across protocol, validator, runtime and session (profiles, node ids, runtime
 epochs, atomic references, quotas).
-**Step 4 (this state):** the web renderer (`@genui/renderer-react`), the raft-ui catalog
+**Step 4:** the web renderer (`@genui/renderer-react`), the raft-ui catalog
 (`@genui/catalog-raft-ui`) and a playable page (`demo/`); and three changes to existing
 packages: an import keeps its bindings (compiler, which is therefore no longer
 byte-identical to the prototype: `emit.ts`, `streamCompiler.ts` and one parser file
 changed), a `null` item is `INVALID_NODE` (validator), and `finishSource` is a
-transaction into a new guest instance (session). NOTES.md lists what changed and why.
+transaction into a new guest instance (session).
+**Step 5 (this state):** the architect's 13 rulings on the session and the ruled
+`portable-primitives/1` contract (SPEC section 15), plus the ruling on remote resources,
+applied across protocol, validator, runtime, session, renderer and catalog: only a
+dispatched event may write shared state or ask for an action; ids that do not repeat
+across mounts; an overlay that follows one confirmation chain; one argument schema per
+event (`INVALID_EVENT`); a picture that is not live says so (`inert`, with a reason); a
+legal empty tree clears the block; a resumed clock does not jump; the portable layout,
+units and SVG subset; resources denied unless the host's resolver returns a URL
+(`RESOURCE_BLOCKED`). NOTES.md has the ruling-by-ruling table, what is not done, and the
+open decisions; hand-derived vectors are in `packages/protocol/vectors/*-semantic.json`.
 
 Architecture rule: core packages (compiler, protocol, validator, runtime, session) do
 not depend on React DOM, raft-ui, the Raft app, sockets or message ids. React is in
@@ -76,8 +86,8 @@ a later step); the only way back is `dispatch`, checked against the committed fr
 const prepared = await prepare();                       // once; loads the wasm QuickJS
 const surface = prepared.createSurface({ surfaceId: "todos", catalog, host: { now: () => performance.now() } });
 let r = surface.appendSource({ revision: 1, offset: 0, text: chunk });   // synchronous, r.frame or r.changed === false
-r = surface.finishSource({ revision: 1 });              // strict compile; r.status "ready" | "final-invalid" | "error"
-r = surface.dispatch({ epoch, frameRevision, nodeId, name: "click", handler });  // from the committed frame's binding
+r = surface.finishSource({ revision: 1 });              // strict compile; r.status "ready" | "final-invalid"
+r = surface.dispatch({ epoch, frameRevision, nodeId, name: "click", handler, args: [] });  // from the committed frame's binding
 for (const effect of r.effects) host.send(effect);       // proposeState / initState / emitAction / navigate: data
 surface.applyState({ type: "accepted", operationId, revision, state });         // re-renders from confirmed state
 surface.tick(); surface.setVisibility({ visible: false }); surface.dispose();
@@ -90,27 +100,65 @@ surface.tick(); surface.setVisibility({ visible: false }); surface.dispose();
   guest instance (a new `runtimeEpoch`, the confirmed shared state loaded) whenever the
   surface's instance executed anything else (a prefix, statements one by one), also when
   a person clicked in the preview. The instance is kept only if all it ever executed is
-  that same strict output loaded whole. The switch is a transaction: the new instance's
-  first frame is built and validated before the old instance goes. If the finish fails
-  (digest, compile, load, render, frame) the status is `final-invalid`, the old picture
-  stays and `FrameResult.inert` / `surface.inert()` is true: its events are
-  `STALE_EVENT`, its timers do not run, a receipt draws nothing, until a new revision.
+  that same strict output loaded whole AND no event or tick has reached it. The switch is
+  a transaction: the new instance's first frame is built and validated before the old
+  instance goes; with a page budget (`prepare({ budget })`) the second instance needs
+  room, else the finish fails with `LIMIT_EXCEEDED`. If the finish fails the status is
+  `final-invalid`, the old picture stays and is inert until a new revision.
+- **Inert.** `FrameResult.inert` / `inertReason`: the picture on screen is not live.
+  `final-invalid` (a failed finish: no tick, a receipt draws nothing), `frame-rejected`
+  (the guest rendered a frame the session did not commit; the guest goes on, the next
+  valid frame makes the surface live again; nothing is retried or replayed),
+  `source-replaced` (a new revision started; the old picture stays until its first
+  frame), `disposed`. Every event of an inert picture is `STALE_EVENT`.
+- **Empty tree.** A legal frame with an empty root is committed and clears the block,
+  also in a preview. Only a preview whose source is not yet a complete program keeps the
+  old tree (`EMPTY_TREE`), as does a program without a root (`NO_ROOT_COMPONENT`).
 - **Events.** One function (`staleEventReason`, `src/eventValidity.ts`) decides whether an
-  event may reach the guest: surface, runtime epoch, frame revision, node id, event name
-  and handler id must all be the committed frame's. Anything else is `STALE_EVENT` and
-  the guest is not called.
-- **Effects.** While the source streams (before a successful `finishSource`) nothing
-  leaves and nothing is queued: a shared-state write is taken back in the same call
-  (`EFFECT_SUPPRESSED`). Local state and timers run. After finish: a setter is one
-  `{ op: "set", key, value }` operation per key (`src/sharedOps.ts` documents the mapping
-  from the guest's whole-object write), with a bounded list of unconfirmed operations.
+  event may reach the guest: surface (and generation, when given), runtime epoch, frame
+  revision, node id, event name and handler id must all be the committed frame's.
+  Anything else is `STALE_EVENT` and the guest is not called. `args` is always an array;
+  every event has one argument schema (`@genui/protocol` `events.ts`), and arguments
+  that do not fit refuse the whole dispatch with `INVALID_EVENT`: nothing is cut or
+  partly passed.
+- **Effects.** Only a dispatched event may write shared state or ask for an action
+  (`raft.reply`, `raft.openLink`). A module body, a render, a `useEffect` body or cleanup
+  and a timer / frame callback change LOCAL state only: such a request is dropped in the
+  guest before anything changes and reported as `EFFECT_SUPPRESSED` naming its origin;
+  nothing is queued. Agent code cannot call the guest's entry points (a timer cannot
+  dispatch to itself). While the source streams (before a successful `finishSource`)
+  nothing leaves either: a shared-state write is taken back in the same call.
+- **Shared state.** A setter is one `{ op: "set", key, value }` operation per key
+  (`src/sharedOps.ts`). At most ONE write is out per surface; later ones are shown and
+  wait (bounded). An `accepted` receipt whose state is exactly the confirmed state plus
+  that operation keeps the later ones and sends the next on the new revision. A newer
+  snapshot from elsewhere (or an accepted state that is not that) is shown as it is: the
+  operations computed on older data are dropped with `STATE_CONFLICT` and handed back in
+  `FrameResult.droppedOperations`, never recomputed or resent; the request that is out
+  stays outstanding and its late receipt only moves the state forward. After a finish
+  with no saved state the defaults are PROPOSED once (`initState { expectedRevision: 0,
+  defaults, schemaVersion }`); the host answers with a snapshot.
+- **Ids.** Operation and request ids are `host.newId(kind)` or, by default,
+  `<sessionInstanceId>.<n>`: 128 random bits made in `prepare()` and one counter for all
+  its surfaces, so a remount or a reload does not repeat one. An id that repeats, or no
+  generator, makes the write / action unavailable (`UNSUPPORTED_CAPABILITY`). Receipts
+  may name `surfaceId` / `surfaceGeneration` and are refused for another surface.
 - **Time.** `tick(now)` runs what is due on the host's clock; with `host.scheduler` the
   surface arms itself and delivers through `host.onFrame`. Not visible / not foreground:
-  no tick reaches the guest and its clock stands still; back, it moves on by at most
-  `maxCatchUpMs` (1 s), so an interval that fell behind runs once.
+  no tick reaches the guest and its clock stands still; back, it goes on from the point
+  where it stopped (`maxCatchUpMs` 0 by default; a host may choose up to 1000 ms). An
+  overdue interval runs once.
+- **Capabilities.** `surface.capabilities()` says what exists (`sharedState`, `reply`,
+  `openLink`, `timers`) and what does not (`useAction`, `actionResults`, `modules`,
+  `reducedMotion`). One that is asked for and not implemented is a diagnostic, never
+  accepted and ignored; a program that calls `useAction` gets an error with that code.
+- **Resources.** `host.resolveResource(url, kind)`: a URL the page would load is in a
+  tree only as the URL this returns; without it every remote resource is
+  `RESOURCE_BLOCKED` (packages/protocol/README.md, "Resources").
 - **Isolation.** Each surface has its own QuickJS runtime (memory limit, stack limit,
   interrupt deadline, heap). All of them live in ONE WebAssembly module instance and share
-  its linear memory: this is not a separate wasm instance per surface (NOTES.md).
+  its linear memory: this is not a separate wasm instance or process per surface, and an
+  engine fault is not isolated (NOTES.md).
 - **Profiles.** `profile: "portable/1"` (default) or `"web-open/1"`, fixed at creation.
 
 ## Renderer
@@ -121,7 +169,7 @@ const stream = createSourceStream();                             // or pass sour
 <SproutSurface
   engine={prepared} surfaceId="todos" catalog={RAFT_UI_CATALOG} components={RAFT_UI_RENDERERS}
   profile="portable/1" stream={stream} label="Generated by <agent>"
-  host={{ proposeState, subscribeState, emitAction, openLink }}
+  host={{ proposeState, subscribeState, emitAction, openLink, resolveResource }}
   onDiagnostics={...} onTiming={...} />
 transport.onChunk = (text) => stream.appendSource(text);          // committed before this returns
 transport.onDone = () => stream.finishSource();
@@ -139,13 +187,29 @@ transport.onDone = () => stream.finishSource();
   accepted), `emitAction(effect, reply)` (default: answered "unhandled"),
   `openLink(url, { surfaceId, from })` (default: nothing happens). `environment`: clock,
   frames, timers, visibility (default: the browser's).
+  `resolveResource(url, kind, info)`: remote resources are denied by default; an image,
+  poster or media source is in the DOM only as the URL this returns (default: none, so an
+  `<img>` with a remote URL is replaced by its alt text).
 - **Not live.** A stale event is dropped and reported through `onDiagnostics`. An inert
-  surface (a failed finish) has `data-sprout-inert` on its frame, the HTML `inert`
-  attribute on its tree, and sends nothing.
+  surface has `data-sprout-inert="<reason>"` on its frame, the HTML `inert` attribute on
+  its tree, a sentence that says why (`data-sprout-inert-reason`), and sends nothing. A
+  preview says that it is one (`data-sprout-preview-note`; `renderPreviewNote`).
+- **Text fields.** A change the session refuses (`INVALID_EVENT`: over 4000 characters)
+  is not cut and not lost: the field keeps the text as an unsent draft
+  (`data-sprout-unsent`, `aria-invalid`) and the frame's status line says why.
+- **Portable primitives.** `src/portable.ts` states the mapping: a box length n is
+  `n px`, `fontSize` and `lineHeight` are `n px` (an absolute line height), a div is an
+  explicit `display: flex; flex-direction: column; flex-wrap: nowrap; align-items:
+  stretch; justify-content: flex-start; box-sizing: border-box; margin: 0; flex: 0 0
+  auto` with its four paddings resolved; neighbouring strings / neighbouring spans are
+  one block text item each; an svg root gets an explicit width and height (300 x 150, or
+  the missing side from the viewBox); a `click` also answers Enter and Space.
 - **Data attributes** on the frame: `data-sprout-surface`, `data-sprout-status`,
   `data-sprout-profile`, `data-sprout-inert`, `data-sprout-paused`; inside:
   `data-sprout-frame-label`, `data-sprout-content`, `data-sprout-tree`,
-  `data-sprout-streaming`, `data-sprout-notice` (+ `data-code`), `data-sprout-problems`.
+  `data-sprout-streaming`, `data-sprout-notice` (+ `data-code`), `data-sprout-problems`,
+  `data-sprout-inert-reason`, `data-sprout-preview-note`, `data-sprout-box`,
+  `data-sprout-text`, `data-sprout-item`, `data-sprout-unsent`.
 
 ## Build
 
@@ -164,7 +228,9 @@ pnpm --filter demo build # the demo page (vite), separately
 - `packages/protocol/dist/index.js`, `packages/validator/dist/index.js`, `packages/session/dist/index.js` (ESM, one file each, the other `@genui` packages external) and `*.d.ts`.
 - `packages/renderer-react/dist/index.js`, `packages/catalog-raft-ui/dist/{index,catalog}.js` (ESM; react, raft-ui and the `@genui` packages external) and `*.d.ts`.
 - After a change to `packages/protocol/src/primitives.ts`: build, then `cd packages/protocol && node scripts/write-primitives.mjs`.
-- `packages/protocol/vectors/semantic.json` is written by hand and no script touches it.
+- `packages/protocol/vectors/semantic.json`, `portable-semantic.json`,
+  `resources-semantic.json` and `session-semantic.json` are hand-derived: no script of
+  this repository writes them, and `write-vectors.mjs` does not touch them.
   The schemas and vectors are used as they are (`@genui/protocol/schema/*`, `@genui/protocol/vectors/*`).
 - After a change to the validator or to the vector inputs: `pnpm run build`, then
   `cd packages/validator && node scripts/write-vectors.mjs`, and read the diff of `packages/protocol/vectors`.
@@ -187,6 +253,7 @@ pnpm exec vitest run tests/protocol.test.ts --maxWorkers=1
 
 cd packages/validator
 pnpm exec vitest run tests/genuiOpenMode.test.ts tests/shareTree.test.ts tests/vectors.test.ts --maxWorkers=1
+pnpm exec vitest run tests/semantic.test.ts tests/portableSemantic.test.ts tests/resourcesSemantic.test.ts --maxWorkers=1
 
 cd packages/runtime
 pnpm exec vitest run tests/genuiRuntime.test.ts tests/genuiTimers.test.ts tests/genuiSharedState.test.ts tests/genuiFrame.test.ts --maxWorkers=1
@@ -202,11 +269,14 @@ pnpm exec vitest run tests/sessionTimers.test.ts --maxWorkers=1
 pnpm exec vitest run tests/frameGate.test.ts --maxWorkers=1
 pnpm exec vitest run tests/semantic.test.ts --maxWorkers=1
 pnpm exec vitest run tests/contract.test.ts --maxWorkers=1
+pnpm exec vitest run tests/sessionSemantic.test.ts --maxWorkers=1      # the hand-derived scenarios
+pnpm exec vitest run tests/sessionCapabilities.test.ts --maxWorkers=1
 
 cd packages/renderer-react   # jsdom
 pnpm exec vitest run tests/surface.test.tsx --maxWorkers=1
 pnpm exec vitest run tests/input.test.tsx --maxWorkers=1
 pnpm exec vitest run tests/host.test.tsx --maxWorkers=1
+pnpm exec vitest run tests/portable.test.tsx --maxWorkers=1
 
 cd packages/catalog-raft-ui  # jsdom
 pnpm exec vitest run tests/catalog.test.ts --maxWorkers=1

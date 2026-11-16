@@ -32,7 +32,14 @@ JSON so that a Kotlin implementation uses the same files.
 - Envelope, long keys. The guest writes `protocol`, `runtimeEpoch`, `frameRevision`, `root`,
   and when they apply `references` and `diagnostics`. The host adds `surfaceId`,
   `sourceRevision`, `stateRevision`, and may add `surfaceGeneration`, `catalogId`,
-  `catalogVersion`, `profile`.
+  `catalogVersion`, `profile` (`HostEnvelope` in `src/frame.ts`; the schema's property
+  list and the type are kept equal by a test). A field of the same name in a guest's
+  frame never overrides the host's.
+- `surfaceGeneration` is the host's PERSISTENT generation of a surface id (a reused id
+  starts a new one). It is independent of `runtimeEpoch`: replacing the guest instance
+  does not change it. A local-only surface has none: absent is not generation 0. A host
+  counter that is present and not an exact integer refuses the frame (`INVALID_FRAME`).
+  Hand-derived cases: `vectors/semantic.json`, `envelopes`.
 - `runtimeEpoch` is the epoch of the guest instance. The session assigns it when it
   creates or replaces an instance and tells the guest, which echoes it in every frame and
   every event binding. A streamed load or append does not change it; how many programs a
@@ -40,7 +47,7 @@ JSON so that a Kotlin implementation uses the same files.
   guest instance from 1 and restarts with a new epoch. Every revision, epoch and part id
   is an exact integer in 0..`Number.MAX_SAFE_INTEGER` (no fractions, no rounding).
 - `root` is an array of items (a root component may return several nodes, or text). An
-  empty array is legal: nothing to show yet.
+  empty array is legal and is a visible clearing: a host commits it like any other frame.
 - Quotas at the boundary: the JSON text of a frame is at most `MAX_FRAME_BYTES` (1 MiB,
   UTF-8 bytes, checked before parsing); a frame has at most `MAX_ITEMS` (5000) items,
   counting nodes and text items, references expanded. Limits on strings count Unicode
@@ -52,7 +59,7 @@ JSON so that a Kotlin implementation uses the same files.
 
   | Key | Long name | Value |
   |---|---|---|
-  | `i` | id | String made by the guest: the path of the node from the root, one segment per level: `n:<index>` for a child without a key, `k:<key>` for an explicit React key with `~` written `~0` and `/` written `~1` (as in a JSON Pointer), and `r` for what a component returned. A key that occurs twice among siblings gives the later child the identity of its position (`n:<index>`) and a `DUPLICATE_KEY` diagnostic. To everyone but the guest the id is opaque: compared, never parsed, never cut. It is unique in the whole frame (references expanded) and at most 1000 code points; a frame with a node without an id, with one id twice, or with a longer id is refused as a whole. |
+  | `i` | id | String made by the guest: the path of the node from the root, one segment per level: `n:<index>` for a child without a key, `k:<key>` for an explicit React key with `~` written `~0` and `/` written `~1` (as in a JSON Pointer), and `r` for what a component returned. These are the only three kinds of segment (grammar: `/n:<integer>`, `/k:<escaped key>`, `/r`); `r` is the fixed component-return boundary and never a user key (the key `r` is `k:r`, the key `n:0` is `k:n:0`); a fragment adds no segment. No function name or source position is part of an id. Hand-derived cases: `vectors/semantic.json`, `idCases`. A key that occurs twice among siblings gives the later child the identity of its position (`n:<index>`) and a `DUPLICATE_KEY` diagnostic. To everyone but the guest the id is opaque: compared, never parsed, never cut. It is unique in the whole frame (references expanded) and at most 1000 code points; a frame with a node without an id, with one id twice, or with a longer id is refused as a whole. |
   | `g` | kind | `"c"` catalog component, `"p"` portable primitive (profile `portable/1`), `"h"` HTML / SVG element (profile `web-open/1`). From the guest it is a claim; the validator sets it from the catalog and the surface's profile and never reads the claim. |
   | `t` | type | Component name or tag. Its full identity is (catalog id, catalog version, `t`). A name that starts with `$` is the host's: a guest node with one is `INVALID_NODE`. |
   | `p` | props | JSON values only. Never a handler. May be absent (= `{}`); `null` or a non-object is `INVALID_NODE`. |
@@ -72,7 +79,86 @@ diagnostic) or a name the catalog registers (kind `c`); any other tag is
 `UNSUPPORTED_CAPABILITY`. `web-open/1`: a lower-case tag is the HTML / SVG element itself
 (kind `h`, also `div` and `svg`), checked by the catalog's open policy. Catalog
 components are kind `c` in both. The primitive set says what can be declared and
-validated; it does not say every platform has implemented it.
+validated; it does not say every platform has implemented it (a host that has not
+answers `UNSUPPORTED_CAPABILITY`).
+
+### Portable primitives (`portable-primitives/1`, a draft until frozen)
+
+The contract ruled in SPEC section 15, item 9; `src/primitives.ts` has it as data
+(`PORTABLE_PRIMITIVES`, `PORTABLE_DEFAULTS`, `PORTABLE_UNITS`, `PORTABLE_STYLE_RULES`,
+`PORTABLE_SVG_RULES`) and `schema/genui.primitives.v1.json` the same for other languages.
+Anything a primitive does not list is dropped with `PROP_DROPPED` / `EVENT_DROPPED`;
+**nothing is cut or clamped**: a value outside its range or over its length is dropped.
+
+- **`div`**: props `style`, `id`, `ariaLabel` (at most 200 code points), `hidden`; event
+  `click`. A border-box flex container: column by default, items stretched, packed at
+  the start, gap / padding / border 0, opacity 1, no margin. Style: `display`
+  (`flex` | `none`), `flexDirection` (`row` | `column`), `alignItems`
+  (`start` | `center` | `end` | `stretch`), `justifyContent`
+  (`start` | `center` | `end` | `space-between`), `gap`, `width` / `height` and their
+  `min` / `max`, `padding` and the four sides (a side wins), `borderWidth`,
+  `borderColor`, `borderRadius`, `backgroundColor`, `opacity`, and the text styles. No
+  grow / shrink / basis, wrap, alignSelf, margin, overflow, `display: block`: a row does
+  not wrap and does not shrink its items. `hidden: true` is `display: none`.
+- **`span`**: the same props; style: only the text styles `color`, `fontSize`,
+  `fontWeight`, `fontStyle`, `textDecoration`, `lineHeight`, `textAlign`. It holds
+  strings and spans only. In a div, neighbouring strings are one text item and
+  neighbouring spans are one text item.
+- **Units.** A box length is a JSON number in 0..1,000,000: CSS px on the web, dp in
+  Compose. `fontSize` and `lineHeight` are numbers: CSS px / sp; `lineHeight` is an
+  absolute line height, not a multiplier. A string (`"12px"`, `"50%"`, `"1em"`,
+  `"auto"`, `"calc(...)"`, `"12"`) is not a length. SVG geometry is in user units of the
+  viewBox (a number; coordinates may be negative, sizes and radii may not); angles are degrees.
+- **Combinations** (`PORTABLE_STYLE_RULES`): `minWidth <= maxWidth`,
+  `minHeight <= maxHeight`, `lineHeight >= fontSize` (same style object), the padding of
+  an axis fits in `width` / `maxWidth` (`height` / `maxHeight`). A style that breaks one
+  is dropped as a whole (one `PROP_DROPPED` for `style`).
+- **SVG**: `svg` (width, height, viewBox, preserveAspectRatio `none` | `xMidYMid meet`,
+  fill, stroke, strokeWidth, opacity, id, ariaLabel, hidden) holds `g`, shapes, `text`,
+  `linearGradient`; `g` holds `g`, shapes, `text`; `linearGradient` holds `stop`; `text`
+  holds strings. `path` (`d`: parsed path data, at most 4000 code points), `circle`
+  (cx, cy, r), `rect` (x, y, width, height, rx, ry), `text` (x, y, fontSize, fontWeight,
+  textAnchor; baseline alphabetic). Presentation: fill, stroke, strokeWidth,
+  strokeLinecap, strokeLinejoin, opacity, fillOpacity, strokeOpacity, fillRule,
+  transform, id. `linearGradient`: id, x1 / y1 / x2 / y2 (a number, or `"n%"`),
+  gradientUnits, gradientTransform; `stop`: offset, stopColor, stopOpacity. Per svg root
+  (`PORTABLE_SVG_RULES`): ids are unique; `url(#id)` names a linearGradient of the same
+  root; a numeric gradient coordinate is in 0..1 with objectBoundingBox units; stop
+  offsets do not decrease (a stop that does is left out, `INVALID_NODE`). No clipPath,
+  mask, clipRule, dash arrays, other baselines. `click` is not on a gradient or a stop.
+- **Canonical forms** (what a validator writes out; the same input gives the same value
+  on every platform): a colour is `#rrggbbaa` lower case (`#RGB` / `#RGBA` doubled,
+  `ff` added without alpha; `transparent` = `#00000000`, `black` = `#000000ff`,
+  `white` = `#ffffffff`) or `currentColor`; `none` and `url(#<prefix><id>)` only for an
+  SVG fill / stroke; `fontWeight` is the number (`normal` 400, `bold` 700); a stop
+  `offset` is the number in 0..1; a viewBox is `"x y w h"`; a transform is
+  `translate(tx ty)` / `scale(sx sy)` / `rotate(a)` / `rotate(a cx cy)` joined by one
+  space, with every argument written (ty = 0, sy = sx) and no unit; path data is passed
+  as written. A transform list is composed as SVG does (column vectors, left to right):
+  `translate(10,0) scale(2)` maps (1,0) to (12,0).
+- **Defaults** (`PORTABLE_DEFAULTS`): svg 300 x 150 when neither side is given, the
+  missing side from the viewBox's ratio when one is; shapes fill `currentColor`, stroke
+  `none`, strokeWidth 1; gradient from 0% 0% to 100% 0% in objectBoundingBox units;
+  stop offset 0, colour `#000000ff`, opacity 1. Fonts (family, default size and line
+  height) are the host's and go in its manifest (`capabilityManifest(catalog, profile,
+  hostDefaults)`).
+- What the validator does not check: `lineHeight` against an inherited or default font
+  size; a renderer's gradient interpolation (ruled: sRGB, premultiplied alpha).
+- Hand-derived vectors: `vectors/portable-semantic.json`.
+
+### Resources
+
+A URL the page would FETCH never reaches a tree by itself, under any profile. A URL
+attribute is a link only as `href` / `xlink:href` of `a` / `area`, and `cite`; anywhere
+else (`src`, `srcSet`, `poster`, SVG image `href`, `background`, `data`, `manifest`, and
+a catalog prop of kind `resource`) it is a resource: an inline `data:image/` URL of at
+most `MAX_DATA_IMAGE_CHARS` (8000) passes; an absolute http(s) URL passes only as the
+URL the host's `resolveResource(url, kind)` returns for it (`kind`: `image`, `media`,
+`other`); everything else is `RESOURCE_BLOCKED`. A blocked image (`img`, SVG `image`) is
+replaced by a `$notice` whose text is its `alt` (`"Image not shown"` without one; left
+out inside a drawing); for another element the attribute is dropped. CSS loads nothing:
+a `url()` that is not `#id` or `data:image/`, `@import` and `@font-face` are dropped
+whatever the resolver says. Hand-derived vectors: `vectors/resources-semantic.json`.
 
 ### Reference mode (optional, negotiated)
 
@@ -98,14 +184,28 @@ A renderer that does not implement a `c` type, or does not draw `h`, shows the t
 
 ## Host to guest: handler arguments
 
-A JSON array; each entry is `null`, a string, a number, a boolean, or `{ "$event": fields }`.
-`fields` is a flat object of at most 24 string / finite number / boolean values, strings
-cut at 4000 characters. The guest builds an event-like object from it: `value` (string)
-and `checked` (boolean) become `event.target.value` / `.checked` (also `event.value`,
-`event.checked`); every other field is copied onto the event. The names the prototype's
-web host sends are `value, checked, type, key, code, clientX, clientY, offsetX, offsetY,
-deltaX, deltaY, button, shiftKey, ctrlKey, altKey, metaKey` (`EVENT_FIELDS`). An entry of
-any other shape is left out.
+Always a JSON array; an event-like value in it is `{ "$event": fields }`. Every event
+has ONE argument schema, named by a kind (`src/events.ts`; the schema's
+`x-genui-event-arguments`):
+
+| Kind | Arguments | Events (`EVENT_ARGUMENTS`) |
+|---|---|---|
+| `boolean` | exactly one boolean | `checkedChange` |
+| `string` | exactly one string of at most 4000 code points | `valueChange` |
+| `input` | none, or one `$event` with `type`, `value`, `checked` | `change`, `input` |
+| `pointer` | none, or one `$event` with `type`, `clientX`, `clientY`, `offsetX`, `offsetY`, `button` and the four modifier keys | `click` and the other mouse / pointer / drag events |
+| `wheel` | the pointer fields and `deltaX`, `deltaY` | `wheel` |
+| `key` | none, or one `$event` with `type`, `key`, `code` and the modifiers | `keyDown`, `keyUp`, `keyPress` |
+| `generic` | none, or one `$event` with `type` | every other event |
+
+A catalog component may name another kind for one of its events (`eventArgs`).
+Arguments that do not fit (another count or type, a field that is not listed, a number
+that is not finite, `value` over 4000 code points, `type` / `key` / `code` over 64) are
+refused AS A WHOLE with `INVALID_EVENT` and the guest is not called: nothing is cut,
+dropped, moved up or partly kept. The guest builds an event-like object from `$event`:
+`value` and `checked` become `event.target.value` / `.checked` (also `event.value`,
+`event.checked`); every other field is copied onto the event. Hand-derived cases:
+`vectors/session-semantic.json`, `eventArguments`.
 
 ## Diagnostics
 
@@ -117,13 +217,13 @@ any other shape is left out.
 | `NO_ROOT_COMPONENT` | No default export / no root component (yet). | session |
 | `RUNTIME_ERROR` | Agent code threw (load, render, handler, timer). | session |
 | `INTERRUPTED` | A call ran over its time budget. | session |
-| `EMPTY_TREE` | A render produced nothing. | session |
+| `EMPTY_TREE` | A PREVIEW whose source is not a complete program yet rendered nothing: the tree on screen is kept. (A legal empty root of a complete program is not this: it is committed.) | session |
 | `TIMERS_DROPPED`, `TIMERS_PAUSED`, `ENGINE_FAILED` | More than 64 pending timers; timers paused for being too busy; the engine did not start. | session |
 | `DUPLICATE_KEY` | Two siblings share a React key: the later one is told apart by its position. (Two nodes with one id anywhere in a frame are not this: the frame is `INVALID_FRAME`.) | guest |
 | `PROP_DROPPED` | A prop that is not in the schema or does not fit (validator); a function under a prop name that is not an event (guest). | guest, validator |
 | `EVENT_DROPPED` | An event the component does not have, or a malformed binding. | validator |
 | `UNKNOWN_COMPONENT` | A component name that is not in the catalog (an unknown identity). | validator |
-| `UNSUPPORTED_CAPABILITY` | A known thing the profile or the place does not support: a lower-case tag that is not a primitive (portable/1) or is under the floor (web-open/1), a registered name where it cannot be (an SVG child outside svg). | validator |
+| `UNSUPPORTED_CAPABILITY` | A known thing the profile or the place does not support: a lower-case tag that is not a primitive (portable/1) or is under the floor (web-open/1), a registered name where it cannot be (an SVG child outside svg, anything but strings and spans in a span, a text in an svg). From the session: a capability that was asked for and is not implemented (`useAction`, modules), or a write / action for which the host gave no unique id. | validator, session |
 | `INVALID_NODE` | An item that is not a string, node or reference (an explicit `null` included: it is left out and reported, not skipped); a node without a type, with a `$` type, or with `p` / `e` / `c` that is null or of another type. A notice in its place. | validator |
 | `TREE_TOO_DEEP`, `TREE_TOO_LARGE` | Over `MAX_DEPTH` (40) / `MAX_ITEMS` (5000 nodes and texts): the whole tree is one notice. | validator |
 | `UNSUPPORTED_PROTOCOL`, `INVALID_FRAME` | Not `genui.tree/1`; a malformed envelope, a node without an id, one id twice, a part defined twice, text that is not JSON. The frame is rejected: the host keeps the one it had. | validator |
@@ -131,9 +231,11 @@ any other shape is left out.
 | `FRAME_BASE_MISMATCH` | Reference mode: the frame is not based on the frame the host committed last. | validator |
 | `LIMIT_EXCEEDED` | A quota was exceeded (frame bytes, items, id length, source size). | validator, session |
 | `SOURCE_GAP`, `SOURCE_CONFLICT`, `SOURCE_STALE`, `SOURCE_DIGEST_MISMATCH`, `SOURCE_DIGEST_UNCHECKED` | A source segment skipped text / does not continue the revision / is for an old or finished revision; the finished source is not the one sent; a digest was given and could not be checked. | session |
-| `SURFACE_DISPOSED`, `STALE_EVENT`, `STALE_RECEIPT`, `NOT_VISIBLE` | A call on a disposed surface; an event that is not of the committed frame; a receipt nobody waits for; a tick while the surface is frozen. | session |
-| `EFFECT_SUPPRESSED`, `LINK_BLOCKED` | The guest asked for something that leaves the sandbox where it may not (preview, render, timer); `raft.openLink` with a URL that is not http(s). | session |
-| `STATE_CONFLICT`, `STATE_DENIED`, `STATE_QUEUE_FULL` | A shared-state operation lost its compare-and-set / was refused / was not taken (too many unconfirmed). | session, state package |
+| `SURFACE_DISPOSED`, `STALE_EVENT`, `STALE_RECEIPT`, `NOT_VISIBLE` | A call on a disposed surface; an event that is not of the committed frame (or of a surface that is inert, or of another surface / generation); a receipt nobody waits for or for another surface; a tick while the surface is frozen. | session |
+| `INVALID_EVENT` | The arguments of an event do not fit its schema: the whole dispatch is refused, the guest is not called. | session |
+| `EFFECT_SUPPRESSED`, `LINK_BLOCKED` | A shared-state write or an action was asked for where it may not be: in a preview, or by code that is not an event handler (the message names the origin: `[origin: module | render | effect | timer]`). Nothing is queued. `raft.openLink` with a URL that is not http(s). | session |
+| `RESOURCE_BLOCKED` | A URL the page would load was not let through (see "Resources"). | validator |
+| `STATE_CONFLICT`, `STATE_DENIED`, `STATE_QUEUE_FULL` | Operations lost their place: a conflict, a newer snapshot from elsewhere, or an accepted state that is not the surface's own next state (they are handed back, never re-applied or resent) / were refused / were not taken (too many unconfirmed). | session, state package |
 | `MISSING_SURFACE_ID`, `DUPLICATE_SURFACE_ID` | A block without an id / two blocks with one id: no shared state, no actions. | host adapter (reserved: nothing in this repository makes them yet) |
 | `MODULE_NOT_READY`, `MODULE_ASYNC_INIT_UNSUPPORTED` | An imported module is not loaded yet / needs top-level await. | ESM loader (reserved: nothing in this repository makes them yet) |
 
@@ -143,8 +245,10 @@ does not rename it. A code is not a recovery instruction.
 
 ## Test vectors
 
-`vectors/*.json` (`valid`, `invalid`, `references`, `portable`, `open`, `limits`) and the catalog they
-use, `vectors/catalog.basic.json`. Format `genui.vectors/1`
+`vectors/*.json` (`valid`, `invalid`, `references`, `portable`, `open`, `limits`: written
+by this validator; `semantic`, `portable-semantic`, `resources-semantic`,
+`session-semantic`: HAND-DERIVED, each says so in a `handDerived` flag or its
+description) and the catalog they use, `vectors/catalog.basic.json`. Format `genui.vectors/1`
 (`schema/genui.vectors.v1.schema.json`):
 
 ```json
@@ -188,7 +292,18 @@ committed: they hold an implementation to this one, they are not an independent 
 (format `genui.semantic-vectors/1`, described in the file), with three parts: `ids` (what
 the guest names keyed children, escapes included), `frames` (same step format; only
 `rejected`, `needsFullSnapshot`, `codes` and, when given, `tree` are compared) and
-`events` (committed states and events, each `live` or `stale`). Two things an implementation needs outside the files:
+`events` (committed states and events, each `live` or `stale`), and since step 5
+`idCases` and `envelopes`. The other hand-derived files:
+
+| File | What it holds | Run by |
+|---|---|---|
+| `portable-semantic.json` | The value forms of `portable-primitives/1` (colours, viewBoxes, font weights, fractions, path data, transforms with the points they map) and frames: layout, units, refused strings, combinations, placement, gradient scope, events. Same step format as `frames`. | `packages/validator/tests/portableSemantic.test.ts`; the renderer's own CSS expectations are in `packages/renderer-react/tests/portable.test.tsx` |
+| `resources-semantic.json` | Blocked and resolved resources. A case has a `profile` and a `resolver`: null, or a map from a URL to what the host's resolver returns (anything else: null). | `packages/validator/tests/resourcesSemantic.test.ts` |
+| `session-semantic.json` | Scenarios for the session rulings (format `genui.session-vectors/1`, described in the file): effect origins, the pending overlay, ids, initState, event arguments, rejected frames, the empty tree, the clock, finish switching, the generation. `eventArguments`: per-kind argument cases. | `packages/session/tests/sessionSemantic.test.ts` (an interpreter of the steps and nothing else) |
+
+A hand-derived expectation that disagreed with the implementation was looked at before
+either was changed; the two cases where the vector's own premise was wrong are recorded
+in NOTES.md. Two things an implementation needs outside the files:
 the URL checks (`url` prop kind, open-mode URL attributes) use the WHATWG URL parser, and
 a `pattern` prop's `chars` is the source of a regular expression in the common subset of
 JavaScript and Java syntax.

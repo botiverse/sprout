@@ -176,7 +176,19 @@ export class DemoApp {
   private readonly actionTimes = new Map<string, number[]>();
   private turnTimes: number[] = [];
   private chain: Promise<void> = Promise.resolve();
-  private busy = false;
+  /** THE model execution queue: every turn, of either kind (an answer to a message, a
+   *  reply to an action), holds one place in it from the moment it is accepted until it
+   *  has ended, and at most one of them runs the provider at any time. `pending` counts
+   *  the turns queued or running; `busy` is derived from it and from nothing else. An
+   *  action's turn waits its turn in `chain`, and behind the generate turn that runs
+   *  (`generating`); a generate is accepted only when the queue is empty (429 else), so it
+   *  never waits and never starts beside another turn. */
+  private pending = 0;
+  private generating: Promise<void> = Promise.resolve();
+  /** A model turn is queued or running. */
+  get busy(): boolean {
+    return this.pending > 0;
+  }
   private readonly running = new Set<AbortController>();
   private readonly bridges = new Map<string, AgentTools>();
   private dead = false;
@@ -619,7 +631,19 @@ export class DemoApp {
   }
 
   private enqueueAction(record: OutboxActionRecord): void {
-    this.chain = this.chain.then(() => this.runActionTurn(record)).catch((error: unknown) => void this.options.log?.(`agent turn for ${record.actionId} stopped: ${safeMessage(error)}`));
+    // Its place in the queue from now on: a send is refused until this turn has ended.
+    this.pending++;
+    this.chain = this.chain
+      .then(async () => {
+        try {
+          // The generate turn that was running when this link's turn came (no other can start: the queue is not empty).
+          await this.generating;
+          await this.runActionTurn(record);
+        } finally {
+          this.pending--;
+        }
+      })
+      .catch((error: unknown) => void this.options.log?.(`agent turn for ${record.actionId} stopped: ${safeMessage(error)}`));
   }
 
   private async runActionTurn(record: OutboxActionRecord): Promise<void> {
@@ -678,7 +702,6 @@ export class DemoApp {
     this.persist();
     this.publish(scopeId, { type: "turn-start", scopeId, turnId: entry.turnId, cause });
     if (begun) this.announce(scopeId, begun);
-    this.busy = true;
     try {
       this.takeTurn();
       const tools = this.makeTools(scopeId, record.identity, record.actionId, delivery.journal, (line) => {
@@ -706,8 +729,6 @@ export class DemoApp {
     } catch (error) {
       // A killed process writes nothing: the action stays "running" and is delivered again.
       if (!this.dead) finish("failed", safeMessage(error));
-    } finally {
-      this.busy = false;
     }
   }
 
@@ -722,7 +743,11 @@ export class DemoApp {
     const maxMessages = this.options.maxMessages ?? 400;
     if (chat && (this.host.messages[chat.scopeId]?.length ?? 0) + 2 > maxMessages) throw new CapError(`This channel holds ${maxMessages} messages, which is all this demo server keeps; start it with a new data directory for a new conversation`);
     this.takeTurn();
-    this.busy = true;
+    // The queue is empty: this turn takes its one place, and an action accepted while it
+    // runs waits for `generating`.
+    this.pending++;
+    let release!: () => void;
+    this.generating = new Promise<void>((resolve) => (release = resolve));
     const turnId = `gen_${++this.host.generateSeq}`;
     const identity: SurfaceIdentity | null = chat ? { scopeId: chat.scopeId, surfaceId: `ui-${this.host.generateSeq}`, surfaceGeneration: 1, stateSchemaVersion: 1 } : (request.surface?.identity ?? null);
     const scopeId = identity?.scopeId ?? null;
@@ -807,7 +832,8 @@ export class DemoApp {
       if (after && !this.dead) this.announce(chat!.scopeId, after);
       send({ type: "error", message: entry.error });
     } finally {
-      this.busy = false;
+      this.pending--;
+      release();
     }
   }
 }

@@ -1763,7 +1763,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
     ).toEqual({ status: "queued" });
 
     expect(coordinator.retry("op-c-2")).toBe(false); // Not uncertain yet!
-    session.markInFlightUncertain("504 gateway timeout", 500);
+    session.markInFlightUncertain("504 gateway timeout");
     expect(changes.some((c) => c.type === "uncertain" && c.operationId === "op-c-2" && c.attempts === 1)).toBe(true);
     expect(coordinator.view().requests[0]?.state).toBe("uncertain");
 

@@ -1,0 +1,65 @@
+/**
+ * Starts the demo server from the process environment.
+ *
+ *   SPROUT_PORT              default 8787 (always on 127.0.0.1)
+ *   SPROUT_DATA_DIR          default ./data next to this package
+ *   SPROUT_PROVIDER          scripted | claude-cli | anthropic. Default: anthropic when
+ *                            ANTHROPIC_API_KEY is set, else scripted.
+ *   SPROUT_MODEL             default claude-opus-5-5 (claude-cli, anthropic)
+ *   SPROUT_CLAUDE_BIN        default /home/ubuntu/.local/bin/claude (claude-cli)
+ *   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL   (anthropic) read here, given to the SDK, never printed
+ *   SPROUT_MAX_TURNS_PER_HOUR default 30;  SPROUT_MAX_PROMPT_CHARS default 4000;
+ *   SPROUT_TURN_DEADLINE_MS  default 120000;  SPROUT_SCRIPTED_DELAY_MS default 15
+ */
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ClaudeCliProvider } from "./claudeCliProvider";
+import { ScriptedProvider } from "./provider";
+import type { ModelProvider } from "./provider";
+import { createDemoServer } from "./server";
+import type { DemoServer } from "./server";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const env = process.env;
+const int = (name: string, fallback: number): number => {
+  const value = env[name] === undefined || env[name] === "" ? fallback : Number(env[name]);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${name} must be a non-negative integer`);
+  return value;
+};
+
+async function main(): Promise<void> {
+  const model = env.SPROUT_MODEL || "claude-opus-5-5";
+  const which = env.SPROUT_PROVIDER || (env.ANTHROPIC_API_KEY ? "anthropic" : "scripted");
+  let server: DemoServer | null = null;
+  let provider: ModelProvider;
+  if (which === "scripted") provider = new ScriptedProvider({ delayMs: int("SPROUT_SCRIPTED_DELAY_MS", 15) });
+  else if (which === "claude-cli") provider = new ClaudeCliProvider({ command: env.SPROUT_CLAUDE_BIN || "/home/ubuntu/.local/bin/claude", model, mcpScript: resolve(here, "../scripts/mcp-tools.mjs"), serverUrl: () => server!.url() });
+  else if (which === "anthropic") {
+    if (!env.ANTHROPIC_API_KEY) throw new Error("SPROUT_PROVIDER=anthropic needs ANTHROPIC_API_KEY in the server's environment");
+    // Loaded only here, so the other providers run without the SDK being touched.
+    const { AnthropicProvider } = await import("./anthropicProvider");
+    provider = new AnthropicProvider({ apiKey: env.ANTHROPIC_API_KEY, ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL } : {}), model });
+  } else throw new Error(`SPROUT_PROVIDER must be scripted, claude-cli or anthropic (got ${which.slice(0, 40)})`);
+
+  server = createDemoServer({
+    dataDir: env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : join(here, "../data"),
+    provider,
+    maxTurnsPerHour: int("SPROUT_MAX_TURNS_PER_HOUR", 30),
+    maxPromptChars: int("SPROUT_MAX_PROMPT_CHARS", 4000),
+    turnDeadlineMs: int("SPROUT_TURN_DEADLINE_MS", 120_000),
+    log: (line) => console.log(line),
+  });
+  const { url } = await server.listen(int("SPROUT_PORT", 8787));
+  console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})`);
+  // Printed once, here only. The page takes it from the URL fragment.
+  console.log(`demo access token: ${server.accessToken}`);
+  console.log(`open the page as  http://localhost:5173/#token=${server.accessToken}`);
+  const stop = () => void server!.close().then(() => process.exit(0));
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : "the server could not start");
+  process.exit(1);
+});

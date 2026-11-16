@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - demo
+  - demo-server
 
 allowBuilds:
   esbuild: true

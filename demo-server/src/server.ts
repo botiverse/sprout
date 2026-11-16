@@ -1,0 +1,234 @@
+/**
+ * The demo server's HTTP face (node:http, no framework). It binds 127.0.0.1 only.
+ *
+ *   GET  /api/health
+ *   GET  /api/state?scopeId&surfaceId&surfaceGeneration&stateSchemaVersion&viewerId
+ *   POST /api/state/propose   { viewerId, input: ProposeStateInput }      -> { outcome }
+ *   POST /api/action          { viewerId, input: EmitActionInput, gesture } -> { outcome }
+ *   GET  /api/events?scopeId&viewerId      SSE: hello, snapshot, turn-start/-text/-tool/-end
+ *   GET  /api/conversation?scopeId
+ *   POST /api/generate        { viewerId, prompt, surface? }   SSE: start, text, tool, done | error
+ *   POST /api/agent-tool      (the claude-cli provider's MCP server; its own per-turn secret)
+ *
+ * Every /api/* request but the last needs the demo access token in `x-sprout-token`
+ * (random, made at start, printed once): a model turn may spend a personal login. A
+ * request with an Origin or Host that is not this machine's loopback is refused.
+ * `viewerId` is a CLAIM: this demo has no accounts. It keeps two panes apart; it
+ * authorises nothing a stranger with the token could not do anyway.
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { CapError, DemoApp, DurabilityError } from "./app";
+import type { AppOptions } from "./app";
+import { sseEvent } from "./sse";
+import { RequestError, isRecord, parseAction, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
+import type { ErrorBody, GenerateEvent } from "./wire";
+import { MAX_ID_CHARS } from "./wire";
+
+export interface ServerOptions extends AppOptions {
+  /** Default: 32 random bytes. */
+  accessToken?: string;
+  /** Characters of a generate prompt. Default 4000. */
+  maxPromptChars?: number;
+}
+
+export interface DemoServer {
+  readonly app: DemoApp;
+  readonly accessToken: string;
+  /** Listens on 127.0.0.1. Port 0: any free port. */
+  listen(port?: number): Promise<{ port: number; url: string }>;
+  url(): string;
+  close(): Promise<void>;
+  /** As a crash: connections dropped, nothing more written to disk. */
+  kill(): Promise<void>;
+}
+
+const MAX_BODY_BYTES = 1 << 20;
+const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
+
+function equalSecret(given: unknown, expected: string): boolean {
+  if (typeof given !== "string") return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function readJson(request: IncomingMessage): Promise<unknown> {
+  if (!/^application\/json\b/.test(request.headers["content-type"] ?? "")) throw new RequestError(415, "UNSUPPORTED_MEDIA_TYPE", "the body must be application/json");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new RequestError(413, "PAYLOAD_TOO_LARGE", `the body is over ${MAX_BODY_BYTES} bytes`);
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new RequestError(400, "INVALID_REQUEST", "the body is not JSON");
+  }
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-length": Buffer.byteLength(text) });
+  response.end(text);
+}
+
+function startSse(response: ServerResponse): void {
+  response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+}
+
+export function createDemoServer(options: ServerOptions): DemoServer {
+  const app = new DemoApp(options);
+  const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
+  const maxPrompt = options.maxPromptChars ?? 4000;
+  const open = new Set<ServerResponse>();
+  let address = "";
+
+  const queryIdentity = (query: URLSearchParams) =>
+    parseIdentity({ scopeId: query.get("scopeId"), surfaceId: query.get("surfaceId"), surfaceGeneration: Number(query.get("surfaceGeneration")), stateSchemaVersion: Number(query.get("stateSchemaVersion")) });
+  const queryScope = (query: URLSearchParams): string => {
+    const scopeId = query.get("scopeId");
+    if (!scopeId || scopeId.length > MAX_ID_CHARS) throw new RequestError(400, "INVALID_REQUEST", "scopeId is required");
+    return scopeId;
+  };
+
+  async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const path = url.pathname;
+    const method = request.method ?? "GET";
+    if (!path.startsWith("/api/")) throw new RequestError(404, "NOT_FOUND", "no such path");
+    // A page of another site (or a name that resolves here) is not a client of this server.
+    const origin = request.headers.origin;
+    if (!LOOPBACK.test(request.headers.host ?? "") || (origin !== undefined && !LOOPBACK.test(origin.replace(/^https?:\/\//, "")))) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+
+    if (path === "/api/agent-tool" && method === "POST") {
+      const tools = app.bridge(String(request.headers["x-sprout-turn-secret"] ?? ""));
+      if (!tools) throw new RequestError(401, "UNAUTHORIZED", "no running turn has this secret");
+      const body = await readJson(request);
+      if (!isRecord(body) || !isRecord(body.input)) throw new RequestError(400, "INVALID_REQUEST", "tool and input are required");
+      const input = body.input;
+      if (body.tool === "read_state") return json(response, 200, await tools.readState(String(input.surfaceId)));
+      if (body.tool === "patch_state") return json(response, 200, await tools.patchState(String(input.surfaceId), input.key as string, input.value as never, input.expectedRevision as number));
+      throw new RequestError(400, "INVALID_REQUEST", "unknown tool");
+    }
+
+    if (!equalSecret(request.headers["x-sprout-token"], accessToken)) throw new RequestError(401, "UNAUTHORIZED", "the demo access token is missing or wrong (open the page with the #token=... the server printed)");
+
+    if (path === "/api/health" && method === "GET") return json(response, 200, { ok: true, provider: app.provider.name, model: app.provider.model });
+
+    if (path === "/api/state" && method === "GET") {
+      const snapshot = app.read(parseViewer(url.searchParams.get("viewerId")), queryIdentity(url.searchParams));
+      if (!snapshot) throw new RequestError(409, "GENERATION_MISMATCH", "this is not the surface's live generation");
+      return json(response, 200, { snapshot });
+    }
+
+    if (path === "/api/state/propose" && method === "POST") {
+      const body = await readJson(request);
+      if (!isRecord(body)) throw new RequestError(400, "INVALID_REQUEST", "the body must be an object");
+      return json(response, 200, { outcome: app.propose(parseViewer(body.viewerId), parsePropose(body.input)) });
+    }
+
+    if (path === "/api/action" && method === "POST") {
+      const body = await readJson(request);
+      if (!isRecord(body)) throw new RequestError(400, "INVALID_REQUEST", "the body must be an object");
+      const { status, outcome } = app.action(parseViewer(body.viewerId), parseAction(body.input), parseGesture(body.gesture));
+      return json(response, status, { outcome });
+    }
+
+    if (path === "/api/conversation" && method === "GET") return json(response, 200, { turns: app.conversation(queryScope(url.searchParams)) });
+
+    if (path === "/api/events" && method === "GET") {
+      parseViewer(url.searchParams.get("viewerId"));
+      const scopeId = queryScope(url.searchParams);
+      startSse(response);
+      open.add(response);
+      const unsubscribe = app.subscribe(scopeId, (event) => void response.write(sseEvent(event.type, event)));
+      const beat = setInterval(() => void response.write(": keep-alive\n\n"), 15_000);
+      beat.unref();
+      response.on("close", () => {
+        clearInterval(beat);
+        unsubscribe();
+        open.delete(response);
+      });
+      return;
+    }
+
+    if (path === "/api/generate" && method === "POST") {
+      const body = parseGenerate(await readJson(request));
+      if (body.prompt.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the prompt is over ${maxPrompt} characters`);
+      const abort = new AbortController();
+      let started = false;
+      const send = (event: GenerateEvent) => {
+        if (!started) {
+          started = true;
+          startSse(response);
+          open.add(response);
+        }
+        if (!response.writableEnded) response.write(sseEvent(event.type, event));
+      };
+      // The reader went away: the turn is cancelled (a child process is killed).
+      response.on("close", () => {
+        open.delete(response);
+        if (!response.writableFinished) abort.abort();
+      });
+      await app.generate(body.actorId, body, send, abort.signal);
+      if (!response.writableEnded) response.end();
+      return;
+    }
+
+    throw new RequestError(404, "NOT_FOUND", "no such path");
+  }
+
+  const server: Server = createServer((request, response) => {
+    route(request, response).catch((error: unknown) => {
+      const [status, code, message] =
+        error instanceof RequestError
+          ? [error.status, error.code, error.message]
+          : error instanceof CapError
+            ? [429, "LIMIT_EXCEEDED", error.message]
+            : error instanceof DurabilityError
+              ? [503, "DURABILITY_FAILED", error.message]
+              : [500, "INTERNAL", "the server failed to handle the request"];
+      if (status === 500) options.log?.(`500 ${request.method ?? ""} ${(request.url ?? "").split("?")[0]}: ${error instanceof Error ? error.name : "error"}`);
+      if (response.headersSent) response.end();
+      else json(response, status, { error: { code, message } } satisfies ErrorBody);
+    });
+  });
+
+  const stop = () =>
+    new Promise<void>((resolve) => {
+      for (const response of open) response.destroy();
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+
+  return {
+    app,
+    accessToken,
+    url: () => address,
+    listen: (port = 0) =>
+      new Promise((resolve, reject) => {
+        server.once("error", reject);
+        // Loopback only, always: there is no option for another address.
+        server.listen(port, "127.0.0.1", () => {
+          const bound = (server.address() as AddressInfo).port;
+          address = `http://127.0.0.1:${bound}`;
+          app.recover();
+          resolve({ port: bound, url: address });
+        });
+      }),
+    async close() {
+      await app.idle();
+      app.kill();
+      await stop();
+    },
+    async kill() {
+      app.kill();
+      await stop();
+    },
+  };
+}

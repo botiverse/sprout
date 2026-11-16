@@ -231,19 +231,6 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     return () => clearInterval(id);
   }, []);
   const onDiagnostics = useCallback((found: readonly Diagnostic[], context: { kind: string }) => {
-    // The session holds a second write back until the first is answered (one is out per
-    // surface). When the program is replaced meanwhile it takes those held changes back
-    // itself and says so here, and nowhere else: they never became requests, so no receipt
-    // will ever speak of them. Said on the block like a refused write: "replaced by a newer
-    // version ... not saved". (The one that WAS sent is listed by the session too; its own
-    // answer speaks for it.)
-    for (const diagnostic of found) {
-      if (diagnostic.code !== "STATE_CONFLICT" || diagnostic.phase !== "state" || !/^the source changed from revision/.test(diagnostic.message)) continue;
-      const listed = /not sent again: (.+)$/.exec(diagnostic.message)?.[1]?.split(", ") ?? [];
-      const unsent = listed.filter((operationId) => !madeAt.current.has(`w:${operationId}`));
-      // Every one of them is of the click it was made in; a list that could not be read is still one thing to say.
-      for (const operationId of listed.length === 0 ? ["withdrawn"] : unsent) noticed(reduceNotice(noticeState.current, { kind: "write", result: "denied", code: "STALE_EVENT", gesture: book.of("write", operationId), request: `w:${operationId}` }));
-    }
     for (const diagnostic of found) diagnostics.current.push({ n: ++counter.current, kind: context.kind, diagnostic, expected: expected(diagnostic, info.current.status) });
     if (diagnostics.current.length > MAX_LINES) diagnostics.current.splice(0, diagnostics.current.length - MAX_LINES);
     dirty.current = true;
@@ -255,6 +242,22 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const onResult = useCallback((result: FrameResult, kind: SproutCallKind, resultInfo: SproutResultInfo) => {
     // Before the surface executes them: the effects of one result are one gesture.
     book.note(result.effects);
+    // The session holds a second write back until the first is answered (one is out per
+    // surface). When the program is replaced meanwhile it takes those held changes back
+    // itself: they never became requests, so no receipt will ever speak of them. The result
+    // of that call names them (`droppedOperations`), and that it was a replacement is read
+    // from the same result: the surface ran at one revision of the host's and this result is
+    // of another. Said on the block like a refused write ("replaced by a newer version ...
+    // not saved"). An operation that WAS handed to the bridge is answered by its own request.
+    // (Operations dropped for another reason, in a result that changes no revision, are not
+    // said here: the structure does not say why they were dropped.)
+    const before = space.current;
+    if (result.droppedOperations?.length && before.revisionSpace === "authority" && before.sourceRevision !== null && resultInfo.revisionSpace === "authority" && resultInfo.sourceRevision !== null && resultInfo.sourceRevision !== before.sourceRevision) {
+      for (const dropped of result.droppedOperations) {
+        if (madeAt.current.has(`w:${dropped.operationId}`)) continue;
+        noticed(reduceNotice(noticeState.current, { kind: "write", result: "denied", code: "STALE_EVENT", gesture: book.of("write", dropped.operationId), request: `w:${dropped.operationId}` }));
+      }
+    }
     // With whose numbers the result's source revision is (the host's, or none): the bridge sends under the host's only.
     pane?.onResult(result, kind, resultInfo);
     space.current = resultInfo;

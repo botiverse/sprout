@@ -49,7 +49,10 @@ interface StubProps {
     subscribeState?(surfaceId: string, listener: (receipt: { type: string; revision?: number; state?: Record<string, unknown> }) => void): () => void;
   };
   onResult(result: unknown, kind: string, info: { revisionSpace: "authority" | "local" | "preview"; sourceRevision: number | null }): void;
+  onDiagnostics(found: readonly { code: string; phase: string; message: string }[], context: { kind: string }): void;
 }
+/** What the stub's NEXT result at a revision of the host's carries as the session's `droppedOperations` (then emptied). */
+const stubNext: { dropped: { operationId: string; operations: { op: "set"; key: string; value: unknown }[] }[] } = { dropped: [] };
 interface Stub {
   props: StubProps;
   /** The host's revision the block was last told the interface runs at; null: a preview. */
@@ -93,7 +96,8 @@ vi.mock("../../packages/renderer-react/dist/index.js", async () => {
         return;
       }
       // A finished source at the host's revision: the coordinator's frame.
-      props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: revision, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish", { revisionSpace: "authority", sourceRevision: revision });
+      const dropped = stubNext.dropped.splice(0);
+      props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: revision, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } }, ...(dropped.length ? { droppedOperations: dropped } : {}) }, "finish", { revisionSpace: "authority", sourceRevision: revision });
       finished.add(props.surfaceId);
     }, [revision]);
     R.useEffect(() => props.host.subscribeState?.(props.surfaceId, (receipt) => void stub.pushed.push(receipt)), []);
@@ -154,6 +158,7 @@ beforeEach(() => {
   sends.releaseWrite = null;
   plainFetch = globalThis.fetch;
   surfaces.clear();
+  stubNext.dropped = [];
   stubs.length = 0;
   finished.clear();
   views.length = 0;
@@ -925,6 +930,33 @@ describe("an interface and the source the server holds for it (the real ChannelV
     expect(await write(page, "w.2", "more", "at 2")).toMatchObject({ type: "accepted", revision: 2, state: { note: "at 1", more: "at 2" } });
     expect(sentAs("w.2")).toBe(2);
     expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+  });
+
+  it("a change the session took back at a new version is said from the result's structured `droppedOperations`; a diagnostic whose TEXT names operations says nothing by itself", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await page.answered("a_1");
+    await mounted(page, 1);
+    const stub = page.stub("ui-1")!;
+    // Words that look like the session's own, with operation ids in them, and NO structure beside them: not protocol.
+    stub.props.onDiagnostics([{ code: "STATE_CONFLICT", phase: "state", message: "the source changed from revision 1 to 2: changes of the previous program that are not confirmed are not carried into the new one; taken back, not sent again: op-held-1, op-held-2" }], { kind: "source" });
+    await sleep(200);
+    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+    // Dropped operations in a result that changes no revision (the structure does not say why): nothing is claimed.
+    stub.props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 2 }, stats: { nodes: 1 } }, droppedOperations: [{ operationId: "op-held-0", operations: [{ op: "set", key: "note", value: "x" }] }] }, "state", { revisionSpace: "authority", sourceRevision: 1 });
+    await sleep(200);
+    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+
+    // The real thing: version 2 arrives, and the result of that source names the held change it took back.
+    stubNext.dropped = [{ operationId: "op-held-3", operations: [{ op: "set", key: "note", value: "held, never sent" }] }];
+    await reviseByAnother(a, page);
+    await mounted(page, 2);
+    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
+    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
+    // Nothing was sent for it, under any id.
+    expect(writes()).toBe(0);
   });
 
   it("a second viewer mounted after a revision writes, and both viewers see it", async () => {

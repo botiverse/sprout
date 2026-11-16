@@ -198,7 +198,13 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const [check, setCheck] = useState<{ write: CheckResult | null; action: CheckResult | null; init: CheckResult | null; writeCause: AccessCause | null; actionCause: AccessCause | null; initCause: AccessCause | null }>({ write: null, action: null, init: null, writeCause: null, actionCause: null, initCause: null });
   const checking = useRef(false);
   /** The requests the block holds as "no answer": the changes, the requests to the agent, and the interface's initialisation (its operation id). */
-  const unsure = useRef({ write: new Set<string>(), action: new Set<string>(), init: null as string | null });
+  const unsure = useRef({
+    write: new Set<string>(),
+    action: new Set<string>(),
+    // The initialisations (by operation id) that got "no answer" (`open`), and those handed
+    // over while one of them was open, which wait on it (`behind`: a newer version's own).
+    init: { open: new Set<string>(), behind: new Set<string>() },
+  });
   /** The initialisation is without an answer (drawn: its line and its "Check again"). */
   const [initOpen, setInitOpen] = useState(false);
   /** An initialisation that had been without an answer was then refused: the server's code (for "Details"; the line has no code). */
@@ -228,25 +234,43 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    */
   const without = useCallback((kind: CheckKind) => (connection.accessRefused ? checked(kind, "no-access", connection.accessCause) : checked(kind, "still")), [connection, checked]);
   const [waiting] = useState((): Waiting => ({
-    init(operationId: string, how: "unsure" | "settled" | "refused", code?: string, cause?: AccessCause) {
-      if (how !== "unsure") {
-        // Answered: there is no initialisation without an answer any more. A refusal of one
-        // that HAD been unconfirmed is said (its line just went; silence would read as "confirmed").
-        // A refusal of one that was never unconfirmed is the ordinary life of a surface
-        // (not bound yet, a preview) and is not news.
-        const wasOpen = unsure.current.init !== null;
-        // (One request can be answered to several initialisations that waited on it: the same refusal again changes nothing.)
-        if (how === "refused" && wasOpen) setInitRefused(code ?? "");
-        else if (how === "settled") setInitRefused(null);
-        if (!wasOpen) return;
-        unsure.current.init = null;
+    init(operationId: string, how: "handed" | "unsure" | "settled" | "refused", code?: string, cause?: AccessCause) {
+      const { open, behind } = unsure.current.init;
+      if (how === "handed") {
+        // Handed over while another initialisation is unanswered: it waits on that one, and is unanswered with it.
+        if (open.size > 0 && !open.has(operationId)) behind.add(operationId);
+        return;
+      }
+      if (how === "settled") {
+        // The surface was given its starting state (created, or the one that exists): nothing of it is unconfirmed any more, whichever initialisation was answered.
+        setInitRefused(null);
+        if (open.size + behind.size === 0) return;
+        open.clear();
+        behind.clear();
+        setInitOpen(false);
+        return checked("init", null);
+      }
+      if (how === "refused") {
+        // A refusal ends THAT initialisation only.
+        //   - One that only waited behind the unanswered one (a version of the interface that
+        //     was itself superseded: the bridge ends it without sending it): not news, and the
+        //     unanswered one is still unanswered.
+        //   - The unanswered one itself, with nothing waiting behind it: said (its line goes,
+        //     and silence would read as "confirmed").
+        // A refusal of one that was never unconfirmed is the ordinary life of a surface (not
+        // bound yet, a preview) and is not news.
+        const wasUnanswered = open.delete(operationId);
+        behind.delete(operationId);
+        if (!wasUnanswered) return;
+        if (open.size + behind.size > 0) return;
+        setInitRefused(code ?? "");
         setInitOpen(false);
         return checked("init", null);
       }
       setInitRefused(null);
-      const first = unsure.current.init === null;
-      // A later initialisation of the surface waits on the first request: the block holds ONE as unanswered.
-      unsure.current.init = operationId;
+      const first = !open.has(operationId);
+      behind.delete(operationId);
+      open.add(operationId);
       setInitOpen(true);
       // As for a change: declined by the bridge (its code; for FORBIDDEN the cause frozen on this receipt), or asked and no answer again.
       if (code === "FORBIDDEN") checked("init", "no-access", cause ?? paneRef.current?.suspensionCause() ?? null);
@@ -372,7 +396,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    * to the surface as its initialisation's answer (waiting.init above).
    */
   const checkInit = useCallback((byPerson: boolean): boolean => {
-    if (!pane || checking.current || unsure.current.init === null) return false;
+    if (!pane || checking.current || unsure.current.init.open.size === 0) return false;
     checking.current = true;
     checked("init", "checking");
     const asked = pane.retryInit({ byPerson });

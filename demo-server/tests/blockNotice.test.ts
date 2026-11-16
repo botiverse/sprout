@@ -651,7 +651,7 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     reply({ type: "uncertain", operationId: "i.1", code: "FORBIDDEN" });
     reply({ type: "denied", operationId: "i.1", code: "STALE_EVENT" });
     reply({ type: "snapshot", operationId: "i.1", revision: 1, state: {} });
-    expect(heard).toEqual(["i.1:unsure", "i.1:unsure:RETRY_BUDGET_EXHAUSTED", "i.1:unsure:FORBIDDEN", "i.1:refused:STALE_EVENT", "i.1:settled"]);
+    expect(heard).toEqual(["i.1:handed", "i.1:unsure", "i.1:unsure:RETRY_BUDGET_EXHAUSTED", "i.1:unsure:FORBIDDEN", "i.1:refused:STALE_EVENT", "i.1:settled"]);
     // Every receipt went on to the surface unchanged, and none of it was booked as a request of the person.
     expect(passed).toHaveLength(5);
     expect(calls).toEqual([]);

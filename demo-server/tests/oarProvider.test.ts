@@ -5,7 +5,7 @@
 // The scripted runtime keeps a session's memory in no file, so "the same session" is read
 // here from what the runtime was asked for: an open with `resume: <the session's id>`.
 import { request as httpRequest } from "node:http";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SessionNotFoundError, promptAndWait, serveMcpTools } from "@botiverse/oar";
 import type { HostTool, HostToolResult, McpServer, SessionOptions } from "@botiverse/oar";
@@ -74,6 +74,8 @@ interface Rig {
   dataDir: string;
   /** The options of every open the runtime was asked for, in order. */
   opens: SessionOptions[];
+  /** The id of the session of every open that succeeded, in order. */
+  sessions: string[];
   /** Every served set, in order: its handlers as OAR was given them, and its address. */
   endpoints: { tools: readonly HostTool[]; server: HttpServer }[];
   /** The text of every prompt the scripted model was given, in order. */
@@ -90,6 +92,7 @@ const rigs: Rig[] = [];
 function rig(dataDir = tempDir(), options: Partial<OarOptions> = {}): Rig {
   const opens: SessionOptions[] = [];
   const endpoints: Rig["endpoints"] = [];
+  const sessions: string[] = [];
   const inputs: string[] = [];
   const script: Rig["script"] = { turn: (turn) => turn.say("ok") };
   const gone = new Set<string>();
@@ -109,7 +112,9 @@ function rig(dataDir = tempDir(), options: Partial<OarOptions> = {}): Rig {
           if (fail.open) throw fail.open;
           opens.push(sessionOptions);
           if (sessionOptions.resume !== undefined && gone.has(sessionOptions.resume)) throw new SessionNotFoundError(sessionOptions.resume, "no such session", { method: "test", native: {} });
-          return scripted.session(installation, sessionOptions);
+          const opened = await scripted.session(installation, sessionOptions);
+          sessions.push(opened.id);
+          return opened;
         },
       },
       serveMcpTools: async (served) => {
@@ -123,11 +128,13 @@ function rig(dataDir = tempDir(), options: Partial<OarOptions> = {}): Rig {
     model: "test-model",
     // A turn opens its own process, unless a test is about the one opened ahead.
     prewarm: false,
+    // Never this machine's own ~/.claude: a directory of the test's.
+    transcripts: join(dataDir, "transcripts"),
     inheritedEnv: INHERITED,
     now: () => clock.now,
     ...options,
   });
-  const made = { provider, dataDir, opens, endpoints, inputs, script, gone, fail, clock };
+  const made = { provider, dataDir, opens, endpoints, sessions, inputs, script, gone, fail, clock };
   rigs.push(made);
   return made;
 }
@@ -769,6 +776,71 @@ describe("the OAR provider: a request of an earlier turn (the source binding)", 
     expect(resultOf(await endpoints.at(-1)!.tools[1]!.handler(after, SIGNAL))).toEqual({ isError: true, body: NOT_YET });
     expect(state()).toMatchObject({ revision: 2 });
     expect(state().state).not.toHaveProperty("after");
+  });
+});
+
+describe("the OAR provider: the runtime's transcripts", () => {
+  const memory = (before: number, after: number, logId: string): TurnMemory => ({ logId, before, after, userText: "short" });
+  const slug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, "-");
+  /** What claude would have written for the session of an open. */
+  const transcript = (made: Rig, open: SessionOptions, sessionId: string) => {
+    const directory = join(made.dataDir, "transcripts", slug(realpathSync(open.cwd)));
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, `${sessionId}.jsonl`);
+    writeFileSync(file, "{}\n");
+    return file;
+  };
+
+  it("removes the transcript of a session that is replaced for good, and only that file", async () => {
+    const lines: string[] = [];
+    const made = rig(tempDir(), { log: (line) => void lines.push(line) });
+    await made.provider.runTurn(request("one", { memory: memory(0, 2, "log-A") }), io());
+    const old = made.provider.sessionId("channel-1")!;
+    const file = transcript(made, made.opens[0]!, old);
+    const neighbour = join(file, "..", "11111111-2222-3333-4444-555555555555.jsonl");
+    writeFileSync(neighbour, "{}\n");
+    // A turn on the same session: its transcript stays.
+    await made.provider.runTurn(request("two", { memory: memory(2, 4, "log-A") }), io());
+    expect(existsSync(file)).toBe(true);
+    // The host shows another log: a new session, and the old one's transcript goes.
+    await made.provider.runTurn(request("three", { memory: memory(0, 2, "log-B") }), io());
+    expect(made.provider.sessionId("channel-1")).not.toBe(old);
+    expect(existsSync(file)).toBe(false);
+    // Not a file this provider's session wrote: it stays, and so does the directory that holds it.
+    expect(existsSync(neighbour)).toBe(true);
+    expect(lines).toContain("oar: the transcript of a dropped session was removed");
+    // A stop of the provider removes nothing: the conversation can be resumed.
+    const kept = transcript(made, made.opens.at(-1)!, made.provider.sessionId("channel-1")!);
+    await made.provider.dispose();
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  it("removes the transcript of a turn without a conversation, with its directory", async () => {
+    const made = rig();
+    let file = "";
+    // Written while the turn runs, as the runtime does, under the id of the session it runs in.
+    made.script.turn = (turn) => {
+      file = transcript(made, turn.options, made.sessions[0]!);
+      turn.say("ok");
+    };
+    await made.provider.runTurn(request("alone", { scopeId: null }), io());
+    expect(made.sessions).toHaveLength(1);
+    expect(file).not.toBe("");
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(join(file, ".."))).toBe(false);
+  });
+
+  it("leaves alone what is not a plain file where the transcript is expected", async () => {
+    const made = rig();
+    await made.provider.runTurn(request("one", { memory: memory(0, 2, "log-A") }), io());
+    const old = made.provider.sessionId("channel-1")!;
+    const directory = join(made.dataDir, "transcripts", slug(realpathSync(made.opens[0]!.cwd)));
+    mkdirSync(join(directory, `${old}.jsonl`), { recursive: true });
+    await made.provider.runTurn(request("two", { memory: memory(0, 2, "log-B") }), io());
+    expect(existsSync(join(directory, `${old}.jsonl`))).toBe(true);
+    // And with no transcript directory at all (`transcripts: null`), nothing is looked for.
+    const off = rig(tempDir(), { transcripts: null });
+    await off.provider.runTurn(request("one", { scopeId: null }), io());
   });
 });
 

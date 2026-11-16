@@ -10,6 +10,12 @@
  *   --tools ""                    no built-in tool at all: no shell, no files, no web
  *   --strict-mcp-config           MCP servers: only the one OAR hands over (ours, below)
  *   --setting-sources ""          no user / project / local settings (hooks, plugins, memory)
+ *                                 This is also what keeps CLAUDE.md files of the directories
+ *                                 ABOVE the session's out of its context (measured on claude
+ *                                 2.1.322 with planted files, scripts/oar-real-check.mjs: with
+ *                                 "" none is read; with "project" the parent's and the
+ *                                 grandparent's both are). Do not loosen it: the data
+ *                                 directory usually sits inside a workspace that has such files
  *   --disable-slash-commands      no skills or commands
  *   --permission-mode dontAsk     what is not allowed below is refused, never asked for.
  *                                 Naming a mode is also what makes OAR pass

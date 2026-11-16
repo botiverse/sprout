@@ -1,0 +1,560 @@
+// A data file a server from before the engine's snapshot format V2 wrote: detected,
+// migrated as one transaction, or refused with the file kept and the server not ready
+// (src/dataFile.ts, src/server.ts). The files are the REAL ones in
+// test-fixtures/engine-snapshots, the requests the ones in their ledgers, over real HTTP.
+//
+// The conversion itself is the state engine package's to ship. Here it is
+// tests/legacyConverter.ts, a test-only reference; the first block pins it to the real engine.
+import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { AuthoritativeStateEngine } from "@sprout-ui/state-action";
+import type { EmitActionInput, HostAuthorizer, ProposeStateInput } from "@sprout-ui/state-action";
+import { afterEach, describe, expect, it } from "vitest";
+import { DemoApp } from "../src/app";
+import { DataFileError, classifyEngineText, loadDataFile } from "../src/dataFile";
+import type { LegacyEngineMigration } from "../src/dataFile";
+import { legacyEngineMigration } from "../src/legacyMigration";
+import { ScriptedProvider } from "../src/provider";
+import type { ModelProvider, TurnRequest } from "../src/provider";
+import { createDemoServer } from "../src/server";
+import type { DemoServer, ServerOptions } from "../src/server";
+import type { ChatAgentMessage, ChatMessage } from "../src/wire";
+import { cleanDirs, tempDir } from "./helpers";
+import { actionDigest, operationDigest, referenceLegacyConversion } from "./legacyConverter";
+
+const FIXTURES = fileURLToPath(new URL("../../test-fixtures/engine-snapshots/", import.meta.url));
+const FILE = "sprout-demo.json";
+const SCOPE = "channel-generative-ui";
+type Name = "legacy-quiet" | "legacy-unfinished-action" | "legacy-generate-running";
+
+interface LedgerRequest {
+  n: number;
+  method: string;
+  path: string;
+  body?: any;
+  status: number;
+  response: any;
+}
+const ledger = (name: Name) => JSON.parse(readFileSync(join(FIXTURES, `${name}.ledger.json`), "utf8")) as { phases: { requests: LedgerRequest[] }[]; restartControl?: { observed: any } };
+const requests = (name: Name): LedgerRequest[] => ledger(name).phases.flatMap((phase) => phase.requests);
+const request = (name: Name, n: number): LedgerRequest => requests(name).find((entry) => entry.n === n)!;
+const fixtureBytes = (name: Name) => readFileSync(join(FIXTURES, `${name}.json`));
+/** A data directory that holds the fixture as the old server left it. */
+function dataDirOf(name: Name): string {
+  const dir = tempDir();
+  copyFileSync(join(FIXTURES, `${name}.json`), join(dir, FILE));
+  return dir;
+}
+const onDisk = (dir: string) => {
+  const file = JSON.parse(readFileSync(join(dir, FILE), "utf8")) as { format: number; engine: string; host: any };
+  return { file, engine: JSON.parse(file.engine) as { snapshotFormat?: string; version?: number; actionSeq: number; outbox: { actionId: string }[]; records: { tupleKey: string; revision: number; state: any; opResults: [string, any][]; actionReceipts: [string, any][]; recentSnapshots?: unknown[] }[] }, host: file.host };
+};
+const backupsIn = (dir: string) => readdirSync(dir).filter((name) => name.includes(".premigration-"));
+
+const servers: DemoServer[] = [];
+afterEach(async () => {
+  for (const server of servers.splice(0)) await server.kill();
+  cleanDirs();
+});
+/** The scripted agent, with every turn it was given written down. */
+function countingProvider(): { provider: ModelProvider; turns: TurnRequest[] } {
+  const inner = new ScriptedProvider({ chunkSize: 64 });
+  const turns: TurnRequest[] = [];
+  return { turns, provider: { name: "scripted", model: null, runTurn: (turn, io) => (turns.push(turn), inner.runTurn(turn, io)) } };
+}
+/** `migrate`: the conversion the server is given; null for none (what main.ts has today). */
+async function start(dir: string, options: Partial<ServerOptions> = {}, migrate: LegacyEngineMigration | null = referenceLegacyConversion) {
+  const { provider, turns } = countingProvider();
+  const lines: string[] = [];
+  const server = createDemoServer({ dataDir: dir, provider, log: (line) => void lines.push(line), ...(migrate ? { migrateLegacyEngineSnapshot: migrate } : {}), ...options });
+  servers.push(server);
+  const { url } = await server.listen(0);
+  const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(url + path, { method: "POST", headers, body: JSON.stringify(body) });
+    return { status: response.status, body: (await response.json()) as any };
+  };
+  const get = async (path: string, withToken = true) => {
+    const response = await fetch(url + path, withToken ? { headers } : {});
+    return { status: response.status, body: (await response.json()) as any };
+  };
+  const replay = (entry: LedgerRequest) => (entry.method === "GET" ? get(entry.path) : post(entry.path, entry.body));
+  const messages = async (): Promise<ChatMessage[]> => (await get(`/api/chat/messages?scopeId=${SCOPE}`)).body.messages;
+  const state = async (surfaceId: string) => (await get(`/api/state?viewerId=fixture-a&scopeId=${SCOPE}&surfaceId=${surfaceId}&surfaceGeneration=1&stateSchemaVersion=1`)).body.snapshot as { revision: number; state: Record<string, unknown> };
+  return { server, url, turns, lines, post, get, replay, messages, state };
+}
+const everyone: HostAuthorizer = { canRead: () => true, canWrite: () => true, canEmitAction: () => true };
+
+describe("the test-only reference conversion is pinned to the real engine", () => {
+  it("computes the digests the V2 engine stores for the same requests (public API only)", () => {
+    const engine = new AuthoritativeStateEngine(everyone);
+    const identity = { scopeId: "s", surfaceId: "ui", surfaceGeneration: 1, stateSchemaVersion: 1 };
+    const writes: [string, ProposeStateInput][] = [
+      ["viewer:a", { identity, sourceRevision: 1, expectedRevision: 0, operationId: "w1", operations: [{ op: "init", initialState: { b: { z: 1, a: [true, null, "é"] }, a: "" } }] }],
+      ["viewer:a", { identity, sourceRevision: 1, expectedRevision: 1, operationId: "w2", operations: [{ op: "set", key: "a", value: { y: 2, x: 1 } }, { op: "delete", key: "b" }] }],
+      ["viewer:b", { identity, sourceRevision: 2, expectedRevision: 2, operationId: "w3", operations: [{ op: "set", key: 'k "quoted"', value: 1.5 }] }],
+    ];
+    for (const [actorId, input] of writes) expect(engine.proposeState(actorId, input).kind).toBe("accepted");
+    expect(engine.agentPatchState("agent:demo", { identity, sourceRevision: 0, expectedRevision: 3, operationId: "agent:demo:act_1:patch:2", updates: { summary: 'a "b"' } }).kind).toBe("accepted");
+    const actions: [string, EmitActionInput][] = [
+      ["viewer:a", { identity, sourceRevision: 1, action: "reply", requestId: "r1", expectedStateRevision: 4, payload: { text: "summarize", more: { b: 1, a: 2 } } }],
+      ["viewer:b", { identity, sourceRevision: 1, action: "reply", requestId: "r2", expectedStateRevision: 4, payload: null, saveOperations: { operationId: "save-1", operations: [{ op: "set", key: "a", value: "saved" }] } }],
+    ];
+    for (const [actorId, input] of actions) expect(engine.emitAction(actorId, input)).toMatchObject({ kind: "receipt", status: "queued" });
+
+    const [record] = (JSON.parse(engine.exportSnapshot()) as { records: { opResults: [string, { sha256: string }][]; actionReceipts: [string, { sha256: string }][] }[] }).records;
+    const stored = new Map([...record!.opResults, ...record!.actionReceipts].map(([key, value]) => [key, value.sha256]));
+    for (const [actorId, input] of writes) expect(operationDigest({ actorId, ...input })).toBe(stored.get(JSON.stringify([actorId, input.operationId])));
+    expect(operationDigest({ actorId: "agent:demo", identity, sourceRevision: 0, expectedRevision: 3, operations: [{ op: "set", key: "summary", value: 'a "b"' }] })).toBe(stored.get(JSON.stringify(["agent:demo", "agent:demo:act_1:patch:2"])));
+    for (const [actorId, input] of actions) expect(actionDigest({ actorId, ...input, saveOperations: input.saveOperations ?? null })).toBe(stored.get(JSON.stringify([actorId, input.requestId])));
+    expect(stored.size).toBe(writes.length + 1 + actions.length + 1);
+  });
+
+  it("the engine part of the live demo's file: converted, loaded strictly, and every stored request is still the old request", () => {
+    const legacyText = readFileSync(join(FIXTURES, "premerge-v1.sanitized.json"), "utf8");
+    expect(classifyEngineText(legacyText)).toEqual({ kind: "legacy" });
+    // Through the host's whole check: an outer file around it (it has no host part of its own).
+    const dir = tempDir();
+    writeFileSync(join(dir, FILE), JSON.stringify({ format: 1, engine: legacyText, host: { surfaces: [], deliveries: {}, turns: {} } }));
+    const text = loadDataFile({ file: join(dir, FILE), importEngine: (snapshot) => AuthoritativeStateEngine.fromSnapshot(everyone, snapshot).exportSnapshot(), migrateLegacyEngineSnapshot: referenceLegacyConversion })!;
+    const engine = AuthoritativeStateEngine.fromSnapshot(everyone, (JSON.parse(text) as { engine: string }).engine);
+    const legacy = JSON.parse(legacyText) as { records: { tupleKey: string; revision: number; opResults: [string, { fingerprint: string; outcome: any }][]; actionReceipts: [string, { fingerprint: string; outcome: any }][] }[] };
+    let writes = 0;
+    let actions = 0;
+    for (const record of legacy.records) {
+      for (const [, stored] of record.opResults) {
+        const sent = JSON.parse(stored.fingerprint);
+        // The request, as it was sent: answered with what it was answered with, nothing applied.
+        expect(engine.proposeState(sent.actorId, { ...sent, operationId: stored.outcome.operationId })).toEqual(stored.outcome);
+        // The same id with another body is refused.
+        expect(engine.proposeState(sent.actorId, { ...sent, operationId: stored.outcome.operationId, sourceRevision: sent.sourceRevision + 1 })).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+        writes++;
+      }
+      for (const [, stored] of record.actionReceipts) {
+        const sent = JSON.parse(stored.fingerprint);
+        const { saveOperations, ...rest } = sent;
+        expect(engine.emitAction(sent.actorId, { ...rest, requestId: stored.outcome.requestId, ...(saveOperations ? { saveOperations } : {}) })).toMatchObject({ kind: "receipt", status: "duplicate", actionId: stored.outcome.actionId, committedStateRevision: stored.outcome.committedStateRevision });
+        actions++;
+      }
+    }
+    expect([writes, actions]).toEqual([21, 5]);
+    const after = JSON.parse(engine.exportSnapshot()) as { outbox: unknown[]; records: { tupleKey: string; revision: number }[] };
+    expect(after.outbox).toEqual([]);
+    expect(after.records.map((r) => [r.tupleKey, r.revision])).toEqual(legacy.records.map((r) => [r.tupleKey, r.revision]));
+  });
+});
+
+describe("detection: what a file is, is read from it first", () => {
+  const legacyEngine = () => JSON.parse(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as Record<string, any>;
+  const v2Engine = () => JSON.parse((referenceLegacyConversion(JSON.stringify(legacyEngine())) as { ok: true; snapshot: string }).snapshot) as Record<string, any>;
+  const withEngine = (engine: unknown): string => {
+    const dir = tempDir();
+    const outer = JSON.parse(fixtureBytes("legacy-quiet").toString("utf8"));
+    writeFileSync(join(dir, FILE), JSON.stringify({ ...outer, engine: typeof engine === "string" ? engine : JSON.stringify(engine) }));
+    return dir;
+  };
+  /** Starts on the directory; the conversion must not even be asked. */
+  const refused = async (dir: string, code: string) => {
+    const before = readFileSync(join(dir, FILE));
+    let asked = 0;
+    const { server } = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    expect(server.notReady).toMatchObject({ code });
+    expect(asked).toBe(0);
+    expect(readFileSync(join(dir, FILE)).equals(before)).toBe(true);
+    expect(readdirSync(dir)).toEqual([FILE]);
+  };
+
+  it("the three legacy fixtures and the live demo's engine are legacy; a V2 text is versioned", () => {
+    for (const name of ["legacy-quiet", "legacy-unfinished-action", "legacy-generate-running"] as const) expect(classifyEngineText(JSON.parse(fixtureBytes(name).toString("utf8")).engine)).toEqual({ kind: "legacy" });
+    expect(classifyEngineText(JSON.stringify(v2Engine()))).toEqual({ kind: "versioned" });
+    expect(classifyEngineText(new AuthoritativeStateEngine(everyone).exportSnapshot())).toEqual({ kind: "versioned" });
+    // What an old server wrote before anything happened.
+    expect(classifyEngineText('{"actionSeq":0,"outbox":[],"records":[]}')).toEqual({ kind: "legacy" });
+  });
+
+  it("a broken, half or unknown V2 is refused by the strict import, and never taken for legacy", async () => {
+    const half = v2Engine();
+    delete half.version;
+    await refused(withEngine(half), "ENGINE_SNAPSHOT_REFUSED");
+    const otherHalf = v2Engine();
+    delete otherHalf.snapshotFormat;
+    await refused(withEngine(otherHalf), "ENGINE_SNAPSHOT_REFUSED");
+    await refused(withEngine({ ...v2Engine(), version: 3 }), "ENGINE_SNAPSHOT_REFUSED");
+    await refused(withEngine({ ...v2Engine(), snapshotFormat: "sprout-engine-snapshot/v3" }), "ENGINE_SNAPSHOT_REFUSED");
+    const broken = v2Engine();
+    broken.records[0].opResults[0][1].sha256 = "not a digest";
+    await refused(withEngine(broken), "ENGINE_SNAPSHOT_REFUSED");
+    // A legacy snapshot that merely SAYS it is V2: the legacy records are not V2 receipts.
+    await refused(withEngine({ snapshotFormat: "sprout-engine-snapshot/v2", version: 2, ...legacyEngine() }), "ENGINE_SNAPSHOT_REFUSED");
+    // And a legacy one with a version field of any kind is not legacy.
+    await refused(withEngine({ ...legacyEngine(), version: 1 }), "ENGINE_SNAPSHOT_REFUSED");
+  });
+
+  it("no version and not the whole legacy structure: refused as unknown", async () => {
+    const extraRoot = { ...legacyEngine(), cancelledOutbox: [] };
+    await refused(withEngine(extraRoot), "ENGINE_FORMAT_UNKNOWN");
+    const extraRecord = legacyEngine();
+    extraRecord.records[0].lastCause = null;
+    await refused(withEngine(extraRecord), "ENGINE_FORMAT_UNKNOWN");
+    const missing = legacyEngine();
+    delete missing.records[0].updatedByActor;
+    await refused(withEngine(missing), "ENGINE_FORMAT_UNKNOWN");
+    const otherReceipt = legacyEngine();
+    otherReceipt.records[0].opResults[0][1] = { fingerprintVersion: 1, sha256: "0".repeat(64), revision: 1, operationId: "op-init-1" };
+    await refused(withEngine(otherReceipt), "ENGINE_FORMAT_UNKNOWN");
+    const otherFingerprint = legacyEngine();
+    otherFingerprint.records[0].opResults[0][1].fingerprint = JSON.stringify({ v: 2 });
+    await refused(withEngine(otherFingerprint), "ENGINE_FORMAT_UNKNOWN");
+    const wrongType = legacyEngine();
+    wrongType.records[0].revision = "4";
+    await refused(withEngine(wrongType), "ENGINE_FORMAT_UNKNOWN");
+    const outboxExtra = legacyEngine();
+    outboxExtra.outbox[0].cancelledReason = "surface_retired";
+    await refused(withEngine(outboxExtra), "ENGINE_FORMAT_UNKNOWN");
+    await refused(withEngine("[]"), "ENGINE_FORMAT_UNKNOWN");
+    await refused(withEngine("{not json"), "ENGINE_FORMAT_UNKNOWN");
+  });
+
+  it("a file that is not this host's at all is refused too, and DemoApp says so by throwing", async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, FILE), '{"format":2}');
+    await refused(dir, "DATA_FILE_UNREADABLE");
+    expect(() => new DemoApp({ dataDir: dir, provider: new ScriptedProvider() })).toThrow(DataFileError);
+    expect(() => new DemoApp({ dataDir: dir, provider: new ScriptedProvider() })).toThrow(/cannot be loaded/);
+  });
+});
+
+describe("a legacy file without a migration, or with one that fails: kept, and the server not ready", () => {
+  it("this server ships no conversion yet: a legacy file is refused by name, byte for byte kept", async () => {
+    // What main.ts passes today.
+    expect(legacyEngineMigration()).toBeUndefined();
+    const dir = dataDirOf("legacy-quiet");
+    const { server, get, post, lines, turns, url } = await start(dir, {}, legacyEngineMigration() ?? null);
+    expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_UNAVAILABLE" });
+    expect(server.notReady!.reason).toContain("migrateLegacyEngineSnapshot");
+    expect(() => server.app).toThrow(/not ready/);
+
+    // The operator, with the token: the reason. Everyone and everything else: 503, one stable code.
+    const health = await get("/api/health");
+    expect(health.status).toBe(503);
+    expect(health.body).toEqual({ ok: false, ready: false, provider: "scripted", model: null, notReady: server.notReady });
+    for (const entry of requests("legacy-quiet")) {
+      const answer = entry.method === "GET" ? await get(entry.path) : await post(entry.path, entry.body);
+      expect([entry.n, answer.status, answer.body.error?.code]).toEqual([entry.n, 503, "NOT_READY"]);
+    }
+    expect((await post("/api/generate", { viewerId: "fixture-a", prompt: "a counter" })).status).toBe(503);
+    expect((await post("/api/agent-tool", { tool: "read_state", input: { surfaceId: "ui-1" } })).body.error.code).toBe("NOT_READY");
+    // Without the token: no reason, and not the name of any file.
+    const anonymous = await get("/api/health", false);
+    expect(anonymous.status).toBe(503);
+    expect(anonymous.body.error.code).toBe("NOT_READY");
+    expect(JSON.stringify(anonymous.body)).not.toContain(dir);
+    expect((await get("/", false)).status).toBe(503);
+    // A WebSocket is not opened.
+    const upgrade = await fetch(`${url}/api/ws`, { headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" } }).then((r) => r.status, () => 0);
+    expect(upgrade).not.toBe(101);
+
+    expect(turns).toHaveLength(0);
+    expect(lines.filter((line) => line.startsWith("NOT READY"))).toHaveLength(1);
+    expect(lines[0]).toContain("LEGACY_MIGRATION_UNAVAILABLE");
+    // Nothing was written: the one file, the bytes it had.
+    expect(readdirSync(dir)).toEqual([FILE]);
+    expect(readFileSync(join(dir, FILE)).equals(fixtureBytes("legacy-quiet"))).toBe(true);
+    await server.close();
+    expect(readdirSync(dir)).toEqual([FILE]);
+  });
+
+  it("a conversion that refuses, throws, or does not carry the file's content writes nothing at all", async () => {
+    const good = () => JSON.parse((referenceLegacyConversion(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as { ok: true; snapshot: string }).snapshot);
+    const changed = (change: (snapshot: any) => void): LegacyEngineMigration => () => {
+      const snapshot = good();
+      change(snapshot);
+      return { ok: true, snapshot: JSON.stringify(snapshot) };
+    };
+    const cases: [string, LegacyEngineMigration, RegExp][] = [
+      ["refuses", () => ({ ok: false, reason: "a record it does not know" }), /refused it: a record it does not know/],
+      ["throws", () => { throw new Error("boom /secret/path"); }, /threw \(Error\)/],
+      ["gives nothing", () => undefined as never, /gave no result/],
+      ["gives a legacy text back", (text) => ({ ok: true, snapshot: text }), /names no version/],
+      ["gives an empty engine", () => ({ ok: true, snapshot: new AuthoritativeStateEngine(everyone).exportSnapshot() }), /does not hold what the legacy one held/],
+      ["gives a V2 the strict import refuses", changed((s) => (s.records[0].opResults[0][1].sha256 = "x")), /the state engine refused the migrated snapshot/],
+      ["loses a write's record", changed((s) => s.records[0].opResults.pop()), /write results/],
+      ["makes a record up", changed((s) => s.records[0].opResults.push([JSON.stringify(["viewer:fixture-b", "op-stale-1"]), { fingerprintVersion: 1, sha256: "0".repeat(64), revision: 3, operationId: "op-stale-1" }])), /write results/],
+      ["moves a write to another revision", changed((s) => (s.records[0].opResults[1][1].revision = 1)), /write results/],
+      ["changes the state", changed((s) => (s.records[0].state.note = "another")), /revision, state or last writer/],
+      ["changes the revision", changed((s) => (s.records[0].revision = 9)), /revision, state or last writer/],
+      ["drops the outbox", changed((s) => (s.outbox = [])), /outbox/],
+      ["gives the action another id", changed((s) => ((s.records[0].actionReceipts[0][1].actionId = "act_9"), (s.outbox[0].actionId = "act_9"), (s.actionSeq = 9))), /action counter|outbox|action receipts/],
+      ["resets the action counter", changed((s) => (s.actionSeq = 7)), /action counter/],
+    ];
+    for (const [what, migrate, reason] of cases) {
+      const dir = dataDirOf("legacy-quiet");
+      const { server, turns } = await start(dir, {}, migrate);
+      expect([what, server.notReady?.code]).toEqual([what, "LEGACY_MIGRATION_FAILED"]);
+      expect(server.notReady!.reason).toMatch(reason);
+      expect(server.notReady!.reason).not.toContain("/secret/path");
+      expect(readdirSync(dir)).toEqual([FILE]);
+      expect(readFileSync(join(dir, FILE)).equals(fixtureBytes("legacy-quiet"))).toBe(true);
+      expect(turns).toHaveLength(0);
+    }
+  });
+
+  it("a write failure of the migrated file: the original intact, not ready; the next start migrates", async () => {
+    const dir = dataDirOf("legacy-unfinished-action");
+    const original = fixtureBytes("legacy-unfinished-action");
+    let fail = 1;
+    const first = await start(dir, { failMigrationWrite: () => fail-- > 0 });
+    expect(first.server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_WRITE_FAILED" });
+    expect(first.server.notReady!.reason).toContain("the original file is unchanged");
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
+    // The backup (the original's bytes, named by their hash) and no temp file.
+    const backup = `${FILE}.premigration-${createHash("sha256").update(original).digest("hex").slice(0, 16)}`;
+    expect(readdirSync(dir).sort()).toEqual([FILE, backup].sort());
+    expect(readFileSync(join(dir, backup)).equals(original)).toBe(true);
+    expect((await first.post("/api/action", request("legacy-unfinished-action", 13).body)).body.error.code).toBe("NOT_READY");
+    // The accepted action was NOT delivered by a server that is not ready.
+    expect(first.turns).toHaveLength(0);
+    await first.server.close();
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
+
+    const second = await start(dir, { failMigrationWrite: () => fail-- > 0 });
+    expect(second.server.notReady).toBeNull();
+    await second.server.app.idle();
+    expect(onDisk(dir).engine).toMatchObject({ snapshotFormat: "sprout-engine-snapshot/v2", version: 2 });
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done", attempts: 2 });
+    expect(readdirSync(dir).sort()).toEqual([FILE, backup].sort());
+    expect(readFileSync(join(dir, backup)).equals(original)).toBe(true);
+  });
+
+  it("a backup name that holds other bytes stops the migration before the file is touched", async () => {
+    const dir = dataDirOf("legacy-quiet");
+    const original = fixtureBytes("legacy-quiet");
+    const backup = join(dir, `${FILE}.premigration-${createHash("sha256").update(original).digest("hex").slice(0, 16)}`);
+    writeFileSync(backup, "something else");
+    const { server } = await start(dir);
+    expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_WRITE_FAILED" });
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
+    expect(readFileSync(backup, "utf8")).toBe("something else");
+    expect(existsSync(join(dir, `${FILE}.migrating.tmp`))).toBe(false);
+  });
+});
+
+describe("legacy-quiet, migrated: everything that was settled stays settled", () => {
+  const NAME = "legacy-quiet" as const;
+
+  it("the whole file moves as one: the host part untouched, the engine part V2, the original kept beside it", async () => {
+    const dir = dataDirOf(NAME);
+    const original = fixtureBytes(NAME);
+    const before = JSON.parse(original.toString("utf8")) as { host: any; engine: string };
+    const { server, lines, turns, replay } = await start(dir);
+    expect(server.notReady).toBeNull();
+    expect((await replay({ n: 0, method: "GET", path: "/api/health", status: 200, response: null })).body).toEqual({ ok: true, provider: "scripted", model: null });
+
+    const backups = backupsIn(dir);
+    expect(backups).toEqual([`${FILE}.premigration-${createHash("sha256").update(original).digest("hex").slice(0, 16)}`]);
+    expect(readFileSync(join(dir, backups[0]!)).equals(original)).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual([FILE, backups[0]!].sort());
+    const { file, engine, host } = onDisk(dir);
+    expect(file.format).toBe(1);
+    expect(host).toEqual(before.host);
+    expect(engine).toMatchObject({ snapshotFormat: "sprout-engine-snapshot/v2", version: 2, actionSeq: 1 });
+    expect(lines.filter((line) => line.includes("MIGRATED"))).toHaveLength(1);
+    expect(lines.find((line) => line.includes("MIGRATED"))).toContain(backups[0]!);
+
+    // What a reader is shown is what the old server showed (requests 10 and 11 of the ledger).
+    expect((await replay(request(NAME, 10))).body).toEqual(request(NAME, 10).response);
+    expect((await replay(request(NAME, 11))).body).toEqual(request(NAME, 11).response);
+
+    // act_1 is still in the outbox of the file and its delivery is done: it is NOT delivered again.
+    expect(engine.outbox.map((entry) => entry.actionId)).toEqual(["act_1"]);
+    await server.app.idle();
+    expect(turns).toHaveLength(0);
+    expect(onDisk(dir).host.deliveries.act_1).toEqual(before.host.deliveries.act_1);
+
+    // A second start: a V2 file like any other. Nothing is migrated again, nothing delivered.
+    await server.close();
+    let asked = 0;
+    const again = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    expect(again.server.notReady).toBeNull();
+    expect(asked).toBe(0);
+    await again.server.app.idle();
+    expect(again.turns).toHaveLength(0);
+    expect(backupsIn(dir)).toEqual(backups);
+    expect((await again.replay(request(NAME, 11))).body).toEqual(request(NAME, 11).response);
+  });
+
+  it("an old write sent again is answered with its old outcome and raises no revision", async () => {
+    const dir = dataDirOf(NAME);
+    const { replay, state } = await start(dir);
+    // Every accepted write of the ledger, and the retry the old server itself answered (request 7).
+    for (const n of [7, 5, 4, 3, 7]) {
+      const answer = await replay(request(NAME, n));
+      expect([n, answer.status]).toEqual([n, 200]);
+      expect(answer.body).toEqual(request(NAME, n).response);
+    }
+    expect(await state("ui-1")).toEqual(request(NAME, 10).response.snapshot);
+    expect(onDisk(dir).engine.records.map((r) => [r.tupleKey, r.revision, r.opResults.length, r.actionReceipts.length])).toEqual([[JSON.stringify([SCOPE, "ui-1"]), 4, 4, 1]]);
+  });
+
+  it("the old action sent again is a duplicate of act_1: no new outbox entry, no turn", async () => {
+    const dir = dataDirOf(NAME);
+    const { server, replay, turns, messages } = await start(dir);
+    for (const n of [9, 8]) {
+      const answer = await replay(request(NAME, n));
+      expect(answer.status).toBe(200);
+      expect(answer.body.outcome).toMatchObject({ kind: "receipt", status: "duplicate", actionId: "act_1", requestId: "act-req-1", committedStateRevision: 3, state: request(NAME, 9).response.outcome.state });
+    }
+    await server.app.idle();
+    expect(turns).toHaveLength(0);
+    expect(onDisk(dir).engine.outbox.map((entry) => entry.actionId)).toEqual(["act_1"]);
+    expect(onDisk(dir).engine.actionSeq).toBe(1);
+    expect(Object.keys(onDisk(dir).host.deliveries)).toEqual(["act_1"]);
+    expect((await messages()).map((m) => m.id)).toEqual(request(NAME, 11).response.messages.map((m: ChatMessage) => m.id));
+  });
+
+  it("an old id with a changed intent is refused, for a write and for an action", async () => {
+    const dir = dataDirOf(NAME);
+    const { post, state, turns, server } = await start(dir);
+    const write = structuredClone(request(NAME, 5).body);
+    write.input.operations[0].value = "another note";
+    expect((await post("/api/state/propose", write)).body.outcome).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT", operationId: "op-set-2" });
+    const moved = structuredClone(request(NAME, 5).body);
+    moved.input.expectedRevision = 4;
+    expect((await post("/api/state/propose", moved)).body.outcome).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+    const action = structuredClone(request(NAME, 8).body);
+    action.input.payload = { text: "restyle" };
+    expect((await post("/api/action", action)).body.outcome).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT", requestId: "act-req-1" });
+    // An action id is not a write id, and the other way round.
+    const crossed = structuredClone(request(NAME, 5).body);
+    crossed.input.operationId = "act-req-1";
+    crossed.input.expectedRevision = 4;
+    expect((await post("/api/state/propose", crossed)).body.outcome).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+    await server.app.idle();
+    expect(turns).toHaveLength(0);
+    expect(await state("ui-1")).toEqual(request(NAME, 10).response.snapshot);
+  });
+
+  it("the conflicting write that was never stored gains no record, and is still a conflict", async () => {
+    const dir = dataDirOf(NAME);
+    const stale = request(NAME, 6);
+    expect(stale.response.outcome.kind).toBe("conflict");
+    const { replay, state } = await start(dir);
+    const hasStale = () => JSON.stringify(onDisk(dir).engine.records.map((r) => r.opResults.map(([key]) => key))).includes("op-stale-1") || (onDisk(dir).host.known as string[]).some((key) => key.includes("op-stale-1"));
+    expect(hasStale()).toBe(false);
+    // Sent again it is judged NOW, as a request never seen: the surface moved on, a conflict.
+    const answer = await replay(stale);
+    expect(answer.body.outcome).toMatchObject({ kind: "conflict", revision: 4, operationId: "op-stale-1" });
+    expect(answer.body.outcome.state).toEqual(request(NAME, 10).response.snapshot.state);
+    expect(hasStale()).toBe(false);
+    expect((await state("ui-1")).revision).toBe(4);
+  });
+
+  it("ui-2 (known to the host, never written) stays uninitialised until someone writes it", async () => {
+    const dir = dataDirOf(NAME);
+    const { state, post } = await start(dir);
+    expect(onDisk(dir).host.surfaces.map((s: { surfaceId: string }) => s.surfaceId)).toEqual(["ui-1", "ui-2"]);
+    expect(onDisk(dir).engine.records.map((r) => r.tupleKey)).toEqual([JSON.stringify([SCOPE, "ui-1"])]);
+    expect(await state("ui-2")).toMatchObject({ revision: 0, state: {} });
+    expect(onDisk(dir).engine.records.map((r) => r.tupleKey)).toEqual([JSON.stringify([SCOPE, "ui-1"])]);
+    // Its first write is an init on revision 0, as for a surface that was never there.
+    const identity = { scopeId: SCOPE, surfaceId: "ui-2", surfaceGeneration: 1, stateSchemaVersion: 1 };
+    const init = await post("/api/state/propose", { viewerId: "fixture-b", input: { identity, sourceRevision: 1, expectedRevision: 0, operationId: "op-ui2-init", operations: [{ op: "init", initialState: { count: 0 } }] } });
+    expect(init.body.outcome).toMatchObject({ kind: "accepted", revision: 1, state: { count: 0 } });
+    expect((await state("ui-1")).revision).toBe(4);
+  });
+});
+
+describe("legacy-unfinished-action, migrated: the accepted action is finished, once", () => {
+  const NAME = "legacy-unfinished-action" as const;
+
+  it("act_2 resumes, its tool calls are answered from the journal, the state stays at revision 6, it ends done", async () => {
+    const dir = dataDirOf(NAME);
+    const before = JSON.parse(fixtureBytes(NAME).toString("utf8")).host;
+    expect(before.deliveries.act_2).toMatchObject({ status: "running", attempts: 1 });
+    expect(before.deliveries.act_2.journal).toHaveLength(2);
+    const observed = ledger(NAME).restartControl!.observed;
+
+    const { server, turns, state, messages, replay } = await start(dir);
+    expect(server.notReady).toBeNull();
+    // The migrated file, before the turn ended, still says what the legacy one said.
+    await server.app.idle();
+    // Delivered again, once, and only act_2 (act_1 is done).
+    expect(turns.map((turn) => [turn.kind, turn.action?.name, turn.surfaceId])).toEqual([["action", "reply", "ui-1"]]);
+    const after = onDisk(dir);
+    expect(after.host.deliveries.act_2).toMatchObject({ status: observed["delivery after"].status, attempts: observed["delivery after"].attempts });
+    // The journal is the old run's, to the letter: both calls were answered from it, none was made.
+    expect(after.host.deliveries.act_2.journal).toEqual(before.deliveries.act_2.journal);
+    expect(after.host.deliveries.act_1).toEqual(before.deliveries.act_1);
+    // No extra revision: the patch the first run saved is not applied a second time.
+    expect(await state("ui-1")).toMatchObject(observed["state after"]);
+    expect(after.engine.records[0]).toMatchObject({ revision: 6 });
+    expect(after.engine.records[0]!.opResults).toHaveLength(6);
+    const reply = (await messages()).find((m) => m.id === "r_act_2") as ChatAgentMessage;
+    expect(reply).toMatchObject({ status: "done", text: observed["reply message after"].text, tools: observed["reply message after"].tools });
+    expect((await messages()).map((m) => `${m.id} ${m.kind}${m.kind === "agent" ? ` ${m.status}` : ""}`)).toEqual(observed["messages after"]);
+    expect(after.host.turns[SCOPE].filter((turn: { turnId: string }) => turn.turnId === "act_2").map((turn: { status: string }) => turn.status)).toEqual(observed["turn entries for the action"]);
+
+    // The same action sent again: a duplicate of act_2, and nothing runs.
+    const again = await replay(request(NAME, 13));
+    expect(again.body.outcome).toMatchObject(observed["the same action sent again afterwards"]);
+    await server.app.idle();
+    expect(turns).toHaveLength(1);
+    expect((await state("ui-1")).revision).toBe(6);
+    expect(onDisk(dir).engine.actionSeq).toBe(2);
+    // And the writes of before it are still the old requests.
+    expect((await replay(request(NAME, 12))).body).toEqual(request(NAME, 12).response);
+  });
+
+  it("a restart in the middle of the resumed turn finishes it on the next start, still without a new revision", async () => {
+    const dir = dataDirOf(NAME);
+    // Not delivered at this start (as if the process died right after the migration was written).
+    const first = await start(dir, { holdDeliveries: true });
+    expect(first.server.notReady).toBeNull();
+    expect(onDisk(dir).engine).toMatchObject({ version: 2 });
+    expect(onDisk(dir).engine.outbox.map((entry) => entry.actionId)).toEqual(["act_2"]);
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "running", attempts: 1 });
+    await first.server.kill();
+
+    const second = await start(dir);
+    await second.server.app.idle();
+    expect(second.turns).toHaveLength(1);
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done", attempts: 2 });
+    expect((await second.state("ui-1")).revision).toBe(6);
+  });
+});
+
+describe("legacy-generate-running, migrated: the interrupted answer ends failed and is not written again", () => {
+  const NAME = "legacy-generate-running" as const;
+
+  it("a_3 ends failed by the host's rule; the same message sent again is a duplicate; nothing is generated", async () => {
+    const dir = dataDirOf(NAME);
+    const before = JSON.parse(fixtureBytes(NAME).toString("utf8")).host;
+    const old = before.messages[SCOPE].find((m: ChatMessage) => m.id === "a_3");
+    expect(old).toMatchObject({ status: "running", text: "", version: 1 });
+    const observed = ledger(NAME).restartControl!.observed;
+
+    const { server, turns, messages, replay, state } = await start(dir);
+    expect(server.notReady).toBeNull();
+    await server.app.idle();
+    const failed = (await messages()).find((m) => m.id === "a_3") as ChatAgentMessage;
+    expect(failed).toMatchObject({ status: "failed", error: "the server restarted while this answer was being written", text: "", version: 2, sourceRevision: 0 });
+    expect(failed.source).toBeUndefined();
+    expect(JSON.stringify(observed)).toContain("the server restarted while this answer was being written");
+    // In the file too, with the engine part V2.
+    expect(onDisk(dir).host.messages[SCOPE].find((m: ChatMessage) => m.id === "a_3")).toMatchObject({ status: "failed", version: 2 });
+    expect(onDisk(dir).engine).toMatchObject({ version: 2 });
+
+    const again = await replay(request(NAME, 12));
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ duplicate: true, userMessage: { id: "u_3", clientMessageId: "m-fixture-0003" }, agentMessage: { id: "a_3", status: "failed" } });
+    await server.app.idle();
+    expect(turns).toHaveLength(0);
+    expect(onDisk(dir).host.generateSeq).toBe(3);
+    expect((await messages()).map((m) => m.id)).toEqual(before.messages[SCOPE].map((m: ChatMessage) => m.id));
+    // ui-3 (the failed answer's surface) has no state; ui-1 is where it was.
+    expect(onDisk(dir).engine.records.map((r) => r.tupleKey)).toEqual([JSON.stringify([SCOPE, "ui-1"])]);
+    expect((await state("ui-1")).revision).toBe(4);
+  });
+});

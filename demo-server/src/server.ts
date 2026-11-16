@@ -42,6 +42,8 @@ import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 import { CapError, DemoApp, DurabilityError } from "./app";
 import type { AppOptions, ChatTurn } from "./app";
+import { DataFileError } from "./dataFile";
+import type { DataFileErrorCode } from "./dataFile";
 import { EventLog } from "./pollLog";
 import { sseEvent } from "./sse";
 import { RequestError, isRecord, parseAction, parseChatSend, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
@@ -151,7 +153,16 @@ export function staticFile(root: string, urlPath: string): string | null {
 }
 
 export interface DemoServer {
+  /** The host. NOT READY (below): there is none, and reading this throws. */
   readonly app: DemoApp;
+  /**
+   * null when the server works. Else why it does not (the data file could not be loaded,
+   * or could not be migrated: dataFile.ts): the server listens, GET /api/health answers 503
+   * with this (to a caller with the token), every other route answers 503 NOT_READY, no
+   * turn runs and NOTHING is written to the data directory. It stays so until the process
+   * is started again.
+   */
+  readonly notReady: { code: DataFileErrorCode; reason: string } | null;
   readonly accessToken: string;
   /** Listens on 127.0.0.1. Port 0: any free port. */
   listen(port?: number): Promise<{ port: number; url: string }>;
@@ -202,8 +213,87 @@ function startSse(response: ServerResponse): void {
   response.write(`: ${" ".repeat(2048)}\n\n`);
 }
 
+/** A page of another site (or a name that resolves here) is not a client of this server:
+ *  the one rule for every HTTP request and for the WebSocket upgrade. */
+function originRule(publicHost: string | undefined): (request: IncomingMessage) => boolean {
+  const allowedName = (name: string): boolean => LOOPBACK.test(name) || (publicHost !== undefined && name.toLowerCase() === publicHost);
+  return (request) => {
+    const origin = request.headers.origin;
+    return allowedName(request.headers.host ?? "") && (origin === undefined || allowedName(origin.replace(/^(https?|wss?):\/\//, "")));
+  };
+}
+
+/**
+ * The server when its data file could not be loaded. It has NO host and no engine: there
+ * is nothing behind it that could take a write, run a turn or touch the data directory.
+ *
+ * WHY IT STAYS UP instead of ending with an error: under a service manager that restarts
+ * what fails, an exit is a loop of starts that each fail the same way, with the reason
+ * scrolling by in a log; the page then sees a connection that is refused, which looks
+ * like any outage. Up, the reason is ONE log line and is there for as long as the state
+ * lasts: GET /api/health (503, with the code and the reason, for a caller with the token),
+ * and every request of the page gets 503 NOT_READY instead of a dead socket. What must not
+ * happen cannot: no empty engine exists that a write could land in. The price is that the
+ * process looks alive to a supervisor; the health route is what a check must read.
+ */
+function notReadyServer(options: ServerOptions, error: DataFileError): DemoServer {
+  const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
+  const allowedRequest = originRule(options.publicHost);
+  const notReady = { code: error.code, reason: error.reason };
+  let address = "";
+  options.log?.(`NOT READY (${error.code}): ${error.message}. The server stays up and answers 503 NOT_READY; nothing is written to the data directory. See GET /api/health.`);
+  const server: Server = createServer((request, response) => {
+    const path = (request.url ?? "/").split("?")[0]!;
+    const fail = (status: number, code: string, message: string) => json(response, status, { error: { code, message } } satisfies ErrorBody);
+    request.resume();
+    if (!allowedRequest(request)) return fail(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+    // The reason names a file of this machine: only for a caller with the token. (The
+    // turn secret of /api/agent-tool belongs to no turn here: there is none.)
+    if (!path.startsWith("/api/") || !equalSecret(request.headers["x-sprout-token"], accessToken)) return fail(503, "NOT_READY", "the demo server is not ready: its data could not be loaded (the operator finds the reason at /api/health)");
+    if (path === "/api/health" && request.method === "GET") return json(response, 503, { ok: false, ready: false, provider: options.provider.name, model: options.provider.model, notReady });
+    fail(503, "NOT_READY", `the demo server is not ready (${notReady.code}): ${notReady.reason}`);
+  });
+  server.on("upgrade", (_request: IncomingMessage, socket: Duplex) => {
+    socket.on("error", () => socket.destroy());
+    socket.end("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+  });
+  const stop = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  return {
+    get app(): DemoApp {
+      throw new Error(`the server is not ready (${notReady.code}): it has no host`);
+    },
+    notReady,
+    accessToken,
+    url: () => address,
+    listen: (port = 0) =>
+      new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", () => {
+          const bound = (server.address() as AddressInfo).port;
+          address = `http://127.0.0.1:${bound}`;
+          resolve({ port: bound, url: address });
+        });
+      }),
+    close: stop,
+    kill: stop,
+  };
+}
+
 export function createDemoServer(options: ServerOptions): DemoServer {
-  const app = new DemoApp(options);
+  let loaded: DemoApp;
+  try {
+    loaded = new DemoApp(options);
+  } catch (error) {
+    // Only what dataFile.ts refused: the file is there and was left as it is. Anything
+    // else that stops a host from being made is not known to be safe to stay up over.
+    if (!(error instanceof DataFileError)) throw error;
+    return notReadyServer(options, error);
+  }
+  const app = loaded;
   const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
   const maxPrompt = options.maxPromptChars ?? 4000;
   const holdMs = options.pollHoldMs ?? 20_000;
@@ -216,13 +306,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   const wsMaxBuffered = options.wsMaxBufferedBytes ?? 4 << 20;
   const open = new Set<ServerResponse>();
   const sockets = new Set<WebSocket>();
-  /** A page of another site (or a name that resolves here) is not a client of this server:
-   *  the one rule for every HTTP request and for the WebSocket upgrade. */
-  const allowedName = (name: string): boolean => LOOPBACK.test(name) || (options.publicHost !== undefined && name.toLowerCase() === options.publicHost);
-  const allowedRequest = (request: IncomingMessage): boolean => {
-    const origin = request.headers.origin;
-    return allowedName(request.headers.host ?? "") && (origin === undefined || allowedName(origin.replace(/^(https?|wss?):\/\//, "")));
-  };
+  const allowedRequest = originRule(options.publicHost);
   /** streamId -> the turn: running ones (to cancel), and polled ones until they are dropped. */
   const turns = new Map<string, Turn>();
   let address = "";
@@ -718,6 +802,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
   return {
     app,
+    notReady: null,
     accessToken,
     url: () => address,
     listen: (port = 0) =>

@@ -30,11 +30,13 @@
  * Pushes to viewers are NOT in the outbox: a viewer that (re)connects is sent the current
  * snapshot of every surface of its scope, so a lost push is repaired by the next connect.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { AuthoritativeStateEngine } from "@sprout-ui/state-action";
 import type { EmitActionInput, EmitActionOutcome, HostAuthorizer, JsonObject, JsonValue, OutboxActionRecord, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity } from "@sprout-ui/state-action";
 import { RAFT_UI_CATALOG } from "../../packages/catalog-raft-ui/src/catalog";
+import { loadDataFile } from "./dataFile";
+import type { LegacyEngineMigration } from "./dataFile";
 import { parseFences } from "./fence";
 import { EventLog } from "./pollLog";
 import type { AgentTools, ModelProvider, ToolResult, TurnMemory, TurnRequest } from "./provider";
@@ -133,6 +135,11 @@ export interface AppOptions {
   log?: (line: string) => void;
   /** Measuring: told about each piece of a chat answer when it is published (sizes only). */
   trace?: (entry: Record<string, unknown>) => void;
+  /** The conversion of a data file whose engine part a server from before the engine's
+   *  snapshot format V2 wrote (dataFile.ts). Without it such a file is refused, and kept. */
+  migrateLegacyEngineSnapshot?: LegacyEngineMigration;
+  /** Tests: return true to make the write of a migrated file fail. */
+  failMigrationWrite?: () => boolean;
   /** Tests: return true to make the next durable write fail. */
   failWrite?: () => boolean;
   /** Tests: do not deliver actions to the agent (as if the process died right after the write). */
@@ -212,16 +219,16 @@ export class DemoApp {
     this.file = join(options.dataDir, FILE);
     this.system = systemPrompt(RAFT_UI_CATALOG);
     mkdirSync(options.dataDir, { recursive: true });
-    if (existsSync(this.file)) {
-      const text = readFileSync(this.file, "utf8");
-      try {
-        parseFile(text);
-      } catch (error) {
-        // Not started empty over a file that cannot be read: that would lose what it holds.
-        throw new Error(`${this.file} cannot be loaded (${error instanceof Error ? error.message : "unreadable"}); move it away to start empty`);
-      }
-      this.lastGood = text;
-    }
+    // Not started empty over a file that cannot be loaded: that would lose what it holds.
+    // dataFile.ts decides what the file is, migrates a legacy one (the whole file, as one
+    // transaction), and throws DataFileError for everything else: nothing is started then.
+    this.lastGood = loadDataFile({
+      file: this.file,
+      importEngine: (snapshot) => AuthoritativeStateEngine.fromSnapshot(authorizer, snapshot, ENGINE_OPTIONS).exportSnapshot(),
+      ...(options.migrateLegacyEngineSnapshot ? { migrateLegacyEngineSnapshot: options.migrateLegacyEngineSnapshot } : {}),
+      ...(options.log ? { log: options.log } : {}),
+      ...(options.failMigrationWrite ? { failMigrationWrite: options.failMigrationWrite } : {}),
+    });
     this.restore();
   }
 

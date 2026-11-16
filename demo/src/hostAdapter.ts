@@ -27,8 +27,9 @@
  *     does not accept THIS PAGE now: the request may well have been committed before, its
  *     answer lost), a 404/409/429 without an outcome, an error that is not this server's
  *     JSON, an outcome of another id. While the server refuses the page's access
- *     (ServerConnection.accessRefused) nothing is sent from the pane: an attempt first asks
- *     the server whether it accepts the page again, and sends only if it does;
+ *     (ServerConnection.accessRefused) nothing is sent from the pane: the bridge is
+ *     suspended (its suspendExternalCapabilities / resumeExternalCapabilities), and the
+ *     transport itself sends nothing either;
  *   - a pane belongs to the server log it was made under (ServerConnection.logEpoch) and,
  *     once that log was replaced, neither sends nor hands on an answer or a snapshot, and
  *     is disposed;
@@ -39,7 +40,7 @@
 import type { SproutCallKind, SproutHostAdapters, SproutResultInfo } from "@genui/renderer-react";
 import type { FrameResult } from "@genui/session";
 import { attachDomActivation, createSurfaceHostBridge, isActionDenialCode, isStateDenialCode } from "@sprout-ui/state-action";
-import type { BridgeFrameResultLike, BridgeInteractionOutcomeEvent, BridgeResultReceipt, EmitActionOutcome, ProposeStateOutcome, SurfaceHostBridge, SurfaceHostTransport, SurfaceIdentity } from "@sprout-ui/state-action";
+import type { BridgeFrameResultLike, BridgeInteractionOutcomeEvent, BridgeResultReceipt, EmitActionOutcome, ProposeStateOutcome, SurfaceHostBridge, SurfaceHostTransport, SurfaceIdentity, UncertainRetryResult } from "@sprout-ui/state-action";
 import { sameIdentity } from "../../demo-server/src/wire";
 import { ServerError } from "./serverClient";
 import type { ServerConnection } from "./serverClient";
@@ -58,9 +59,21 @@ export interface PaneHost {
   onResult(result: FrameResult, kind: SproutCallKind, info: SproutResultInfo): void;
   /** The element the surface is drawn in: trusted input events inside it are the gestures. */
   attach(element: HTMLElement | null): void;
-  /** Ask again for an action whose answer never came: the SAME request (id, body, gesture).
-   *  false: there is none, or it may not be asked again. */
-  retryAction(requestId?: string, onResult?: (receipt: BridgeResultReceipt) => void): boolean;
+  /**
+   * Ask again for an action whose answer never came: the SAME request (id, body, gesture).
+   * Not asked, by the bridge's code: "FORBIDDEN" (the server does not accept this page),
+   * "RETRY_BUDGET_EXHAUSTED" (the bounds for asking by itself are used up),
+   * "STALE_RECEIPT" (the bridge holds no such request as unanswered).
+   * `byPerson`: the person asked; the bounds are opened again for this request first.
+   */
+  retryAction(requestId?: string, onResult?: (receipt: BridgeResultReceipt) => void, options?: { byPerson?: boolean }): UncertainRetryResult;
+  /**
+   * The person asks again: opens the bounds again for whatever of this pane is without an
+   * answer (a change, a request to the agent), each still the request it was. Call it
+   * before the surface's own retry of a change. false: not while the server does not
+   * accept this page.
+   */
+  rearm(): boolean;
   /** The shared bridge itself (tests; nothing in the page reaches into it). */
   bridge: SurfaceHostBridge;
   dispose(): void;
@@ -82,19 +95,18 @@ export interface PaneHostOptions {
 }
 
 /**
- * The library's default is 5 attempts within 30 s of the first "no answer"
- * (@sprout-ui/state-action coordinator.ts, DEFAULT_RETRY_MAX_ATTEMPTS / _MAX_ELAPSED_MS):
- * the bounds of an AUTOMATIC retry loop. This page has none. An unanswered request is asked
- * again only when the person presses "Check again", or once when a server that had stopped
- * is confirmed ready again, and always as the same envelope under the same id, which the
- * server answers from its record of that id (demo-server keeps every such record for the
- * life of its log, app.ts "NOTHING IS EVICTED"; a replaced log ends the pane). A server may
- * be down for longer than 30 s, and a person may check more than five times: neither makes
- * asking again unsafe, so this host sets no bound of its own. (The library measures the
- * window from the first "no answer", not per attempt, and has no way to open it again:
- * a bounded host must tell the person so. ChatBlock does, for any budget.)
+ * The bounds for asking again BY ITSELF for a request without an answer (the library's
+ * `retryBudget`: attempts, and time since the first "no answer"). The page asks by itself
+ * only once per event: when a server that had stopped is confirmed ready again, or when it
+ * accepts the page again. The library's default window is 30 s, and a server is seldom
+ * back that fast: this page gives itself ten minutes and the library's five attempts.
+ * Beyond them it stops asking by itself and says so; the PERSON can always ask
+ * ("Check again"), which re-opens the bounds for that same request first
+ * (`rearm` / `resetBudget`: the library's way; the id, the body and the revisions stay,
+ * and the server answers from its record of that id, which demo-server keeps for the life
+ * of its log). So the page needs no unlimited budget of its own.
  */
-export const PAGE_RETRY_BUDGET = { maxAttempts: Number.MAX_SAFE_INTEGER, maxElapsedMs: Number.MAX_SAFE_INTEGER } as const;
+export const PAGE_RETRY_BUDGET = { maxAttempts: 5, maxElapsedMs: 10 * 60_000 } as const;
 
 /**
  * The server's refusal of THIS request's body. demo-server answers so only after it has
@@ -123,9 +135,12 @@ const isOwn = (value: unknown, identity: SurfaceIdentity): boolean =>
  * THIS request (its id) and THIS surface (the pane's identity). The denial codes are the
  * library's lists (`isStateDenialCode`, `isActionDenialCode`), not a copy. Anything else
  * (an unknown kind, a missing field, a code that is not one, another surface, another id)
- * is not an answer: thrown, so the request stays unconfirmed under its id. It must never
- * reach the coordinator, which takes every outcome that is not accepted / conflict (or a
- * receipt) as a denial and lets go of the request and of what waits behind it.
+ * is not an answer: thrown, so the request is unconfirmed under its id AT ONCE, and the
+ * person can ask again. (The bridge checks the shape at its own entry too, and what it
+ * does with a body that is none is different: it ignores it without a word, the request
+ * stays "in flight", and only its no-answer timer, 10 s on this page and none by default,
+ * makes it unconfirmed. So this check is kept: it is this transport's rule of what an
+ * answer is, and the bridge's is the net behind it.)
  * A `denied` may come without an identity (demo-server's own denials of an action do,
  * app.ts `deny`); when it has one it must be the pane's.
  */
@@ -179,9 +194,11 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   let disposed = false;
   let detach: () => void = () => undefined;
   let bridge: SurfaceHostBridge | null = null;
+  let unwatch: () => void = () => undefined;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    unwatch();
     detach();
     bridge?.dispose();
   };
@@ -197,13 +214,10 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
     if (disposed || replaced()) return never();
-    // The server does not accept this page: nothing is sent. Whether it does again is asked
-    // first (a read of its health); only then is the request made.
-    if (connection.accessRefused && !(await connection.probeAccess())) {
-      if (disposed || replaced()) return never();
-      throw new ServerError(401, "UNAUTHORIZED", "not sent: the server does not accept this page's access token");
-    }
-    if (disposed || replaced()) return never();
+    // The server does not accept this page: nothing is sent. (The bridge is suspended for as
+    // long, below, and hands nothing over; this is the same rule at the last step before the
+    // wire.) Whether the page is accepted again is asked by the page, not from here.
+    if (connection.accessRefused) throw new ServerError(401, "UNAUTHORIZED", "not sent: the server does not accept this page's access token");
     try {
       const outcome = await run();
       return replaced() ? never() : outcome;
@@ -246,6 +260,9 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     sessionInstanceId: crypto.randomUUID(),
     transport,
     uncertainAfterMs: options.uncertainAfterMs ?? 10_000,
+    // The clock for the bounds of asking again, given explicitly: without one the bridge
+    // asks the coordinator about a change's retry with no time, and the window is not applied.
+    now: () => Date.now(),
     // demo-server's request validators take exactly the fields of its wire and refuse any
     // other (validate.ts, parsePropose / parseAction): the envelopes go out without the
     // library's optional `clientSessionId`, as its option for such a wire provides.
@@ -254,6 +271,16 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     ...(options.onOutcome ? { onInteractionOutcome: options.onOutcome } : {}),
   });
   bridge = made;
+  // The server does not accept this page (ServerConnection.accessRefused): the bridge's own
+  // state for that. While suspended it hands nothing to the transport and asks again for
+  // nothing; what is out and unanswered keeps its id and stays unanswered; a new change or
+  // request is refused at once, locally, with the code FORBIDDEN (the block says it as "not
+  // sent: no access", never as the server's refusal of it). Resumed when access is back.
+  const access = (refused: boolean) => (refused ? made.suspendExternalCapabilities("the server does not accept this page's access token") : made.resumeExternalCapabilities());
+  if (connection.accessRefused) access(true);
+  unwatch = connection.onAccess((refused) => {
+    if (!disposed && !replaced()) access(refused);
+  });
 
   return {
     adapters: made.adapters as unknown as PaneHost["adapters"],
@@ -265,7 +292,11 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       detach();
       detach = attachDomActivation(made, element as never);
     },
-    retryAction: (requestId, onResult) => !disposed && !replaced() && made.retryUncertainAction(requestId, onResult),
+    retryAction: (requestId, onResult, retry) =>
+      disposed || replaced()
+        ? { ok: false, code: "STALE_RECEIPT", message: "this pane is over" }
+        : made.retryUncertainActionWithStatus(requestId, onResult, retry?.byPerson ? { resetBudget: true } : undefined),
+    rearm: () => !disposed && !replaced() && made.rearmUncertainRecovery().ok,
     bridge: made,
     dispose,
   };

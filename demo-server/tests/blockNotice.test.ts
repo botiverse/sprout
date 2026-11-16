@@ -6,7 +6,7 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACTION_UNCONFIRMED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
+import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_STOPPED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
 import { DROP_REASONS } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
@@ -214,7 +214,7 @@ describe("a refused interaction is said on the block (real server, the page's br
 
       // "Check again": the same request (id, body, gesture). The server answers that it has it.
       const again: ResultReceipt[] = [];
-      expect(b.host.retryAction("req-1", (receipt) => again.push(receipt as ResultReceipt))).toBe(true);
+      expect(b.host.retryAction("req-1", (receipt) => again.push(receipt as ResultReceipt)).ok).toBe(true);
       await until(() => again.length === 1, "the answer to the same request");
       expect(again[0]!.status).toMatch(/^(queued|duplicate)/);
       expect(bodies).toHaveLength(2);
@@ -506,6 +506,56 @@ describe("the server's source authority, said on the block", () => {
       expect(noticeText(told.reduce(reduceNotice, NO_NOTICE).notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
       expect(one({ kind: "action", result: "not-sent", code })).toContain("this interface is still being written");
     }
+  });
+});
+
+describe("the bridge's own withdrawals and its codes for 'not sent', through the same mapping", () => {
+  const through = (events: Parameters<typeof outcomeOfEvent>[0][]) => {
+    const book = new GestureBook();
+    return events.map((event) => outcomeOfEvent(event, book)!).reduce(reduceNotice, NO_NOTICE);
+  };
+  it("a write the bridge withdrew is said by its reason with the SAME sentence as the session's withdrawal for that reason; an unknown reason neutrally", () => {
+    for (const reason of [...DROP_REASONS, "something-new", undefined]) {
+      const bridge = through([{ kind: "write", operationId: "w.1", result: "withdrawn", ...(reason === undefined ? {} : { reason }) }]);
+      const session = reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "withdrawn", reason });
+      expect(noticeText(bridge.notice!), String(reason)).toBe(noticeText(session.notice!));
+    }
+    expect(noticeText(through([{ kind: "write", operationId: "w.1", result: "withdrawn", reason: "something-new" }]).notice!)).toBe(WITHDRAWN_NEUTRAL);
+    // Never as the server's word.
+    expect(noticeText(through([{ kind: "write", operationId: "w.1", result: "withdrawn", reason: "denied" }]).notice!)).not.toContain("the server refused it");
+  });
+
+  it("an action not sent because of a source switch (SOURCE_SWITCHED) is said as 'replaced by a newer version', and what was saved is a separate statement", () => {
+    const alone = through([{ kind: "action", requestId: "act.1", result: "not-sent", code: "SOURCE_SWITCHED" }]);
+    expect(noticeText(alone.notice!)).toBe("Nothing was sent to the agent: this interface was replaced by a newer version while you were using it. Try again in the new version. What is saved in this interface was not changed.");
+    // The change of the same click WAS saved (answered late): told as saved, and the action's reason stays its own.
+    const book = new GestureBook();
+    book.note([{ type: "proposeState", operationId: "w.1" }, { type: "emitAction", requestId: "act.1" }]);
+    const both = [{ kind: "action" as const, requestId: "act.1", result: "not-sent", code: "SOURCE_SWITCHED" }, { kind: "write" as const, operationId: "w.1", result: "saved" }].map((event) => outcomeOfEvent(event, book)!).reduce(reduceNotice, NO_NOTICE);
+    expect(noticeText(both.notice!)).toBe("Your change was saved, but the agent was not told: this interface was replaced by a newer version while you were using it. Try again in the new version.");
+    expect(noticeText(both.notice!)).not.toContain("was not saved");
+  });
+
+  it("refused locally while the page's access is refused (the code ChatBlock gives it): 'not sent, no access', never 'the server refused it'", () => {
+    const write = reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "denied", code: ACCESS_REFUSED_CODE });
+    expect(noticeText(write.notice!)).toBe("That change was not saved: the server does not accept this page's access token, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    for (const result of ["not-sent", "denied"] as const) {
+      const action = reduceNotice(NO_NOTICE, { gesture: 1, kind: "action", result, code: ACCESS_REFUSED_CODE });
+      expect(noticeText(action.notice!)).toBe("Nothing was sent to the agent: the server does not accept this page's access token. What is saved in this interface was not changed.");
+    }
+    // FORBIDDEN that is the server's own denial (the page is accepted) stays what it is.
+    expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "denied", code: "FORBIDDEN" }).notice!)).toContain("the server refused it");
+  });
+
+  it("the result of 'Check again' is read from the bridge's code", () => {
+    expect(checkResultOf("RETRY_BUDGET_EXHAUSTED")).toBe("stopped");
+    expect(checkResultOf("FORBIDDEN")).toBe("no-access");
+    expect(checkResultOf("STALE_RECEIPT")).toBe("cannot");
+    for (const code of ["STATE_UNCERTAIN", "RESULT_UNCONFIRMED", undefined, "anything"]) expect(checkResultOf(code)).toBe("still");
+    expect(checkWords("write", "stopped")).toBe(CHECK_STOPPED);
+    expect(checkWords("action", "stopped")).toBe(CHECK_STOPPED);
+    expect(checkWords("action", "no-access")).toContain("does not accept this page's access token");
+    expect(checkWords("write", "cannot")).toContain("reload the page");
   });
 });
 

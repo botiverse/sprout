@@ -5,6 +5,7 @@
 // asked again. The surface is played by paneDriver.ts.
 import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSurfaceHostBridge } from "@sprout-ui/state-action";
 import { PAGE_RETRY_BUDGET, createPaneHost } from "../../demo/src/hostAdapter";
 import type { PaneHostOptions } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -78,7 +79,7 @@ async function setup(more: Partial<PaneHostOptions> = {}) {
   await until(() => live, "the event stream");
   const log: string[] = [];
   const outcomes: string[] = [];
-  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event) => outcomes.push(`${event.kind}:${event.result}${event.code ? `:${event.code}` : ""}`), ...more });
+  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event) => outcomes.push(`${event.kind}:${event.result}${event.result === "withdrawn" ? `:${event.reason}` : event.code ? `:${event.code}` : ""}`), ...more });
   stops.push(() => host.dispose());
   const surface = driveSurface(host, identity);
   surface.source(1);
@@ -131,7 +132,7 @@ describe("what is an answer to a request", () => {
     expect(a.outcomes).toEqual(["write:denied:INVALID_JSON_VALUE", "action:denied:INVALID_JSON_VALUE"]);
     expect(a.actions()).toBe(0);
     // It may not be asked again: there is nothing open.
-    expect(a.host.retryAction("r-malformed-0001")).toBe(false);
+    expect(a.host.retryAction("r-malformed-0001")).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
     await sleep(100);
     expect(sent).toEqual([{ path: "/api/state/propose", id }, { path: "/api/action", id: "r-malformed-0001" }]);
   });
@@ -157,6 +158,10 @@ describe("what is an answer to a request", () => {
       expect(a.receipts[0]).toMatchObject({ type: "uncertain", operationId: id });
       expect(a.outcomes).toEqual(["write:uncertain:STATE_UNCERTAIN"]);
       net.answer = {};
+      // A 401 / 403 also told the page that it is not accepted (the pane is paused): the server is asked, and accepts it.
+      const refusal = name.startsWith("401") || name === "403";
+      expect(a.connection.accessRefused).toBe(refusal);
+      if (refusal) expect(await a.connection.probeAccess()).toBe(true);
       const again: StateReceipt[] = [];
       a.surface.retry(id, (r) => again.push(r));
       await until(() => again.length === 1, "the answer to the same request");
@@ -169,7 +174,8 @@ describe("what is an answer to a request", () => {
       expect(a.outcomes.filter((o) => o.startsWith("action:"))).toEqual(["action:uncertain:RESULT_UNCONFIRMED"]);
       expect(a.actions()).toBe(0);
       net.answer = {};
-      expect(a.host.retryAction("r-outer-00000001")).toBe(true);
+      if (refusal) expect(await a.connection.probeAccess()).toBe(true);
+      expect(a.host.retryAction("r-outer-00000001").ok).toBe(true);
       await until(() => a.actions() === 1, "the action at the server");
       await until(() => a.results.some((r) => r.uncertain !== true), "the action's receipt");
       // The same two ids, each twice: never another one.
@@ -222,7 +228,7 @@ describe("what is an answer to a request", () => {
       expect(a.outcomes.filter((o) => o.startsWith("action:"))).toEqual(["action:uncertain:RESULT_UNCONFIRMED"]);
       expect(a.actions()).toBe(0);
       net.answer = {};
-      expect(a.host.retryAction("r-shape-00000001")).toBe(true);
+      expect(a.host.retryAction("r-shape-00000001").ok).toBe(true);
       await until(() => a.results.some((r) => r.uncertain !== true), "the action's receipt");
       expect(a.actions()).toBe(1);
       expect(sent.map((s) => s.id)).toEqual([write, write, "a.behind", "r-shape-00000001", "r-shape-00000001"]);
@@ -230,7 +236,7 @@ describe("what is an answer to a request", () => {
     });
   }
 
-  it("while the server refuses the page's access nothing is sent from the pane: an attempt asks first whether it is accepted again, and sends only then", async () => {
+  it("while the server refuses the page's access nothing is sent from the pane: the bridge is suspended, a check is declined with FORBIDDEN, a new change is refused locally (not as the server's word); accepted again, the SAME request goes out and is answered", async () => {
     const a = await setup();
     // The action is committed; its answer is lost.
     net.lose["/api/action"] = true;
@@ -250,23 +256,36 @@ describe("what is an answer to a request", () => {
       return realFetch(input as string, init);
     });
     // "Check again": that one request tells the page it is not accepted (it only proves THIS query was not authorised).
-    expect(a.host.retryAction()).toBe(true);
+    expect(a.host.retryAction().ok).toBe(true);
     await until(() => a.results.length === 2, "the check's result");
     expect(a.results[1]).toMatchObject({ requestId: "r-lost-000000001", uncertain: true });
     expect(a.connection.accessRefused).toBe(true);
+    expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(true);
     const out = sent.length;
-    // Again, and a new change: neither leaves the page. Each asks the health first, and is told no.
-    expect(a.host.retryAction()).toBe(true);
-    await until(() => a.results.length === 3, "the second check's result");
-    expect(a.results[2]).toMatchObject({ requestId: "r-lost-000000001", uncertain: true });
+    // Again, by itself or by the person: declined by the bridge, with its code. Nothing leaves the page.
+    expect(a.host.retryAction()).toMatchObject({ ok: false, code: "FORBIDDEN" });
+    expect(a.host.retryAction(undefined, undefined, { byPerson: true })).toMatchObject({ ok: false, code: "FORBIDDEN" });
+    expect(a.host.rearm()).toBe(false);
+    // A new change: refused at once and locally, with the bridge's code for "suspended".
+    const id = a.write([["x", 1]]);
+    expect(a.receipts).toHaveLength(1);
+    expect(a.receipts[0]).toMatchObject({ type: "denied", operationId: id, code: "FORBIDDEN" });
+    await sleep(100);
     expect(sent.length).toBe(out);
-    expect(health).toEqual(["refused"]);
-    expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent"))).toBe(false);
-    // Accepted again: the check goes out as the SAME request and is answered from the server's record of it.
+    expect(health).toEqual([]);
+    // The request that was out is still only unconfirmed.
+    expect(a.outcomes.filter((o) => o.startsWith("action:"))).toEqual(["action:uncertain:RESULT_UNCONFIRMED", "action:uncertain:RESULT_UNCONFIRMED", "action:uncertain:FORBIDDEN", "action:uncertain:FORBIDDEN"]);
+    // The page asks whether it is accepted: not yet; then yes. Only then is the bridge resumed.
+    expect(await a.connection.probeAccess()).toBe(false);
+    expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(true);
     accepts = true;
-    expect(a.host.retryAction()).toBe(true);
-    await until(() => a.results.some((r) => r.uncertain !== true), "the receipt");
+    expect(await a.connection.probeAccess()).toBe(true);
     expect(a.connection.accessRefused).toBe(false);
+    expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(false);
+    expect(health).toEqual(["refused", "accepted"]);
+    // The check goes out as the SAME request and is answered from the server's record of it.
+    expect(a.host.retryAction().ok).toBe(true);
+    await until(() => a.results.some((r) => r.uncertain !== true), "the receipt");
     expect(a.results.at(-1)).toMatchObject({ requestId: "r-lost-000000001" });
     expect(new Set(sent.map((s) => s.id))).toEqual(new Set(["r-lost-000000001"]));
     expect(a.actions()).toBe(1);
@@ -274,57 +293,106 @@ describe("what is an answer to a request", () => {
 });
 
 describe("how often an unanswered request may be asked again", () => {
-  it("this page sets no bound of its own: more checks than the library's default five all go out as the same request, and the last is answered", async () => {
-    expect(PAGE_RETRY_BUDGET.maxAttempts).toBeGreaterThan(1_000_000);
-    expect(PAGE_RETRY_BUDGET.maxElapsedMs).toBeGreaterThan(365 * 24 * 3600 * 1000);
+  const NOT_READY = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
+
+  it("by itself the page asks within bounds (five attempts, ten minutes); beyond them the bridge declines with RETRY_BUDGET_EXHAUSTED and sends nothing; the PERSON's check opens them again for the same request, as often as they ask", async () => {
+    expect(PAGE_RETRY_BUDGET).toEqual({ maxAttempts: 5, maxElapsedMs: 600_000 });
     const a = await setup();
-    net.answer["/api/action"] = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
+    net.answer["/api/action"] = NOT_READY;
     a.act("r-many-000000001");
     await until(() => a.results.length === 1, "no answer");
-    for (let n = 2; n <= 8; n++) {
-      expect(a.host.retryAction()).toBe(true);
+    // By itself: five more attempts go out.
+    for (let n = 2; n <= 6; n++) {
+      expect(a.host.retryAction().ok).toBe(true);
       await until(() => a.results.length === n, `check ${n}`);
       expect(a.results[n - 1]).toMatchObject({ uncertain: true });
     }
+    // The sixth is declined; nothing leaves.
+    expect(a.host.retryAction()).toMatchObject({ ok: false, code: "RETRY_BUDGET_EXHAUSTED" });
+    await sleep(80);
+    expect(sent).toHaveLength(6);
+    expect(a.outcomes.at(-1)).toBe("action:uncertain:RETRY_BUDGET_EXHAUSTED");
+    // The person asks: more often than the bound, each time the same request.
+    for (let n = 7; n <= 13; n++) {
+      expect(a.host.retryAction(undefined, undefined, { byPerson: true }).ok).toBe(true);
+      await until(() => a.results.length === n, `the person's check ${n}`);
+    }
     net.answer = {};
-    expect(a.host.retryAction()).toBe(true);
+    expect(a.host.retryAction(undefined, undefined, { byPerson: true }).ok).toBe(true);
     await until(() => a.actions() === 1, "the action at the server");
-    expect(sent).toHaveLength(9);
+    expect(sent).toHaveLength(14);
     expect(new Set(sent.map((s) => s.id))).toEqual(new Set(["r-many-000000001"]));
+    expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent"))).toBe(false);
   });
 
-  it("a BOUNDED host (a small window): after it, the bridge declines to ask for an action and for a change saved with it, says so at once, and never sends anything else; a plain change is not bounded by the library", async () => {
+  it("a small window, passed while the server was away: a check by itself is declined for the action AND for the change saved with it, each with the code RETRY_BUDGET_EXHAUSTED, and nothing is sent; `rearm` opens the window for the same request, which is then asked and answered", async () => {
     const a = await setup({ retryBudget: { maxElapsedMs: 150 } });
-    net.answer["/api/action"] = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
+    net.answer["/api/action"] = NOT_READY;
     const saved = a.saveAndAct("r-window-0000001");
     await until(() => a.results.length === 1, "no answer");
     expect(sent).toEqual([{ path: "/api/action", id: "r-window-0000001" }]);
     await sleep(250);
     net.answer = {};
-    // The action: declined (false). Nothing left the page.
-    expect(a.host.retryAction()).toBe(false);
-    // The change that went with it: the surface's own retry is answered "uncertain" inside the call.
+    expect(a.host.retryAction()).toMatchObject({ ok: false, code: "RETRY_BUDGET_EXHAUSTED" });
+    // The change that went with it: the surface's own retry is answered with the same code, in the call.
     const again: StateReceipt[] = [];
     a.surface.retry(saved, (r) => again.push(r));
     expect(again).toHaveLength(1);
-    expect(again[0]).toMatchObject({ type: "uncertain", operationId: saved });
+    expect(again[0]).toMatchObject({ type: "uncertain", operationId: saved, code: "RETRY_BUDGET_EXHAUSTED" });
     await sleep(150);
     expect(sent).toEqual([{ path: "/api/action", id: "r-window-0000001" }]);
     expect(a.actions()).toBe(0);
-    expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent"))).toBe(false);
+    expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent") || o.includes("withdrawn"))).toBe(false);
+    // The person asks: the window is opened again, and the surface's retry of the change sends the one request both are.
+    expect(a.host.rearm()).toBe(true);
+    a.surface.retry(saved, (r) => again.push(r));
+    await until(() => a.actions() === 1, "the action at the server");
+    await until(() => again.some((r) => r.type === "accepted"), "the change's receipt");
+    expect(sent).toEqual([{ path: "/api/action", id: "r-window-0000001" }, { path: "/api/action", id: "r-window-0000001" }]);
+    expect(a.read()).toMatchObject({ state: { note: "my text" } });
+  });
 
-    // A plain change (no action with it) under the same small window: still asked again after it.
+  it("a plain change under the same small window: declined by itself with the code, asked again after `rearm`, answered once", async () => {
     const b = await setup({ retryBudget: { maxElapsedMs: 150 } });
-    sent = [];
-    net.answer["/api/state/propose"] = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
+    net.answer["/api/state/propose"] = NOT_READY;
     const id = b.write([["x", 1]]);
     await until(() => b.receipts.length === 1, "no answer");
     await sleep(250);
     net.answer = {};
     const late: StateReceipt[] = [];
     b.surface.retry(id, (r) => late.push(r));
-    await until(() => late.length === 1, "the answer");
-    expect(late[0]).toMatchObject({ type: "accepted", operationId: id, revision: 1 });
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatchObject({ type: "uncertain", operationId: id, code: "RETRY_BUDGET_EXHAUSTED" });
+    expect(b.outcomes.at(-1)).toBe("write:uncertain:RETRY_BUDGET_EXHAUSTED");
+    expect(sent.map((s) => s.id)).toEqual([id]);
+    expect(b.host.rearm()).toBe(true);
+    b.surface.retry(id, (r) => late.push(r));
+    await until(() => late.length === 2, "the answer");
+    expect(late[1]).toMatchObject({ type: "accepted", operationId: id, revision: 1 });
     expect(sent.map((s) => s.id)).toEqual([id, id]);
+  });
+});
+
+describe("the bridge's own check of an outcome's shape (why the transport keeps its own)", () => {
+  it("handed a body that is no outcome of the route, the bridge says nothing and keeps the request 'in flight': only its no-answer timer makes it unconfirmed", async () => {
+    const identity = ident("editor-block", "demo-message-1");
+    const events: string[] = [];
+    const bridge = createSurfaceHostBridge({
+      identity, actorId: "viewer:a", sessionInstanceId: "s-1", uncertainAfterMs: 300,
+      transport: { sendStateProposal: async (input) => ({ kind: "unknown", identity, operationId: input.operationId }) as never },
+      onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}`),
+    });
+    stops.push(() => bridge.dispose());
+    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => false, bridge, dispose: () => bridge.dispose() }, identity);
+    surface.source(1);
+    const receipts: StateReceipt[] = [];
+    surface.dispatch({ write: [["x", 1]], id: "w.1", reply: (r) => receipts.push(r) });
+    await sleep(150);
+    // Nothing yet: not refused (good), and not said to be unconfirmed either.
+    expect(receipts).toEqual([]);
+    expect(events).toEqual([]);
+    expect(bridge.session.inFlightStatus).not.toBe("uncertain");
+    await until(() => receipts.length === 1, "the timer's word");
+    expect(receipts[0]).toMatchObject({ type: "uncertain", operationId: "w.1" });
   });
 });

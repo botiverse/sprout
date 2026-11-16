@@ -168,17 +168,17 @@ describe("the bridge when the surface leaves its program while a write is out", 
     // The server publishes revision 2, and the surface runs it.
     api.published.revision = 2;
     api.surface.source(2);
+    // The action that waited is NOT sent, and is told so at the switch, by its reason (not when the first write is answered, and not as "its write was not saved").
+    expect(api.results.get("act.1")).toMatchObject({ status: "not sent: SOURCE_SWITCHED" });
     await tick();
     expect(api.receipts.has("w.1")).toBe(false);
 
     held.release!();
     held.release = null;
-    await until(() => api.receipts.has("w.1") && api.results.has("act.1"), "the first write's answer and the action's");
+    await until(() => api.receipts.has("w.1"), "the first write's answer");
     // It reached the server while revision 1 was the published one, and was accepted as that.
     expect(api.receipts.get("w.1")).toMatchObject({ type: "accepted", operationId: "w.1", revision: 1 });
-    // The action that waited is NOT sent. (The shared bridge says so only now, with the code of
-    // "its write was not saved": see the report, two points for the library.)
-    expect(api.results.get("act.1")?.status).toMatch(/^not sent: /);
+    expect(api.results.get("act.1")).toMatchObject({ status: "not sent: SOURCE_SWITCHED" });
     await sleep(700);
     expect(requests.map((r) => [r.input.operationId ?? r.input.requestId, r.input.sourceRevision])).toEqual([["w.1", 1]]);
     expect(api.read()).toMatchObject({ revision: 1, state: { first: "sent" } });
@@ -230,29 +230,71 @@ describe("the bridge when the surface leaves its program while a write is out", 
     expect(api.receipts.get("w.5")).toMatchObject({ type: "accepted", revision: 2, state: { first: "sent", fifth: "of the new binding" } });
   });
 
-  // ---- what the shared bridge does not do yet (reported to its owner; each of these turns red when it does) ----
-  it.fails("LIBRARY: a write queued in the bridge and withdrawn by a source switch is ANSWERED (today its reply is never called)", async () => {
+  it("a write the bridge held and never sent, withdrawn by a source switch, is ANSWERED at the switch: 'withdrawn', with the structured reason and the draft; its action is 'not sent: SOURCE_SWITCHED'; neither waits for the write that is out", async () => {
     api = await setup();
     await queueBehindHeldWrite(api);
     api.published.revision = 2;
     api.surface.source(2);
+    // In the call of the switch itself: the first write's answer is still held.
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", operationId: "w.2", reason: "source-switched", draftOperations: [{ op: "set", key: "second", value: "never sent" }] });
+    expect(api.results.get("act.1")).toMatchObject({ requestId: "act.1", status: "not sent: SOURCE_SWITCHED" });
+    expect(api.receipts.has("w.1")).toBe(false);
+    await tick();
+    // Said by the reason and the code: a newer version, never "refused" and never "its change was not saved".
+    expect(api.outcomes).toEqual([
+      { kind: "write", result: "withdrawn", reason: "source-switched", gesture: 2, request: "w:w.2" },
+      { kind: "action", result: "not-sent", code: "SOURCE_SWITCHED", gesture: 2, request: "a:act.1" },
+    ]);
+    expect(api.line()).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
     held.release!();
     held.release = null;
-    await sleep(500);
-    expect(api.receipts.has("w.2")).toBe(true);
+    await until(() => api.receipts.has("w.1"), "the first write's own answer");
+    expect(api.receipts.get("w.1")).toMatchObject({ type: "accepted", revision: 1 });
+    await sleep(300);
+    // Answered once each; nothing but the first write ever left; no server refusal was made up for the second.
+    expect(sentIds()).toEqual(["w.1"]);
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn" });
+    expect(api.outcomes.filter((o) => o.request === "w:w.2")).toHaveLength(1);
+    expect(api.outcomes.some((o) => o.result === "denied" || o.result === "conflict")).toBe(false);
   });
 
-  it.fails("LIBRARY: a click of the RE-BOUND surface made while an old request is still out is answered when that old answer arrives (today the late answer discards it and its reply is never called)", async () => {
+  it("a click of the RE-BOUND surface made while an old request is still out: when the old answer arrives the new click is not silently lost. It is sent, or it is reported withdrawn with the bridge's structured reason and its draft; never a made-up refusal of the server, never sent re-based", async () => {
     api = await setup();
     await queueBehindHeldWrite(api);
     api.surface.preview();
     api.surface.source(1);
     api.click(api.write("w.5", "fifth", "of the new binding"));
     await sleep(100);
+    expect(sentIds()).toEqual(["w.1"]);
     held.release!();
     held.release = null;
-    await sleep(800);
-    expect(api.receipts.has("w.5")).toBe(true);
+    await until(() => api.receipts.has("w.5"), "the new click's answer");
+    await sleep(300);
+    // What this head does: the old answer (accepted, a state the new click was not made on) withdraws the new click, and SAYS so.
+    expect(api.receipts.get("w.1")).toMatchObject({ type: "accepted", revision: 1 });
+    expect(api.receipts.get("w.5")).toMatchObject({ type: "withdrawn", operationId: "w.5", reason: "concurrent-state", draftOperations: [{ op: "set", key: "fifth", value: "of the new binding" }], revision: 1, state: { first: "sent" } });
+    expect(api.outcomes.filter((o) => o.request === "w:w.5")).toEqual([{ kind: "write", result: "withdrawn", reason: "concurrent-state", gesture: 3, request: "w:w.5" }]);
+    // Not sent, under any envelope; nothing of it at the server; no refusal or conflict of the server's was made up for it.
+    expect(sentIds()).toEqual(["w.1"]);
+    expect(api.read()).toMatchObject({ revision: 1, state: { first: "sent" } });
+    expect(api.outcomes.some((o) => o.request === "w:w.5" && (o.result === "denied" || o.result === "conflict"))).toBe(false);
+    // The block says it, by the same sentence as the session's withdrawal for that reason.
+    expect(api.line()).toBe("That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.");
+    // The person does it again on the state as it is: sent and saved.
+    await until(() => api.surface.stateRevision === 1, "the saved state at the surface");
+    api.click(api.write("w.6", "fifth", "of the new binding"));
+    await until(() => api.receipts.has("w.6"), "the repeated click's answer");
+    expect(api.receipts.get("w.6")).toMatchObject({ type: "accepted", revision: 2, state: { first: "sent", fifth: "of the new binding" } });
+  });
+
+  // The one place where the unified withdrawal is not yet in effect (the library's next head): entering a PREVIEW (unbind)
+  // answers the held write as `denied / SOURCE_UNBOUND`, without the structured reason and without the draft. The page's
+  // sentence for SOURCE_UNBOUND stands meanwhile (the first test of this file). This turns red when the bridge reports it as withdrawn.
+  it.fails("LIBRARY (next head): a held write withdrawn by entering a preview is reported as 'withdrawn' with its draft, like one withdrawn by a source switch", async () => {
+    api = await setup();
+    await queueBehindHeldWrite(api);
+    api.surface.preview();
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", operationId: "w.2", draftOperations: [{ op: "set", key: "second", value: "never sent" }] });
   });
 
   it("the first attempt of a write got no answer (it is uncertain), then the surface becomes a preview: what waited behind it is withdrawn, and the bridge sends nothing again by itself", async () => {

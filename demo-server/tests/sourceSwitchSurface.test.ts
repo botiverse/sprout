@@ -241,16 +241,20 @@ describe("authority 1 -> authority 2 through the real surface, with a write out 
     // Said at once, before the first tick's answer: the second tick (it never became a request).
     await until(() => block.line() !== null, "the block's line", block.container);
     expect(block.line()).toBe(REPLACED);
+    // ...and the action, AT the switch too (the bridge's "not sent: SOURCE_SWITCHED"): the first tick's answer is still held.
+    await until(() => block.earlier() !== null, "the action's line", block.container);
+    expect(hold.release).not.toBeNull();
+    expect(block.earlier()).toBe(EARLIER_ACTION);
+    // Why it was not sent is the newer version. Nothing claims that a change was not saved because of it, or that the server refused anything.
+    expect(`${block.line()} ${block.earlier()}`).not.toMatch(/the change it came with was not saved|refused/);
     expect(people()).toEqual(["set@1"]);
 
     hold.release!();
     hold.release = null;
     await sleep(800);
-    // The action that waited behind the first tick is said too. (The shared bridge answers it
-    // only now, when the write it waited for is settled, and with the code of "its write was
-    // not saved" although the reason was the new version: two points for the library, see
-    // the report. The page says what the bridge says; that it was NOT sent is right.)
-    expect(block.earlier()).toContain("An earlier request was not sent to the agent");
+    // The first tick's own answer (saved under 1) changes neither line: what was saved and why the action was not sent are separate statements.
+    expect(block.line()).toBe(REPLACED);
+    expect(block.earlier()).toBe(EARLIER_ACTION);
     // Exactly one request of the person's was ever sent; no action reached the server; the second tick is nowhere.
     expect(people()).toEqual(["set@1"]);
     expect(a.actions()).toBe(0);

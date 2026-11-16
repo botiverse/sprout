@@ -18,7 +18,7 @@ import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { BLOCK_NO_ACCESS, GestureBook, NO_NOTICE, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
+import { ACCESS_REFUSED_CODE, BLOCK_NO_ACCESS, GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
 import type { CheckResult, NoticeState, Waiting } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -166,6 +166,14 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // The message as it is now, for what is decided when a request is made or answered.
   const messageRef = useRef(message);
   messageRef.current = message;
+  /** The changes already said as withdrawn, by operation id (two feeders can name one: the bridge and the session). */
+  const [withdrawnSaid] = useState(() => new Set<string>());
+  const [firstWithdrawal] = useState(() => (operationId: string): boolean => {
+    if (withdrawnSaid.has(operationId)) return false;
+    withdrawnSaid.add(operationId);
+    if (withdrawnSaid.size > 256) withdrawnSaid.delete(withdrawnSaid.values().next().value!);
+    return true;
+  });
   /** The source revision the message had when each unanswered request was made (it is in flight from then on). */
   const madeAt = useRef(new Map<string, number>());
   // The requests of this block that have no receipt yet, and whether each was made before or
@@ -199,16 +207,14 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   /** A check that was out came back without an answer: asked and nothing, or not asked for want of access. */
   const without = useCallback((): CheckResult => (connection.accessRefused ? "no-access" : "still"), [connection]);
   const [waiting] = useState((): Waiting => ({
-    unsure(request: string, atOnce: boolean) {
+    unsure(request: string, code: string | undefined) {
       if (!request.startsWith("w:")) return;
       const first = !unsure.current.write.has(request);
       unsure.current.write.add(request);
-      // The first "no answer" of a request is not the result of a check.
-      if (first) return;
-      // Said inside the call that handed the open request over again: the bridge did not ask
-      // the server (asking takes a round trip). This page may not ask for it any more.
-      if (atOnce) checked("write", "cannot");
-      else if (checking.current) checked("write", without());
+      // The bridge did not ask the server, and says why by its code (no access; its bounds for asking by itself).
+      if (code === "FORBIDDEN" || code === "RETRY_BUDGET_EXHAUSTED") checked("write", checkResultOf(code));
+      // Asked, and no answer again. (The first "no answer" of a request is not the result of a check.)
+      else if (!first && checking.current) checked("write", without());
     },
     started(request: string) {
       handed.current = true;
@@ -227,7 +233,10 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     lines.current.push(entry.what);
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
-  }, onOutcome: (event) => queueMicrotask(() => {
+  }, onOutcome: (event) => {
+    // Read now, while the bridge says it: whether the page is refused by the server at this moment.
+    const paused = connection.accessRefused;
+    queueMicrotask(() => {
     // How the bridge says a request of the person ended: a result and a code, never words.
     // Taken after the surface has had the receipt (the bridge says it just before it hands the
     // receipt on): what the session withdraws BECAUSE of that receipt is of later clicks and
@@ -239,28 +248,40 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     }
     const outcome = outcomeOfEvent(event, book);
     if (!outcome) return;
+    // One withdrawal, one line: the session may list the same change (onResult below).
+    if (outcome.kind === "write" && outcome.result === "withdrawn" && !firstWithdrawal(event.kind === "write" ? event.operationId : "")) return void madeAt.current.delete(outcome.request ?? "");
     const made = outcome.request === undefined ? undefined : madeAt.current.get(outcome.request);
     if (outcome.request !== undefined && outcome.result !== "uncertain") madeAt.current.delete(outcome.request);
     // STALE_EVENT says "your source revision is not the present one". That is "replaced
     // while you were using it" only when a new version reached this page since the request
     // was made; when none did, the page does not know why, and says only that it cannot save.
     const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
-    noticed(reduceNotice(noticeState.current, outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome));
-  }) }) : null));
+    // FORBIDDEN while the page's access is refused is the bridge's own "not sent: suspended"
+    // (hostAdapter.ts), not a refusal by the server of this change or request: said as that.
+    const said = outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome.code === "FORBIDDEN" && paused && outcome.result !== "uncertain" ? { ...outcome, code: ACCESS_REFUSED_CODE } : outcome;
+    noticed(reduceNotice(noticeState.current, said));
+    });
+  } }) : null));
   useEffect(() => () => pane?.dispose(), [pane]);
   // The bridge's adapters, with a note of which requests are unanswered (for a server that takes no changes).
   const fullHost = useMemo(() => (pane ? { ...host, ...trackAdapters(pane.adapters, waiting) } : host), [host, pane, waiting]);
   // An unconfirmed write is asked again by the surface itself (its own retry); kept to do so when the server is back.
   const retryWrite = useRef<(() => void) | null>(null);
   /**
-   * "Check again" for the change without an answer: the surface hands the SAME request to the
-   * bridge again. What comes of it is told (waiting.unsure / answered): it was asked and is
-   * still unanswered, it could not be asked, or the bridge declined to ask at all.
+   * Ask again for the change without an answer: the surface hands the SAME request to the
+   * bridge again. What comes of it is told by the bridge (waiting.unsure / answered): it was
+   * asked and is still unanswered, or it was not asked, with the bridge's code for why.
+   * `byPerson`: the person asked, so the bridge's bounds for asking by itself are opened
+   * again for this request first (hostAdapter.ts, `rearm`).
    */
-  const checkWrite = useCallback((): boolean => {
-    if (checking.current || unsure.current.write.size === 0 || !retryWrite.current) return false;
+  const checkWrite = useCallback((byPerson: boolean): boolean => {
+    if (!pane || checking.current || unsure.current.write.size === 0 || !retryWrite.current) return false;
     checking.current = true;
     checked("write", "checking");
+    if (byPerson && !pane.rearm()) {
+      checked("write", "no-access");
+      return true;
+    }
     handed.current = false;
     retryWrite.current();
     if (!handed.current) {
@@ -270,14 +291,13 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       return false;
     }
     return true;
-  }, [checked]);
+  }, [pane, checked]);
   /**
-   * "Check again" for the request to the agent without an answer: the SAME request (id, body,
-   * gesture). The bridge says whether it asked (`retryAction`): when it did not, this page
-   * may not ask for that request any more, and the person is told that, and what they can
-   * look at instead. Never is another request made in its place.
+   * Ask again for the request to the agent without an answer: the SAME request (id, body,
+   * gesture). When the bridge does not ask, it says why by a code, and the person is told
+   * that (blockNotice.ts, checkResultOf). Never is another request made in its place.
    */
-  const checkAction = useCallback((): boolean => {
+  const checkAction = useCallback((byPerson: boolean): boolean => {
     if (!pane || checking.current || unsure.current.action.size === 0) return false;
     checking.current = true;
     checked("action", "checking");
@@ -285,23 +305,40 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       // Answered: the bridge's outcome (above) clears it. Still none: say so.
       if (receipt.uncertain === true) checked("action", without());
       else checking.current = false;
-    });
-    if (!asked) checked("action", "cannot");
-    return asked;
+    }, { byPerson });
+    if (!asked.ok) checked("action", checkResultOf(asked.code));
+    return asked.ok;
   }, [pane, checked, without]);
-  /** What was left without an answer is asked again, each as the SAME request: the change first, then the request to the agent. */
+  /** By itself (a server that is back): what was left without an answer is asked again, each as the SAME request: the change first, then the request to the agent. */
   const checkAll = useCallback(() => {
     // A check is out (the person's own): this one follows it.
     if (checking.current) return void (afterCheck.current = () => again.current());
     let went = false;
     afterCheck.current = () => {
       went = true;
-      checkAction();
+      checkAction(false);
     };
-    if (checkWrite() || went) return;
+    if (checkWrite(false) || went) return;
     afterCheck.current = null;
-    checkAction();
+    checkAction(false);
   }, [checkWrite, checkAction]);
+  /**
+   * The person pressed "Check again". While the server does not accept this page nothing of
+   * the request is sent: the server is asked first whether it accepts the page again (a read
+   * of its health), and only then is the request asked for.
+   */
+  const press = useCallback((kind: "write" | "action") => {
+    if (checking.current) return;
+    const ask = () => void (kind === "write" ? checkWrite(true) : checkAction(true));
+    if (!connection.accessRefused) return ask();
+    checking.current = true;
+    checked(kind, "checking");
+    void connection.probeAccess().then((accepted) => {
+      if (!accepted) return checked(kind, "no-access");
+      checking.current = false;
+      ask();
+    });
+  }, [connection, checked, checkWrite, checkAction]);
   const again = useRef(checkAll);
   again.current = checkAll;
   // The server does not accept this page's access token (ServerConnection.accessRefused): the pane sends nothing.
@@ -360,7 +397,10 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // An entry that WAS handed to the bridge is still in flight: whether it was saved is
     // said only by its own request's answer, so it gets no line here. The others of one
     // result are one thing that happened: one notice (the first entry's click stands for them).
-    const held = (result.droppedOperations ?? []).filter((dropped) => !madeAt.current.has(`w:${dropped.operationId}`));
+    // A change the BRIDGE held and withdrew is said by the bridge (its outcome "withdrawn",
+    // below in onOutcome); when the session lists the same change here too, it is one
+    // withdrawal and gets one line: by its operation id, whichever of the two says it first.
+    const held = (result.droppedOperations ?? []).filter((dropped) => !madeAt.current.has(`w:${dropped.operationId}`) && firstWithdrawal(dropped.operationId));
     if (held.length > 0) {
       const gesture = book.of("write", held[0]!.operationId);
       for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: dropped.reason, gesture, request: `w:${dropped.operationId}` }));
@@ -433,7 +473,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
                 <span>Unconfirmed: the server has not confirmed your last change here. It may or may not be saved.</span>
                 {/* What came of "Check again", when it did not settle it. */}
                 {check.write ? <span data-testid="block-uncertain-check" role="status">{checkWords("write", check.write)}</span> : null}
-                {check.write === "cannot" ? null : <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold || check.write === "checking" || check.action === "checking"} onClick={() => void checkWrite()}>Check again</Button>}
+                {check.write === "cannot" ? null : <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold || check.write === "checking" || check.action === "checking"} onClick={() => press("write")}>Check again</Button>}
               </span>
             );
           }}
@@ -451,7 +491,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
               {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
               {/* What came of "Check again", when it did not settle it. */}
               {actionUnconfirmed && check.action ? <span data-testid="block-action-check" data-check={check.action}>{checkWords("action", check.action)}</span> : null}
-              {actionUnconfirmed && check.action !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold || check.action === "checking" || check.write === "checking"} onClick={() => void checkAction()}>Check again</Button> : null}
+              {actionUnconfirmed && check.action !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold || check.action === "checking" || check.write === "checking"} onClick={() => press("action")}>Check again</Button> : null}
               {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
               {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
             </span>

@@ -10,7 +10,11 @@
  *   - the state bridge's own account of each request (`onInteractionOutcome`: a result and
  *     a code), turned into an Outcome by `outcomeOfEvent`;
  *   - the session's list of local changes it withdrew before they were ever handed to the
- *     bridge (`FrameResult.droppedOperations`, each with its enumerated reason).
+ *     bridge (`FrameResult.droppedOperations`, each with its enumerated reason);
+ *   - the bridge's own withdrawals of changes it held and never handed to the transport
+ *     (its outcome "withdrawn", with the SAME enumerated reasons). The two lists are of
+ *     different changes (held by the session / held by the bridge) and are said by ONE
+ *     mapping of the reason to a sentence (`WITHDRAWN`).
  * Which requests are one gesture is read from the surface's results
  * (`GestureBook.note(result.effects)`): the effects of ONE session result are one gesture
  * (a handler that writes and then calls the agent emits both in the result of its
@@ -46,11 +50,13 @@ export type OutcomeResult =
   /** write: "saved" | "denied" | "conflict" (someone else's write came first; this one's change is taken back). */
   | { kind: "write"; result: "saved" | "denied" | "conflict"; code?: string }
   /**
-   * The session WITHDREW a local change that was never handed to the host (it was held
-   * behind another one): it will not be sent, and no receipt will ever speak of it.
-   * `reason`: the session's own, enumerated word for why (FrameResult.droppedOperations:
-   * "source-switched" | "concurrent-state" | "conflict" | "denied"); anything else, or
-   * none, is said neutrally. It is why the LOCAL change went, not a verdict of the server.
+   * A local change that was never sent was WITHDRAWN, by the session (it held it behind
+   * another one and never handed it to the host) or by the bridge (it held it and never
+   * handed it to the transport): it will not be sent. `reason`: the enumerated word of
+   * whoever withdrew it (FrameResult.droppedOperations[].reason; the bridge's
+   * `LocalDropReason`: "source-switched" | "concurrent-state" | "conflict" | "denied");
+   * anything else, or none, is said neutrally. It is why the LOCAL change went, not a
+   * verdict of the server on it.
    */
   | { kind: "write"; result: "withdrawn"; reason?: string | undefined; code?: undefined }
   /** action: "sent" (accepted for the agent) | "not-sent" (it never left the page) | "conflict" (the state it stood on changed first) | "denied" (the server refused it). */
@@ -73,10 +79,17 @@ export type Outcome = OutcomeResult & {
  * STALE_EVENT that no new version explains, code STALE_EVENT_NOT_REPLACED: see ChatBlock).
  * "preview": the interface is still being written; the page did not send the request.
  */
-type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn";
+type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | "no-access";
 /** A withdrawn change, by the session's reason. Unknown or missing: "withdrawn" (neutral; never "replaced"). */
 const WITHDRAWN: Record<string, WriteWhy> = { "source-switched": "replaced", "concurrent-state": "conflict", conflict: "conflict", denied: "behind-refused" };
-type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview" | "unconfirmed";
+type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview" | "unconfirmed" | "no-access";
+/**
+ * Not sent because the server does not accept this page's access token. The bridge's code
+ * for what it refuses locally while it is suspended is FORBIDDEN, which is also a code of
+ * the server's own denials: ChatBlock, which knows the page's access, gives the outcome
+ * this code when that is the case, so that it is never said as "the server refused it".
+ */
+export const ACCESS_REFUSED_CODE = "ACCESS_REFUSED";
 const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
 export interface BlockNotice {
   gesture: number;
@@ -113,6 +126,7 @@ const UNBOUND = new Set(["PREVIEW_NOT_FINISHED", "SOURCE_UNBOUND"]);
 const writeWhy = (outcome: Outcome): WriteWhy =>
   outcome.result === "withdrawn" ? (typeof outcome.reason === "string" && Object.hasOwn(WITHDRAWN, outcome.reason) ? WITHDRAWN[outcome.reason]! : "withdrawn")
     : outcome.result === "conflict" ? "conflict"
+      : outcome.code === ACCESS_REFUSED_CODE ? "no-access"
       : outcome.code === "LIMIT_EXCEEDED" ? "limit"
         : outcome.code === "STALE_EVENT" ? "replaced"
           : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-save"
@@ -120,8 +134,11 @@ const writeWhy = (outcome: Outcome): WriteWhy =>
 const actionWhy = (outcome: Outcome): ActionWhy =>
   outcome.result === "uncertain" ? "unconfirmed"
     : outcome.result === "conflict" ? "conflict"
+    : outcome.code === ACCESS_REFUSED_CODE ? "no-access"
     : outcome.code !== undefined && UNBOUND.has(outcome.code) ? "preview"
-      : outcome.code === "STALE_EVENT" ? "replaced"
+      // SOURCE_SWITCHED: the bridge did not send it because the interface got a newer version (said at the switch).
+      // STALE_EVENT: the server refused it for the same reason.
+      : outcome.code === "STALE_EVENT" || outcome.code === "SOURCE_SWITCHED" ? "replaced"
         : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-send"
           : outcome.result === "not-sent" ? (outcome.code === "WRITE_NOT_SAVED" ? "write-not-saved" : "gesture")
             : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
@@ -183,6 +200,7 @@ const WRITE: Record<WriteWhy, string> = {
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
   "behind-refused": "the change before it was refused, so this one was never sent",
   withdrawn: "it was withdrawn",
+  "no-access": "the server does not accept this page's access token, so it was not sent",
 };
 /** The neutral sentence for a withdrawn change whose reason this page does not know. Whole, with nothing added. */
 export const WITHDRAWN_NEUTRAL = "Your change here was withdrawn; it was not saved.";
@@ -201,6 +219,7 @@ const ACTION: Record<ActionWhy, string> = {
   "cannot-send": "this interface cannot send requests right now",
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
   unconfirmed: "",
+  "no-access": "the server does not accept this page's access token",
 };
 /** An action that was handed over and got no answer. Whole; it is not "not sent". */
 export const ACTION_UNCONFIRMED = "Unconfirmed: the server has not confirmed that your request reached the agent. It may or may not have. Check again before asking a second time.";
@@ -275,6 +294,8 @@ export interface BridgeOutcomeEvent {
   requestId?: string;
   result: string;
   code?: string;
+  /** Of a "withdrawn" write: the bridge's enumerated reason. */
+  reason?: string;
 }
 /**
  * The bridge's account of a request as this file's Outcome. null: nothing to say on the
@@ -289,6 +310,8 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook): Ou
     if (event.result === "conflict") return { kind: "write", result: "conflict", ...at };
     // "unsupported" is the bridge's word for a denial with the code UNSUPPORTED_CAPABILITY: said by its code.
     if (event.result === "denied" || event.result === "unsupported") return { kind: "write", result: "denied", ...(event.code ? { code: event.code } : {}), ...at };
+    // The bridge held it and withdrew it before it was ever sent: said by its reason, as the session's withdrawals are.
+    if (event.result === "withdrawn") return { kind: "write", result: "withdrawn", reason: event.reason, ...at };
     return null;
   }
   const id = event.requestId ?? "";
@@ -304,25 +327,33 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook): Ou
 
 /**
  * What came of asking again for a request that has no answer (the same request, under its
- * id; nothing else is ever sent for it):
+ * id; nothing else is ever sent for it). Each is the bridge's own word, a code, never text:
  *   - "checking": it is being asked;
- *   - "still": it was asked and there is still no answer;
- *   - "no-access": it could not be asked, because the server does not accept this page now;
- *   - "cannot": this page may not ask for it any more (the bridge declined: its bounds for
- *     asking again are used up, or it no longer holds the request as open).
+ *   - "still": it was asked and there is still no answer (STATE_UNCERTAIN / RESULT_UNCONFIRMED);
+ *   - "no-access": it was not asked, because the server does not accept this page (FORBIDDEN);
+ *   - "stopped": the page did not ask BY ITSELF any more, its bounds for that are used up
+ *     (RETRY_BUDGET_EXHAUSTED). The person can: "Check again" opens them for this request;
+ *   - "cannot": the bridge no longer holds the request as unanswered (STALE_RECEIPT):
+ *     this page has no way to ask for it.
  * In none of them is the request refused, failed or lost: it is still not known.
  */
-export type CheckResult = "checking" | "still" | "no-access" | "cannot";
+export type CheckResult = "checking" | "still" | "no-access" | "stopped" | "cannot";
 export const CHECKING = "Checking with the server…";
 export const CHECK_STILL = "Checked again: still unconfirmed. The server gave no answer for it.";
 export const CHECK_NO_ACCESS = "Still unconfirmed. It cannot be checked right now: the server does not accept this page's access token. Nothing was sent again.";
+export const CHECK_STOPPED = "Still unconfirmed. This page has stopped checking it by itself. Check again to ask the server once more for this same request.";
 export const CHECK_CANNOT_WRITE = "Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept.";
 export const CHECK_CANNOT_ACTION = `${CHECK_CANNOT_WRITE} If the agent received your request, its reply appears in the conversation.`;
 export function checkWords(kind: "write" | "action", result: CheckResult): string {
   if (result === "checking") return CHECKING;
   if (result === "still") return CHECK_STILL;
   if (result === "no-access") return CHECK_NO_ACCESS;
+  if (result === "stopped") return CHECK_STOPPED;
   return kind === "write" ? CHECK_CANNOT_WRITE : CHECK_CANNOT_ACTION;
+}
+/** The bridge's code on an "uncertain" receipt, event or declined retry, as a check's result. Unknown or none: asked, still no answer. */
+export function checkResultOf(code: string | undefined): Exclude<CheckResult, "checking"> {
+  return code === "FORBIDDEN" ? "no-access" : code === "RETRY_BUDGET_EXHAUSTED" ? "stopped" : code === "STALE_RECEIPT" ? "cannot" : "still";
 }
 /** The line under an interface while the server does not accept this page's access token. */
 export const BLOCK_NO_ACCESS = "Paused: the server does not accept this page's access token, so nothing you do here is sent or saved for now. What you did before is not refused by that.";
@@ -331,13 +362,8 @@ type Tracked = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
 export interface Waiting {
   started(request: string): void;
   answered(request: string): void;
-  /**
-   * A request is (still) without an answer. `atOnce`: the bridge said so inside the call
-   * that handed it the request. For a request that was already open (the surface's retry)
-   * that means the bridge did not ask the server again: asking takes a round trip, which
-   * never ends inside the call. The receipt has no code for it, and no text is read.
-   */
-  unsure?(request: string, atOnce: boolean): void;
+  /** A request is (still) without an answer. `code`: the bridge's, when its receipt has one (FORBIDDEN, RETRY_BUDGET_EXHAUSTED: it did not ask). */
+  unsure?(request: string, code: string | undefined): void;
 }
 /**
  * The same adapters, with a note of which requests of the person are unanswered: from the
@@ -352,13 +378,13 @@ export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting):
       if (effect.type !== "proposeState") return propose(effect, reply);
       const request = `w:${effect.operationId}`;
       waiting.started(request);
-      let inside = true;
       propose(effect, (receipt) => {
-        if (receipt.type === "accepted" || receipt.type === "conflict" || receipt.type === "denied") waiting.answered(request);
-        else if (receipt.type === "uncertain") waiting.unsure?.(request, inside);
+        // The bridge's receipts, which have two forms the session's type does not name: "withdrawn", and a code on "uncertain".
+        const told = receipt as { type: string; code?: unknown };
+        if (told.type === "accepted" || told.type === "conflict" || told.type === "denied" || told.type === "withdrawn") waiting.answered(request);
+        else if (told.type === "uncertain") waiting.unsure?.(request, typeof told.code === "string" ? told.code : undefined);
         reply(receipt);
       });
-      inside = false;
     };
   }
   const emit = adapters.emitAction;
@@ -368,7 +394,7 @@ export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting):
       waiting.started(request);
       emit(effect, (receipt) => {
         if ((receipt as { uncertain?: boolean }).uncertain !== true) waiting.answered(request);
-        else waiting.unsure?.(request, false);
+        else waiting.unsure?.(request, undefined);
         reply(receipt);
       });
     };

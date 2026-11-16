@@ -129,25 +129,26 @@ describe("an answer that was started before the refusal says nothing about acces
     expect(connection.accessRefused).toBe(true);
     expect(seen.access).toEqual([true]);
 
-    // A new change: not sent. The page asks the health first (refused), and that is all that leaves.
+    // A new change: not sent. The pane is paused (the bridge suspended): refused at once, locally, and nothing leaves the page.
     out = [];
     const second: StateReceipt[] = [];
     surface.dispatch({ write: [["y", 2]], id: "a.2", reply: (r) => second.push(r) });
-    await until(() => second.length === 1, "the new change's receipt");
-    expect(second[0]).toMatchObject({ type: "uncertain", operationId: "a.2" });
+    expect(second).toHaveLength(1);
+    expect(second[0]).toMatchObject({ type: "denied", operationId: "a.2", code: "FORBIDDEN" });
+    await sleep(100);
     expect(out.filter((request) => request.startsWith("POST"))).toEqual([]);
-    expect(out).toContain("GET /api/health");
     expect(b.read()).toMatchObject({ revision: 1, state: { x: 1 } });
     expect(connection.accessRefused).toBe(true);
 
-    // With the page's token again: a probe started now restores access, and the change goes out as the request it was.
+    // With the page's token again: a probe started now restores access, and a change goes out.
     await stop(b);
     const c = await serverOn(dir, a.port, a.server.accessToken);
-    const again: StateReceipt[] = [];
-    surface.retry("a.2", (r) => again.push(r));
-    await until(() => again.length === 1, "the answer");
-    expect(again[0]).toMatchObject({ type: "accepted", operationId: "a.2", revision: 2, state: { x: 1, y: 2 } });
+    expect(await connection.probeAccess()).toBe(true);
     expect(connection.accessRefused).toBe(false);
+    const again: StateReceipt[] = [];
+    surface.dispatch({ write: [["y", 2]], id: "a.3", reply: (r) => again.push(r) });
+    await until(() => again.length === 1, "the answer");
+    expect(again[0]).toMatchObject({ type: "accepted", operationId: "a.3", revision: 2, state: { x: 1, y: 2 } });
     expect(c.read()).toMatchObject({ revision: 2 });
   });
 

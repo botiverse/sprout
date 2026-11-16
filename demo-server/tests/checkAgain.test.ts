@@ -12,7 +12,7 @@ import { resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatBlock } from "../../demo/src/chat/ChatBlock";
 import type { ChatBlockProps } from "../../demo/src/chat/ChatBlock";
-import { ACTION_UNCONFIRMED, BLOCK_NO_ACCESS, CHECK_CANNOT_ACTION, CHECK_CANNOT_WRITE, CHECK_NO_ACCESS } from "../../demo/src/chat/blockNotice";
+import { ACTION_UNCONFIRMED, BLOCK_NO_ACCESS, CHECK_NO_ACCESS, CHECK_STOPPED } from "../../demo/src/chat/blockNotice";
 import { FeedRegistry } from "../../demo/src/chat/surfaceFeed";
 import type { ServerHold } from "../../demo/src/durability";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -267,6 +267,40 @@ describe("an action that was committed, its answer lost, and a server that then 
   });
 });
 
+describe("a click made while the server does not accept the page", () => {
+  it("is not sent, and the block says THAT (no access), not that the server refused the change; with access back the same click works", async () => {
+    const { dir, a } = await withForm();
+    const token = a.server.accessToken;
+    const block = mountBlock(a.url, token, a.owner());
+    await until(() => block.revision() === "1" && block.button("Tick") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    await stop(a);
+    const b = await serverOn(dir, a.port, "f".repeat(64));
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's line about access", block.container);
+
+    block.button("Tick")!.click();
+    await until(() => block.line() !== null, "the block's line", block.container);
+    expect(block.line()).toBe("That change was not saved: the server does not accept this page's access token, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(block.line()).not.toContain("refused");
+    await sleep(200);
+    // Nothing left the page; the interface shows what is saved; nothing is "unconfirmed" (it was never sent).
+    expect(people()).toEqual([]);
+    expect(block.text()).toContain("Not ticked.");
+    expect(block.data("block-uncertain")).toBeNull();
+    expect(b.read()).toMatchObject({ state: { ticked: false } });
+
+    // The server accepts the page again (asked by the page: its health), and the click is made again.
+    await stop(b);
+    const c = await serverOn(dir, a.port, token);
+    expect(await block.connection.probeAccess()).toBe(true);
+    await until(() => block.holdLine() === null, "the access line to go", block.container);
+    block.button("Tick")!.click();
+    await until(() => c.read()?.state.ticked === true, "the tick at the server", block.container);
+    await until(() => block.text().includes("Ticked.") && block.line() === null, "the tick in the interface, and the line gone", block.container);
+    expect(people().map((request) => `${request.what}:${request.status}`)).toEqual(["set:200"]);
+  });
+});
+
 describe("a server that stopped taking changes for longer than a bounded host may ask again", () => {
   /** The form on a server whose next commit cannot be confirmed (it halts on it), and a pane with a small window. */
   async function halting() {
@@ -285,7 +319,7 @@ describe("a server that stopped taking changes for longer than a bounded host ma
     return serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
   };
 
-  it("a click that saves AND asks the agent: after the window the block says, for the change and for the request, that this page can no longer check; nothing is sent again; a reload shows what the server kept", async () => {
+  it("a click that saves AND asks the agent: after the window the page does not ask by itself any more and SAYS so, for the change and for the request, with the button still there; nothing is sent; the person's 'Check again' asks for the SAME request, which is confirmed (one action)", async () => {
     const { dir, a, block } = await halting();
     block.button("Submit")!.click();
     await until(() => block.line() !== null, "the block's line", block.container);
@@ -299,36 +333,36 @@ describe("a server that stopped taking changes for longer than a bounded host ma
     expect((block.data("block-action-retry") as HTMLButtonElement).disabled).toBe(true);
     await sleep(350);
 
-    // Started again and ready, after the window.
+    // Started again and ready, after the window: the page's own check is declined by the bridge (RETRY_BUDGET_EXHAUSTED).
     const b = await restart(a, dir);
     block.render(b.owner(), null);
-    await until(() => block.actionCheck() !== null, "the result of asking again", block.container);
-    expect(block.actionCheck()).toBe(CHECK_CANNOT_ACTION);
-    expect(block.actionCheck()).toBe("Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept. If the agent received your request, its reply appears in the conversation.");
-    // Still the unconfirmed request, and no button that would do nothing.
+    await until(() => block.actionCheck() !== null && block.writeCheck() !== null, "the result of asking by itself", block.container);
+    expect(block.actionCheck()).toBe(CHECK_STOPPED);
+    expect(block.actionCheck()).toBe("Still unconfirmed. This page has stopped checking it by itself. Check again to ask the server once more for this same request.");
+    expect(block.writeCheck()).toBe(CHECK_STOPPED);
+    // Still the unconfirmed request; nothing said as refused; and the way to ask is there, for both.
     expect(block.line()).toBe(ACTION_UNCONFIRMED);
-    expect(block.data("block-action-retry")).toBeNull();
-    // The change that went with it has the same result, where the surface says it.
-    expect(block.data("block-uncertain")).not.toBeNull();
-    expect(block.writeCheck()).toBe(CHECK_CANNOT_WRITE);
-    expect(block.data("block-uncertain-retry")).toBeNull();
+    expect((block.data("block-action-retry") as HTMLButtonElement).disabled).toBe(false);
+    expect((block.data("block-uncertain-retry") as HTMLButtonElement).disabled).toBe(false);
     saysNoRefusal(`${block.line()} ${block.earlier() ?? ""} ${block.actionCheck()} ${block.writeCheck() ?? ""}`);
     await sleep(300);
     // Nothing was sent again: not that request, and no other in its place.
     expect(people()).toEqual([{ path: "/api/action", id, what: "action", status: 503 }]);
 
-    // The recovery the block names: the page, loaded again, shows what the server kept.
+    // The person asks: the ORIGINAL request goes out again (the bridge's bounds re-opened for it), and is confirmed.
+    block.data("block-action-retry")!.click();
+    await until(() => block.line() === null && block.data("block-uncertain") === null, "the confirmation", block.container);
     await b.server.app.idle();
+    expect(people().map((request) => `${request.what}:${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["action:same:503", "action:same:200"]);
+    // The server had kept it (the file had the change): one action, answered once; the saved text is shown.
     expect(b.actions()).toBe(1);
-    const reloaded = mountBlock(b.url, b.server.accessToken, b.owner());
-    await until(() => reloaded.text().includes("Submitted: my text"), "the kept text after a reload", reloaded.container);
-    expect(reloaded.line()).toBeNull();
-    expect(reloaded.data("block-uncertain")).toBeNull();
     expect(b.server.app.messages(SCOPE).filter((m) => m.kind === "agent" && m.cause.kind === "action").map((m) => m.kind === "agent" && m.status)).toEqual(["done"]);
-    expect(people().filter((request) => request.what === "action")).toHaveLength(1);
+    await until(() => block.text().includes("Submitted: my text"), "the saved text in the interface", block.container);
+    expect(block.actionCheck()).toBeNull();
+    expect(block.writeCheck()).toBeNull();
   });
 
-  it("a plain change: the surface says it is unconfirmed; after the window and the restart it is asked again by itself as the SAME request, and is confirmed", async () => {
+  it("a plain change: the surface says it is unconfirmed; after the window and the restart the page does not ask by itself and says so; the person's 'Check again' on the change asks for the SAME request, and it is confirmed", async () => {
     const { dir, a, block } = await halting();
     block.button("Tick")!.click();
     await until(() => block.data("block-uncertain") !== null, "the unconfirmed change", block.container);
@@ -341,6 +375,12 @@ describe("a server that stopped taking changes for longer than a bounded host ma
 
     const b = await restart(a, dir);
     block.render(b.owner(), null);
+    await until(() => block.writeCheck() !== null, "the result of asking by itself", block.container);
+    expect(block.writeCheck()).toBe(CHECK_STOPPED);
+    await sleep(200);
+    expect(people().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:503"]);
+    block.data("block-uncertain-retry")!.click();
+    await until(() => people().length === 2 && people()[1]!.status === 200, "the answer to the same request", block.container);
     await until(() => block.data("block-uncertain") === null, "the change to be settled", block.container);
     expect(people().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:503", "same:200"]);
     expect(b.read()).toMatchObject({ state: { ticked: true } });

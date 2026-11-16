@@ -1053,6 +1053,53 @@ describe("an interface and the source the server holds for it (the real ChannelV
     expect(sends.writes.map((input) => input.operationId)).toEqual(["w.out"]);
   });
 
+  it("a change the BRIDGE held and withdrew is said ONCE, by the bridge's reason, also when the session's result names the same change (before it, or after the line was dismissed)", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await page.answered("a_1");
+    await mounted(page, 1);
+    const stub = page.stub("ui-1")!;
+    const text = () => page.one('[data-testid="block-notice-text"]')?.textContent ?? null;
+    const frame = (sourceRevision: number, droppedOperations: { operationId: string; reason: string }[] = []) => ({ status: "ready", effects: [], frame: { envelope: { sourceRevision, runtimeEpoch: 1, frameRevision: 2 }, stats: { nodes: 1 } }, ...(droppedOperations.length ? { droppedOperations: droppedOperations.map((entry) => ({ operations: [{ op: "set", key: "more", value: "held" }], ...entry })) } : {}) });
+    const sessionNames = (operationId: string, sourceRevision: number) => stub.props.onResult(frame(sourceRevision, [{ operationId, reason: "source-switched" }]), "state", { revisionSpace: "authority", sourceRevision });
+
+    // One write is out (its request held on the way); a second is handed to the bridge, which holds it behind the first.
+    sends.holdWrite = true;
+    const receipts = new Map<string, { type: string; reason?: string; draftOperations?: unknown }>();
+    stub.props.host.proposeState(set("w.out", "note", "on its way"), (receipt) => receipts.set("w.out", receipt as never));
+    await until(() => sends.releaseWrite !== null, "the write, on its way");
+    stub.props.host.proposeState(set("w.held", "more", "held"), (receipt) => receipts.set("w.held", receipt as never));
+    await sleep(80);
+    expect([...receipts.keys()]).toEqual([]);
+    // The session names the held change while the bridge still has it: not said here (the bridge will say what becomes of it).
+    sessionNames("w.held", 1);
+    await sleep(120);
+    expect(text()).toBeNull();
+
+    // The surface runs revision 2 of the host's: the bridge withdraws what it held, and says so, with the reason and the draft.
+    stub.props.onResult(frame(2), "finish", { revisionSpace: "authority", sourceRevision: 2 });
+    expect(receipts.get("w.held")).toMatchObject({ type: "withdrawn", reason: "source-switched", draftOperations: [{ op: "set", key: "more", value: "held" }] });
+    await until(() => text() !== null, "the line");
+    expect(text()).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
+    expect(page.one('[data-testid="block-notice-earlier"]')).toBeNull();
+    // The person has read it. The session's own list names the same change afterwards: it is the same withdrawal, not a second one.
+    page.one('[data-testid="block-notice-dismiss"]')!.click();
+    await until(() => text() === null, "the line to go");
+    sessionNames("w.held", 2);
+    await sleep(150);
+    expect(text()).toBeNull();
+    expect(page.one('[data-testid="block-notice-earlier"]')).toBeNull();
+    // Another change the session withdraws is still said.
+    sessionNames("op-other-1", 2);
+    await until(() => text() !== null, "another change's line");
+    sends.releaseWrite!();
+    sends.releaseWrite = null;
+    await until(() => receipts.has("w.out"), "the first write's own answer");
+    expect(sends.writes.map((input) => input.operationId)).toEqual(["w.out"]);
+  });
+
   it("a second viewer mounted after a revision writes, and both viewers see it", async () => {
     const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
     const you = mount(a.url, a.server.accessToken);

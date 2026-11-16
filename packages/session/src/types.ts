@@ -75,6 +75,10 @@ export interface FrameResult {
   inert: boolean;
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
+  /** Shared-state operations that lost their place in this call (a concurrent snapshot, a
+   *  conflict, a denial): no longer shown, not sent again. A host may keep them as an
+   *  unsaved draft; the session does not recompute or replay them. */
+  droppedOperations?: { operationId: string; operations: StateOperation[] }[];
 }
 
 // ---- effects ---------------------------------------------------------------------------
@@ -86,25 +90,41 @@ export interface StateOperation {
 }
 
 export type Effect =
-  /** A useSharedState setter ran. `baseRevision`: the confirmed revision the surface held. */
+  /** A useSharedState setter ran in an event handler. `baseRevision`: the confirmed
+   *  revision it is sent on. At most one is out per surface: the next one is emitted by the
+   *  applyState call that confirms this one. */
   | { type: "proposeState"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; operationId: string; baseRevision: number; operations: StateOperation[] }
-  /** Once after a successful finishSource while no saved state exists (revision 0): the
-   *  defaults of the program's useSharedState keys, for a create-if-absent. */
-  | { type: "initState"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; expectedRevision: 0; state: Record<string, JsonValue> }
+  /** Once after a successful finishSource while the surface holds no saved state (revision
+   *  0): a PROPOSAL of the program's useSharedState defaults. Only the trusted host
+   *  creates (if absent) and answers with a `snapshot` receipt: the state it created, or
+   *  the state that already existed (the surface not having a snapshot does not mean the
+   *  server has no state). `schemaVersion` is SurfaceOptions.stateSchemaVersion. */
+  | { type: "initState"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; expectedRevision: 0; defaults: Record<string, JsonValue>; schemaVersion: number }
   /** raft.reply(text) -> action "reply", payload { text }. */
   | { type: "emitAction"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; action: string; requestId: string; expectedStateRevision: number; payload: JsonValue }
   /** raft.openLink(url), http(s) only. */
   | { type: "navigate"; surfaceId: string; url: string };
 
+/** The surface a receipt is for. Optional on the Surface object (it is its own identity);
+ *  an adapter that routes receipts gives both and the surface refuses a receipt that
+ *  names another surface or generation (STALE_RECEIPT). An id is checked inside
+ *  (scope, surfaceId, surfaceGeneration); it is never an authorisation. */
+export interface ReceiptIdentity {
+  surfaceId?: string;
+  surfaceGeneration?: number;
+}
+
 /** What the host answers a proposeState / initState with, or a state someone else saved. */
-export type StateReceipt =
-  | { type: "accepted"; operationId: string; revision: number; state: Record<string, JsonValue> }
-  | { type: "conflict"; operationId: string; revision: number; state: Record<string, JsonValue> }
-  | { type: "denied"; operationId: string; code: string }
-  | { type: "snapshot"; revision: number; state: Record<string, JsonValue> };
+export type StateReceipt = ReceiptIdentity &
+  (
+    | { type: "accepted"; operationId: string; revision: number; state: Record<string, JsonValue> }
+    | { type: "conflict"; operationId: string; revision: number; state: Record<string, JsonValue> }
+    | { type: "denied"; operationId: string; code: string }
+    | { type: "snapshot"; revision: number; state: Record<string, JsonValue> }
+  );
 
 /** The answer to an emitAction. `state` (with `committedStateRevision`) is applied like a snapshot. */
-export interface ResultReceipt {
+export interface ResultReceipt extends ReceiptIdentity {
   requestId: string;
   status: string;
   committedStateRevision?: number;
@@ -135,7 +155,12 @@ export interface SurfaceHost {
   onFrame?(result: FrameResult): void;
   /** The digest of a source, in the form the host passes to finishSource (synchronous). */
   digest?(source: string): string;
-  /** Ids for operations and requests. Default: `<surfaceId>/<n>`, unique within this mount only. */
+  /** Ids for operations and requests: unique across mounts and reloads (a random id, or
+   *  the host's own sequence). Default: `<sessionInstanceId>.<n>`, the session instance id
+   *  being unrepeatable (random, made in prepare()) and n one counter for all surfaces of
+   *  that prepare(). An id that is not a non-empty string of at most 200 characters, or
+   *  that this surface already used, is refused: the write / action is then unavailable
+   *  (UNSUPPORTED_CAPABILITY) rather than sent under an id that could collide. */
   newId?(kind: "operation" | "request"): string;
 }
 
@@ -177,6 +202,8 @@ export interface SurfaceOptions {
   capabilities?: Record<string, unknown>;
   /** The confirmed shared state, when the host has it already. Default: revision 0, {}. */
   initialState?: { revision: number; state: Record<string, JsonValue> };
+  /** The version of the shared state's shape, echoed in initState. Default 1. */
+  stateSchemaVersion?: number;
   limits?: SurfaceLimits;
   host: SurfaceHost;
   /** Default: immediate(). */
@@ -227,8 +254,9 @@ export interface Surface {
   /** See FrameResult.inert. */
   inert(): boolean;
   schedule(): SurfaceSchedule;
-  /** Operations sent as effects and not answered yet, oldest first. */
-  pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[] }[];
+  /** Unconfirmed operations, oldest first: the one that is out (`sent`) and the ones that
+   *  wait behind it, shown locally. */
+  pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[]; sent: boolean }[];
   /** QuickJS's account of the surface's runtime: bytes in use, and its limit. */
   memory(): { used: number; limit: number };
 }
@@ -251,6 +279,10 @@ export interface CompilerApi {
 }
 
 export interface PrepareOptions {
+  /** The unrepeatable id of this session instance, in front of every default operation /
+   *  request id. Default: 128 random bits from the platform's crypto. Where there is no
+   *  crypto and none is given, default ids are unavailable (see SurfaceHost.newId). */
+  sessionInstanceId?: string;
   /** Passed to @genui/runtime's initEngine (wasm URL, forced asm.js). */
   engine?: EngineOptions;
   /** Use this instead of the QuickJS of @genui/runtime (nothing of it is loaded then). */
@@ -260,6 +292,8 @@ export interface PrepareOptions {
 }
 
 export interface Prepared {
+  /** See PrepareOptions.sessionInstanceId; null when default ids are unavailable. */
+  readonly sessionInstanceId: string | null;
   readonly engine: string;
   readonly isolated: boolean;
   /** ms `prepare` took. */

@@ -23,12 +23,15 @@ import type { ValidatedFrame } from "@genui/validator";
 import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
 import { FrameGate } from "./frameGate";
-import { SharedState, operationsOfWrite } from "./sharedOps";
-import type { SharedObject } from "./sharedOps";
+import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
+import type { PendingOperation, SharedObject } from "./sharedOps";
 import type {
-  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
+  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
   SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";
+
+const MAX_ID_LENGTH = 200;
+const MAX_REMEMBERED_IDS = 256;
 
 export const DEFAULT_LIMITS = {
   memoryBytes: 32 * 1024 * 1024,
@@ -59,6 +62,8 @@ interface StreamState {
 interface Call {
   diagnostics: SessionDiagnostic[];
   effects: Effect[];
+  /** Operations that lost their overlay in this call. */
+  dropped: PendingOperation[];
   frame: SurfaceFrame | null;
   /** The guest was called: its schedule may have changed. */
   guest: boolean;
@@ -139,7 +144,8 @@ export class SurfaceImpl implements Surface {
   private effectsOpen = false;
   private initSent = false;
   private readonly pendingRequests = new Set<string>();
-  private idSeq = 0;
+  /** Ids this surface handed out (the last MAX_REMEMBERED_IDS): one is never used twice. */
+  private readonly usedIds = new Set<string>();
 
   // ---- time ----
   private visibility: Visibility = { visible: true, foreground: true, reducedMotion: false };
@@ -154,7 +160,13 @@ export class SurfaceImpl implements Surface {
 
   private cur: Call | null = null;
 
-  constructor(private readonly options: SurfaceOptions, private readonly factory: GuestRuntimeFactory, private readonly compiler: CompilerApi) {
+  constructor(
+    private readonly options: SurfaceOptions,
+    private readonly factory: GuestRuntimeFactory,
+    private readonly compiler: CompilerApi,
+    /** The default id generator of the prepare() this surface belongs to. */
+    private readonly ids: { next(): string | null } = { next: () => null },
+  ) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
     this.incremental = options.compiler?.incremental ?? true;
     this.cells = (options.compiler?.cells ?? false) && this.incremental;
@@ -237,7 +249,7 @@ export class SurfaceImpl implements Surface {
   // ---- the frame of a call ----------------------------------------------------------
 
   private open(): Call {
-    const call: Call = { diagnostics: [], effects: [], frame: null, guest: false, deferred: false, denied: new Set(), writes: [], replies: [], links: [] };
+    const call: Call = { diagnostics: [], effects: [], dropped: [], frame: null, guest: false, deferred: false, denied: new Set(), writes: [], replies: [], links: [] };
     this.cur = call;
     return call;
   }
@@ -247,6 +259,7 @@ export class SurfaceImpl implements Surface {
     this.cur = null;
     const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue, inert: this.inertValue };
     if (call.deferred) result.deferred = true;
+    if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
     return result;
   }
 
@@ -360,8 +373,31 @@ export class SurfaceImpl implements Surface {
 
   // ---- what the guest asked of the host ------------------------------------------------
 
-  private newId(kind: "operation" | "request"): string {
-    return this.options.host.newId?.(kind) ?? `${this.options.surfaceId}/${++this.idSeq}`;
+  /**
+   * An id for an operation or a request (ruling 5): the host's, or the default
+   * `<sessionInstanceId>.<n>`. Null when there is no usable one: no generator at all, a
+   * value that is not a short non-empty string, or an id this surface used before. The
+   * caller then makes the write / action unavailable; it never falls back to an id that
+   * could collide after a reload.
+   */
+  private newId(kind: "operation" | "request"): string | null {
+    const host = this.options.host;
+    let id: unknown;
+    try {
+      id = host.newId ? host.newId(kind) : this.ids.next();
+    } catch {
+      id = null;
+    }
+    if (typeof id !== "string" || id === "" || id.length > MAX_ID_LENGTH || this.usedIds.has(id)) return null;
+    this.usedIds.add(id);
+    if (this.usedIds.size > MAX_REMEMBERED_IDS) this.usedIds.delete(this.usedIds.values().next().value as string);
+    return id;
+  }
+
+  /** Send the next waiting operation, when none is out. */
+  private sendNext(): void {
+    const next = this.shared.next();
+    if (next && this.cur) this.cur.effects.push({ type: "proposeState", ...this.effectBase(), operationId: next.operationId, baseRevision: next.baseRevision, operations: next.operations });
   }
 
   private effectBase() {
@@ -408,9 +444,15 @@ export class SurfaceImpl implements Surface {
           this.report("STATE_QUEUE_FULL", "state", `shared state write (${keys}) was not taken: ${this.shared.pending.length} operations wait for the host`);
           resync = true;
         } else {
-          const pending = { operationId: this.newId("operation"), baseRevision: this.shared.revision, operations };
-          this.shared.pending.push(pending);
-          call.effects.push({ type: "proposeState", ...this.effectBase(), ...pending });
+          const operationId = this.newId("operation");
+          if (operationId === null) {
+            this.report("UNSUPPORTED_CAPABILITY", "state", `shared state write (${keys}) is unavailable: the host gave no unique operation id`);
+            resync = true;
+          } else {
+            // Shown at once; sent now when nothing is out, else when the one that is out is confirmed.
+            this.shared.pending.push({ operationId, baseRevision: this.shared.revision, operations, sent: false });
+            this.sendNext();
+          }
         }
       }
     }
@@ -420,8 +462,12 @@ export class SurfaceImpl implements Surface {
       else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
       else {
         const requestId = this.newId("request");
-        this.pendingRequests.add(requestId);
-        call.effects.push({ type: "emitAction", ...this.effectBase(), action: "reply", requestId, expectedStateRevision: this.shared.revision, payload: { text } });
+        if (requestId === null) this.report("UNSUPPORTED_CAPABILITY", "action", "raft.reply is unavailable: the host gave no unique request id");
+        else {
+          this.pendingRequests.add(requestId);
+          // An action always refers to the CONFIRMED state revision, never to an optimistic one.
+          call.effects.push({ type: "emitAction", ...this.effectBase(), action: "reply", requestId, expectedStateRevision: this.shared.revision, payload: { text } });
+        }
       }
     }
     call.replies = [];
@@ -791,7 +837,7 @@ export class SurfaceImpl implements Surface {
       return;
     }
     if (Object.keys(defaults).length === 0) return;
-    this.cur!.effects.push({ type: "initState", ...this.effectBase(), expectedRevision: 0, state: defaults });
+    this.cur!.effects.push({ type: "initState", ...this.effectBase(), expectedRevision: 0, defaults, schemaVersion: this.options.stateSchemaVersion ?? 1 });
   }
 
   // ---- events ------------------------------------------------------------------------------
@@ -845,46 +891,89 @@ export class SurfaceImpl implements Surface {
     }
   }
 
+  /** A receipt that names a surface must name this one (ruling 5: ids are checked inside scope + surface + generation). */
+  private foreign(receipt: ReceiptIdentity, phase: SessionDiagnosticPhase): boolean {
+    const other =
+      (receipt.surfaceId !== undefined && receipt.surfaceId !== this.options.surfaceId) ||
+      (receipt.surfaceGeneration !== undefined && receipt.surfaceGeneration !== this.options.surfaceGeneration);
+    if (other) this.report("STALE_RECEIPT", phase, `the receipt is for surface ${String(receipt.surfaceId ?? this.options.surfaceId).slice(0, 60)} generation ${String(receipt.surfaceGeneration)}, not this one`);
+    return other;
+  }
+
+  /** Operations lose their overlay: reported, handed back, never sent again. */
+  private drop(operations: PendingOperation[], code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+    if (operations.length === 0) return;
+    this.cur!.dropped.push(...operations);
+    this.report(code, "state", `${why}; taken back, not sent again: ${operations.map((p) => p.operationId).join(", ")}`);
+  }
+
+  /**
+   * A newer confirmed state that is not the proven continuation of this surface's own
+   * chain (someone else's write, or a late receipt): it is shown as it is. Operations
+   * computed on older data are NOT put on top of it (ruling 6).
+   */
+  private concurrent(revision: number, state: SharedObject): void {
+    if (!this.shared.advance(revision, state)) return;
+    this.drop(this.shared.withdrawAll(), "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
+    this.rerenderFromState();
+  }
+
   applyState(receipt: StateReceipt): FrameResult {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const shared = this.shared;
+    if (this.foreign(receipt, "state")) return this.close(call);
     if (receipt.type !== "denied" && !(Number.isSafeInteger(receipt.revision) && receipt.revision >= 0 && receipt.state !== null && typeof receipt.state === "object" && !Array.isArray(receipt.state))) {
       this.report("STALE_RECEIPT", "state", "a receipt needs a revision that is an integer in 0..MAX_SAFE_INTEGER and a state object");
-    } else if (receipt.type === "snapshot") {
-      if (receipt.revision < shared.revision) this.report("STALE_RECEIPT", "state", `state revision ${receipt.revision} is older than ${shared.revision}`);
-      else if (receipt.revision > shared.revision) {
-        shared.revision = receipt.revision;
-        shared.confirmed = receipt.state;
-        this.rerenderFromState();
-      }
-    } else if (receipt.type === "accepted") {
-      if (!shared.accept(receipt.operationId, receipt.revision, receipt.state)) this.report("STALE_RECEIPT", "state", `operation ${receipt.operationId} is not waiting`);
-      else this.rerenderFromState();
-    } else {
-      const dropped = shared.rollback(receipt.operationId);
-      if (!dropped) this.report("STALE_RECEIPT", "state", `operation ${receipt.operationId} is not waiting`);
-      else {
-        if (receipt.type === "conflict") {
-          shared.revision = receipt.revision;
-          shared.confirmed = receipt.state;
-          this.report("STATE_CONFLICT", "state", `state changed to revision ${receipt.revision} before ${receipt.operationId}; taken back: ${dropped.join(", ")}`);
-        } else this.report("STATE_DENIED", "state", `${receipt.code}; taken back: ${dropped.join(", ")}`);
-        this.rerenderFromState();
-      }
+      return this.close(call);
     }
+    if (receipt.type === "snapshot") {
+      // Older: refused. The same revision again: nothing. Neither moves the state back.
+      if (receipt.revision < shared.revision) this.report("STALE_RECEIPT", "state", `state revision ${receipt.revision} is older than ${shared.revision}`);
+      else this.concurrent(receipt.revision, receipt.state);
+      return this.close(call);
+    }
+    const out = shared.out;
+    if (!out || out.operationId !== receipt.operationId) {
+      this.report("STALE_RECEIPT", "state", `operation ${String(receipt.operationId).slice(0, 80)} is not waiting`);
+      return this.close(call);
+    }
+    shared.out = null;
+    if (out.withdrawn) {
+      // The late receipt of a request whose overlay is gone: it only moves the confirmed
+      // state forward by revision (and what was queued since on older data goes with
+      // that). It never brings the old overlay back.
+      if (receipt.type !== "denied") this.concurrent(receipt.revision, receipt.state);
+      this.sendNext();
+      return this.close(call);
+    }
+    const head = shared.pending.shift()!;
+    if (receipt.type === "accepted") {
+      // The chain continues only if what was confirmed is exactly the state the later
+      // operations were computed on: the confirmed state plus this operation.
+      const proven = receipt.revision > shared.revision && sameJson(receipt.state, applyOperations(shared.confirmed, head.operations));
+      shared.advance(receipt.revision, receipt.state);
+      if (!proven) this.drop(shared.pending.splice(0), "STATE_CONFLICT", `${head.operationId} was accepted as revision ${receipt.revision} with a state that is not this surface's own next state`);
+    } else if (receipt.type === "conflict") {
+      shared.advance(receipt.revision, receipt.state);
+      this.drop([head, ...shared.pending.splice(0)], "STATE_CONFLICT", `the state changed to revision ${receipt.revision} before ${head.operationId}`);
+    } else {
+      this.drop([head, ...shared.pending.splice(0)], "STATE_DENIED", String(receipt.code).slice(0, 80));
+    }
+    this.sendNext();
+    this.rerenderFromState();
     return this.close(call);
   }
 
   applyResult(receipt: ResultReceipt): FrameResult {
     if (this.disposed) return this.rejected();
     const call = this.open();
+    if (this.foreign(receipt, "action")) return this.close(call);
     if (!this.pendingRequests.delete(receipt.requestId)) {
-      this.report("STALE_RECEIPT", "action", `request ${receipt.requestId} is not waiting`);
-    } else if (receipt.state && typeof receipt.state === "object" && !Array.isArray(receipt.state) && Number.isSafeInteger(receipt.committedStateRevision) && receipt.committedStateRevision! > this.shared.revision) {
-      this.shared.revision = receipt.committedStateRevision!;
-      this.shared.confirmed = receipt.state;
-      this.rerenderFromState();
+      this.report("STALE_RECEIPT", "action", `request ${String(receipt.requestId).slice(0, 80)} is not waiting`);
+    } else if (receipt.state && typeof receipt.state === "object" && !Array.isArray(receipt.state) && Number.isSafeInteger(receipt.committedStateRevision)) {
+      // The state an action committed is a confirmed state from elsewhere, like a snapshot.
+      this.concurrent(receipt.committedStateRevision!, receipt.state);
     }
     return this.close(call);
   }
@@ -1042,6 +1131,7 @@ export class SurfaceImpl implements Surface {
     this.disposed = true;
     this.statusValue = "disposed";
     this.shared.pending.length = 0;
+    this.shared.out = null;
     this.pendingRequests.clear();
     this.bindings = null;
     this.block.dispose();

@@ -2,7 +2,7 @@
  "format": "genui.session-vectors/1",
  "protocol": "genui.tree/1",
  "handDerived": true,
- "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), pending (operations not answered). What a step does not state is not compared.",
+ "description": "HAND-DERIVED scenarios for the session rulings (SPEC section 15). Every expectation was written from the ruling's text before it was run against an implementation; none was produced by one. A scenario is one surface (id s1, the test catalog of test-fixtures/prototypeCatalog.ts, profile portable/1, a clock that starts at 0 and moves only by a step's `advance`) and a list of steps: setSource / feed (the source in chunks of `chunk` characters; the expectation is on the last chunk) / finish / click and dispatch (the node whose text or label is `label`, its event `name`, with `args`; `stale` overrides fields of the event) / tick / visibility / state (applyState; \"$op:n\" is the operationId of the n-th proposeState effect the surface emitted) / result / remount (dispose and create the surface again). `expect`: status, inert, changed, codes (all diagnostic codes of the call, as a multiset), codesInclude / codesExclude, messagesInclude (substrings of diagnostic messages), text (all text of the tree the surface holds), emptyTree, effects (in order, each a subset of the real effect), epoch (runtimeEpoch of the held frame), pending (operations not answered), droppedCount (operations the call handed back as dropped), allIdsDistinct (the number of operation and request ids emitted so far, which must all differ). What a step does not state is not compared.",
  "scenarios": [
   {
    "name": "a module body and an effect cannot write shared state or act; local state they may change",
@@ -219,6 +219,636 @@
       "effects": [],
       "pending": 0,
       "text": "save v 0 ReferenceError"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an accepted receipt for the surface's own predecessor keeps the later operation and sends it on the new revision",
+   "ruling": "6 (pending overlay)",
+   "description": "Two clicks: the first operation goes out on revision 1; the second is shown and waits (at most one write is out per surface). The accepted receipt confirms exactly the state the second was computed on (the confirmed state plus the first operation, n = 1): the base advances to revision 2, the first leaves, the second stays on screen (t x) and is sent now, on revision 2. Its own receipt empties the list.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "effects": [],
+      "text": "n 0 t list incname"
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 1,
+        "operations": [
+         {
+          "op": "set",
+          "key": "n",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "n 1 t list incname"
+     }
+    },
+    {
+     "do": "click",
+     "label": "name",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "pending": 2,
+      "text": "n 1 t x incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 2,
+      "state": {
+       "n": 1,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "title",
+          "value": "x"
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "n 1 t x incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:1",
+      "revision": 3,
+      "state": {
+       "title": "x",
+       "n": 1
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "pending": 0,
+      "text": "n 1 t x incname"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a concurrent snapshot is shown as it is: the old next values are not put on top, and a late accepted receipt neither moves the state back nor brings them back",
+   "ruling": "6 (pending overlay)",
+   "description": "One operation is out (n = 1) and one waits (t x) when a newer snapshot from elsewhere arrives (revision 5: n 10, t theirs). Ruling 6: operations computed on the old data lose their overlay, STATE_CONFLICT, nothing is recomputed or sent again: the tree shows the snapshot exactly, and the dropped operations are handed back. The request that is out cannot be assumed cancelled: a click made now is shown (n 11) but NOT sent while that request is unanswered. Its late accepted receipt carries revision 4, older than 5: the state does not go back, the old overlay does not return, and it is not an unknown receipt (no STALE_RECEIPT); only now the waiting click is sent, on the confirmed revision 5. The same snapshot again changes nothing; an older one is STALE_RECEIPT.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "pending": 1,
+      "text": "n 1 t list incname"
+     }
+    },
+    {
+     "do": "click",
+     "label": "name",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "n 1 t x incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 5,
+      "state": {
+       "n": 10,
+       "title": "theirs"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "n 10 t theirs incname",
+      "droppedCount": 2
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "pending": 1,
+      "text": "n 11 t theirs incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 4,
+      "state": {
+       "n": 1,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 5,
+        "operations": [
+         {
+          "op": "set",
+          "key": "n",
+          "value": 11
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "n 11 t theirs incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 5,
+      "state": {
+       "n": 10,
+       "title": "theirs"
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "changed": false,
+      "pending": 1,
+      "text": "n 11 t theirs incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 3,
+      "state": {
+       "n": 0,
+       "title": "old"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STALE_RECEIPT"
+      ],
+      "effects": [],
+      "changed": false,
+      "text": "n 11 t theirs incname"
+     }
+    }
+   ]
+  },
+  {
+   "name": "an accepted receipt that is not provably the surface's own next state invalidates the operation behind it",
+   "ruling": "6 (pending overlay)",
+   "description": "The receipt accepts the first operation but its state also holds a change from someone else (title merged): it is not exactly the state the waiting operation was computed on, so the chain cannot be proven. The confirmed state is taken; the waiting operation loses its overlay with STATE_CONFLICT and is not sent.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc"
+    },
+    {
+     "do": "click",
+     "label": "name",
+     "expect": {
+      "pending": 2,
+      "text": "n 1 t x incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 3,
+      "state": {
+       "n": 1,
+       "title": "merged"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "n 1 t merged incname",
+      "droppedCount": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "a conflict and a denial clear the operation and the ones that depend on it",
+   "ruling": "6 (pending overlay)",
+   "description": "Conflict: the server's state (revision 2, n 4) is shown, both operations are gone, nothing is sent. The next click is computed on the confirmed state (n 5, revision 2) and a second waits behind it; a denial drops both and keeps the confirmed state.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc"
+    },
+    {
+     "do": "click",
+     "label": "name"
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "conflict",
+      "operationId": "$op:0",
+      "revision": 2,
+      "state": {
+       "n": 4,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "n 4 t list incname",
+      "droppedCount": 2
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "n",
+          "value": 5
+         }
+        ]
+       }
+      ],
+      "text": "n 5 t list incname"
+     }
+    },
+    {
+     "do": "click",
+     "label": "name",
+     "expect": {
+      "effects": [],
+      "pending": 2
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "denied",
+      "operationId": "$op:1",
+      "code": "forbidden"
+     },
+     "expect": {
+      "codes": [
+       "STATE_DENIED"
+      ],
+      "effects": [],
+      "pending": 0,
+      "text": "n 4 t list incname",
+      "droppedCount": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "initState proposes the defaults once; the state that already exists on the server is taken",
+   "ruling": "5 (initState and ids)",
+   "description": "No saved state is known (revision 0): after the successful finish the surface proposes the program's defaults with expectedRevision 0 and a schema version. The host answers with a snapshot of what exists there (revision 7): that is shown; not having had a snapshot did not mean the server had none. Nothing is proposed again.",
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "codes": [],
+      "effects": [
+       {
+        "type": "initState",
+        "expectedRevision": 0,
+        "defaults": {
+         "n": 0,
+         "title": "list"
+        },
+        "schemaVersion": 1,
+        "surfaceId": "s1"
+       }
+      ],
+      "text": "n 0 t list incname"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "snapshot",
+      "revision": 7,
+      "state": {
+       "n": 3,
+       "title": "server"
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "n 3 t server incname"
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 7,
+        "operations": [
+         {
+          "op": "set",
+          "key": "n",
+          "value": 4
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "operation and request ids do not repeat after the surface is made again",
+   "ruling": "5 (initState and ids)",
+   "description": "The same clicks before and after a remount (dispose, create with the same surface id, same source). Ruling 5: a default id holds an unrepeatable session instance id and a monotonic sequence, not only surfaceId/n, so the two operations and the two requests have four different ids.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button><Button onClick={() => raft.reply(\"hi\")}>say</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState"
+       }
+      ]
+     }
+    },
+    {
+     "do": "click",
+     "label": "say",
+     "expect": {
+      "effects": [
+       {
+        "type": "emitAction",
+        "action": "reply",
+        "expectedStateRevision": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "remount"
+    },
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button><Button onClick={() => raft.reply(\"hi\")}>say</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState"
+       }
+      ]
+     }
+    },
+    {
+     "do": "click",
+     "label": "say",
+     "expect": {
+      "effects": [
+       {
+        "type": "emitAction"
+       }
+      ],
+      "allIdsDistinct": 4
+     }
+    }
+   ]
+  },
+  {
+   "name": "a receipt for another surface or generation is refused",
+   "ruling": "5 (initState and ids)",
+   "description": "Ids are checked inside scope + surfaceId + surfaceGeneration and are not an authorisation: the right operation id under another surface id, or another generation, changes nothing (STALE_RECEIPT) and the operation is still out.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "n": 0,
+      "title": "list"
+     }
+    },
+    "surfaceGeneration": 2
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [n, setN] = useSharedState(\"n\", 0);\n  const [title, setTitle] = useSharedState(\"title\", \"list\");\n  return <Stack><Text>n {n} t {title} </Text><Button onClick={() => setN(n + 1)}>inc</Button><Button onClick={() => setTitle(\"x\")}>name</Button></Stack>;\n}\n"
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceGeneration": 2
+       }
+      ],
+      "pending": 1
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "surfaceId": "other",
+      "operationId": "$op:0",
+      "revision": 2,
+      "state": {
+       "n": 1,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STALE_RECEIPT"
+      ],
+      "pending": 1
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "surfaceId": "s1",
+      "surfaceGeneration": 1,
+      "operationId": "$op:0",
+      "revision": 2,
+      "state": {
+       "n": 1,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [
+       "STALE_RECEIPT"
+      ],
+      "pending": 1
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "surfaceId": "s1",
+      "surfaceGeneration": 2,
+      "operationId": "$op:0",
+      "revision": 2,
+      "state": {
+       "n": 1,
+       "title": "list"
+      }
+     },
+     "expect": {
+      "codes": [],
+      "pending": 0
      }
     }
    ]

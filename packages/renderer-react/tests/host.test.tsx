@@ -202,7 +202,7 @@ describe("shared state and actions through the host adapters", () => {
           if (effect.type === "initState") {
             if (revision === 0) {
               revision = 1;
-              state = effect.state;
+              state = effect.defaults;
             }
             return reply({ type: "snapshot", revision, state: state as never });
           }

@@ -263,7 +263,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       else {
         const local = localState.current;
         if (effect.type === "initState") {
-          if (local.revision === 0) localState.current = { revision: 1, state: effect.state };
+          if (local.revision === 0) localState.current = { revision: 1, state: effect.defaults };
           reply({ type: "snapshot", ...localState.current });
         } else {
           localState.current = { revision: local.revision + 1, state: applyOperations(local.state, effect.operations) };

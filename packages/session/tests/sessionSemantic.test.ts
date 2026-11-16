@@ -30,6 +30,10 @@ interface Expect {
   epoch?: number;
   /** Operations not answered yet (sent or waiting to be sent). */
   pending?: number;
+  /** How many operations the call handed back as dropped (FrameResult.droppedOperations). */
+  droppedCount?: number;
+  /** All operation and request ids emitted so far in the scenario: this many, all different. */
+  allIdsDistinct?: number;
 }
 interface Step {
   do: "setSource" | "feed" | "finish" | "click" | "dispatch" | "tick" | "visibility" | "state" | "result" | "remount";
@@ -124,6 +128,12 @@ function run(scenario: Scenario): void {
     }
     if (expected.epoch !== undefined) expect(surface.current()!.envelope.runtimeEpoch, at).toBe(expected.epoch);
     if (expected.pending !== undefined) expect(surface.pendingOperations().length, at).toBe(expected.pending);
+    if (expected.droppedCount !== undefined) expect(result.droppedOperations?.length ?? 0, at).toBe(expected.droppedCount);
+    if (expected.allIdsDistinct !== undefined) {
+      const all = [...operationIds, ...requestIds];
+      expect(all.length, at).toBe(expected.allIdsDistinct);
+      expect(new Set(all).size, `${at}: ${all.join(" ")}`).toBe(all.length);
+    }
   });
   surface.dispose();
 }

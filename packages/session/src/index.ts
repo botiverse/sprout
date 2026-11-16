@@ -10,10 +10,10 @@ export { FRAME_FALLBACK_MS, coalescePerFrame, immediate } from "./scheduling";
 export type { SchedulingPolicy } from "./scheduling";
 export { collectBindings, staleEventReason } from "./eventValidity";
 export type { EventValidityInput, LiveBindings, SurfaceEvent } from "./eventValidity";
-export { SharedState, applyOperations, operationsOfWrite } from "./sharedOps";
+export { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 export type { PendingOperation, SharedObject } from "./sharedOps";
 export type {
-  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, HostScheduler, PrepareOptions, Prepared, ResultReceipt, SessionDiagnostic,
+  CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, HostScheduler, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
   SessionDiagnosticPhase, StateOperation, StateReceipt, Surface, SurfaceEnvelope, SurfaceFrame, SurfaceHost, SurfaceLimits, SurfaceOptions,
   SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";

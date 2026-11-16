@@ -60,8 +60,8 @@ export function createMemoryStateServer(latencyMs: () => number): MemoryStateSer
             if (effect.type === "initState") {
               // Create-if-absent: only the first one makes the record.
               if (record.revision === 0) {
-                records.set(effect.surfaceId, { revision: 1, state: effect.state });
-                log(effect.surfaceId, client, `init -> revision 1 ${JSON.stringify(effect.state)}`);
+                records.set(effect.surfaceId, { revision: 1, state: effect.defaults });
+                log(effect.surfaceId, client, `init -> revision 1 ${JSON.stringify(effect.defaults)}`);
                 broadcast(effect.surfaceId, client);
               }
               const now = read(effect.surfaceId);

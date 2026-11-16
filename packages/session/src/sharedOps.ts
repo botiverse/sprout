@@ -1,7 +1,26 @@
 /**
  * Shared state on the session side: the confirmed snapshot, the bounded list of
- * operations that were handed to the host and are not answered, and the mapping from
- * the guest's whole-object write to per-key operations.
+ * operations that are not confirmed (at most ONE of them is out with the host; the others
+ * are shown locally, in order, and wait), and the mapping from the guest's whole-object
+ * write to per-key operations.
+ *
+ * THE OVERLAY (SPEC section 15, item 6). What the surface shows is the confirmed state
+ * with the unconfirmed operations on top, and that overlay continues only along ONE
+ * confirmation chain:
+ *   - `accepted` for the operation that is out, with a state that is exactly the
+ *     confirmed state plus that operation and a later revision: the base advances, the
+ *     operation leaves, the later ones stay on top, and the next one is sent on the new
+ *     revision;
+ *   - a newer snapshot from anywhere else, or an `accepted` whose state is not that
+ *     (the chain cannot be proven): every operation computed on the old data loses its
+ *     overlay (STATE_CONFLICT; handed back as `droppedOperations` for the host to keep as
+ *     an unsaved draft). Nothing is recomputed, nothing is sent again;
+ *   - the request that is out cannot be assumed cancelled: its id stays as the one
+ *     outstanding request (`out`, `withdrawn`), nothing else is sent until it is
+ *     answered, and its late receipt only moves the confirmed state forward by revision.
+ *     It never brings an overlay back;
+ *   - an older or equal snapshot changes nothing; a newer snapshot proves nothing about
+ *     the request that is out.
  *
  * THE MAPPING. The guest runtime (unchanged from the prototype here) answers a
  * useSharedState setter by calling the host function __sharedWrite with the JSON text
@@ -28,8 +47,25 @@ export type SharedObject = Record<string, JsonValue>;
 
 export interface PendingOperation {
   operationId: string;
+  /** The confirmed revision it was sent on (for one that waits: the revision when it was made). */
   baseRevision: number;
   operations: StateOperation[];
+  /** It went out as a proposeState effect. At most one operation of a surface is out at a time. */
+  sent: boolean;
+}
+
+/** JSON values compared by content, whatever the order of an object's keys. */
+export function sameJson(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const other = b as JsonValue[];
+    return a.length === other.length && a.every((value, index) => sameJson(value, other[index]));
+  }
+  const keys = Object.keys(a);
+  const other = b as { [key: string]: JsonValue };
+  return keys.length === Object.keys(other).length && keys.every((key) => has(other, key) && sameJson(a[key], other[key]));
 }
 
 const has = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
@@ -63,14 +99,18 @@ export function applyOperations(state: SharedObject, operations: readonly StateO
 export class SharedState {
   revision: number;
   confirmed: SharedObject;
+  /** Unconfirmed operations, oldest first. Only the first can be `sent`. */
   readonly pending: PendingOperation[] = [];
+  /** The one request that is out with the host. `withdrawn`: its overlay was taken back
+   *  (a newer snapshot came first); it still has to be answered before another is sent. */
+  out: { operationId: string; withdrawn: boolean } | null = null;
 
   constructor(initial: { revision: number; state: SharedObject } | undefined, private readonly maxPending: number) {
     this.revision = initial?.revision ?? 0;
     this.confirmed = initial?.state ?? {};
   }
 
-  /** What the surface shows: the confirmed state with the unanswered operations on top. */
+  /** What the surface shows: the confirmed state with the unconfirmed operations on top. */
   view(): SharedObject {
     let view = this.confirmed;
     for (const pending of this.pending) view = applyOperations(view, pending.operations);
@@ -81,21 +121,27 @@ export class SharedState {
     return this.pending.length >= this.maxPending;
   }
 
-  /** The host accepted `operationId`: it leaves the list, the snapshot is the base. */
-  accept(operationId: string, revision: number, state: SharedObject): boolean {
-    const at = this.pending.findIndex((p) => p.operationId === operationId);
-    if (at < 0) return false;
-    this.pending.splice(at, 1);
+  /** The operation to send now, marked sent on the confirmed revision; null when one is out or none waits. */
+  next(): PendingOperation | null {
+    const head = this.pending[0];
+    if (this.out || !head) return null;
+    head.sent = true;
+    head.baseRevision = this.revision;
+    this.out = { operationId: head.operationId, withdrawn: false };
+    return head;
+  }
+
+  /** A confirmed state, taken only when it is newer. */
+  advance(revision: number, state: SharedObject): boolean {
+    if (revision <= this.revision) return false;
     this.revision = revision;
     this.confirmed = state;
     return true;
   }
 
-  /** Conflict or denial: the operation and every later one (they were computed on what
-   *  it left) are taken back. Returns the ids that were dropped. */
-  rollback(operationId: string): string[] | null {
-    const at = this.pending.findIndex((p) => p.operationId === operationId);
-    if (at < 0) return null;
-    return this.pending.splice(at).map((p) => p.operationId);
+  /** Every unconfirmed operation loses its overlay. The one that is out stays outstanding. */
+  withdrawAll(): PendingOperation[] {
+    if (this.out) this.out.withdrawn = true;
+    return this.pending.splice(0);
   }
 }

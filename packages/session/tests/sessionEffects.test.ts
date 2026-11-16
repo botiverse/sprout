@@ -104,7 +104,7 @@ describe("effects of a finished surface", () => {
 
   it("offers the defaults once for a state that does not exist (create-if-absent)", () => {
     const { surface, first } = ready();
-    expect(first.effects).toEqual([{ type: "initState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, expectedRevision: 0, state: { done: [], title: "list" } }]);
+    expect(first.effects).toEqual([{ type: "initState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, expectedRevision: 0, defaults: { done: [], title: "list" }, schemaVersion: 1 }]);
     surface.dispose();
     const known = ready({ initialState: { revision: 3, state: { done: ["b"], title: "saved" } } });
     expect(known.first.effects).toEqual([]);
@@ -116,35 +116,45 @@ describe("effects of a finished surface", () => {
   it("a setter is one set operation on its key, with the confirmed revision as base; the tree shows it at once", () => {
     const { surface } = ready({ initialState: { revision: 3, state: { done: [], title: "list" } } });
     const result = click(surface, "a");
+    const operationId = (result.effects[0] as Extract<Effect, { type: "proposeState" }>).operationId;
+    // Ruling 5: the default id is <session instance id>.<n>, not <surfaceId>/<n>.
+    expect(operationId.startsWith(`${prepared.sessionInstanceId}.`)).toBe(true);
+    expect(prepared.sessionInstanceId).toMatch(/^[0-9a-f]{32}$/);
     expect(result.effects).toEqual([
-      { type: "proposeState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, operationId: "s1/1", baseRevision: 3, operations: [{ op: "set", key: "done", value: ["a"] }] },
+      { type: "proposeState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, operationId, baseRevision: 3, operations: [{ op: "set", key: "done", value: ["a"] }] },
     ]);
     expect(label(surface)).toBe("list:a");
     // Not confirmed yet: the frame still stands on revision 3.
     expect(result.frame!.envelope.stateRevision).toBe(3);
     expect(surface.pendingOperations()).toHaveLength(1);
-    // Two setters in one handler: two operations in call order, one effect.
+    // Two setters in one handler: two operations in call order, ONE pending entry. It is
+    // not sent yet (ruling 6: one write is out per surface): it goes out when the first is confirmed.
     const two = click(surface, "two");
-    expect(two.effects).toHaveLength(1);
-    expect((two.effects[0] as Extract<Effect, { type: "proposeState" }>).operations).toEqual([{ op: "set", key: "done", value: [] }, { op: "set", key: "title", value: "both" }]);
+    expect(two.effects).toEqual([]);
+    expect(surface.pendingOperations().map((p) => [p.sent, p.operations.map((o) => o.key)])).toEqual([[true, ["done"]], [false, ["done", "title"]]]);
+    const next = surface.applyState({ type: "accepted", operationId, revision: 4, state: { done: ["a"], title: "list" } });
+    expect(next.effects).toMatchObject([{ type: "proposeState", baseRevision: 4, operations: [{ op: "set", key: "done", value: [] }, { op: "set", key: "title", value: "both" }] }]);
     // A setter that stores the value that is there sends nothing.
     expect(click(surface, "same").effects).toEqual([]);
+    expect(surface.pendingOperations()).toHaveLength(1);
     surface.dispose();
   });
 
-  it("applyState accepted: the confirmed state is drawn synchronously, later operations stay on top", () => {
+  // The rules of the overlay (ruling 6) are in vectors/session-semantic.json, hand-derived;
+  // these two check details of this implementation's results.
+  it("applyState accepted: the confirmed state is drawn synchronously, the next operation goes out with it", () => {
     const { surface } = ready({ initialState: { revision: 3, state: { done: [], title: "list" } } });
     const first = click(surface, "a").effects[0] as Extract<Effect, { type: "proposeState" }>;
-    const second = click(surface, "b").effects[0] as Extract<Effect, { type: "proposeState" }>;
+    expect(click(surface, "b").effects).toEqual([]);
     expect(label(surface)).toBe("list:a,b");
-    // The server accepted the first, and someone else had renamed the list meanwhile.
-    const accepted = surface.applyState({ type: "accepted", operationId: first.operationId, revision: 4, state: { done: ["a"], title: "renamed" } });
-    expect(accepted.changed).toBe(true);
-    expect(accepted.frame!.envelope.stateRevision).toBe(4);
-    expect(label(surface)).toBe("renamed:a,b");
+    const accepted = surface.applyState({ type: "accepted", operationId: first.operationId, revision: 4, state: { done: ["a"], title: "list" } });
+    // The tree does not change (a,b was shown already); the revision the frame stands on does.
+    expect(accepted.changed).toBe(false);
+    expect(surface.current()!.envelope.stateRevision).toBe(4);
+    const second = accepted.effects[0] as Extract<Effect, { type: "proposeState" }>;
+    expect(second).toMatchObject({ baseRevision: 4, operations: [{ op: "set", key: "done", value: ["a", "b"] }] });
     expect(surface.pendingOperations().map((p) => p.operationId)).toEqual([second.operationId]);
-    const done = surface.applyState({ type: "accepted", operationId: second.operationId, revision: 5, state: { done: ["a", "b"], title: "renamed" } });
-    // Nothing on screen changes; the revision the frame stands on does.
+    const done = surface.applyState({ type: "accepted", operationId: second.operationId, revision: 5, state: { done: ["a", "b"], title: "list" } });
     expect(done.changed).toBe(false);
     expect(surface.current()!.envelope.stateRevision).toBe(5);
     expect(surface.pendingOperations()).toEqual([]);
@@ -153,19 +163,24 @@ describe("effects of a finished surface", () => {
     surface.dispose();
   });
 
-  it("applyState conflict: the server's state is shown, the operation and the later ones are taken back", () => {
+  it("applyState conflict: the server's state is shown, the operation and the later ones are handed back", () => {
     const { surface } = ready({ initialState: { revision: 3, state: { done: [], title: "list" } } });
     const first = click(surface, "a").effects[0] as Extract<Effect, { type: "proposeState" }>;
-    const second = click(surface, "b").effects[0] as Extract<Effect, { type: "proposeState" }>;
+    click(surface, "b");
+    const waiting = surface.pendingOperations()[1]!;
     const conflict = surface.applyState({ type: "conflict", operationId: first.operationId, revision: 9, state: { done: ["z"], title: "theirs" } });
     expect(codes(conflict)).toEqual(["STATE_CONFLICT"]);
-    expect(conflict.diagnostics[0]!.message).toContain(second.operationId);
+    expect(conflict.diagnostics[0]!.message).toContain(waiting.operationId);
+    expect(conflict.droppedOperations).toEqual([
+      { operationId: first.operationId, operations: [{ op: "set", key: "done", value: ["a"] }] },
+      { operationId: waiting.operationId, operations: [{ op: "set", key: "done", value: ["a", "b"] }] },
+    ]);
     expect(conflict.effects).toEqual([]);
     expect(label(surface)).toBe("theirs:z");
     expect(conflict.frame!.envelope.stateRevision).toBe(9);
     expect(surface.pendingOperations()).toEqual([]);
-    // The receipt of the operation that was taken back is stale now.
-    expect(codes(surface.applyState({ type: "accepted", operationId: second.operationId, revision: 10, state: {} }))).toEqual(["STALE_RECEIPT"]);
+    // A receipt for the operation that never went out is unknown.
+    expect(codes(surface.applyState({ type: "accepted", operationId: waiting.operationId, revision: 10, state: {} }))).toEqual(["STALE_RECEIPT"]);
     expect(label(surface)).toBe("theirs:z");
     surface.dispose();
   });
@@ -201,12 +216,33 @@ describe("effects of a finished surface", () => {
   it("raft.reply is an action with a request id and the confirmed state revision; applyResult closes it", () => {
     const { surface } = ready({ initialState: { revision: 3, state: { done: [], title: "list" } } });
     const reply = click(surface, "reply");
-    expect(reply.effects).toEqual([{ type: "emitAction", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, action: "reply", requestId: "s1/1", expectedStateRevision: 3, payload: { text: "hello" } }]);
-    const result = surface.applyResult({ requestId: "s1/1", status: "delivered", committedStateRevision: 4, state: { done: ["a"], title: "list" } });
+    const requestId = (reply.effects[0] as Extract<Effect, { type: "emitAction" }>).requestId;
+    expect(reply.effects).toEqual([{ type: "emitAction", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, action: "reply", requestId, expectedStateRevision: 3, payload: { text: "hello" } }]);
+    const result = surface.applyResult({ requestId, status: "delivered", committedStateRevision: 4, state: { done: ["a"], title: "list" } });
     expect(result.changed).toBe(true);
     expect(label(surface)).toBe("list:a");
-    expect(codes(surface.applyResult({ requestId: "s1/1", status: "delivered" }))).toEqual(["STALE_RECEIPT"]);
+    expect(codes(surface.applyResult({ requestId, status: "delivered" }))).toEqual(["STALE_RECEIPT"]);
     surface.dispose();
+  });
+
+  it("ids: the host's generator is used; an id that repeats, or none at all, makes the write and the action unavailable", () => {
+    // Ruling 5: never a silent fallback to an id that could collide.
+    const fixed = surfaceOf(prepared, { host: { now: () => 0, newId: () => "same" }, initialState: { revision: 1, state: { done: [], title: "list" } } });
+    fixed.setSource({ revision: 1, source: TODO, finished: true });
+    expect(click(fixed, "a").effects).toMatchObject([{ type: "proposeState", operationId: "same" }]);
+    const again = click(fixed, "reply");
+    expect(again.effects).toEqual([]);
+    expect(codes(again)).toEqual(["UNSUPPORTED_CAPABILITY"]);
+    fixed.dispose();
+    const none = surfaceOf(prepared, { host: { now: () => 0, newId: () => "" }, initialState: { revision: 1, state: { done: [], title: "list" } } });
+    none.setSource({ revision: 1, source: TODO, finished: true });
+    const write = click(none, "a");
+    expect(write.effects).toEqual([]);
+    expect(codes(write)).toEqual(["UNSUPPORTED_CAPABILITY"]);
+    // The write is taken back in the same call: nothing pretends to be saved.
+    expect(label(none)).toBe("list:");
+    expect(none.pendingOperations()).toEqual([]);
+    none.dispose();
   });
 
   it("raft.openLink: an http(s) URL is a navigate effect, anything else is blocked", () => {

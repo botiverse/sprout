@@ -33,7 +33,7 @@ function remoteState() {
       if (effect.type === "initState") {
         if (revision === 0) {
           revision = 1;
-          state = effect.state as Record<string, string>;
+          state = effect.defaults as Record<string, string>;
         }
         reply({ type: "snapshot", revision, state });
         return;

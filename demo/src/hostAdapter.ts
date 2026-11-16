@@ -19,7 +19,8 @@
  *     commits both or neither);
  *   - `subscribeStatePush`: the connection's snapshots of this surface;
  *   - the rules of THIS page's transport. An ANSWER TO A REQUEST is only: the engine's
- *     outcome that names that request's id, or the server's refusal of that request's body
+ *     outcome, checked to be one of that route's for that request's id and this surface
+ *     (`proposeOutcomeOf` / `actionOutcomeOf`), or the server's refusal of that request's body
  *     (`refusesBody` below). Everything else says nothing about the request and is thrown,
  *     which the bridge turns into an uncertain request that keeps its id: no answer, a 5xx
  *     (also 503 RESULT_UNCONFIRMED and NOT_READY of a halted server), a 401/403 (the server
@@ -37,9 +38,8 @@
  */
 import type { SproutCallKind, SproutHostAdapters, SproutResultInfo } from "@genui/renderer-react";
 import type { FrameResult } from "@genui/session";
-import { attachDomActivation, createSurfaceHostBridge } from "@sprout-ui/state-action";
+import { attachDomActivation, createSurfaceHostBridge, isActionDenialCode, isStateDenialCode } from "@sprout-ui/state-action";
 import type { BridgeFrameResultLike, BridgeInteractionOutcomeEvent, BridgeResultReceipt, EmitActionOutcome, ProposeStateOutcome, SurfaceHostBridge, SurfaceHostTransport, SurfaceIdentity } from "@sprout-ui/state-action";
-import type { ActionResponse, ProposeResponse } from "../../demo-server/src/wire";
 import { sameIdentity } from "../../demo-server/src/wire";
 import { ServerError } from "./serverClient";
 import type { ServerConnection } from "./serverClient";
@@ -109,11 +109,63 @@ const refusesBody = (error: unknown): error is ServerError =>
 
 /** ServerError.code of an answer that carries no outcome of the request it was given for. */
 const NO_OUTCOME = "NO_OUTCOME";
-/** The outcome of an answer, when it is an outcome of THAT request (its id); otherwise the answer says nothing about it. */
-function outcomeOf<T>(answer: { outcome?: unknown } | null | undefined, field: "operationId" | "requestId", id: string): T {
-  const outcome = answer?.outcome as Record<string, unknown> | null | undefined;
-  if (typeof outcome !== "object" || outcome === null || typeof outcome.kind !== "string" || outcome[field] !== id) throw new ServerError(0, NO_OUTCOME, "the server's answer is not an outcome of this request");
-  return outcome as T;
+const notAnOutcome = (why: string) => new ServerError(0, NO_OUTCOME, `the server's answer is not an outcome of this request (${why})`);
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isRevision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+/** A surface identity on the wire, and the pane's own. */
+const isOwn = (value: unknown, identity: SurfaceIdentity): boolean =>
+  isObject(value) && typeof value.scopeId === "string" && typeof value.surfaceId === "string" && typeof value.surfaceGeneration === "number" && typeof value.stateSchemaVersion === "number" && sameIdentity(value as unknown as SurfaceIdentity, identity);
+
+/**
+ * THE BOUNDARY of an answer. What the routes return is the library's `ProposeStateOutcome`
+ * / `EmitActionOutcome` (types.ts), and a body is one of them only when it is checked to
+ * be: a kind that route returns, every field that kind requires, with a legal value, for
+ * THIS request (its id) and THIS surface (the pane's identity). The denial codes are the
+ * library's lists (`isStateDenialCode`, `isActionDenialCode`), not a copy. Anything else
+ * (an unknown kind, a missing field, a code that is not one, another surface, another id)
+ * is not an answer: thrown, so the request stays unconfirmed under its id. It must never
+ * reach the coordinator, which takes every outcome that is not accepted / conflict (or a
+ * receipt) as a denial and lets go of the request and of what waits behind it.
+ * A `denied` may come without an identity (demo-server's own denials of an action do,
+ * app.ts `deny`); when it has one it must be the pane's.
+ */
+function proposeOutcomeOf(answer: unknown, identity: SurfaceIdentity, operationId: string): ProposeStateOutcome {
+  const outcome = isObject(answer) ? answer.outcome : undefined;
+  if (!isObject(outcome)) throw notAnOutcome("no outcome");
+  if (outcome.operationId !== operationId) throw notAnOutcome("another operation's");
+  if (outcome.kind === "accepted" || outcome.kind === "conflict") {
+    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
+    if (!isRevision(outcome.revision) || !isObject(outcome.state)) throw notAnOutcome(`a malformed "${outcome.kind}"`);
+    if (outcome.kind === "accepted" && outcome.committedRevision !== undefined && !isRevision(outcome.committedRevision)) throw notAnOutcome('a malformed "accepted"');
+    return outcome as unknown as ProposeStateOutcome;
+  }
+  if (outcome.kind === "denied") {
+    if (outcome.identity !== undefined && !isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
+    if (!isStateDenialCode(outcome.code) || typeof outcome.message !== "string") throw notAnOutcome('a malformed "denied"');
+    return outcome as unknown as ProposeStateOutcome;
+  }
+  throw notAnOutcome("an unknown kind");
+}
+function actionOutcomeOf(answer: unknown, identity: SurfaceIdentity, requestId: string): EmitActionOutcome {
+  const outcome = isObject(answer) ? answer.outcome : undefined;
+  if (!isObject(outcome)) throw notAnOutcome("no outcome");
+  if (outcome.requestId !== requestId) throw notAnOutcome("another request's");
+  if (outcome.kind === "receipt") {
+    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
+    if (typeof outcome.actionId !== "string" || outcome.actionId === "" || !isRevision(outcome.committedStateRevision) || !isObject(outcome.state) || (outcome.status !== "queued" && outcome.status !== "duplicate") || (outcome.stateRevision !== undefined && !isRevision(outcome.stateRevision))) throw notAnOutcome('a malformed "receipt"');
+    return outcome as unknown as EmitActionOutcome;
+  }
+  if (outcome.kind === "conflict") {
+    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
+    if (!isRevision(outcome.currentStateRevision) || !isObject(outcome.state)) throw notAnOutcome('a malformed "conflict"');
+    return outcome as unknown as EmitActionOutcome;
+  }
+  if (outcome.kind === "denied") {
+    if (outcome.identity !== undefined && !isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
+    if (!isActionDenialCode(outcome.code) || typeof outcome.message !== "string") throw notAnOutcome('a malformed "denied"');
+    return outcome as unknown as EmitActionOutcome;
+  }
+  throw notAnOutcome("an unknown kind");
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -170,13 +222,13 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     sendStateProposal: (input) =>
       asked<ProposeStateOutcome>(
         // 507: the server's record quota, with a denied outcome in the body.
-        async () => outcomeOf<ProposeStateOutcome>(await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), "operationId", input.operationId),
+        async () => proposeOutcomeOf(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), identity, input.operationId),
         (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
       ),
     sendAction: (input, gesture) =>
       asked<EmitActionOutcome>(
         // 429: over the quota, with a denied outcome in the body.
-        async () => outcomeOf<EmitActionOutcome>(await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), "requestId", input.requestId),
+        async () => actionOutcomeOf(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), identity, input.requestId),
         (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
       ),
     // demo-server commits an action's saveOperations with the action, or neither.

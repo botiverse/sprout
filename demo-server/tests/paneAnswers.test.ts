@@ -34,7 +34,7 @@ interface Sent {
 let sent: Sent[] = [];
 /** What happens to the next requests of a path: answered by this file, changed on the way, or (default) the server's. */
 const net: {
-  answer: Partial<Record<Path, () => Response>>;
+  answer: Partial<Record<Path, (input: Record<string, unknown>) => Response>>;
   change: Partial<Record<Path, (body: { input: Record<string, unknown> }) => void>>;
   /** The server gets the request and answers; the answer does not reach the page. */
   lose: Partial<Record<Path, boolean>>;
@@ -51,7 +51,7 @@ beforeEach(() => {
     const body = JSON.parse(String(init?.body)) as { input: Record<string, unknown> };
     sent.push({ path, id: String(body.input.operationId ?? body.input.requestId) });
     const answer = net.answer[path];
-    if (answer) return answer();
+    if (answer) return answer(body.input);
     net.change[path]?.(body);
     const response = await realFetch(input as string, { ...init, body: JSON.stringify(body) });
     if (net.lose[path]) throw new TypeError("the answer was lost (test)");
@@ -175,6 +175,58 @@ describe("what is an answer to a request", () => {
       // The same two ids, each twice: never another one.
       expect(sent.map((s) => s.id)).toEqual([id, id, "r-outer-00000001", "r-outer-00000001"]);
       expect(a.outcomes.some((o) => o.includes("denied"))).toBe(false);
+    });
+  }
+
+  // A 200 whose body LOOKS like an outcome of this request (its id) and is not one of the route's.
+  const other = { ...ident("editor-block", "demo-message-1"), surfaceGeneration: 7 };
+  const id = (input: Record<string, unknown>) => ({ operationId: input.operationId, requestId: input.requestId });
+  const shapes: [string, (input: Record<string, unknown>) => Response][] = [
+    ["the request's id with an UNKNOWN kind", (input) => json(200, { outcome: { kind: "unknown", identity: input.identity, ...id(input) } })],
+    ["a `denied` without a code", (input) => json(200, { outcome: { kind: "denied", identity: input.identity, message: "no", ...id(input) } })],
+    ["a `denied` with a code that is not one", (input) => json(200, { outcome: { kind: "denied", identity: input.identity, code: "NOT_A_CODE", message: "no", ...id(input) } })],
+    ["a `denied` without a message", (input) => json(200, { outcome: { kind: "denied", identity: input.identity, code: "FORBIDDEN", ...id(input) } })],
+    ["a `denied` of ANOTHER surface", (input) => json(200, { outcome: { kind: "denied", identity: other, code: "FORBIDDEN", message: "no", ...id(input) } })],
+    ["an acceptance of ANOTHER surface", (input) => json(200, { outcome: { kind: input.requestId ? "receipt" : "accepted", identity: other, revision: 1, state: {}, actionId: "act-1", committedStateRevision: 1, status: "queued", ...id(input) } })],
+    ["an acceptance without an identity", (input) => json(200, { outcome: { kind: input.requestId ? "receipt" : "accepted", revision: 1, state: {}, actionId: "act-1", committedStateRevision: 1, status: "queued", ...id(input) } })],
+    ["an acceptance without its state", (input) => json(200, { outcome: { kind: input.requestId ? "receipt" : "accepted", identity: input.identity, revision: 1, actionId: "act-1", committedStateRevision: 1, status: "queued", ...id(input) } })],
+    ["an acceptance with an illegal revision / status", (input) => json(200, { outcome: { kind: input.requestId ? "receipt" : "accepted", identity: input.identity, revision: "1", state: {}, actionId: "act-1", committedStateRevision: 1, status: "done", ...id(input) } })],
+    ["a conflict without its revision", (input) => json(200, { outcome: { kind: "conflict", identity: input.identity, state: {}, ...id(input) } })],
+  ];
+  for (const [name, answer] of shapes) {
+    it(`a 200 with ${name} is NOT an answer, on the state route and on the action route: the request stays unconfirmed (nothing is let go), and a later valid answer settles it`, async () => {
+      const a = await setup();
+      net.answer["/api/state/propose"] = answer;
+      const write = a.write([["x", 1]]);
+      await until(() => a.receipts.length === 1, "the write's first receipt");
+      expect(a.receipts[0]).toMatchObject({ type: "uncertain", operationId: write });
+      expect(a.outcomes).toEqual(["write:uncertain:STATE_UNCERTAIN"]);
+      // What waits behind it is not released by it.
+      const behind: StateReceipt[] = [];
+      a.surface.dispatch({ write: [["y", 2]], id: "a.behind", reply: (r) => behind.push(r) });
+      await sleep(120);
+      expect(behind).toEqual([]);
+      expect(sent.map((s) => s.id)).toEqual([write]);
+      expect(a.read().revision).toBe(0);
+      net.answer = {};
+      const again: StateReceipt[] = [];
+      a.surface.retry(write, (r) => again.push(r));
+      await until(() => again.length === 1 && behind.length === 1, "the answers");
+      expect(again[0]).toMatchObject({ type: "accepted", operationId: write, revision: 1, state: { x: 1 } });
+      expect(behind[0]).toMatchObject({ type: "accepted", operationId: "a.behind", revision: 2 });
+
+      net.answer["/api/action"] = answer;
+      a.act("r-shape-00000001");
+      await until(() => a.results.length === 1, "the action's first receipt");
+      expect(a.results[0]).toMatchObject({ requestId: "r-shape-00000001", uncertain: true });
+      expect(a.outcomes.filter((o) => o.startsWith("action:"))).toEqual(["action:uncertain:RESULT_UNCONFIRMED"]);
+      expect(a.actions()).toBe(0);
+      net.answer = {};
+      expect(a.host.retryAction("r-shape-00000001")).toBe(true);
+      await until(() => a.results.some((r) => r.uncertain !== true), "the action's receipt");
+      expect(a.actions()).toBe(1);
+      expect(sent.map((s) => s.id)).toEqual([write, write, "a.behind", "r-shape-00000001", "r-shape-00000001"]);
+      expect(a.outcomes.some((o) => o.includes("denied") || o.includes("not-sent") || o.includes("conflict"))).toBe(false);
     });
   }
 

@@ -392,7 +392,12 @@ export class SurfaceImpl implements Surface {
     const host = this.options.host;
     const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
     // The host's resource resolver, when it has one: without it every remote resource is blocked.
-    const options = host.resolveResource ? { ...base, resolveResource: (url: string, kind: ResourceKind) => host.resolveResource!(url, kind) } : base;
+    const options = {
+      ...base,
+      ...(host.resolveResource ? { resolveResource: (url: string, kind: ResourceKind) => host.resolveResource!(url, kind) } : {}),
+      ...(host.resourcePolicy ? { resourcePolicy: host.resourcePolicy } : {}),
+      ...(host.publicClasses ? { publicClasses: host.publicClasses } : {}),
+    };
     const catalog = this.options.catalog;
     // The frame crosses into the host here: inside the byte quota, then parsed, then validated.
     const validate = (json: string, refs?: TreeRefs): ValidatedFrame => {

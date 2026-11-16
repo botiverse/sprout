@@ -10,6 +10,8 @@
  *    `expression(` is dropped.
  * It is a brace matcher, not a CSS parser: text it cannot follow is dropped, not kept.
  */
+import { inlineImage } from "./resources";
+
 export interface ScopedCss {
   css: string;
   /** Keyframes names as the agent wrote them (they are prefixed in `css`). */
@@ -26,6 +28,11 @@ export function hasUnsafeCssValue(value: string): boolean {
   if (flat.includes("expression(") || flat.includes("javascript:") || flat.includes("@import")) return true;
   for (const match of flat.matchAll(/url\(\s*(['"]?)([^)]*)/g)) {
     if (!match[2]!.trimStart().startsWith("data:image/")) return true;
+  }
+  // An inline image is a bounded static PNG / JPEG / WebP, not anything behind the
+  // prefix (resources.ts). Read from the text as written: base64 has upper and lower case.
+  for (const match of value.matchAll(/url\(\s*['"]?\s*([^)'"]*)/gi)) {
+    if (/^data:/i.test(match[1]!.trim()) && inlineImage(match[1]!.trim()) === undefined) return true;
   }
   return false;
 }
@@ -91,7 +98,44 @@ function splitOutside(text: string, separator: string): string[] {
 
 const splitSelectors = (prelude: string) => splitOutside(prelude, ",");
 
-function scopeSelector(selector: string, scope: string): string {
+/**
+ * The guest's class names in a selector become the names its elements were given
+ * (`classOf`: the surface's namespace, or the host's published class): `.card.big` ->
+ * `.gu-c-card.gu-c-big`. Not inside `[...]` or a string: an attribute selector on
+ * `class` is left as written and so matches nothing of the guest's.
+ */
+function renameClasses(selector: string, classOf: (name: string) => string): string {
+  let out = "";
+  let quote = "";
+  let brackets = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!;
+    if (quote) {
+      if (ch === "\\") out += ch + (selector[++i] ?? "");
+      else {
+        if (ch === quote) quote = "";
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[") brackets++;
+    else if (ch === "]") brackets = Math.max(0, brackets - 1);
+    else if (ch === "." && brackets === 0) {
+      const name = /^-?[A-Za-z_][\w-]*/.exec(selector.slice(i + 1));
+      if (name) {
+        out += `.${classOf(name[0]).split(/\s+/).filter(Boolean).join(".")}`;
+        i += name[0].length;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function scopeSelector(selector: string, scope: string, classOf?: (name: string) => string): string {
+  if (classOf) selector = renameClasses(selector, classOf);
   const rooted = selector.replace(/^(?::root|html|body)\b/i, "").trim();
   if (rooted !== selector.trim()) return rooted ? `.${scope} ${rooted}` : `.${scope}`;
   return `.${scope} ${selector}`;
@@ -117,7 +161,7 @@ function keyframeNames(rules: Rule[], into: string[]): void {
   }
 }
 
-function scopeRules(rules: Rule[], scope: string, names: readonly string[], prefix: string): string {
+function scopeRules(rules: Rule[], scope: string, names: readonly string[], prefix: string, classOf?: (name: string) => string): string {
   const out: string[] = [];
   for (const rule of rules) {
     const keyframes = KEYFRAMES.exec(rule.prelude);
@@ -128,21 +172,23 @@ function scopeRules(rules: Rule[], scope: string, names: readonly string[], pref
       out.push(`@keyframes ${prefix}${keyframes[1]} { ${steps.join(" ")} }`);
     } else if (rule.prelude.startsWith("@")) {
       if (NESTING_AT_RULES.test(rule.prelude) && !hasUnsafeCssValue(rule.prelude)) {
-        out.push(`${rule.prelude} { ${scopeRules(topLevelRules(rule.body), scope, names, prefix)} }`);
+        out.push(`${rule.prelude} { ${scopeRules(topLevelRules(rule.body), scope, names, prefix, classOf)} }`);
       }
       // any other at-rule (@import, @font-face, @namespace, @page ...) is dropped
     } else if (rule.prelude && !/[{};@]/.test(rule.prelude)) {
-      const selectors = splitSelectors(rule.prelude).map((s) => scopeSelector(s, scope));
+      const selectors = splitSelectors(rule.prelude).map((s) => scopeSelector(s, scope, classOf));
       if (selectors.length) out.push(`${selectors.join(", ")} { ${declarations(rule.body, names, prefix)} }`);
     }
   }
   return out.join("\n");
 }
 
-export function scopeCss(text: string, scope: string, prefix: string): ScopedCss {
+/** `classOf`: what a guest class name is on the guest's elements (openMode.ts,
+ *  scopedClass). Absent: class selectors are left as written. */
+export function scopeCss(text: string, scope: string, prefix: string, classOf?: (name: string) => string): ScopedCss {
   const source = text.slice(0, MAX_STYLE_TEXT).replace(/\/\*[\s\S]*?\*\//g, "").replace(/<\/?style/gi, "");
   const rules = topLevelRules(source);
   const keyframes: string[] = [];
   keyframeNames(rules, keyframes);
-  return { css: scopeRules(rules, scope, keyframes, prefix), keyframes };
+  return { css: scopeRules(rules, scope, keyframes, prefix, classOf), keyframes };
 }

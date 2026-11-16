@@ -30,6 +30,7 @@ import type { Catalog, Diagnostic, JsonValue, Profile, ResourceKind } from "@gen
 import { coalescePerFrame } from "@genui/session";
 import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
+import type { ResourcePolicy } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutFrameProps } from "./SproutFrame";
 import { SurfaceContext } from "./context";
@@ -93,6 +94,14 @@ export interface SproutHostAdapters {
    * policy shows with the block's next frame.
    */
   resolveResource?(url: string, kind: ResourceKind, info: { surfaceId: string }): string | null | undefined;
+  /** What a URL the resolver returns may be (default: https without credentials, or a
+   *  bounded inline PNG / JPEG / WebP), and the trusted base for the guest's relative
+   *  paths. Read when the surface is made. See @genui/validator, ResourcePolicy. */
+  resourcePolicy?: ResourcePolicy;
+  /** web-open/1: guest class name -> host class the host PUBLISHES for guests. Every other
+   *  guest class is namespaced to the surface and cannot touch the host's CSS. Read when
+   *  the surface is made. */
+  publicClasses?: Readonly<Record<string, string>>;
 }
 
 export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "dispatch" | "tick" | "state" | "result" | "deferred";
@@ -368,6 +377,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
           now: () => environment.now(),
           log: (level, message) => latest.current.onLog?.(level, message),
           resolveResource: (url, kind) => latest.current.host?.resolveResource?.(url, kind, { surfaceId: latest.current.surfaceId }) ?? null,
+          ...(now.host?.resourcePolicy ? { resourcePolicy: now.host.resourcePolicy } : {}),
+          ...(now.host?.publicClasses ? { publicClasses: now.host.publicClasses } : {}),
           // A coalesced source update: its frame comes here, from a frame callback.
           onFrame: (result) => apply(result, "deferred", 0, created),
         },

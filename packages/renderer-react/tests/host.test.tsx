@@ -123,7 +123,11 @@ describe("the web-open profile inside the frame", () => {
     expect(css).toContain(`.${scope}`);
     expect(css).not.toMatch(/(^|\})\s*body\s*\{/);
     // A fixed-position cover is still inside the wall (contain: content makes the box its containing block).
-    const page = root.querySelector<HTMLElement>(".page")!;
+    // The guest's class "page" is in the surface's own namespace: the host's global
+    // `.page` rule (if it has one) does not select this element (ruling 15(11)).
+    expect(root.querySelector(".page")).toBe(null);
+    const page = root.querySelector<HTMLElement>('[class$="c-page"]')!;
+    expect(page.className).toMatch(/^[\w-]+c-page$/);
     expect(page.style.position).toBe("fixed");
     expect(page.style.backgroundImage).toBe("");
     const content = frame(m.container).querySelector<HTMLElement>("[data-sprout-content]")!;
@@ -180,7 +184,7 @@ describe("remote resources are denied unless the host's resolver returns a URL",
     <div>
       <img id="remote" src="https://tracker.example/pixel.png?u=reader" alt="A chart of sales" />
       <img id="own" src="https://app.example/static/logo.png" alt="Logo" />
-      <img id="inline" src="data:image/png;base64,AAAA" alt="dot" />
+      <img id="inline" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" alt="dot" />
       <video id="clip" poster="https://tracker.example/p.jpg" controls><source src="https://tracker.example/c.mp4" /></video>
       <div id="bg" style={{ backgroundImage: "url(https://tracker.example/bg.png)", color: "red" }}>text</div>
       <a id="link" href="https://tracker.example/page">a link is not a resource</a>
@@ -204,6 +208,40 @@ describe("remote resources are denied unless the host's resolver returns a URL",
     expect(root.textContent).toContain("text");
     // Two images, the poster, the source, the background.
     expect(seen.codes("source").filter((code) => code === "RESOURCE_BLOCKED")).toHaveLength(5);
+    m.unmount();
+  });
+
+  it("a resolver's answer is checked before it reaches the DOM; the host's policy and published classes are the surface's", () => {
+    const source = `export default function A() {
+  return <div className="card btn">
+    <img id="js" src="https://a.example/1.png" alt="one" />
+    <img id="dev" src="https://a.example/2.png" alt="two" />
+    <img id="rel" src="img/3.png" alt="three" />
+    <img id="up" src="../4.png" alt="four" />
+  </div>;
+}
+`;
+    const answers: Record<string, string> = { "https://a.example/1.png": "javascript:alert(1)", "https://a.example/2.png": "http://localhost:5173/2.png", "https://assets.example/v1/img/3.png": "https://assets.example/v1/img/3.png" };
+    const asked: string[] = [];
+    const host: SproutHostAdapters = { resolveResource: (url) => (asked.push(url), answers[url] ?? null) };
+    const plain = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={host} />);
+    // No policy: the script URL and the http URL are refused, a relative path is never asked about.
+    expect(plain.container.querySelectorAll("img").length).toBe(0);
+    expect(asked).toEqual(["https://a.example/1.png", "https://a.example/2.png"]);
+    expect(plain.container.querySelector(".card, .btn")).toBe(null);
+    plain.unmount();
+
+    asked.length = 0;
+    const policy: SproutHostAdapters = { ...host, resourcePolicy: { httpOrigins: ["http://localhost:5173"], resourceBase: "https://assets.example/v1/" }, publicClasses: { btn: "host-button" } };
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={policy} />);
+    expect([...m.container.querySelectorAll("img")].map((img) => img.getAttribute("src"))).toEqual(["http://localhost:5173/2.png", "https://assets.example/v1/img/3.png"]);
+    // "../4.png" would leave the base's directory: not asked about, not loaded.
+    expect(asked).toEqual(["https://a.example/1.png", "https://a.example/2.png", "https://assets.example/v1/img/3.png"]);
+    expect(m.container.innerHTML).not.toContain("javascript:");
+    const div = tree(m.container).querySelector("div")!;
+    expect(div.classList.contains("host-button")).toBe(true);
+    expect(div.classList.contains("card")).toBe(false);
+    expect([...div.classList].some((name) => name.endsWith("c-card"))).toBe(true);
     m.unmount();
   });
 

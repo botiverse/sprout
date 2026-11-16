@@ -15,7 +15,8 @@ import {
   MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
 } from "@genui/protocol";
 import type { Catalog, ComponentSpec, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
-import { IMAGE_ELEMENTS, WEB_OPEN_POLICY, checkBinding, cssLoadsResources, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
+import { IMAGE_ELEMENTS, WEB_OPEN_POLICY, checkBinding, cssLoadsResources, isOpenElement, isOpenEvent, openProps, renameInlineAnimations, scopedClass } from "./openMode";
+import type { ResourcePolicy } from "./resources";
 import type { OpenContext, ResolveResource } from "./openMode";
 import { brokenStyleRule, checkSvgRoot } from "./portable";
 import { checkProp } from "./propSchema";
@@ -46,6 +47,19 @@ export interface ValidateOptions {
    * It is trusted host code and is called synchronously, once per URL and frame.
    */
   resolveResource?: ResolveResource;
+  /** What a resolved URL may be, and the trusted base for relative paths (resources.ts).
+   *  Default: https without credentials, a bounded inline picture; no http, no blob, no
+   *  relative path. */
+  resourcePolicy?: ResourcePolicy;
+  /**
+   * web-open/1: the host's PUBLISHED classes: guest class name -> the host class (or
+   * classes) it stands for. A guest class that is not listed is put in the surface's own
+   * namespace (`<idPrefix>c-<name>`, in `class` attributes and in the selectors of the
+   * guest's own <style>), so it can never select or be selected by the host's global
+   * CSS. A host lists only classes whose rules it has checked (layout, no resource the
+   * resolver did not allow): its own stylesheet is not behind the resolver.
+   */
+  publicClasses?: Readonly<Record<string, string>>;
 }
 
 export interface TreeStats extends PartStats {
@@ -210,8 +224,8 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     }
   }
 
-  const context: CheckContext = options.resolveResource ? { idPrefix, resolveResource: options.resolveResource } : { idPrefix };
-  const openContext: OpenContext = options.resolveResource ? { idPrefix, animated: [], resolveResource: options.resolveResource } : { idPrefix, animated: [] };
+  const context: CheckContext = { idPrefix, ...(options.resolveResource ? { resolveResource: options.resolveResource } : {}), ...(options.resourcePolicy ? { resourcePolicy: options.resourcePolicy } : {}) };
+  const openContext: OpenContext = { idPrefix, animated: [], ...(options.resolveResource ? { resolveResource: options.resolveResource } : {}), ...(options.resourcePolicy ? { resourcePolicy: options.resourcePolicy } : {}), ...(options.publicClasses ? { publicClasses: options.publicClasses } : {}) };
   const keyframes: string[] = [];
   let over: VNode | null = null;
 
@@ -299,7 +313,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         // Scoped to the block: selectors under its scope class, keyframes renamed.
         const text = Array.isArray(node.c) ? node.c.filter((c) => typeof c === "string").join("") : "";
         if (cssLoadsResources(text)) report("RESOURCE_BLOCKED", "<style>: url(), @import and @font-face that would load a resource were dropped", key);
-        const scoped = scopeCss(text, `${idPrefix}scope`, idPrefix);
+        const scoped = scopeCss(text, `${idPrefix}scope`, idPrefix, (className) => scopedClass(className, idPrefix, options.publicClasses));
         keyframes.push(...scoped.keyframes);
         out.push({ i: key, g: "h", t: "style", p: {}, e: {}, c: [scoped.css] });
         return;

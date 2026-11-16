@@ -4,7 +4,7 @@
  */
 import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, ResourceKind, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
-import type { TreeStats } from "@genui/validator";
+import type { ResourcePolicy, TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
 import type { SchedulingPolicy } from "./scheduling";
 
@@ -211,6 +211,13 @@ export interface SurfaceHost {
    * text. Synchronous; called while a frame is validated. CSS never loads anything.
    */
   resolveResource?(url: string, kind: ResourceKind): string | null | undefined;
+  /** What a resolved URL may be and the trusted base of relative paths (@genui/validator,
+   *  ResourcePolicy): https without credentials by default; http origins, blob URLs of
+   *  this surface and a resourceBase only when listed here. */
+  resourcePolicy?: ResourcePolicy;
+  /** web-open/1: the host's published classes (ValidateOptions.publicClasses). Every other
+   *  guest class is namespaced to the surface. */
+  publicClasses?: Readonly<Record<string, string>>;
   /** The digest of a source, in the form the host passes to finishSource (synchronous). */
   digest?(source: string): string;
   /** Ids for operations and requests: unique across mounts and reloads (a random id, or

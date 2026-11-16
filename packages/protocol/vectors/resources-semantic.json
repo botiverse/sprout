@@ -2,7 +2,7 @@
  "format": "genui.semantic-vectors/1",
  "protocol": "genui.tree/1",
  "handDerived": true,
- "description": "HAND-DERIVED vectors for the resource ruling: a URL the page would fetch never reaches the tree by itself. Every expectation was written from the rule (packages/protocol/README.md, \"Resources\"), not produced by an implementation. A case has a profile and a `resolver`: null (the host gave none) or a map from a URL to what the host's resolveResource returns for it (a URL that is not in the map is answered null). catalog.basic.json, id prefix t-. codes are compared as a multiset; tree exactly when given.",
+ "description": "HAND-DERIVED vectors for the resource ruling: a URL the page would fetch never reaches the tree by itself. Every expectation was written from the rule (packages/protocol/README.md, \"Resources\"), not produced by an implementation. A case has a profile and a `resolver`: null (the host gave none) or a map from a URL to what the host's resolveResource returns for it (a URL that is not in the map is answered null). catalog.basic.json, id prefix t-. codes are compared as a multiset; tree exactly when given. Step 7 (rulings 8, 11, 15(11)): a case may have `policy` { origins, httpOrigins, blobs (the blob: URLs the host minted for this surface), resourceBase } and `publicClasses` (guest class -> host class). The resolver's answer is checked by use, protocol and scope; an inline picture is a bounded static PNG / JPEG / WebP whose bytes are of the declared type; a guest class is namespaced (<idPrefix>c-<name>) unless the host published it.",
  "catalog": "catalog.basic.json",
  "cases": [
   {
@@ -259,7 +259,7 @@
         "g": "h",
         "t": "img",
         "p": {
-         "src": "data:image/png;base64,AAAA",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
          "alt": "dot"
         }
        },
@@ -294,7 +294,7 @@
         "g": "h",
         "t": "img",
         "p": {
-         "src": "data:image/png;base64,AAAA",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
          "alt": "dot"
         },
         "e": {},
@@ -813,7 +813,7 @@
         "g": "c",
         "t": "Picture",
         "p": {
-         "src": "data:image/png;base64,AAAA",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
          "alt": "dot"
         }
        }
@@ -839,7 +839,7 @@
         "g": "c",
         "t": "Picture",
         "p": {
-         "src": "data:image/png;base64,AAAA",
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
          "alt": "dot"
         },
         "e": {},
@@ -891,6 +891,899 @@
         },
         "e": {},
         "c": []
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "the resolver's answer is checked: file:, javascript:, another scheme, a relative path and a protocol-relative one are refused",
+   "description": "A resolver that returns a string has not thereby authorised the resource. Each image is replaced by its alt text; none of the answers is in the tree.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://a.example/1.png": "file:///etc/passwd",
+    "https://a.example/2.png": "javascript:alert(1)",
+    "https://a.example/3.png": "ftp://a.example/3.png",
+    "https://a.example/4.png": "/local/4.png",
+    "https://a.example/5.png": "//cdn.example/5.png",
+    "https://a.example/6.png": "https://cdn.example/6.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/1.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/2.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/3.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/4",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/4.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/5",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/5.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/6",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/6.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/3",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/4",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/5",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/6",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/6.png",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "credentials in a URL are refused on both sides; http is refused unless the host named that development origin",
+   "description": "A guest URL with a user name is never shown to the resolver (the map has an entry for it that is not used). An answer with credentials is refused. http://localhost:5173 passes only because the policy lists that origin; another http origin does not.",
+   "profile": "web-open/1",
+   "policy": {
+    "httpOrigins": [
+     "http://localhost:5173"
+    ]
+   },
+   "resolver": {
+    "https://user:pw@a.example/1.png": "https://cdn.example/1.png",
+    "https://a.example/2.png": "https://user:pw@cdn.example/2.png",
+    "https://a.example/3.png": "http://localhost:5173/3.png",
+    "https://a.example/4.png": "http://other.example/4.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://user:pw@a.example/1.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/2.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/3.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/4",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/4.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "http://localhost:5173/3.png",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/4",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "without a policy an http answer is refused (https is the default)",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://a.example/3.png": "http://localhost:5173/3.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/3.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/3",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a blob URL passes only when the host minted it for this surface; an origin list bounds https answers",
+   "profile": "web-open/1",
+   "policy": {
+    "blobs": [
+     "blob:https://app.example/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+    ],
+    "origins": [
+     "https://cdn.example"
+    ]
+   },
+   "resolver": {
+    "https://a.example/1.png": "blob:https://app.example/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+    "https://a.example/2.png": "blob:https://app.example/00000000-0000-4000-8000-000000000000",
+    "https://a.example/3.png": "https://cdn.example/3.png",
+    "https://a.example/4.png": "https://elsewhere.example/4.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/1.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/2.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/3.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/4",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/4.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "blob:https://app.example/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/3.png",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/4",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "an inline picture is a bounded static PNG / JPEG / WebP: an SVG data URL, a GIF, bytes that are not of the declared type and a PNG that declares 30000 x 30000 pixels are refused",
+   "description": "The first is a real 1 x 1 PNG and stays. data:image/svg+xml is not in the inline set (it can script and load). GIF is not in the set. The fourth says png and holds four zero bytes. The fifth is a PNG signature and an IHDR that declares 30000 x 30000: over the pixel budget. A resolver that ANSWERS with an SVG data URL is refused the same way.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://a.example/6.png": "data:image/svg+xml;base64,PHN2Zy8+"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/svg+xml;base64,PHN2Zy8+",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/4",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,AAAAAA==",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/5",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAdTAAAHUwCAYAAAAAAAAA",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/6",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://a.example/6.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/3",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/4",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/5",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/6",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "srcSet: one candidate the checks refuse makes the whole picture its alt text",
+   "description": "Both candidates are answered; the second answer is an http URL, which is not allowed. Not a picture with one candidate less: the alt text.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://a.example/1x.png": "https://cdn.example/1x.png",
+    "https://a.example/2x.png": "http://cdn.example/2x.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "srcSet": "https://a.example/1x.png 1x, https://a.example/2x.png 2x",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a relative path is refused without a resourceBase; with one it is resolved against that base, shown to the resolver as an absolute URL, and may not leave the base's directory",
+   "profile": "web-open/1",
+   "policy": {
+    "resourceBase": "https://assets.example/app/v1/"
+   },
+   "resolver": {
+    "https://assets.example/app/v1/img/a.png": "https://assets.example/app/v1/img/a.png",
+    "https://assets.example/app/secret.png": "https://assets.example/app/secret.png",
+    "https://assets.example/etc/passwd": "https://assets.example/etc/passwd"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "img/a.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "../secret.png",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/3",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "/etc/passwd",
+         "alt": "pic"
+        }
+       },
+       {
+        "i": "/4",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "//evil.example/x.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://assets.example/app/v1/img/a.png",
+         "alt": "pic"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/3",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       },
+       {
+        "i": "/4",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "the same relative path without a resourceBase is never shown to the resolver",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://assets.example/app/v1/img/a.png": "https://assets.example/app/v1/img/a.png"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "img/a.png",
+         "alt": "pic"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "pic"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a guest class is namespaced to the surface, in the attribute and in the guest's own style; a class the host published is the host's",
+   "description": "card is the guest's own name: it becomes t-c-card on the element and in the selector, so a host rule .card selects nothing here. btn is published by the host as host-button: the element gets that class. A token that is not a class name is left out.",
+   "profile": "web-open/1",
+   "resolver": null,
+   "publicClasses": {
+    "btn": "host-button"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "div",
+        "p": {
+         "className": "card btn 9lives"
+        },
+        "c": [
+         {
+          "i": "/0/s",
+          "g": "h",
+          "t": "style",
+          "c": [
+           ".card > .btn { color: red }"
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "div",
+        "p": {
+         "className": "t-c-card host-button"
+        },
+        "e": {},
+        "c": [
+         {
+          "i": "/0/s",
+          "g": "h",
+          "t": "style",
+          "p": {},
+          "e": {},
+          "c": [
+           ".t-scope .t-c-card > .host-button { color: red }"
+          ]
+         }
+        ]
        }
       ]
      }

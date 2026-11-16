@@ -21,3 +21,6 @@ export { parseTransform } from "./motion";
 export type { ParsedTransform } from "./motion";
 export { brokenStyleRule, canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, checkSvgRoot, isPathData, parseSvgTransform, viewBoxNumbers } from "./portable";
 export type { Matrix, SvgFinding, SvgTransform } from "./portable";
+export { MAX_INLINE_IMAGE_PIXELS, MAX_INLINE_IMAGE_SIDE, checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
+export type { ResourcePolicy } from "./resources";
+export { scopedClass } from "./openMode";

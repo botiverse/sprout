@@ -39,6 +39,8 @@
  * `url()` that is not `#id` or `data:image/`, `@import` and `@font-face` are dropped
  * whatever the resolver says, and reported as RESOURCE_BLOCKED.
  */
+import { checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
+import type { ResourcePolicy } from "./resources";
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
 import { MAX_DATA_IMAGE_CHARS, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { EventBinding, OpenPolicy, ResourceKind, StyleValue } from "@genui/protocol";
@@ -81,6 +83,24 @@ export interface OpenContext {
   /** Inline styles with an animation, to be renamed once the block's keyframes are known. */
   animated: OpenStyle[];
   resolveResource?: ResolveResource;
+  resourcePolicy?: ResourcePolicy;
+  /** Guest class name -> the host class(es) it stands for (ValidateOptions.publicClasses). */
+  publicClasses?: Readonly<Record<string, string>>;
+}
+
+const CLASS_NAME = /^-?[A-Za-z_][\w-]*$/;
+const MAX_CLASSES = 32;
+/** The class a guest's class name becomes: the host's published class for it, else the
+ *  name inside the surface's own namespace. Never the bare name (ruling 15(11)). */
+export function scopedClass(name: string, idPrefix: string, publicClasses?: Readonly<Record<string, string>>): string {
+  const published = publicClasses && Object.hasOwn(publicClasses, name) ? publicClasses[name] : undefined;
+  if (typeof published === "string" && published.split(/\s+/).filter(Boolean).every((part) => CLASS_NAME.test(part))) return published.trim();
+  return `${idPrefix}c-${name}`;
+}
+/** A `class` / `className` value of the guest, token by token; undefined when nothing is left. */
+function scopedClassList(value: string, ctx: OpenContext): string | undefined {
+  const names = value.split(/\s+/).filter((name) => CLASS_NAME.test(name)).slice(0, MAX_CLASSES);
+  return names.length ? names.map((name) => scopedClass(name, ctx.idPrefix, ctx.publicClasses)).join(" ") : undefined;
 }
 
 const IMAGE_TAGS: readonly string[] = ["img", "image", "input", "feImage"];
@@ -107,18 +127,23 @@ export function cssLoadsResources(text: string): boolean {
  * at the top of this file. Shared by the open-mode attributes and the catalog prop kind
  * "resource".
  */
-export function resolveResourceUrl(value: string, kind: ResourceKind, resolve: ResolveResource | undefined): string | undefined {
+export function resolveResourceUrl(value: string, kind: ResourceKind, resolve: ResolveResource | undefined, policy?: ResourcePolicy): string | undefined {
   const text = value.trim();
   if (text === "" || text.length > MAX_ATTRIBUTE_TEXT || hasScriptUrl(text)) return undefined;
-  if (flat(text).startsWith("data:")) return kind === "image" && flat(text).startsWith("data:image/") && text.length <= MAX_DATA_IMAGE_CHARS ? text : undefined;
-  if (!resolve || openUrl(text) === undefined) return undefined;
+  // Inline: a bounded static PNG / JPEG / WebP for an image, nothing else (resources.ts).
+  if (flat(text).startsWith("data:")) return kind === "image" ? inlineImage(text) : undefined;
+  // What the resolver is asked about: an absolute http(s) URL without credentials (or a
+  // relative path under the host's resourceBase). Anything else is never shown to it.
+  const asked = guestResourceUrl(text, policy);
+  if (!resolve || asked === undefined) return undefined;
   let answer: unknown;
   try {
-    answer = resolve(text, kind);
+    answer = resolve(asked, kind);
   } catch {
     return undefined;
   }
-  return typeof answer === "string" && answer !== "" && answer.length <= MAX_ATTRIBUTE_TEXT && !hasScriptUrl(answer) ? answer : undefined;
+  // The answer is checked by use, protocol and scope: a string is not an authorisation.
+  return checkResolvedResource(answer, kind, policy);
 }
 
 /** Whether a lower-case tag may be drawn in open mode. */
@@ -167,13 +192,15 @@ function openUrlAttribute(tag: string, name: string, value: string, ctx: OpenCon
     const out: string[] = [];
     for (const candidate of text.split(",").map((c) => c.trim()).filter(Boolean)) {
       const [url, ...descriptors] = candidate.split(/\s+/);
-      const resolved = /^https?:\/\//i.test(url!) ? resolveResourceUrl(url!, kind, ctx.resolveResource) : undefined;
+      // Every candidate is a remote resource of its own (no inline data in a list); one
+      // that is refused refuses the whole picture (ruling 11).
+      const resolved = /^data:/i.test(url!) ? undefined : resolveResourceUrl(url!, kind, ctx.resolveResource, ctx.resourcePolicy);
       if (resolved === undefined || /[\s,]/.test(resolved)) return BLOCKED;
       out.push([resolved, ...descriptors].join(" "));
     }
     return out.length ? out.join(", ") : BLOCKED;
   }
-  return resolveResourceUrl(text, kind, ctx.resolveResource) ?? BLOCKED;
+  return resolveResourceUrl(text, kind, ctx.resolveResource, ctx.resourcePolicy) ?? BLOCKED;
 }
 
 /** `url(#id)` references (fill, clip-path, mask, filter, marker) get the block's prefix;
@@ -187,7 +214,7 @@ function rewriteUrlReferences(value: string, ctx: OpenContext): string | undefin
     rewritten++;
     const text = target.trim();
     if (text.startsWith("#") && ID.test(text.slice(1))) return `url(#${ctx.idPrefix}${text.slice(1)})`;
-    if (flat(text).startsWith("data:image/")) return `url("${text}")`;
+    if (inlineImage(text) !== undefined) return `url("${text}")`;
     unsafe = true;
     return "none";
   });
@@ -274,6 +301,8 @@ export function openProps(tag: string, raw: Record<string, unknown>, ctx: OpenCo
       if (policy.urlAttributes.includes(name)) return openUrlAttribute(tag, name, value, ctx, policy);
       if (value.length > MAX_ATTRIBUTE_TEXT || hasScriptUrl(value)) return undefined;
       if (name === "id") return ID.test(value) ? ctx.idPrefix + value : undefined;
+      // A guest's class is never the host's global class of that name (ruling 15(11)).
+      if (name === "className" || name === "class") return scopedClassList(value, ctx);
       if (policy.idListAttributes.includes(name)) {
         const ids = value.split(/\s+/).filter(Boolean);
         return ids.length && ids.every((i) => ID.test(i)) ? ids.map((i) => ctx.idPrefix + i).join(" ") : undefined;

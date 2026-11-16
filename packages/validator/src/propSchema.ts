@@ -14,6 +14,7 @@ import type { ComponentSpec, PropSchema } from "@genui/protocol";
 import { parseTransform } from "./motion";
 import { resolveResourceUrl } from "./openMode";
 import type { ResolveResource } from "./openMode";
+import type { ResourcePolicy } from "./resources";
 import { canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, parseSvgTransform } from "./portable";
 import { codePoints } from "./text";
 
@@ -25,6 +26,7 @@ export interface CheckContext {
   idPrefix: string;
   /** The host's decision about a URL the page would load (openMode.ts, RESOURCES). */
   resolveResource?: ResolveResource;
+  resourcePolicy?: ResourcePolicy;
 }
 
 export const en = <T extends string>(...values: T[]): PropSchema => ({ kind: "enum", values });
@@ -112,7 +114,7 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
     case "url":
       return isSafeUrl(v) ? (v as string) : undefined;
     case "resource":
-      return typeof v === "string" ? resolveResourceUrl(v, schema.resource, ctx.resolveResource) : undefined;
+      return typeof v === "string" ? resolveResourceUrl(v, schema.resource, ctx.resolveResource, ctx.resourcePolicy) : undefined;
     case "length":
       if (typeof v === "number") return Number.isFinite(v) && Math.abs(v) <= MAX_COORDINATE ? v : undefined;
       return typeof v === "string" && v.length <= 20 && LENGTH.test(v.trim()) ? v.trim() : undefined;

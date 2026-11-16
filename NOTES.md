@@ -485,6 +485,80 @@ four were written from the ruling before they were run and passed unchanged. ses
 `sessionUncertain` 2; renderer `host` +1 (notice, wait, retry = identical effect, next
 write under a new id). Suites: session 307, renderer 55, protocol 16, demo-server 76.
 
+## 8. Items 8 / 11 / 15(11): the resolver's answer is checked; inline pictures are verified; guest classes are namespaced
+
+**RESOLVED in the validator (web)**, with the limits stated below. No browser network
+panel was looked at (ruling 11 asks for that evidence: still missing).
+
+- **`validator/src/resources.ts`** (new). `checkResolvedResource(answer, kind, policy)`:
+  what the host's resolver returned is let into a tree only as `https:` without
+  credentials (inside `policy.origins` when the host lists origins); `http:` only for an
+  origin in `policy.httpOrigins`; `blob:` only when `policy.ownsBlob(url)` says the host
+  minted it for this surface; `data:` only as a bounded inline picture and only for an
+  image. Refused: `file:`, `javascript:`, any other scheme, a relative or
+  protocol-relative path, a user name / password, white space or control characters,
+  anything that is not a string. `guestResourceUrl(text, policy)`: what the GUEST wrote
+  is shown to the resolver only as an absolute http(s) URL without credentials; a
+  relative path only with `policy.resourceBase`, resolved against THAT base (never the
+  page's URL) and only while it stays under the base's directory (`../` out of it, an
+  absolute path, `//host` are refused).
+- **Inline pictures** (`inlineImage`): no longer "anything behind `data:image/`". Base64
+  PNG / JPEG / WebP of at most 8000 characters whose bytes carry the declared type's
+  signature, that are not animated (no APNG `acTL`, no WebP `ANIM` / animation flag),
+  and whose DECLARED size is readable and at most 2048 on a side and 1,048,576 pixels
+  (`MAX_INLINE_IMAGE_SIDE`, `MAX_INLINE_IMAGE_PIXELS`). So `data:image/svg+xml`, GIF,
+  mislabelled bytes and a tiny PNG that declares 30000 x 30000 are refused, in `src`,
+  in a resolver's answer, and in CSS `url()` (inline style and `<style>`).
+  **This is a header check, not a decode**: it bounds what a decoder is asked to
+  allocate; it does not prove the rest of the file is well formed, and it is not the
+  "trusted decode preparation" of ruling 8 in full. The limit is not yet counted
+  against a frame / resource total.
+- **srcSet**: each candidate is its own remote resource; one refused candidate (by the
+  resolver OR by the checks) makes the whole picture its alt text, as before; an inline
+  `data:` candidate in a list is refused.
+- **Classes (15(11))**: in `web-open/1` a guest `class` / `className` token becomes
+  `<idPrefix>c-<name>` on the element and in the selectors of the guest's own `<style>`
+  (compound selectors, `:not(...)`, inside `@media`), so the guest styles its own
+  classes and can neither be selected by nor select the host's global CSS. A class the
+  host PUBLISHES (`publicClasses: { btn: "host-button" }`) is emitted as the host's
+  class. Tokens that are not class names are left out (at most 32 are kept). An
+  attribute selector on `class` in guest CSS is left as written and matches nothing of
+  the guest's. `portable/1` has no `className` at all (unchanged); catalog components
+  never took one.
+- **Where the host says it**: `ValidateOptions.resourcePolicy` / `.publicClasses`;
+  `SurfaceHost.resourcePolicy` / `.publicClasses`; `SproutHostAdapters.resourcePolicy` /
+  `.publicClasses` (read when the surface is made). Agent guide: two sentences changed.
+
+**Breaking for a host:** a resolver that returned `http:`, `blob:`, a relative path or
+an SVG data URL now gets `RESOURCE_BLOCKED` until the policy allows it; guest
+`className="x"` no longer picks up a host class `x`; `data:image/svg+xml` in `src` is
+blocked.
+
+Chosen: (1) `origins` restricts https answers only when the host gives the list
+("out-of-scope targets" needs a scope to be defined; without one the resolver's own
+choice of https origin stands). (2) The same inline rule for a resolver's `data:`
+answer as for the guest's. (3) The namespace is `<idPrefix>c-`, not the bare prefix, so
+a guest class `scope` cannot be the block's own scope class.
+
+Not done: a reason in the `RESOURCE_BLOCKED` message (it still says "would load a
+resource the host did not allow" whichever check refused); asynchronous preparation
+of resources (the resolver is still asked synchronously while a frame is validated);
+the network-panel evidence; a decode; `<a href>` navigation is unchanged (it never went
+through the resolver).
+
+Two of the EXISTING vector / test expectations were wrong under the rulings and were
+changed, not the code: `data:image/png;base64,AAAA` (not a PNG) is now a real 1 x 1
+PNG in `open.json`, `resources-semantic.json` and three tests; `className: "card"` in
+`open.json`'s expected tree is `t-c-card`.
+
+Tests: `resources-semantic.json` +9 cases (23), all written from the rulings before they
+were run and passed unchanged (answer schemes; credentials and http; blob and origins;
+the inline set incl. the 30000 x 30000 PNG; srcSet; relative with and without a base;
+classes with a published one); validator `resources` 10 (the functions, incl. JPEG and
+WebP sizes, animated files, the page URL never a base, class selectors); renderer `host`
++1 (the policy and the published classes through `SproutSurface`). Suites: validator
+267, session 307, renderer 56, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -917,7 +991,7 @@ Line numbers are `packages/state-action/src/coordinator.ts` as copied.
 | 6 repeated finish | **Done** `b0043ee`: idempotent at the same revision (no run, no epoch, no initState, no effect, after interaction too); another text / length / digest at a finished revision is `SOURCE_CONFLICT` |
 | 7 stale preview read-only when bindings changed | **Done in step 7 (item 6)** |
 | 9 failed gradient reference | **Done** `82308a0`: `fill` / `stroke` becomes `"none"`; a duplicated id is no gradient for a reference. Not done: colour interpolation contract (stated open in the ruling) |
-| 11, 15(11) resolver result checks, className namespacing | **NOT DONE** |
+| 11, 15(11) resolver result checks, className namespacing | **Done in step 7 (item 8)**, validator level |
 | 12 invalid host configuration | **Done** `0bb9d54`: `ConfigurationError` from `createSurface` / `prepare`. Not checked: that `SproutSurface` shows such an error well (it is the host's own bug, thrown in the host's call) |
 | 13 initState operationId | **Done** `48e163b`: the effect carries one; a snapshot receipt may name it. Not done: the session does not *require* the id back, and does not tell a request-bound snapshot from a broadcast one |
 | 15(2) stream handle | **Done in the demo's adapter and server** (stream id, seq, UTF-16 offsets, duplicate = no-op, different = `SOURCE_CONFLICT`, gap fails, only `done` + length finishes, cancel / failure never finish, a late event of an old run is dropped). **Not done:** reconnect / resume, a digest, a bounded source store for late mounts; and in the LIBRARY the `SourceStream` handle has no cancelled / error state: the page shows "cancelled / failed: an unfinished preview" next to the block, the surface itself still says `preview` |

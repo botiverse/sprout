@@ -3,10 +3,10 @@ import { PORTABLE_PRIMITIVES, PRIMITIVE_TAGS } from "@genui/protocol";
 import type { VNode } from "@genui/protocol";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
-import { capabilityManifest, mergeCatalogs } from "@genui/validator";
+import { capabilityManifest, checkHandlerArguments, eventTextLimit, mergeCatalogs, validateFrame } from "@genui/validator";
 import { HOST_COMPONENT_NAMES, PROTOTYPE_CATALOG } from "../../../test-fixtures/prototypeCatalog";
 import { CORPUS } from "../../../test-fixtures/genuiExamples";
-import { AGENT_GUIDE_EXAMPLE, ELEMENTS_END, ELEMENTS_START, RAFT_UI_CATALOG, RAFT_UI_COMPONENTS, RAFT_UI_RENDERERS, RAFT_UI_SVG_EXTRAS, REFERENCE_END, REFERENCE_START, agentGuide, createRaftUiComponents } from "../src/index";
+import { AGENT_GUIDE_EXAMPLE, ELEMENTS_END, ELEMENTS_START, INPUT_VALUE_MAX, RAFT_UI_CATALOG, RAFT_UI_COMPONENTS, RAFT_UI_RENDERERS, RAFT_UI_SVG_EXTRAS, REFERENCE_END, REFERENCE_START, agentGuide, createRaftUiComponents } from "../src/index";
 
 let prepared: Prepared;
 beforeAll(async () => {
@@ -18,6 +18,29 @@ describe("the catalog data", () => {
     expect(RAFT_UI_CATALOG.id).toBe("raft-ui");
     expect(RAFT_UI_CATALOG.version).toMatch(/^0\.102\.2\+\d+$/);
     expect(JSON.parse(JSON.stringify(RAFT_UI_CATALOG))).toEqual(RAFT_UI_CATALOG);
+  });
+
+  it("declares the controls' own values, and one limit for a field's value and its change event (ruling 4)", () => {
+    expect(RAFT_UI_CATALOG.version).toBe("0.102.2+2");
+    const controlled = Object.fromEntries(Object.entries(RAFT_UI_CATALOG.components).filter(([, spec]) => spec.controlledProps).map(([name, spec]) => [name, spec.controlledProps]));
+    expect(controlled).toEqual({ Input: ["value"], Checkbox: ["checked"], Switch: ["checked"], Tabs: ["value"] });
+    expect(INPUT_VALUE_MAX).toBe(4000);
+    expect(RAFT_UI_CATALOG.components.Input!.props.value).toEqual({ kind: "string", max: 4000 });
+    expect(eventTextLimit(RAFT_UI_CATALOG, "c", "Input")).toBe(4000);
+    // The manifest says the limits that are not the protocol's default.
+    expect(capabilityManifest(RAFT_UI_CATALOG, "portable/1").eventTextLimits).toEqual({ Input: 4000, Tabs: 80 });
+    // 4000 astral characters (8000 UTF-16 units) pass both ways; 4001 pass neither.
+    const frame = (value: string) => ({ protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1, root: [{ i: "/a", g: "c", t: "Input", p: { value }, c: [] }] });
+    const emoji = String.fromCodePoint(0x1f600);
+    expect(validateFrame(frame(emoji.repeat(4000)), RAFT_UI_CATALOG).rejected).toBe(false);
+    expect(checkHandlerArguments("input", [{ $event: { value: emoji.repeat(4000) } }], eventTextLimit(RAFT_UI_CATALOG, "c", "Input")).ok).toBe(true);
+    const over = validateFrame(frame(emoji.repeat(4001)), RAFT_UI_CATALOG);
+    expect(over.rejected).toBe(true);
+    expect(over.diagnostics).toMatchObject([{ code: "LIMIT_EXCEEDED", nodeId: "/a", field: "value" }]);
+    expect(checkHandlerArguments("input", [{ $event: { value: emoji.repeat(4001) } }], eventTextLimit(RAFT_UI_CATALOG, "c", "Input")).ok).toBe(false);
+    // A label (a display prop) over its limit is dropped and said, never cut; the frame is kept.
+    const label = validateFrame({ protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1, root: [{ i: "/a", g: "c", t: "Input", p: { value: "v", label: "l".repeat(121) }, c: [] }] }, RAFT_UI_CATALOG);
+    expect([label.rejected, label.diagnostics.map((d) => d.code), (label.tree[0] as { p: unknown }).p]).toEqual([false, ["PROP_DROPPED"], { value: "v" }]);
   });
 
   it("is the prototype's registry: the same 32 components with the same schemas, events and children rules", () => {

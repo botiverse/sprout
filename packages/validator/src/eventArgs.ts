@@ -16,18 +16,34 @@ export function eventArgumentsKind(catalog: Catalog, g: NodeKind, t: string, nam
   return own ?? (Object.hasOwn(EVENT_ARGUMENTS, name) ? EVENT_ARGUMENTS[name]! : "generic");
 }
 
+/**
+ * The most code points the text of an "input" / "string" event of this node may carry:
+ * the smallest limit of the component's controlled string props (ComponentSpec.
+ * controlledProps), else the protocol's MAX_EVENT_STRING_CHARS. Generated from the prop
+ * schema, so that what a field may send is exactly what the same field may be given.
+ */
+export function eventTextLimit(catalog: Catalog, g: NodeKind, t: string): number {
+  const spec = g === "c" && Object.hasOwn(catalog.components, t) ? catalog.components[t] : undefined;
+  let limit: number | null = null;
+  for (const prop of spec?.controlledProps ?? []) {
+    const schema = Object.hasOwn(spec!.props, prop) ? spec!.props[prop] : undefined;
+    if (schema?.kind === "string" && (limit === null || schema.max < limit)) limit = schema.max;
+  }
+  return limit ?? MAX_EVENT_STRING_CHARS;
+}
+
 const long = (text: string, max: number): boolean => text.length > max && codePoints(text) > max;
 
 export type CheckedArguments = { ok: true; args: HandlerArgument[] } | { ok: false; reason: string };
 
 /** The arguments as they may cross (a fresh copy), or why the call is refused. */
-export function checkHandlerArguments(kind: EventArgumentsKind, args: unknown): CheckedArguments {
+export function checkHandlerArguments(kind: EventArgumentsKind, args: unknown, textLimit: number = MAX_EVENT_STRING_CHARS): CheckedArguments {
   const no = (reason: string): CheckedArguments => ({ ok: false, reason });
   if (!Array.isArray(args)) return no("the arguments are not an array");
   if (kind === "boolean") return args.length === 1 && typeof args[0] === "boolean" ? { ok: true, args: [args[0]] } : no("this event takes exactly one boolean");
   if (kind === "string") {
     if (args.length !== 1 || typeof args[0] !== "string") return no("this event takes exactly one string");
-    return long(args[0], MAX_EVENT_STRING_CHARS) ? no(`the text is longer than ${MAX_EVENT_STRING_CHARS} characters`) : { ok: true, args: [args[0]] };
+    return long(args[0], textLimit) ? no(`the text is longer than ${textLimit} characters`) : { ok: true, args: [args[0]] };
   }
   if (args.length === 0) return { ok: true, args: [] };
   if (args.length !== 1) return no("this event takes at most one argument");
@@ -43,7 +59,7 @@ export function checkHandlerArguments(kind: EventArgumentsKind, args: unknown): 
     const value = (event as Record<string, unknown>)[name];
     if (typeof value !== EVENT_FIELDS[field] || (typeof value === "number" && !Number.isFinite(value))) return no(`the field ${name} is not a ${EVENT_FIELDS[field]}`);
     if (typeof value === "string") {
-      const max = field === "value" ? MAX_EVENT_STRING_CHARS : MAX_EVENT_NAME_CHARS;
+      const max = field === "value" ? textLimit : MAX_EVENT_NAME_CHARS;
       if (long(value, max)) return no(field === "value" ? `the text is longer than ${max} characters` : `the field ${name} is longer than ${max} characters`);
     }
     fields[field] = value as string | number | boolean;

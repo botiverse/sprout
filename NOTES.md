@@ -222,6 +222,62 @@ Not done: the surface's own "cancelled" state (that is item 5, the library's str
 handle); a digest of the resync text; durable logs (memory only, as before); the
 browser job has no poll or switch run.
 
+## 3. Item 4: `controlledProps`; a controlled value that does not fit refuses the frame; Input 4000 both ways
+
+**RESOLVED** (web; Kotlin has the data and the vectors, no implementation was touched).
+
+- **Protocol**: `ComponentSpec.controlledProps?: string[]` (type, `genui.catalog.v1`
+  schema, README). `Diagnostic.field?: string` (the prop a diagnostic is about).
+- **Validator**: a controlled prop on the wire that does not fit its schema throws the
+  frame out as a whole: `LIMIT_EXCEEDED` for a text over its limit or a number out of
+  range, `INVALID_FRAME` for anything else, one diagnostic with `nodeId` and `field`
+  ("<Input>: the controlled value "value" is 5000 characters, the limit is 4000; the
+  frame is refused"). It is no longer dropped (which made the field uncontrolled). A
+  prop that is NOT declared controlled is dropped with `PROP_DROPPED` as before, never
+  shortened. Leaving a controlled prop out stays legal (the component's contract:
+  raft-ui `Input` is then an uncontrolled field, `Checkbox` / `Switch` are off, `Tabs`
+  shows `defaultValue`).
+- **One limit for both directions**: `eventTextLimit(catalog, g, t)` = the smallest
+  `max` of the component's controlled string props, else `MAX_EVENT_STRING_CHARS`;
+  `checkHandlerArguments(kind, args, textLimit)`; the session passes it. So a host that
+  tightens `Input.value` tightens its change event with it; nothing is written twice.
+  `capabilityManifest(...).eventTextLimits` lists the components whose limit is not the
+  protocol's (`{ Input: 4000, Tabs: 80 }` for raft-ui).
+- **raft-ui catalog `0.102.2+2`** (a prop change is a new exact version): `Input.value`
+  `str(4000)` (was 2000 against a 4000 event), `controlledProps` on `Input`, `Checkbox`,
+  `Switch`, `Tabs`. `Tabs` `valueChange` is thereby bounded by 80 (was 4000).
+  `test-fixtures/prototypeCatalog.ts` follows (a test holds the two equal).
+- **Session**: nothing new was needed for the refusal: a rejected frame already leaves
+  the old picture, inert, reason `frame-rejected`, until a later valid frame. A finished
+  source whose first frame is refused is `final-invalid`.
+- **Renderer**: a dispatch whose frame was refused answers "not delivered" to the field,
+  so `useTextInputGuard` keeps the typed text as the native draft (`unsent`) instead of
+  React setting the field back to the old picture's value. Over-limit typed text was
+  already kept and not sent (`INVALID_EVENT`); it is still never cut and there is no
+  `maxLength`. raft-ui's `Input` now says so at the field (`data-sprout-field-note`).
+
+Chosen where the ruling left room: (1) which code: "over a limit" = `LIMIT_EXCEEDED`
+only for string length and number range; a wrong type, a bad enum etc. = `INVALID_FRAME`.
+(2) the event limit is taken from ALL controlled string props (smallest), not from a
+declared prop-to-event pairing: no component here has two. (3) "show the limit ahead":
+the note appears when a text was refused, not as a live counter while typing. NOT DONE:
+a counter before the limit is reached; the agent guide does not print the number;
+web-open `<input value>` (not a catalog component) has no controlled rule: its `value`
+attribute follows the open-mode attribute limits as before.
+Known consequence: a guest that itself builds an over-limit value from shared state
+keeps getting its frames refused (the block stays read-only with the field diagnostic)
+until the state or the source changes; the write that caused it was a legal write.
+
+Tests: `protocol/vectors/controlled.json` (hand-derived, own small catalog with limit
+4: 9 frames, 8 events, astral characters counted as one) interpreted by validator
+`controlled` 18; session `sessionControlled` 4 (4000 astral code points pass both ways,
+4001 neither; the refused frame: `LIMIT_EXCEEDED`, `field`, old picture identical and
+read-only; `checked="yes"` on a finished source: final-invalid); renderer `input` 9 (+1:
+the field keeps the 150 typed characters when the guest's doubled value is refused; one
+changed: the event limit of the test Input is its 200); raft-ui `catalog` + `render` 23
+(+2). Suites: validator 248, session 289, renderer 48, protocol 16, compiler 114,
+demo-server 76; typecheck 12 projects.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -649,7 +705,7 @@ Line numbers are `packages/state-action/src/coordinator.ts` as copied.
 | Item | Status |
 |---|---|
 | 3 text items | **Done** `08f43fc`: `portableItems` in `@genui/protocol`, the renderer uses it, 11 `textItems` vectors. Not done: a real layout check of wrapping (jsdom has no layout); the agent guide still tells authors to put styled words in neighbouring spans (true, but it no longer has to) |
-| 4 controlledProps, whole frame rejected, Input 4000 | **NOT DONE.** `Input.value` is still `str(2000)` against a 4000 change event; an over-limit `value` is still dropped (the field turns uncontrolled) |
+| 4 controlledProps, whole frame rejected, Input 4000 | **Done in step 7 (item 3).** Before: `Input.value` is still `str(2000)` against a 4000 change event; an over-limit `value` is still dropped (the field turns uncontrolled) |
 | 5 single in-flight, uncertain, same-id retry, fence | Session unchanged (strict reading, as ruled). The demo adapter repeats an unanswered request with the same id (above). **Not done:** a visible retry entry / deadline in the session itself; the fence exception as a session rule with vectors for both cases |
 | 6 repeated finish | **Done** `b0043ee`: idempotent at the same revision (no run, no epoch, no initState, no effect, after interaction too); another text / length / digest at a finished revision is `SOURCE_CONFLICT` |
 | 7 stale preview read-only when bindings changed | **NOT DONE** |

@@ -2,6 +2,7 @@
  * Catalogs as a host puts them together, and the capability manifest made from one.
  * A catalog comes from the trusted host only; nothing here reads a frame.
  */
+import { eventTextLimit } from "./eventArgs";
 import { LIMITS, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { Catalog, ComponentSpec, OpenPolicy, Profile } from "@genui/protocol";
 
@@ -46,6 +47,10 @@ export interface CapabilityManifest {
   hostDefaults: HostDefaults | null;
   /** The catalog's components: props, events, children, placement (`svg`). */
   components: Record<string, ComponentSpec>;
+  /** Component -> the most code points the text of its input / string events may carry,
+   *  for the components whose limit is their controlled prop's and not the protocol's
+   *  MAX_EVENT_STRING_CHARS (generated from the prop schema: ComponentSpec.controlledProps). */
+  eventTextLimits: Record<string, number>;
   /** web-open/1 only: the events an element may have. */
   openEvents: readonly string[] | null;
   limits: typeof LIMITS;
@@ -72,6 +77,7 @@ export function capabilityManifest(catalog: Catalog, profile: Profile, hostDefau
     portable: portable ? { defaults: PORTABLE_DEFAULTS, units: PORTABLE_UNITS, styleRules: PORTABLE_STYLE_RULES, svgRules: PORTABLE_SVG_RULES } : null,
     hostDefaults,
     components: catalog.components,
+    eventTextLimits: Object.fromEntries(Object.keys(catalog.components).filter((name) => (catalog.components[name]!.controlledProps ?? []).some((prop) => catalog.components[name]!.props[prop]?.kind === "string")).map((name) => [name, eventTextLimit(catalog, "c", name)])),
     openEvents: portable ? null : (catalog.open?.events ?? WEB_OPEN_EVENTS),
     limits: LIMITS,
   };

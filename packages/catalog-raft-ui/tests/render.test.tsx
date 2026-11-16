@@ -101,6 +101,29 @@ describe("raft-ui components through the renderer", () => {
     s.unmount();
   });
 
+  it("Input: a text over 4000 characters is not sent and not cut; the field keeps it and says so in place", () => {
+    const s = surface(`export default function A() {
+  const [v, setV] = useState("");
+  return <Stack><Input label="Name" value={v} onChange={(e) => setV(e.target.value)} /><Text>[{v.length}]</Text></Stack>;
+}
+`);
+    const field = s.tree.querySelector("input")!;
+    typeInto(field, "a".repeat(4000));
+    expect(s.tree.querySelector("span")!.textContent).toBe("[4000]");
+    expect(s.tree.querySelector("[data-sprout-field-note]")).toBe(null);
+    const long = "b".repeat(4001);
+    typeInto(field, long);
+    expect(s.diagnostics.map((d) => d.code)).toEqual(["INVALID_EVENT"]);
+    expect(s.tree.querySelector("span")!.textContent).toBe("[4000]");
+    expect(s.tree.querySelector("input")!.value).toBe(long);
+    expect(s.tree.querySelector("[data-sprout-field-note]")!.textContent).toContain("over the limit of 4000 characters");
+    // Shorter again: sent, and the note goes.
+    typeInto(s.tree.querySelector("input")!, "ok");
+    expect(s.tree.querySelector("span")!.textContent).toBe("[2]");
+    expect(s.tree.querySelector("[data-sprout-field-note]")).toBe(null);
+    s.unmount();
+  });
+
   it("Checkbox, Switch and Tabs: their change events carry plain values", () => {
     const s = surface(`export default function A() {
   const [done, setDone] = useState(false);

@@ -89,7 +89,16 @@ interface Within {
 
 /** Thrown inside the walk to refuse the whole frame; never leaves validateFrame. */
 class Rejection {
-  constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string, readonly needsFullSnapshot = false) {}
+  constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string, readonly needsFullSnapshot = false, readonly field?: string) {}
+}
+
+/** Why a controlled value does not fit its schema, as the code and the words of the refusal. */
+function controlledMisfit(schema: PropSchema, value: unknown): { code: DiagnosticCode; why: string } {
+  if (schema.kind === "string" && (typeof value === "string" || typeof value === "number")) {
+    return { code: "LIMIT_EXCEEDED", why: `is ${codePoints(String(value))} characters, the limit is ${schema.max}` };
+  }
+  if (schema.kind === "number" && typeof value === "number" && Number.isFinite(value)) return { code: "LIMIT_EXCEEDED", why: `is outside ${schema.min}..${schema.max}` };
+  return { code: "INVALID_FRAME", why: `is not a valid ${schema.kind}` };
 }
 
 const isCount = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
@@ -334,6 +343,12 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         continue;
       }
       const v = schema ? checkProp(schema, rawProps[prop], context) : undefined;
+      if (v === undefined && schema && entry.controlledProps?.includes(prop)) {
+        // The control's own value: never dropped (the field would turn uncontrolled) and
+        // never cut. The whole frame is refused (ruling 4).
+        const { code, why } = controlledMisfit(schema, rawProps[prop]);
+        throw new Rejection(code, `<${name}>: the controlled value "${cutCodePoints(prop, MAX_NAME_CHARS)}" ${why}; the frame is refused`, key, false, prop);
+      }
       if (v === undefined) {
         stats.droppedProps++;
         if (schema?.kind === "resource" && typeof rawProps[prop] === "string") report("RESOURCE_BLOCKED", `<${name}>: "${cutCodePoints(prop, MAX_NAME_CHARS)}" would load a resource the host did not allow`, key);
@@ -471,6 +486,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     if (!(e instanceof Rejection)) throw e;
     refs?.rollback();
     report(e.code, e.message, e.nodeId, true);
+    if (e.field !== undefined) diagnostics[diagnostics.length - 1]!.field = e.field;
     return { tree: [], diagnostics, stats, envelope: null, rejected: true };
   }
   refs?.commit(frame.frameRevision);

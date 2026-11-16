@@ -49,7 +49,7 @@ import {
 import { useTextInputGuard } from "@genui/renderer-react";
 import type { RendererMap } from "@genui/renderer-react";
 import type { AVATAR_SIZES, AVATAR_TYPES, BADGE_APPEARANCE, BADGE_VARIANTS, BUTTON_SIZES, BUTTON_VARIANTS, CELL_ALIGN, LINK_VARIANTS, PROGRESS_SIZES, PROGRESS_VARIANTS, SEPARATOR_ORIENTATION, TABS_VARIANTS } from "./catalog";
-import { RAFT_UI_SVG_EXTRAS } from "./catalog";
+import { INPUT_VALUE_MAX, RAFT_UI_SVG_EXTRAS } from "./catalog";
 
 type Kids = { children?: ReactNode };
 /** An event prop the renderer gives: false means the event was not delivered. */
@@ -147,15 +147,19 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
       {...(guard.unsent ? { "aria-invalid": true, "data-sprout-unsent": "" } : {})}
     />
   );
-  if (!label) return input;
+  // Said at the field: the text is kept as typed (never cut) and was not sent.
+  const note = guard.unsent ? <div role="status" data-sprout-field-note="" style={NOTE_STYLE}>Not sent: over the limit of {INPUT_VALUE_MAX} characters, or the block could not show it. The text is kept here.</div> : null;
+  if (!label && !note) return input;
   return (
     <div style={FIELD_STYLE}>
-      <Label htmlFor={id}>{label}</Label>
+      {label ? <Label htmlFor={id}>{label}</Label> : null}
       {input}
+      {note}
     </div>
   );
 };
 
+const NOTE_STYLE: CSSProperties = { fontSize: 12, opacity: 0.8 };
 const CHOICE_STYLE: CSSProperties = { display: "inline-flex", cursor: "pointer", alignItems: "center", gap: 8 };
 const GCheckbox = ({ label, checked, disabled, onCheckedChange }: { label?: string; checked?: boolean; disabled?: boolean; onCheckedChange?: Handler }) => {
   const box = <Checkbox checked={checked ?? false} disabled={disabled} onCheckedChange={(c) => onCheckedChange?.(c === true)} />;

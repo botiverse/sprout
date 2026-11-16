@@ -20,7 +20,10 @@ import type { Catalog, ComponentSpec, PropSchema } from "@genui/protocol";
 export const RAFT_UI_CATALOG_ID = "raft-ui";
 /** The raft-ui release the implementations are written against, and this catalog's own revision of it. */
 export const RAFT_UI_VERSION = "0.102.2";
-export const RAFT_UI_CATALOG_VERSION = `${RAFT_UI_VERSION}+1`;
+export const RAFT_UI_CATALOG_VERSION = `${RAFT_UI_VERSION}+2`;
+/** The most Unicode code points an Input's value may have, as a prop and in its change
+ *  event (one number: the event's limit is generated from the prop's, ruling 4). */
+export const INPUT_VALUE_MAX = 4000;
 
 const en = (...values: string[]): PropSchema => ({ kind: "enum", values });
 const str = (max = 500): PropSchema => ({ kind: "string", max });
@@ -75,10 +78,14 @@ export const RAFT_UI_COMPONENTS: Record<string, ComponentSpec> = {
   CardDescription: { props: {} },
   CardContent: { props: {} },
   CardFooter: { props: {} },
-  Input: { props: { label: str(120), value: str(2000), placeholder: str(200), type: en(...INPUT_TYPES), disabled: bool }, events: ["change"], children: false },
-  Checkbox: { props: { label: str(200), checked: bool, disabled: bool }, events: ["checkedChange"], children: false },
-  Switch: { props: { label: str(200), checked: bool, disabled: bool }, events: ["checkedChange"], children: false },
-  Tabs: { props: { value: str(80), defaultValue: str(80) }, events: ["valueChange"] },
+  // controlledProps: the control's own value. A value that does not fit refuses the
+  // frame; the change event's text has the same limit (protocol, ComponentSpec.controlledProps).
+  // Each may be left out: Input is then an uncontrolled field, Checkbox / Switch are off,
+  // Tabs shows `defaultValue`.
+  Input: { props: { label: str(120), value: str(INPUT_VALUE_MAX), placeholder: str(200), type: en(...INPUT_TYPES), disabled: bool }, controlledProps: ["value"], events: ["change"], children: false },
+  Checkbox: { props: { label: str(200), checked: bool, disabled: bool }, controlledProps: ["checked"], events: ["checkedChange"], children: false },
+  Switch: { props: { label: str(200), checked: bool, disabled: bool }, controlledProps: ["checked"], events: ["checkedChange"], children: false },
+  Tabs: { props: { value: str(80), defaultValue: str(80) }, controlledProps: ["value"], events: ["valueChange"] },
   TabsList: { props: { variant: en(...TABS_VARIANTS) } },
   TabsTab: { props: { value: str(80), disabled: bool } },
   TabsPanel: { props: { value: str(80) } },

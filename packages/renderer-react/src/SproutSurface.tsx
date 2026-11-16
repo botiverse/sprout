@@ -471,8 +471,11 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     const result = call("dispatch", surface, (s) =>
       s.dispatch({ surfaceId: latest.current.surfaceId, ...(generation === undefined ? {} : { surfaceGeneration: generation }), epoch: binding.e, frameRevision: frame.envelope.frameRevision, nodeId: node.i, name, handler: binding.h, args: payload.args }),
     );
-    // Not delivered: a text field keeps what was typed (textInput.tsx).
-    return result !== null && !result.diagnostics.some((d) => d.code === "INVALID_EVENT" || d.code === "STALE_EVENT");
+    // Not delivered: a text field keeps what was typed (textInput.tsx). The same when the
+    // frame the event led to was refused (a controlled value over its limit, ruling 4):
+    // the old picture stays, read-only, and the native field keeps its uncommitted text
+    // instead of being set back to the old picture's value.
+    return result !== null && !result.diagnostics.some((d) => d.code === "INVALID_EVENT" || d.code === "STALE_EVENT") && !(result.inert && result.inertReason === "frame-rejected" && !result.changed);
   }, [call, report]);
 
   const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {

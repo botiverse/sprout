@@ -75,6 +75,9 @@ export interface Diagnostic {
   line?: number;
   /** `i` of the node it is about, when there is one. */
   nodeId?: string;
+  /** The prop of that node it is about, when it is about one field (a controlled value
+   *  that refused the frame): for a hint next to the field. */
+  field?: string;
   /** Set by the host on what it hands on: "guest" for a diagnostic the guest put in its
    *  frame (a claim of untrusted code: nothing is concluded from it), "host" for what the
    *  validator or the session found. A frame from the guest must not carry it. */

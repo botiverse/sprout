@@ -18,7 +18,7 @@ import type { JsonValue, ResourceKind, VElement, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
 import type { SandboxBlock } from "@genui/runtime";
-import { TreeRefs, checkHandlerArguments, eventArgumentsKind, isSafeUrl, parseFrameText, shareTree, validateFrame } from "@genui/validator";
+import { TreeRefs, checkHandlerArguments, eventArgumentsKind, eventTextLimit, isSafeUrl, parseFrameText, shareTree, validateFrame } from "@genui/validator";
 import type { ValidatedFrame } from "@genui/validator";
 import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
@@ -1034,7 +1034,8 @@ export class SurfaceImpl implements Surface {
     }
     // The arguments, against the event's own schema: all of them or none (ruling 10).
     const node = findNode(this.frame!.tree, input.nodeId)!;
-    const checked = checkHandlerArguments(eventArgumentsKind(this.options.catalog, node.g, node.t, input.name), input.args ?? []);
+    // The text limit is the one of the component's controlled value (ruling 4: one number for both directions).
+    const checked = checkHandlerArguments(eventArgumentsKind(this.options.catalog, node.g, node.t, input.name), input.args ?? [], eventTextLimit(this.options.catalog, node.g, node.t));
     if (!checked.ok) {
       const diagnostic: SessionDiagnostic = { code: "INVALID_EVENT", phase: "event", message: `${input.name} of <${node.t}> was not delivered: ${checked.reason}`.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS), nodeId: node.i };
       call.diagnostics.push(diagnostic);

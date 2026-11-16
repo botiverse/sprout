@@ -21,6 +21,7 @@
         "props": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } },
         "events": { "type": "array", "items": { "type": "string" }, "description": "Event names: click for the JSX prop onClick." },
         "eventArgs": { "type": "object", "additionalProperties": { "enum": ["boolean", "string", "input", "pointer", "wheel", "key", "generic"] }, "description": "The argument schema of an event, by kind (genui.tree.v1.schema.json, x-genui-event-arguments), where it is not the protocol's default for the name." },
+        "controlledProps": { "type": "array", "items": { "type": "string" }, "uniqueItems": true, "description": "Props that hold the authoritative value of an input control (Input value, Checkbox checked). A wire value that does not fit its schema refuses the whole frame (LIMIT_EXCEEDED for a limit, INVALID_FRAME otherwise) with the node and the field; it is never dropped or cut. The text of the component's input / string events has the limit of its controlled string props (the smallest), not the protocol default." },
         "children": { "type": "boolean", "description": "false: children from the agent are ignored." },
         "svg": { "enum": ["root", "child"], "description": "root: svg itself. child: exists only inside one." },
         "content": {

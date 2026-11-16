@@ -67,6 +67,23 @@ export interface ComponentSpec {
   /** The argument schema of an event, by kind (events.ts), where it is not the protocol's
    *  default for that name (EVENT_ARGUMENTS, else "generic"). */
   eventArgs?: Readonly<Record<string, EventArgumentsKind>>;
+  /**
+   * Props that hold the AUTHORITATIVE value of an input control (Input `value`, Checkbox
+   * `checked`): what a person sees and edits. They are not display props:
+   *   - a value on the wire that does not fit its schema (another type, a text over its
+   *     limit, a number out of range) refuses the WHOLE frame: LIMIT_EXCEEDED for a
+   *     limit, INVALID_FRAME otherwise, with the node and the field (`Diagnostic.field`).
+   *     It is never dropped (the control would silently become uncontrolled) and never
+   *     cut. The picture before it stays, read-only; the host's native field keeps what
+   *     was typed;
+   *   - the text an "input" / "string" event of the component may carry is bounded by the
+   *     same schema: the smallest `max` of its controlled string props (events.ts says
+   *     MAX_EVENT_STRING_CHARS where there is none). One number for both directions; a
+   *     host that tightens the prop tightens the event.
+   * Whether the component may be used WITHOUT the prop (uncontrolled) is the component's
+   * own contract; a failed validation never decides it.
+   */
+  controlledProps?: readonly string[];
   /** false: children from the agent are ignored (inputs, dividers). */
   children?: boolean;
   /** An SVG element: "root" is `svg` itself, "child" exists only inside one. */

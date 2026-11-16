@@ -189,18 +189,52 @@ describe("the $event payload", () => {
     const field = m.container.querySelector<HTMLInputElement>("input")!;
     typeInto(field, "abc");
     expect(text(m.container)).toBe("3");
-    // 4001 characters: the session refuses the whole event; the guest still has "abc".
-    const long = "y".repeat(4001);
+    // The test catalog's Input.value holds 200 code points, so its change event does too
+    // (one limit, generated from the controlled prop). 200 are delivered ...
+    typeInto(field, "x".repeat(200));
+    expect(text(m.container)).toBe("200");
+    typeInto(field, "abc");
+    // ... 201: the session refuses the whole event; the guest still has "abc".
+    const long = "y".repeat(201);
     typeInto(field, long);
     expect(seen.codes("dispatch")).toEqual(["INVALID_EVENT"]);
     expect(text(m.container)).toBe("3");
     // The field keeps every character the person typed, and the frame says why it was not sent.
     expect(m.container.querySelector<HTMLInputElement>("input")!.value).toBe(long);
-    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("longer than 4000 characters");
+    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("longer than 200 characters");
     // Shorter again: delivered, and the draft is the guest's value again.
     typeInto(m.container.querySelector<HTMLInputElement>("input")!, "abcd");
     expect(text(m.container)).toBe("4");
     expect(m.container.querySelector<HTMLInputElement>("input")!.value).toBe("abcd");
+    m.unmount();
+  });
+
+  it("a controlled value the guest makes too long refuses the whole frame: the old picture is read-only and the field keeps what was typed", () => {
+    const seen = recorder();
+    // The guest doubles what was typed: 150 characters in, a value of 300 out (the limit is 200).
+    const source = `export default function A() {\n  const [v, setV] = useState("");\n  return <Stack><Input label="f" value={v} onChange={(e) => setV(e.target.value + e.target.value)} /><Text>{v.length}</Text></Stack>;\n}\n`;
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={source} onDiagnostics={seen.onDiagnostics} onResult={seen.onResult} />);
+    const field = m.container.querySelector<HTMLInputElement>("input")!;
+    typeInto(field, "ab");
+    expect(text(m.container)).toBe("4");
+    expect(field.value).toBe("abab");
+    const typed = "z".repeat(150);
+    typeInto(field, typed);
+    // The frame with value = 300 characters is refused as a whole, with the field named.
+    expect(seen.codes("dispatch")).toEqual(["LIMIT_EXCEEDED"]);
+    const last = seen.results.at(-1)!.result;
+    expect(last).toMatchObject({ changed: false, inert: true, inertReason: "frame-rejected" });
+    expect(last.diagnostics).toMatchObject([{ code: "LIMIT_EXCEEDED", field: "value" }]);
+    // The old picture, read-only ...
+    expect(text(m.container)).toBe("4");
+    expect(frame(m.container).getAttribute("data-sprout-inert")).toBe("frame-rejected");
+    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain('the controlled value "value" is 300 characters, the limit is 200');
+    // ... and the native field still holds every character that was typed: not the old
+    // value "abab", not a cut text, and no uncontrolled field.
+    const now = m.container.querySelector<HTMLInputElement>("input")!;
+    expect(now).toBe(field);
+    expect(now.value).toBe(typed);
+    expect(now.hasAttribute("data-unsent")).toBe(true);
     m.unmount();
   });
 

@@ -1,0 +1,445 @@
+{
+ "format": "genui.controlled-vectors/1",
+ "protocol": "genui.tree/1",
+ "handDerived": true,
+ "description": "HAND-DERIVED (DECISIONS-step5 item 4). Written from the ruling's text, not produced by an implementation. catalog: Field has the controlled prop value (text, at most 4 Unicode code points) and the display prop label (at most 4); Check has the controlled prop checked (boolean); Plain has a text prop value of at most 4 that is NOT declared controlled. frames: a frame validated against the catalog (profile portable/1); expect.rejected, expect.codes (all diagnostic codes, as a multiset), expect.field / expect.nodeId (of the one diagnostic of a refusal), expect.props (node id -> the validated props, when the frame is kept). A controlled value that does not fit refuses the whole frame, with LIMIT_EXCEEDED when it is over a limit and INVALID_FRAME otherwise; a display prop that does not fit is dropped with PROP_DROPPED and the rest of the frame is kept; nothing is ever cut. An astral character is ONE code point (two UTF-16 units). events: the text limit of an input / string event of a component (limit) and whether these arguments are delivered (valid) or the whole dispatch is refused: the limit is the controlled prop's, 4000 where the component has no controlled text prop.",
+ "catalog": {
+  "components": {
+   "Field": {
+    "props": {
+     "value": {
+      "kind": "string",
+      "max": 4
+     },
+     "label": {
+      "kind": "string",
+      "max": 4
+     }
+    },
+    "controlledProps": [
+     "value"
+    ],
+    "events": [
+     "change",
+     "valueChange"
+    ],
+    "children": false
+   },
+   "Check": {
+    "props": {
+     "checked": {
+      "kind": "boolean"
+     }
+    },
+    "controlledProps": [
+     "checked"
+    ],
+    "events": [
+     "checkedChange"
+    ],
+    "children": false
+   },
+   "Plain": {
+    "props": {
+     "value": {
+      "kind": "string",
+      "max": 4
+     }
+    },
+    "events": [
+     "change"
+    ],
+    "children": false
+   },
+   "Box": {
+    "props": {}
+   }
+  }
+ },
+ "frames": [
+  {
+   "name": "a controlled value at its limit is kept as it is",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/a",
+      "g": "c",
+      "t": "Field",
+      "p": {
+       "value": "abcd",
+       "label": "name"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": false,
+    "codes": [],
+    "props": {
+     "/a": {
+      "value": "abcd",
+      "label": "name"
+     }
+    }
+   }
+  },
+  {
+   "name": "four astral characters are four code points: kept",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/a",
+      "g": "c",
+      "t": "Field",
+      "p": {
+       "value": "😀😀😀😀"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": false,
+    "codes": [],
+    "props": {
+     "/a": {
+      "value": "😀😀😀😀"
+     }
+    }
+   }
+  },
+  {
+   "name": "a controlled value one code point over its limit refuses the whole frame",
+   "description": "Not dropped (the field would turn uncontrolled), not cut to abcd. The sibling that is fine is not drawn either.",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/s",
+      "g": "c",
+      "t": "Box",
+      "p": {},
+      "c": [
+       {
+        "i": "/s/a",
+        "g": "c",
+        "t": "Field",
+        "p": {
+         "value": "abcde"
+        },
+        "c": []
+       },
+       {
+        "i": "/s/b",
+        "g": "c",
+        "t": "Field",
+        "p": {
+         "value": "ok"
+        },
+        "c": []
+       }
+      ]
+     }
+    ]
+   },
+   "expect": {
+    "rejected": true,
+    "codes": [
+     "LIMIT_EXCEEDED"
+    ],
+    "field": "value",
+    "nodeId": "/s/a"
+   }
+  },
+  {
+   "name": "five astral characters are over a limit of four",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/a",
+      "g": "c",
+      "t": "Field",
+      "p": {
+       "value": "😀😀😀😀😀"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": true,
+    "codes": [
+     "LIMIT_EXCEEDED"
+    ],
+    "field": "value",
+    "nodeId": "/a"
+   }
+  },
+  {
+   "name": "a controlled value of another type refuses the frame as invalid",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/a",
+      "g": "c",
+      "t": "Field",
+      "p": {
+       "value": {
+        "text": "x"
+       }
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": true,
+    "codes": [
+     "INVALID_FRAME"
+    ],
+    "field": "value",
+    "nodeId": "/a"
+   }
+  },
+  {
+   "name": "a controlled boolean that is not a boolean refuses the frame",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/c",
+      "g": "c",
+      "t": "Check",
+      "p": {
+       "checked": "yes"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": true,
+    "codes": [
+     "INVALID_FRAME"
+    ],
+    "field": "checked",
+    "nodeId": "/c"
+   }
+  },
+  {
+   "name": "a controlled boolean is kept; a control without its controlled prop is legal",
+   "description": "Whether a control may be left uncontrolled is its catalog contract, not a result of validation.",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/c",
+      "g": "c",
+      "t": "Check",
+      "p": {
+       "checked": true
+      },
+      "c": []
+     },
+     {
+      "i": "/d",
+      "g": "c",
+      "t": "Check",
+      "p": {},
+      "c": []
+     },
+     {
+      "i": "/e",
+      "g": "c",
+      "t": "Field",
+      "p": {},
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": false,
+    "codes": [],
+    "props": {
+     "/c": {
+      "checked": true
+     },
+     "/d": {},
+     "/e": {}
+    }
+   }
+  },
+  {
+   "name": "a display prop over its limit is dropped with a diagnostic, not cut, and the frame is kept",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/a",
+      "g": "c",
+      "t": "Field",
+      "p": {
+       "value": "ok",
+       "label": "too long"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": false,
+    "codes": [
+     "PROP_DROPPED"
+    ],
+    "props": {
+     "/a": {
+      "value": "ok"
+     }
+    }
+   }
+  },
+  {
+   "name": "the same text prop on a component that does not declare it controlled is only dropped",
+   "frame": {
+    "protocol": "genui.tree/1",
+    "runtimeEpoch": 1,
+    "frameRevision": 1,
+    "root": [
+     {
+      "i": "/p",
+      "g": "c",
+      "t": "Plain",
+      "p": {
+       "value": "abcde"
+      },
+      "c": []
+     }
+    ]
+   },
+   "expect": {
+    "rejected": false,
+    "codes": [
+     "PROP_DROPPED"
+    ],
+    "props": {
+     "/p": {}
+    }
+   }
+  }
+ ],
+ "events": [
+  {
+   "component": "Field",
+   "event": "change",
+   "limit": 4,
+   "args": [
+    {
+     "$event": {
+      "value": "abcd"
+     }
+    }
+   ],
+   "valid": true
+  },
+  {
+   "component": "Field",
+   "event": "change",
+   "limit": 4,
+   "args": [
+    {
+     "$event": {
+      "value": "abcde"
+     }
+    }
+   ],
+   "valid": false
+  },
+  {
+   "component": "Field",
+   "event": "change",
+   "limit": 4,
+   "args": [
+    {
+     "$event": {
+      "value": "😀😀😀😀"
+     }
+    }
+   ],
+   "valid": true
+  },
+  {
+   "component": "Field",
+   "event": "change",
+   "limit": 4,
+   "args": [
+    {
+     "$event": {
+      "value": "😀😀😀😀😀"
+     }
+    }
+   ],
+   "valid": false
+  },
+  {
+   "component": "Field",
+   "event": "valueChange",
+   "limit": 4,
+   "args": [
+    "abcd"
+   ],
+   "valid": true
+  },
+  {
+   "component": "Field",
+   "event": "valueChange",
+   "limit": 4,
+   "args": [
+    "abcde"
+   ],
+   "valid": false
+  },
+  {
+   "component": "Plain",
+   "event": "change",
+   "limit": 4000,
+   "args": [
+    {
+     "$event": {
+      "value": "abcde"
+     }
+    }
+   ],
+   "valid": true
+  },
+  {
+   "component": "Check",
+   "event": "checkedChange",
+   "limit": 4000,
+   "args": [
+    true
+   ],
+   "valid": true
+  }
+ ]
+}

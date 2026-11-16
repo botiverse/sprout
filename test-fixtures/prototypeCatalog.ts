@@ -14,6 +14,7 @@ type Prop =
   | { kind: "pattern"; chars: string; max: number }
   | { kind: "transform"; target: "css" | "svg" };
 interface Entry {
+  controlledProps?: readonly string[];
   props: Record<string, Prop>;
   events?: readonly string[];
   children?: boolean;
@@ -108,10 +109,10 @@ const COMPONENTS: Record<string, Entry> = {
   CardDescription: { props: {} },
   CardContent: { props: {} },
   CardFooter: { props: {} },
-  Input: { props: { label: str(120), value: str(2000), placeholder: str(200), type: en(...INPUT_TYPES), disabled: bool }, events: ["change"], children: false },
-  Checkbox: { props: { label: str(200), checked: bool, disabled: bool }, events: ["checkedChange"], children: false },
-  Switch: { props: { label: str(200), checked: bool, disabled: bool }, events: ["checkedChange"], children: false },
-  Tabs: { props: { value: str(80), defaultValue: str(80) }, events: ["valueChange"] },
+  Input: { props: { label: str(120), value: str(4000), placeholder: str(200), type: en(...INPUT_TYPES), disabled: bool }, controlledProps: ["value"], events: ["change"], children: false },
+  Checkbox: { props: { label: str(200), checked: bool, disabled: bool }, controlledProps: ["checked"], events: ["checkedChange"], children: false },
+  Switch: { props: { label: str(200), checked: bool, disabled: bool }, controlledProps: ["checked"], events: ["checkedChange"], children: false },
+  Tabs: { props: { value: str(80), defaultValue: str(80) }, controlledProps: ["value"], events: ["valueChange"] },
   TabsList: { props: { variant: en(...TABS_VARIANTS) } },
   TabsTab: { props: { value: str(80), disabled: bool } },
   TabsPanel: { props: { value: str(80) } },

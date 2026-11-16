@@ -200,6 +200,15 @@ has ONE argument schema, named by a kind (`src/events.ts`; the schema's
 | `generic` | none, or one `$event` with `type` | every other event |
 
 A catalog component may name another kind for one of its events (`eventArgs`).
+A component with `controlledProps` (the control's own value: `Input.value`,
+`Checkbox.checked`) bounds the text of its `input` / `string` events by the smallest
+`max` of its controlled string props instead of 4000: one number for what the field may
+be given and what it may send (`eventTextLimit` in the validator). On the way in, a
+controlled value that does not fit its schema refuses the WHOLE frame (`LIMIT_EXCEEDED`
+for a limit, `INVALID_FRAME` otherwise; the diagnostic has `nodeId` and `field`): it is
+not dropped (the control would silently turn uncontrolled) and not cut. Other props
+that do not fit are dropped with `PROP_DROPPED`, never shortened. Hand-derived cases:
+`vectors/controlled.json`.
 Arguments that do not fit (another count or type, a field that is not listed, a number
 that is not finite, `value` over 4000 code points, `type` / `key` / `code` over 64) are
 refused AS A WHOLE with `INVALID_EVENT` and the guest is not called: nothing is cut,

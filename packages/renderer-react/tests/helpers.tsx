@@ -17,7 +17,7 @@ export const TEST_CATALOG: Catalog = {
     Stack: { props: {} },
     Text: { props: { tone: { kind: "enum", values: ["default", "muted"] } } },
     Button: { props: { disabled: { kind: "boolean" } }, events: ["click"] },
-    Input: { props: { value: { kind: "string", max: 200 }, label: { kind: "string", max: 80 } }, events: ["change"], children: false },
+    Input: { props: { value: { kind: "string", max: 200 }, label: { kind: "string", max: 80 } }, controlledProps: ["value"], events: ["change"], children: false },
     Checkbox: { props: { checked: { kind: "boolean" } }, events: ["checkedChange"], children: false },
     Link: { props: { href: { kind: "url" } }, events: ["click"] },
     Bomb: { props: {} },
@@ -29,7 +29,7 @@ export const TEST_CATALOG: Catalog = {
 type Kids = { children?: ReactNode };
 function TestInput({ value, label, onChange }: { value?: string; label?: string; onChange?: (event: { $event: { value: string } }) => void }) {
   const guard = useTextInputGuard<HTMLInputElement>(value, (event) => onChange?.({ $event: { value: event.currentTarget.value } }));
-  return <input aria-label={label} {...(guard.value === undefined ? {} : { value: guard.value })} onChange={guard.onChange} onCompositionStart={guard.onCompositionStart} onCompositionEnd={guard.onCompositionEnd} />;
+  return <input aria-label={label} {...(guard.value === undefined ? {} : { value: guard.value })} onChange={guard.onChange} onCompositionStart={guard.onCompositionStart} onCompositionEnd={guard.onCompositionEnd} {...(guard.unsent ? { "data-unsent": "" } : {})} />;
 }
 function TestLink({ href, onClick, children }: Kids & { href?: string; onClick?: () => void }) {
   const surface = useSproutSurface();

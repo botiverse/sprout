@@ -397,15 +397,17 @@ describe("the cause a request was refused under travels with THAT request", () =
   });
 });
 
-describe("the coordinator suspended ITSELF for want of permission (its own 'authorization')", () => {
-  // The coordinator does that when a request's STATUS is reconciled as FORBIDDEN by the server
-  // (`reconcileRequestStatus`). Nothing in the bridge's request path calls it today (a sent
-  // request's FORBIDDEN outcome suspends nothing: the test above), so this test makes that
-  // reconciliation directly on the bridge's session; everything after it is the page's path.
+describe("INJECTED: the host explicitly revoked this surface's permission (the bridge's public suspend, cause 'authorization')", () => {
+  // This is an injection, not a revocation that a real request brought about. An ordinary
+  // write or action answered FORBIDDEN suspends nothing (the test above: one refusal says
+  // nothing about the next request). A surface-level revocation is something the HOST
+  // confirms (a status query that comes back FORBIDDEN) and then tells the bridge through its
+  // public `suspendExternalCapabilities({ cause: "authorization" })`. This demo has no
+  // status-query wiring, so the test makes that one call itself, as such a host would;
+  // everything after it is the page's own path.
   it("a later click is refused in the bridge with the cause 'authorization' frozen on its event: said as 'no permission', never as the access token; the connection was never refused", async () => {
     const a = await setup();
-    const identity = ident("editor-block", "demo-message-1");
-    a.host.bridge.session.reconcileRequestStatus({ kind: "denied", identity, id: "a.0", code: "FORBIDDEN", message: "Actor lacks write permission for surface" } as never);
+    a.host.bridge.suspendExternalCapabilities({ cause: "authorization", reason: "the host revoked this surface's permission (injected by the test)" });
     expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(true);
     expect(a.host.bridge.session.suspensionCause).toBe("authorization");
     expect(a.connection.accessRefused).toBe(false);

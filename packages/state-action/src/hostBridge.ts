@@ -97,6 +97,8 @@ export interface BridgeResultReceipt {
   readonly surfaceGeneration?: number;
   readonly requestId: string;
   readonly status: string;
+  readonly uncertain?: boolean;
+  readonly reason?: string;
   readonly committedStateRevision?: number;
   readonly state?: Record<string, JsonValue>;
 }
@@ -165,7 +167,7 @@ export type BridgeInteractionOutcomeEvent =
       readonly dispatchSeq: number;
       readonly kind: "action";
       readonly requestId: string;
-      readonly result: "sent" | "not-sent" | "conflict" | "denied";
+      readonly result: "sent" | "not-sent" | "conflict" | "denied" | "uncertain";
       readonly code?: string;
     };
 
@@ -204,12 +206,44 @@ export interface SurfaceHostAdapters {
   emitAction?: (effect: BridgeActionEffect, reply: (receipt: BridgeResultReceipt) => void) => void;
 }
 
+export interface BridgeResultInfo {
+  readonly revisionSpace?: "authority" | "local" | "preview" | string;
+  readonly sourceRevision?: number | null;
+  /** Optional `Surface` instance / mount incarnation handle so retired incarnations cannot re-bind or advance frames. */
+  readonly surface?: unknown;
+}
+
 export interface SurfaceHostBridge {
   readonly session: ClientStateSession;
   readonly coordinator: StateCoordinator;
   readonly adapters: SurfaceHostAdapters;
-  onResult(result: BridgeFrameResultLike, kind: string): void;
+  onResult(result: BridgeFrameResultLike, kind: string, info?: BridgeResultInfo): void;
+  /**
+   * Explicitly binds (or re-binds after `unbindSource`) the active `Surface` incarnation and real
+   * host `sourceRevision` (`source-unbind-api.md`), invalidating any old gesture tokens even when
+   * numeric frame tuples coincide.
+   */
+  bindSource(params: {
+    readonly sourceRevision: number;
+    readonly runtimeEpoch?: number;
+    readonly frameRevision?: number;
+    readonly finished: boolean;
+    readonly surface?: unknown;
+  }): boolean;
+  /**
+   * Retires the bridge's active source binding synchronously and idempotently without fabricating a
+   * synthetic `sourceRevision` (`source-unbind-api.md`): clears pending gestures, withdraws never-external
+   * writes (`SOURCE_UNBOUND`), cancels waiting/never-external actions (`SOURCE_UNBOUND`), and keeps
+   * already-external requests frozen for exact reconciliation without reviving withdrawn work.
+   */
+  unbindSource(reason?: string): void;
   notifyTrustedGesture(params?: { allowedAction?: string }): UserActivationToken | null;
+  /**
+   * Bounded explicit same-envelope recovery for an `uncertain` action (`R2`):
+   * resends the exact frozen `EmitActionInput` + `frozenGesture` (including original `sourceRevision`
+   * and `saveOperations` even after a source switch). Returns `true` when a retry attempt was launched.
+   */
+  retryUncertainAction(requestId?: string, onResult?: (receipt: BridgeResultReceipt) => void): boolean;
   applyPush(push: SurfaceHostPush): BridgeStateReceipt | null;
   dispose(): void;
 }
@@ -249,6 +283,20 @@ interface InFlightStateTrack {
   reply: (receipt: BridgeStateReceipt) => void;
   timerId: unknown | null;
   sendGeneration: number;
+}
+
+interface InFlightActionTrack {
+  readonly requestId: string;
+  readonly frozenRequest: EmitActionInput;
+  readonly frozenGesture: SurfaceHostGestureMeta;
+  readonly coalescedGuestOpIds: readonly string[];
+  readonly guestStateReplies: Map<string, { reply: (receipt: BridgeStateReceipt) => void; dispatchSeq: number }>;
+  readonly dispatchSeq: number;
+  initialReply: ((receipt: BridgeResultReceipt) => void) | null;
+  readonly retryResultListeners: Array<(receipt: BridgeResultReceipt) => void>;
+  timerId: unknown | null;
+  sendGeneration: number;
+  uncertain: boolean;
 }
 
 interface WaitingActionTrack {
@@ -308,10 +356,54 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
   let disposed = false;
   let dispatchSeq = 0;
-  let latestSourceRevision = 1;
-  let committedFrame = { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 0 };
+  let latestSourceRevision: number | null = null;
+  let committedFrame: { sourceRevision: number; runtimeEpoch: number; frameRevision: number } | null = null;
+  let currentIncarnation: unknown = undefined;
   let pendingToken: UserActivationToken | null = null;
   let pendingTokenClearTimer: unknown | null = null;
+
+  const retiredObjectIncarnations = new WeakSet<object>();
+  const retiredPrimitiveIncarnations = new Set<string | symbol | number>();
+  const handedToTransportOpIds = new Set<string>();
+  const handedToTransportActIds = new Set<string>();
+
+  const isRetiredIncarnation = (inc: unknown): boolean => {
+    if (inc === undefined || inc === null) return false;
+    if (typeof inc === "object") return retiredObjectIncarnations.has(inc);
+    if (typeof inc === "string" || typeof inc === "symbol" || typeof inc === "number") {
+      return retiredPrimitiveIncarnations.has(inc);
+    }
+    return false;
+  };
+
+  const retireIncarnation = (inc: unknown): void => {
+    if (inc === undefined || inc === null) return;
+    if (typeof inc === "object") {
+      retiredObjectIncarnations.add(inc);
+    } else if (typeof inc === "string" || typeof inc === "symbol" || typeof inc === "number") {
+      if (retiredPrimitiveIncarnations.size >= 256 && !retiredPrimitiveIncarnations.has(inc)) {
+        const oldest = retiredPrimitiveIncarnations.values().next().value;
+        if (oldest !== undefined) retiredPrimitiveIncarnations.delete(oldest);
+      }
+      retiredPrimitiveIncarnations.add(inc);
+    }
+  };
+
+  const rememberHandedOpId = (opId: string): void => {
+    if (handedToTransportOpIds.size >= 256 && !handedToTransportOpIds.has(opId)) {
+      const oldest = handedToTransportOpIds.values().next().value;
+      if (oldest !== undefined) handedToTransportOpIds.delete(oldest);
+    }
+    handedToTransportOpIds.add(opId);
+  };
+
+  const rememberHandedActId = (reqId: string): void => {
+    if (handedToTransportActIds.size >= 256 && !handedToTransportActIds.has(reqId)) {
+      const oldest = handedToTransportActIds.values().next().value;
+      if (oldest !== undefined) handedToTransportActIds.delete(oldest);
+    }
+    handedToTransportActIds.add(reqId);
+  };
 
   const stateListeners = new Set<(receipt: BridgeStateReceipt) => void>();
   const plannedStates = new Map<string, PlannedStateEntry>();
@@ -320,12 +412,14 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     string,
     { reply: (receipt: BridgeStateReceipt) => void; dispatchSeq: number }
   >();
+  const coalescedGuestOpToActionTrack = new Map<string, InFlightActionTrack>();
   const queuedStateReplies = new Map<
     string,
     { reply: (receipt: BridgeStateReceipt) => void; dispatchSeq: number }
   >();
   const inFlightStates = new Map<string, InFlightStateTrack>();
   const sentLocalOperationIds = new Set<string>();
+  let inFlightAction: InFlightActionTrack | null = null;
   let waitingAction: WaitingActionTrack | null = null;
 
   const rememberSentOperationId = (opId: string): void => {
@@ -361,7 +455,11 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     for (const diagnostic of session.drainDiagnostics()) {
       options.onDiagnostic?.(diagnostic);
       emitLog(
-        diagnostic.code === "WRITE_UNCERTAIN" ? "warn" : "error",
+        diagnostic.code === "WRITE_UNCERTAIN" ||
+          diagnostic.code === "RESULT_UNCONFIRMED" ||
+          diagnostic.code === "SOURCE_UNBOUND"
+          ? "warn"
+          : "error",
         `${diagnostic.code}: ${diagnostic.message}`,
         diagnostic.code,
       );
@@ -377,7 +475,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     }
   };
 
-  const clearUncertainTimer = (track: InFlightStateTrack): void => {
+  const clearUncertainTimer = (track: { timerId: unknown | null }): void => {
     if (track.timerId !== null) {
       scheduler.clearTimer(track.timerId);
       track.timerId = null;
@@ -414,37 +512,104 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     }, ms);
   };
 
+  const transitionActionToUncertain = (actionTrack: InFlightActionTrack, reason: string): void => {
+    if (disposed || inFlightAction !== actionTrack) return;
+    clearUncertainTimer(actionTrack);
+    const frozen = session.markActionUncertain(actionTrack.requestId, reason, now());
+    drainDiagnostics();
+    if (!frozen) return;
+
+    actionTrack.uncertain = true;
+
+    for (const [opId, st] of actionTrack.guestStateReplies.entries()) {
+      emitOutcome({
+        dispatchSeq: st.dispatchSeq,
+        kind: "write",
+        operationId: opId,
+        result: "uncertain",
+        code: "STATE_UNCERTAIN",
+      });
+      st.reply({
+        ...where,
+        type: "uncertain",
+        operationId: opId,
+        reason,
+      });
+    }
+
+    emitLog("warn", `action ${actionTrack.frozenRequest.action} uncertain: ${reason}`, "RESULT_UNCONFIRMED");
+    emitOutcome({
+      dispatchSeq: actionTrack.dispatchSeq,
+      kind: "action",
+      requestId: actionTrack.requestId,
+      result: "uncertain",
+      code: "RESULT_UNCONFIRMED",
+    });
+
+    const uncertainReceipt: BridgeResultReceipt = {
+      ...where,
+      requestId: actionTrack.requestId,
+      status: "uncertain: RESULT_UNCONFIRMED",
+      uncertain: true,
+      reason,
+    };
+    if (actionTrack.initialReply !== null) {
+      const r = actionTrack.initialReply;
+      actionTrack.initialReply = null;
+      r(uncertainReceipt);
+    }
+    if (actionTrack.retryResultListeners.length > 0) {
+      const listeners = actionTrack.retryResultListeners.splice(0, actionTrack.retryResultListeners.length);
+      for (const listener of listeners) {
+        listener(uncertainReceipt);
+      }
+    }
+  };
+
+  const armActionUncertainTimer = (actionTrack: InFlightActionTrack): void => {
+    clearUncertainTimer(actionTrack);
+    const ms = options.uncertainAfterMs;
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return;
+    const expectedGen = actionTrack.sendGeneration;
+    actionTrack.timerId = scheduler.setTimer(() => {
+      actionTrack.timerId = null;
+      if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
+      transitionActionToUncertain(actionTrack, `No response within ${ms}ms`);
+    }, ms);
+  };
+
   const settleWaitingActionIfResolved = (): void => {
-    if (!waitingAction || disposed) return;
+    if (!waitingAction || disposed || inFlightAction !== null) return;
     const readyReq = session.takeReadyAction();
     if (readyReq && readyReq.requestId === waitingAction.requestId) {
       const current = waitingAction;
       waitingAction = null;
-      void transmitAction(readyReq, current.gesture, current.reply, [], current.dispatchSeq);
+      startOutboundAction(readyReq, current.gesture, current.reply, [], current.dispatchSeq);
       return;
     }
     const status = session.getActionStatus(waitingAction.requestId);
     if (status && status.status === "not_sent") {
       const current = waitingAction;
       waitingAction = null;
-      emitLog("warn", `action ${status.action} not sent: WRITE_NOT_SAVED`, "WRITE_NOT_SAVED");
+      const cancelCode = status.code === "SOURCE_UNBOUND" ? "SOURCE_UNBOUND" : "WRITE_NOT_SAVED";
+      emitLog("warn", `action ${status.action} not sent: ${cancelCode}`, cancelCode);
       emitOutcome({
         dispatchSeq: current.dispatchSeq,
         kind: "action",
         requestId: current.requestId,
         result: "not-sent",
-        code: "WRITE_NOT_SAVED",
+        code: cancelCode,
       });
       current.reply({
         ...where,
         requestId: current.requestId,
-        status: "not sent: WRITE_NOT_SAVED",
+        status: `not sent: ${cancelCode}`,
       });
     }
   };
 
   const promoteNextQueuedWriteIfOutbound = (): void => {
-    if (disposed) return;
+    if (disposed || inFlightAction !== null) return;
     const outbound = session.currentOutboundProposal();
     if (!outbound || inFlightStates.has(outbound.operationId)) return;
     const queued = queuedStateReplies.get(outbound.operationId);
@@ -453,76 +618,88 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     startOutboundWrite(outbound, queued.reply, false, queued.dispatchSeq);
   };
 
-  const handleStateOutcome = (operationId: string, outcome: ProposeStateOutcome): void => {
+  const handleStateOutcome = (expectedOperationId: string, outcome: ProposeStateOutcome): void => {
     if (disposed) return;
-    const track = inFlightStates.get(operationId);
-    if (track) {
-      clearUncertainTimer(track);
-      inFlightStates.delete(operationId);
+    const track = inFlightStates.get(expectedOperationId);
+    if (!track) return;
+
+    if (!outcome || typeof outcome !== "object" || typeof outcome.operationId !== "string") {
+      emitLog("error", `STALE_RECEIPT: Ignored malformed state outcome for "${expectedOperationId}"`, "STALE_RECEIPT");
+      return;
     }
 
-    const withIdentity: ProposeStateOutcome = outcome.identity ? outcome : { ...outcome, identity };
-    session.applyServerOutcome(withIdentity);
-    drainDiagnostics();
+    const withIdentity: ProposeStateOutcome = outcome.identity !== undefined ? outcome : { ...outcome, identity };
+    if (withIdentity.operationId !== expectedOperationId) {
+      session.applyServerOutcomeWithStatus(withIdentity);
+      drainDiagnostics();
+      return;
+    }
 
-    if (track) {
-      if (track.isInit) {
-        if (withIdentity.kind === "accepted" || withIdentity.kind === "conflict") {
-          track.reply({
-            ...where,
-            type: "snapshot",
-            operationId: withIdentity.operationId,
-            revision: withIdentity.revision,
-            state: asReceiptState(withIdentity.state),
-          });
-        }
-      } else if (withIdentity.kind === "accepted") {
-        emitLog("info", `accepted ${withIdentity.operationId} -> revision ${withIdentity.revision}`);
-        emitOutcome({
-          dispatchSeq: track.dispatchSeq,
-          kind: "write",
-          operationId: withIdentity.operationId,
-          result: "saved",
-        });
+    const appliedRes = session.applyServerOutcomeWithStatus(withIdentity);
+    drainDiagnostics();
+    if (!appliedRes.applied) {
+      return;
+    }
+
+    clearUncertainTimer(track);
+    inFlightStates.delete(expectedOperationId);
+
+    if (track.isInit) {
+      if (withIdentity.kind === "accepted" || withIdentity.kind === "conflict") {
         track.reply({
           ...where,
-          type: "accepted",
+          type: "snapshot",
           operationId: withIdentity.operationId,
           revision: withIdentity.revision,
           state: asReceiptState(withIdentity.state),
-        });
-      } else if (withIdentity.kind === "conflict") {
-        emitLog("warn", `conflict ${withIdentity.operationId} -> revision ${withIdentity.revision}`, "STATE_CONFLICT");
-        emitOutcome({
-          dispatchSeq: track.dispatchSeq,
-          kind: "write",
-          operationId: withIdentity.operationId,
-          result: "conflict",
-          code: "STATE_CONFLICT",
-        });
-        track.reply({
-          ...where,
-          type: "conflict",
-          operationId: withIdentity.operationId,
-          revision: withIdentity.revision,
-          state: asReceiptState(withIdentity.state),
-        });
-      } else {
-        emitLog("error", `denied ${withIdentity.operationId}: ${withIdentity.code}`, withIdentity.code);
-        emitOutcome({
-          dispatchSeq: track.dispatchSeq,
-          kind: "write",
-          operationId: withIdentity.operationId,
-          result: withIdentity.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied",
-          code: withIdentity.code,
-        });
-        track.reply({
-          ...where,
-          type: "denied",
-          operationId: withIdentity.operationId,
-          code: withIdentity.code,
         });
       }
+    } else if (withIdentity.kind === "accepted") {
+      emitLog("info", `accepted ${withIdentity.operationId} -> revision ${withIdentity.revision}`);
+      emitOutcome({
+        dispatchSeq: track.dispatchSeq,
+        kind: "write",
+        operationId: withIdentity.operationId,
+        result: "saved",
+      });
+      track.reply({
+        ...where,
+        type: "accepted",
+        operationId: withIdentity.operationId,
+        revision: withIdentity.revision,
+        state: asReceiptState(withIdentity.state),
+      });
+    } else if (withIdentity.kind === "conflict") {
+      emitLog("warn", `conflict ${withIdentity.operationId} -> revision ${withIdentity.revision}`, "STATE_CONFLICT");
+      emitOutcome({
+        dispatchSeq: track.dispatchSeq,
+        kind: "write",
+        operationId: withIdentity.operationId,
+        result: "conflict",
+        code: "STATE_CONFLICT",
+      });
+      track.reply({
+        ...where,
+        type: "conflict",
+        operationId: withIdentity.operationId,
+        revision: withIdentity.revision,
+        state: asReceiptState(withIdentity.state),
+      });
+    } else {
+      emitLog("error", `denied ${withIdentity.operationId}: ${withIdentity.code}`, withIdentity.code);
+      emitOutcome({
+        dispatchSeq: track.dispatchSeq,
+        kind: "write",
+        operationId: withIdentity.operationId,
+        result: withIdentity.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied",
+        code: withIdentity.code,
+      });
+      track.reply({
+        ...where,
+        type: "denied",
+        operationId: withIdentity.operationId,
+        code: withIdentity.code,
+      });
     }
 
     promoteNextQueuedWriteIfOutbound();
@@ -531,6 +708,8 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
   const transmitWriteAttempt = async (proposal: ProposeStateInput, track: InFlightStateTrack, expectedGen: number): Promise<void> => {
     rememberSentOperationId(proposal.operationId);
+    rememberHandedOpId(proposal.operationId);
+    session.markInFlightHandedToTransport(proposal.operationId);
     armUncertainTimer(track);
     try {
       const outcome = await transport.sendStateProposal(proposal);
@@ -579,13 +758,185 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     void transmitWriteAttempt(proposal, track, track.sendGeneration);
   };
 
-  const transmitAction = async (
+  const handleActionOutcome = (actionTrack: InFlightActionTrack, outcome: EmitActionOutcome): void => {
+    if (disposed || inFlightAction !== actionTrack) return;
+    const saveOpId = actionTrack.frozenRequest.saveOperations?.operationId;
+
+    if (!outcome || typeof outcome !== "object" || typeof outcome.requestId !== "string") {
+      emitLog("error", `STALE_RECEIPT: Ignored malformed action outcome for "${actionTrack.requestId}"`, "STALE_RECEIPT");
+      return;
+    }
+
+    const withIdentity: EmitActionOutcome = outcome.identity !== undefined ? outcome : { ...outcome, identity };
+    if (withIdentity.requestId !== actionTrack.requestId) {
+      session.applyActionOutcomeWithStatus(withIdentity, saveOpId);
+      drainDiagnostics();
+      return;
+    }
+
+    const appliedRes = session.applyActionOutcomeWithStatus(withIdentity, saveOpId);
+    drainDiagnostics();
+    if (!appliedRes.applied) {
+      return;
+    }
+
+    clearUncertainTimer(actionTrack);
+    actionTrack.uncertain = false;
+    if (inFlightAction === actionTrack) {
+      inFlightAction = null;
+    }
+    for (const opId of actionTrack.coalescedGuestOpIds) {
+      coalescedGuestOpToActionTrack.delete(opId);
+    }
+
+    let finalActionReceipt: BridgeResultReceipt;
+    if (withIdentity.kind === "receipt") {
+      const stateRev = withIdentity.stateRevision ?? withIdentity.committedStateRevision;
+      for (const [opId, st] of actionTrack.guestStateReplies.entries()) {
+        emitOutcome({ dispatchSeq: st.dispatchSeq, kind: "write", operationId: opId, result: "saved" });
+        st.reply({
+          ...where,
+          type: "accepted",
+          operationId: opId,
+          revision: stateRev,
+          state: asReceiptState(withIdentity.state),
+        });
+      }
+      actionTrack.guestStateReplies.clear();
+      emitLog(
+        "info",
+        `action ${actionTrack.frozenRequest.action} ${withIdentity.actionId}: ${withIdentity.status} on revision ${withIdentity.committedStateRevision}`,
+      );
+      emitOutcome({
+        dispatchSeq: actionTrack.dispatchSeq,
+        kind: "action",
+        requestId: actionTrack.requestId,
+        result: "sent",
+      });
+      finalActionReceipt = {
+        ...where,
+        requestId: actionTrack.requestId,
+        status: withIdentity.status === "queued" ? "queued for the agent" : "duplicate (already queued)",
+        committedStateRevision: withIdentity.committedStateRevision,
+        state: asReceiptState(withIdentity.state),
+      };
+    } else if (withIdentity.kind === "conflict") {
+      for (const [opId, st] of actionTrack.guestStateReplies.entries()) {
+        emitOutcome({
+          dispatchSeq: st.dispatchSeq,
+          kind: "write",
+          operationId: opId,
+          result: "conflict",
+          code: "STATE_CONFLICT",
+        });
+        st.reply({
+          ...where,
+          type: "conflict",
+          operationId: opId,
+          revision: withIdentity.currentStateRevision,
+          state: asReceiptState(withIdentity.state),
+        });
+      }
+      actionTrack.guestStateReplies.clear();
+      emitLog(
+        "warn",
+        `action ${actionTrack.frozenRequest.action} conflict at revision ${withIdentity.currentStateRevision} (expected ${actionTrack.frozenRequest.expectedStateRevision})`,
+        "STATE_CONFLICT",
+      );
+      emitOutcome({
+        dispatchSeq: actionTrack.dispatchSeq,
+        kind: "action",
+        requestId: actionTrack.requestId,
+        result: "conflict",
+        code: "STATE_CONFLICT",
+      });
+      finalActionReceipt = {
+        ...where,
+        requestId: actionTrack.requestId,
+        status: "conflict: the state changed first; not sent",
+        committedStateRevision: withIdentity.currentStateRevision,
+        state: asReceiptState(withIdentity.state),
+      };
+    } else {
+      for (const [opId, st] of actionTrack.guestStateReplies.entries()) {
+        emitOutcome({
+          dispatchSeq: st.dispatchSeq,
+          kind: "write",
+          operationId: opId,
+          result: withIdentity.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied",
+          code: withIdentity.code,
+        });
+        st.reply({
+          ...where,
+          type: "denied",
+          operationId: opId,
+          code: withIdentity.code,
+        });
+      }
+      actionTrack.guestStateReplies.clear();
+      emitLog(
+        "error",
+        `action ${actionTrack.frozenRequest.action} denied: ${withIdentity.code}: ${withIdentity.message}`,
+        withIdentity.code,
+      );
+      emitOutcome({
+        dispatchSeq: actionTrack.dispatchSeq,
+        kind: "action",
+        requestId: actionTrack.requestId,
+        result: "denied",
+        code: withIdentity.code,
+      });
+      finalActionReceipt = {
+        ...where,
+        requestId: actionTrack.requestId,
+        status: `denied: ${withIdentity.code}`,
+      };
+    }
+
+    if (actionTrack.initialReply !== null) {
+      const r = actionTrack.initialReply;
+      actionTrack.initialReply = null;
+      r(finalActionReceipt);
+    }
+    if (actionTrack.retryResultListeners.length > 0) {
+      const listeners = actionTrack.retryResultListeners.splice(0, actionTrack.retryResultListeners.length);
+      for (const listener of listeners) {
+        listener(finalActionReceipt);
+      }
+    }
+
+    promoteNextQueuedWriteIfOutbound();
+    settleWaitingActionIfResolved();
+  };
+
+  const transmitActionAttempt = async (actionTrack: InFlightActionTrack, expectedGen: number): Promise<void> => {
+    const saveOpId = actionTrack.frozenRequest.saveOperations?.operationId;
+    if (saveOpId) {
+      rememberSentOperationId(saveOpId);
+      rememberHandedOpId(saveOpId);
+    }
+    rememberHandedActId(actionTrack.requestId);
+    session.markActionHandedToTransport(actionTrack.requestId);
+    armActionUncertainTimer(actionTrack);
+
+    try {
+      const outcome = await transport.sendAction!(actionTrack.frozenRequest, actionTrack.frozenGesture);
+      if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
+      handleActionOutcome(actionTrack, outcome);
+    } catch (err) {
+      if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
+      const reason = err instanceof Error ? err.message : "Action transport failed";
+      transitionActionToUncertain(actionTrack, reason);
+    }
+  };
+
+  const startOutboundAction = (
     request: EmitActionInput,
     gesture: SurfaceHostGestureMeta,
     reply: (receipt: BridgeResultReceipt) => void,
     coalescedGuestOpIds: readonly string[],
     seq: number,
-  ): Promise<void> => {
+  ): void => {
     if (!transport.sendAction) {
       for (const opId of coalescedGuestOpIds) {
         const st = coalescedStateReplies.get(opId);
@@ -596,181 +947,54 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return;
     }
 
-    const saveOpId = request.saveOperations?.operationId;
-    if (saveOpId) rememberSentOperationId(saveOpId);
-
-    let outcome: EmitActionOutcome;
-    try {
-      outcome = await transport.sendAction(request, gesture);
-    } catch (err) {
-      if (disposed) return;
-      const msg = err instanceof Error ? err.message : "Action transport failed";
-      if (saveOpId) {
-        session.markInFlightUncertain(msg, now());
-        session.markSubmittedActionTransportFailed(request.requestId, msg, "STATE_UNCERTAIN");
-        drainDiagnostics();
-        for (const opId of coalescedGuestOpIds) {
-          const st = coalescedStateReplies.get(opId);
-          coalescedStateReplies.delete(opId);
-          if (st) {
-            emitOutcome({
-              dispatchSeq: st.dispatchSeq,
-              kind: "write",
-              operationId: opId,
-              result: "uncertain",
-              code: "STATE_UNCERTAIN",
-            });
-            st.reply({
-              ...where,
-              type: "uncertain",
-              operationId: opId,
-              reason: msg,
-            });
-          }
-        }
-        emitLog("warn", `action ${request.action} transport uncertain: ${msg}`, "STATE_UNCERTAIN");
-        emitOutcome({
-          dispatchSeq: seq,
-          kind: "action",
-          requestId: request.requestId,
-          result: "not-sent",
-          code: "STATE_UNCERTAIN",
-        });
-        reply({
-          ...where,
-          requestId: request.requestId,
-          status: "not sent: STATE_UNCERTAIN",
-        });
-        return;
+    const guestStateReplies = new Map<string, { reply: (receipt: BridgeStateReceipt) => void; dispatchSeq: number }>();
+    for (const opId of coalescedGuestOpIds) {
+      const st = coalescedStateReplies.get(opId);
+      if (st) {
+        coalescedStateReplies.delete(opId);
+        guestStateReplies.set(opId, st);
       }
-      session.markSubmittedActionTransportFailed(request.requestId, msg, "TRANSPORT_ERROR");
-      drainDiagnostics();
-      emitLog("error", `action ${request.action} transport failed: ${msg}`, "TRANSPORT_ERROR");
-      emitOutcome({
-        dispatchSeq: seq,
-        kind: "action",
-        requestId: request.requestId,
-        result: "not-sent",
-        code: "TRANSPORT_ERROR",
-      });
-      reply({
-        ...where,
-        requestId: request.requestId,
-        status: "not sent: TRANSPORT_ERROR",
-      });
-      return;
     }
-    if (disposed) return;
 
-    const withIdentity: EmitActionOutcome = outcome.identity ? outcome : { ...outcome, identity };
-    session.applyActionOutcome(withIdentity, saveOpId);
+    const actionTrack: InFlightActionTrack = {
+      requestId: request.requestId,
+      frozenRequest: Object.freeze({ ...request }),
+      frozenGesture: Object.freeze({ ...gesture }),
+      coalescedGuestOpIds: [...coalescedGuestOpIds],
+      guestStateReplies,
+      dispatchSeq: seq,
+      initialReply: reply,
+      retryResultListeners: [],
+      timerId: null,
+      sendGeneration: 1,
+      uncertain: false,
+    };
+    inFlightAction = actionTrack;
+    for (const opId of coalescedGuestOpIds) {
+      coalescedGuestOpToActionTrack.set(opId, actionTrack);
+    }
+    void transmitActionAttempt(actionTrack, actionTrack.sendGeneration);
+  };
+
+  const retryActionTrack = (
+    actionTrack: InFlightActionTrack,
+    onResult?: (receipt: BridgeResultReceipt) => void,
+  ): { readonly ok: true } | { readonly ok: false; readonly message: string } => {
+    if (disposed || inFlightAction !== actionTrack || !actionTrack.uncertain) {
+      return { ok: false, message: `Action "${actionTrack.requestId}" is not awaiting uncertain recovery` };
+    }
+    const res = session.retryUncertainAction(actionTrack.requestId, now());
     drainDiagnostics();
-
-    if (withIdentity.kind === "receipt") {
-      const stateRev = withIdentity.stateRevision ?? withIdentity.committedStateRevision;
-      for (const opId of coalescedGuestOpIds) {
-        const st = coalescedStateReplies.get(opId);
-        coalescedStateReplies.delete(opId);
-        if (st) {
-          emitOutcome({ dispatchSeq: st.dispatchSeq, kind: "write", operationId: opId, result: "saved" });
-          st.reply({
-            ...where,
-            type: "accepted",
-            operationId: opId,
-            revision: stateRev,
-            state: asReceiptState(withIdentity.state),
-          });
-        }
-      }
-      emitLog(
-        "info",
-        `action ${request.action} ${withIdentity.actionId}: ${withIdentity.status} on revision ${withIdentity.committedStateRevision}`,
-      );
-      emitOutcome({ dispatchSeq: seq, kind: "action", requestId: request.requestId, result: "sent" });
-      reply({
-        ...where,
-        requestId: request.requestId,
-        status: withIdentity.status === "queued" ? "queued for the agent" : "duplicate (already queued)",
-        committedStateRevision: withIdentity.committedStateRevision,
-        state: asReceiptState(withIdentity.state),
-      });
-    } else if (withIdentity.kind === "conflict") {
-      for (const opId of coalescedGuestOpIds) {
-        const st = coalescedStateReplies.get(opId);
-        coalescedStateReplies.delete(opId);
-        if (st) {
-          emitOutcome({
-            dispatchSeq: st.dispatchSeq,
-            kind: "write",
-            operationId: opId,
-            result: "conflict",
-            code: "STATE_CONFLICT",
-          });
-          st.reply({
-            ...where,
-            type: "conflict",
-            operationId: opId,
-            revision: withIdentity.currentStateRevision,
-            state: asReceiptState(withIdentity.state),
-          });
-        }
-      }
-      emitLog(
-        "warn",
-        `action ${request.action} conflict at revision ${withIdentity.currentStateRevision} (expected ${request.expectedStateRevision})`,
-        "STATE_CONFLICT",
-      );
-      emitOutcome({
-        dispatchSeq: seq,
-        kind: "action",
-        requestId: request.requestId,
-        result: "conflict",
-        code: "STATE_CONFLICT",
-      });
-      reply({
-        ...where,
-        requestId: request.requestId,
-        status: "conflict: the state changed first; not sent",
-        committedStateRevision: withIdentity.currentStateRevision,
-        state: asReceiptState(withIdentity.state),
-      });
-    } else {
-      for (const opId of coalescedGuestOpIds) {
-        const st = coalescedStateReplies.get(opId);
-        coalescedStateReplies.delete(opId);
-        if (st) {
-          emitOutcome({
-            dispatchSeq: st.dispatchSeq,
-            kind: "write",
-            operationId: opId,
-            result: withIdentity.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied",
-            code: withIdentity.code,
-          });
-          st.reply({
-            ...where,
-            type: "denied",
-            operationId: opId,
-            code: withIdentity.code,
-          });
-        }
-      }
-      emitLog("error", `action ${request.action} denied: ${withIdentity.code}: ${withIdentity.message}`, withIdentity.code);
-      emitOutcome({
-        dispatchSeq: seq,
-        kind: "action",
-        requestId: request.requestId,
-        result: "denied",
-        code: withIdentity.code,
-      });
-      reply({
-        ...where,
-        requestId: request.requestId,
-        status: `denied: ${withIdentity.code}`,
-      });
+    if (!res.ok) {
+      return { ok: false, message: res.message };
     }
-
-    promoteNextQueuedWriteIfOutbound();
-    settleWaitingActionIfResolved();
+    if (onResult) {
+      actionTrack.retryResultListeners.push(onResult);
+    }
+    actionTrack.uncertain = false;
+    actionTrack.sendGeneration += 1;
+    void transmitActionAttempt(actionTrack, actionTrack.sendGeneration);
+    return { ok: true };
   };
 
   const applyPush = (push: SurfaceHostPush): BridgeStateReceipt | null => {
@@ -838,6 +1062,14 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           });
           return;
         }
+        if (committedFrame === null || committedFrame.sourceRevision !== effect.sourceRevision) {
+          emitLog(
+            "warn",
+            `PREVIEW_NOT_FINISHED: Ignored initState "${effect.operationId}" before committed source frame binding`,
+            "PREVIEW_NOT_FINISHED",
+          );
+          return;
+        }
         const proposal = session.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
         drainDiagnostics();
         if (!proposal) return;
@@ -845,7 +1077,27 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         return;
       }
 
-      // 1. Check whether this `proposeState` is `Surface.retryState()` re-sending the active `uncertain` operationId.
+      // 0. Check whether this `proposeState` is `Surface.retryState()` re-sending a guest operationId
+      //    that was coalesced into an atomic `save+action` (`R2`).
+      const coalescedTrack = coalescedGuestOpToActionTrack.get(effect.operationId);
+      if (coalescedTrack && inFlightAction === coalescedTrack && !plannedStates.has(effect.operationId)) {
+        const prevSeq = coalescedTrack.guestStateReplies.get(effect.operationId)?.dispatchSeq ?? coalescedTrack.dispatchSeq;
+        coalescedTrack.guestStateReplies.set(effect.operationId, { reply, dispatchSeq: prevSeq });
+        if (coalescedTrack.uncertain) {
+          const retried = retryActionTrack(coalescedTrack);
+          if (!retried.ok) {
+            reply({
+              ...where,
+              type: "uncertain",
+              operationId: effect.operationId,
+              reason: retried.message,
+            });
+          }
+        }
+        return;
+      }
+
+      // 1. Check whether this `proposeState` is `Surface.retryState()` re-sending an active `uncertain` standalone write.
       const existingTrack = inFlightStates.get(effect.operationId);
       if (existingTrack && !plannedStates.has(effect.operationId) && session.inFlightStatus === "uncertain") {
         const retried = session.retryUncertainWrite(effect.operationId);
@@ -857,6 +1109,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           void transmitWriteAttempt(frozen, existingTrack, existingTrack.sendGeneration);
           return;
         }
+        reply({
+          ...where,
+          type: "uncertain",
+          operationId: effect.operationId,
+          reason: "Uncertain write retry blocked or budget exhausted",
+        });
+        return;
       }
 
       // 2. Planned inside `onResult(result, "dispatch")`.
@@ -880,7 +1139,20 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           return;
         }
         if (plan.kind === "coalesced_into_action") {
-          coalescedStateReplies.set(effect.operationId, { reply, dispatchSeq: plan.dispatchSeq });
+          if (inFlightAction && inFlightAction.requestId === plan.actionRequestId) {
+            inFlightAction.guestStateReplies.set(effect.operationId, { reply, dispatchSeq: plan.dispatchSeq });
+            coalescedGuestOpToActionTrack.set(effect.operationId, inFlightAction);
+            if (inFlightAction.uncertain) {
+              reply({
+                ...where,
+                type: "uncertain",
+                operationId: effect.operationId,
+                reason: session.getActionStatus(inFlightAction.requestId)?.error,
+              });
+            }
+          } else {
+            coalescedStateReplies.set(effect.operationId, { reply, dispatchSeq: plan.dispatchSeq });
+          }
           return;
         }
         if (plan.kind === "queued") {
@@ -894,6 +1166,22 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
       // 3. Direct harness invocation outside `onResult(..., "dispatch")`.
       const fallbackSeq = ++dispatchSeq;
+      if (committedFrame === null) {
+        emitOutcome({
+          dispatchSeq: fallbackSeq,
+          kind: "write",
+          operationId: effect.operationId,
+          result: "denied",
+          code: "PREVIEW_NOT_FINISHED",
+        });
+        reply({
+          ...where,
+          type: "denied",
+          operationId: effect.operationId,
+          code: "PREVIEW_NOT_FINISHED",
+        });
+        return;
+      }
       const ops: readonly StateOperation[] = effect.operations.map((op) => ({
         op: "set",
         key: op.key,
@@ -957,6 +1245,21 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               const fallbackSeq = ++dispatchSeq;
               const usedToken = pendingToken;
               clearPendingToken();
+              if (committedFrame === null) {
+                emitOutcome({
+                  dispatchSeq: fallbackSeq,
+                  kind: "action",
+                  requestId: effect.requestId,
+                  result: "denied",
+                  code: "PREVIEW_NOT_FINISHED",
+                });
+                reply({
+                  ...where,
+                  requestId: effect.requestId,
+                  status: "denied: PREVIEW_NOT_FINISHED",
+                });
+                return;
+              }
               const fallbackGesture: SurfaceHostGestureMeta = {
                 sessionInstanceId: session.sessionInstanceId,
                 sourceRevision: committedFrame.sourceRevision,
@@ -973,22 +1276,27 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               });
               drainDiagnostics();
               if (!enqueued.ok) {
+                const isGestureError =
+                  enqueued.diagnostic.code === "USER_ACTIVATION_REQUIRED" ||
+                  enqueued.diagnostic.code === "STALE_ACTIVATION_TOKEN";
                 emitOutcome({
                   dispatchSeq: fallbackSeq,
                   kind: "action",
                   requestId: effect.requestId,
-                  result: "not-sent",
+                  result: isGestureError ? "not-sent" : "denied",
                   code: enqueued.diagnostic.code,
                 });
                 reply({
                   ...where,
                   requestId: effect.requestId,
-                  status: `not sent: ${enqueued.diagnostic.code}`,
+                  status: isGestureError
+                    ? `not sent: ${enqueued.diagnostic.code}`
+                    : `denied: ${enqueued.diagnostic.code}`,
                 });
                 return;
               }
               if (enqueued.status === "ready") {
-                void transmitAction(enqueued.request, fallbackGesture, reply, [], fallbackSeq);
+                startOutboundAction(enqueued.request, fallbackGesture, reply, [], fallbackSeq);
                 return;
               }
               waitingAction = {
@@ -1051,7 +1359,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               return;
             }
 
-            void transmitAction(plan.request, plan.gesture, reply, plan.coalescedGuestOpIds, plan.dispatchSeq);
+            startOutboundAction(plan.request, plan.gesture, reply, plan.coalescedGuestOpIds, plan.dispatchSeq);
           },
         }
       : {}),
@@ -1062,29 +1370,165 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     coordinator,
     adapters,
 
-    onResult(result, kind) {
+    onResult(result, kind, info) {
       if (disposed) return;
+
+      const denyResultEffectsAsUnbound = (message: string): void => {
+        const seq = ++dispatchSeq;
+        const unboundDiag: SurfaceDiagnostic = {
+          code: "SOURCE_UNBOUND",
+          phase: "state",
+          origin: "host",
+          message,
+          surfaceId: identity.surfaceId,
+        };
+        for (const effect of result.effects) {
+          if (effect.type === "proposeState") {
+            plannedStates.set(effect.operationId, { kind: "denied", diagnostic: unboundDiag, dispatchSeq: seq });
+          } else if (effect.type === "emitAction") {
+            plannedActions.set(effect.requestId, {
+              kind: "denied",
+              diagnostic: { ...unboundDiag, phase: "action" },
+              dispatchSeq: seq,
+            });
+          }
+        }
+      };
+
+      const isSourceLifecycleKind = kind === "source" || kind === "finish" || kind === "finishSource";
+
+      // 1. Check `Surface` incarnation before accepting any frame (`source-unbind-api.md`):
+      //    a retired incarnation or foreign late callback cannot advance frames or re-open an unbound bridge.
+      if (info?.surface !== undefined && info.surface !== null) {
+        if (isRetiredIncarnation(info.surface)) {
+          emitLog("warn", "SOURCE_UNBOUND: Ignored result from retired Surface incarnation", "SOURCE_UNBOUND");
+          denyResultEffectsAsUnbound("Surface incarnation was already retired");
+          return;
+        }
+        if (
+          currentIncarnation !== undefined &&
+          currentIncarnation !== null &&
+          info.surface !== currentIncarnation &&
+          !isSourceLifecycleKind
+        ) {
+          emitLog("warn", "SOURCE_UNBOUND: Ignored non-source callback from non-current Surface incarnation", "SOURCE_UNBOUND");
+          denyResultEffectsAsUnbound("Callback came from a non-current Surface incarnation");
+          return;
+        }
+      }
+
+      const isNonAuthoritativeSpace =
+        info !== undefined &&
+        ((info.revisionSpace !== undefined && info.revisionSpace !== "authority") || info.sourceRevision === null);
+
+      if (isNonAuthoritativeSpace) {
+        this.unbindSource("Surface entered non-authoritative preview/local space");
+        denyResultEffectsAsUnbound("Surface is in non-authoritative preview/local space; external writes and actions are disabled");
+        return;
+      }
+
+      // 2. While unbound, ONLY an authoritative source lifecycle frame (`source` / `finish` / `finishSource`)
+      //    with an envelope can re-bind; ordinary late `state` / `result` / `tick` / `deferred` / `dispatch`
+      //    callbacks MUST NOT lift `unbindSource`!
+      if (session.isSourceUnbound) {
+        const env = result.frame?.envelope;
+        if (!isSourceLifecycleKind || !env) {
+          clearPendingToken();
+          denyResultEffectsAsUnbound("Surface source is unbound; awaiting explicit formal source re-binding");
+          return;
+        }
+        const authRev =
+          info?.sourceRevision !== undefined && info.sourceRevision !== null ? info.sourceRevision : env.sourceRevision;
+        this.bindSource({
+          sourceRevision: authRev,
+          runtimeEpoch: env.runtimeEpoch,
+          frameRevision: env.frameRevision,
+          finished: result.status === "ready",
+          surface: info?.surface,
+        });
+        // Explicitly refuse any action effect emitted outside `dispatch`.
+        for (const effect of result.effects) {
+          if (effect.type === "emitAction") {
+            const seq = ++dispatchSeq;
+            plannedActions.set(effect.requestId, {
+              kind: "denied",
+              diagnostic: {
+                code: "USER_ACTIVATION_REQUIRED",
+                phase: "action",
+                origin: "host",
+                message: `Action "${effect.action}" cannot be emitted from "${kind}" without a direct user dispatch`,
+                surfaceId: identity.surfaceId,
+              },
+              dispatchSeq: seq,
+            });
+          }
+        }
+        return;
+      }
 
       if (kind !== "dispatch") {
         // Never allow an unused gesture token or stale frame to survive across non-dispatch frames.
+        clearPendingToken();
         const env = result.frame?.envelope;
-        if (env) {
-          latestSourceRevision = env.sourceRevision;
-          committedFrame = {
-            sourceRevision: env.sourceRevision,
+        const isNewSurfaceIncarnation =
+          info?.surface !== undefined &&
+          info.surface !== null &&
+          currentIncarnation !== undefined &&
+          currentIncarnation !== null &&
+          info.surface !== currentIncarnation &&
+          isSourceLifecycleKind;
+
+        if (isNewSurfaceIncarnation && env) {
+          const authRev =
+            info?.sourceRevision !== undefined && info.sourceRevision !== null ? info.sourceRevision : env.sourceRevision;
+          this.bindSource({
+            sourceRevision: authRev,
             runtimeEpoch: env.runtimeEpoch,
             frameRevision: env.frameRevision,
-          };
+            finished: result.status === "ready",
+            surface: info?.surface,
+          });
+        } else {
+          if (info?.surface !== undefined && info.surface !== null && currentIncarnation === undefined) {
+            currentIncarnation = info.surface;
+          }
+          if (env) {
+            const authRev =
+              info?.sourceRevision !== undefined && info.sourceRevision !== null ? info.sourceRevision : env.sourceRevision;
+            latestSourceRevision = authRev;
+            committedFrame = {
+              sourceRevision: authRev,
+              runtimeEpoch: env.runtimeEpoch,
+              frameRevision: env.frameRevision,
+            };
+          }
+          if (result.status === "ready" && latestSourceRevision !== null) {
+            session.markSourceFinished(latestSourceRevision);
+          } else if (result.status === "preview" && latestSourceRevision !== null) {
+            for (const [opId, q] of Array.from(queuedStateReplies.entries())) {
+              emitOutcome({
+                dispatchSeq: q.dispatchSeq,
+                kind: "write",
+                operationId: opId,
+                result: "denied",
+                code: "PREVIEW_NOT_FINISHED",
+              });
+              q.reply({
+                ...where,
+                type: "denied",
+                operationId: opId,
+                code: "PREVIEW_NOT_FINISHED",
+              });
+            }
+            queuedStateReplies.clear();
+            session.markSourceStreaming(latestSourceRevision);
+            settleWaitingActionIfResolved();
+          }
+          if (env && committedFrame !== null) {
+            session.advanceFrame(committedFrame);
+          }
+          drainDiagnostics();
         }
-        if (result.status === "ready") {
-          session.markSourceFinished(latestSourceRevision);
-        } else if (result.status === "preview") {
-          session.markSourceStreaming(latestSourceRevision);
-        }
-        if (env) {
-          session.advanceFrame(committedFrame);
-        }
-        drainDiagnostics();
         // Explicitly refuse any action effect emitted outside `dispatch` (e.g. from `tick` timers).
         for (const effect of result.effects) {
           if (effect.type === "emitAction") {
@@ -1115,6 +1559,32 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       const dispatchToken = pendingToken;
       clearPendingToken();
 
+      const proposeEffects = result.effects.filter(
+        (e): e is Extract<BridgeStateEffect, { type: "proposeState" }> => e.type === "proposeState",
+      );
+      const actionEffects = result.effects.filter((e): e is BridgeActionEffect => e.type === "emitAction");
+
+      if (committedFrame === null) {
+        const unreadyDiag: SurfaceDiagnostic = {
+          code: "PREVIEW_NOT_FINISHED",
+          phase: "state",
+          origin: "host",
+          message: "Surface has no committed source frame; external writes and actions are disabled",
+          surfaceId: identity.surfaceId,
+        };
+        for (const pe of proposeEffects) {
+          plannedStates.set(pe.operationId, { kind: "denied", diagnostic: unreadyDiag, dispatchSeq: seq });
+        }
+        for (const ae of actionEffects) {
+          plannedActions.set(ae.requestId, {
+            kind: "denied",
+            diagnostic: { ...unreadyDiag, phase: "action" },
+            dispatchSeq: seq,
+          });
+        }
+        return;
+      }
+
       const gestureMeta: SurfaceHostGestureMeta = {
         sessionInstanceId: session.sessionInstanceId,
         sourceRevision: committedFrame.sourceRevision,
@@ -1123,17 +1593,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         dispatchSeq: seq,
       };
 
-      const proposeEffects = result.effects.filter(
-        (e): e is Extract<BridgeStateEffect, { type: "proposeState" }> => e.type === "proposeState",
-      );
-      const actionEffects = result.effects.filter((e): e is BridgeActionEffect => e.type === "emitAction");
-
       const useAtomicSave =
         typeof transport.sendAction === "function" &&
         transport.atomicSaveWithAction !== false &&
         proposeEffects.length > 0 &&
         actionEffects.length === 1 &&
-        session.inFlightStatus === "idle";
+        session.inFlightStatus === "idle" &&
+        inFlightAction === null;
 
       let batchStateFailure: SurfaceDiagnostic | null = null;
       const deferredAtomicOpIds: string[] = [];
@@ -1275,19 +1741,162 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           frameRevision: env.frameRevision,
         };
       }
-      if (result.status === "ready") {
+      if (result.status === "ready" && latestSourceRevision !== null) {
         session.markSourceFinished(latestSourceRevision);
-      } else if (result.status === "preview") {
+      } else if (result.status === "preview" && latestSourceRevision !== null) {
         session.markSourceStreaming(latestSourceRevision);
       }
-      if (env) {
+      if (env && committedFrame !== null) {
         session.advanceFrame(committedFrame);
       }
       drainDiagnostics();
     },
 
+    bindSource(params) {
+      if (disposed) return false;
+      if (params.surface !== undefined && params.surface !== null && isRetiredIncarnation(params.surface)) {
+        emitLog("warn", "SOURCE_UNBOUND: Refused bindSource for retired Surface incarnation", "SOURCE_UNBOUND");
+        return false;
+      }
+      clearPendingToken();
+      if (
+        currentIncarnation !== undefined &&
+        currentIncarnation !== null &&
+        params.surface !== undefined &&
+        params.surface !== currentIncarnation
+      ) {
+        retireIncarnation(currentIncarnation);
+      }
+      if (params.surface !== undefined) {
+        currentIncarnation = params.surface;
+      }
+      const runtimeEpoch = params.runtimeEpoch ?? 1;
+      const frameRevision = params.frameRevision ?? 0;
+      session.bindSource({
+        sourceRevision: params.sourceRevision,
+        runtimeEpoch,
+        frameRevision,
+        finished: params.finished,
+      });
+      drainDiagnostics();
+      latestSourceRevision = params.sourceRevision;
+      committedFrame = params.finished
+        ? {
+            sourceRevision: params.sourceRevision,
+            runtimeEpoch,
+            frameRevision,
+          }
+        : null;
+      return true;
+    },
+
+    unbindSource(reason) {
+      if (disposed) return;
+      clearPendingToken();
+      if (currentIncarnation !== undefined && currentIncarnation !== null) {
+        retireIncarnation(currentIncarnation);
+        currentIncarnation = null;
+      }
+      latestSourceRevision = null;
+      committedFrame = null;
+
+      const activeOutbound = session.currentOutboundProposal();
+      const inFlightHanded = activeOutbound ? handedToTransportOpIds.has(activeOutbound.operationId) : true;
+      const hasPlannedNeverExternalAction = Array.from(plannedActions.values()).some((p) => p.kind === "ready");
+      const actionHanded =
+        !hasPlannedNeverExternalAction &&
+        (inFlightAction === null || handedToTransportActIds.has(inFlightAction.requestId));
+
+      const unbindDiag: SurfaceDiagnostic = {
+        code: "SOURCE_UNBOUND",
+        phase: "state",
+        origin: "host",
+        message: reason ?? "Surface source binding retired",
+        surfaceId: identity.surfaceId,
+      };
+
+      for (const [opId, plan] of Array.from(plannedStates.entries())) {
+        if (plan.kind !== "denied") {
+          plannedStates.set(opId, { kind: "denied", diagnostic: unbindDiag, dispatchSeq: plan.dispatchSeq });
+        }
+      }
+      for (const [reqId, plan] of Array.from(plannedActions.entries())) {
+        if (plan.kind !== "denied" && plan.kind !== "aborted_by_state") {
+          plannedActions.set(reqId, {
+            kind: "denied",
+            diagnostic: { ...unbindDiag, phase: "action" },
+            dispatchSeq: plan.dispatchSeq,
+          });
+        }
+      }
+
+      for (const [opId, track] of Array.from(inFlightStates.entries())) {
+        if (!handedToTransportOpIds.has(opId)) {
+          clearUncertainTimer(track);
+          inFlightStates.delete(opId);
+          if (!track.isInit) {
+            emitOutcome({
+              dispatchSeq: track.dispatchSeq,
+              kind: "write",
+              operationId: opId,
+              result: "denied",
+              code: "SOURCE_UNBOUND",
+            });
+          }
+          track.reply({
+            ...where,
+            type: "denied",
+            operationId: opId,
+            code: "SOURCE_UNBOUND",
+          });
+        }
+      }
+
+      for (const [opId, q] of Array.from(queuedStateReplies.entries())) {
+        emitOutcome({
+          dispatchSeq: q.dispatchSeq,
+          kind: "write",
+          operationId: opId,
+          result: "denied",
+          code: "SOURCE_UNBOUND",
+        });
+        q.reply({
+          ...where,
+          type: "denied",
+          operationId: opId,
+          code: "SOURCE_UNBOUND",
+        });
+      }
+      queuedStateReplies.clear();
+
+      for (const [opId, st] of Array.from(coalescedStateReplies.entries())) {
+        emitOutcome({
+          dispatchSeq: st.dispatchSeq,
+          kind: "write",
+          operationId: opId,
+          result: "denied",
+          code: "SOURCE_UNBOUND",
+        });
+        st.reply({
+          ...where,
+          type: "denied",
+          operationId: opId,
+          code: "SOURCE_UNBOUND",
+        });
+      }
+      coalescedStateReplies.clear();
+
+      session.unbindSource({
+        reason,
+        inFlightHandedToTransport: inFlightHanded,
+        actionHandedToTransport: actionHanded,
+      });
+      drainDiagnostics();
+      settleWaitingActionIfResolved();
+    },
+
     notifyTrustedGesture(params) {
-      if (disposed || !session.sessionInstanceId) return null;
+      if (disposed || !session.sessionInstanceId || committedFrame === null || session.isSourceUnbound) return null;
       clearPendingToken();
       const minted = session.mintActivationToken({
         allowedAction: params?.allowedAction,
@@ -1303,6 +1912,19 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return minted;
     },
 
+    retryUncertainAction(requestId, onResult) {
+      if (disposed) return false;
+      const targetId = requestId ?? inFlightAction?.requestId;
+      if (!inFlightAction || !targetId || inFlightAction.requestId !== targetId || !inFlightAction.uncertain) {
+        if (targetId) {
+          session.retryUncertainAction(targetId, now());
+          drainDiagnostics();
+        }
+        return false;
+      }
+      return retryActionTrack(inFlightAction, onResult).ok;
+    },
+
     applyPush,
 
     dispose() {
@@ -1314,6 +1936,11 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         clearUncertainTimer(track);
       }
       inFlightStates.clear();
+      if (inFlightAction) {
+        clearUncertainTimer(inFlightAction);
+        inFlightAction = null;
+      }
+      coalescedGuestOpToActionTrack.clear();
       plannedStates.clear();
       plannedActions.clear();
       coalescedStateReplies.clear();

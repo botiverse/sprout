@@ -320,6 +320,7 @@ function makeDiagnostic(
   phase: SurfaceDiagnosticPhase,
   message: string,
   surfaceId: string,
+  withdrawnOperationIds?: readonly string[],
 ): SurfaceDiagnostic {
   return {
     code,
@@ -327,6 +328,9 @@ function makeDiagnostic(
     origin: "host",
     message: truncateCodePoints(message, MAX_DIAGNOSTIC_CODE_POINTS),
     surfaceId,
+    ...(withdrawnOperationIds && withdrawnOperationIds.length > 0
+      ? { withdrawnOperationIds: [...withdrawnOperationIds] }
+      : {}),
   };
 }
 
@@ -685,10 +689,16 @@ export interface PendingOverlayEntry {
   readonly utf8Bytes?: number;
 }
 
+export interface SourceUnbindOutcome {
+  readonly withdrawnOperations: readonly PendingOverlayEntry[];
+  readonly cancelledActionRequestIds: readonly string[];
+}
+
 interface InFlightWriteEntry extends PendingOverlayEntry {
   /** Frozen outbound wire envelope (Spec v9 §18 B3): retries ALWAYS resend this exact envelope even if sourceRevision later changes. */
   readonly frozenProposal: ProposeStateInput;
   readonly utf8Bytes: number;
+  handedToTransport: boolean;
   uncertainSinceMs: number | null;
   retryAttempts: number;
 }
@@ -709,6 +719,10 @@ interface TrackedSubmittedAction {
   readonly sourceRevision: number;
   readonly expectedStateRevision: number;
   readonly saveOperationId?: string;
+  frozenRequest?: EmitActionInput;
+  handedToTransport: boolean;
+  uncertainSinceMs: number | null;
+  retryAttempts: number;
   status: ClientActionStatusRecord["status"];
   submissionStatus?: ClientActionSubmissionStatus;
   executionStatus?: "running" | "succeeded" | "failed";
@@ -856,6 +870,8 @@ export class ClientStateSession {
   private readonly idGenerator: ((kind: "init" | "op" | "req", seq: number) => string) | null;
   private persistentHostAvailable: boolean;
   private externalCapabilitiesSuspended = false;
+  private hasBoundSource = false;
+  private explicitlyUnbound = false;
   private sourceFinished = false;
   private sourceRevision = 1;
   private runtimeEpoch = 1;
@@ -870,6 +886,7 @@ export class ClientStateSession {
   private queued: Array<PendingOverlayEntry & { readonly utf8Bytes: number }> = [];
   private deferredAction: DeferredClientAction | null = null;
   private readyDeferredRequest: EmitActionInput | null = null;
+  private uncertainActionId: string | null = null;
   private readonly trackedActions = new Map<string, TrackedSubmittedAction>();
   private readonly orphanedInFlightIds = new Map<string, number>();
   private readonly confirmedByEchoIds = new Map<string, number>();
@@ -880,6 +897,7 @@ export class ClientStateSession {
   private readonly diagnostics: SurfaceDiagnostic[] = [];
   private readonly coordinatorListeners = new Set<(change: CoordinatorChange) => void>();
   private readonly outboundListeners = new Set<(proposal: ProposeStateInput) => void>();
+  private readonly activeMintedTokens = new Set<UserActivationToken>();
 
   constructor(options: ClientStateSessionOptions) {
     this.identity = options.identity ? cloneIdentity(options.identity) : null;
@@ -953,7 +971,7 @@ export class ClientStateSession {
     if (!this.identity || !this.sessionInstanceId) {
       throw new RangeError("Cannot mint gesture token without valid SurfaceIdentity and sessionInstanceId");
     }
-    return mintUserActivationToken({
+    const token = mintUserActivationToken({
       identity: this.identity,
       sessionInstanceId: this.sessionInstanceId,
       sourceRevision: this.sourceRevision,
@@ -962,6 +980,12 @@ export class ClientStateSession {
       allowedAction: params?.allowedAction,
       nowMs: params?.nowMs,
     });
+    if (this.activeMintedTokens.size >= 64) {
+      const oldest = this.activeMintedTokens.values().next().value;
+      if (oldest) this.activeMintedTokens.delete(oldest);
+    }
+    this.activeMintedTokens.add(token);
+    return token;
   }
 
   nextRequestId(): string {
@@ -970,10 +994,15 @@ export class ClientStateSession {
     return id;
   }
 
+  get isSourceUnbound(): boolean {
+    return this.explicitlyUnbound;
+  }
+
   get canUseExternalCapabilities(): boolean {
     return (
       this.persistentHostAvailable &&
       !this.externalCapabilitiesSuspended &&
+      !this.explicitlyUnbound &&
       this.hasValidIdSource &&
       Boolean(this.identity && validateIdentityNumbers(this.identity)) &&
       !this.duplicateId &&
@@ -1094,7 +1123,10 @@ export class ClientStateSession {
       !this.inFlight ||
       this.inFlight.operationId !== operationId ||
       !this.inFlightUncertain ||
-      !this.canAdvanceOutbound()
+      !this.persistentHostAvailable ||
+      this.externalCapabilitiesSuspended ||
+      !this.identity ||
+      this.duplicateId
     ) {
       return false;
     }
@@ -1274,6 +1306,19 @@ export class ClientStateSession {
         });
       }
     }
+    const trackedAct = this.trackedActions.get(outcome.id);
+    if (trackedAct && trackedAct.origin === "submitted" && outcome.requestKind === "action" && outcome.status === "accepted" && outcome.actionId) {
+      return this.applyActionOutcome({
+        kind: "receipt",
+        identity: outcome.identity,
+        actionId: outcome.actionId,
+        requestId: outcome.id,
+        committedStateRevision: outcome.committedRevision ?? outcome.currentRevision,
+        stateRevision: outcome.currentRevision,
+        state: outcome.currentState,
+        status: "duplicate",
+      });
+    }
     return this.effectiveState();
   }
 
@@ -1284,6 +1329,13 @@ export class ClientStateSession {
   /** Returns the frozen outbound proposal for retry/inspection (B3: never mutates `sourceRevision` after creation). */
   currentOutboundProposal(): ProposeStateInput | null {
     return this.inFlight ? this.inFlight.frozenProposal : null;
+  }
+
+  /** Returns the frozen outbound action envelope when an action is currently `uncertain` (`R2`). */
+  currentUncertainAction(): EmitActionInput | null {
+    if (!this.uncertainActionId) return null;
+    const tracked = this.trackedActions.get(this.uncertainActionId);
+    return tracked?.frozenRequest ?? null;
   }
 
   getActionStatus(requestId: string): ClientActionStatusRecord | null {
@@ -1299,6 +1351,9 @@ export class ClientStateSession {
       ...(tracked.executionStatus !== undefined ? { executionStatus: tracked.executionStatus } : {}),
       ...(tracked.committedStateRevision !== undefined ? { committedStateRevision: tracked.committedStateRevision } : {}),
       ...(tracked.resultRevision !== undefined ? { resultRevision: tracked.resultRevision } : {}),
+      ...(tracked.retryAttempts > 0 || tracked.submissionStatus === "uncertain"
+        ? { attempts: tracked.retryAttempts + 1 }
+        : {}),
       ...(tracked.result !== undefined ? { result: tracked.result } : {}),
       ...(tracked.code !== undefined ? { code: tracked.code } : {}),
       ...(tracked.error !== undefined ? { error: tracked.error } : {}),
@@ -1306,18 +1361,97 @@ export class ClientStateSession {
   }
 
   /**
-   * Records a local transport failure (`status: "not_sent"`) on an outbound submitted action when
-   * no `saveOperations` write is in flight, without fabricating an authoritative server denial.
+   * Marks an outbound submitted action (and its paired `saveOperations` write, when coalesced) as `uncertain`
+   * when the transport loses the response or exceeds its deadline (`R2`):
+   * - NEVER reports `not_sent` (because the server may already have committed the state/outbox);
+   * - Preserves the complete frozen `EmitActionInput` (`requestId`, `sourceRevision`, `expectedStateRevision`,
+   *   `payload`, `saveOperations`) across subsequent source switches for bounded same-envelope recovery.
    */
-  markSubmittedActionTransportFailed(requestId: string, reason: string, code = "TRANSPORT_ERROR"): void {
+  markActionUncertain(
+    requestId: string,
+    reason = "Outbound action did not receive a definitive response; retry with same requestId",
+    nowMs = Date.now(),
+  ): EmitActionInput | null {
     const tracked = this.trackedActions.get(requestId);
-    if (!tracked || tracked.origin !== "submitted") return;
-    tracked.submissionStatus = "not_sent";
+    if (!tracked || tracked.origin !== "submitted" || !tracked.frozenRequest) return null;
+    if (tracked.submissionStatus !== "submitting" && tracked.submissionStatus !== "uncertain") return null;
+
+    const firstTransition = tracked.submissionStatus !== "uncertain";
+    tracked.submissionStatus = "uncertain";
     if (!tracked.executionStatus) {
-      tracked.status = "not_sent";
+      tracked.status = "uncertain";
     }
-    tracked.code = code;
+    if (tracked.uncertainSinceMs === null) {
+      tracked.uncertainSinceMs = nowMs;
+    }
+    tracked.code = "RESULT_UNCONFIRMED";
     tracked.error = truncateCodePoints(reason, MAX_DIAGNOSTIC_CODE_POINTS);
+    this.uncertainActionId = requestId;
+
+    if (tracked.saveOperationId && this.inFlight?.operationId === tracked.saveOperationId) {
+      this.markInFlightUncertain(reason, nowMs);
+    } else if (firstTransition) {
+      this.diagnostics.push(
+        makeDiagnostic("RESULT_UNCONFIRMED", "action", reason, this.identity?.surfaceId ?? ""),
+      );
+      this.emitCoordinatorChange({
+        type: "uncertain",
+        operationId: requestId,
+        attempts: tracked.retryAttempts + 1,
+        reason,
+      });
+      this.emitCoordinatorChange({ type: "view" });
+    }
+    return tracked.frozenRequest;
+  }
+
+  /**
+   * Bounded explicit same-envelope recovery for an `uncertain` action (`R2`):
+   * resends the EXACT original `EmitActionInput` (never minting a new `requestId` or `saveOperations.operationId`,
+   * and preserving the original `sourceRevision` even after a source replacement).
+   */
+  retryUncertainAction(
+    requestId: string,
+    nowMs = Date.now(),
+  ):
+    | { readonly ok: true; readonly request: EmitActionInput; readonly attempts: number }
+    | { readonly ok: false; readonly code: "STALE_RECEIPT" | "FORBIDDEN" | "LIMIT_EXCEEDED"; readonly message: string } {
+    const surfaceId = this.identity?.surfaceId ?? "";
+    const tracked = this.trackedActions.get(requestId);
+    if (!tracked || tracked.origin !== "submitted" || !tracked.frozenRequest || tracked.submissionStatus !== "uncertain") {
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: `Action "${requestId}" is not awaiting uncertain recovery`,
+      };
+    }
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      const msg = `Uncertain action "${requestId}" retry blocked because external capabilities are suspended`;
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "action", msg, surfaceId));
+      return { ok: false, code: "FORBIDDEN", message: msg };
+    }
+    const startMs = tracked.uncertainSinceMs ?? nowMs;
+    const elapsed = Math.max(0, nowMs - startMs);
+    const nextAttempt = tracked.retryAttempts + 1;
+    if (nextAttempt > this.retryBudget.maxAttempts || elapsed > this.retryBudget.maxElapsedMs) {
+      const msg = `Uncertain action "${requestId}" exhausted retry budget (${tracked.retryAttempts + 1} attempts, ${elapsed}ms)`;
+      this.diagnostics.push(makeDiagnostic("RESULT_UNCONFIRMED", "action", msg, surfaceId));
+      return { ok: false, code: "LIMIT_EXCEEDED", message: msg };
+    }
+    tracked.retryAttempts = nextAttempt;
+    tracked.submissionStatus = "submitting";
+    if (!tracked.executionStatus) {
+      tracked.status = "submitting";
+    }
+    if (tracked.saveOperationId && this.inFlight?.operationId === tracked.saveOperationId) {
+      this.inFlight.retryAttempts = nextAttempt;
+    }
+    this.emitCoordinatorChange({ type: "view" });
+    return {
+      ok: true,
+      request: tracked.frozenRequest,
+      attempts: nextAttempt + 1,
+    };
   }
 
   drainDiagnostics(): SurfaceDiagnostic[] {
@@ -1338,7 +1472,11 @@ export class ClientStateSession {
     this.trackedActions.set(entry.requestId, entry);
   }
 
-  private cancelDeferredAction(status: "not_sent" | "conflict", reason: string): void {
+  private cancelDeferredAction(
+    status: "not_sent" | "conflict",
+    reason: string,
+    code: SurfaceDiagnostic["code"] = "EFFECT_SUPPRESSED",
+  ): void {
     if (!this.deferredAction && !this.readyDeferredRequest) return;
     const reqId = this.deferredAction?.requestId ?? this.readyDeferredRequest?.requestId;
     if (reqId) {
@@ -1348,13 +1486,14 @@ export class ClientStateSession {
         if (!tracked.executionStatus) {
           tracked.status = status;
         }
+        tracked.code = code;
         tracked.error = reason;
       }
     }
     this.deferredAction = null;
     this.readyDeferredRequest = null;
     this.diagnostics.push(
-      makeDiagnostic("EFFECT_SUPPRESSED", "action", reason, this.identity?.surfaceId ?? ""),
+      makeDiagnostic(code, "action", reason, this.identity?.surfaceId ?? ""),
     );
   }
 
@@ -1391,7 +1530,7 @@ export class ClientStateSession {
       this.queued = [];
     }
 
-    const req: EmitActionInput = {
+    const req: EmitActionInput = Object.freeze({
       identity: cloneIdentity(this.identity),
       sourceRevision: deferred.sourceRevision,
       action: deferred.action,
@@ -1400,13 +1539,14 @@ export class ClientStateSession {
       payload: deferred.payload,
       ...(this.emitClientSessionId && this.sessionInstanceId ? { clientSessionId: this.sessionInstanceId } : {}),
       saveOperations,
-    };
+    });
     const tracked = this.trackedActions.get(deferred.requestId);
     if (tracked) {
       tracked.submissionStatus = "ready";
       if (!tracked.executionStatus) {
         tracked.status = "ready";
       }
+      tracked.frozenRequest = req;
       (tracked as { expectedStateRevision: number; saveOperationId?: string }).expectedStateRevision = this.confirmedRevision;
       if (saveOperations) {
         (tracked as { saveOperationId?: string }).saveOperationId = saveOperations.operationId;
@@ -1438,10 +1578,27 @@ export class ClientStateSession {
     return req;
   }
 
+  private invalidateMintedTokens(): void {
+    for (const tok of this.activeMintedTokens) {
+      CONSUMED_TOKENS.add(tok);
+    }
+    this.activeMintedTokens.clear();
+  }
+
   private handleSourceSwitchIfNeeded(nextSourceRevision: number): void {
+    if (!this.hasBoundSource) {
+      if (this.explicitlyUnbound || nextSourceRevision !== this.sourceRevision) {
+        this.invalidateMintedTokens();
+      }
+      this.explicitlyUnbound = false;
+      this.hasBoundSource = true;
+      this.sourceRevision = nextSourceRevision;
+      return;
+    }
     if (nextSourceRevision === this.sourceRevision) return;
     const prevSourceRevision = this.sourceRevision;
     const surfaceId = this.identity?.surfaceId ?? "";
+    this.invalidateMintedTokens();
     const withdrawn: PendingOverlayEntry[] = [];
     if (this.inFlight && !this.inFlightOverlayWithdrawn) {
       withdrawn.push({
@@ -1462,7 +1619,15 @@ export class ClientStateSession {
     if (withdrawn.length > 0) {
       this.discardedDrafts = withdrawn;
       const reason = `Source revision switched (${prevSourceRevision} -> ${nextSourceRevision}); withdrew unsent queued edits while tracking in-flight request`;
-      this.diagnostics.push(makeDiagnostic("STATE_CONFLICT", "state", reason, surfaceId));
+      this.diagnostics.push(
+        makeDiagnostic(
+          "STATE_CONFLICT",
+          "state",
+          reason,
+          surfaceId,
+          withdrawn.map((w) => w.operationId),
+        ),
+      );
       this.emitCoordinatorChange({
         type: "dropped",
         code: "STATE_CONFLICT",
@@ -1481,6 +1646,17 @@ export class ClientStateSession {
     ) {
       throw new RangeError("Frame revisions/epochs must be exact safe non-negative integers");
     }
+    if (this.explicitlyUnbound) {
+      this.diagnostics.push(
+        makeDiagnostic(
+          "SOURCE_UNBOUND",
+          "state",
+          "Ignored advanceFrame callback while source is unbound; call bindSource(...) to re-open",
+          this.identity?.surfaceId ?? "",
+        ),
+      );
+      return;
+    }
     this.handleSourceSwitchIfNeeded(params.sourceRevision);
     this.runtimeEpoch = params.runtimeEpoch;
     this.frameRevision = params.frameRevision;
@@ -1490,16 +1666,241 @@ export class ClientStateSession {
     if (!isExactSafeNonNegativeInt(sourceRevision)) {
       throw new RangeError("sourceRevision must be an exact safe non-negative integer");
     }
+    if (this.explicitlyUnbound) {
+      this.diagnostics.push(
+        makeDiagnostic(
+          "SOURCE_UNBOUND",
+          "state",
+          "Ignored markSourceStreaming callback while source is unbound; call bindSource(...) to re-open",
+          this.identity?.surfaceId ?? "",
+        ),
+      );
+      return;
+    }
     this.handleSourceSwitchIfNeeded(sourceRevision);
-    this.sourceFinished = false;
+    this.unbindSource({ keepBoundRevision: true });
   }
 
   markSourceFinished(sourceRevision: number): void {
     if (!isExactSafeNonNegativeInt(sourceRevision)) {
       throw new RangeError("sourceRevision must be an exact safe non-negative integer");
     }
+    if (this.explicitlyUnbound) {
+      this.diagnostics.push(
+        makeDiagnostic(
+          "SOURCE_UNBOUND",
+          "state",
+          "Ignored markSourceFinished callback while source is unbound; call bindSource(...) to re-open",
+          this.identity?.surfaceId ?? "",
+        ),
+      );
+      return;
+    }
     this.handleSourceSwitchIfNeeded(sourceRevision);
+    this.hasBoundSource = true;
     this.sourceFinished = true;
+  }
+
+  /**
+   * Explicitly binds (or re-binds after `unbindSource`) a real host `sourceRevision` and current
+   * committed frame (`v32 §37` / Cody `83be8df6`):
+   * - Invalidates all previously minted gesture tokens even if `{ sourceRevision, runtimeEpoch, frameRevision }`
+   *   coincide numerically with an earlier `Surface` instance;
+   * - Re-opens external writes/actions ONLY when `finished === true`.
+   */
+  bindSource(params: {
+    readonly sourceRevision: number;
+    readonly runtimeEpoch?: number;
+    readonly frameRevision?: number;
+    readonly finished: boolean;
+  }): void {
+    const runtimeEpoch = params.runtimeEpoch ?? 1;
+    const frameRevision = params.frameRevision ?? 0;
+    if (
+      !isExactSafeNonNegativeInt(params.sourceRevision) ||
+      !isExactSafeNonNegativeInt(runtimeEpoch) ||
+      !isExactSafeNonNegativeInt(frameRevision)
+    ) {
+      throw new RangeError("bindSource requires exact safe non-negative integer sourceRevision/runtimeEpoch/frameRevision");
+    }
+    this.invalidateMintedTokens();
+    if (this.hasBoundSource && params.sourceRevision !== this.sourceRevision) {
+      this.handleSourceSwitchIfNeeded(params.sourceRevision);
+    }
+    this.explicitlyUnbound = false;
+    this.hasBoundSource = true;
+    this.sourceRevision = params.sourceRevision;
+    this.runtimeEpoch = runtimeEpoch;
+    this.frameRevision = frameRevision;
+    this.sourceFinished = params.finished === true;
+  }
+
+  /** Records that the active outbound write was actually handed to external transport (`source-unbind-api.md`). */
+  markInFlightHandedToTransport(operationId: string): void {
+    if (this.inFlight && this.inFlight.operationId === operationId) {
+      this.inFlight.handedToTransport = true;
+    }
+  }
+
+  /** Records that a submitted action was actually handed to external transport (`source-unbind-api.md`). */
+  markActionHandedToTransport(requestId: string): void {
+    const tracked = this.trackedActions.get(requestId);
+    if (tracked && tracked.origin === "submitted") {
+      tracked.handedToTransport = true;
+      if (tracked.saveOperationId && this.inFlight?.operationId === tracked.saveOperationId) {
+        this.inFlight.handedToTransport = true;
+      }
+    }
+  }
+
+  /**
+   * Unbinds / retires the active source binding without fabricating a synthetic `sourceRevision`
+   * (`0`, `old + 1`, or local preview counter) and without disguising loss of source binding as
+   * `STATE_CONFLICT` or `FORBIDDEN` (`v34 §37` / `source-unbind-api.md`):
+   * - Synchronous and idempotent;
+   * - Distinguishes locally scheduled never-external requests (`inFlightHandedToTransport: false` /
+   *   `actionHandedToTransport: false`, which are completely withdrawn and cancelled) from requests
+   *   already handed to external transport (whose frozen envelopes and outcome tracking remain intact);
+   * - Synchronously withdraws unsent `queued` state drafts, cancels unsent `deferredAction`,
+   *   withdraws old optimistic overlay, and invalidates all previously minted gesture tokens;
+   * - Reports `SOURCE_UNBOUND` (local lifecycle reason) and refuses ordinary late `advanceFrame` /
+   *   `markSourceFinished` callbacks until an explicit `bindSource(...)` re-binds a real host source.
+   */
+  unbindSource(
+    reasonOrOptions?:
+      | string
+      | {
+          readonly reason?: string;
+          readonly keepBoundRevision?: boolean;
+          readonly inFlightHandedToTransport?: boolean;
+          readonly actionHandedToTransport?: boolean;
+        },
+  ): SourceUnbindOutcome {
+    const customReason =
+      typeof reasonOrOptions === "string"
+        ? reasonOrOptions
+        : reasonOrOptions?.reason ??
+          "Surface source binding retired; withdrew unsent queued edits while tracking external request";
+    const opts = typeof reasonOrOptions === "object" && reasonOrOptions !== null ? reasonOrOptions : undefined;
+    const keepBoundRevision = opts?.keepBoundRevision === true;
+    const inFlightHanded = opts?.inFlightHandedToTransport ?? true;
+    const actionHanded = opts?.actionHandedToTransport ?? true;
+
+    const wasAlreadyUnbound = !keepBoundRevision && this.explicitlyUnbound;
+    if (
+      wasAlreadyUnbound &&
+      this.queued.length === 0 &&
+      this.deferredAction === null &&
+      this.readyDeferredRequest === null &&
+      (this.inFlight === null || (inFlightHanded && this.inFlightOverlayWithdrawn)) &&
+      actionHanded
+    ) {
+      this.invalidateMintedTokens();
+      return { withdrawnOperations: [], cancelledActionRequestIds: [] };
+    }
+
+    const surfaceId = this.identity?.surfaceId ?? "";
+    const lifecycleCode: SurfaceDiagnostic["code"] = keepBoundRevision ? "PREVIEW_NOT_FINISHED" : "SOURCE_UNBOUND";
+    this.invalidateMintedTokens();
+
+    const withdrawn: PendingOverlayEntry[] = [];
+    const cancelledActionRequestIds: string[] = [];
+
+    if (!actionHanded) {
+      for (const tracked of this.trackedActions.values()) {
+        if (
+          tracked.origin === "submitted" &&
+          tracked.submissionStatus === "submitting" &&
+          !tracked.handedToTransport
+        ) {
+          tracked.submissionStatus = "not_sent";
+          if (!tracked.executionStatus) {
+            tracked.status = "not_sent";
+          }
+          tracked.code = lifecycleCode;
+          tracked.error = `Action not sent: ${customReason}`;
+          cancelledActionRequestIds.push(tracked.requestId);
+          this.diagnostics.push(
+            makeDiagnostic(lifecycleCode, "action", `Action not sent: ${customReason}`, surfaceId),
+          );
+        }
+      }
+    }
+
+    if (this.inFlight) {
+      if (!inFlightHanded) {
+        withdrawn.push({
+          operationId: this.inFlight.operationId,
+          sourceRevision: this.inFlight.sourceRevision,
+          baseRevision: this.inFlight.baseRevision,
+          operations: this.inFlight.operations,
+          utf8Bytes: this.inFlight.utf8Bytes,
+        });
+        this.clearInFlight();
+      } else if (!this.inFlightOverlayWithdrawn) {
+        withdrawn.push({
+          operationId: this.inFlight.operationId,
+          sourceRevision: this.inFlight.sourceRevision,
+          baseRevision: this.inFlight.baseRevision,
+          operations: this.inFlight.operations,
+          utf8Bytes: this.inFlight.utf8Bytes,
+        });
+        this.inFlightOverlayWithdrawn = true;
+      }
+    }
+
+    if (this.queued.length > 0) {
+      withdrawn.push(...this.queued);
+      this.queued = [];
+    }
+
+    const pendingDeferredReqId = this.deferredAction?.requestId ?? this.readyDeferredRequest?.requestId;
+    if (pendingDeferredReqId) {
+      cancelledActionRequestIds.push(pendingDeferredReqId);
+    }
+    this.cancelDeferredAction(
+      "not_sent",
+      `Action not sent: ${customReason}`,
+      lifecycleCode,
+    );
+
+    this.sourceFinished = false;
+    if (!keepBoundRevision) {
+      this.hasBoundSource = false;
+      this.explicitlyUnbound = true;
+    }
+
+    if (withdrawn.length > 0) {
+      this.discardedDrafts = withdrawn;
+      this.diagnostics.push(
+        makeDiagnostic(
+          lifecycleCode,
+          "state",
+          customReason,
+          surfaceId,
+          withdrawn.map((w) => w.operationId),
+        ),
+      );
+      this.emitCoordinatorChange({
+        type: "dropped",
+        code: "STATE_DENIED",
+        reason: customReason,
+        requests: this.mapDroppedRequests(withdrawn),
+      });
+      this.emitCoordinatorChange({ type: "view" });
+    } else if (!keepBoundRevision && !wasAlreadyUnbound) {
+      this.diagnostics.push(makeDiagnostic(lifecycleCode, "state", customReason, surfaceId));
+    }
+
+    return {
+      withdrawnOperations: withdrawn,
+      cancelledActionRequestIds,
+    };
+  }
+
+  /** Alias for `unbindSource(reason)` when entering an unpublished/non-authoritative preview. */
+  enterUnpublishedPreview(reason?: string): SourceUnbindOutcome {
+    return this.unbindSource(reason);
   }
 
   private visiblePendingEntries(): PendingOverlayEntry[] {
@@ -1541,6 +1942,7 @@ export class ClientStateSession {
       operations,
       utf8Bytes,
       frozenProposal,
+      handedToTransport: false,
       uncertainSinceMs: null,
       retryAttempts: 0,
     };
@@ -1621,6 +2023,16 @@ export class ClientStateSession {
     }
     if (!this.hasValidIdSource) {
       const diagnostic = makeDiagnostic("MISSING_ID_GENERATOR", "state", "No cryptographic ID generator available for shared state writes", surfaceId);
+      this.diagnostics.push(diagnostic);
+      return { ok: false, diagnostic };
+    }
+    if (this.explicitlyUnbound) {
+      const diagnostic = makeDiagnostic(
+        "SOURCE_UNBOUND",
+        "state",
+        "Shared state writes are disabled while surface source is unbound",
+        surfaceId,
+      );
       this.diagnostics.push(diagnostic);
       return { ok: false, diagnostic };
     }
@@ -1819,6 +2231,10 @@ export class ClientStateSession {
   }
 
   applyServerOutcome(outcome: ProposeStateOutcome): JsonObject {
+    return this.applyServerOutcomeWithStatus(outcome).state;
+  }
+
+  applyServerOutcomeWithStatus(outcome: ProposeStateOutcome): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
 
     if (!this.matchesExactIdentity(outcome.identity)) {
@@ -1832,7 +2248,7 @@ export class ClientStateSession {
           surfaceId,
         ),
       );
-      return this.effectiveState();
+      return { applied: false, state: this.effectiveState() };
     }
 
     // K2: HTTP response arriving after this session's own commit was already confirmed via `applyAuthoritativePush(..., { cause })`!
@@ -1847,7 +2263,7 @@ export class ClientStateSession {
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     // Late receipt for an outbound write that was fenced by a monotonic-CAS snapshot (`monotonicCasGuaranteed: true`):
@@ -1866,14 +2282,23 @@ export class ClientStateSession {
           makeDiagnostic("STALE_RECEIPT", "state", `Ignored stale late receipt at revision ${outcome.revision}`, surfaceId),
         );
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     // Withdrawn in-flight request (e.g. external push or source switch happened while in flight):
     // Section B: echo/receipt of a withdrawn request NEVER restarts old withdrawn queued chains;
     // only a brand-new edit queued on the current sourceRevision AND current confirmedRevision may proceed!
     if (this.inFlight && this.inFlightOverlayWithdrawn && this.inFlight.operationId === outcome.operationId) {
-      const answeredFromOldSource = this.inFlight.sourceRevision !== this.sourceRevision;
+      if (
+        (outcome.kind === "accepted" || outcome.kind === "conflict") &&
+        (!isExactSafeNonNegativeInt(outcome.revision) || !isSafePlainObject(outcome.state))
+      ) {
+        this.diagnostics.push(
+          makeDiagnostic("STALE_RECEIPT", "state", `Ignored malformed outcome for "${outcome.operationId}"`, surfaceId),
+        );
+        return { applied: false, state: this.effectiveState() };
+      }
+      const answeredFromOldSource = !this.hasBoundSource || this.inFlight.sourceRevision !== this.sourceRevision;
       if (outcome.kind === "accepted") {
         this.recordBoundedMapEntry(this.acceptedLocalCommits, outcome.operationId, outcome.revision);
       }
@@ -1928,7 +2353,7 @@ export class ClientStateSession {
       if (promotedAfterWithdrawn) {
         this.emitOutboundProposal(promotedAfterWithdrawn);
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     if (outcome.kind === "accepted") {
@@ -1937,7 +2362,8 @@ export class ClientStateSession {
         !head ||
         head.operationId !== outcome.operationId ||
         !isExactSafeNonNegativeInt(outcome.revision) ||
-        outcome.revision <= this.confirmedRevision
+        outcome.revision <= this.confirmedRevision ||
+        !isSafePlainObject(outcome.state)
       ) {
         this.diagnostics.push(
           makeDiagnostic(
@@ -1947,7 +2373,7 @@ export class ClientStateSession {
             surfaceId,
           ),
         );
-        return this.effectiveState();
+        return { applied: false, state: this.effectiveState() };
       }
       let provesSameChain = false;
       if (outcome.revision === head.baseRevision + 1 && head.sourceRevision === this.sourceRevision) {
@@ -1994,18 +2420,24 @@ export class ClientStateSession {
       if (promotedNext) {
         this.emitOutboundProposal(promotedNext);
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     if (outcome.kind === "conflict") {
       if (this.inFlight?.operationId !== outcome.operationId) {
-        if (isExactSafeNonNegativeInt(outcome.revision) && outcome.revision > this.confirmedRevision) {
-          return this.applyAuthoritativePush(outcome.revision, outcome.state, outcome.identity);
+        if (isExactSafeNonNegativeInt(outcome.revision) && outcome.revision > this.confirmedRevision && isSafePlainObject(outcome.state)) {
+          return { applied: false, state: this.applyAuthoritativePush(outcome.revision, outcome.state, outcome.identity) };
         }
         this.diagnostics.push(
           makeDiagnostic("STALE_RECEIPT", "state", `Ignored stale conflict receipt "${outcome.operationId}"`, surfaceId),
         );
-        return this.effectiveState();
+        return { applied: false, state: this.effectiveState() };
+      }
+      if (!isExactSafeNonNegativeInt(outcome.revision) || !isSafePlainObject(outcome.state)) {
+        this.diagnostics.push(
+          makeDiagnostic("STALE_RECEIPT", "state", `Ignored malformed conflict receipt "${outcome.operationId}"`, surfaceId),
+        );
+        return { applied: false, state: this.effectiveState() };
       }
       const wasCreateIfAbsentInit =
         this.inFlight.baseRevision === 0 &&
@@ -2013,7 +2445,7 @@ export class ClientStateSession {
         this.inFlight.operations[0]?.op === "init" &&
         this.queued.length === 0;
 
-      if (isExactSafeNonNegativeInt(outcome.revision) && outcome.revision > this.confirmedRevision) {
+      if (outcome.revision > this.confirmedRevision) {
         this.confirmedRevision = outcome.revision;
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
@@ -2038,7 +2470,7 @@ export class ClientStateSession {
         });
       }
       this.emitCoordinatorChange({ type: "view" });
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     // Denied: drop the denied operation and every subsequent operation/action that depended on it
@@ -2063,7 +2495,7 @@ export class ClientStateSession {
         this.diagnostics.push(
           makeDiagnostic("STALE_RECEIPT", "state", `Ignored unmatched denial for "${outcome.operationId}"`, surfaceId),
         );
-        return this.effectiveState();
+        return { applied: false, state: this.effectiveState() };
       }
     }
     this.diagnostics.push(makeDiagnostic(outcome.code, "state", outcome.message, surfaceId));
@@ -2076,7 +2508,7 @@ export class ClientStateSession {
       });
     }
     this.emitCoordinatorChange({ type: "view" });
-    return this.effectiveState();
+    return { applied: true, state: this.effectiveState() };
   }
 
   private matchesOwnInFlightCommit(cause: StateWriteOrigin | StateCommitCause | undefined): boolean {
@@ -2255,6 +2687,16 @@ export class ClientStateSession {
       this.diagnostics.push(diagnostic);
       return { ok: false, diagnostic };
     }
+    if (this.explicitlyUnbound) {
+      const diagnostic = makeDiagnostic(
+        "SOURCE_UNBOUND",
+        "action",
+        "External actions cannot fire while surface source is unbound",
+        surfaceId,
+      );
+      this.diagnostics.push(diagnostic);
+      return { ok: false, diagnostic };
+    }
     if (!this.sourceFinished) {
       const diagnostic = makeDiagnostic("PREVIEW_NOT_FINISHED", "action", "External actions cannot fire before finishSource succeeds", surfaceId);
       this.diagnostics.push(diagnostic);
@@ -2327,7 +2769,7 @@ export class ClientStateSession {
       this.queued = [];
     }
 
-    const request: EmitActionInput = {
+    const request: EmitActionInput = Object.freeze({
       identity: cloneIdentity(this.identity!),
       sourceRevision: this.sourceRevision,
       action,
@@ -2336,7 +2778,7 @@ export class ClientStateSession {
       payload,
       ...(this.emitClientSessionId && this.sessionInstanceId ? { clientSessionId: this.sessionInstanceId } : {}),
       saveOperations,
-    };
+    });
     this.recordTrackedAction({
       requestId,
       action,
@@ -2344,6 +2786,10 @@ export class ClientStateSession {
       sourceRevision: this.sourceRevision,
       expectedStateRevision: this.confirmedRevision,
       saveOperationId: saveOperations?.operationId,
+      frozenRequest: request,
+      handedToTransport: false,
+      uncertainSinceMs: null,
+      retryAttempts: 0,
       status: "submitting",
       submissionStatus: "submitting",
     });
@@ -2358,16 +2804,19 @@ export class ClientStateSession {
     nowMs?: number;
   }): { ok: true; request: EmitActionInput } | { ok: false; diagnostic: SurfaceDiagnostic } {
     const surfaceId = this.identity?.surfaceId ?? "";
-    if (this.inFlight !== null) {
-      // Perform non-consuming prerequisite checks first only when no in-flight write exists;
-      // when an ordinary write is in flight, synchronous `prepareAction` rejects immediately (use `enqueueActionWithGesture` to wait).
+    if (this.inFlight !== null || this.uncertainActionId !== null) {
+      // Perform non-consuming prerequisite checks first only when basic surface readiness fails;
+      // when an ordinary write or uncertain action is pending, synchronous `prepareAction` rejects immediately.
       if (!this.persistentHostAvailable || !this.identity || !surfaceId || this.duplicateId || !this.hasValidIdSource || !this.sourceFinished) {
         return this.validateActionPrerequisites({ ...params, consumeToken: false }) as { ok: false; diagnostic: SurfaceDiagnostic };
       }
+      const pendingDesc = this.inFlight
+        ? `state operation "${this.inFlight.operationId}" is still in flight`
+        : `action "${this.uncertainActionId}" is still awaiting uncertain recovery`;
       const diagnostic = makeDiagnostic(
         "IN_FLIGHT_WRITE_PENDING",
         "action",
-        `Cannot emit action "${params.action}" while state operation "${this.inFlight.operationId}" is still in flight`,
+        `Cannot emit action "${params.action}" while ${pendingDesc}`,
         surfaceId,
       );
       this.diagnostics.push(diagnostic);
@@ -2407,6 +2856,17 @@ export class ClientStateSession {
     const validated = this.validateActionPrerequisites({ ...params, consumeToken: true });
     if (!validated.ok) return validated;
 
+    if (this.uncertainActionId !== null) {
+      const diagnostic = makeDiagnostic(
+        "IN_FLIGHT_WRITE_PENDING",
+        "action",
+        `Cannot enqueue action "${params.action}" while uncertain action "${this.uncertainActionId}" has not been recovered`,
+        surfaceId,
+      );
+      this.diagnostics.push(diagnostic);
+      return { ok: false, diagnostic };
+    }
+
     if (this.inFlight === null) {
       const built = this.buildImmediateActionInput(validated.requestId, params.action, validated.payload);
       if (!built.ok) return built;
@@ -2431,6 +2891,9 @@ export class ClientStateSession {
       origin: "submitted",
       sourceRevision: this.sourceRevision,
       expectedStateRevision: this.confirmedRevision,
+      handedToTransport: false,
+      uncertainSinceMs: null,
+      retryAttempts: 0,
       status: "waiting_for_write",
       submissionStatus: "waiting_for_write",
     });
@@ -2444,33 +2907,81 @@ export class ClientStateSession {
   }
 
   /**
-   * Reconciles `EmitActionOutcome` (v10 §19 C / K3):
-   * verifies `identity` + tracked `requestId` + `sourceRevision`, updates confirmed state and action status (`"queued"` in outbox,
-   * distinct from agent execution completion), never resurrects old overlays, and auto-resolves `saveOperationId` if omitted.
+   * Reconciles `EmitActionOutcome` (v10 §19 C / K3 & R4):
+   * verifies exact `identity` + tracked `"submitted"` `requestId` (+ `saveOperationId` correlation when present)
+   * BEFORE mutating state, clearing recovery state, or updating action status.
    */
   applyActionOutcome(outcome: EmitActionOutcome, saveOperationId?: string): JsonObject {
+    return this.applyActionOutcomeWithStatus(outcome, saveOperationId).state;
+  }
+
+  applyActionOutcomeWithStatus(
+    outcome: EmitActionOutcome,
+    saveOperationId?: string,
+  ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
     const resolvedIdentity =
       outcome.identity ?? (outcome.kind === "denied" && this.identity ? cloneIdentity(this.identity) : undefined);
     if (!this.matchesExactIdentity(resolvedIdentity)) {
       this.diagnostics.push(
-        makeDiagnostic("STALE_RECEIPT", "action", "Ignored action outcome with mismatched SurfaceIdentity", surfaceId),
+        makeDiagnostic(
+          outcome.identity && this.identity && outcome.identity.surfaceGeneration !== this.identity.surfaceGeneration
+            ? "GENERATION_MISMATCH"
+            : "STALE_RECEIPT",
+          "action",
+          "Ignored action outcome with mismatched SurfaceIdentity",
+          surfaceId,
+        ),
       );
-      return this.effectiveState();
+      return { applied: false, state: this.effectiveState() };
     }
 
     const tracked = this.trackedActions.get(outcome.requestId);
-    const isSubmittedAction = tracked?.origin === "submitted";
-    const effectiveSaveOpId = saveOperationId ?? (isSubmittedAction ? tracked.saveOperationId : undefined);
-
-    if (!isSubmittedAction && !effectiveSaveOpId) {
+    if (!tracked || tracked.origin !== "submitted") {
       this.diagnostics.push(
         makeDiagnostic("STALE_RECEIPT", "action", `Ignored untracked action outcome "${outcome.requestId}"`, surfaceId),
       );
-      return this.effectiveState();
+      return { applied: false, state: this.effectiveState() };
     }
 
-    if (tracked && isSubmittedAction) {
+    if (saveOperationId !== undefined && saveOperationId !== tracked.saveOperationId) {
+      this.diagnostics.push(
+        makeDiagnostic(
+          "STALE_RECEIPT",
+          "action",
+          `Ignored action outcome "${outcome.requestId}" with mismatched saveOperationId "${saveOperationId}"`,
+          surfaceId,
+        ),
+      );
+      return { applied: false, state: this.effectiveState() };
+    }
+
+    if (
+      outcome.kind === "receipt" &&
+      (!isExactSafeNonNegativeInt(outcome.committedStateRevision) || !isSafePlainObject(outcome.state))
+    ) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "action", `Ignored malformed action receipt "${outcome.requestId}"`, surfaceId),
+      );
+      return { applied: false, state: this.effectiveState() };
+    }
+
+    if (
+      outcome.kind === "conflict" &&
+      (!isExactSafeNonNegativeInt(outcome.currentStateRevision) || !isSafePlainObject(outcome.state))
+    ) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "action", `Ignored malformed action conflict "${outcome.requestId}"`, surfaceId),
+      );
+      return { applied: false, state: this.effectiveState() };
+    }
+
+    const effectiveSaveOpId = tracked.saveOperationId;
+    const markTrackedSettled = (): void => {
+      if (this.uncertainActionId === outcome.requestId) {
+        this.uncertainActionId = null;
+      }
+      tracked.uncertainSinceMs = null;
       if (outcome.kind === "receipt") {
         tracked.submissionStatus = "queued";
         tracked.committedStateRevision = outcome.committedStateRevision;
@@ -2491,12 +3002,12 @@ export class ClientStateSession {
           tracked.error = outcome.message;
         }
       }
-    }
+    };
 
     if (effectiveSaveOpId && this.inFlight && this.inFlight.operationId === effectiveSaveOpId) {
       if (outcome.kind === "receipt") {
         const snapshotRevision = outcome.stateRevision ?? outcome.committedStateRevision;
-        return this.applyServerOutcome({
+        const serverRes = this.applyServerOutcomeWithStatus({
           kind: "accepted",
           identity: outcome.identity,
           revision: snapshotRevision,
@@ -2504,28 +3015,39 @@ export class ClientStateSession {
           state: outcome.state,
           operationId: effectiveSaveOpId,
         });
+        if (!serverRes.applied) return serverRes;
+        markTrackedSettled();
+        return serverRes;
       }
       if (outcome.kind === "conflict") {
         this.diagnostics.push(
           makeDiagnostic("STATE_CONFLICT", "action", `Action "${outcome.requestId}" conflicted at revision ${outcome.currentStateRevision}`, surfaceId),
         );
-        return this.applyServerOutcome({
+        const serverRes = this.applyServerOutcomeWithStatus({
           kind: "conflict",
           identity: outcome.identity,
           revision: outcome.currentStateRevision,
           state: outcome.state,
           operationId: effectiveSaveOpId,
         });
+        if (!serverRes.applied) return serverRes;
+        markTrackedSettled();
+        return serverRes;
       }
       this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
-      return this.applyServerOutcome({
+      const serverRes = this.applyServerOutcomeWithStatus({
         kind: "denied",
-        identity: outcome.identity,
+        identity: resolvedIdentity!,
         code: outcome.code as StateDenialCode,
         message: outcome.message,
         operationId: effectiveSaveOpId,
       });
+      if (!serverRes.applied) return serverRes;
+      markTrackedSettled();
+      return serverRes;
     }
+
+    markTrackedSettled();
 
     if (outcome.kind === "receipt") {
       const snapshotRevision = outcome.stateRevision ?? outcome.committedStateRevision;
@@ -2534,7 +3056,7 @@ export class ClientStateSession {
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     if (outcome.kind === "conflict") {
@@ -2542,13 +3064,16 @@ export class ClientStateSession {
         makeDiagnostic("STATE_CONFLICT", "action", `Action "${outcome.requestId}" conflicted at revision ${outcome.currentStateRevision}`, surfaceId),
       );
       if (outcome.currentStateRevision > this.confirmedRevision) {
-        return this.applyAuthoritativePush(outcome.currentStateRevision, outcome.state, outcome.identity);
+        return {
+          applied: true,
+          state: this.applyAuthoritativePush(outcome.currentStateRevision, outcome.state, outcome.identity),
+        };
       }
-      return this.effectiveState();
+      return { applied: true, state: this.effectiveState() };
     }
 
     this.diagnostics.push(makeDiagnostic(outcome.code, "action", outcome.message, surfaceId));
-    return this.effectiveState();
+    return { applied: true, state: this.effectiveState() };
   }
 
   /**
@@ -2634,6 +3159,9 @@ export class ClientStateSession {
         origin: "observed_history",
         sourceRevision: input.sourceRevision,
         expectedStateRevision: this.confirmedRevision,
+        handedToTransport: false,
+        uncertainSinceMs: null,
+        retryAttempts: 0,
         executionStatus: input.status,
         status: input.status,
         resultRevision: input.resultRevision,
@@ -4919,6 +5447,17 @@ export function migrateLegacyV1SnapshotToV2(
     });
 
     const migratedOps = new Map<string, CompactOpReceipt>();
+    const verifiedOpsByActorOpKey = new Map<
+      string,
+      {
+        readonly identity: SurfaceIdentity;
+        readonly sourceRevision: number;
+        readonly expectedRevision: number;
+        readonly canonicalOps: string;
+        readonly sha256: string;
+        readonly committedRevision: number;
+      }
+    >();
     let highestCommitCause: { revision: number; cause: StateCommitCause } | null = null;
 
     for (const pair of rawRec.opResults) {
@@ -5060,6 +5599,19 @@ export function migrateLegacyV1SnapshotToV2(
         revision: outcome.revision,
         operationId,
       });
+      verifiedOpsByActorOpKey.set(actorOpKey, {
+        identity: {
+          scopeId,
+          surfaceId,
+          surfaceGeneration: fpRaw.identity.surfaceGeneration,
+          stateSchemaVersion: fpRaw.identity.stateSchemaVersion,
+        },
+        sourceRevision: fpRaw.sourceRevision,
+        expectedRevision: fpRaw.expectedRevision,
+        canonicalOps: checkedOps.canonical,
+        sha256: opDigest,
+        committedRevision: outcome.revision,
+      });
 
       if (!highestCommitCause || outcome.revision > highestCommitCause.revision) {
         highestCommitCause = {
@@ -5195,11 +5747,40 @@ export function migrateLegacyV1SnapshotToV2(
         if (!validatedSaveOps.ok) {
           return { ok: false, error: `Invalid saveOperations in "${actorReqKey}": ${validatedSaveOps.reason}` };
         }
-        const matchingSaveOp = migratedOps.get(JSON.stringify([actorId, saveOpId]));
-        if (!matchingSaveOp || matchingSaveOp.revision !== fpRaw.expectedStateRevision + 1) {
+        const saveActorOpKey = JSON.stringify([actorId, saveOpId]);
+        const matchingSaveOp = migratedOps.get(saveActorOpKey);
+        const verifiedSaveOp = verifiedOpsByActorOpKey.get(saveActorOpKey);
+        const expectedSaveOpDigest = sha256HexSync(
+          JSON.stringify([
+            FINGERPRINT_VERSION_V1,
+            actorId,
+            scopeId,
+            surfaceId,
+            fpRaw.identity.surfaceGeneration,
+            fpRaw.identity.stateSchemaVersion,
+            fpRaw.sourceRevision,
+            fpRaw.expectedStateRevision,
+            validatedSaveOps.canonical,
+          ]),
+        );
+        if (
+          !matchingSaveOp ||
+          !verifiedSaveOp ||
+          matchingSaveOp.revision !== fpRaw.expectedStateRevision + 1 ||
+          verifiedSaveOp.committedRevision !== fpRaw.expectedStateRevision + 1 ||
+          verifiedSaveOp.identity.scopeId !== fpRaw.identity.scopeId ||
+          verifiedSaveOp.identity.surfaceId !== fpRaw.identity.surfaceId ||
+          verifiedSaveOp.identity.surfaceGeneration !== fpRaw.identity.surfaceGeneration ||
+          verifiedSaveOp.identity.stateSchemaVersion !== fpRaw.identity.stateSchemaVersion ||
+          verifiedSaveOp.sourceRevision !== fpRaw.sourceRevision ||
+          verifiedSaveOp.expectedRevision !== fpRaw.expectedStateRevision ||
+          verifiedSaveOp.canonicalOps !== validatedSaveOps.canonical ||
+          verifiedSaveOp.sha256 !== expectedSaveOpDigest ||
+          matchingSaveOp.sha256 !== expectedSaveOpDigest
+        ) {
           return {
             ok: false,
-            error: `actionReceipts "${actorReqKey}" saveOperations "${saveOpId}" lacks matching opResults commit`,
+            error: `actionReceipts "${actorReqKey}" saveOperations "${saveOpId}" does not match opResults fingerprint/commit`,
           };
         }
         checkedSave = { operationId: saveOpId, canonical: validatedSaveOps.canonical };

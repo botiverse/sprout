@@ -15,6 +15,7 @@ import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { blockHoldWords } from "../durability";
 import type { ServerHold } from "../durability";
 import { createPaneHost } from "../hostAdapter";
+import type { PaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
@@ -228,14 +229,17 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (unsure.current.write.delete(request)) checked("write", null);
     },
   }));
+  const paneRef = useRef<PaneHost | null>(null);
   // One bridge per mounted surface (hostAdapter.ts: the library's shared bridge over this page's connection); made once, at mount.
   const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
     lines.current.push(entry.what);
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
   }, onOutcome: (event) => {
-    // Read now, while the bridge says it: whether the page is refused by the server at this moment.
-    const paused = connection.accessRefused;
+    // Read now, while the bridge says it: whether THIS request was ever put on the wire (the
+    // pane's own record of what it sent). The page's access at this moment says nothing about
+    // that: a request sent long ago can be answered after another one was refused access.
+    const sent = paneRef.current?.wasSent(event.kind, event.kind === "write" ? event.operationId : event.requestId) ?? true;
     queueMicrotask(() => {
     // How the bridge says a request of the person ended: a result and a code, never words.
     // Taken after the surface has had the receipt (the bridge says it just before it hands the
@@ -256,12 +260,15 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // while you were using it" only when a new version reached this page since the request
     // was made; when none did, the page does not know why, and says only that it cannot save.
     const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
-    // FORBIDDEN while the page's access is refused is the bridge's own "not sent: suspended"
-    // (hostAdapter.ts), not a refusal by the server of this change or request: said as that.
-    const said = outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome.code === "FORBIDDEN" && paused && outcome.result !== "uncertain" ? { ...outcome, code: ACCESS_REFUSED_CODE } : outcome;
+    // FORBIDDEN for a request that was NEVER put on the wire is the bridge's own refusal of it
+    // while it is suspended for want of access (hostAdapter.ts): "not sent, no access". For a
+    // request that was sent it is the server's answer to it, and is said as the server's
+    // refusal, whatever the page's access is now.
+    const said = outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome.code === "FORBIDDEN" && !sent && outcome.result !== "uncertain" ? { ...outcome, code: ACCESS_REFUSED_CODE } : outcome;
     noticed(reduceNotice(noticeState.current, said));
     });
   } }) : null));
+  paneRef.current = pane;
   useEffect(() => () => pane?.dispose(), [pane]);
   // The bridge's adapters, with a note of which requests are unanswered (for a server that takes no changes).
   const fullHost = useMemo(() => (pane ? { ...host, ...trackAdapters(pane.adapters, waiting) } : host), [host, pane, waiting]);

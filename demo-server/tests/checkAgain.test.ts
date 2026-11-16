@@ -55,6 +55,12 @@ interface Sent {
 let sent: Sent[] = [];
 /** The server gets the next action and answers; the answer does not reach the page. */
 const lose = { action: false };
+/**
+ * This file answers in the server's place: the next change of a person (`set`: with this
+ * outcome for its id, kept back until `release` is called), and every request of a path
+ * in `refuse` with 401.
+ */
+const fake = { set: null as ((input: { operationId?: string; identity?: unknown }) => unknown) | null, release: null as (() => void) | null, refuse: new Set<string>() };
 const servers: DemoServer[] = [];
 const unmounts: (() => void)[] = [];
 let engine: unknown;
@@ -64,16 +70,27 @@ beforeAll(async () => {
 beforeEach(() => {
   sent = [];
   lose.action = false;
+  fake.set = null;
+  fake.release = null;
+  fake.refuse = new Set();
   budget.current = undefined;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
+    if (fake.refuse.has(path)) return new Response(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "the demo access token is missing or wrong" } }), { status: 401, headers: { "content-type": "application/json" } });
     if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
-    const body = (JSON.parse(String(init?.body)) as { input: { operationId?: string; requestId?: string; operations?: { op: string }[] } }).input;
+    const body = (JSON.parse(String(init?.body)) as { input: { operationId?: string; requestId?: string; identity?: unknown; operations?: { op: string }[] } }).input;
     const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
     const entry: Sent = { path, id: body.operationId ?? body.requestId ?? "", what, status: "lost" };
     sent.push(entry);
+    if (what === "set" && fake.set) {
+      const outcome = fake.set(body);
+      fake.set = null;
+      await new Promise<void>((release) => (fake.release = release));
+      entry.status = 200;
+      return new Response(JSON.stringify({ outcome }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     const answer = await realFetch(input as string, init);
     if (what === "action" && lose.action) {
       lose.action = false;
@@ -95,6 +112,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  fake.release?.();
   for (const unmount of unmounts.splice(0)) unmount();
   for (const server of servers.splice(0)) await server.kill();
   vi.unstubAllGlobals();
@@ -298,6 +316,48 @@ describe("a click made while the server does not accept the page", () => {
     await until(() => c.read()?.state.ticked === true, "the tick at the server", block.container);
     await until(() => block.text().includes("Ticked.") && block.line() === null, "the tick in the interface, and the line gone", block.container);
     expect(people().map((request) => `${request.what}:${request.status}`)).toEqual(["set:200"]);
+  });
+});
+
+describe("FORBIDDEN is said by what became of THAT request, not by the page's access at the moment", () => {
+  it("a change that WAS sent and is refused by the server (FORBIDDEN), its answer arriving after another request was refused access: 'the server refused it', never 'not sent'; a new click made during the refusal: 'not sent'", async () => {
+    const { a } = await withForm();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Tick") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+
+    // The tick leaves the page. The server's answer to it, a denial with the engine's code FORBIDDEN, is on its way back (held).
+    fake.set = (input) => ({ kind: "denied", identity: input.identity, code: "FORBIDDEN", message: "Actor lacks write permission for surface", operationId: input.operationId });
+    block.button("Tick")!.click();
+    await until(() => fake.release !== null, "the change, sent, its answer held");
+    const first = people()[0]!.id;
+    expect(people().map((request) => request.what)).toEqual(["set"]);
+
+    // Meanwhile ANOTHER request of the page is refused access (401): the pane is paused.
+    fake.refuse.add("/api/conversation");
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    expect(block.connection.accessRefused).toBe(true);
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's line about access", block.container);
+    expect(block.line()).toBeNull();
+
+    // The old answer arrives now, while access is refused. It is the server's refusal of a change it was given.
+    fake.release!();
+    fake.release = null;
+    await until(() => block.line() !== null, "the block's line", block.container);
+    expect(block.line()).toBe("That change was not saved: the server refused it. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(block.line()).not.toContain("not sent");
+    expect(block.connection.accessRefused).toBe(true);
+
+    // A new click during the refusal: this one never leaves the page, and is said as that.
+    block.button("Tick")!.click();
+    await until(() => block.line()?.includes("access token") === true, "the new click's line", block.container);
+    expect(block.line()).toBe("That change was not saved: the server does not accept this page's access token, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(block.line()).not.toContain("refused");
+    await sleep(150);
+    // One request ever left the page: the first tick.
+    expect(people().map((request) => request.id)).toEqual([first]);
+    // The earlier click's refusal is not rewritten by the later one.
+    expect(block.earlier()).toBeNull();
   });
 });
 

@@ -74,6 +74,12 @@ export interface PaneHost {
    * accept this page.
    */
   rearm(): boolean;
+  /**
+   * Whether this pane ever put that change ("write", its operation id) or that request to the
+   * agent ("action", its request id) ON THE WIRE: the page's own record, made at the one
+   * place a request is made. false: whatever was said of it, the server never saw it.
+   */
+  wasSent(kind: "write" | "action", id: string): boolean;
   /** The shared bridge itself (tests; nothing in the page reaches into it). */
   bridge: SurfaceHostBridge;
   dispose(): void;
@@ -209,7 +215,16 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     return true;
   };
   /** What a request's end means: an outcome, the server's refusal of that body, or not known (thrown). */
-  async function asked<T>(run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
+  /** What was put on the wire ("w:<operationId>" / "a:<requestId>"), noted just before the request is made. */
+  const wired = new Set<string>();
+  const wire = (ids: readonly string[]) => {
+    for (const id of ids) wired.add(id);
+    for (const id of wired) {
+      if (wired.size <= 512) break;
+      wired.delete(id);
+    }
+  };
+  async function asked<T>(ids: readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
     if (disposed || replaced()) return never();
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
@@ -218,6 +233,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     // long, below, and hands nothing over; this is the same rule at the last step before the
     // wire.) Whether the page is accepted again is asked by the page, not from here.
     if (connection.accessRefused) throw new ServerError(401, "UNAUTHORIZED", "not sent: the server does not accept this page's access token");
+    wire(ids);
     try {
       const outcome = await run();
       return replaced() ? never() : outcome;
@@ -235,12 +251,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const transport: SurfaceHostTransport = {
     sendStateProposal: (input) =>
       asked<ProposeStateOutcome>(
+        [`w:${input.operationId}`],
         // 507: the server's record quota, with a denied outcome in the body.
         async () => proposeOutcomeOf(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), identity, input.operationId),
         (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
       ),
     sendAction: (input, gesture) =>
       asked<EmitActionOutcome>(
+        // A change saved with the action travels in it.
+        [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`] : [])],
         // 429: over the quota, with a denied outcome in the body.
         async () => actionOutcomeOf(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), identity, input.requestId),
         (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
@@ -297,6 +316,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
         ? { ok: false, code: "STALE_RECEIPT", message: "this pane is over" }
         : made.retryUncertainActionWithStatus(requestId, onResult, retry?.byPerson ? { resetBudget: true } : undefined),
     rearm: () => !disposed && !replaced() && made.rearmUncertainRecovery().ok,
+    wasSent: (kind, id) => wired.has(`${kind === "write" ? "w" : "a"}:${id}`),
     bridge: made,
     dispose,
   };

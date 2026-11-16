@@ -14,7 +14,7 @@
  *   - the bridge's own withdrawals of changes it held and never handed to the transport
  *     (its outcome "withdrawn", with the SAME enumerated reasons). The two lists are of
  *     different changes (held by the session / held by the bridge) and are said by ONE
- *     mapping of the reason to a sentence (`WITHDRAWN`).
+ *     mapping of the reason to a sentence (`withdrawnWhy`).
  * Which requests are one gesture is read from the surface's results
  * (`GestureBook.note(result.effects)`): the effects of ONE session result are one gesture
  * (a handler that writes and then calls the agent emits both in the result of its
@@ -44,6 +44,7 @@
  *     Codes stay out of them (they are in "Details", as before).
  */
 import type { SproutHostAdapters } from "@genui/renderer-react";
+import { isDropReason } from "@genui/session";
 
 /** How one request of the person ended. `code` is for "Details", never for a sentence. */
 export type OutcomeResult =
@@ -80,14 +81,34 @@ export type Outcome = OutcomeResult & {
  * "preview": the interface is still being written; the page did not send the request.
  */
 type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | "no-access";
-/** A withdrawn change, by the session's reason. Unknown or missing: "withdrawn" (neutral; never "replaced"). */
-const WITHDRAWN: Record<string, WriteWhy> = { "source-switched": "replaced", "concurrent-state": "conflict", conflict: "conflict", denied: "behind-refused" };
+/**
+ * A withdrawn change, by its reason: the session's four (`DropReason`), each with its
+ * sentence. What is not one of them by the session's own guard (`isDropReason`: an
+ * "unspecified", a word of a later version, nothing at all) is "withdrawn": neutral, and
+ * never "replaced". The switch is over the whole type: a fifth reason does not compile
+ * until it has a sentence here.
+ */
+function withdrawnWhy(reason: unknown): WriteWhy {
+  if (!isDropReason(reason)) return "withdrawn";
+  switch (reason) {
+    case "source-switched": return "replaced";
+    case "concurrent-state": return "conflict";
+    case "conflict": return "conflict";
+    case "denied": return "behind-refused";
+    default: {
+      const unknown: never = reason;
+      void unknown;
+      return "withdrawn";
+    }
+  }
+}
 type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview" | "unconfirmed" | "no-access";
 /**
  * Not sent because the server does not accept this page's access token. The bridge's code
  * for what it refuses locally while it is suspended is FORBIDDEN, which is also a code of
- * the server's own denials: ChatBlock, which knows the page's access, gives the outcome
- * this code when that is the case, so that it is never said as "the server refused it".
+ * the server's own denials. ChatBlock gives the outcome this code when, by the pane's own
+ * record, that request was never put on the wire; a FORBIDDEN for a request that WAS sent
+ * is the server's refusal and keeps its code, whatever the page's access is by then.
  */
 export const ACCESS_REFUSED_CODE = "ACCESS_REFUSED";
 const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
@@ -124,7 +145,7 @@ export const NO_NOTICE: NoticeState = { latest: 0, notice: null, worked: NOTHING
 /** The bridge lost its binding to a published source (the surface became a preview): said as "still being written". */
 const UNBOUND = new Set(["PREVIEW_NOT_FINISHED", "SOURCE_UNBOUND"]);
 const writeWhy = (outcome: Outcome): WriteWhy =>
-  outcome.result === "withdrawn" ? (typeof outcome.reason === "string" && Object.hasOwn(WITHDRAWN, outcome.reason) ? WITHDRAWN[outcome.reason]! : "withdrawn")
+  outcome.result === "withdrawn" ? withdrawnWhy(outcome.reason)
     : outcome.result === "conflict" ? "conflict"
       : outcome.code === ACCESS_REFUSED_CODE ? "no-access"
       : outcome.code === "LIMIT_EXCEEDED" ? "limit"

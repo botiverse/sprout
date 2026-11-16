@@ -272,6 +272,9 @@ describe("what is an answer to a request", () => {
     expect(a.receipts[0]).toMatchObject({ type: "denied", operationId: id, code: "FORBIDDEN" });
     await sleep(100);
     expect(sent.length).toBe(out);
+    // The pane's own record of what it put on the wire: the action yes, this change never.
+    expect(a.host.wasSent("action", "r-lost-000000001")).toBe(true);
+    expect(a.host.wasSent("write", id)).toBe(false);
     expect(health).toEqual([]);
     // The request that was out is still only unconfirmed.
     expect(a.outcomes.filter((o) => o.startsWith("action:"))).toEqual(["action:uncertain:RESULT_UNCONFIRMED", "action:uncertain:RESULT_UNCONFIRMED", "action:uncertain:FORBIDDEN", "action:uncertain:FORBIDDEN"]);
@@ -383,7 +386,7 @@ describe("the bridge's own check of an outcome's shape (why the transport keeps 
       onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}`),
     });
     stops.push(() => bridge.dispose());
-    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => false, bridge, dispose: () => bridge.dispose() }, identity);
+    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => false, wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
     surface.source(1);
     const receipts: StateReceipt[] = [];
     surface.dispatch({ write: [["x", 1]], id: "w.1", reply: (r) => receipts.push(r) });

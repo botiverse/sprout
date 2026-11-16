@@ -7,7 +7,7 @@
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_STOPPED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
-import { DROP_REASONS } from "../../packages/session/src/types";
+import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -600,7 +600,9 @@ describe("a change the session withdrew before it was sent, by the session's rea
 
   it("a missing or unknown reason is said neutrally, and never as a replacement", () => {
     expect(WITHDRAWN_NEUTRAL).toBe("Your change here was withdrawn; it was not saved.");
-    for (const reason of [undefined, "", "something-the-session-may-say-one-day", "replaced", "toString", "__proto__", "Source-Switched"]) {
+    expect(UNSPECIFIED_DROP_REASON).toBe("unspecified");
+    for (const reason of [undefined, "", UNSPECIFIED_DROP_REASON, "something-the-session-may-say-one-day", "replaced", "toString", "__proto__", "Source-Switched"]) {
+      expect(isDropReason(reason)).toBe(false);
       expect(said(reason)).toBe(WITHDRAWN_NEUTRAL);
       expect(said(reason)).not.toContain("replaced");
     }

@@ -39,6 +39,7 @@ import type { SproutHostAdapters } from "@genui/renderer-react";
 import type { Prepared } from "@genui/session";
 import type { ChatAgentMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
 import { trace, traceNow } from "../trace";
+import { accessWords } from "../access";
 import { LOG_REPLACED, ServerConnection, ServerError } from "../serverClient";
 import type { ConnectionStatus, Transport } from "../serverClient";
 import { NO_HOLD, holdWords, isUnconfirmed, reduceHold, saysNotTakingChanges } from "../durability";
@@ -209,11 +210,13 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   // when the server's message takes an echo's place (chatStore, timeline).
   const hold = holding.hold;
   // The server does not accept this page's access token (said by its answers: ServerConnection.accessRefused).
-  const [accessRefused, setAccessRefused] = useState(connection.accessRefused);
+  // And why: the cause of the refusal that stands (null: accepted). The token hint is for "authentication" only (access.ts).
+  const [accessCause, setAccessCause] = useState(connection.accessRefused ? connection.accessCause ?? "unknown" : null);
   useEffect(() => {
-    setAccessRefused(connection.accessRefused);
-    return connection.onAccess(setAccessRefused);
+    setAccessCause(connection.accessRefused ? connection.accessCause ?? "unknown" : null);
+    return connection.onAccess((refused, cause) => setAccessCause(refused ? cause ?? "unknown" : null));
   }, [connection]);
+  const accessRefused = accessCause !== null;
   // The sends that went unconfirmed: unconfirmed until a server is confirmed ready, then what the re-read log says.
   const sends = useMemo(() => sendStates(chat.messages, pending, holding.readyCount, hold !== null), [chat.messages, pending, holding.readyCount, hold]);
   const notKept = useMemo(() => new Set([...sends.states].filter(([, state]) => state === "not-kept").map(([id]) => id)), [sends]);
@@ -310,7 +313,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
 
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
-  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft, hold: hold ? holdWords(hold).composer : null, accessRefused });
+  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft, hold: hold ? holdWords(hold).composer : null, accessRefused, accessCause });
   const target = useMemo(() => resolveChoice(chat, choice), [chat, choice]);
   /** A message the server came back without can be sent again when a message could be sent at all. */
   const canResend = !hold && !accessRefused && link.status === "live" && !activity.busy && !echoing && !sending;
@@ -452,12 +455,12 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
       </Banner>
     );
   } else if (accessRefused || link.status === "unreachable") {
-    // By the server's answer (a 401 or 403), not by the words of its message.
-    const auth = accessRefused;
+    // By the server's answer and its cause (serverClient.ts, accessCauseOf), not by the words of its message.
+    const words = accessCause ? accessWords(accessCause) : null;
     banner = (
-      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable" data-access={auth ? "refused" : undefined}>
-        <BannerTitle>{auth ? "This link's access token was not accepted" : "Can't reach the demo server"}</BannerTitle>
-        <BannerDescription>{auth ? "The server may have been restarted with a new token. Open the page again with the address it printed. Nothing is sent from this page until then; what you did before is not refused by this." : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
+      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable" data-access={words ? "refused" : undefined} data-cause={accessCause ?? undefined}>
+        <BannerTitle>{words ? words.bannerTitle : "Can't reach the demo server"}</BannerTitle>
+        <BannerDescription>{words ? words.bannerDescription : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
       </Banner>
     );
   } else if (notice) {

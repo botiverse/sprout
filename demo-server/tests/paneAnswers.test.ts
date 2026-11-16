@@ -6,8 +6,9 @@
 import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSurfaceHostBridge } from "@sprout-ui/state-action";
+import { GestureBook, NO_NOTICE, noticeText, outcomeOfEvent, reduceNotice } from "../../demo/src/chat/blockNotice";
 import { PAGE_RETRY_BUDGET, createPaneHost } from "../../demo/src/hostAdapter";
-import type { PaneHostOptions } from "../../demo/src/hostAdapter";
+import type { PaneHostOptions, PaneOutcomeFacts } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
 import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
@@ -79,7 +80,9 @@ async function setup(more: Partial<PaneHostOptions> = {}) {
   await until(() => live, "the event stream");
   const log: string[] = [];
   const outcomes: string[] = [];
-  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event) => outcomes.push(`${event.kind}:${event.result}${event.result === "withdrawn" ? `:${event.reason}` : event.code ? `:${event.code}` : ""}`), ...more });
+  /** Each outcome with the host's facts about that request, as the pane froze them when the bridge said it. */
+  const known: { id: string; local: boolean | undefined; code: string | undefined; facts: PaneOutcomeFacts }[] = [];
+  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event, facts) => (known.push({ id: event.kind === "write" ? event.operationId : event.requestId, local: "local" in event ? event.local : undefined, code: "code" in event ? event.code : undefined, facts }), outcomes.push(`${event.kind}:${event.result}${event.result === "withdrawn" ? `:${event.reason}` : event.code ? `:${event.code}` : ""}`)), ...more });
   stops.push(() => host.dispose());
   const surface = driveSurface(host, identity);
   surface.source(1);
@@ -88,7 +91,7 @@ async function setup(more: Partial<PaneHostOptions> = {}) {
   const results: (ResultReceipt & { uncertain?: boolean })[] = [];
   let op = 0;
   return {
-    server, connection, host, surface, receipts, results, outcomes, log,
+    server, connection, host, surface, receipts, results, outcomes, known, log,
     read: () => server.app.read("viewer:test", identity)!,
     /** The requests to the agent the server took (one turn of the surface's conversation each). */
     actions: () => server.app.conversation(identity.scopeId).length,
@@ -325,6 +328,62 @@ describe("the pane's record of what it put on the wire, for a click that saves A
     expect(sent.length).toBe(out);
     expect(a.host.wasSent("write", "g.4")).toBe(false);
     expect(a.host.wasSent("action", "r-gated-00000001")).toBe(false);
+  });
+});
+
+describe("the cause a request was refused under travels with THAT request", () => {
+  const refusal = (status: number, code?: string) => () => (code ? json(status, { error: { code, message: "no" } }) : new Response(null, { status }));
+  /** Another request of the page is answered so (the pane is paused, for that answer's cause). */
+  async function hear(a: Awaited<ReturnType<typeof setup>>, answer: () => Response) {
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => (new URL(String(input)).pathname === "/api/conversation" ? answer() : realFetch(input as string, init)));
+    await a.connection.request("GET", "/api/conversation?scopeId=demo-message-1").catch(() => undefined);
+    vi.stubGlobal("fetch", realFetch);
+  }
+
+  it("a click refused under the host's origin rule keeps THAT cause when the page is later refused for want of authentication; a click refused then has the new one; after access is back and a refusal of unknown meaning, a click has neither", async () => {
+    const a = await setup();
+    await hear(a, refusal(403, "FORBIDDEN_ORIGIN"));
+    expect(a.connection.accessCause).toBe("host-policy");
+    const first = a.write([["x", 1]]);
+    expect(a.receipts.at(-1)).toMatchObject({ type: "denied", operationId: first, code: "FORBIDDEN" });
+
+    // The cause changes: a 401 now.
+    await hear(a, refusal(401, "UNAUTHORIZED"));
+    expect(a.connection.accessCause).toBe("authentication");
+    const second = a.write([["x", 2]]);
+    expect(a.receipts.at(-1)).toMatchObject({ type: "denied", operationId: second, code: "FORBIDDEN" });
+
+    // Access is back; then a 403 that does not say what it is.
+    expect(await a.connection.probeAccess()).toBe(true);
+    await hear(a, refusal(403));
+    expect(a.connection.accessCause).toBe("unknown");
+    const third = a.write([["x", 3]]);
+    expect(a.receipts.at(-1)).toMatchObject({ type: "denied", operationId: third, code: "FORBIDDEN" });
+
+    // What the pane froze for each, read NOW (after every change): each has the cause it was refused under; none was sent.
+    const of = (id: string) => a.known.find((entry) => entry.id === id)!;
+    expect(of(first)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "host-policy" } });
+    expect(of(second)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "authentication" } });
+    expect(of(third)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "unknown" } });
+    expect(sent).toEqual([]);
+    // And the sentences they give, said late (the page's cause is "unknown" by now).
+    const say = (id: string) => noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ kind: "write", operationId: id, result: "denied", code: of(id).code!, ...(of(id).local === undefined ? {} : { local: of(id).local! }) }, new GestureBook(), of(id).facts)!).notice!);
+    expect(say(first)).toContain("the host does not allow this page to submit from here, so it was not sent");
+    expect(say(second)).toContain("the server does not accept this page's access token, so it was not sent");
+    expect(say(third)).toContain("this can't be submitted right now, so it was not sent");
+    for (const id of [first, third]) expect(say(id)).not.toMatch(/token/);
+  });
+
+  it("the transport's own gate says why by the cause that stands at that decision (never 'access token' for a refusal that is not authentication), and a request that was SENT and refused by the server has no cause of 'not sent'", async () => {
+    const a = await setup();
+    // Sent, and denied FORBIDDEN by the server (as this file plays it): the page is accepted.
+    net.answer["/api/state/propose"] = (input) => json(200, { outcome: { kind: "denied", identity: input.identity, code: "FORBIDDEN", message: "Actor lacks write permission for surface", operationId: input.operationId } });
+    const sentOne = a.write([["x", 1]]);
+    await until(() => a.receipts.length === 1, "the server's denial");
+    net.answer = {};
+    expect(a.known.find((entry) => entry.id === sentOne)).toMatchObject({ code: "FORBIDDEN", facts: { sent: true, cause: null } });
+    expect(a.known.find((entry) => entry.id === sentOne)!.local).not.toBe(true);
   });
 });
 

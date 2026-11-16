@@ -114,6 +114,29 @@ const POLL_TIMEOUT_MS = 45_000;
 const POLL_RETRIES = 4;
 const pauseFor = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * WHY the server does not accept this page, as far as ONE answer says it:
+ *   - "authentication": it does not know who the page is (401: the access token is missing or wrong);
+ *   - "authorization": it knows the page and does not permit it. demo-server has no such
+ *     answer today (it has one token and no permissions), so nothing here produces it: the
+ *     word is part of the contract the pane speaks by, for a server that has;
+ *   - "host-policy": the host's own rule about where a page may call it from (demo-server's
+ *     403 FORBIDDEN_ORIGIN: only this machine's loopback);
+ *   - "unknown": refused, and the answer does not say what kind of refusal it is.
+ */
+export type AccessCause = "authentication" | "authorization" | "host-policy" | "unknown";
+/**
+ * The cause one refusal carries, by its VERIFIED meaning: the status, and for a 403 the
+ * server's own code in its JSON error body. A 403 whose body is not this server's, has no
+ * code, or has a code that is not known to mean one of the causes says only "refused":
+ * unknown. (A 403 is not "no permission" by itself: demo-server's only 403 is its origin rule.)
+ */
+export function accessCauseOf(status: number, code: string | undefined): AccessCause {
+  if (status === 401) return "authentication";
+  if (status === 403 && code === "FORBIDDEN_ORIGIN") return "host-policy";
+  return "unknown";
+}
+
 /** GET /api/health as demo-server answers it: ready (`ok` and its provider), or not ready with its code and reason. */
 function isHealthAnswer(answer: unknown): boolean {
   if (typeof answer !== "object" || answer === null) return false;
@@ -254,7 +277,9 @@ export class ServerConnection {
 
   // ---- access ---------------------------------------------------------------------------------
   private refused = false;
-  private readonly accessListeners = new Set<(refused: boolean) => void>();
+  /** Why, as the refusal that stands said it (see AccessCause). null: not refused. */
+  private cause: AccessCause | null = null;
+  private readonly accessListeners = new Set<(refused: boolean, cause: AccessCause | null) => void>();
   /** The event loops of `connect` that stopped because access was refused: how to start each again. */
   private readonly stalled = new Set<() => void>();
   /**
@@ -279,7 +304,16 @@ export class ServerConnection {
   get accessRefused(): boolean {
     return this.refused;
   }
-  onAccess(listener: (refused: boolean) => void): () => void {
+  /**
+   * WHY the page is refused: the cause of the refusal that stands now (the last one taken),
+   * read from THAT answer and from nothing before it. It is not a history: a 401 seen once
+   * does not make a later refusal "authentication". null: the page is not refused.
+   */
+  get accessCause(): AccessCause | null {
+    return this.cause;
+  }
+  /** Told each time a refusal is taken whose cause differs from the one that stood, and when access is restored (`cause` null). */
+  onAccess(listener: (refused: boolean, cause: AccessCause | null) => void): () => void {
     this.accessListeners.add(listener);
     return () => void this.accessListeners.delete(listener);
   }
@@ -300,23 +334,31 @@ export class ServerConnection {
     this.attemptStamps.delete(generation - 8);
     return generation;
   }
-  /** The server refused something that was started at `stamp`. Late (started before the last restoration): not taken. */
-  private refuse(stamp: number): void {
+  /**
+   * The server refused something that was started at `stamp`, for `cause`. Late (started
+   * before the last restoration, or before a refusal that was taken since): not taken, and
+   * its cause with it. The cause belongs to the refusal it came with: it is set here and
+   * nowhere else, and it goes when access is restored.
+   */
+  private refuse(stamp: number, cause: AccessCause): void {
     if (stamp < this.restoredAt) return;
+    // Started before the refusal that stands: an older answer. It cannot change why the page is refused NOW.
+    if (this.refused && stamp < this.refusedAt) return;
     // Every refusal is news, also while refused: what was started before it cannot restore access.
     this.refusedAt = ++this.accessClock;
-    this.setAccess(true);
+    this.setAccess(true, cause);
   }
   /** The server accepted, with a body that was read and is right, something that was started at `stamp`. Started before the last refusal: not taken. */
   private restore(stamp: number | undefined): void {
     if (!this.refused || stamp === undefined || stamp < this.refusedAt) return;
     this.restoredAt = ++this.accessClock;
-    this.setAccess(false);
+    this.setAccess(false, null);
   }
-  private setAccess(refused: boolean): void {
-    if (this.refused === refused) return;
+  private setAccess(refused: boolean, cause: AccessCause | null): void {
+    if (this.refused === refused && this.cause === cause) return;
     this.refused = refused;
-    for (const listener of [...this.accessListeners]) listener(refused);
+    this.cause = cause;
+    for (const listener of [...this.accessListeners]) listener(refused, cause);
     if (refused) return;
     const again = [...this.stalled];
     this.stalled.clear();
@@ -362,12 +404,15 @@ export class ServerConnection {
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
     current();
-    // The server does not accept this page (see accessRefused). That it DOES is never read
-    // from an answer here: this request may have been started long before a refusal.
-    if (response.status === 401 || response.status === 403) this.refuse(stamp);
     if (!okStatuses.includes(response.status)) {
       try {
         return await this.fail(response);
+      } catch (error) {
+        // The server does not accept this page (see accessRefused), and why (its code, read
+        // from the body). That it DOES is never read from an answer here: this request may
+        // have been started long before a refusal.
+        if (response.status === 401 || response.status === 403) this.refuse(stamp, accessCauseOf(response.status, error instanceof ServerError ? error.code : undefined));
+        throw error;
       } finally {
         current();
       }
@@ -619,7 +664,7 @@ export class ServerConnection {
     const refused = async (response: Response, generation: number): Promise<boolean> => {
       const body = (await response.json().catch(() => null)) as ErrorBody | null;
       status("unreachable", body?.error?.message ?? `the server answered ${response.status}`);
-      if (response.status === 401 || response.status === 403) this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp());
+      if (response.status === 401 || response.status === 403) this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), accessCauseOf(response.status, body?.error?.code));
       return response.status !== 401 && response.status !== 403;
     };
 
@@ -691,7 +736,8 @@ export class ServerConnection {
           } else if (frame.type === "beat") say({ type: "pong" });
           else if (frame.type === "generate" || frame.type === "generate-resync" || frame.type === "generate-error") this.wsStreams.get(frame.id)?.(frame);
           else if (frame.type === "error" && frame.code === "UNAUTHORIZED") {
-            this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp());
+            // The socket's own frame for a token that is missing or wrong (the code this branch is for).
+            this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), "authentication");
             status("unreachable", frame.message);
             finish("stop");
           }

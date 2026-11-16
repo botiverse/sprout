@@ -1163,6 +1163,8 @@ describe("a server that answers and does not accept the page's access token (the
     await serverOn(dir, a.port, "e".repeat(64));
     await until(() => page.one('[data-testid="banner-unreachable"]')?.dataset.access === "refused", "the banner about the token");
     expect(page.one('[data-testid="banner-unreachable"]')!.textContent).toBe("This link's access token was not accepted" + "The server may have been restarted with a new token. Open the page again with the address it printed. Nothing is sent from this page until then; what you did before is not refused by this.");
+    // The token is spoken of because THIS refusal is one of authentication (the server's 401), not because it is a refusal.
+    expect(page.one('[data-testid="banner-unreachable"]')!.dataset.cause).toBe("authentication");
     expect(page.box().disabled).toBe(true);
     expect(page.one('[data-testid="composer-reason"]')!.textContent).toBe(ACCESS_REFUSED);
     expect(page.one('[data-testid="banner-hold"]')).toBeNull();

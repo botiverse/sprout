@@ -6,7 +6,10 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_STOPPED, ENTERED_PREVIEW, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters, withdrawalReason } from "../../demo/src/chat/blockNotice";
+import { ACCESS_CAUSES, accessWords } from "../../demo/src/access";
+import { composerStatus } from "../../demo/src/chat/composer";
+import type { AccessCause } from "../../demo/src/serverClient";
+import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_NO_ACCESS, CHECK_STOPPED, ENTERED_PREVIEW, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, notSentCode, reduceNotice, trackAdapters, withdrawalReason } from "../../demo/src/chat/blockNotice";
 import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
@@ -556,12 +559,17 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     expect(one({ ...action, result: "denied" }, { sent: true }).code).toBe("FORBIDDEN");
     // No facts given: nothing is rewritten.
     expect(one(write).code).toBe("FORBIDDEN");
-    // Refused in the bridge before the transport.
-    expect(one({ ...write, local: true }, { sent: true }).code).toBe(ACCESS_REFUSED_CODE);
-    expect(one({ ...action, local: true }).code).toBe(ACCESS_REFUSED_CODE);
+    // Refused in the bridge before the transport, while the page was refused for want of authentication (the host's record).
+    expect(one({ ...write, local: true }, { sent: true, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one({ ...action, local: true }, { cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
     // Handed to the transport, which never made the request (the pane's record).
-    expect(one(write, { sent: false }).code).toBe(ACCESS_REFUSED_CODE);
-    expect(one(action, { sent: false }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one(write, { sent: false, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one(action, { sent: false, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
+    // `local` (or "never sent") says THAT it did not leave, never WHY: with no cause known it is not "wrong access token".
+    for (const facts of [undefined, {}, { cause: null }, { sent: false }, { sent: false, cause: null }]) {
+      expect(one({ ...write, local: true }, facts).code).toBe(notSentCode(null));
+      expect(one({ ...write, local: true }, facts).code).not.toBe(ACCESS_REFUSED_CODE);
+    }
     // `local` on another code changes nothing; an unanswered request stays unanswered, with its code.
     expect(one({ ...write, code: "SOURCE_UNBOUND", local: true }, { sent: false }).code).toBe("SOURCE_UNBOUND");
     expect(one({ kind: "action", requestId: "a.1", result: "uncertain", code: "FORBIDDEN", local: true }, { sent: false })).toMatchObject({ result: "uncertain", code: "FORBIDDEN" });
@@ -586,6 +594,41 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     expect(noticeText(both.notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
   });
 
+  it("WHY a request was not sent is said by the cause the host recorded for it: the access token only for 'authentication'; 'authorization' is no permission; 'host-policy' is the host's origin rule; unknown (or none) is neutral", () => {
+    const said = (kind: "write" | "action", cause: AccessCause | null) => {
+      const event = kind === "write" ? { kind, operationId: "w.1", result: "denied", code: "FORBIDDEN", local: true } : { kind, requestId: "a.1", result: "not-sent", code: "FORBIDDEN", local: true };
+      return noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent(event, new GestureBook(), { cause })!).notice!);
+    };
+    const put = " What you entered was put back to what is saved. Nothing was sent to the agent.";
+    const kept = " What is saved in this interface was not changed.";
+    expect(said("write", "authentication")).toBe(`That change was not saved: the server does not accept this page's access token, so it was not sent.${put}`);
+    expect(said("write", "authorization")).toBe(`That change was not saved: this page has no permission to change this, so it was not sent.${put}`);
+    expect(said("write", "host-policy")).toBe(`That change was not saved: the host does not allow this page to submit from here, so it was not sent.${put}`);
+    expect(said("write", "unknown")).toBe(`That change was not saved: this can't be submitted right now, so it was not sent.${put}`);
+    expect(said("write", null)).toBe(said("write", "unknown"));
+    expect(said("action", "authentication")).toBe(`Nothing was sent to the agent: the server does not accept this page's access token.${kept}`);
+    expect(said("action", "authorization")).toBe(`Nothing was sent to the agent: this page has no permission to ask from here.${kept}`);
+    expect(said("action", "host-policy")).toBe(`Nothing was sent to the agent: the host does not allow this page to submit from here.${kept}`);
+    expect(said("action", "unknown")).toBe(`Nothing was sent to the agent: this can't be submitted right now.${kept}`);
+    expect(said("action", null)).toBe(said("action", "unknown"));
+    // The token / the link is spoken of for one cause only, in every place the page speaks (access.ts).
+    expect(ACCESS_CAUSES.slice().sort()).toEqual(["authentication", "authorization", "host-policy", "unknown"]);
+    for (const cause of ACCESS_CAUSES) {
+      const all = Object.values(accessWords(cause)).join(" ");
+      expect(/token|address the server printed/.test(all), cause).toBe(cause === "authentication");
+      // None of them says that the server refused the change or the request itself.
+      expect(all, cause).not.toMatch(/the server refused it/);
+    }
+    expect(accessWords(null)).toBe(accessWords("unknown"));
+    // The composer.
+    const composer = (accessCause: AccessCause | null) => composerStatus({ hasToken: true, link: "live", agentBusy: false, sending: false, text: "hello", accessRefused: true, accessCause }).reason;
+    expect(composer("authentication")).toBe("This link's access token was not accepted, so nothing can be sent. Open the page again with the address the server printed.");
+    expect(composer("authorization")).toBe("This page has no permission to send here, so nothing can be sent.");
+    expect(composer("host-policy")).toBe("The host does not allow this page to submit from here, so nothing can be sent.");
+    expect(composer("unknown")).toBe("This can't be submitted right now; nothing was sent.");
+    expect(composer(null)).toBe(composer("unknown"));
+  });
+
   it("the result of 'Check again' is read from the bridge's code", () => {
     expect(checkResultOf("RETRY_BUDGET_EXHAUSTED")).toBe("stopped");
     expect(checkResultOf("FORBIDDEN")).toBe("no-access");
@@ -593,7 +636,12 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     for (const code of ["STATE_UNCERTAIN", "RESULT_UNCONFIRMED", undefined, "anything"]) expect(checkResultOf(code)).toBe("still");
     expect(checkWords("write", "stopped")).toBe(CHECK_STOPPED);
     expect(checkWords("action", "stopped")).toBe(CHECK_STOPPED);
-    expect(checkWords("action", "no-access")).toContain("does not accept this page's access token");
+    // "no-access" is said by the cause; the token only for "authentication".
+    expect(checkWords("action", "no-access", "authentication")).toBe(CHECK_NO_ACCESS);
+    expect(checkWords("action", "no-access", "authentication")).toContain("does not accept this page's access token");
+    expect(checkWords("write", "no-access", "authorization")).toBe("Still unconfirmed. It cannot be checked right now: this page has no permission here. Nothing was sent again.");
+    expect(checkWords("write", "no-access", "host-policy")).toBe("Still unconfirmed. It cannot be checked right now: the host does not allow this page to ask from here. Nothing was sent again.");
+    for (const cause of ["unknown", null, undefined] as const) expect(checkWords("action", "no-access", cause)).toBe("Still unconfirmed. It cannot be checked right now. Nothing was sent again.");
     expect(checkWords("write", "cannot")).toContain("reload the page");
   });
 });

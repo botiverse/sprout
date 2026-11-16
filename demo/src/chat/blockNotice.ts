@@ -45,6 +45,8 @@
  */
 import type { SproutHostAdapters } from "@genui/renderer-react";
 import { isDropReason } from "@genui/session";
+import { accessWords } from "../access";
+import type { AccessCause } from "../serverClient";
 
 /** How one request of the person ended. `code` is for "Details", never for a sentence. */
 export type OutcomeResult =
@@ -80,7 +82,7 @@ export type Outcome = OutcomeResult & {
  * STALE_EVENT that no new version explains, code STALE_EVENT_NOT_REPLACED: see ChatBlock).
  * "preview": the interface is still being written; the page did not send the request.
  */
-type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | "no-access";
+type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | NotSentWhy;
 /**
  * The PAGE's word for a withdrawal whose reason is "source-switched" while the interface
  * is a preview. The bridge (and the session) have one reason, "source-switched", for a
@@ -115,7 +117,9 @@ function withdrawnWhy(reason: unknown): WriteWhy {
     }
   }
 }
-type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview" | "unconfirmed" | "no-access";
+/** Not sent because the server did not accept the page, by the cause: wrong/missing token, no permission, the host's origin rule, not known. */
+type NotSentWhy = "no-access" | "no-permission" | "host-policy" | "not-now";
+type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview" | "unconfirmed" | NotSentWhy;
 /**
  * Not sent because the server does not accept this page's access token. The bridge's code
  * for what it refuses locally while it is suspended is FORBIDDEN, which is also a code of
@@ -125,6 +129,17 @@ type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused
  * WAS sent is the server's refusal and keeps its code, whatever the page's access is by then.
  */
 export const ACCESS_REFUSED_CODE = "ACCESS_REFUSED";
+/**
+ * ...and the same for the other causes the page can be refused for (serverClient.ts,
+ * AccessCause): each has its own sentence (access.ts). Only "authentication" speaks of
+ * the access token. No cause known (the bridge refused it locally and the page was not
+ * refused by the server at that moment): the neutral one.
+ */
+const NOT_SENT_CODES: Record<AccessCause, string> = { authentication: ACCESS_REFUSED_CODE, authorization: "NOT_SENT_NO_PERMISSION", "host-policy": "NOT_SENT_HOST_POLICY", unknown: "NOT_SENT" };
+export const notSentCode = (cause: AccessCause | null | undefined): string => NOT_SENT_CODES[cause ?? "unknown"];
+const NOT_SENT_WHY: Record<string, NotSentWhy> = { [NOT_SENT_CODES.authentication]: "no-access", [NOT_SENT_CODES.authorization]: "no-permission", [NOT_SENT_CODES["host-policy"]]: "host-policy", [NOT_SENT_CODES.unknown]: "not-now" };
+const notSentWhy = (code: string | undefined): NotSentWhy | null => (code !== undefined && Object.hasOwn(NOT_SENT_WHY, code) ? NOT_SENT_WHY[code]! : null);
+const CAUSE_OF: Record<NotSentWhy, AccessCause> = { "no-access": "authentication", "no-permission": "authorization", "host-policy": "host-policy", "not-now": "unknown" };
 const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
 export interface BlockNotice {
   gesture: number;
@@ -161,22 +176,20 @@ const UNBOUND = new Set(["PREVIEW_NOT_FINISHED", "SOURCE_UNBOUND"]);
 const writeWhy = (outcome: Outcome): WriteWhy =>
   outcome.result === "withdrawn" ? withdrawnWhy(outcome.reason)
     : outcome.result === "conflict" ? "conflict"
-      : outcome.code === ACCESS_REFUSED_CODE ? "no-access"
-      : outcome.code === "LIMIT_EXCEEDED" ? "limit"
+      : notSentWhy(outcome.code) ?? (outcome.code === "LIMIT_EXCEEDED" ? "limit"
         : outcome.code === "STALE_EVENT" ? "replaced"
           : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-save"
-            : outcome.code !== undefined && UNBOUND.has(outcome.code) ? "preview" : "refused";
+            : outcome.code !== undefined && UNBOUND.has(outcome.code) ? "preview" : "refused");
 const actionWhy = (outcome: Outcome): ActionWhy =>
   outcome.result === "uncertain" ? "unconfirmed"
     : outcome.result === "conflict" ? "conflict"
-    : outcome.code === ACCESS_REFUSED_CODE ? "no-access"
-    : outcome.code !== undefined && UNBOUND.has(outcome.code) ? "preview"
+    : notSentWhy(outcome.code) ?? (outcome.code !== undefined && UNBOUND.has(outcome.code) ? "preview"
       // SOURCE_SWITCHED: the bridge did not send it because the interface got a newer version (said at the switch).
       // STALE_EVENT: the server refused it for the same reason.
       : outcome.code === "STALE_EVENT" || outcome.code === "SOURCE_SWITCHED" ? "replaced"
         : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-send"
           : outcome.result === "not-sent" ? (outcome.code === "WRITE_NOT_SAVED" ? "write-not-saved" : "gesture")
-            : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
+            : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused");
 
 export function reduceNotice(state: NoticeState, outcome: Outcome): NoticeState {
   const worked = outcome.result === "saved" || outcome.result === "sent";
@@ -239,7 +252,7 @@ const WRITE: Record<WriteWhy, string> = {
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
   "behind-refused": "the change before it was refused, so this one was never sent",
   withdrawn: "it was withdrawn",
-  "no-access": "the server does not accept this page's access token, so it was not sent",
+  ...(Object.fromEntries(Object.entries(CAUSE_OF).map(([why, cause]) => [why, accessWords(cause).write])) as Record<NotSentWhy, string>),
 };
 /** The neutral sentence for a withdrawn change whose reason this page does not know. Whole, with nothing added. */
 export const WITHDRAWN_NEUTRAL = "Your change here was withdrawn; it was not saved.";
@@ -258,7 +271,7 @@ const ACTION: Record<ActionWhy, string> = {
   "cannot-send": "this interface cannot send requests right now",
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
   unconfirmed: "",
-  "no-access": "the server does not accept this page's access token",
+  ...(Object.fromEntries(Object.entries(CAUSE_OF).map(([why, cause]) => [why, accessWords(cause).action])) as Record<NotSentWhy, string>),
 };
 /** An action that was handed over and got no answer. Whole; it is not "not sent". */
 export const ACTION_UNCONFIRMED = "Unconfirmed: the server has not confirmed that your request reached the agent. It may or may not have. Check again before asking a second time.";
@@ -347,6 +360,13 @@ export interface OutcomeFacts {
   sent?: boolean;
   /** The surface is a preview now (it runs under no revision of the host's). */
   preview?: boolean;
+  /**
+   * Why the server did not accept the page when the request was refused before it left
+   * (hostAdapter.ts, PaneOutcomeFacts.cause, frozen then). null or absent: the page was
+   * accepted, or it is not known: the neutral sentence. NEVER inferred from the refusal
+   * itself: `local` and FORBIDDEN say that it did not leave, not why.
+   */
+  cause?: AccessCause | null;
 }
 /**
  * The bridge's account of a request as this file's Outcome. null: nothing to say on the
@@ -357,7 +377,8 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook, fac
   // FORBIDDEN for a request that never left the page (refused in the bridge before the
   // transport, or never put on the wire by the transport): "not sent, no access". For one
   // that was sent it is the server's own refusal and stays that.
-  const code = event.code === "FORBIDDEN" && (event.local === true || facts.sent === false) ? { code: ACCESS_REFUSED_CODE } : event.code ? { code: event.code } : {};
+  // WHY it did not leave is the cause the host recorded for it (the token only for "authentication"; none known: neutral).
+  const code = event.code === "FORBIDDEN" && (event.local === true || facts.sent === false) ? { code: notSentCode(facts.cause) } : event.code ? { code: event.code } : {};
   if (event.kind === "write") {
     const id = event.operationId ?? "";
     const at = { gesture: book.of("write", id), request: `w:${id}` };
@@ -396,14 +417,16 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook, fac
 export type CheckResult = "checking" | "still" | "no-access" | "stopped" | "cannot";
 export const CHECKING = "Checking with the server…";
 export const CHECK_STILL = "Checked again: still unconfirmed. The server gave no answer for it.";
-export const CHECK_NO_ACCESS = "Still unconfirmed. It cannot be checked right now: the server does not accept this page's access token. Nothing was sent again.";
+/** For the cause "authentication"; the others: access.ts. */
+export const CHECK_NO_ACCESS = accessWords("authentication").check;
 export const CHECK_STOPPED = "Still unconfirmed. This page has stopped checking it by itself. Check again to ask the server once more for this same request.";
 export const CHECK_CANNOT_WRITE = "Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept.";
 export const CHECK_CANNOT_ACTION = `${CHECK_CANNOT_WRITE} If the agent received your request, its reply appears in the conversation.`;
-export function checkWords(kind: "write" | "action", result: CheckResult): string {
+/** `cause`: for "no-access", why the server did not accept the page when the check was declined (none known: neutral). */
+export function checkWords(kind: "write" | "action", result: CheckResult, cause?: AccessCause | null): string {
   if (result === "checking") return CHECKING;
   if (result === "still") return CHECK_STILL;
-  if (result === "no-access") return CHECK_NO_ACCESS;
+  if (result === "no-access") return accessWords(cause).check;
   if (result === "stopped") return CHECK_STOPPED;
   return kind === "write" ? CHECK_CANNOT_WRITE : CHECK_CANNOT_ACTION;
 }
@@ -411,8 +434,8 @@ export function checkWords(kind: "write" | "action", result: CheckResult): strin
 export function checkResultOf(code: string | undefined): Exclude<CheckResult, "checking"> {
   return code === "FORBIDDEN" ? "no-access" : code === "RETRY_BUDGET_EXHAUSTED" ? "stopped" : code === "STALE_RECEIPT" ? "cannot" : "still";
 }
-/** The line under an interface while the server does not accept this page's access token. */
-export const BLOCK_NO_ACCESS = "Paused: the server does not accept this page's access token, so nothing you do here is sent or saved for now. What you did before is not refused by that.";
+/** The line under an interface while the server does not accept this page's access token ("authentication"); the other causes: access.ts. */
+export const BLOCK_NO_ACCESS = accessWords("authentication").block;
 
 type Tracked = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
 export interface Waiting {

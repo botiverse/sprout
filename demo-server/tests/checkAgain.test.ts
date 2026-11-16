@@ -66,7 +66,8 @@ const fake = {
   action: null as ((input: { requestId?: string; identity?: unknown }) => unknown) | null,
   hold: true,
   release: null as (() => void) | null,
-  refuse: new Set<string>(),
+  /** By path: answered here with 401 UNAUTHORIZED (`true`), or with this response. */
+  refuse: new Map<string, true | (() => Response)>(),
 };
 const servers: DemoServer[] = [];
 const unmounts: (() => void)[] = [];
@@ -80,13 +81,14 @@ beforeEach(() => {
   fake.set = fake.action = null;
   fake.hold = true;
   fake.release = null;
-  fake.refuse = new Set();
+  fake.refuse = new Map();
   budget.current = undefined;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
-    if (fake.refuse.has(path)) return new Response(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "the demo access token is missing or wrong" } }), { status: 401, headers: { "content-type": "application/json" } });
+    const refusing = fake.refuse.get(path);
+    if (refusing) return refusing === true ? new Response(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "the demo access token is missing or wrong" } }), { status: 401, headers: { "content-type": "application/json" } }) : refusing();
     if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
     const body = (JSON.parse(String(init?.body)) as { input: { operationId?: string; requestId?: string; identity?: unknown; operations?: { op: string }[] } }).input;
     const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
@@ -344,7 +346,7 @@ describe("FORBIDDEN is said by what became of THAT request, not by the page's ac
     expect(people().map((request) => request.what)).toEqual(["set"]);
 
     // Meanwhile ANOTHER request of the page is refused access (401): the pane is paused.
-    fake.refuse.add("/api/conversation");
+    fake.refuse.set("/api/conversation", true);
     await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
     expect(block.connection.accessRefused).toBe(true);
     await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's line about access", block.container);
@@ -384,7 +386,7 @@ describe("FORBIDDEN for ONE click that saves and asks the agent (one request on 
   }
   /** Another request of the page is refused access (401): the pane is paused. */
   async function refuseAccess(block: ReturnType<typeof mountBlock>) {
-    fake.refuse.add("/api/conversation");
+    fake.refuse.set("/api/conversation", true);
     await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
     expect(block.connection.accessRefused).toBe(true);
     await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's line about access", block.container);
@@ -441,6 +443,74 @@ describe("FORBIDDEN for ONE click that saves and asks the agent (one request on 
     expect(block.earlier()).toBeNull();
     expect(people().map((request) => request.what)).toEqual(["action"]);
     expect(a.actions()).toBe(0);
+  });
+});
+
+describe("the block speaks by the CAUSE of the refusal, and only 'authentication' speaks of the access token", () => {
+  const answer = (status: number, code?: string) => () => (code ? new Response(JSON.stringify({ error: { code, message: "no" } }), { status, headers: { "content-type": "application/json" } }) : new Response(null, { status }));
+  async function refuse(block: ReturnType<typeof mountBlock>, how: true | (() => Response), cause: string) {
+    fake.refuse.set("/api/conversation", how);
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    fake.refuse.delete("/api/conversation");
+    expect(block.connection.accessCause).toBe(cause);
+    await until(() => block.data("block-hold")?.dataset.cause === cause, `the block's line for ${cause}`, block.container);
+  }
+  const PUT = " What you entered was put back to what is saved. Nothing was sent to the agent.";
+
+  it("a 403 of the host's origin rule, then a 401, then (access back) a 403 of unknown meaning: the pause line and each click's line say that cause; a line already said keeps the cause it was said under", async () => {
+    const { a } = await withForm();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Tick") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+
+    // The host's origin rule.
+    await refuse(block, answer(403, "FORBIDDEN_ORIGIN"), "host-policy");
+    expect(block.holdLine()).toBe("Paused: the host does not allow this page to submit from here, so nothing you do here is sent or saved for now. What you did before is not refused by that.");
+    block.button("Tick")!.click();
+    await until(() => block.line() !== null, "the click's line", block.container);
+    const underPolicy = `That change was not saved: the host does not allow this page to submit from here, so it was not sent.${PUT}`;
+    expect(block.line()).toBe(underPolicy);
+    expect(`${block.holdLine()} ${block.line()}`).not.toMatch(/token/);
+
+    // The cause changes to authentication. What was said of the earlier click is not rewritten.
+    await refuse(block, true, "authentication");
+    expect(block.holdLine()).toBe(BLOCK_NO_ACCESS);
+    await sleep(100);
+    expect(block.line()).toBe(underPolicy);
+    // A click now is said by the new cause.
+    block.button("Tick")!.click();
+    await until(() => block.line() !== underPolicy, "the new click's line", block.container);
+    expect(block.line()).toBe(`That change was not saved: the server does not accept this page's access token, so it was not sent.${PUT}`);
+
+    // Access is back (asked by the page); then a refusal that does not say what it is: neutral, and no word of a token.
+    expect(await block.connection.probeAccess()).toBe(true);
+    await until(() => block.holdLine() === null, "the pause line to go", block.container);
+    await refuse(block, answer(403), "unknown");
+    expect(block.holdLine()).toBe("Paused: nothing you do here can be submitted right now, so it is not sent or saved. What you did before is not refused by that.");
+    block.button("Tick")!.click();
+    await until(() => block.line()?.includes("right now") === true, "the click's line", block.container);
+    expect(block.line()).toBe(`That change was not saved: this can't be submitted right now, so it was not sent.${PUT}`);
+    expect(`${block.holdLine()} ${block.line()}`).not.toMatch(/token|permission/);
+    // Nothing of the three clicks ever left the page.
+    expect(people()).toEqual([]);
+  });
+
+  it("'Check again' that cannot ask says why by the cause too", async () => {
+    const { a } = await withForm();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Submit") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    lose.action = true;
+    block.button("Submit")!.click();
+    await until(() => block.line() === ACTION_UNCONFIRMED, "the unconfirmed request", block.container);
+    // The page is refused by the host's origin rule; also its health (asked by the check).
+    fake.refuse.set("/api/health", answer(403, "FORBIDDEN_ORIGIN"));
+    await refuse(block, answer(403, "FORBIDDEN_ORIGIN"), "host-policy");
+    block.data("block-action-retry")!.click();
+    await until(() => block.actionCheck() !== null && block.actionCheck() !== "Checking with the server…", "the check's result", block.container);
+    expect(block.actionCheck()).toBe("Still unconfirmed. It cannot be checked right now: the host does not allow this page to ask from here. Nothing was sent again.");
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(people().filter((request) => request.what === "action")).toHaveLength(1);
   });
 });
 

@@ -6,7 +6,7 @@
 import type { StateReceipt } from "@genui/session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPaneHost } from "../../demo/src/hostAdapter";
-import { ServerConnection } from "../../demo/src/serverClient";
+import { ServerConnection, accessCauseOf } from "../../demo/src/serverClient";
 import type { ConnectionStatus } from "../../demo/src/serverClient";
 import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
@@ -261,4 +261,111 @@ describe("the greeting of a connection attempt", () => {
       expect(out.filter((request) => request.endsWith("/api/health"))).toEqual([]);
     });
   }
+});
+
+describe("WHY the page is refused: the cause of the refusal that stands, by that answer's verified meaning", () => {
+  const ORIGIN = () => json(403, { error: { code: "FORBIDDEN_ORIGIN", message: "only this machine's loopback may call this server" } });
+  /** One request of the page answered by this file. */
+  async function hear(connection: ServerConnection, answer: () => Response, path = "/api/conversation") {
+    net.answer[path] = answer;
+    await connection.request("GET", `${path}?scopeId=${identity.scopeId}`).catch(() => undefined);
+    net.answer[path] = undefined;
+  }
+  async function live() {
+    const a = await serverOn(tempDir());
+    const { connection, seen } = page(a.url, a.server.accessToken);
+    await until(() => seen.status === "live", "the event stream");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+    return { a, connection, told };
+  }
+
+  it("the four outcomes: 401 is authentication; 403 with the server's origin code is host-policy; a 403 whose meaning cannot be told is unknown; nothing this server sends is 'authorization'", async () => {
+    // The rule itself, for every code demo-server sends with a 401 or a 403 (server.ts) and for what it does not send.
+    expect(accessCauseOf(401, "UNAUTHORIZED")).toBe("authentication");
+    expect(accessCauseOf(401, undefined)).toBe("authentication");
+    expect(accessCauseOf(403, "FORBIDDEN_ORIGIN")).toBe("host-policy");
+    for (const code of [undefined, "HTTP", "", "FORBIDDEN", "UNAUTHORIZED", "SOMETHING_NEW"]) expect(accessCauseOf(403, code), String(code)).toBe("unknown");
+    // No answer of this server means "the page is known and not permitted": the rule never says it.
+    for (const status of [401, 403]) for (const code of [undefined, "UNAUTHORIZED", "FORBIDDEN_ORIGIN", "FORBIDDEN", "HTTP"]) expect(accessCauseOf(status, code)).not.toBe("authorization");
+
+    const cases: [string, () => Response, string][] = [
+      ["401 with the server's code", UNAUTHORIZED, "authentication"],
+      ["401 that is not JSON", () => json(401, "Unauthorized"), "authentication"],
+      ["403 FORBIDDEN_ORIGIN", ORIGIN, "host-policy"],
+      ["403 without a body", () => new Response(null, { status: 403 }), "unknown"],
+      ["403 that is not JSON", () => json(403, "Forbidden"), "unknown"],
+      ["403 with a code that is not known", () => json(403, { error: { code: "FORBIDDEN", message: "no" } }), "unknown"],
+    ];
+    for (const [name, answer, cause] of cases) {
+      const { connection, told } = await live();
+      expect(connection.accessCause, name).toBeNull();
+      await hear(connection, answer);
+      expect(connection.accessRefused, name).toBe(true);
+      expect(connection.accessCause, name).toBe(cause);
+      expect(told, name).toEqual([`true:${cause}`]);
+      // Restored: the cause goes with the refusal.
+      expect(await connection.probeAccess()).toBe(true);
+      expect(connection.accessCause, name).toBeNull();
+      expect(told, name).toEqual([`true:${cause}`, "false:null"]);
+    }
+  });
+
+  it("on the event stream too: a 403 with the origin code is host-policy, a 403 where only the status is visible is unknown, a 401 is authentication", async () => {
+    for (const [answer, cause] of [[ORIGIN, "host-policy"], [() => new Response(null, { status: 403 }), "unknown"], [UNAUTHORIZED, "authentication"]] as const) {
+      const a = await serverOn(tempDir());
+      net.answer["/api/events"] = answer;
+      const { connection } = page(a.url, a.server.accessToken, "stream");
+      await until(() => connection.accessRefused, "the refusal on the stream");
+      expect(connection.accessCause).toBe(cause);
+      net.answer["/api/events"] = undefined;
+    }
+  });
+
+  it("the cause is THIS refusal's, not a history: 403 then 401 is authentication; 401, restored, then a 403 of unknown meaning is unknown (the earlier 401 does not make it authentication)", async () => {
+    const { connection, told } = await live();
+    await hear(connection, ORIGIN);
+    expect(connection.accessCause).toBe("host-policy");
+    await hear(connection, UNAUTHORIZED);
+    expect(connection.accessCause).toBe("authentication");
+    expect(await connection.probeAccess()).toBe(true);
+    expect(connection.accessCause).toBeNull();
+    await hear(connection, () => json(403, "Forbidden"));
+    expect(connection.accessCause).toBe("unknown");
+    expect(told).toEqual(["true:host-policy", "true:authentication", "false:null", "true:unknown"]);
+  });
+
+  it("an OLDER refusal that arrives late does not overwrite the cause of a newer one, and one from before the restoration is not taken at all", async () => {
+    const { connection, told } = await live();
+    // A request that will be answered 403 (origin) is out, held...
+    net.answer["/api/health"] = ORIGIN;
+    net.hold["/api/health"] = true;
+    const old = connection.request("GET", "/api/health").catch((error: { status: number }) => error.status);
+    await until(() => net.release["/api/health"] !== undefined, "the held 403");
+    net.answer["/api/health"] = undefined;
+    // ...a later request is refused 401...
+    await hear(connection, UNAUTHORIZED);
+    expect(connection.accessCause).toBe("authentication");
+    // ...and the old 403 arrives: its own failure; the page is refused for what the newer answer said.
+    net.release["/api/health"]!();
+    net.release["/api/health"] = undefined;
+    expect(await old).toBe(403);
+    expect(connection.accessRefused).toBe(true);
+    expect(connection.accessCause).toBe("authentication");
+    expect(told).toEqual(["true:authentication"]);
+
+    // The same across a restoration: a 403 started while refused arrives after access is back.
+    net.answer["/api/conversation"] = ORIGIN;
+    net.hold["/api/conversation"] = true;
+    const late = connection.request("GET", `/api/conversation?scopeId=${identity.scopeId}`).catch((error: { status: number }) => error.status);
+    await until(() => net.release["/api/conversation"] !== undefined, "the held 403");
+    net.answer["/api/conversation"] = undefined;
+    expect(await connection.probeAccess()).toBe(true);
+    net.release["/api/conversation"]!();
+    net.release["/api/conversation"] = undefined;
+    expect(await late).toBe(403);
+    expect(connection.accessRefused).toBe(false);
+    expect(connection.accessCause).toBeNull();
+    expect(told).toEqual(["true:authentication", "false:null"]);
+  });
 });

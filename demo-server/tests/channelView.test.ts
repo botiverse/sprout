@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelViewProps } from "../../demo/src/chat/ChannelView";
 import { ChannelView } from "../../demo/src/chat/ChannelView";
+import { accessWords } from "../../demo/src/access";
 import { ACCESS_REFUSED } from "../../demo/src/chat/composer";
 import { ANSWER_PAUSED, ANSWER_WAITS, SEND_NOT_KEPT, SEND_UNCONFIRMED } from "../../demo/src/durability";
 import type { ServerInfo } from "../../demo/src/chat/ChannelView";
@@ -191,6 +192,10 @@ const sends = {
   /** The next write of an interface is kept back BEFORE it reaches the server, until `releaseWrite()`. */
   holdWrite: false,
   releaseWrite: null as (() => void) | null,
+  /** The Origin a browser would send for a page of another site, added to every request (the SERVER answers by its own rule). */
+  origin: null as string | null,
+  /** Every request is answered here with a 403 that says nothing (no body). */
+  forbid: false,
 };
 /** Node's fetch, for what the TEST asks a server itself (another viewer's message). */
 let plainFetch: typeof fetch = fetch;
@@ -207,6 +212,8 @@ beforeEach(() => {
   sends.writes = [];
   sends.holdWrite = false;
   sends.releaseWrite = null;
+  sends.origin = null;
+  sends.forbid = false;
   plainFetch = globalThis.fetch;
   surfaces.clear();
   stubNext.dropped = [];
@@ -219,10 +226,12 @@ beforeEach(() => {
     return connect.call(this, scopeId, viewerId, onEvent, onStatus);
   });
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
-  const realFetch = globalThis.fetch;
+  const nodeFetch = globalThis.fetch;
+  const realFetch: typeof fetch = (input, init) => nodeFetch(input, sends.origin ? { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), origin: sends.origin } } : init);
   // The page asks its own origin ("/api/..."); node's fetch needs the whole address.
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input).startsWith("/") ? base + String(input) : String(input);
+    if (sends.forbid) return new Response(null, { status: 403 });
     sends.paths.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
     if (url.endsWith("/api/state/propose") || url.endsWith("/api/action")) sends.writes.push((JSON.parse(String(init?.body)) as { input: Record<string, unknown> }).input);
     if (url.endsWith("/api/state/propose") && sends.holdWrite) {
@@ -1171,5 +1180,48 @@ describe("a server that answers and does not accept the page's access token (the
     // Nothing that was confirmed is touched by it.
     expect(page.all('[data-testid="message"]').map((row) => `${row.dataset.kind}:${row.dataset.sendState ?? ""}:${row.dataset.status ?? ""}`)).toEqual(rows);
     expect(page.all('[data-testid="message-notice"]')).toEqual([]);
+  });
+
+  it("refused by the host's origin rule (the server's own 403), then by a 403 that says nothing: the banner and the composer say THAT cause, never a word of a token or an address; the composer cannot send; with the cause gone they go", async () => {
+    const a = await serverOn(tempDir());
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    const connection = views[0]!.connection;
+    const banner = () => page.one('[data-testid="banner-unreachable"]');
+    const reason = () => page.one('[data-testid="composer-reason"]')?.textContent ?? null;
+    const noTokenTalk = () => expect(page.container.textContent).not.toMatch(/token|address/i);
+    /** What stands under the composer when nothing is wrong. */
+    const idle = reason();
+
+    // A request of the page carries another site's Origin: the server refuses it by its own rule.
+    sends.origin = "http://elsewhere.example";
+    const refused = await connection.request("GET", "/api/health").then(() => null, (error: { status: number; code: string }) => error);
+    expect(refused).toMatchObject({ status: 403, code: "FORBIDDEN_ORIGIN" });
+    await until(() => banner()?.dataset.cause === "host-policy", "the banner for the host's rule");
+    const policy = accessWords("host-policy");
+    expect(banner()!.dataset.access).toBe("refused");
+    expect(banner()!.textContent).toBe("The host does not allow this page to submit from here" + "The server only takes requests from where its own rule allows (for this demo: the machine it runs on). Nothing is sent from this page while that is so; what you did before is not refused by this.");
+    expect(banner()!.textContent).toBe(policy.bannerTitle + policy.bannerDescription);
+    expect(page.box().disabled).toBe(true);
+    expect(reason()).toBe("The host does not allow this page to submit from here, so nothing can be sent.");
+    expect(page.one('[data-testid="banner-hold"]')).toBeNull();
+    noTokenTalk();
+
+    // The cause changes: a refusal that does not say what it is.
+    sends.forbid = true;
+    await connection.request("GET", "/api/health").catch(() => undefined);
+    await until(() => banner()?.dataset.cause === "unknown", "the banner for a refusal of unknown meaning");
+    expect(banner()!.textContent).toBe("The server is not taking this page's requests right now" + "It refused one, and did not say why. Nothing is sent from this page until it takes them again; what you did before is not refused by this.");
+    expect(page.box().disabled).toBe(true);
+    expect(reason()).toBe("This can't be submitted right now; nothing was sent.");
+    noTokenTalk();
+    expect(page.container.textContent).not.toMatch(/permission|does not allow/);
+
+    // The server takes the page again (asked by the page): the banner goes and the composer is usable.
+    sends.forbid = false;
+    sends.origin = null;
+    expect(await connection.probeAccess()).toBe(true);
+    await until(() => banner() === null && !page.box().disabled, "the banner to go and the composer to come back");
+    expect(reason()).toBe(idle);
   });
 });

@@ -340,12 +340,25 @@ export class ServerConnection {
    * its cause with it. The cause belongs to the refusal it came with: it is set here and
    * nowhere else, and it goes when access is restored.
    */
-  private refuse(stamp: number, cause: AccessCause): void {
-    if (stamp < this.restoredAt) return;
+  private refuse(stamp: number, cause: AccessCause): number | null {
+    if (stamp < this.restoredAt) return null;
     // Started before the refusal that stands: an older answer. It cannot change why the page is refused NOW.
-    if (this.refused && stamp < this.refusedAt) return;
+    if (this.refused && stamp < this.refusedAt) return null;
     // Every refusal is news, also while refused: what was started before it cannot restore access.
     this.refusedAt = ++this.accessClock;
+    this.setAccess(true, cause);
+    return this.refusedAt;
+  }
+  /**
+   * A refusal is taken when its STATUS arrives (the page is paused from then: a body that
+   * is slow, or never ends, must not let later requests leave), with what the status alone
+   * says: 401 is "authentication", a 403 is "unknown" until its body says more. When the
+   * body has been read, the cause of THAT refusal is made precise here. `refusal`: its
+   * identity (what `refuse` returned). If it no longer stands (access was restored since,
+   * or a later refusal was taken), the body is late and changes nothing.
+   */
+  private refine(refusal: number | null, cause: AccessCause): void {
+    if (refusal === null || !this.refused || this.refusedAt !== refusal) return;
     this.setAccess(true, cause);
   }
   /** The server accepted, with a body that was read and is right, something that was started at `stamp`. Started before the last refusal: not taken. */
@@ -404,14 +417,18 @@ export class ServerConnection {
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
     current();
+    // The server does not accept this page (see accessRefused): taken NOW, by the status,
+    // before the body (see `refine`). That it DOES accept the page is never read from an
+    // answer here: this request may have been started long before a refusal.
+    const refusal = response.status === 401 || response.status === 403 ? this.refuse(stamp, accessCauseOf(response.status, undefined)) : null;
     if (!okStatuses.includes(response.status)) {
       try {
         return await this.fail(response);
       } catch (error) {
-        // The server does not accept this page (see accessRefused), and why (its code, read
-        // from the body). That it DOES is never read from an answer here: this request may
-        // have been started long before a refusal.
-        if (response.status === 401 || response.status === 403) this.refuse(stamp, accessCauseOf(response.status, error instanceof ServerError ? error.code : undefined));
+        // The body is read. An answer of a log that was replaced meanwhile changes NOTHING
+        // (checked before anything is touched); otherwise its code says what kind of refusal
+        // this one was, if it is still the one that stands.
+        if (generation === this.generation && error instanceof ServerError) this.refine(refusal, accessCauseOf(response.status, error.code));
         throw error;
       } finally {
         current();
@@ -662,9 +679,12 @@ export class ServerConnection {
     };
     /** false: asking again cannot help. */
     const refused = async (response: Response, generation: number): Promise<boolean> => {
+      // As for a request: the refusal is taken by the status, at once; the body makes its cause precise when it has been read.
+      const log = this.generation;
+      const refusal = response.status === 401 || response.status === 403 ? this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), accessCauseOf(response.status, undefined)) : null;
       const body = (await response.json().catch(() => null)) as ErrorBody | null;
+      if (log === this.generation) this.refine(refusal, accessCauseOf(response.status, body?.error?.code));
       status("unreachable", body?.error?.message ?? `the server answered ${response.status}`);
-      if (response.status === 401 || response.status === 403) this.refuse(this.attemptStamps.get(generation) ?? this.accessStamp(), accessCauseOf(response.status, body?.error?.code));
       return response.status !== 401 && response.status !== 403;
     };
 
@@ -819,11 +839,14 @@ export class ServerConnection {
         if (last === null) status("connecting");
         const result = this.mode === "ws" ? await wsOnce() : this.mode === "stream" ? await streamOnce() : await pollOn();
         if (result === "stop") {
+          if (controller.signal.aborted) return;
           // Stopped for want of access (not by the caller): started again when access is back (setAccess).
-          if (!controller.signal.aborted && this.refused) this.stalled.add(start);
-          return;
+          if (this.refused) return void this.stalled.add(start);
+          // An attempt was refused and that refusal was NOT taken (it was late: of an attempt
+          // started before access was restored). The page is accepted as far as it knows, so
+          // the loop goes on with a new attempt; it must not end here with nobody to start it.
         }
-        const next = this.chooser.failed(result === "again" ? "lost" : "no-hello");
+        const next = this.chooser.failed(result === "again" || result === "stop" ? "lost" : "no-hello");
         this.use(this.chooser.current);
         if (!next.pause) continue;
         await pauseFor(pause);

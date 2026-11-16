@@ -33,12 +33,48 @@ let out: string[] = [];
  * What this file does to a request, by path. `answer`: answered here (the server never
  * sees it). `hold`: the server's real answer is kept back until `release` is called.
  */
-const net: { answer: Record<string, (() => Response) | undefined>; hold: Record<string, boolean | undefined>; release: Record<string, (() => void) | undefined> } = { answer: {}, hold: {}, release: {} };
+const net: { answer: Record<string, (() => Response) | undefined>; hold: Record<string, boolean | undefined>; release: Record<string, (() => void) | undefined>; origin: string | null } = { answer: {}, hold: {}, release: {}, origin: null };
+/**
+ * The page's sockets. A page in a browser cannot choose its Origin header: the browser sends
+ * the page's own. `origin` (here and in `net`) is this file being that browser, for a page
+ * that was loaded from another site; the SERVER then answers by its own rule.
+ * `hold`: sockets opened while it is true keep what the server sends them back until `release()`.
+ */
+const ws = { origin: null as string | null, hold: false, held: [] as (() => void)[], opened: 0, release: () => void ws.held.splice(0).forEach((deliver) => deliver()) };
 beforeEach(() => {
   out = [];
   net.answer = {};
   net.hold = {};
   net.release = {};
+  net.origin = null;
+  ws.origin = null;
+  ws.hold = false;
+  ws.held = [];
+  ws.opened = 0;
+  const RealSocket = globalThis.WebSocket as unknown as new (url: string, options?: { headers?: Record<string, string> }) => WebSocket;
+  vi.stubGlobal("WebSocket", class {
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: unknown) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    private readonly real: WebSocket;
+    constructor(url: string) {
+      ws.opened++;
+      const held = ws.hold;
+      const deliver = (run: () => void) => (held ? void ws.held.push(run) : run());
+      this.real = new RealSocket(url, ws.origin ? { headers: { origin: ws.origin } } : undefined);
+      this.real.onopen = (event) => this.onopen?.(event);
+      this.real.onmessage = (event) => deliver(() => this.onmessage?.(event));
+      this.real.onclose = (event) => deliver(() => this.onclose?.(event));
+      this.real.onerror = (event) => deliver(() => this.onerror?.(event));
+    }
+    send(data: string) {
+      this.real.send(data);
+    }
+    close() {
+      this.real.close();
+    }
+  });
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
@@ -52,7 +88,7 @@ beforeEach(() => {
       }
       return response;
     }
-    const response = await realFetch(input as string, init);
+    const response = await realFetch(input as string, net.origin ? { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), origin: net.origin } } : init);
     if (net.hold[path]) {
       net.hold[path] = false;
       await new Promise<void>((release) => (net.release[path] = release));
@@ -81,8 +117,8 @@ async function stop(running: Running) {
   await running.server.close();
 }
 /** A page's connection (its event loop running on `transport`), and how often it was greeted. */
-function page(url: string, token: string, transport: "stream" | "poll" | "ws" = "stream") {
-  const connection = new ServerConnection(url, token, { transport });
+function page(url: string, token: string, transport: "stream" | "poll" | "ws" | "any" = "stream", more: { wsTimeoutMs?: number } = {}) {
+  const connection = new ServerConnection(url, token, { ...(transport === "any" ? {} : { transport }), ...more });
   const seen = { hellos: 0, status: null as ConnectionStatus | null, access: [] as boolean[] };
   stops.push(connection.connect(identity.scopeId, "a", (event) => void (event.type === "hello" && seen.hellos++), (status) => void (seen.status = status)));
   stops.push(connection.onAccess((refused) => void seen.access.push(refused)));
@@ -303,11 +339,13 @@ describe("WHY the page is refused: the cause of the refusal that stands, by that
       await hear(connection, answer);
       expect(connection.accessRefused, name).toBe(true);
       expect(connection.accessCause, name).toBe(cause);
-      expect(told, name).toEqual([`true:${cause}`]);
+      // A 403 is taken by its status first ("unknown") and made precise by its body: listeners hear both steps of the ONE refusal.
+      const heard = cause === "host-policy" ? ["true:unknown", "true:host-policy"] : [`true:${cause}`];
+      expect(told, name).toEqual(heard);
       // Restored: the cause goes with the refusal.
       expect(await connection.probeAccess()).toBe(true);
       expect(connection.accessCause, name).toBeNull();
-      expect(told, name).toEqual([`true:${cause}`, "false:null"]);
+      expect(told, name).toEqual([...heard, "false:null"]);
     }
   });
 
@@ -332,7 +370,7 @@ describe("WHY the page is refused: the cause of the refusal that stands, by that
     expect(connection.accessCause).toBeNull();
     await hear(connection, () => json(403, "Forbidden"));
     expect(connection.accessCause).toBe("unknown");
-    expect(told).toEqual(["true:host-policy", "true:authentication", "false:null", "true:unknown"]);
+    expect(told).toEqual(["true:unknown", "true:host-policy", "true:authentication", "false:null", "true:unknown"]);
   });
 
   it("an OLDER refusal that arrives late does not overwrite the cause of a newer one, and one from before the restoration is not taken at all", async () => {
@@ -367,5 +405,241 @@ describe("WHY the page is refused: the cause of the refusal that stands, by that
     expect(connection.accessRefused).toBe(false);
     expect(connection.accessCause).toBeNull();
     expect(told).toEqual(["true:authentication", "false:null"]);
+  });
+});
+
+describe("a refusal is taken when its STATUS arrives; its body, when it has been read, only makes the cause of THAT refusal precise", () => {
+  /** A response whose status and headers are there and whose body is not yet: `finish()` sends it. */
+  function pending(status: number, body: unknown) {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({ start: (c) => void (controller = c) }), { status, headers: { "content-type": "application/json" } });
+    return { response, finish: () => (controller.enqueue(new TextEncoder().encode(JSON.stringify(body))), controller.close()) };
+  }
+  const ORIGIN_BODY = { error: { code: "FORBIDDEN_ORIGIN", message: "only this machine's loopback may call this server" } };
+  async function live(dir = tempDir()) {
+    const a = await serverOn(dir);
+    const { connection, seen } = page(a.url, a.server.accessToken);
+    await until(() => seen.status === "live", "the event stream");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+    return { a, connection, seen, told, dir };
+  }
+  /** A request of the page whose answer is `slow`: returns when its status has been taken. */
+  async function ask(connection: ServerConnection, slow: { response: Response }, path = "/api/conversation") {
+    net.answer[path] = () => slow.response;
+    const done = connection.request("GET", `${path}?scopeId=${identity.scopeId}`).then(() => null, (error: { status: number; code: string }) => ({ status: error.status, code: error.code }));
+    await until(() => connection.accessRefused, "the refusal, by the status");
+    net.answer[path] = undefined;
+    return done;
+  }
+
+  it("403 with its body still on the way: the page is refused at once (cause unknown) and a pane's next request does not leave; the body arrives with the server's origin code: the cause becomes host-policy, and listeners are told", async () => {
+    const { connection, told } = await live();
+    const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: () => undefined });
+    stops.push(() => host.dispose());
+    const surface = driveSurface(host, identity);
+    surface.source(1);
+
+    const slow = pending(403, ORIGIN_BODY);
+    const done = ask(connection, slow);
+    await until(() => connection.accessRefused, "the refusal");
+    expect(connection.accessCause).toBe("unknown");
+    expect(told).toEqual(["true:unknown"]);
+    // The body has not come. A change made now does not leave the page.
+    out = [];
+    const receipts: StateReceipt[] = [];
+    surface.dispatch({ write: [["x", 1]], id: "a.1", reply: (r) => receipts.push(r) });
+    await sleep(100);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ type: "denied", code: "FORBIDDEN" });
+    expect(out.filter((request) => request.startsWith("POST"))).toEqual([]);
+
+    slow.finish();
+    expect(await done).toEqual({ status: 403, code: "FORBIDDEN_ORIGIN" });
+    expect(connection.accessRefused).toBe(true);
+    expect(connection.accessCause).toBe("host-policy");
+    expect(told).toEqual(["true:unknown", "true:host-policy"]);
+  });
+
+  it("403 with its body on the way, access restored meanwhile, then the body arrives: nothing changes", async () => {
+    const { connection, told } = await live();
+    const slow = pending(403, ORIGIN_BODY);
+    const done = ask(connection, slow);
+    await until(() => connection.accessRefused, "the refusal");
+    expect(await connection.probeAccess()).toBe(true);
+    slow.finish();
+    expect(await done).toEqual({ status: 403, code: "FORBIDDEN_ORIGIN" });
+    expect(connection.accessRefused).toBe(false);
+    expect(connection.accessCause).toBeNull();
+    expect(told).toEqual(["true:unknown", "false:null"]);
+  });
+
+  it("403 with its body on the way, then a NEWER refusal (401), then the old body arrives: the cause stays the newer one's", async () => {
+    const { connection, told } = await live();
+    const slow = pending(403, ORIGIN_BODY);
+    const done = ask(connection, slow);
+    await until(() => connection.accessRefused, "the refusal");
+    net.answer["/api/health"] = UNAUTHORIZED;
+    await connection.request("GET", "/api/health").catch(() => undefined);
+    net.answer["/api/health"] = undefined;
+    expect(connection.accessCause).toBe("authentication");
+    slow.finish();
+    expect(await done).toEqual({ status: 403, code: "FORBIDDEN_ORIGIN" });
+    expect(connection.accessCause).toBe("authentication");
+    expect(told).toEqual(["true:unknown", "true:authentication"]);
+  });
+
+  it("a request of the OLD log is answered 403; before its body has been read the server is started with ANOTHER log and greets the page; then the body completes: the request ends as 'log replaced' and the new log's access is not touched", async () => {
+    const { a, connection, seen, told } = await live();
+    const epoch = connection.logEpoch;
+    const slow = pending(403, ORIGIN_BODY);
+    const done = ask(connection, slow);
+    await until(() => connection.accessRefused, "the refusal");
+    // The server is started again on OTHER data (another log), same address and token; the page's event stream is greeted by it.
+    await stop(a);
+    const greeted = seen.hellos;
+    await serverOn(tempDir(), a.port, a.server.accessToken);
+    await until(() => seen.hellos > greeted, "the new log's greeting");
+    expect(connection.logEpoch).toBe(epoch + 1);
+    // That greeting (an attempt started after the refusal) restored access.
+    expect(connection.accessRefused).toBe(false);
+    // Now the old answer's body completes.
+    slow.finish();
+    expect(await done).toEqual({ status: 409, code: "LOG_REPLACED" });
+    expect(connection.accessRefused).toBe(false);
+    expect(connection.accessCause).toBeNull();
+    expect(told).toEqual(["true:unknown", "false:null"]);
+  });
+
+  it("the same on the event stream: a 403 whose body is on the way refuses at once; the body makes it host-policy", async () => {
+    const a = await serverOn(tempDir());
+    const slow = pending(403, ORIGIN_BODY);
+    net.answer["/api/events"] = () => slow.response;
+    const { connection } = page(a.url, a.server.accessToken, "stream");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+    await until(() => connection.accessRefused, "the refusal, by the status");
+    expect(connection.accessCause).toBe("unknown");
+    slow.finish();
+    await until(() => connection.accessCause === "host-policy", "the cause, from the body");
+    expect(told.at(-1)).toBe("true:host-policy");
+  });
+});
+
+describe("a REAL refusal by the host's origin rule (the server's own 403 FORBIDDEN_ORIGIN; this file only sends the Origin a browser would send for a page of another site)", () => {
+  it("on a request and on the event stream, through the page's connection: the cause is host-policy, read from the server's body; with the page's own origin again a probe restores it", async () => {
+    const a = await serverOn(tempDir());
+    const { connection, seen } = page(a.url, a.server.accessToken);
+    await until(() => seen.status === "live", "the event stream");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+
+    net.origin = "http://elsewhere.example";
+    out = [];
+    const error = await connection.request("GET", "/api/health").then(() => null, (failure: { status: number; code: string; message: string }) => failure);
+    // The server's own answer (nothing here answered in its place: the request went out and came back).
+    expect(out).toEqual(["GET /api/health"]);
+    expect(error).toMatchObject({ status: 403, code: "FORBIDDEN_ORIGIN", message: "only this machine's loopback may call this server" });
+    expect(connection.accessRefused).toBe(true);
+    expect(connection.accessCause).toBe("host-policy");
+    expect(told).toEqual(["true:unknown", "true:host-policy"]);
+    // Still refused: a probe is refused the same way and restores nothing.
+    expect(await connection.probeAccess()).toBe(false);
+    expect(connection.accessCause).toBe("host-policy");
+
+    // Another page of that other site: its event stream is refused by the same rule.
+    const other = page(a.url, a.server.accessToken, "stream");
+    await until(() => other.connection.accessRefused, "the refusal on the stream");
+    expect(other.connection.accessCause).toBe("host-policy");
+    expect(other.seen.hellos).toBe(0);
+
+    // From the page's own origin again: the server takes it, and the cause goes.
+    net.origin = null;
+    expect(await connection.probeAccess()).toBe(true);
+    expect(connection.accessCause).toBeNull();
+    // (The probe that was refused was a refusal of its own: by its status first, then by its body.)
+    expect(told.filter((entry, index) => entry !== told[index - 1])).toEqual(["true:unknown", "true:host-policy", "true:unknown", "true:host-policy", "false:null"]);
+  });
+});
+
+describe("the WebSocket (the real server's socket)", () => {
+  it("the server's UNAUTHORIZED frame is 'authentication'; with the right token again a probe restores access, the cause goes, and the socket is greeted again", async () => {
+    const dir = tempDir();
+    const a = await serverOn(dir);
+    const { connection, seen } = page(a.url, a.server.accessToken, "ws");
+    await until(() => seen.status === "live", "the socket's greeting");
+    expect(connection.transport).toBe("ws");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+    const greeted = seen.hellos;
+
+    // Started again with another token: the socket's first frame (the page's token) is refused.
+    await stop(a);
+    const b = await serverOn(dir, a.port, "f".repeat(64));
+    await until(() => connection.accessRefused, "the socket's refusal");
+    expect(connection.accessCause).toBe("authentication");
+    expect(told).toEqual(["true:authentication"]);
+    // No request was refused: it is the socket's frame that said it.
+    expect(out.filter((request) => !request.endsWith("/api/health"))).toEqual([]);
+
+    await stop(b);
+    await serverOn(dir, a.port, a.server.accessToken);
+    expect(await connection.probeAccess()).toBe(true);
+    expect(connection.accessCause).toBeNull();
+    await until(() => seen.hellos > greeted && seen.status === "live", "the greeting of a new socket");
+    expect(connection.transport).toBe("ws");
+    expect(told).toEqual(["true:authentication", "false:null"]);
+  });
+
+  it("an UNAUTHORIZED frame of a socket that was opened BEFORE access was restored arrives late: it is not taken (no refusal, no cause), and the page goes on to a new socket", async () => {
+    const dir = tempDir();
+    const a = await serverOn(dir);
+    const { connection, seen } = page(a.url, a.server.accessToken, "ws", { wsTimeoutMs: 30_000 });
+    await until(() => seen.status === "live", "the socket's greeting");
+    const told: string[] = [];
+    stops.push(connection.onAccess((refused, cause) => void told.push(`${refused}:${cause}`)));
+    const greeted = seen.hellos;
+
+    // The next socket goes to a server with another token; what that server says on it is kept back.
+    await stop(a);
+    ws.hold = true;
+    const b = await serverOn(dir, a.port, "f".repeat(64));
+    await until(() => ws.held.length > 0, "the old socket's frames, held");
+    ws.hold = false;
+    // Meanwhile a request of the page is refused (the server's real 401): the page is refused, for authentication.
+    await connection.request("GET", "/api/health").catch(() => undefined);
+    expect(connection.accessCause).toBe("authentication");
+    // The server is started again with the page's token, and a probe restores access.
+    await stop(b);
+    await serverOn(dir, a.port, a.server.accessToken);
+    expect(await connection.probeAccess()).toBe(true);
+    expect(connection.accessRefused).toBe(false);
+
+    // Now the old socket's UNAUTHORIZED arrives.
+    ws.release();
+    await sleep(100);
+    expect(connection.accessRefused).toBe(false);
+    expect(connection.accessCause).toBeNull();
+    expect(told).toEqual(["true:authentication", "false:null"]);
+    // The event loop did not end with that socket: a new one is greeted.
+    await until(() => seen.hellos > greeted && seen.status === "live", "the greeting of a new socket");
+  });
+
+  it("an upgrade the server refuses (its origin rule) shows the page only a socket that closed: by itself that is NOT taken as a refusal of access (it cannot be told from an outage); the cause comes from an answer that says it", async () => {
+    const a = await serverOn(tempDir());
+    // Only the socket: closed before any greeting. Unreachable, not "refused"; no cause is made up.
+    ws.origin = "http://elsewhere.example";
+    const only = page(a.url, a.server.accessToken, "ws", { wsTimeoutMs: 400 });
+    await until(() => ws.opened >= 2, "two sockets tried");
+    expect(only.seen.hellos).toBe(0);
+    expect(only.connection.accessRefused).toBe(false);
+    expect(only.connection.accessCause).toBeNull();
+
+    // A page that may use its other transports: after the socket it asks by a streamed request, which the server answers with its code.
+    net.origin = "http://elsewhere.example";
+    const any = page(a.url, a.server.accessToken, "any", { wsTimeoutMs: 400 });
+    await until(() => any.connection.accessRefused, "the refusal that says what it is");
+    expect(any.connection.accessCause).toBe("host-policy");
+    expect(any.seen.hellos).toBe(0);
   });
 });

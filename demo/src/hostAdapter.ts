@@ -145,7 +145,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     if (latency > 0) await sleep(latency);
     const outcome = await untilAnswered<ProposeStateOutcome>(
       `write ${input.operationId}`,
-      async () => (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input })).outcome,
+      // 507: the server's record quota, with a denied outcome in the body.
+      async () => (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507])).outcome,
       (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
     );
     if (outcome && !disposed) onOutcome(outcome);
@@ -206,7 +207,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     const outcome = await untilAnswered<EmitActionOutcome>(
       `action ${input.requestId}`,
       // 429: over the quota, with a denied outcome in the body.
-      async () => (await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture }, [200, 429])).outcome,
+      async () => (await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture }, [200, 429, 507])).outcome,
       (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
     );
     if (!outcome || disposed) return;

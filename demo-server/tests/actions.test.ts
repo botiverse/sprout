@@ -74,6 +74,64 @@ describe("validation and quota", () => {
   });
 });
 
+describe("idempotency records are never evicted", () => {
+  it("a retry of an old id after many other requests is still the same receipt, also after a restart", async () => {
+    const dir = tempDir();
+    const id = ident();
+    const app = makeApp(dir);
+    const firstWrite = app.propose(A, set(id, "w-0", 0, "n", 0));
+    const firstAction = app.action(A, act(id, "r-0", 1, "reply", { text: "hello 0" }), GESTURE).outcome;
+    expect(firstAction).toMatchObject({ kind: "receipt", status: "queued", actionId: "act_1" });
+    for (let n = 1; n <= 150; n++) expect(app.propose(B, set(id, `w-${n}`, n, "n", n)).kind).toBe("accepted");
+    await app.idle();
+    expect(app.conversation("msg-1")).toHaveLength(1);
+    // 150 requests later: the old ids are the old requests, not new ones.
+    expect(app.propose(A, set(id, "w-0", 0, "n", 0))).toEqual(firstWrite);
+    expect(app.action(A, act(id, "r-0", 1, "reply", { text: "hello 0" }), GESTURE).outcome).toMatchObject({ kind: "receipt", status: "duplicate", actionId: "act_1", committedStateRevision: 1 });
+    app.kill();
+    const again = makeApp(dir);
+    again.recover();
+    expect(again.propose(A, set(id, "w-0", 0, "n", 0))).toEqual(firstWrite);
+    expect(again.action(A, act(id, "r-0", 1, "reply", { text: "hello 0" }), GESTURE).outcome).toMatchObject({ kind: "receipt", status: "duplicate", actionId: "act_1" });
+    expect(again.action(A, act(id, "r-0", 1, "reply", { text: "another body" }), GESTURE).outcome).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+    await again.idle();
+    // The pure action (it did not move the state revision) was delivered once in all of this.
+    expect(again.conversation("msg-1")).toHaveLength(1);
+    expect(again.read(A, id)!.revision).toBe(151);
+  });
+
+  it("at the record quota a new request is refused with a clear error; recorded ids are still answered; nothing is evicted", async () => {
+    const dir = tempDir();
+    const id = ident();
+    const hold = { holdDeliveries: true, maxRecords: 3 };
+    const app = makeApp(dir, hold);
+    const w1 = app.propose(A, set(id, "w-1", 0, "x", 1));
+    const w2 = app.propose(A, set(id, "w-2", 1, "x", 2));
+    const r1 = app.action(A, act(id, "r-1", 2, "reply", { text: "one" }), GESTURE);
+    expect([w1.kind, w2.kind, r1.outcome.kind]).toEqual(["accepted", "accepted", "receipt"]);
+    // Full: a new write, a new action, on this surface or another, are refused, and say why.
+    const refused = app.propose(B, set(id, "w-3", 2, "x", 3));
+    expect(refused).toMatchObject({ kind: "denied", code: "LIMIT_EXCEEDED", message: expect.stringMatching(/request record is full.*nothing was evicted/) });
+    expect(app.propose(A, set(ident("other"), "w-9", 0, "x", 1))).toMatchObject({ kind: "denied", code: "LIMIT_EXCEEDED" });
+    const action = app.action(A, act(id, "r-2", 2, "reply", { text: "two" }), GESTURE);
+    expect([action.status, action.outcome]).toMatchObject([507, { kind: "denied", code: "LIMIT_EXCEEDED" }]);
+    expect(app.read(A, id)).toMatchObject({ revision: 2, state: { x: 2 } });
+    // The three recorded ids keep their answers, here and in the next process.
+    expect(app.propose(A, set(id, "w-1", 0, "x", 1))).toEqual(w1);
+    expect(app.action(A, act(id, "r-1", 2, "reply", { text: "one" }), GESTURE).outcome).toMatchObject({ kind: "receipt", status: "duplicate", actionId: "act_1" });
+    app.kill();
+    const next = makeApp(dir, hold);
+    expect(next.propose(A, set(id, "w-2", 1, "x", 2))).toEqual(w2);
+    expect(next.propose(B, set(id, "w-3", 2, "x", 3))).toMatchObject({ kind: "denied", code: "LIMIT_EXCEEDED" });
+    // The undelivered action is still in the outbox: a larger quota and a recovery deliver it, once.
+    next.kill();
+    const roomy = makeApp(dir, { maxRecords: 10 });
+    roomy.recover();
+    await roomy.idle();
+    expect(roomy.conversation("msg-1")).toMatchObject([{ turnId: "act_1", status: "done" }]);
+  });
+});
+
 describe("delivery to the agent across a restart", () => {
   it("accepted, then the process dies before the agent is woken: the next process delivers it once", async () => {
     const dir = tempDir();

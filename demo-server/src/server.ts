@@ -180,7 +180,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (path === "/api/state/propose" && method === "POST") {
       const body = await readJson(request);
       if (!isRecord(body)) throw new RequestError(400, "INVALID_REQUEST", "the body must be an object");
-      return json(response, 200, { outcome: app.propose(parseViewer(body.viewerId), parsePropose(body.input)) });
+      const outcome = app.propose(parseViewer(body.viewerId), parsePropose(body.input));
+      // 507: the record quota. The body is the outcome either way.
+      return json(response, outcome.kind === "denied" && outcome.message === DemoApp.RECORDS_FULL ? 507 : 200, { outcome });
     }
 
     if (path === "/api/action" && method === "POST") {

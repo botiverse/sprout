@@ -20,6 +20,13 @@
  * body. The turn's entry in the conversation is keyed by the action id (replaced, not
  * appended). A retried request id gets the engine's stored receipt and wakes nobody.
  *
+ * NOTHING IS EVICTED. An idempotency record (actor, identity, id, body fingerprint, the
+ * outcome) is kept for as long as the file exists, and so is every outbox entry with its
+ * delivery record: a forgotten id would make an old request new again, and a pure action
+ * (which does not move the state revision) would then be delivered twice. The engine
+ * keeps the records; this host counts them (`known`) and, at `maxRecords`, REFUSES new
+ * requests with a clear error while still answering recorded ids from the record.
+ *
  * Pushes to viewers are NOT in the outbox: a viewer that (re)connects is sent the current
  * snapshot of every surface of its scope, so a lost push is repaired by the next connect.
  */
@@ -70,6 +77,11 @@ interface HostState {
   /** scopeId -> its agent turns, oldest first. */
   turns: Record<string, TurnEntry[]>;
   generateSeq: number;
+  /** One entry per request the engine holds an idempotency record for (a JSON text of
+   *  [scopeId, surfaceId, actorId, id]). The engine never drops a record, and neither
+   *  does this list: an old id must stay the old request for ever. It only counts them,
+   *  so that the quota below can refuse NEW requests instead of anything being evicted. */
+  known: string[];
 }
 interface FileShape {
   format: 1;
@@ -85,6 +97,10 @@ export interface AppOptions {
   actionQuota?: { max: number; windowMs: number };
   /** Model turns per hour, all scopes together. Default 30. */
   maxTurnsPerHour?: number;
+  /** Idempotency records (accepted writes and actions) this host keeps, all surfaces
+   *  together. Default 20000. At the quota a NEW request is refused (LIMIT_EXCEEDED, 507);
+   *  a retry of a recorded id still gets its stored receipt. Nothing is ever evicted. */
+  maxRecords?: number;
   /** One turn, ms. Default 120000. */
   turnDeadlineMs?: number;
   log?: (line: string) => void;
@@ -103,7 +119,7 @@ const authorizer: HostAuthorizer = {
 const ENGINE_OPTIONS = { allowedActions: new Set(Object.keys(DECLARED_ACTIONS)) };
 
 function emptyHost(): HostState {
-  return { surfaces: [], deliveries: {}, turns: {}, generateSeq: 0 };
+  return { surfaces: [], deliveries: {}, turns: {}, generateSeq: 0, known: [] };
 }
 
 function parseFile(text: string): FileShape {
@@ -135,6 +151,7 @@ export class DemoApp {
   private readonly running = new Set<AbortController>();
   private readonly bridges = new Map<string, AgentTools>();
   private dead = false;
+  private knownSet = new Set<string>();
   readonly system: string;
 
   constructor(private readonly options: AppOptions) {
@@ -191,11 +208,14 @@ export class DemoApp {
     if (this.lastGood === null) {
       this.engine = new AuthoritativeStateEngine(authorizer, ENGINE_OPTIONS);
       this.host = emptyHost();
+      this.knownSet = new Set();
       return;
     }
     const file = parseFile(this.lastGood);
     this.engine = AuthoritativeStateEngine.fromSnapshot(authorizer, file.engine, ENGINE_OPTIONS);
     this.host = file.host;
+    this.host.known ??= [];
+    this.knownSet = new Set(this.host.known);
   }
 
   /** The one durable commit. Throws DurabilityError after putting memory back. */
@@ -262,12 +282,29 @@ export class DemoApp {
     if (snapshot) this.publish(identity.scopeId, { type: "snapshot", ...snapshot, origin });
   }
 
+  private recordKey(identity: SurfaceIdentity, actorId: string, id: string): string {
+    return JSON.stringify([identity.scopeId, identity.surfaceId, actorId, id]);
+  }
+  /** May a request under this id make a new record? A recorded id always may be answered. */
+  private recordsFull(key: string): boolean {
+    return !this.knownSet.has(key) && this.host.known.length >= (this.options.maxRecords ?? 20_000);
+  }
+  private remembered(key: string): void {
+    if (this.knownSet.has(key)) return;
+    this.knownSet.add(key);
+    this.host.known.push(key);
+  }
+  static readonly RECORDS_FULL = "This server's request record is full: no new write or action is accepted (nothing was evicted; earlier requests still get their stored answers)";
+
   propose(actorId: string, input: ProposeStateInput): ProposeStateOutcome {
+    const key = this.recordKey(input.identity, actorId, input.operationId);
+    if (this.recordsFull(key)) return { kind: "denied", identity: input.identity, code: "LIMIT_EXCEEDED", message: DemoApp.RECORDS_FULL, operationId: input.operationId };
     const before = this.read(AGENT_ACTOR, input.identity)?.revision ?? -1;
     const outcome = this.engine.proposeState(actorId, input);
     // A stored outcome returned for a retry is not a new revision: nothing to save or push.
     if (outcome.kind === "accepted" && outcome.revision === before + 1) {
       this.remember(input.identity);
+      this.remembered(key);
       this.persist();
       this.push(input.identity, { actorId, operationId: input.operationId });
     }
@@ -312,12 +349,17 @@ export class DemoApp {
     const known = this.engine.getOutbox().some((r) => r.actorId === actorId && r.requestId === input.requestId && surfaceKey(r.identity.scopeId, r.identity.surfaceId) === key);
     if (!known && times.length >= quota.max) return deny("LIMIT_EXCEEDED", `This surface sent ${quota.max} actions in ${Math.round(quota.windowMs / 1000)} s; try again later`, 429);
 
+    const recordKey = this.recordKey(input.identity, actorId, input.requestId);
+    const saveKey = input.saveOperations ? this.recordKey(input.identity, actorId, input.saveOperations.operationId) : null;
+    if (this.recordsFull(recordKey) || (saveKey !== null && this.recordsFull(saveKey))) return deny("LIMIT_EXCEEDED", DemoApp.RECORDS_FULL, 507);
     const before = this.read(AGENT_ACTOR, input.identity)?.revision ?? -1;
     const outcome = this.engine.emitAction(actorId, input);
     if (outcome.kind === "receipt" && outcome.status === "queued") {
       const record = this.engine.getOutbox().find((r) => r.actionId === outcome.actionId)!;
       this.host.deliveries[outcome.actionId] = { status: "queued", attempts: 0, gesture, journal: [] };
       this.remember(input.identity);
+      this.remembered(recordKey);
+      if (saveKey !== null) this.remembered(saveKey);
       times.push(now);
       // State (a save-and-submit), the idempotency record, the outbox entry and the
       // delivery record: one write. Only then is the receipt returned and the agent woken.
@@ -382,7 +424,10 @@ export class DemoApp {
           if (typeof key !== "string" || !key || key.length > 200) return { result: { ok: false, error: "key must be a string of 1..200 characters" } };
           if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return { result: { ok: false, error: "expectedRevision must be an integer >= 0" } };
           const operationId = `${AGENT_ACTOR}:${turnId}:patch:${calls}`;
+          const recordKey = this.recordKey(identity, AGENT_ACTOR, operationId);
+          if (this.recordsFull(recordKey)) return { result: { ok: false, kind: "denied", error: DemoApp.RECORDS_FULL } };
           const outcome = this.engine.agentPatchState(AGENT_ACTOR, { identity, sourceRevision: 0, expectedRevision, operationId, updates: { [key]: value } });
+          if (outcome.kind === "accepted") this.remembered(recordKey);
           if (outcome.kind === "accepted") return { result: { ok: true, kind: "accepted", revision: outcome.revision }, after: () => this.push(identity, { actorId: AGENT_ACTOR, operationId }) };
           if (outcome.kind === "conflict") return { result: { ok: false, kind: "conflict", error: `the surface is at revision ${outcome.revision}, not ${expectedRevision}; nothing was written`, revision: outcome.revision, state: outcome.state } };
           return { result: { ok: false, kind: "denied", error: `${outcome.code}: ${outcome.message}` } };

@@ -5389,4 +5389,367 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
 
     bridge.dispose();
   });
+
+  it("R6-7 (msg=77a835cc): revalidates suspension, track identity, and disposal at final retry transport handoff across write/init and action recovery, preserving frozen uncertain requests for later reconciliation", async () => {
+    // ---- 1. Standalone write + initState: one-shot `coordinator.subscribe` view observer suspends -> 0 retry transport calls,
+    //         preserves frozen uncertain envelope & attempt budget -> legitimate `resumeExternalCapabilities()` reconciles exact envelope! ----
+    for (const kind of ["write", "init"] as const) {
+      let failAttempt1 = true;
+      const sentProposals: ProposeStateInput[] = [];
+      const outcomes: BridgeInteractionOutcomeEvent[] = [];
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: `sess-r6-7-${kind}-suspend`,
+        sessionOptions: {
+          retryBudget: { maxAttempts: 1, maxElapsedMs: 60_000 },
+        },
+        onInteractionOutcome: (ev) => outcomes.push(ev),
+        transport: {
+          async sendStateProposal(input) {
+            sentProposals.push(input);
+            if (failAttempt1) {
+              failAttempt1 = false;
+              throw new Error("502 initial outage");
+            }
+            return {
+              kind: "accepted",
+              identity: IDENTITY,
+              revision: 1,
+              state: { saved: true },
+              operationId: input.operationId,
+            };
+          },
+        },
+      });
+
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+      const receipts: BridgeStateReceipt[] = [];
+      const opId = kind === "init" ? "r6-7-init-1" : "r6-7-write-1";
+      if (kind === "init") {
+        bridge.adapters.proposeState(
+          {
+            type: "initState",
+            surfaceId: IDENTITY.surfaceId,
+            surfaceGeneration: 1,
+            sourceRevision: 1,
+            operationId: opId,
+            expectedRevision: 0,
+            defaults: { saved: true },
+            schemaVersion: 1,
+          },
+          (r) => receipts.push(r),
+        );
+      } else {
+        const writeEff: BridgeStateEffect = {
+          type: "proposeState",
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          sourceRevision: 1,
+          operationId: opId,
+          baseRevision: 0,
+          operations: [{ op: "set", key: "saved", value: true }],
+        };
+        bridge.onResult(makeFrameResult("ready", 2, [writeEff], { sourceRevision: 1 }), "dispatch");
+        bridge.adapters.proposeState(writeEff, (r) => receipts.push(r));
+      }
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sentProposals).toHaveLength(1);
+      expect(bridge.session.inFlightStatus).toBe("uncertain");
+      const originalFrozenProposal = bridge.session.currentOutboundProposal();
+      expect(originalFrozenProposal?.operationId).toBe(opId);
+
+      // Register one-shot `coordinator.subscribe` view observer that calls `bridge.suspendExternalCapabilities(...)`!
+      let firedOnce = false;
+      const unsub = bridge.coordinator.subscribe((change) => {
+        if (!firedOnce && change.type === "view") {
+          firedOnce = true;
+          bridge.suspendExternalCapabilities({
+            cause: "authentication",
+            reason: "401 observer suspended mid-retry",
+          });
+        }
+      });
+
+      const retryWhileObserverSuspends = bridge.retryUncertainWriteWithStatus();
+      unsub();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(firedOnce).toBe(true);
+      expect(retryWhileObserverSuspends).toMatchObject({
+        ok: false,
+        code: "FORBIDDEN",
+        suspensionCause: "authentication",
+      });
+      // ZERO additional transport calls!
+      expect(sentProposals).toHaveLength(1);
+      // Already-external request MUST keep its original ID, frozen proposal, uncertain status, and `maxAttempts: 1` budget!
+      expect(bridge.session.inFlightStatus).toBe("uncertain");
+      expect(bridge.session.currentOutboundProposal()).toBe(originalFrozenProposal);
+      expect(bridge.coordinator.view().requests).toEqual([
+        expect.objectContaining({
+          operationId: opId,
+          state: "uncertain",
+          attempts: 1,
+        }),
+      ]);
+      if (kind === "write") {
+        expect(outcomes.at(-1)).toEqual({
+          dispatchSeq: 1,
+          kind: "write",
+          operationId: opId,
+          result: "uncertain",
+          code: "FORBIDDEN",
+          suspensionCause: "authentication",
+        });
+      }
+
+      // Legitimate `resumeExternalCapabilities()` allows the single `maxAttempts: 1` retry to reconcile the EXACT frozen envelope!
+      bridge.resumeExternalCapabilities();
+      expect(bridge.coordinator.retry(opId)).toBe(true);
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(sentProposals).toHaveLength(2);
+      expect(sentProposals[1]).toBe(originalFrozenProposal);
+      expect(bridge.session.currentStateRevision).toBe(1);
+      expect(receipts.at(-1)).toMatchObject({
+        type: kind === "init" ? "snapshot" : "accepted",
+        operationId: opId,
+        revision: 1,
+        state: { saved: true },
+      });
+
+      bridge.dispose();
+    }
+
+    // ---- 2. Standalone write: one-shot `coordinator.subscribe` view observer calls `bridge.dispose()` -> 0 retry transport calls! ----
+    {
+      const sentProposals: ProposeStateInput[] = [];
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r6-7-write-dispose",
+        transport: {
+          async sendStateProposal(input) {
+            sentProposals.push(input);
+            throw new Error("502 initial outage");
+          },
+        },
+      });
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+      const writeEff: BridgeStateEffect = {
+        type: "proposeState",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        operationId: "r6-7-write-dispose-1",
+        baseRevision: 0,
+        operations: [{ op: "set", key: "x", value: 1 }],
+      };
+      bridge.onResult(makeFrameResult("ready", 2, [writeEff], { sourceRevision: 1 }), "dispatch");
+      bridge.adapters.proposeState(writeEff, () => {});
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sentProposals).toHaveLength(1);
+
+      let disposedInObserver = false;
+      bridge.coordinator.subscribe((change) => {
+        if (!disposedInObserver && change.type === "view") {
+          disposedInObserver = true;
+          bridge.dispose();
+        }
+      });
+
+      const res = bridge.retryUncertainWriteWithStatus();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(disposedInObserver).toBe(true);
+      expect(res).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
+      expect(sentProposals).toHaveLength(1);
+    }
+
+    // ---- 3. Atomic `save+action` recovery: one-shot `coordinator.subscribe` view observer suspends -> 0 retry transport calls,
+    //         preserves `submissionStatus === "uncertain"`, frozen `EmitActionInput`, and budget -> resume reconciles exact envelope! ----
+    {
+      let failAttempt1 = true;
+      const sentActions: Array<{ input: EmitActionInput; gesture: SurfaceHostGestureMeta }> = [];
+      const outcomes: BridgeInteractionOutcomeEvent[] = [];
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r6-7-action-suspend",
+        sessionOptions: {
+          retryBudget: { maxAttempts: 1, maxElapsedMs: 60_000 },
+        },
+        onInteractionOutcome: (ev) => outcomes.push(ev),
+        transport: {
+          async sendStateProposal(input) {
+            return { kind: "accepted", identity: IDENTITY, revision: 1, state: {}, operationId: input.operationId };
+          },
+          async sendAction(input, gesture) {
+            sentActions.push({ input, gesture });
+            if (failAttempt1) {
+              failAttempt1 = false;
+              throw new Error("504 gateway timeout after server commit");
+            }
+            return {
+              kind: "receipt",
+              identity: IDENTITY,
+              actionId: "act_r6_7",
+              requestId: input.requestId,
+              committedStateRevision: 1,
+              state: { note: "atomic" },
+              status: "duplicate",
+            };
+          },
+        },
+      });
+
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+      bridge.notifyTrustedGesture();
+      const saveEff: BridgeStateEffect = {
+        type: "proposeState",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        operationId: "r6-7-guest-save-1",
+        baseRevision: 0,
+        operations: [{ op: "set", key: "note", value: "atomic" }],
+      };
+      const actEff: BridgeActionEffect = {
+        type: "emitAction",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        action: "reply",
+        requestId: "r6-7-act-1",
+        expectedStateRevision: 0,
+        payload: { text: "ship" },
+      };
+      const stateReceipts: BridgeStateReceipt[] = [];
+      const actionReceipts: BridgeResultReceipt[] = [];
+      bridge.onResult(makeFrameResult("ready", 2, [saveEff, actEff], { sourceRevision: 1 }), "dispatch");
+      bridge.adapters.proposeState(saveEff, (r) => stateReceipts.push(r));
+      bridge.adapters.emitAction!(actEff, (r) => actionReceipts.push(r));
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(sentActions).toHaveLength(1);
+      const originalFrozenAction = bridge.session.currentUncertainAction();
+      expect(originalFrozenAction?.requestId).toBe("r6-7-act-1");
+      expect(bridge.session.getActionStatus("r6-7-act-1")?.submissionStatus).toBe("uncertain");
+
+      let suspendedInObserver = false;
+      const unsub = bridge.coordinator.subscribe((change) => {
+        if (!suspendedInObserver && change.type === "view") {
+          suspendedInObserver = true;
+          bridge.suspendExternalCapabilities({
+            cause: "host-policy",
+            reason: "403 FORBIDDEN_ORIGIN mid-action-retry",
+          });
+        }
+      });
+
+      const blockedRetry = bridge.retryUncertainActionWithStatus("r6-7-act-1");
+      unsub();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(suspendedInObserver).toBe(true);
+      expect(blockedRetry).toMatchObject({
+        ok: false,
+        code: "FORBIDDEN",
+        suspensionCause: "host-policy",
+      });
+      // ZERO additional transport calls!
+      expect(sentActions).toHaveLength(1);
+      // Action MUST remain `"uncertain"` (never stranded in `"submitting"` and never relabeled `"not_sent"` or `"denied"`)!
+      expect(bridge.session.getActionStatus("r6-7-act-1")).toMatchObject({
+        requestId: "r6-7-act-1",
+        status: "uncertain",
+        submissionStatus: "uncertain",
+        attempts: 1,
+      });
+      expect(bridge.session.currentUncertainAction()).toBe(originalFrozenAction);
+      expect(outcomes.at(-1)).toEqual({
+        dispatchSeq: 1,
+        kind: "action",
+        requestId: "r6-7-act-1",
+        result: "uncertain",
+        code: "FORBIDDEN",
+        suspensionCause: "host-policy",
+      });
+
+      // Legitimate `resumeExternalCapabilities()` allows the single `maxAttempts: 1` retry to reconcile the EXACT frozen request!
+      bridge.resumeExternalCapabilities();
+      const okRetry = bridge.retryUncertainActionWithStatus("r6-7-act-1");
+      expect(okRetry).toEqual({ ok: true, id: "r6-7-act-1", attempts: 2 });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(sentActions).toHaveLength(2);
+      expect(sentActions[1]!.input).toBe(originalFrozenAction);
+      expect(sentActions[1]!.gesture).toBe(sentActions[0]!.gesture);
+      expect(stateReceipts.at(-1)).toMatchObject({
+        type: "accepted",
+        operationId: "r6-7-guest-save-1",
+        revision: 1,
+        state: { note: "atomic" },
+      });
+      expect(actionReceipts.at(-1)).toMatchObject({
+        requestId: "r6-7-act-1",
+        status: "duplicate (already queued)",
+        committedStateRevision: 1,
+      });
+
+      bridge.dispose();
+    }
+
+    // ---- 4. Bare action recovery: one-shot `coordinator.subscribe` view observer calls `bridge.dispose()` -> 0 retry transport calls! ----
+    {
+      const sentActions: EmitActionInput[] = [];
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r6-7-action-dispose",
+        transport: {
+          async sendStateProposal(input) {
+            return { kind: "accepted", identity: IDENTITY, revision: 1, state: {}, operationId: input.operationId };
+          },
+          async sendAction(input) {
+            sentActions.push(input);
+            throw new Error("502 initial action outage");
+          },
+        },
+      });
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+      bridge.notifyTrustedGesture();
+      const actEff: BridgeActionEffect = {
+        type: "emitAction",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        action: "reply",
+        requestId: "r6-7-act-dispose-1",
+        expectedStateRevision: 0,
+        payload: { text: "dispose" },
+      };
+      bridge.onResult(makeFrameResult("ready", 2, [actEff], { sourceRevision: 1 }), "dispatch");
+      bridge.adapters.emitAction!(actEff, () => {});
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sentActions).toHaveLength(1);
+
+      let disposedInObserver = false;
+      bridge.coordinator.subscribe((change) => {
+        if (!disposedInObserver && change.type === "view") {
+          disposedInObserver = true;
+          bridge.dispose();
+        }
+      });
+
+      const res = bridge.retryUncertainActionWithStatus("r6-7-act-dispose-1");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(disposedInObserver).toBe(true);
+      expect(res).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
+      expect(sentActions).toHaveLength(1);
+    }
+  });
 });

@@ -17,9 +17,11 @@
  * authorises nothing a stranger with the token could not do anyway.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { extname, resolve, sep } from "node:path";
 import { CapError, DemoApp, DurabilityError } from "./app";
 import type { AppOptions } from "./app";
 import { sseEvent } from "./sse";
@@ -32,6 +34,46 @@ export interface ServerOptions extends AppOptions {
   accessToken?: string;
   /** Characters of a generate prompt. Default 4000. */
   maxPromptChars?: number;
+  /** A directory of static files (the built demo page) served from this origin: GET and
+   *  HEAD only, files inside the directory only. The page itself needs no token (it holds
+   *  nothing); every /api request still does. */
+  staticDir?: string;
+}
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+/** The file a URL path names inside `root`, or null: no path leaves the directory, by
+ *  "..", by an encoded separator, by a NUL or by an absolute path. */
+export function staticFile(root: string, urlPath: string): string | null {
+  let path: string;
+  try {
+    path = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  if (path.includes("\0") || path.includes("\\") || !path.startsWith("/")) return null;
+  if (path.endsWith("/")) path += "index.html";
+  const base = resolve(root);
+  const file = resolve(base, `.${path}`);
+  if (file !== base && !file.startsWith(base + sep)) return null;
+  try {
+    return statSync(file).isFile() ? file : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface DemoServer {
@@ -100,10 +142,19 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
     const method = request.method ?? "GET";
-    if (!path.startsWith("/api/")) throw new RequestError(404, "NOT_FOUND", "no such path");
     // A page of another site (or a name that resolves here) is not a client of this server.
     const origin = request.headers.origin;
     if (!LOOPBACK.test(request.headers.host ?? "") || (origin !== undefined && !LOOPBACK.test(origin.replace(/^https?:\/\//, "")))) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+    if (!path.startsWith("/api/")) {
+      if (!options.staticDir || (method !== "GET" && method !== "HEAD")) throw new RequestError(404, "NOT_FOUND", "no such path");
+      // The raw path, not URL's: "/a/../b" must be judged as it was sent.
+      const file = staticFile(options.staticDir, (request.url ?? "/").split(/[?#]/)[0]!);
+      if (!file) throw new RequestError(404, "NOT_FOUND", "no such file");
+      response.writeHead(200, { "content-type": CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream", "content-length": statSync(file).size, "x-content-type-options": "nosniff", "cache-control": "no-cache" });
+      if (method === "HEAD") return void response.end();
+      createReadStream(file).pipe(response);
+      return;
+    }
 
     if (path === "/api/agent-tool" && method === "POST") {
       const tools = app.bridge(String(request.headers["x-sprout-turn-secret"] ?? ""));

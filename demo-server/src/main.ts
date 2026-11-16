@@ -3,6 +3,7 @@
  *
  *   SPROUT_PORT              default 8787 (always on 127.0.0.1)
  *   SPROUT_DATA_DIR          default ./data next to this package
+ *   SPROUT_STATIC_DIR        a directory to serve as the page (the built demo: demo/dist); default none
  *   SPROUT_PROVIDER          scripted | claude-cli | anthropic. Default: anthropic when
  *                            ANTHROPIC_API_KEY is set, else scripted.
  *   SPROUT_MODEL             default claude-opus-5-5 (claude-cli, anthropic)
@@ -47,13 +48,14 @@ async function main(): Promise<void> {
     maxTurnsPerHour: int("SPROUT_MAX_TURNS_PER_HOUR", 30),
     maxPromptChars: int("SPROUT_MAX_PROMPT_CHARS", 4000),
     turnDeadlineMs: int("SPROUT_TURN_DEADLINE_MS", 120_000),
+    ...(env.SPROUT_STATIC_DIR ? { staticDir: resolve(env.SPROUT_STATIC_DIR) } : {}),
     log: (line) => console.log(line),
   });
   const { url } = await server.listen(int("SPROUT_PORT", 8787));
   console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})`);
   // Printed once, here only. The page takes it from the URL fragment.
   console.log(`demo access token: ${server.accessToken}`);
-  console.log(`open the page as  http://localhost:5173/#token=${server.accessToken}`);
+  console.log(`open the page as  ${env.SPROUT_STATIC_DIR ? url : "http://localhost:5173"}/#token=${server.accessToken}`);
   const stop = () => void server!.close().then(() => process.exit(0));
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

@@ -2,19 +2,18 @@
  * The page's connection to demo-server: the access token, JSON requests, and ONE event
  * stream per page for the scope (snapshots of its surfaces, the agent's turns).
  *
- * The token comes from the URL fragment (#token=...) the server printed, is kept in this
- * module's memory only and is taken out of the address bar. It is sent as a header; it
+ * The token comes from the URL fragment (#token=...) the server printed, stays there (so a reload
+ * still has it) and is nowhere else: not in storage, not in a cookie. It is sent as a header; it
  * is not a model credential and the page never sees one.
  */
 import { readSse } from "../../demo-server/src/sse";
 import type { ErrorBody, ServerEvent, StatePush } from "../../demo-server/src/wire";
 import { surfaceKey } from "../../demo-server/src/wire";
 
-function takeToken(): string | null {
+function readToken(): string | null {
   if (typeof window === "undefined") return null;
-  const token = /(?:^#|&)token=([0-9a-f]{16,128})/.exec(window.location.hash)?.[1] ?? null;
-  if (token) window.history.replaceState(null, "", window.location.pathname + window.location.search);
-  return token;
+  // Left in the fragment: a reload finds it again. A fragment is not sent to any server.
+  return /(?:^#|&)token=([0-9a-f]{16,128})/.exec(window.location.hash)?.[1] ?? null;
 }
 
 /** A failure the page can show: the server's own message, or that it was not reached. */
@@ -28,7 +27,7 @@ export type ConnectionStatus = "no-token" | "connecting" | "live" | "unreachable
 
 export class ServerConnection {
   /** `base`: "" in the page (its own origin, proxied to the server); a URL in a test. */
-  constructor(private readonly base = "", readonly token: string | null = takeToken()) {}
+  constructor(private readonly base = "", readonly token: string | null = readToken()) {}
   private readonly pushListeners = new Map<string, Set<(push: StatePush) => void>>();
   /** The newest snapshot seen per surface, for a pane that subscribes later. */
   private readonly latest = new Map<string, StatePush>();

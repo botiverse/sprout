@@ -1,12 +1,14 @@
 // The whole loop over real HTTP on an ephemeral 127.0.0.1 port, with the scripted
 // provider: two viewers on one scope, writes, an action, the agent's read / patch /
 // reply, the generate stream, the caps and the access checks.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { TODO_SOURCE, TODO_SOURCE_REVISED } from "../src/cannedSources";
 import { parseFences } from "../src/fence";
 import type { ModelProvider } from "../src/provider";
 import { ScriptedProvider } from "../src/provider";
-import { createDemoServer } from "../src/server";
+import { createDemoServer, staticFile } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import { readSse } from "../src/sse";
 import type { GenerateEvent, ServerEvent } from "../src/wire";
@@ -90,6 +92,38 @@ describe("access", () => {
     expect((await post("/api/action", { viewerId: "a", input: act(id, "r", 1) })).status).toBe(400); // no gesture
     // None of the refused requests changed anything.
     expect((await get("/api/state?scopeId=msg-1&surfaceId=todos&surfaceGeneration=1&stateSchemaVersion=1&viewerId=a")).body.snapshot).toMatchObject({ revision: 1, state: { x: 1 } });
+  });
+});
+
+describe("static files (SPROUT_STATIC_DIR)", () => {
+  it("serves files of the directory only, with their content types, without a token; /api still needs one", async () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "site/assets"), { recursive: true });
+    writeFileSync(join(dir, "site/index.html"), "<!doctype html><title>page</title>");
+    writeFileSync(join(dir, "site/assets/app.js"), "export {}");
+    writeFileSync(join(dir, "site/assets/engine.wasm"), Buffer.from([0, 97, 115, 109]));
+    writeFileSync(join(dir, "secret.txt"), "outside");
+    const { url, server } = await start({ staticDir: join(dir, "site") }, join(dir, "data"));
+    const head = async (path: string, init: RequestInit = {}) => {
+      const response = await fetch(url + path, init);
+      return [response.status, response.headers.get("content-type")];
+    };
+    expect(await head("/")).toEqual([200, "text/html; charset=utf-8"]);
+    expect(await (await fetch(`${url}/index.html`)).text()).toContain("<title>page</title>");
+    expect(await head("/assets/app.js")).toEqual([200, "text/javascript; charset=utf-8"]);
+    expect(await head("/assets/engine.wasm")).toEqual([200, "application/wasm"]);
+    expect(await head("/assets/")).toEqual([404, "application/json; charset=utf-8"]);
+    expect(await head("/missing.js")).toEqual([404, "application/json; charset=utf-8"]);
+    expect((await head("/index.html", { method: "POST" }))[0]).toBe(404);
+    // Nothing outside the directory, however the path is written (fetch would normalise "..", so the raw paths are judged directly).
+    for (const path of ["/../secret.txt", "/assets/../../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/assets/..%5c..%5csecret.txt", "/%00", "//etc/passwd", "/assets/%zz"]) {
+      expect(staticFile(join(dir, "site"), path), path).toBeNull();
+    }
+    expect(staticFile(join(dir, "site"), "/assets/../index.html")).toBe(join(dir, "site/index.html"));
+    expect((await head("/%2e%2e/secret.txt"))[0]).toBe(404);
+    // The API is as before.
+    expect((await fetch(`${url}/api/health`)).status).toBe(401);
+    expect((await fetch(`${url}/api/health`, { headers: { "x-sprout-token": server.accessToken } })).status).toBe(200);
   });
 });
 

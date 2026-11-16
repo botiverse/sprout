@@ -6,8 +6,13 @@
  *   POST /api/state/propose   { viewerId, input: ProposeStateInput }      -> { outcome }
  *   POST /api/action          { viewerId, input: EmitActionInput, gesture } -> { outcome }
  *   GET  /api/events?scopeId&viewerId      SSE: hello, snapshot, turn-start/-text/-tool/-end
+ *   GET  /api/events?scopeId&viewerId&poll=1[&after=<seq>]   the same events by long poll:
+ *                                          JSON { events: [{ seq, ... }], next } | { resync: true, ... }
  *   GET  /api/conversation?scopeId
- *   POST /api/generate        { viewerId, prompt, surface? }   SSE: start, text, tool, done | error
+ *   POST /api/generate        { viewerId, prompt, surface? }   SSE: start, text, tool, done | error | cancelled
+ *   POST /api/generate        { ..., poll: true }              JSON { streamId }, then
+ *   GET  /api/generate/<streamId>?after=<n>                    JSON { events, next, ended } (long poll)
+ *   POST /api/generate/<streamId>/cancel                       JSON { cancelled } (streamed or polled)
  *   POST /api/agent-tool      (the claude-cli provider's MCP server; its own per-turn secret)
  *
  * Every /api/* request but the last needs the demo access token in `x-sprout-token`
@@ -24,9 +29,10 @@ import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { CapError, DemoApp, DurabilityError } from "./app";
 import type { AppOptions } from "./app";
+import { EventLog } from "./pollLog";
 import { sseEvent } from "./sse";
 import { RequestError, isRecord, parseAction, parseGenerate, parseGesture, parseIdentity, parsePropose, parseViewer } from "./validate";
-import type { ErrorBody, GenerateEvent } from "./wire";
+import type { ErrorBody, EventsPollResponse, GenerateEvent, GeneratePollResponse, GeneratePollStart } from "./wire";
 import { MAX_ID_CHARS } from "./wire";
 
 export interface ServerOptions extends AppOptions {
@@ -42,6 +48,28 @@ export interface ServerOptions extends AppOptions {
    *  beside loopback, for showing the demo to someone outside this machine. The server
    *  still listens on 127.0.0.1 only and every /api request still needs the token. */
   publicHost?: string;
+  /** How long a long poll with nothing to say is held before it answers empty. Default 20 s. */
+  pollHoldMs?: number;
+  /** A polled generate stream that nobody polls for this long is cancelled (the turn is
+   *  aborted, a model child process is killed). Default 60 s. */
+  pollAbandonMs?: number;
+  /** How long an ended polled stream can still be read. Default 60 s. */
+  pollKeepMs?: number;
+}
+
+/** One generate turn as the HTTP face knows it, from its `start` event on. */
+interface Turn {
+  streamId: string | null;
+  abort: AbortController;
+  /** Why it was aborted from here, if it was. */
+  reason: "stop" | "abandoned" | null;
+  /** Its one terminal event (done, error, cancelled) was sent. */
+  ended: boolean;
+  /** Polled turns only: the events, numbered 1.. in order; never trimmed while it is kept. */
+  log?: EventLog<GenerateEvent>;
+  /** Poll requests being answered or held. */
+  polls: number;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -134,8 +162,65 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   const app = new DemoApp(options);
   const accessToken = options.accessToken ?? randomBytes(32).toString("hex");
   const maxPrompt = options.maxPromptChars ?? 4000;
+  const holdMs = options.pollHoldMs ?? 20_000;
+  const abandonMs = options.pollAbandonMs ?? 60_000;
+  const keepMs = options.pollKeepMs ?? 60_000;
   const open = new Set<ServerResponse>();
+  /** streamId -> the turn: running ones (to cancel), and polled ones until they are dropped. */
+  const turns = new Map<string, Turn>();
   let address = "";
+
+  /** Holds a long poll until the log gets an event, the hold time passes or the reader leaves. */
+  const hold = (response: ServerResponse, log: EventLog<unknown>) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        stopWaiting();
+        response.off("close", done);
+        open.delete(response);
+        resolve();
+      };
+      const timer = setTimeout(done, holdMs);
+      const stopWaiting = log.onAppend(done);
+      response.on("close", done);
+      open.add(response);
+    });
+  const cursor = (query: URLSearchParams): number | null => {
+    const text = query.get("after");
+    if (text === null) return null;
+    const after = Number(text);
+    if (text === "" || !Number.isSafeInteger(after) || after < 0) throw new RequestError(400, "INVALID_REQUEST", "after must be a sequence number");
+    return after;
+  };
+
+  /** Starts a generate turn. Its events go to `deliver`; the same rules for both transports:
+   *  the caps throw before anything is delivered, and exactly one terminal event ends it. */
+  const startTurn = (body: ReturnType<typeof parseGenerate>, deliver: (event: GenerateEvent, turn: Turn) => void): { turn: Turn; finished: Promise<void> } => {
+    const turn: Turn = { streamId: null, abort: new AbortController(), reason: null, ended: false, polls: 0 };
+    const send = (event: GenerateEvent) => {
+      if (event.type === "start") {
+        turn.streamId = event.streamId;
+        turns.set(event.streamId, turn);
+      }
+      // A turn stopped from here ends as `cancelled`, saying why; the stored turn keeps the engine's own words.
+      const out: GenerateEvent = event.type === "error" && turn.reason ? { type: "cancelled", reason: turn.reason } : event;
+      if (out.type === "done" || out.type === "error" || out.type === "cancelled") turn.ended = true;
+      deliver(out, turn);
+    };
+    const { poll: _poll, ...request } = body;
+    return { turn, finished: app.generate(body.actorId, request, send, turn.abort.signal) };
+  };
+  /** A polled turn nobody reads is stopped; an ended one is kept for a while, then dropped. */
+  const watch = (turn: Turn): void => {
+    clearTimeout(turn.timer);
+    if (turn.polls > 0) return;
+    turn.timer = setTimeout(() => {
+      if (turn.ended) return void turns.delete(turn.streamId!);
+      turn.reason ??= "abandoned";
+      turn.abort.abort();
+    }, turn.ended ? keepMs : abandonMs);
+    turn.timer.unref();
+  };
 
   const queryIdentity = (query: URLSearchParams) =>
     parseIdentity({ scopeId: query.get("scopeId"), surfaceId: query.get("surfaceId"), surfaceGeneration: Number(query.get("surfaceGeneration")), stateSchemaVersion: Number(query.get("stateSchemaVersion")) });
@@ -205,6 +290,18 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (path === "/api/events" && method === "GET") {
       parseViewer(url.searchParams.get("viewerId"));
       const scopeId = queryScope(url.searchParams);
+      if (url.searchParams.get("poll") === "1") {
+        const after = cursor(url.searchParams);
+        if (after === null) return json(response, 200, app.pollConnect(scopeId));
+        const log = app.pollLog(scopeId);
+        let read = log.read(after);
+        if (!read.resync && read.events.length === 0) {
+          await hold(response, log);
+          if (response.destroyed) return;
+          read = log.read(after);
+        }
+        return json(response, 200, (read.resync ? { resync: true, events: [], next: read.next } : { events: read.events.map(({ seq, event }) => ({ ...event, seq })), next: read.next }) satisfies EventsPollResponse);
+      }
       startSse(response);
       open.add(response);
       const unsubscribe = app.subscribe(scopeId, (event) => void response.write(sseEvent(event.type, event)));
@@ -221,24 +318,72 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (path === "/api/generate" && method === "POST") {
       const body = parseGenerate(await readJson(request));
       if (body.prompt.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the prompt is over ${maxPrompt} characters`);
-      const abort = new AbortController();
+      if (body.poll) {
+        let count = 0;
+        const log = new EventLog<GenerateEvent>({ nextSeq: () => ++count, floor: 0, maxEvents: Infinity, maxAgeMs: Infinity, now: Date.now });
+        const { turn, finished } = startTurn(body, (event, of) => {
+          log.append(event);
+          if (of.ended) watch(of);
+        });
+        if (turn.streamId === null) {
+          // A cap: thrown here, 429, as on the streamed path. Else the turn could not even be recorded.
+          await finished;
+          throw new DurabilityError("the turn could not be started");
+        }
+        turn.log = log;
+        void finished.catch(() => undefined);
+        watch(turn);
+        return json(response, 200, { streamId: turn.streamId } satisfies GeneratePollStart);
+      }
       let started = false;
-      const send = (event: GenerateEvent) => {
+      const { turn, finished } = startTurn(body, (event) => {
         if (!started) {
           started = true;
           startSse(response);
           open.add(response);
         }
         if (!response.writableEnded) response.write(sseEvent(event.type, event));
-      };
+      });
       // The reader went away: the turn is cancelled (a child process is killed).
       response.on("close", () => {
         open.delete(response);
-        if (!response.writableFinished) abort.abort();
+        if (!response.writableFinished) turn.abort.abort();
       });
-      await app.generate(body.actorId, body, send, abort.signal);
+      try {
+        await finished;
+      } finally {
+        if (turn.streamId !== null) turns.delete(turn.streamId);
+      }
       if (!response.writableEnded) response.end();
       return;
+    }
+
+    const stream = /^\/api\/generate\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/.exec(path);
+    if (stream && stream[2] === undefined && method === "GET") {
+      const turn = turns.get(stream[1]!);
+      const log = turn?.log;
+      if (!turn || !log) throw new RequestError(404, "NOT_FOUND", "no polled stream has this id (it was never one, or it ended and was dropped)");
+      const after = cursor(url.searchParams) ?? 0;
+      if (after > log.head) throw new RequestError(400, "INVALID_REQUEST", `after is ${after}; the stream has ${log.head} events`);
+      turn.polls++;
+      clearTimeout(turn.timer);
+      try {
+        if (after === log.head && !turn.ended) await hold(response, log);
+      } finally {
+        turn.polls--;
+        watch(turn);
+      }
+      if (response.destroyed) return;
+      const read = log.read(after);
+      return json(response, 200, { events: read.resync ? [] : read.events.map((entry) => entry.event), next: read.next, ended: turn.ended } satisfies GeneratePollResponse);
+    }
+    if (stream && stream[2] !== undefined && method === "POST") {
+      const turn = turns.get(stream[1]!);
+      if (!turn) throw new RequestError(404, "NOT_FOUND", "no running or kept stream has this id");
+      if (turn.ended) return json(response, 200, { cancelled: false });
+      turn.reason ??= "stop";
+      turn.abort.abort();
+      return json(response, 200, { cancelled: true });
     }
 
     throw new RequestError(404, "NOT_FOUND", "no such path");
@@ -262,6 +407,8 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
   const stop = () =>
     new Promise<void>((resolve) => {
+      for (const turn of turns.values()) clearTimeout(turn.timer);
+      turns.clear();
       for (const response of open) response.destroy();
       server.close(() => resolve());
       server.closeAllConnections();

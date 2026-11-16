@@ -58,6 +58,9 @@ export interface GenerateRequest {
   /** The surface the answer is for, and the source it has now (context for the model;
    *  the scripted provider replays it when the prompt names none of its canned sources). */
   surface?: { identity: SurfaceIdentity; currentSource?: string };
+  /** true: the answer is `{ streamId }` at once and the events are read by long poll
+   *  (GET /api/generate/<streamId>?after=<n>) instead of from this response's body. */
+  poll?: boolean;
 }
 
 /** Why an agent turn runs. */
@@ -98,7 +101,44 @@ export type GenerateEvent =
   | { type: "text"; seq: number; offset: number; text: string }
   | { type: "tool"; line: string }
   | { type: "done"; length: number }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  /** The turn was stopped on request (POST /api/generate/<streamId>/cancel) or because
+   *  nobody polled its stream any more. Like `error`, it completes nothing. */
+  | { type: "cancelled"; reason: "stop" | "abandoned" };
+
+/**
+ * The long-poll transport (for a page behind something that holds streamed bodies back).
+ *
+ * GET /api/events?scopeId&viewerId&poll=1[&after=<seq>]. Without `after`: what a fresh
+ * streaming connect delivers first (hello, the scope's current snapshots), at once, each
+ * carrying the log's present sequence number, which is also `next`. With `after`: the
+ * scope's events after that number, at once when there are some, else when the next one
+ * happens or after the hold time (then `events` is empty). `resync: true`: the number is
+ * older than the server's bounded log or not one of its numbers; ask again without `after`.
+ */
+export interface EventsPollResponse {
+  resync?: true;
+  events: (ServerEvent & { seq: number })[];
+  /** The `after` of the next request. */
+  next: number;
+}
+
+/**
+ * POST /api/generate with `poll: true` answers `{ streamId }`; then
+ * GET /api/generate/<streamId>?after=<n> answers the stream's events n+1, n+2, ... in
+ * order (the same events the streamed response carries, `start` first), at once when
+ * there are some, else when the next one happens or after the hold time. `next` is the
+ * count of events so far (the `after` of the next request); `ended`: the stream's one
+ * terminal event (`done`, `error` or `cancelled`) is at or before `next`, nothing follows.
+ */
+export interface GeneratePollStart {
+  streamId: string;
+}
+export interface GeneratePollResponse {
+  events: GenerateEvent[];
+  next: number;
+  ended: boolean;
+}
 
 export interface ErrorBody {
   error: { code: string; message: string };

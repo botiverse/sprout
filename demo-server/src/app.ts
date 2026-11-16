@@ -35,11 +35,12 @@ import { join } from "node:path";
 import { AuthoritativeStateEngine } from "@sprout-ui/state-action";
 import type { EmitActionInput, EmitActionOutcome, HostAuthorizer, JsonObject, JsonValue, OutboxActionRecord, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity } from "@sprout-ui/state-action";
 import { RAFT_UI_CATALOG } from "../../packages/catalog-raft-ui/src/catalog";
+import { EventLog } from "./pollLog";
 import type { AgentTools, ModelProvider, ToolResult, TurnRequest } from "./provider";
 import { systemPrompt } from "./systemPrompt";
 import { DECLARED_ACTIONS } from "./validate";
 import { normalIdentity, surfaceKey } from "./wire";
-import type { GenerateEvent, GenerateRequest, GestureClaim, ServerEvent, Snapshot, TurnCause, TurnEntry } from "./wire";
+import type { EventsPollResponse, GenerateEvent, GenerateRequest, GestureClaim, ServerEvent, Snapshot, TurnCause, TurnEntry } from "./wire";
 
 export const AGENT_ACTOR = "agent:demo";
 const MAX_TOOL_CALLS = 8;
@@ -103,6 +104,9 @@ export interface AppOptions {
   maxRecords?: number;
   /** One turn, ms. Default 120000. */
   turnDeadlineMs?: number;
+  /** The long-poll log of a scope's events: a ring of at most `maxEvents`, none older than
+   *  `maxAgeMs` (a log nobody polled for that long is dropped whole). Default 500 / 5 min. */
+  pollRing?: { maxEvents: number; maxAgeMs: number };
   log?: (line: string) => void;
   /** Tests: return true to make the next durable write fail. */
   failWrite?: () => boolean;
@@ -144,6 +148,14 @@ export class DemoApp {
   private readonly file: string;
   private readonly now: () => number;
   private readonly subscribers = new Map<string, Set<(event: ServerEvent) => void>>();
+  /** scopeId -> the log its long-poll viewers read. A scope's viewers all get the same
+   *  events (as its streaming subscribers do), so the log is the scope's, not a viewer's;
+   *  what a single connect is owed (hello, the current snapshots) is made per request. */
+  private readonly scopeLogs = new Map<string, { log: EventLog<ServerEvent>; polledAt: number }>();
+  /** One counter for every scope log. It starts at the process's start time in
+   *  microseconds, so a number given out by an earlier process is below every log's floor
+   *  here and is answered `resync`, never mistaken for a position in this process's log. */
+  private eventSeq: number;
   private readonly actionTimes = new Map<string, number[]>();
   private turnTimes: number[] = [];
   private chain: Promise<void> = Promise.resolve();
@@ -156,6 +168,7 @@ export class DemoApp {
 
   constructor(private readonly options: AppOptions) {
     this.now = options.now ?? Date.now;
+    this.eventSeq = Date.now() * 1000;
     this.file = join(options.dataDir, FILE);
     this.system = systemPrompt(RAFT_UI_CATALOG);
     mkdirSync(options.dataDir, { recursive: true });
@@ -191,6 +204,7 @@ export class DemoApp {
     for (const controller of this.running) controller.abort();
     this.subscribers.clear();
     this.bridges.clear();
+    for (const { log } of this.scopeLogs.values()) log.wake();
   }
 
   /** Waits for the turns that are queued or running (tests, shutdown). */
@@ -274,6 +288,7 @@ export class DemoApp {
 
   private publish(scopeId: string, event: ServerEvent): void {
     if (this.dead) return;
+    this.scopeLogs.get(scopeId)?.log.append(event);
     for (const send of [...(this.subscribers.get(scopeId) ?? [])]) send(event);
   }
 
@@ -311,18 +326,47 @@ export class DemoApp {
     return outcome;
   }
 
+  /** What a connect is owed first: hello, then the current snapshot of each surface of the scope. */
+  private greeting(scopeId: string): ServerEvent[] {
+    const events: ServerEvent[] = [{ type: "hello", scopeId, provider: this.provider.name }];
+    for (const identity of this.host.surfaces) {
+      if (identity.scopeId !== scopeId) continue;
+      const snapshot = this.read(AGENT_ACTOR, identity);
+      if (snapshot && snapshot.revision > 0) events.push({ type: "snapshot", ...snapshot, origin: null });
+    }
+    return events;
+  }
+
   /** Viewers of a scope. The current snapshot of each of its surfaces is sent first. */
   subscribe(scopeId: string, send: (event: ServerEvent) => void): () => void {
     let set = this.subscribers.get(scopeId);
     if (!set) this.subscribers.set(scopeId, (set = new Set()));
     set.add(send);
-    send({ type: "hello", scopeId, provider: this.provider.name });
-    for (const identity of this.host.surfaces) {
-      if (identity.scopeId !== scopeId) continue;
-      const snapshot = this.read(AGENT_ACTOR, identity);
-      if (snapshot && snapshot.revision > 0) send({ type: "snapshot", ...snapshot, origin: null });
-    }
+    for (const event of this.greeting(scopeId)) send(event);
     return () => void set.delete(send);
+  }
+
+  /** The scope's long-poll log, made when first asked for. A log is filled only while it
+   *  exists; one that nobody polled for the ring's age is dropped, and a log made anew
+   *  starts above every number given out before, so an old cursor is answered `resync`. */
+  pollLog(scopeId: string): EventLog<ServerEvent> {
+    const ring = this.options.pollRing ?? { maxEvents: 500, maxAgeMs: 300_000 };
+    const now = this.now();
+    let held = this.scopeLogs.get(scopeId);
+    if (!held) {
+      for (const [id, other] of this.scopeLogs) if (other.log.waiting === 0 && now - other.polledAt > ring.maxAgeMs) this.scopeLogs.delete(id);
+      held = { log: new EventLog<ServerEvent>({ nextSeq: () => ++this.eventSeq, floor: ++this.eventSeq, ...ring, now: this.now }), polledAt: now };
+      this.scopeLogs.set(scopeId, held);
+    }
+    held.polledAt = now;
+    return held.log;
+  }
+
+  /** A long-poll viewer's first request: the greeting, as of the log's present number.
+   *  Reading the state and the number is one synchronous step, so no event falls between. */
+  pollConnect(scopeId: string): EventsPollResponse {
+    const next = this.pollLog(scopeId).head;
+    return { events: this.greeting(scopeId).map((event) => ({ ...event, seq: next })), next };
   }
 
   conversation(scopeId: string): TurnEntry[] {

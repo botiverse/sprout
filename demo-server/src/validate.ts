@@ -102,9 +102,10 @@ export const MAX_SOURCE_CHARS = 262144;
 
 export function parseGenerate(value: unknown): GenerateRequest & { actorId: string } {
   if (!isRecord(value)) return bad("the body must be an object");
-  onlyKeys(value, ["viewerId", "prompt", "surface"], "the body");
+  onlyKeys(value, ["viewerId", "prompt", "surface", "poll"], "the body");
+  if (value.poll !== undefined && typeof value.poll !== "boolean") return bad("poll must be true or false");
   if (typeof value.prompt !== "string" || value.prompt.length > MAX_PROMPT_CHARS) return bad(`prompt must be a string of at most ${MAX_PROMPT_CHARS} characters`);
-  const out: GenerateRequest & { actorId: string } = { viewerId: String(value.viewerId), actorId: parseViewer(value.viewerId), prompt: value.prompt };
+  const out: GenerateRequest & { actorId: string } = { viewerId: String(value.viewerId), actorId: parseViewer(value.viewerId), prompt: value.prompt, ...(value.poll === true ? { poll: true } : {}) };
   if (value.surface !== undefined) {
     if (!isRecord(value.surface)) return bad("surface must be an object");
     onlyKeys(value.surface, ["identity", "currentSource"], "surface");

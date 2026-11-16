@@ -143,7 +143,7 @@ function Row(props: MessageRowProps) {
     );
   }
   const open = message.status === "running" || message.status === "queued";
-  const word = STATUS_WORD[message.status];
+  const word = message.status === "running" && message.delivery === "oneshot" ? "Working…" : STATUS_WORD[message.status];
   return (
     <MessageItem data-testid="message" data-kind="agent" data-message-id={message.id} data-status={message.status} data-delivery={message.delivery} data-cause={message.cause.kind}>
       <MessageItemAvatarSlot>

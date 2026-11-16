@@ -86,7 +86,7 @@ const storage = (): Storage | null => {
 };
 
 function statusLine(server: ServerInfo | null): { presence: "online" | "busy" | "error" | "offline"; text: string } {
-  if (!server || !server.hasToken) return { presence: "offline", text: "not connected · no access token" };
+  if (!server || !server.hasToken) return { presence: "offline", text: "no access token" };
   if (server.link === "live") return { presence: "online", text: `connected · ${server.provider === "scripted" ? "scripted" : (server.model ?? server.provider ?? "…")}` };
   if (server.link === "connecting") return { presence: "busy", text: "connecting…" };
   return { presence: "error", text: "server not reachable" };
@@ -109,7 +109,7 @@ export function ChatApp({ devHref }: { devHref: string }) {
   return (
     <ThemeProvider defaultMode="system">
       <TooltipProvider delay={400}>
-        <ToastProvider viewportClassName="[--toast-viewport-bottom:7rem]">
+        <ToastProvider viewportClassName="[--toast-viewport-bottom:9.5rem]">
           <AppShellRoot className="chat-shell" data-testid="chat-shell">
             <AppShellSidebarSlot className="chat-sidebar-slot">
               <SidebarRoot render={<nav aria-label="Workspace" />} className="chat-sidebar">
@@ -140,7 +140,7 @@ export function ChatApp({ devHref }: { devHref: string }) {
             <AppShellMainSlot className="chat-main">
               <PanelHeader className="chat-header">
                 <PanelHeaderIcon><HashIcon /></PanelHeaderIcon>
-                <PanelHeaderContent>
+                <PanelHeaderContent className="chat-header-content">
                   <PanelHeading><PanelTitle>{CHANNEL_NAME}</PanelTitle></PanelHeading>
                   <PanelMeta><span className="truncate">You and Sprout agent · interfaces are generated, saved and shared</span></PanelMeta>
                 </PanelHeaderContent>

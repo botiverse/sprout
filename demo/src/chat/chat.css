@@ -14,6 +14,7 @@
 
 .chat-main { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; height: 100%; background: var(--layer-canvas); }
 .chat-header { flex: none; }
+.chat-header-content { min-width: 0; flex: 1 1 0; overflow: hidden; }
 .chat-header-tools { display: flex; align-items: center; gap: 16px; margin-left: auto; flex: none; padding-left: 12px; }
 .chat-header-status { display: none; }
 .chat-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; line-height: 18px; color: var(--foreground-muted); cursor: pointer; user-select: none; white-space: nowrap; }

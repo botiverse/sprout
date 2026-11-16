@@ -38,6 +38,11 @@ export const DIAGNOSTIC_CODES = [
   "SOURCE_STALE",
   "SOURCE_DIGEST_MISMATCH",
   "SOURCE_DIGEST_UNCHECKED",
+  /** The source revision ended WITHOUT its completion (its stream was cancelled or
+   *  failed): what is drawn is an unfinished preview, read-only, never the finished
+   *  interface. Also: text or a completion that arrives for such a revision afterwards
+   *  (it changes nothing; another source needs a new revision). */
+  "SOURCE_ABANDONED",
   // surface identity (host)
   "MISSING_SURFACE_ID",
   "DUPLICATE_SURFACE_ID",

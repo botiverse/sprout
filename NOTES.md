@@ -320,6 +320,59 @@ answered, label present, not removable, wording hook, initial state); `input` on
 now passes the ephemeral adapter. Suites: session 291, renderer 49, raft-ui 23,
 demo-server 76; typecheck 12 projects.
 
+## 5. Item 15(2), library: the stream handle has cancelled / error; nothing late finishes anything
+
+**RESOLVED** in the session, the renderer's handle and the demo page (not run in a browser).
+
+- **Session**: `abandonSource({ revision, state: "cancelled" | "error", message? })`.
+  Terminal for the unfinished revision: `status` is `cancelled` / `error` (two new
+  `SurfaceStatus` values), the last preview stays as a picture with `inert` and the new
+  `inertReason` `source-cancelled` / `source-error`, no timer runs, a receipt draws
+  nothing, nothing leaves. New diagnostic code **`SOURCE_ABANDONED`** (protocol list,
+  tree schema enum, README): once at the abandon (with the reason), and for every
+  `appendSource` / `finishSource` / `setSource` of that revision afterwards, which
+  change nothing: a late completion can never finish it. A finished revision cannot be
+  abandoned and an abandon that names another revision is `SOURCE_STALE`: a late cancel
+  of an old stream does not end a new one. A new revision starts normally.
+- **Handle** (`createSourceStream`): `cancel(message?)`, `fail(message)`, `state`
+  (`open` / `finished` / `cancelled` / `error`), `message`, events `cancelled` / `error`.
+  After the end the handle takes no text and `finishSource` finishes nothing. **`start()`**
+  = `reset()` + a writer BOUND to the new revision (`SourceRun`): once the handle moved
+  on or the revision ended, the old writer's `appendSource` / `finishSource` / `cancel`
+  / `fail` do nothing and return false. That is the "late event of an old run" rule,
+  in the library instead of in each host.
+- **`SproutSurface`**: feeds `cancelled` / `error` to `abandonSource` (call kind
+  `abandon`); a surface that mounts after the end shows the ended preview;
+  `data-sprout-status="cancelled" | "error"`, `data-sprout-inert`, no preview note, no
+  `data-sprout-streaming`; the status line says "Generation was stopped. What is shown is
+  an unfinished preview, not the finished block ..." (or "... failed ...", or "... before
+  anything could be shown") plus the reason (`SOURCE_ABANDONED` is a shown problem).
+- **EOF is not a completion**: nothing in the library finishes a source but
+  `finishSource`; the test pushes the complete text and ends the transport, and the
+  block stays `preview` until the adapter calls `fail`.
+- **Demo, duplicated logic removed**: `useSourceInput` writes through `stream.start()`
+  (its own `mine()` revision check is gone), Stop = `run.cancel()` on the transport and
+  `writer.cancel()`, a transport error = `writer.fail(message)`, the server's `cancelled`
+  event = `ModelStreamEvents.onCancelled` -> `writer.cancel(reason)` (new, optional;
+  without it `onError` as before). The page's own "Cancelled ..." / "The stream failed
+  ..." banners and phases are gone: the block says it. **For the browser job:**
+  `data-testid="phase-note"` now only has `data-phase="idle" | "streaming"`; the
+  cancelled / failed state is `data-sprout-status` on the block.
+
+One hand-derived vector was wrong when written: a prefix of which nothing can be drawn
+has status `preview` (the source is arriving), not `empty`; the vector was corrected to
+the type's documented meaning before it was kept.
+
+Not done (15(2) leftovers, unchanged): reconnect / resume in the LIBRARY (the demo's
+connection resumes a broken streamed response by polls, item 2b); a bounded source store
+for late mounts beyond the handle's one revision; digest verification stays "unchecked
+unless the host gives `host.digest`".
+
+Tests: session `sessionAbandon` 3; `session-semantic.json` +2 scenarios (new steps
+`abandon`, `append`; 25 scenarios); renderer `surface` +4 (cancel; EOF is not a finish,
+fail; a late completion of an old run; late mount and cancelled-before-anything).
+Suites: session 296, renderer 53, protocol 16, demo-server 76, raft-ui 23; typecheck 12.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

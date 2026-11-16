@@ -200,6 +200,110 @@ describe("a stream handle", () => {
   });
 });
 
+describe("a stream handle that ends without a completion (ruling 15(2))", () => {
+  const CUT = HELLO.indexOf("<Button");
+  const streaming = (id = "s") => {
+    const stream = createSourceStream();
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId={id} catalog={TEST_CATALOG} components={TEST_COMPONENTS} stream={stream} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
+    return { stream, seen, m, box: () => frame(m.container) };
+  };
+
+  it("cancel: the block is cancelled, not still generating: read-only, labelled as an unfinished preview; a late chunk or completion does not finish it", () => {
+    const { stream, seen, m, box } = streaming();
+    const run = stream.start();
+    run.appendSource(HELLO.slice(0, CUT));
+    expect(box().getAttribute("data-sprout-status")).toBe("preview");
+    expect(m.container.querySelector("[data-sprout-preview-note]")).not.toBe(null);
+    expect(text(m.container)).toBe("count 0");
+
+    expect(run.cancel("stopped by the reader")).toBe(true);
+    expect(stream.state).toBe("cancelled");
+    expect(box().getAttribute("data-sprout-status")).toBe("cancelled");
+    expect(box().getAttribute("data-sprout-inert")).toBe("source-cancelled");
+    expect(tree(m.container).hasAttribute("inert")).toBe(true);
+    // Not "still being generated" any more, and not the finished block.
+    expect(m.container.querySelector("[data-sprout-preview-note]")).toBe(null);
+    expect(tree(m.container).hasAttribute("data-sprout-streaming")).toBe(false);
+    const said = box().querySelector("[data-sprout-problems]")!.textContent!;
+    expect(said).toContain("Generation was stopped. What is shown is an unfinished preview, not the finished block");
+    expect(said).toContain("stopped by the reader");
+    expect(text(m.container)).toBe("count 0");
+    expect(seen.kinds().at(-1)).toBe("abandon");
+
+    // The run's own writer is dead: late data of the old transport is dropped there.
+    expect([run.live, run.appendSource(HELLO.slice(CUT)), run.finishSource(), run.fail("late")]).toEqual([false, false, false, false]);
+    expect(stream.text).toBe(HELLO.slice(0, CUT));
+    // Even pushed straight into the handle, a late completion finishes nothing.
+    seen.diagnostics.length = 0;
+    stream.appendSource(HELLO.slice(CUT), CUT);
+    stream.finishSource({ length: HELLO.length });
+    expect(seen.codes()).toEqual(["SOURCE_ABANDONED", "SOURCE_ABANDONED"]);
+    expect([stream.state, stream.finished, box().getAttribute("data-sprout-status")]).toEqual(["cancelled", false, "cancelled"]);
+    expect(text(m.container)).toBe("count 0");
+    m.unmount();
+  });
+
+  it("the end of a response is not a completion: the block stays a preview until the adapter says finish or fail; fail is error with its reason", () => {
+    const { stream, m, box } = streaming();
+    const run = stream.start();
+    run.appendSource(HELLO);
+    // Everything arrived, the transport just ended: nothing finishes by itself.
+    expect([box().getAttribute("data-sprout-status"), stream.finished]).toEqual(["preview", false]);
+    run.fail("the stream ended before it was complete");
+    expect([stream.state, stream.message]).toEqual(["error", "the stream ended before it was complete"]);
+    expect(box().getAttribute("data-sprout-status")).toBe("error");
+    expect(box().getAttribute("data-sprout-inert")).toBe("source-error");
+    const said = box().querySelector("[data-sprout-problems]")!.textContent!;
+    expect(said).toContain("Generation failed before it was complete");
+    expect(said).toContain("the stream ended before it was complete");
+    // The complete-looking preview is NOT the finished interface: it does not respond.
+    button(m.container, "add").click();
+    expect(text(m.container)).toBe("count 0add");
+    m.unmount();
+  });
+
+  it("a late completion of an old run cannot finish a new one: writers are bound to their revision", () => {
+    const { stream, m, box } = streaming();
+    const old = stream.start();
+    old.appendSource(HELLO.slice(0, CUT));
+    const next = stream.start();
+    expect([old.live, next.live, next.revision]).toEqual([false, true, old.revision + 1]);
+    next.appendSource(HELLO.slice(0, 30));
+    // The old transport delivers its rest, its done, then its cancel: all dropped.
+    expect([old.appendSource(HELLO.slice(CUT)), old.finishSource({ length: HELLO.length }), old.cancel()]).toEqual([false, false, false]);
+    expect([stream.state, stream.text, box().getAttribute("data-sprout-status")]).toEqual(["open", HELLO.slice(0, 30), "preview"]);
+    next.appendSource(HELLO.slice(30));
+    expect(next.finishSource({ length: HELLO.length })).toBe(true);
+    expect(box().getAttribute("data-sprout-status")).toBe("ready");
+    button(m.container, "add").click();
+    expect(text(m.container)).toBe("count 1add");
+    // A finished revision cannot be cancelled afterwards.
+    expect(next.cancel()).toBe(false);
+    stream.cancel();
+    expect([stream.state, box().getAttribute("data-sprout-status")]).toEqual(["finished", "ready"]);
+    m.unmount();
+  });
+
+  it("a surface that mounts after the cancel shows the cancelled preview; cancelled before anything arrived says so", () => {
+    const stream = createSourceStream();
+    const run = stream.start();
+    run.appendSource(HELLO.slice(0, CUT));
+    run.cancel();
+    const late = mount(<SproutSurface engine={prepared} surfaceId="late" catalog={TEST_CATALOG} components={TEST_COMPONENTS} stream={stream} />);
+    expect(frame(late.container).getAttribute("data-sprout-status")).toBe("cancelled");
+    expect(text(late.container)).toBe("count 0");
+    expect(tree(late.container).hasAttribute("inert")).toBe(true);
+    late.unmount();
+
+    const empty = streaming("e");
+    empty.stream.start().fail("no answer");
+    expect(empty.box().getAttribute("data-sprout-status")).toBe("error");
+    expect(empty.box().querySelector("[data-sprout-problems]")!.textContent).toContain("Generation failed before anything could be shown.");
+    empty.m.unmount();
+  });
+});
+
 describe("events that are not live", () => {
   it("a stale event is dropped: nothing changes, nothing throws, the diagnostic is surfaced", () => {
     const stream = createSourceStream();

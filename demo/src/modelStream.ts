@@ -21,8 +21,9 @@
  *   - the end of the response, a network error or a cancel NEVER finishes the source.
  *     Only the server's `done` event, with a length equal to what was received, and a
  *     block that was closed, does (onDone with the source's length);
- *   - anything else ends as onError: the caller shows the block as cancelled / failed,
- *     and what was drawn stays an unfinished preview;
+ *   - anything else ends as onError (or onCancelled for the server's own cancellation):
+ *     the caller ends the stream handle with fail() / cancel(), and the surface itself
+ *     shows the unfinished preview as cancelled / failed, read-only;
  *   - after cancel() no callback of the run fires any more, so a late event of an old run
  *     cannot touch a new one.
  *   - one stream id, whichever transport: a streamed response that breaks is continued
@@ -44,8 +45,11 @@ export interface ModelStreamEvents {
   onChunk(text: string): void;
   /** The source is complete: `length` UTF-16 code units, when the transport knows it. */
   onDone(check?: { length: number }): void;
-  /** The run ended without a complete source (failed, cancelled by the far end, refused). */
+  /** The run ended without a complete source (failed, refused). */
   onError(error: Error): void;
+  /** The far end cancelled the run (the server's `cancelled` event: stopped there, or
+   *  abandoned). Not a failure and not a completion. Without it, onError is called. */
+  onCancelled?(reason: string): void;
   /** Text of the answer outside the block. */
   onProse?(text: string): void;
 }
@@ -148,6 +152,15 @@ export class ServerModelStream implements ModelStream {
       nextSeq++;
       parser.push(segment.text);
     };
+    /** The server's own cancellation: the run's one end, said as what it is. */
+    const cancelled = (reason: "stop" | "abandoned" | undefined) => {
+      const why = reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled";
+      if (!events.onCancelled) return fail(why);
+      if (!live) return;
+      live = false;
+      controller.abort();
+      events.onCancelled(why);
+    };
     const finish = (length: number) => {
       if (length !== received.length) return fail(`the stream said it is complete at ${length} characters; ${received.length} arrived`);
       parser.end();
@@ -176,7 +189,7 @@ export class ServerModelStream implements ModelStream {
         if (rest) parser.push(rest);
         if (!live) return;
         if (event.state === "completed") finish(event.length ?? -1);
-        else if (event.state === "cancelled") fail(event.reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled");
+        else if (event.state === "cancelled") cancelled(event.reason);
         else if (event.state === "error") fail(event.message ?? "the turn failed");
         return;
       }
@@ -207,7 +220,7 @@ export class ServerModelStream implements ModelStream {
         if (ahead.size > 0) return fail(`the stream said it is complete at ${event.length} characters; ${received.length} arrived`);
         finish(event.length);
       } else if (event.type === "error") fail(event.message);
-      else if (event.type === "cancelled") fail(event.reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled");
+      else if (event.type === "cancelled") cancelled(event.reason);
     };
     this.connection
       .generate({ viewerId: this.viewerId, prompt: request.prompt, ...(request.surface ? { surface: request.surface } : {}) }, controller.signal, onEvent)

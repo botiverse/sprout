@@ -95,7 +95,7 @@ export interface SproutHostAdapters {
   resolveResource?(url: string, kind: ResourceKind, info: { surfaceId: string }): string | null | undefined;
 }
 
-export type SproutCallKind = "source" | "append" | "finish" | "dispatch" | "tick" | "state" | "result" | "deferred";
+export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "dispatch" | "tick" | "state" | "result" | "deferred";
 
 export interface SproutTiming {
   kind: SproutCallKind;
@@ -180,6 +180,8 @@ const INERT_TEXT: Record<InertReason, string> = {
   "final-invalid": "This block could not be finished. What is shown is its last preview and does not respond.",
   "frame-rejected": "This block's last update could not be shown. What is shown is the picture before it and does not respond until the block updates again.",
   "source-replaced": "A new version of this block is being generated. What is shown is the previous one and does not respond.",
+  "source-cancelled": "Generation was stopped. What is shown is an unfinished preview, not the finished block, and does not respond.",
+  "source-error": "Generation failed before it was complete. What is shown is an unfinished preview, not the finished block, and does not respond.",
   disposed: "This block is closed.",
 };
 /** Ruling 2 / 3: a preview says that it is one. */
@@ -189,7 +191,7 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
-const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "TIMERS_PAUSED", "INVALID_EVENT"]);
+const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT"]);
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
@@ -221,7 +223,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
   if (custom !== undefined && custom !== null) return custom;
   return (
     <div data-sprout-problems="" role="status" style={PROBLEM_STYLE}>
-      {view.inertReason !== null ? <div data-sprout-inert-reason={view.inertReason}>{view.hasTree ? INERT_TEXT[view.inertReason] : "This block could not be shown."}</div> : null}
+      {view.inertReason !== null ? <div data-sprout-inert-reason={view.inertReason}>{view.hasTree ? INERT_TEXT[view.inertReason] : view.inertReason === "source-cancelled" ? "Generation was stopped before anything could be shown." : view.inertReason === "source-error" ? "Generation failed before anything could be shown." : "This block could not be shown."}</div> : null}
       {problems.map((problem, index) => (
         // oxlint-disable-next-line react/no-array-index-key -- A list of messages that is replaced as a whole.
         <div key={index} data-code={problem.code}>
@@ -270,7 +272,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     // The error state follows the last call that said something about the block: a
     // source call always (it clears what a previous source left), another call when it
     // found a problem or drew a frame.
-    const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "deferred";
+    const isSource = kind === "source" || kind === "append" || kind === "finish" || kind === "abandon" || kind === "deferred";
     const problems = isSource || found.length > 0 || result.changed ? found : before.problems;
     const next: View = { frame: result.frame ?? before.frame, status: result.status, inert: result.inert, inertReason: result.inertReason ?? null, problems: problems.length === 0 && before.problems.length === 0 ? before.problems : problems };
     let commitMs = 0;
@@ -412,20 +414,39 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       return;
     }
     let revision = ++revisionRef.current;
-    // What the handle already holds: at once, in this commit.
-    if (stream.text !== "" || stream.finished) {
+    // The session knows this revision (something of it was given to it).
+    let begun = false;
+    /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
+    const abandon = (state: "cancelled" | "error", message: string | undefined) => {
+      // A revision of which nothing arrived yet is made known first, so that it can end.
+      if (!begun) call("source", surface, (s) => s.setSource({ revision, source: stream.text, finished: false }));
+      begun = true;
+      call("abandon", surface, (s) => s.abandonSource({ revision, state, ...(message === undefined ? {} : { message }) }));
+    };
+    // What the handle already holds: at once, in this commit. Also its end: a surface
+    // that mounts after a cancel shows the cancelled preview, not a running one.
+    if (stream.text !== "" || stream.state !== "open") {
       inLifecycle.current++;
       try {
         const text = stream.text;
-        if (text !== "") call("source", surface, (s) => s.setSource({ revision, source: text, finished: false }));
-        if (stream.finished) call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
+        if (text !== "") {
+          call("source", surface, (s) => s.setSource({ revision, source: text, finished: false }));
+          begun = true;
+        }
+        if (stream.state === "finished") call("finish", surface, (s) => (text === "" ? s.setSource({ revision, source: text, finished: true }) : s.finishSource({ revision, ...stream.finishCheck })));
+        else if (stream.state !== "open") abandon(stream.state, stream.message);
       } finally {
         inLifecycle.current--;
       }
     }
     return stream.subscribe((event) => {
-      if (event.type === "reset") revision = ++revisionRef.current;
-      else if (event.type === "append") call("append", surface, (s) => s.appendSource({ revision, offset: event.offset, text: event.text }));
+      if (event.type === "reset") {
+        revision = ++revisionRef.current;
+        begun = false;
+      } else if (event.type === "append") {
+        begun = true;
+        call("append", surface, (s) => s.appendSource({ revision, offset: event.offset, text: event.text }));
+      } else if (event.type === "cancelled" || event.type === "error") abandon(event.type, event.message);
       else {
         const check: { digest?: string; length?: number } = {};
         if (event.digest !== undefined) check.digest = event.digest;

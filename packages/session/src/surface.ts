@@ -165,6 +165,8 @@ export class SurfaceImpl implements Surface {
   private executed: { code: string } | "mixed" | null = null;
   /** finishSource failed: the picture on screen stays, nothing of it is live (see `finish`). */
   private finalInvalid = false;
+  /** The current revision's stream ended without a completion (abandonSource). */
+  private abandoned: "cancelled" | "error" | null = null;
   /** Why the handlers of the tree on screen are not the guest's (`tableIsCurrent` false). */
   private staleWhy: "frame-rejected" | "source-replaced" = "frame-rejected";
   /** A person's event or a tick reached this guest instance: it is not at its initial baseline any more. */
@@ -643,6 +645,7 @@ export class SurfaceImpl implements Surface {
     this.effectsOpen = false;
     this.initSent = false;
     this.finalInvalid = false;
+    this.abandoned = null;
     this.statusValue = this.frame ? "preview" : "empty";
   }
 
@@ -671,6 +674,8 @@ export class SurfaceImpl implements Surface {
       this.report("SOURCE_STALE", "source", `revision ${revision} is older than ${this.revision}`);
     } else if (this.tooLarge(source.length)) {
       // nothing taken
+    } else if (this.abandoned && revision === this.revision) {
+      this.late(revision);
     } else if (this.revision === null || revision > this.revision) {
       this.startRevision(revision, source);
       if (input.finished) this.finish();
@@ -705,6 +710,8 @@ export class SurfaceImpl implements Surface {
         this.startRevision(revision, text);
         this.textArrived();
       }
+    } else if (this.abandoned) {
+      this.late(revision);
     } else if (offset > this.text.length) {
       this.report("SOURCE_GAP", "source", `offset ${offset} is past the ${this.text.length} characters received: ${offset - this.text.length} are missing; nothing was applied`);
     } else {
@@ -728,6 +735,9 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     if (this.revision === null || input.revision !== this.revision) {
       this.report("SOURCE_STALE", "source", `revision ${input.revision} is not the current revision ${this.revision ?? "(none)"}`);
+    } else if (this.abandoned) {
+      // A late completion of a stream that was cancelled or failed finishes nothing.
+      this.late(input.revision);
     } else if (!this.finished) {
       this.finish(input);
     } else {
@@ -741,6 +751,34 @@ export class SurfaceImpl implements Surface {
       } else if (input.digest !== undefined && digest && digest(this.text) !== input.digest) {
         this.report("SOURCE_CONFLICT", "source", `revision ${input.revision} was finished with another digest: another source needs a new revision`);
       }
+    }
+    return this.close(call);
+  }
+
+  /** Something of a revision that was abandoned arrived after that: nothing is applied. */
+  private late(revision: number): void {
+    this.report("SOURCE_ABANDONED", "source", `revision ${revision} was ${this.abandoned === "cancelled" ? "cancelled" : "ended by an error"}: nothing more is taken for it and it is never finished; another source needs a new revision`);
+  }
+
+  abandonSource(input: { revision: number; state: "cancelled" | "error"; message?: string }): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    if (input.state !== "cancelled" && input.state !== "error") {
+      this.report("SOURCE_CONFLICT", "source", "abandonSource needs the state cancelled or error");
+    } else if (this.revision === null || input.revision !== this.revision) {
+      this.report("SOURCE_STALE", "source", `revision ${input.revision} is not the current revision ${this.revision ?? "(none)"}`);
+    } else if (this.finished) {
+      this.report("SOURCE_STALE", "source", `revision ${input.revision} is finished: it cannot be cancelled`);
+    } else if (!this.abandoned) {
+      // Terminal for the revision: the picture (if any) is the last preview, read-only.
+      // Nothing waits to be drawn, nothing ticks, nothing leaves.
+      this.gate?.cancel();
+      this.abandoned = input.state;
+      this.statusValue = input.state;
+      this.tableIsCurrent = false;
+      this.disarm();
+      const why = typeof input.message === "string" && input.message !== "" ? `: ${input.message}` : "";
+      this.report("SOURCE_ABANDONED", "source", input.state === "cancelled" ? `the source was cancelled before it was complete${why}; what is drawn is an unfinished preview, not the finished interface` : `the source's stream failed before it was complete${why}; what is drawn is an unfinished preview, not the finished interface`);
     }
     return this.close(call);
   }
@@ -1027,7 +1065,7 @@ export class SurfaceImpl implements Surface {
       runtimeEpoch: this.runtimeEpoch,
       frame: this.frame?.envelope ?? null,
       tableIsCurrent: this.tableIsCurrent,
-      inert: this.finalInvalid,
+      inert: this.finalInvalid || this.abandoned !== null,
       bindings: this.bindings,
       event: input,
     };
@@ -1068,7 +1106,7 @@ export class SurfaceImpl implements Surface {
 
   private rerenderFromState(): void {
     // A failed finish: the instance on screen is not the product; the state is kept, nothing is drawn.
-    if (this.finalInvalid) return;
+    if (this.finalInvalid || this.abandoned) return;
     const put = this.putShared();
     if (put === null && this.frame) this.notShown();
     const json = this.settle("render", put ?? "");
@@ -1206,7 +1244,7 @@ export class SurfaceImpl implements Surface {
     const scheduler = this.options.host.scheduler;
     if (!scheduler) return;
     this.disarm();
-    if (this.disposed || this.finalInvalid || this.frozen || (!this.sched.r && this.sched.n === null)) return;
+    if (this.disposed || this.finalInvalid || this.abandoned || this.frozen || (!this.sched.r && this.sched.n === null)) return;
     const now = this.options.host.now();
     const wait = this.budget.pausedFor(now);
     const run = () => {
@@ -1237,7 +1275,7 @@ export class SurfaceImpl implements Surface {
     const now = nowMs ?? host.now();
     // A failed finish: the instance on screen gets no tick. (A picture that is inert
     // because a frame was rejected still ticks: a later valid frame is how it recovers.)
-    if (this.finalInvalid) return this.close(call);
+    if (this.finalInvalid || this.abandoned) return this.close(call);
     if (this.frozen) {
       this.report("NOT_VISIBLE", "timer", "the surface is not visible: timers do not run");
       return this.close(call);
@@ -1313,6 +1351,7 @@ export class SurfaceImpl implements Surface {
   inertReason(): InertReason | null {
     if (this.disposed) return "disposed";
     if (this.finalInvalid) return "final-invalid";
+    if (this.abandoned) return this.abandoned === "cancelled" ? "source-cancelled" : "source-error";
     // A picture whose handlers are gone: it stays, and it is not interactive.
     if (this.frame !== null && !this.tableIsCurrent) return this.staleWhy;
     return null;

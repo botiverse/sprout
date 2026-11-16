@@ -57,6 +57,12 @@ export type SurfaceStatus =
    *  compile, or could not be loaded / rendered / validated in its new guest instance.
    *  The last valid tree stays as a picture: the surface is inert (FrameResult.inert). */
   | "final-invalid"
+  /** The unfinished source's stream was stopped (abandonSource, "cancelled"): terminal
+   *  for this revision. The tree, if any, is the last preview: a picture, read-only, NOT
+   *  the finished interface. Only a new source revision ends it. */
+  | "cancelled"
+  /** The same for a stream that failed (abandonSource, "error"). */
+  | "error"
   | "disposed";
 
 /**
@@ -68,9 +74,11 @@ export type SurfaceStatus =
  *    receipts); the next valid frame makes the surface live again. Nothing is retried;
  *  - "source-replaced": a new source revision started; the old picture stays until the
  *    new program's first frame;
+ *  - "source-cancelled" / "source-error": the revision's stream ended without a
+ *    completion (abandonSource). Nothing runs until a new source revision;
  *  - "disposed".
  */
-export type InertReason = "final-invalid" | "frame-rejected" | "source-replaced" | "disposed";
+export type InertReason = "final-invalid" | "frame-rejected" | "source-replaced" | "source-cancelled" | "source-error" | "disposed";
 
 export interface FrameResult {
   /** A new frame came out of this call. false: the tree the host holds stays as it is. */
@@ -296,6 +304,18 @@ export interface Surface {
   setSource(input: { revision: number; source: string; finished?: boolean }): FrameResult;
   appendSource(input: { revision: number; offset: number; text: string }): FrameResult;
   finishSource(input: { revision: number; digest?: string; length?: number }): FrameResult;
+  /**
+   * The unfinished revision will not be completed: its transport was cancelled (a
+   * person's Stop, the server's cancellation) or failed (a network error, a deadline,
+   * the end of the response without the explicit completion). Terminal for the
+   * revision: status "cancelled" / "error", the last preview stays as a read-only
+   * picture (inert), no timer runs, nothing is sent; SOURCE_ABANDONED says so once. Text
+   * or a completion that arrives for this revision afterwards (a late event of the old
+   * stream) is refused with SOURCE_ABANDONED and changes nothing: it can never finish
+   * it. A new source revision starts normally. A finished revision cannot be abandoned
+   * (SOURCE_STALE); a repeated call is a no-op.
+   */
+  abandonSource(input: { revision: number; state: "cancelled" | "error"; message?: string }): FrameResult;
   dispatch(input: DispatchInput): FrameResult;
   tick(nowMs?: number): FrameResult;
   setVisibility(visibility: Partial<Visibility>): FrameResult;

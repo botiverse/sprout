@@ -64,7 +64,9 @@ function useEngine(): { engine: Prepared | null; error: string | null } {
 /** Prose around a block: the gap the block left (several blank lines) is one blank line. */
 const tidy = (prose: string): string => prose.trim().replace(/\n{3,}/g, "\n\n");
 
-type Phase = { kind: "idle" } | { kind: "streaming" } | { kind: "cancelled" } | { kind: "failed"; message: string };
+/** Only what the page's own controls need. That a run was cancelled or failed is the
+ *  stream handle's state now (cancel() / fail()): the surface shows it on the block. */
+type Phase = { kind: "idle" } | { kind: "streaming" };
 
 /** How a source reaches a block: whole (the `source` prop), or through a stream handle. */
 function useSourceInput(initial: string) {
@@ -75,10 +77,11 @@ function useSourceInput(initial: string) {
   const cancel = useRef<(() => void) | null>(null);
   const stop = useCallback(() => {
     if (!cancel.current) return;
+    // Cancelled is not finished: the handle's revision ends as "cancelled" (read-only
+    // on every surface that shows it), and the transport is told to stop.
     cancel.current();
     cancel.current = null;
-    // Cancelled is not finished: what is drawn stays an unfinished preview.
-    setPhase({ kind: "cancelled" });
+    setPhase({ kind: "idle" });
   }, []);
   const sendWhole = useCallback((source: string) => {
     cancel.current?.();
@@ -89,36 +92,42 @@ function useSourceInput(initial: string) {
   }, []);
   const streamIt = useCallback((model: ModelStream, request: ModelStreamRequest) => {
     cancel.current?.();
-    // Another source: a new revision of the same handle; the blocks switch to it.
-    stream.reset();
-    const revision = stream.revision;
+    // Another source: a new revision of the same handle; the blocks switch to it. The
+    // writer is bound to that revision (the library's rule): whatever an older run still
+    // delivers is dropped by its own writer, and nothing but finishSource finishes.
+    const writer = stream.start();
     let offset = 0;
     setWhole(null);
     setProse("");
     setPhase({ kind: "streaming" });
-    // A run speaks only for the revision it started: a late event of an older run is dropped.
-    const mine = () => stream.revision === revision;
+    const ended = () => {
+      if (stream.revision !== writer.revision) return;
+      cancel.current = null;
+      setPhase({ kind: "idle" });
+    };
     const run = model.start(request, {
       onChunk: (text) => {
-        if (!mine()) return;
-        stream.appendSource(text, offset);
-        offset += text.length;
+        if (writer.appendSource(text, offset)) offset += text.length;
       },
-      onProse: (text) => mine() && setProse((p) => p + text),
+      onProse: (text) => writer.live && setProse((p) => p + text),
       onDone: (check) => {
-        if (!mine()) return;
         // The only way a streamed source is finished: the transport's explicit completion.
-        stream.finishSource(check);
-        cancel.current = null;
-        setPhase({ kind: "idle" });
+        writer.finishSource(check);
+        ended();
+      },
+      onCancelled: (reason) => {
+        writer.cancel(reason);
+        ended();
       },
       onError: (error) => {
-        if (!mine()) return;
-        cancel.current = null;
-        setPhase({ kind: "failed", message: error.message });
+        writer.fail(error.message);
+        ended();
       },
     });
-    cancel.current = run.cancel;
+    cancel.current = () => {
+      run.cancel();
+      writer.cancel("stopped here");
+    };
   }, [stream]);
   useEffect(() => () => cancel.current?.(), []);
   return { stream: whole === null ? stream : undefined, source: whole ?? undefined, phase, prose, sendWhole, streamIt, stop };
@@ -126,8 +135,6 @@ function useSourceInput(initial: string) {
 
 function PhaseNote({ phase }: { phase: Phase }) {
   if (phase.kind === "streaming") return <div className="banner">Generating: the block is a preview. It is not finished and does not save or send anything yet.</div>;
-  if (phase.kind === "cancelled") return <div className="banner">Cancelled. What is drawn is an unfinished preview, not the final interface: it will not be finished. Stream or send a source again.</div>;
-  if (phase.kind === "failed") return <div className="banner">The stream failed: {phase.message}. What is drawn is an unfinished preview, not the final interface.</div>;
   return null;
 }
 

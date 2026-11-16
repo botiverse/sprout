@@ -4,26 +4,71 @@
  *
  * The handle keeps the text of the current revision, so a surface that mounts late, or
  * mounts again, starts from everything that has arrived. It knows nothing of the
- * transport: the host's adapter (SSE, a socket, a replay) calls appendSource /
- * finishSource. Offsets are UTF-16 offsets into the text, as the session's.
+ * transport: the host's adapter (SSE, a socket, long polls, a replay) calls its methods.
+ * Offsets are UTF-16 offsets into the text, as the session's.
+ *
+ * A revision has ONE end (ruling 15(2)):
+ *   - `finishSource`: the transport's EXPLICIT completion. Nothing else finishes a
+ *     source: not the end of a response, not a timeout, not a cancel;
+ *   - `cancel`: it was stopped (a person's Stop, the server's cancellation);
+ *   - `fail`: it broke (a network error, a deadline, the response ended without the
+ *     completion).
+ * After `cancel` / `fail` the revision is terminal: the surfaces show its last preview
+ * as a read-only picture with the status "cancelled" / "error" (never "still being
+ * generated", never the finished interface), and text or a completion that arrives
+ * afterwards is not taken. Only `reset()` / `start()` (a new revision) goes on.
+ *
+ * `start()` is how a transport adapter should write: it begins a new revision and
+ * returns a writer BOUND to it. Once the handle has moved on to another revision (a new
+ * run was started) or the revision has ended, every call of the old writer does nothing
+ * and returns false: a late event of an old stream cannot append to, finish, cancel or
+ * fail a new one.
  */
 export type SourceStreamEvent =
   | { type: "append"; offset: number; text: string }
   | { type: "finish"; digest?: string; length?: number }
+  | { type: "cancelled"; message?: string }
+  | { type: "error"; message: string }
   | { type: "reset" };
+
+/** "open": text may still arrive. The other three are terminal for the revision. */
+export type SourceStreamState = "open" | "finished" | "cancelled" | "error";
+
+/** A writer bound to one revision of a handle (SourceStream.start). */
+export interface SourceRun {
+  readonly revision: number;
+  /** The handle is still on this revision and it has not ended. */
+  readonly live: boolean;
+  /** Each returns false (and does nothing) when the run is no longer live. */
+  appendSource(text: string, offset?: number): boolean;
+  finishSource(check?: { digest?: string; length?: number }): boolean;
+  cancel(message?: string): boolean;
+  fail(message: string): boolean;
+}
 
 export interface SourceStream {
   /** More text. Without `offset` it is appended at the end. With one, the session's
    *  rules apply: a duplicate segment is a no-op, a gap or a conflict is refused with a
-   *  diagnostic (and the handle does not take the text either). */
+   *  diagnostic (and the handle does not take the text either). After the revision ended
+   *  the handle takes nothing; the surfaces are still told and say so (SOURCE_ABANDONED). */
   appendSource(text: string, offset?: number): void;
-  /** The source is complete: the surfaces compile it strictly. */
+  /** The source is complete: the surfaces compile it strictly. On a cancelled / failed
+   *  revision it finishes nothing (the surfaces report SOURCE_ABANDONED). */
   finishSource(check?: { digest?: string; length?: number }): void;
+  /** The unfinished revision was stopped and will not be completed. Nothing happens when it has already ended. */
+  cancel(message?: string): void;
+  /** The unfinished revision's transport failed. Nothing happens when it has already ended. */
+  fail(message: string): void;
   /** Another source starts (an edit, a regeneration): a new source revision. */
   reset(): void;
+  /** reset(), and a writer bound to the new revision (see the header). */
+  start(): SourceRun;
   /** Everything received for the current revision. */
   readonly text: string;
   readonly finished: boolean;
+  readonly state: SourceStreamState;
+  /** The message of cancel() / fail(), when the state is "cancelled" / "error". */
+  readonly message: string | undefined;
   /** Grows by one with every reset(). */
   readonly revision: number;
   readonly finishCheck: { digest?: string; length?: number } | undefined;
@@ -32,44 +77,84 @@ export interface SourceStream {
 
 export function createSourceStream(initial: { text?: string; finished?: boolean } = {}): SourceStream {
   let text = initial.text ?? "";
-  let finished = initial.finished ?? false;
+  let state: SourceStreamState = initial.finished ? "finished" : "open";
+  let message: string | undefined;
   let revision = 1;
   let finishCheck: { digest?: string; length?: number } | undefined;
   const listeners = new Set<(event: SourceStreamEvent) => void>();
   const emit = (event: SourceStreamEvent) => {
     for (const listener of [...listeners]) listener(event);
   };
-  return {
+  const end = (next: "cancelled" | "error", why: string | undefined): void => {
+    if (state !== "open") return;
+    state = next;
+    message = why;
+    emit(next === "cancelled" ? (why === undefined ? { type: "cancelled" } : { type: "cancelled", message: why }) : { type: "error", message: why ?? "the stream failed" });
+  };
+  const stream: SourceStream = {
     appendSource(chunk, offset) {
       if (typeof chunk !== "string") return;
       const at = offset ?? text.length;
       // The handle's text only grows by what continues it; the surfaces are told of every
       // segment, so each reports a gap, a conflict or text after the end itself.
-      if (!finished && at <= text.length) {
+      if (state === "open" && at <= text.length) {
         const known = text.slice(at, at + chunk.length);
         if (chunk.slice(0, known.length) === known) text += chunk.slice(known.length);
       }
       emit({ type: "append", offset: at, text: chunk });
     },
     finishSource(check) {
-      if (!finished) {
-        finished = true;
+      if (state === "open") {
+        state = "finished";
         finishCheck = check;
       }
       emit(check ? { type: "finish", ...check } : { type: "finish" });
     },
+    cancel(why) {
+      end("cancelled", why);
+    },
+    fail(why) {
+      end("error", why);
+    },
     reset() {
       text = "";
-      finished = false;
+      state = "open";
+      message = undefined;
       finishCheck = undefined;
       revision++;
       emit({ type: "reset" });
+    },
+    start() {
+      stream.reset();
+      const mine = revision;
+      const live = () => revision === mine && state === "open";
+      const when = (run: () => void): boolean => {
+        if (!live()) return false;
+        run();
+        return true;
+      };
+      return {
+        revision: mine,
+        get live() {
+          return live();
+        },
+        appendSource: (chunk, offset) => when(() => stream.appendSource(chunk, offset)),
+        finishSource: (check) => when(() => stream.finishSource(check)),
+        cancel: (why) => when(() => stream.cancel(why)),
+        fail: (why) => when(() => stream.fail(why)),
+      };
     },
     get text() {
       return text;
     },
     get finished() {
-      return finished;
+      return state === "finished";
+    },
+    get state() {
+      return state;
+    },
+    get message() {
+      return message;
     },
     get revision() {
       return revision;
@@ -82,4 +167,5 @@ export function createSourceStream(initial: { text?: string; finished?: boolean 
       return () => void listeners.delete(listener);
     },
   };
+  return stream;
 }

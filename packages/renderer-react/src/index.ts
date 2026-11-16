@@ -9,7 +9,7 @@ export type { EphemeralState } from "./ephemeralState";
 export { FRAME_WALL, SproutFrame } from "./SproutFrame";
 export type { SproutFrameProps } from "./SproutFrame";
 export { createSourceStream } from "./sourceStream";
-export type { SourceStream, SourceStreamEvent } from "./sourceStream";
+export type { SourceRun, SourceStream, SourceStreamEvent, SourceStreamState } from "./sourceStream";
 export { browserEnvironment, defaultEnvironment } from "./environment";
 export type { SproutEnvironment } from "./environment";
 export { createTickScheduler } from "./scheduler";

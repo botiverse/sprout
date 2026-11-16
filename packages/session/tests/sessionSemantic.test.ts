@@ -39,7 +39,7 @@ interface Expect {
   allIdsDistinct?: number;
 }
 interface Step {
-  do: "setSource" | "feed" | "finish" | "click" | "dispatch" | "tick" | "visibility" | "state" | "result" | "remount";
+  do: "setSource" | "feed" | "finish" | "abandon" | "append" | "click" | "dispatch" | "tick" | "visibility" | "state" | "result" | "remount";
   expect?: Expect;
   [key: string]: unknown;
 }
@@ -89,6 +89,8 @@ function run(scenario: Scenario): void {
       result = surface.appendSource({ revision: step.revision as number, offset: 0, text: text.slice(0, size) });
       for (let offset = size; offset < text.length; offset += size) result = surface.appendSource({ revision: step.revision as number, offset, text: text.slice(offset, offset + size) });
     } else if (step.do === "finish") result = surface.finishSource({ revision: step.revision as number });
+    else if (step.do === "abandon") result = surface.abandonSource({ revision: step.revision as number, state: step.state as "cancelled" | "error", ...(typeof step.message === "string" ? { message: step.message } : {}) });
+    else if (step.do === "append") result = surface.appendSource({ revision: step.revision as number, offset: step.offset as number, text: step.text as string });
     else if (step.do === "click" || step.do === "dispatch") {
       const frame = surface.current()!;
       const target = node(step.label as string);

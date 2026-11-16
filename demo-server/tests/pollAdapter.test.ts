@@ -108,7 +108,7 @@ async function setup(options: Partial<ServerOptions> = {}) {
     host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
     let listener: ((event: { isTrusted: boolean }) => void) | null = null;
     host.attach({ addEventListener: (_: string, handler: typeof listener) => void (listener = handler), removeEventListener: () => undefined } as unknown as HTMLElement);
-    host.onResult(frame(1), "finish");
+    host.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
     let op = 0;
     return {
       connection, statuses, events, receipts, pushed, results,

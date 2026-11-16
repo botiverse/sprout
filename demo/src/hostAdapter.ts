@@ -26,7 +26,7 @@
  * Nothing here re-sends a write after a conflict or a newer snapshot.
  */
 import type { JsonValue as ProtocolJson } from "@genui/protocol";
-import type { SproutCallKind, SproutHostAdapters } from "@genui/renderer-react";
+import type { SproutCallKind, SproutHostAdapters, SproutResultInfo } from "@genui/renderer-react";
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { ClientStateSession, verifyUserActivationToken } from "@sprout-ui/state-action";
 import type { EmitActionInput, EmitActionOutcome, JsonObject, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity, UserActivationToken } from "@sprout-ui/state-action";
@@ -43,8 +43,15 @@ export interface StateLogEntry {
 
 export interface PaneHost {
   adapters: Pick<SproutHostAdapters, "proposeState" | "subscribeState" | "emitAction">;
-  /** Give it every session result of the pane's surface (SproutSurface onResult). */
-  onResult(result: FrameResult, kind: SproutCallKind): void;
+  /**
+   * Give it every session result of the pane's surface, with what the surface says about it
+   * (SproutSurface onResult's third argument). The source revision of everything this
+   * bridge sends is the HOST's, and it is read from there and nowhere else: `info` says
+   * whose numbers the result's are. Only a result in the host's numbers ("authority")
+   * binds the bridge; a preview's or a local surface's does not, and from then until the
+   * next authoritative result no request is built at all.
+   */
+  onResult(result: FrameResult, kind: SproutCallKind, info: SproutResultInfo): void;
   /** The element the surface is drawn in: real input events inside it are the gestures. */
   attach(element: HTMLElement | null): void;
   dispose(): void;
@@ -93,7 +100,9 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   let listener: Reply<StateReceipt> | null = null;
   let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
   /** The frame the coordinator's tokens are bound to, and the newest committed one. */
-  let committed = { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 0 };
+  let committed = { sourceRevision: 0, runtimeEpoch: 1, frameRevision: 0 };
+  /** The surface's program is one the host published, and `committed` is of it (onResult). */
+  let authoritative = false;
   let bound = committed;
   let token: UserActivationToken | null = null;
   let element: HTMLElement | null = null;
@@ -242,6 +251,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   return {
     adapters: {
       proposeState(effect, reply) {
+        // No published source stands behind what the surface shows (a preview, or a surface
+        // that numbers its own sources): there is no revision of the host's to send this
+        // under, so nothing is sent. (Such a surface is not given these adapters by the
+        // renderer in the first place; this is the bridge's own side of the same rule.)
+        if (!authoritative) {
+          log(`${effect.type} ${effect.operationId} not sent: the surface's source has no revision of the host's (a preview)`);
+          if (effect.type === "proposeState") reply({ type: "denied", ...where, operationId: effect.operationId, code: "PREVIEW_NOT_FINISHED" });
+          return;
+        }
         if (effect.type === "initState") {
           // Exactly one create-if-absent per finished source, with its own operation id.
           const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
@@ -290,6 +308,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
           log(`action ${effect.action} not sent: ${why}`);
           reply({ requestId: effect.requestId, ...where, status: `not sent: ${why}` });
         };
+        if (!authoritative) return refuse("PREVIEW_NOT_FINISHED");
         if (coordinator.pendingCount === 0) {
           const prepared = coordinator.prepareAction({ action: effect.action, payload: effect.payload, requestId: effect.requestId, activationToken: used });
           drain();
@@ -305,9 +324,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
         log(`action ${effect.action} waits for this pane's unanswered write`);
       },
     },
-    onResult(result, kind) {
+    onResult(result, kind, info) {
+      // Whose numbers this result's are. Not the host's: nothing of it is taken (its
+      // envelope's revision is the surface's own count and must never be sent as the host's).
+      authoritative = info?.revisionSpace === "authority" && info.sourceRevision !== null;
+      if (!authoritative) return;
       const envelope = result.frame?.envelope;
-      if (envelope) committed = { sourceRevision: envelope.sourceRevision, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
+      // The host's revision, as the surface was given it and the session carried it (the envelope's is the same number).
+      if (envelope) committed = { sourceRevision: info.sourceRevision!, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
+      else committed = { ...committed, sourceRevision: info.sourceRevision! };
       if (result.status === "ready") coordinator.markSourceFinished(committed.sourceRevision);
       else coordinator.markSourceStreaming(committed.sourceRevision);
       // An event's own result is handed over before its effects: the frame the gesture was

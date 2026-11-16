@@ -27,27 +27,78 @@ import type { ChatAgentMessage, ChatMessage } from "../src/wire";
 import { cleanDirs, tempDir } from "./helpers";
 
 // The generated interface: a stub that keeps the props the block gave it (see the header).
+// Faithful to the real surface in ONE thing these tests are about: whose source revision
+// it runs under. It reads the binding as the surface does (the `sourceRevision` prop of a
+// whole source, or the stream's current run) and says it in onResult's third argument:
+// the host's number ("authority"), or a preview (no number). Unlike the real surface it
+// keeps the host's adapters reachable in a preview too, so a test can try to write there.
+interface StubStream {
+  readonly sourceRevision: number | "local" | undefined;
+  readonly text: string;
+  subscribe(listener: (event: { type: string }) => void): () => void;
+}
 interface StubProps {
   surfaceId: string;
   primitivesVersion?: string;
   source?: string;
-  host: { proposeState(effect: unknown, reply: (receipt: unknown) => void): void; emitAction(effect: unknown, reply: (receipt: unknown) => void): void };
-  onResult(result: unknown, kind: string): void;
+  sourceRevision?: number | "local";
+  stream?: StubStream;
+  host: {
+    proposeState(effect: unknown, reply: (receipt: unknown) => void): void;
+    emitAction(effect: unknown, reply: (receipt: unknown) => void): void;
+    subscribeState?(surfaceId: string, listener: (receipt: { type: string; revision?: number; state?: Record<string, unknown> }) => void): () => void;
+  };
+  onResult(result: unknown, kind: string, info: { revisionSpace: "authority" | "local" | "preview"; sourceRevision: number | null }): void;
 }
+interface Stub {
+  props: StubProps;
+  /** The host's revision the block was last told the interface runs at; null: a preview. */
+  revision: number | null;
+  /** Every revision it was told, in order. */
+  told: (number | null)[];
+  /** Snapshots of other people's writes the host pushed to it. */
+  pushed: { revision?: number; state?: Record<string, unknown> }[];
+}
+/** By surface id: the stub mounted last under it. */
 const surfaces = new Map<string, StubProps>();
-/** The surfaces whose finished frame the block has been told of (from then on its coordinator takes writes). */
+/** Every mounted stub; an element's `data-stub` is its place here. */
+const stubs: Stub[] = [];
+/** The surfaces whose finished frame at a revision of the host's the block has been told of (from then on its coordinator takes writes). */
 const finished = new Set<string>();
 vi.mock("../../packages/renderer-react/dist/index.js", async () => {
   const actual = { ...(await vi.importActual<Record<string, unknown>>("../../packages/renderer-react/src/sourceStream")), RENDERER_PRIMITIVES_VERSIONS: (await vi.importActual<{ RENDERER_PRIMITIVES_VERSIONS: readonly string[] }>("../../packages/renderer-react/src/portable")).RENDERER_PRIMITIVES_VERSIONS };
   const { createRequire: req } = await import("node:module");
   const { resolve: join } = await import("node:path");
-  const R = req(join(import.meta.dirname, "../../demo/src/chat/ChatBlock.tsx"))("react") as { createElement(type: string, props: Record<string, unknown>, ...children: unknown[]): unknown; useEffect(run: () => void, deps: unknown[]): void };
+  const R = req(join(import.meta.dirname, "../../demo/src/chat/ChatBlock.tsx"))("react") as { createElement(type: string, props: Record<string, unknown>, ...children: unknown[]): unknown; useEffect(run: () => void | (() => void), deps: unknown[]): void; useState<T>(initial: T | (() => T)): [T, (next: (held: T) => T) => void] };
   const SproutSurface = (props: StubProps) => {
+    const [stub] = R.useState<Stub>(() => {
+      const made: Stub = { props, revision: null, told: [], pushed: [] };
+      stubs.push(made);
+      return made;
+    });
+    stub.props = props;
     surfaces.set(props.surfaceId, props);
-    // As a surface that finished its source: the coordinator's frame.
-    R.useEffect(() => void finished.add(props.surfaceId), []);
-    R.useEffect(() => props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish"), []);
-    return R.createElement("div", { "data-testid": "stub-surface", "data-surface": props.surfaceId, "data-source-length": props.source?.length ?? 0 });
+    // A stream's binding changes outside React (a new run, a publish): drawn again, as the surface does.
+    const [, again] = R.useState(0);
+    R.useEffect(() => props.stream?.subscribe(() => again((n) => n + 1)), [props.stream]);
+    const binding = props.stream ? props.stream.sourceRevision : props.sourceRevision;
+    const revision = typeof binding === "number" ? binding : null;
+    R.useEffect(() => {
+      stub.revision = revision;
+      stub.told.push(revision);
+      if (revision === null) {
+        // A preview: its frames are in no revision of the host's.
+        finished.delete(props.surfaceId);
+        props.onResult({ status: "preview", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "source", { revisionSpace: "preview", sourceRevision: null });
+        return;
+      }
+      // A finished source at the host's revision: the coordinator's frame.
+      props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: revision, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish", { revisionSpace: "authority", sourceRevision: revision });
+      finished.add(props.surfaceId);
+    }, [revision]);
+    R.useEffect(() => props.host.subscribeState?.(props.surfaceId, (receipt) => void stub.pushed.push(receipt)), []);
+    const text = props.stream ? props.stream.text : props.source;
+    return R.createElement("div", { "data-testid": "stub-surface", "data-stub": stubs.indexOf(stub), "data-surface": props.surfaceId, "data-revision": revision ?? "", "data-source-length": text?.length ?? 0 });
   };
   return { ...actual, SproutSurface };
 });
@@ -80,6 +131,8 @@ const sends = {
   release: null as (() => void) | null,
   /** Every request of the page, "METHOD /path". */
   paths: [] as string[],
+  /** The `input` of every write and action the page sent, as it left. */
+  writes: [] as Record<string, unknown>[],
   /** The next write of an interface is kept back BEFORE it reaches the server, until `releaseWrite()`. */
   holdWrite: false,
   releaseWrite: null as (() => void) | null,
@@ -96,10 +149,12 @@ beforeEach(() => {
   sends.hold = false;
   sends.release = null;
   sends.paths = [];
+  sends.writes = [];
   sends.holdWrite = false;
   sends.releaseWrite = null;
   plainFetch = globalThis.fetch;
   surfaces.clear();
+  stubs.length = 0;
   finished.clear();
   views.length = 0;
   const connect = ServerConnection.prototype.connect;
@@ -113,6 +168,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input).startsWith("/") ? base + String(input) : String(input);
     sends.paths.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+    if (url.endsWith("/api/state/propose") || url.endsWith("/api/action")) sends.writes.push((JSON.parse(String(init?.body)) as { input: Record<string, unknown> }).input);
     if (url.endsWith("/api/state/propose") && sends.holdWrite) {
       sends.holdWrite = false;
       await new Promise<void>((release) => (sends.releaseWrite = release));
@@ -175,7 +231,7 @@ async function directoryWith(prompt: string): Promise<string> {
 /** The page's viewer, in a document at the server's address with its access link. */
 /** What the view last told the page's shell about the server (the sidebar's status line is drawn from it). */
 const told: { server: ServerInfo | null } = { server: null };
-function mount(url: string, token: string) {
+function mount(url: string, token: string, role: "you" | "mate" = "you") {
   base = url;
   told.server = null;
   (globalThis as unknown as { jsdom: { reconfigure(options: { url: string }): void } }).jsdom.reconfigure({ url: `${url}/#token=${token}` });
@@ -183,7 +239,7 @@ function mount(url: string, token: string) {
   document.body.append(container);
   const Page = () => {
     const [streaming, setStreaming] = React.useState(true);
-    const props: ChannelViewProps = { role: "you", engine: {} as never, split: false, streaming, onStreaming: setStreaming, onServer: (info) => void (told.server = info) };
+    const props: ChannelViewProps = { role, engine: {} as never, split: false, streaming, onStreaming: setStreaming, onServer: (info) => void (told.server = info) };
     return React.createElement(raft.ThemeProvider, { defaultMode: "light" }, React.createElement(raft.TooltipProvider, null, React.createElement(raft.ToastProvider, null, React.createElement(ChannelView, props))));
   };
   const root = createRoot(container);
@@ -197,7 +253,7 @@ function mount(url: string, token: string) {
     /** Rows of the timeline: kind, message id, status. */
     rows: () => all('[data-testid="message"]').map((row) => `${row.dataset.kind}:${row.dataset.messageId}${row.dataset.status ? `:${row.dataset.status}` : ""}`),
     async ready() {
-      await until(() => one('[data-testid="pane-you"]')?.dataset.loaded !== undefined && !box().disabled, "the channel to be loaded and the composer usable");
+      await until(() => one(`[data-testid="pane-${role}"]`)?.dataset.loaded !== undefined && !box().disabled, "the channel to be loaded and the composer usable");
     },
     type(text: string) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
@@ -218,6 +274,11 @@ function mount(url: string, token: string) {
       await until(() => one(`[data-testid="message"][data-message-id="${id}"]`)?.dataset.status === "done", `the answer ${id}`);
     },
     target: () => one('[data-testid="composer-target"]')?.dataset.target ?? null,
+    /** The stub interface this page has mounted for a surface. */
+    stub: (surfaceId: string): Stub | null => {
+      const element = one(`[data-testid="stub-surface"][data-surface="${surfaceId}"]`);
+      return element ? (stubs[Number(element.dataset.stub)] ?? null) : null;
+    },
   };
 }
 const logOf = (server: DemoServer): ChatMessage[] => server.app.messages("channel-generative-ui");
@@ -706,20 +767,20 @@ describe("an interface and the source the server holds for it (the real ChannelV
   const set = (operationId: string, key: string, value: unknown) => ({ type: "proposeState", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision: 0, operations: [{ op: "set", key, value }] });
   const writes = () => sends.paths.filter((path) => path === "POST /api/state/propose").length;
   /** The scripted agent, and for "restyle" a new version of the interface the message is about. */
-  const revising = (): ModelProvider => {
-    const scripted = new ScriptedProvider({ chunkSize: 40, delayMs: 2 });
+  const revising = (chunkSize = 40, delayMs = 2): ModelProvider => {
+    const scripted = new ScriptedProvider({ chunkSize, delayMs });
     return { name: "scripted", model: null, runTurn: async (turn, io) => {
       if (turn.kind === "generate" && /restyle/.test(turn.prompt ?? "")) return void io.text(`Restyled.\n\n\`\`\`genui id=${turn.surfaceId}\n${TODO_SOURCE_REVISED}\`\`\`\n`);
       return scripted.runTurn(turn, io);
     } };
   };
   /** Another viewer sends a message about a_1 that makes the server publish a new version of its interface. */
-  const reviseByAnother = async (a: Awaited<ReturnType<typeof serverOn>>, page: ReturnType<typeof mount>) => {
-    const sent = await plainFetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: "channel-generative-ui", clientMessageId: "m-another-viewer-0001", text: "restyle it", target: { messageId: "a_1" } }) });
+  const reviseByAnother = async (a: Awaited<ReturnType<typeof serverOn>>, page: ReturnType<typeof mount>, to = 2) => {
+    const sent = await plainFetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: "channel-generative-ui", clientMessageId: `m-another-viewer-000${to}`, text: "restyle it", target: { messageId: "a_1" } }) });
     expect(sent.status).toBe(200);
-    await until(() => agentOf(a.server, "a_1").sourceRevision === 2, "the server's new version");
-    // The page has it too: the block is given the new source.
-    await until(() => Number(page.one('[data-testid="stub-surface"]')?.dataset.sourceLength) === agentOf(a.server, "a_1").source!.length, "the new version on the page");
+    await until(() => agentOf(a.server, "a_1").sourceRevision === to, "the server's new version");
+    // The page has it too: the block is given the new source, with its revision.
+    await until(() => page.stub("ui-1")?.props.sourceRevision === to && page.stub("ui-1")!.props.source === agentOf(a.server, "a_1").source, "the new version on the page");
   };
 
   it("while its message is still being written nothing a person does in the block is sent: no request leaves the page, and the block says why; once it is finished a write is saved", async () => {
@@ -727,13 +788,16 @@ describe("an interface and the source the server holds for it (the real ChannelV
     const page = mount(a.url, a.server.accessToken);
     await page.ready();
     await page.say("a to-do list");
-    await until(() => finished.has("ui-1") && page.one('[data-testid="message"][data-kind="agent"]')?.dataset.status === "running", "the block of the running answer");
+    await until(() => (page.stub("ui-1")?.told.length ?? 0) > 0 && page.one('[data-testid="message"][data-kind="agent"]')?.dataset.status === "running", "the block of the running answer");
+    // The interface is a preview: no revision of the host's stands behind it.
+    expect(page.stub("ui-1")!.told).toEqual([null]);
     expect(agentOf(a.server, "a_1")).toMatchObject({ status: "running", sourceRevision: 0 });
     const host = surfaces.get("ui-1")!.host;
     const receipts: unknown[] = [];
     host.proposeState(set("w.1", "note", "too early"), (receipt) => receipts.push(receipt));
     host.emitAction({ type: "emitAction", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId: "r.1", expectedStateRevision: 0, payload: { text: "summarize" } }, (receipt) => receipts.push(receipt));
-    expect(receipts).toEqual([{ type: "denied", operationId: "w.1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "r.1", status: "not sent: PREVIEW_NOT_FINISHED" }]);
+    // (The real surface does not even call the host's adapters in a preview; the stub does, and the page's bridge answers.)
+    expect(receipts).toMatchObject([{ type: "denied", operationId: "w.1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "r.1", status: "not sent: PREVIEW_NOT_FINISHED" }]);
     await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
     // (Two requests of the stub, each its own gesture: the line is the later one's, the action's.)
     expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("Nothing was sent to the agent: this interface is still being written, and nothing is saved or sent until it is finished. What is saved in this interface was not changed.");
@@ -780,36 +844,132 @@ describe("an interface and the source the server holds for it (the real ChannelV
     expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)?.revision ?? 0).toBe(0);
   });
 
-  it("a write the server calls stale although no new version arrived since it was made is not blamed on a replacement: 'cannot save changes right now', and nothing is sent again", async () => {
+  /** A server whose first message's interface was brought to source revision `n` before anyone looks. */
+  const serverAt = async (n: number, dir = tempDir()) => {
+    const a = await serverOn(dir, 0, undefined, { provider: revising() });
+    const headers = { "content-type": "application/json", "x-sprout-token": a.server.accessToken };
+    const say = async (clientMessageId: string, text: string, target?: string) => {
+      const sent = await plainFetch(`${a.url}/api/chat/send`, { method: "POST", headers, body: JSON.stringify({ viewerId: "mate-earlier", scopeId: "channel-generative-ui", clientMessageId, text, ...(target ? { target: { messageId: target } } : {}) }) });
+      expect(sent.status).toBe(200);
+      const id = ((await sent.json()) as { agentMessage: { id: string } }).agentMessage.id;
+      await until(() => agentOf(a.server, id).status === "done", `the answer ${id}`);
+      await a.server.app.idle();
+    };
+    await say("m-earlier-message-0001", "a to-do list");
+    // The same bytes each time: every one is still a new revision of the host's.
+    for (let revision = 2; revision <= n; revision++) await say(`m-earlier-message-000${revision}`, "restyle it", "a_1");
+    expect(agentOf(a.server, "a_1").sourceRevision).toBe(n);
+    return a;
+  };
+  /** A write of one key from the page's interface, and its receipt. */
+  const write = async (page: ReturnType<typeof mount>, operationId: string, key: string, value: unknown) => {
+    const receipts: { type: string; code?: string; revision?: number; state?: Record<string, unknown> }[] = [];
+    page.stub("ui-1")!.props.host.proposeState(set(operationId, key, value), (receipt) => receipts.push(receipt as { type: string }));
+    await until(() => receipts.length === 1, `the answer to ${operationId}`);
+    return receipts[0]!;
+  };
+  const sentAs = (operationId: string) => sends.writes.find((input) => input.operationId === operationId)?.sourceRevision;
+  const mounted = async (page: ReturnType<typeof mount>, revision: number) => until(() => page.stub("ui-1")?.revision === revision, `the interface at revision ${revision}`);
+
+  it("a pane mounted on a message already at source revision 2 is told revision 2 and its write is saved under it", async () => {
+    const a = await serverAt(2);
+    const page = mount(a.url, a.server.accessToken);
+    await mounted(page, 2);
+    // From its first frame: no revision 1, no preview on the way.
+    expect(page.stub("ui-1")!.told).toEqual([2]);
+    expect(await write(page, "w.1", "note", "saved at 2")).toMatchObject({ type: "accepted", revision: 1 });
+    expect(sentAs("w.1")).toBe(2);
+    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ state: { note: "saved at 2" } });
+    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+  });
+
+  it("a new viewer on a message whose revision is already 7 runs at 7 and writes; the same bytes published as revision 8 are a new revision for it, and it goes on writing", async () => {
+    const a = await serverAt(7);
+    const page = mount(a.url, a.server.accessToken);
+    await mounted(page, 7);
+    expect(page.stub("ui-1")!.told).toEqual([7]);
+    // "Details" says it too (drawn on its timer).
+    await until(() => page.one('[data-testid="block-revision-space"]')?.dataset.revision === "7", "the revision in Details");
+    expect(page.one('[data-testid="block-revision-space"]')!.textContent).toBe("the interface runs at the server's revision 7");
+    expect(await write(page, "w.1", "note", "at 7")).toMatchObject({ type: "accepted" });
+    expect(sentAs("w.1")).toBe(7);
+    // The agent sends the very same source again: the host's revision 8.
+    const before = agentOf(a.server, "a_1").source;
+    await reviseByAnother(a, page, 8);
+    expect(agentOf(a.server, "a_1").source).toBe(before);
+    await mounted(page, 8);
+    expect(page.stub("ui-1")!.told).toEqual([7, 8]);
+    expect(await write(page, "w.2", "note", "at 8")).toMatchObject({ type: "accepted", state: { note: "at 8" } });
+    expect(sentAs("w.2")).toBe(8);
+  });
+
+  it("a pane that watched the answer being written: a preview without a revision, then revision 1 when the turn ended, then revision 2 live; it writes under each in turn", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: revising(12, 20) });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await until(() => (page.stub("ui-1")?.told.length ?? 0) > 0, "the block of the running answer");
+    expect(page.stub("ui-1")!.told).toEqual([null]);
+    expect(page.one('[data-testid="block"]')!.dataset.input).toBe("stream");
+    await page.answered("a_1");
+    await mounted(page, 1);
+    // The run it watched had no revision; the finished source was then published as the message's.
+    expect(page.stub("ui-1")!.told).toEqual([null, 1]);
+    expect(page.one('[data-testid="block"]')!.dataset.input).toBe("stream");
+    expect(await write(page, "w.1", "note", "at 1")).toMatchObject({ type: "accepted", revision: 1 });
+    expect(sentAs("w.1")).toBe(1);
+    await reviseByAnother(a, page);
+    await mounted(page, 2);
+    expect(page.stub("ui-1")!.told).toEqual([null, 1, 2]);
+    // The same mounted block (its coordinator, its saved state): it keeps writing, now under 2.
+    expect(await write(page, "w.2", "more", "at 2")).toMatchObject({ type: "accepted", revision: 2, state: { note: "at 1", more: "at 2" } });
+    expect(sentAs("w.2")).toBe(2);
+    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+  });
+
+  it("a second viewer mounted after a revision writes, and both viewers see it", async () => {
     const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
+    const you = mount(a.url, a.server.accessToken);
+    await you.ready();
+    await you.say("a to-do list");
+    await you.answered("a_1");
+    await reviseByAnother(a, you);
+    await mounted(you, 2);
+    // The teammate opens the channel now: the interface is at 2 for them from the start.
+    const mate = mount(a.url, a.server.accessToken, "mate");
+    await mounted(mate, 2);
+    expect(mate.stub("ui-1")!.told).toEqual([2]);
+    expect(await write(mate, "mate.1", "note", "from the teammate")).toMatchObject({ type: "accepted", revision: 1 });
+    expect(sends.writes.find((input) => input.operationId === "mate.1")?.sourceRevision).toBe(2);
+    // The first viewer is pushed it...
+    await until(() => you.stub("ui-1")!.pushed.some((push) => push.state?.note === "from the teammate"), "the push to the first viewer");
+    // ...and writes on top of it, which the teammate is pushed.
+    expect(await write(you, "you.1", "more", "from you")).toMatchObject({ type: "accepted", revision: 2, state: { note: "from the teammate", more: "from you" } });
+    await until(() => mate.stub("ui-1")!.pushed.some((push) => push.state?.more === "from you"), "the push to the teammate");
+  });
+
+  it("after a server restart a tick in a revised interface is saved: the reconnected pane is still at the host's revision 2", async () => {
+    const dir = tempDir();
+    const a = await serverOn(dir, 0, undefined, { provider: revising() });
     const page = mount(a.url, a.server.accessToken);
     await page.ready();
     await page.say("a to-do list");
     await page.answered("a_1");
-    await until(() => finished.has("ui-1"), "the block");
-    const host = surfaces.get("ui-1")!.host;
-    const first: { type: string }[] = [];
-    host.proposeState(set("w.1", "note", "saved in version 1"), (receipt) => first.push(receipt as { type: string }));
-    await until(() => first.length === 1, "the first write");
-    expect(first[0]).toMatchObject({ type: "accepted" });
     await reviseByAnother(a, page);
-    // The stub interface goes on saying source revision 1 (as a surface that numbers its sources itself does on a message at 2).
-    const second: { type: string; code?: string }[] = [];
-    host.proposeState(set("w.2", "note", "made after the new version"), (receipt) => second.push(receipt as { type: string }));
-    await until(() => second.length === 1, "the server's answer");
-    expect(second[0]).toMatchObject({ type: "denied", code: "STALE_EVENT" });
-    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
-    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("This interface cannot save changes right now. What you entered was put back to what is saved. Nothing was sent to the agent.");
-    await sleep(700);
-    expect(writes()).toBe(2);
-    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ revision: 1, state: { note: "saved in version 1" } });
-  });
+    await mounted(page, 2);
+    expect(await write(page, "w.1", "ticked", { one: true })).toMatchObject({ type: "accepted", revision: 1 });
 
-  // These need the surface to be told the host's source revision (the renderer's new
-  // `sourceRevision` entry point; ChatBlock passes only the source today). Until that is
-  // wired, a pane mounted on a message that is already at revision 2 sends revision 1.
-  it.todo("a pane mounted on a message already at source revision 2 writes successfully");
-  it.todo("a second viewer mounted after a revision writes, and both viewers see it");
-  it.todo("after a server restart a tick in a revised interface is saved");
-  it.todo("a live pane that received revision 2 keeps writing");
+    servers.splice(servers.indexOf(a.server), 1);
+    await a.server.close();
+    const b = await serverOn(dir, a.port, a.server.accessToken, { provider: revising() });
+    expect(agentOf(b.server, "a_1").sourceRevision).toBe(2);
+    await until(() => told.server?.link === "live" && !page.box().disabled, "the page to be connected again", 15_000);
+    await sleep(300);
+    // The same block, not mounted again; the revision it runs at is the message's.
+    expect(page.stub("ui-1")!.told.at(-1)).toBe(2);
+    const tick = await write(page, "w.2", "ticked", { one: true, two: true });
+    expect(tick).toMatchObject({ type: "accepted", revision: 2, state: { ticked: { one: true, two: true } } });
+    expect(sentAs("w.2")).toBe(2);
+    expect(b.server.app.read("viewer:test", agentOf(b.server, "a_1").surface!)).toMatchObject({ revision: 2, state: { ticked: { one: true, two: true } } });
+  });
 });

@@ -304,31 +304,3 @@ export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook,
   }
   return out;
 }
-
-/**
- * The same adapters, behind the rule of a preview: while the host has published no source
- * for the interface (`published()` false: a chat answer that is still being written),
- * nothing a person does in it is SENT. A write is answered here as denied and an action
- * as not sent, both with PREVIEW_NOT_FINISHED, and no request leaves the page (the server
- * would refuse it anyway: it has no source to hold the request against). The
- * create-if-absent initialisation is not a person's doing and is passed on: the session
- * only makes it for a source that has finished.
- */
-export function guardUnpublished<T extends Watched>(adapters: T, published: () => boolean): T {
-  const out: T = { ...adapters };
-  const propose = adapters.proposeState;
-  if (propose) {
-    out.proposeState = (effect, reply) => {
-      if (effect.type === "proposeState" && !published()) return reply({ type: "denied", operationId: effect.operationId, code: "PREVIEW_NOT_FINISHED" });
-      propose(effect, reply);
-    };
-  }
-  const emit = adapters.emitAction;
-  if (emit) {
-    out.emitAction = (effect, reply) => {
-      if (!published()) return reply({ requestId: effect.requestId, status: "not sent: PREVIEW_NOT_FINISHED" });
-      emit(effect, reply);
-    };
-  }
-  return out;
-}

@@ -53,7 +53,7 @@ async function setup(options: Partial<ServerOptions> = {}) {
     host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
     let listener: ((event: { isTrusted: boolean }) => void) | null = null;
     host.attach({ addEventListener: (_: string, handler: typeof listener) => void (listener = handler), removeEventListener: () => undefined } as unknown as HTMLElement);
-    host.onResult(frame(1), "finish");
+    host.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
     let op = 0;
     return {
       host, log, receipts, pushed, results,
@@ -163,7 +163,7 @@ describe("actions need a gesture on this pane's committed frame", () => {
     expect(a.results[1]!.status).toBe("not sent: USER_ACTIVATION_REQUIRED");
     // A gesture, then another frame is committed (a timer's render): the token is of the old frame.
     a.gesture();
-    a.host.onResult(frame(2), "tick");
+    a.host.onResult(frame(2), "tick", { revisionSpace: "authority", sourceRevision: 1 });
     a.action("summarize", "req-stale");
     expect(a.results[2]!.status).toBe("not sent: STALE_ACTIVATION_TOKEN");
     // A gesture made in another pane does not serve this one.

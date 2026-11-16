@@ -74,6 +74,8 @@ function useSourceInput(initial: string) {
   const [whole, setWhole] = useState<string | null>(initial);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [prose, setProse] = useState("");
+  /** The source on show was written by the server's agent (a generate turn), not by this page. */
+  const [generated, setGenerated] = useState(false);
   const cancel = useRef<(() => void) | null>(null);
   const stop = useCallback(() => {
     if (!cancel.current) return;
@@ -88,14 +90,23 @@ function useSourceInput(initial: string) {
     cancel.current = null;
     setPhase({ kind: "idle" });
     setProse("");
+    setGenerated(false);
     setWhole(source);
   }, []);
-  const streamIt = useCallback((model: ModelStream, request: ModelStreamRequest) => {
+  /**
+   * `own`: the run carries this page's own text (a local replay): its revisions are the
+   * surface's ("local"). Without it the run is a generated answer of the server's: the
+   * server publishes that source under a revision of ITS, which this page is not told (no
+   * event of the generate stream and no route carries it), so the run has no revision:
+   * the surface shows it as a preview and sends nothing for it.
+   */
+  const streamIt = useCallback((model: ModelStream, request: ModelStreamRequest, own = false) => {
     cancel.current?.();
+    setGenerated(!own);
     // Another source: a new revision of the same handle; the blocks switch to it. The
     // writer is bound to that revision (the library's rule): whatever an older run still
     // delivers is dropped by its own writer, and nothing but finishSource finishes.
-    const writer = stream.start();
+    const writer = stream.start(own ? { sourceRevision: "local" } : undefined);
     let offset = 0;
     setWhole(null);
     setProse("");
@@ -130,7 +141,7 @@ function useSourceInput(initial: string) {
     };
   }, [stream]);
   useEffect(() => () => cancel.current?.(), []);
-  return { stream: whole === null ? stream : undefined, source: whole ?? undefined, phase, prose, sendWhole, streamIt, stop };
+  return { stream: whole === null ? stream : undefined, source: whole ?? undefined, generated, phase, prose, sendWhole, streamIt, stop };
 }
 
 function PhaseNote({ phase }: { phase: Phase }) {
@@ -244,13 +255,16 @@ export function App() {
   const fromServer = useMemo(() => new ServerModelStream(connection, `page-${TAB}`), [connection]);
   // A new surface (and with it a new coordinator) whenever the surface would be remade.
   const paneKey = `${profile}:${cells}:${coalesce}`;
-  // Whose source the block has. A sample or the editor's text is THIS PAGE's: the server never
-  // published it, so it is no authority for it and saves nothing for it (it refuses such a
-  // write, and has no route that would take a page's source). Its shared state is therefore
-  // kept in this window only, by the library's explicit adapter, which labels the block so.
-  // Only an answer the server generated (it arrives as a stream) is the server's source, and
-  // only for that one is state saved and shared between the two readers.
-  const ownSource = main.source !== undefined;
+  // Whose source the block has. A sample, the editor's text or a local replay of it is THIS
+  // PAGE's: the server never published it, so it is no authority for it and saves nothing
+  // for it (it refuses such a write, and has no route that would take a page's source). The
+  // surface numbers such a source itself ("local") and its shared state is kept in this
+  // window only, by the library's explicit adapter, which labels the block so.
+  // An answer the server generated is the server's source, published under ITS revision,
+  // which this page is not told: the block is a preview of it and sends nothing (see
+  // useSourceInput). So nothing on this page is saved on the server; the chat page is
+  // where a generated interface's state is saved and shared.
+  const ownSource = !main.generated;
   // oxlint-disable-next-line react-hooks/exhaustive-deps -- A new store whenever the block is mounted again (its key below).
   const windowA = useMemo(() => ({ ...base, ...createEphemeralState() }), [base, paneKey, ownSource]);
   // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
@@ -300,19 +314,21 @@ export function App() {
 
       <main className="message" data-testid="message">
         <div className="author">Agent's message</div>
-        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }} data-testid="prose">{tidy(main.prose)}</p> : <p className="muted">The block below is a generated interface. Two readers are shown side by side: for an answer the server generated, what one of them changes is saved on the server and appears for the other.</p>}
-        {ownSource ? <div className="banner" data-testid="window-state-note">This source is a sample or the editor's own text: the server did not publish it, so it saves nothing for it. What you change in the block is kept only in this window, separately for each reader, and is gone on a reload. Ask the agent (Generate) for an interface whose state is saved and shared.</div> : null}
+        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }} data-testid="prose">{tidy(main.prose)}</p> : <p className="muted">The block below is a generated interface, shown to two readers side by side.</p>}
+        {ownSource
+          ? <div className="banner" data-testid="window-state-note">This source is a sample or the editor's own text: the server did not publish it, so it saves nothing for it. What you change in the block is kept only in this window, separately for each reader, and is gone on a reload.</div>
+          : <div className="banner" data-testid="preview-state-note">This answer is shown as a preview: this page is not told which revision of the source the server published, so nothing you do in the block is saved or sent to the agent. The chat page saves and shares what is done in a generated interface.</div>}
         {connection.token ? null : <div className="banner" data-testid="no-server">No server connection: shared state and actions are unavailable in this page. Nothing is saved, and nothing pretends to be.</div>}
         <div data-testid="phase-note" data-phase={main.phase.kind}><PhaseNote phase={main.phase} /></div>
         <div className="panes">
           <div data-testid="pane-a">
             <div className="pane-title">Reader A</div>
-            <Block key={`a:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader A" source={main.source} stream={main.stream} options={options} host={ownSource ? windowA : serverA ? base : offline} server={ownSource ? undefined : serverA} />
+            <Block key={`a:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader A" source={main.source} stream={main.stream} options={options} host={ownSource ? windowA : offline} />
           </div>
           {viewer ? (
             <div data-testid="pane-b">
               <div className="pane-title">Reader B (a second viewer of the same block)</div>
-              <Block key={`b:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader B" source={main.source} stream={main.stream} options={options} host={ownSource ? windowB : serverB ? base : offline} server={ownSource ? undefined : serverB} />
+              <Block key={`b:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader B" source={main.source} stream={main.stream} options={options} host={ownSource ? windowB : offline} />
             </div>
           ) : null}
         </div>
@@ -348,7 +364,7 @@ export function App() {
         <textarea value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} aria-label="source" data-testid="source-editor" />
         <div className="controls">
           <button type="button" data-testid="send-whole" onClick={() => main.sendWhole(text)}>Send whole</button>
-          <button type="button" title="No server, no model: the text above cut into chunks on a timer in this page." onClick={() => main.streamIt(replay(text), { prompt: "(replay)" })}>Replay locally (offline)</button>
+          <button type="button" title="No server, no model: the text above cut into chunks on a timer in this page." onClick={() => main.streamIt(replay(text), { prompt: "(replay)" }, true)}>Replay locally (offline)</button>
           <label>
             chunk
             <select value={chunkSize} onChange={(e) => setChunkSize(Number(e.target.value))}>
@@ -429,7 +445,7 @@ export function App() {
             </div>
             <div className="controls">
               <button type="button" onClick={() => hostileInput.sendWhole(hostile.source)}>Send whole</button>
-              <button type="button" onClick={() => hostileInput.streamIt(replay(hostile.source), { prompt: "(replay)" })}>Replay locally</button>
+              <button type="button" onClick={() => hostileInput.streamIt(replay(hostile.source), { prompt: "(replay)" }, true)}>Replay locally</button>
               <button type="button" data-testid="hostile-to-editor" onClick={() => setText(hostile.source)}>Copy to the editor</button>
               <label title="The page's resolveResource adapter: off, every remote resource is blocked; on, an image whose URL is on this page's own origin is let through unchanged.">
                 <input type="checkbox" checked={ownImages} onChange={(e) => setOwnImages(e.target.checked)} /> allow images from the demo's own origin

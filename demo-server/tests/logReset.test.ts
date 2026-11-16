@@ -80,7 +80,7 @@ function pane(connection: ServerConnection, name: string) {
   const receipts: StateReceipt[] = [];
   const pushed: StateReceipt[] = [];
   host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
-  host.onResult(frame(1), "finish");
+  host.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
   let op = 0;
   return {
     receipts, pushed, log,

@@ -6,7 +6,7 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, guardUnpublished, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -64,7 +64,7 @@ async function setup() {
     adapters.subscribeState!(identity.surfaceId, () => undefined);
     let listener: ((event: { isTrusted: boolean }) => void) | null = null;
     host.attach({ addEventListener: (_: string, handler: typeof listener) => void (listener = handler), removeEventListener: () => undefined } as unknown as HTMLElement);
-    host.onResult(frame(1), "finish");
+    host.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
     let op = 0;
     return {
       outcomes, log, receipts, results,
@@ -477,27 +477,9 @@ describe("the server's source authority, said on the block", () => {
     expect(earlierText(late.reduce(reduceNotice, NO_NOTICE).earlier!)).toBe("An earlier change was not saved: this interface was replaced by a newer version first.");
   });
 
-  it("a preview sends nothing: a person's write and action are answered here (PREVIEW_NOT_FINISHED), the initialisation passes, and a published interface is not touched", () => {
-    const sent: string[] = [];
-    const inner = {
-      proposeState: (effect: { type: string; operationId: string }, reply: (receipt: StateReceipt) => void) => (sent.push(`${effect.type} ${effect.operationId}`), reply({ type: "accepted", operationId: effect.operationId, revision: 1, state: {} })),
-      emitAction: (effect: { requestId: string }, reply: (receipt: ResultReceipt) => void) => (sent.push(`action ${effect.requestId}`), reply({ requestId: effect.requestId, status: "queued for the agent", committedStateRevision: 1 })),
-    };
-    let published = false;
-    const guarded = guardUnpublished(inner as never, () => published) as unknown as typeof inner;
-    const answers: unknown[] = [];
-    guarded.proposeState({ type: "proposeState", operationId: "op-1" }, (receipt) => answers.push(receipt));
-    guarded.emitAction({ requestId: "req-1" }, (receipt) => answers.push(receipt));
-    guarded.proposeState({ type: "initState", operationId: "init-1" }, (receipt) => answers.push(receipt.type));
-    expect(sent).toEqual(["initState init-1"]);
-    expect(answers).toEqual([{ type: "denied", operationId: "op-1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "req-1", status: "not sent: PREVIEW_NOT_FINISHED" }, "accepted"]);
-    // What the block then says of them: still being written, nothing saved or sent.
-    const told = [{ gesture: 1, ...outcomeOfWrite(answers[0] as StateReceipt)! }, { gesture: 1, ...outcomeOfAction(answers[1] as ResultReceipt)! }] as Outcome[];
+  it("a refusal for want of a published source (the page's bridge answers PREVIEW_NOT_FINISHED) is said as 'still being written'", () => {
+    const told = [{ gesture: 1, ...outcomeOfWrite({ type: "denied", operationId: "op-1", code: "PREVIEW_NOT_FINISHED" })! }, { gesture: 1, ...outcomeOfAction({ requestId: "req-1", status: "not sent: PREVIEW_NOT_FINISHED" })! }] as Outcome[];
     expect(noticeText(told.reduce(reduceNotice, NO_NOTICE).notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
     expect(one({ kind: "action", result: "not-sent", code: "PREVIEW_NOT_FINISHED" })).toContain("this interface is still being written");
-    published = true;
-    guarded.proposeState({ type: "proposeState", operationId: "op-2" }, () => undefined);
-    guarded.emitAction({ requestId: "req-2" }, () => undefined);
-    expect(sent).toEqual(["initState init-1", "proposeState op-2", "action req-2"]);
   });
 });

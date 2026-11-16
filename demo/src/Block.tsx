@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "@genui/catalog-raft-ui";
 import type { Diagnostic, Profile } from "@genui/protocol";
 import { SproutSurface } from "@genui/renderer-react";
-import type { SourceStream, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
+import type { SourceStream, SproutCallKind, SproutHostAdapters, SproutResultInfo, SproutTiming } from "@genui/renderer-react";
 import { PRIMITIVES } from "./primitives";
 import type { FrameResult, Prepared } from "@genui/session";
 import type { SurfaceIdentity } from "@sprout-ui/state-action";
@@ -29,6 +29,9 @@ export interface BlockProps {
   /** The host's label of the frame: where the content comes from. */
   label: ReactNode;
   source?: string;
+  /** Whose revision `source` is. This page's whole sources are its own (samples, the
+   *  editor's text, fixtures): "local", the default here. A stream's runs carry their own. */
+  sourceRevision?: number | "local";
   stream?: SourceStream;
   options: BlockOptions;
   host: SproutHostAdapters;
@@ -82,7 +85,7 @@ function TimingTable({ rows }: { rows: TimingRow[] }) {
   );
 }
 
-export function Block({ engine, surfaceId, label, source, stream, options, host, openDiagnostics = false, server }: BlockProps) {
+export function Block({ engine, surfaceId, label, source, sourceRevision, stream, options, host, openDiagnostics = false, server }: BlockProps) {
   // One coordinator per mounted surface (hostAdapter.ts); read once, at mount.
   const [pane] = useState(() => (server ? createPaneHost(server) : null));
   useEffect(() => () => pane?.dispose(), [pane]);
@@ -115,8 +118,8 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
     stats.current!.add(timing);
     dirty.current = true;
   }, []);
-  const onResult = useCallback((result: FrameResult, kind: SproutCallKind) => {
-    pane?.onResult(result, kind);
+  const onResult = useCallback((result: FrameResult, kind: SproutCallKind, resultInfo: SproutResultInfo) => {
+    pane?.onResult(result, kind, resultInfo);
     info.current.status = result.status;
     if (result.frame) {
       info.current.nodes = result.frame.stats.nodes;
@@ -149,6 +152,7 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
         compiler={compiler}
         scheduling={options.coalesce ? "coalescePerFrame" : "immediate"}
         source={stream ? undefined : source}
+        sourceRevision={stream ? undefined : (sourceRevision ?? "local")}
         stream={stream}
         host={fullHost}
         label={label}

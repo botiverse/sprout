@@ -9,7 +9,7 @@ import { Badge, Button, Skeleton } from "@botiverse/raft-ui";
 import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "@genui/catalog-raft-ui";
 import type { Diagnostic } from "@genui/protocol";
 import { SproutSurface } from "@genui/renderer-react";
-import type { ProblemState, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
+import type { ProblemState, SproutCallKind, SproutHostAdapters, SproutResultInfo, SproutTiming } from "@genui/renderer-react";
 import type { FrameResult, Prepared } from "@genui/session";
 import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { blockHoldWords } from "../durability";
@@ -18,7 +18,7 @@ import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, guardUnpublished, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
 import type { NoticeState, Outcome } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -207,9 +207,9 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
       noticed(reduceNotice(noticeState.current, outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome));
     };
-    // Nearest the pane: nothing of a person's goes out for an interface without a published source (a preview).
-    const guarded = guardUnpublished(pane.adapters, () => messageRef.current.source !== undefined && messageRef.current.sourceRevision > 0);
-    return { ...host, ...watchAdapters(guarded, book, told, waiting) };
+    // (An interface without a published source is a preview: the surface is given no revision
+    // for it and then uses none of these adapters, so nothing of a person's goes out.)
+    return { ...host, ...watchAdapters(pane.adapters, book, told, waiting) };
   }, [host, pane, book, noticed, waiting]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
@@ -219,6 +219,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const diagnostics = useRef<{ n: number; kind: string; diagnostic: Diagnostic; expected: boolean }[]>([]);
   const counter = useRef(0);
   const info = useRef<Info>({ status: "empty", nodes: 0, frames: 0, epoch: 0 });
+  /** What the surface last said about whose source revision it runs under (for "Details"). */
+  const space = useRef<SproutResultInfo>({ revisionSpace: "preview", sourceRevision: null });
   const [, setTick] = useState(0);
   useEffect(() => {
     const id = setInterval(() => {
@@ -237,10 +239,12 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     stats.current!.add(timing);
     dirty.current = true;
   }, []);
-  const onResult = useCallback((result: FrameResult, kind: SproutCallKind) => {
+  const onResult = useCallback((result: FrameResult, kind: SproutCallKind, resultInfo: SproutResultInfo) => {
     // Before the surface executes them: the effects of one result are one gesture.
     book.note(result.effects);
-    pane?.onResult(result, kind);
+    // With whose numbers the result's source revision is (the host's, or none): the bridge sends under the host's only.
+    pane?.onResult(result, kind, resultInfo);
+    space.current = resultInfo;
     info.current.status = result.status;
     if (result.frame) {
       info.current.nodes = result.frame.stats.nodes;
@@ -282,6 +286,12 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
           primitivesVersion={PRIMITIVES}
           compiler={COMPILER}
           source={input.kind === "source" ? input.source : undefined}
+          // The HOST's revision of that source: the message's, as the feed took it with the
+          // source. Passed unchanged; the surface sends under it and under nothing else. A
+          // message without a published source has none: the surface is then a preview. (A
+          // stream's runs carry their own: none while the answer is written, the message's
+          // when the turn has ended; surfaceFeed.ts.)
+          sourceRevision={input.kind === "source" && input.sourceRevision > 0 ? input.sourceRevision : undefined}
           stream={input.kind === "stream" ? input.stream : undefined}
           host={fullHost}
           label={label}
@@ -337,7 +347,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
             <div><dt>drawn as</dt><dd data-testid="block-primitives">portable/1 · {PRIMITIVES}</dd></div>
             <div><dt>status</dt><dd>{info.current.status} · {info.current.nodes} nodes · runtime epoch {info.current.epoch}</dd></div>
             <div><dt>frames</dt><dd><b data-testid="source-frames">{sourceFrames}</b> while the source arrived · {info.current.frames} in all</dd></div>
-            <div><dt>source</dt><dd>revision {message.sourceRevision || "none yet"} · answered by {message.provider}</dd></div>
+            <div><dt>source</dt><dd>revision {message.sourceRevision || "none yet"} · answered by {message.provider} · <span data-testid="block-revision-space" data-space={space.current.revisionSpace} data-revision={space.current.sourceRevision ?? ""}>{space.current.revisionSpace === "authority" ? `the interface runs at the server's revision ${space.current.sourceRevision}` : "the interface is a preview: nothing is saved or sent"}</span></dd></div>
           </dl>
           {rows.length ? (
             <table>

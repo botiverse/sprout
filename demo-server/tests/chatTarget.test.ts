@@ -254,7 +254,7 @@ describe("a message sent about an interface, as the page sees it (real server, c
     const identity = owner.surface!;
     const pane = createPaneHost({ connection: v.connection, identity, viewerId: "you-abc", latency: () => 0, log: () => undefined });
     stops.push(() => pane.dispose());
-    pane.onResult(frame(1), "finish");
+    pane.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
     const receipts: StateReceipt[] = [];
     const pushed: StateReceipt[] = [];
     pane.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
@@ -286,7 +286,7 @@ describe("a message sent about an interface, as the page sees it (real server, c
     expect(receipts[1]).toMatchObject({ type: "denied", code: "STALE_EVENT" });
     expect(v.server.app.read("viewer:test", identity)).toMatchObject({ revision: 1, state: { done: { "Draft the spec": true } } });
     // ...and the new program's (revision 2, as the page's frame of the new source says) is taken.
-    pane.onResult({ status: "ready", frame: { envelope: { sourceRevision: 2, runtimeEpoch: 1, frameRevision: 2 } } } as unknown as FrameResult, "finish");
+    pane.onResult({ status: "ready", frame: { envelope: { sourceRevision: 2, runtimeEpoch: 1, frameRevision: 2 } } } as unknown as FrameResult, "finish", { revisionSpace: "authority", sourceRevision: 2 });
     write("w.2", "note", "after the new version", 2);
     await until(() => receipts.length === 3, "a write after the new version");
     expect(receipts[2]).toMatchObject({ type: "accepted", revision: 2, state: { done: { "Draft the spec": true }, note: "after the new version" } });

@@ -172,7 +172,11 @@ describe("how a message's interface gets its source", () => {
     expect(feed.sync(done)).toBe(last);
     expect(stream!.state).toBe("finished");
     expect(events.filter((e) => e.type === "append").length).toBeGreaterThan(3);
-    expect(events.filter((e) => e.type === "finish")).toEqual([{ type: "finish", length: SOURCE.length }]);
+    // Finished twice, by the done message alone: the run this viewer watched (it had no source
+    // revision: a preview), and then the same text published as the message's revision 1.
+    expect(events.filter((e) => e.type === "finish")).toEqual([{ type: "finish", length: SOURCE.length }, { type: "finish", length: SOURCE.length }]);
+    expect(events.filter((e) => e.type === "reset").at(-1)).toEqual({ type: "reset", sourceRevision: 1 });
+    expect(stream!.sourceRevision).toBe(1);
     // Again: nothing more.
     const count = events.length;
     feed.sync(done);
@@ -282,10 +286,13 @@ describe("how a message's interface gets its source", () => {
     p.take(whole(agent(2, { text: OTHER_TEXT, status: "done", version: 2, source: OTHER, sourceRevision: 1 })));
     expect(p.registry.input("a_2")).toBe(fresh);
     expect(fresh.kind === "stream" && [fresh.stream.text, fresh.stream.state]).toEqual([OTHER, "finished"]);
-    expect(p.made[1]!.events.filter((e) => e.type === "finish")).toEqual([{ type: "finish", length: OTHER.length }]);
+    // (The watched run's end, then the published run's: surfaceFeed.ts.)
+    expect(p.made[1]!.events.filter((e) => e.type === "finish")).toEqual([{ type: "finish", length: OTHER.length }, { type: "finish", length: OTHER.length }]);
+    expect(fresh.kind === "stream" && fresh.stream.sourceRevision).toBe(1);
     // The old handle got nothing after its own end.
     expect(p.made[0]!.stream.text).toBe(SOURCE);
-    expect(p.made[0]!.events.filter((e) => e.type === "finish")).toHaveLength(1);
+    // (Its own two: the watched run's end and its publication, both at its own done message.)
+    expect(p.made[0]!.events.filter((e) => e.type === "finish")).toHaveLength(2);
   });
 
   it("another log identity with messages in it (no empty hello in between): the held log and every feed are dropped; the same identity keeps them", () => {

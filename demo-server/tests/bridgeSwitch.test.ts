@@ -20,16 +20,23 @@ const stops: (() => void)[] = [];
 let requests: { path: string; input: { operationId?: string; requestId?: string; sourceRevision: number } }[] = [];
 /** The answer of the next write is kept back (the server HAS answered) until `release()`. */
 const held = { next: false, release: null as (() => void) | null };
+/** The next N writes are handed to the transport and get NO answer (the connection breaks; the server is not reached). */
+const broken = { next: 0 };
 
 beforeEach(() => {
   requests = [];
   held.next = false;
   held.release = null;
+  broken.next = 0;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
     const write = path === "/api/state/propose" || path === "/api/action";
     if (write) requests.push({ path, input: (JSON.parse(String(init?.body)) as { input: { sourceRevision: number } }).input });
+    if (path === "/api/state/propose" && broken.next > 0) {
+      broken.next--;
+      throw new TypeError("the connection broke");
+    }
     const answer = await realFetch(input as string, init);
     if (path === "/api/state/propose" && held.next) {
       held.next = false;
@@ -68,6 +75,8 @@ const preview = (): [FrameResult, "source", { revisionSpace: "preview"; sourceRe
 /** A block as ChatBlock has it, on a server whose published revision of the surface the test sets. */
 async function setup() {
   const published = { revision: 1 };
+  /** ms the bridge waits between deciding to send a write and handing it to the transport. */
+  const latency = { ms: 0 };
   const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider(), externalSourceAuthority: () => published.revision });
   servers.push(server);
   const { url } = await server.listen(0);
@@ -76,7 +85,7 @@ async function setup() {
   stops.push(connection.connect(identity.scopeId, "you", () => undefined, (status) => void (live = status === "live")));
   await until(() => live, "the connection");
   const log: string[] = [];
-  const host = createPaneHost({ connection, identity, viewerId: "you", latency: () => 0, log: (entry) => void log.push(entry.what) });
+  const host = createPaneHost({ connection, identity, viewerId: "you", latency: () => latency.ms, log: (entry) => void log.push(entry.what) });
   stops.push(() => host.dispose());
   let state: NoticeState = NO_NOTICE;
   const outcomes: Outcome[] = [];
@@ -93,7 +102,7 @@ async function setup() {
   const set = (operationId: string, key: string, value: unknown) => ({ type: "proposeState" as const, surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 0, operationId, baseRevision: 0, operations: [{ op: "set" as const, key, value: value as never }] });
   const reply = (requestId: string) => ({ type: "emitAction" as const, surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 0, action: "reply", requestId, expectedStateRevision: 0, payload: { text: "summarize" } });
   return {
-    server, published, host, log, outcomes, receipts, results, set, reply,
+    server, published, latency, host, log, outcomes, receipts, results, set, reply,
     read: () => server.app.read("viewer:test", identity),
     line: () => (state.notice ? noticeText(state.notice) : null),
     /** ONE dispatch of the surface: its effects are one gesture, made by a real input event. */
@@ -216,5 +225,80 @@ describe("the bridge when the surface leaves its program while a write is out", 
     await sleep(700);
     expect(requests.map((r) => [r.input.operationId ?? r.input.requestId, r.input.sourceRevision])).toEqual([["w.1", 1]]);
     expect(api.read()?.revision ?? 0).toBe(0);
+  });
+
+  // "Decided to send" is not "out". Between the two the bridge may wait (its simulated
+  // latency); only a write that was handed to the transport keeps its envelope and is
+  // answered by its own request.
+  it("the surface becomes a preview while the first write is only SCHEDULED (the simulated delay): it never leaves, and is answered as not saved", async () => {
+    api = await setup();
+    api.latency.ms = 300;
+    api.host.onResult(...authority(1));
+    api.click(api.set("w.1", "first", "scheduled"));
+    api.click(api.set("w.2", "second", "queued"), api.reply("act.1"));
+    await sleep(50);
+    expect(requests).toEqual([]);
+    api.host.onResult(...preview());
+    // All three at once: none of them was out.
+    expect(api.receipts.get("w.1")).toMatchObject({ type: "denied", operationId: "w.1", code: "PREVIEW_NOT_FINISHED" });
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "denied", operationId: "w.2", code: "PREVIEW_NOT_FINISHED" });
+    expect(api.results.get("act.1")).toMatchObject({ status: "not sent: PREVIEW_NOT_FINISHED" });
+    expect(api.line()).toContain("this interface is still being written");
+    // The delay passes: nothing was, and nothing is, sent.
+    await sleep(700);
+    expect(requests).toEqual([]);
+    expect(api.read()?.revision ?? 0).toBe(0);
+    // Published again: a new click is sent (after its own delay), alone.
+    api.host.onResult(...authority(1, 2));
+    api.click(api.set("w.3", "third", "after"));
+    await until(() => api.receipts.has("w.3"), "a write after the preview");
+    expect(api.receipts.get("w.3")).toMatchObject({ type: "accepted", revision: 1, state: { third: "after" } });
+    expect(requests.map((r) => [r.input.operationId, r.input.sourceRevision])).toEqual([["w.3", 1]]);
+  });
+
+  it("the surface gets a NEW revision while the first write is only scheduled: it never leaves under the old revision; the next click goes out under the new one", async () => {
+    api = await setup();
+    api.latency.ms = 300;
+    api.host.onResult(...authority(1));
+    api.click(api.set("w.1", "first", "scheduled"));
+    api.click(api.set("w.2", "second", "queued"), api.reply("act.1"));
+    await sleep(50);
+    api.published.revision = 2;
+    api.host.onResult(...authority(2));
+    expect(api.receipts.get("w.1")).toMatchObject({ type: "denied", code: "STALE_EVENT" });
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "denied", code: "STALE_EVENT" });
+    expect(api.results.get("act.1")).toMatchObject({ status: "not sent: STALE_EVENT" });
+    expect(api.line()).toContain("replaced by a newer version");
+    await sleep(700);
+    expect(requests).toEqual([]);
+    api.click(api.set("w.3", "third", "in version 2"));
+    await until(() => api.receipts.has("w.3"), "a write in version 2");
+    expect(api.receipts.get("w.3")).toMatchObject({ type: "accepted", revision: 1, state: { third: "in version 2" } });
+    expect(requests.map((r) => [r.input.operationId, r.input.sourceRevision])).toEqual([["w.3", 2]]);
+  });
+
+  it("the surface becomes a preview between a first attempt that got no answer and its retry: the SAME envelope is asked again (its fate is unknown, and only that id can tell), its answer is recorded, and nothing else leaves", async () => {
+    api = await setup();
+    api.host.onResult(...authority(1));
+    // The first attempt is handed to the transport and gets no answer.
+    broken.next = 1;
+    api.click(api.set("w.1", "first", "unknown fate"));
+    api.click(api.set("w.2", "second", "queued"), api.reply("act.1"));
+    await until(() => requests.length === 1, "the first attempt");
+    api.host.onResult(...preview());
+    // W1 was OUT: it is not answered here. What was behind it is.
+    expect(api.receipts.has("w.1")).toBe(false);
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "denied", code: "PREVIEW_NOT_FINISHED" });
+    expect(api.results.get("act.1")).toMatchObject({ status: "not sent: PREVIEW_NOT_FINISHED" });
+    // The retry (about half a second later): the same id, the same revision, the same body.
+    await until(() => api.receipts.has("w.1"), "the retried write's answer");
+    expect(api.receipts.get("w.1")).toMatchObject({ type: "accepted", operationId: "w.1", revision: 1, state: { first: "unknown fate" } });
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[0]!.input).toMatchObject({ operationId: "w.1", sourceRevision: 1 });
+    await sleep(700);
+    expect(requests).toHaveLength(2);
+    expect(api.read()).toMatchObject({ revision: 1, state: { first: "unknown fate" } });
+    expect(api.read()!.state).not.toHaveProperty("second");
   });
 });

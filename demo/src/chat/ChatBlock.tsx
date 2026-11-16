@@ -231,6 +231,19 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     return () => clearInterval(id);
   }, []);
   const onDiagnostics = useCallback((found: readonly Diagnostic[], context: { kind: string }) => {
+    // The session holds a second write back until the first is answered (one is out per
+    // surface). When the program is replaced meanwhile it takes those held changes back
+    // itself and says so here, and nowhere else: they never became requests, so no receipt
+    // will ever speak of them. Said on the block like a refused write: "replaced by a newer
+    // version ... not saved". (The one that WAS sent is listed by the session too; its own
+    // answer speaks for it.)
+    for (const diagnostic of found) {
+      if (diagnostic.code !== "STATE_CONFLICT" || diagnostic.phase !== "state" || !/^the source changed from revision/.test(diagnostic.message)) continue;
+      const listed = /not sent again: (.+)$/.exec(diagnostic.message)?.[1]?.split(", ") ?? [];
+      const unsent = listed.filter((operationId) => !madeAt.current.has(`w:${operationId}`));
+      // Every one of them is of the click it was made in; a list that could not be read is still one thing to say.
+      for (const operationId of listed.length === 0 ? ["withdrawn"] : unsent) noticed(reduceNotice(noticeState.current, { kind: "write", result: "denied", code: "STALE_EVENT", gesture: book.of("write", operationId), request: `w:${operationId}` }));
+    }
     for (const diagnostic of found) diagnostics.current.push({ n: ++counter.current, kind: context.kind, diagnostic, expected: expected(diagnostic, info.current.status) });
     if (diagnostics.current.length > MAX_LINES) diagnostics.current.splice(0, diagnostics.current.length - MAX_LINES);
     dirty.current = true;

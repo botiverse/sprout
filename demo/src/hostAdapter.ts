@@ -128,7 +128,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
   /** How many times pending writes were taken back (a conflict, a denial, a newer snapshot). */
   let discards = 0;
+  /** Writes this binding has decided to send (the coordinator's outbound proposal was taken). */
   const sent = new Set<string>();
+  /**
+   * Writes that were HANDED TO THE TRANSPORT (connection.request was called for them at
+   * least once). Only these are "out": between the decision to send and the hand-over
+   * there can be a wait (the simulated latency), and a write that is still in that wait
+   * when its program is left has not gone anywhere and must not go.
+   */
+  const handed = new Set<string>();
   const chains = new Map<string, Chain>();
   const waiting: WaitingAction[] = [];
 
@@ -168,10 +176,18 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   async function transmit(input: ProposeStateInput): Promise<void> {
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
+    // Only scheduled so far. Its binding was retired meanwhile: it was withdrawn and answered
+    // there (leaveSource), and it never leaves the page.
+    if (retired || disposed) return;
     const outcome = await untilAnswered<ProposeStateOutcome>(
       `write ${input.operationId}`,
+      // The hand-over. From here the request is OUT with this envelope. A later attempt of
+      // the loop (no answer came) sends the SAME envelope again under the same id, also
+      // after its binding was retired: whether the first attempt was applied is not known,
+      // and asking again under that id is the only way to learn it and to record it. It is
+      // never a new request and never another revision.
       // 507: the server's record quota, with a denied outcome in the body.
-      async () => (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507])).outcome,
+      async () => (handed.add(input.operationId), (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507])).outcome),
       (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
     );
     if (outcome && !disposed) onOutcome(outcome);
@@ -241,8 +257,9 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       action.reply({ requestId: action.input.requestId, ...where, status: `not sent: ${code}` });
     }
     for (const chain of new Set(chains.values())) {
-      // Out (or on its way out): answered by its own request.
-      if (chain.ids.some((id) => sent.has(id))) {
+      // Out (handed to the transport): answered by its own request. One that was only
+      // scheduled is withdrawn with the rest.
+      if (chain.ids.some((id) => handed.has(id))) {
         chain.broken = true;
         continue;
       }
@@ -251,7 +268,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       chain.reply({ type: "denied", ...where, operationId: chain.effectId, code });
     }
     // An initialisation that was not sent belongs to the old program too; the new one makes its own.
-    if (initReply && !sent.has(initReply.id)) initReply = null;
+    if (initReply && !handed.has(initReply.id)) initReply = null;
   }
 
   // ---- actions ------------------------------------------------------------------------------
@@ -289,20 +306,27 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     }
   }
 
-  const unsubscribePush = connection.onPush(identity.scopeId, identity.surfaceId, onPush);
+  let unsubscribePush: () => void = () => undefined;
 
   return {
     coordinator,
     drain,
+    /** Begins to take the server's snapshots (the newest known one at once). Called when the
+     *  pane holds this binding: a snapshot goes to the surface, whose result comes back here. */
+    start() {
+      if (!retired) unsubscribePush = connection.onPush(identity.scopeId, identity.surfaceId, onPush);
+    },
+    /** A write was decided on and has not been handed to the transport yet (it waits out the simulated latency). */
+    scheduled: () => [...sent].some((id) => !handed.has(id)),
     /** The surface runs another revision of the host's now (the caller tells the coordinator which). */
     leave: leaveSource,
     /** The surface is bound to no published source any more: see makeBinding. */
-    retire(code: "PREVIEW_NOT_FINISHED") {
+    retire(code: "PREVIEW_NOT_FINISHED" | "STALE_EVENT") {
       leaveSource(code);
       retired = true;
       unsubscribePush();
     },
-    dispose: unsubscribePush,
+    dispose: () => unsubscribePush(),
     proposeState(effect: Parameters<NonNullable<SproutHostAdapters["proposeState"]>>[0], reply: Reply<StateReceipt>) {
       if (effect.type === "initState") {
         // Exactly one create-if-absent per finished source, with its own operation id.
@@ -425,12 +449,21 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       // Bound to a source of the host's: a new binding after a preview (or at the start); on
       // the present one, another revision withdraws what this bridge still held for the old
       // program, before the coordinator is told the new number (bind, below).
-      if (!binding) binding = makeBinding();
+      let fresh = false;
+      if (!binding) fresh = true;
       else if (was !== null && now !== was) {
         token = null;
-        binding.leave("STALE_EVENT");
+        // A write that was decided on and has not left yet must not leave under the old
+        // revision, and the coordinator (which counts it as in flight) has no way to take it
+        // back: that binding is retired, and the new revision gets a binding of its own.
+        if (binding.scheduled()) {
+          binding.retire("STALE_EVENT");
+          fresh = true;
+        } else binding.leave("STALE_EVENT");
       }
-      const coordinator = binding.coordinator;
+      if (fresh) binding = makeBinding();
+      const present = binding!;
+      const coordinator = present.coordinator;
       const envelope = result.frame?.envelope;
       // The host's revision, as the surface was given it and the session carried it (the envelope's is the same number).
       if (envelope) committed = { sourceRevision: now, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
@@ -442,6 +475,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       // token never outlives the frame it was minted on.
       if (kind === "dispatch") queueMicrotask(bind);
       else bind();
+      // Last: the snapshot it brings goes to the surface, and the surface's result comes back into this function.
+      if (fresh) present.start();
     },
     attach(next) {
       if (element) for (const name of GESTURE_EVENTS) element.removeEventListener(name, onGesture, true);

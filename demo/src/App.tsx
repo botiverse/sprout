@@ -162,6 +162,8 @@ export function App() {
   // ---- demo-server ------------------------------------------------------------------------
   const [connection] = useState(() => new ServerConnection());
   const [link, setLink] = useState<{ status: ConnectionStatus; detail?: string }>({ status: connection.token ? "connecting" : "no-token" });
+  const [transport, setTransport] = useState(connection.transport);
+  useEffect(() => connection.onTransport(setTransport), [connection]);
   const [health, setHealth] = useState<{ provider: string; model: string | null } | null>(null);
   const [turns, setTurns] = useState<TurnEntry[]>([]);
   const turnsRef = useRef<TurnEntry[]>([]);
@@ -251,7 +253,7 @@ export function App() {
           <h1>Sprout</h1>
           <div className="muted">An agent answers with a working interface, drawn natively inside the message. Its state is shared, and its buttons can call the agent back.</div>
         </div>
-        <div className={`status status-${link.status}`} data-testid="server-status">{serverLine}</div>
+        <div className={`status status-${link.status}`} data-testid="server-status" data-transport={transport}>{serverLine}{transport === "poll" && connection.token ? <span className="muted" data-testid="transport-note" title="Streamed responses did not arrive (or #transport=poll was asked for): the page asks the server in long polls instead."> · polling</span> : null}</div>
       </header>
 
       <section className="ask panel">

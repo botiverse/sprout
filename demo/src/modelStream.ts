@@ -5,14 +5,16 @@
  *
  * Two implementations:
  *   - ServerModelStream: demo-server's POST /api/generate (the agent's answer as numbered
- *     SSE segments), with the genui block cut out of the answer as it arrives;
+ *     segments: an SSE body, or long polls of the same events when the connection polls,
+ *     see serverClient.ts), with the genui block cut out of the answer as it arrives;
  *   - ReplayModelStream: a text the page already has, cut into chunks on a timer. Offline;
  *     not a model and not a network stream.
  *
  * THE TRANSPORT RULES ServerModelStream keeps (DECISIONS-step5 item 15(2)):
  *   - one run is bound to the server's streamId; a segment is placed by its sequence
  *     number and its UTF-16 offset in the answer (the UTF-8 decoding across network
- *     chunks is readSse's);
+ *     chunks is readSse's). The polled transport feeds the same events into the same
+ *     placement: a poll answered twice is segments arriving again;
  *   - a segment that arrives again with the same text is a no-op, with another text the
  *     run fails (SOURCE_CONFLICT); a segment ahead of its turn waits in a buffer of at
  *     most 16, a gap that does not close fails the run: nothing is skipped;
@@ -167,9 +169,10 @@ export class ServerModelStream implements ModelStream {
         live = false;
         events.onDone({ length: sourceLength });
       } else if (event.type === "error") fail(event.message);
+      else if (event.type === "cancelled") fail(event.reason === "abandoned" ? "the server stopped the turn: its stream was not being read" : "the turn was cancelled");
     };
     this.connection
-      .stream("/api/generate", { viewerId: this.viewerId, prompt: request.prompt, ...(request.surface ? { surface: request.surface } : {}) }, controller.signal, onEvent)
+      .generate({ viewerId: this.viewerId, prompt: request.prompt, ...(request.surface ? { surface: request.surface } : {}) }, controller.signal, onEvent)
       // The response ended. Without `done` that is not a completion.
       .then(() => void (completed || fail("the stream ended before it was complete")))
       .catch((error: unknown) => fail(error instanceof Error ? error.message : "the stream failed"));

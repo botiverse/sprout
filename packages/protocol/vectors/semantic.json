@@ -1,0 +1,201 @@
+{
+  "format": "genui.semantic-vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Hand-derived vectors. Every expected value in this file was written by reasoning from the protocol's rules, not produced by running an implementation; no script writes this file. An implementation that disagrees with it is wrong, or the rule is. ids: what the guest runtime names a keyed child. frames: what a validator makes of a frame (catalog.basic.json, profile portable/1; one reference table per case with references: true); only rejected, needsFullSnapshot, codes and, when present, tree are compared. events: whether an event may reach the guest, given the frame the session has committed.",
+  "catalog": "catalog.basic.json",
+  "ids": {
+    "description": "A component renders <Stack>{keys.map((k) => <Text key={k}>x</Text>)}<Text>no key</Text></Stack>. The root component is item 0 of the root (/n:0), what it returns is /n:0/r (the Stack). The Stack has two children: the array of keyed texts (child 0, /n:0/r/n:0) and the text without a key (child 1). A keyed child is k:<key> with ~ written ~0 and / written ~1 (first ~, then /), so no key can add a level or spell another segment. The sixth key repeats the first: its identity is its position in the array, n:5, and the guest reports DUPLICATE_KEY.",
+    "keys": ["a", "a/b", "a~b", "~1", "a~1b", "a", "n:0", ""],
+    "expectIds": [
+      "/n:0/r/n:0/k:a",
+      "/n:0/r/n:0/k:a~1b",
+      "/n:0/r/n:0/k:a~0b",
+      "/n:0/r/n:0/k:~01",
+      "/n:0/r/n:0/k:a~01b",
+      "/n:0/r/n:0/n:5",
+      "/n:0/r/n:0/k:n:0",
+      "/n:0/r/n:0/k:",
+      "/n:0/r/n:1"
+    ],
+    "expectGuestCodes": ["DUPLICATE_KEY"]
+  },
+  "frames": [
+    {
+      "name": "escaped keys are different ids and are kept exactly as sent",
+      "description": "The validator does not parse an id. k:a~1b (key a/b) and k:a~01b (key a~1b) are two nodes; nothing is cut, unescaped or renamed.",
+      "steps": [
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1,
+            "root": [
+              { "i": "/n:0/r", "g": "c", "t": "Stack", "c": [
+                { "i": "/n:0/r/n:0/k:a~1b", "g": "c", "t": "Text", "c": ["slash"] },
+                { "i": "/n:0/r/n:0/k:a~01b", "g": "c", "t": "Text", "c": ["tilde one"] },
+                { "i": "/n:0/r/n:0/k:~0", "g": "c", "t": "Text", "c": ["tilde"] }
+              ] }
+            ]
+          },
+          "expect": {
+            "codes": [],
+            "tree": [
+              { "i": "/n:0/r", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [
+                { "i": "/n:0/r/n:0/k:a~1b", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["slash"] },
+                { "i": "/n:0/r/n:0/k:a~01b", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["tilde one"] },
+                { "i": "/n:0/r/n:0/k:~0", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["tilde"] }
+              ] }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "one id in two different branches refuses the whole frame",
+      "description": "The two nodes with the id /dup are not siblings. Uniqueness is over the whole tree, so the frame's identities cannot be relied on: rejected, the host keeps the frame it had. Nothing is renamed to make it pass.",
+      "steps": [
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1,
+            "root": [
+              { "i": "/n:0", "g": "c", "t": "Stack", "c": [{ "i": "/dup", "g": "c", "t": "Text", "c": ["a"] }] },
+              { "i": "/n:1", "g": "c", "t": "Stack", "c": [{ "i": "/dup", "g": "c", "t": "Text", "c": ["b"] }] }
+            ]
+          },
+          "expect": { "rejected": true, "codes": ["INVALID_FRAME"] }
+        }
+      ]
+    },
+    {
+      "name": "a missing reference fails without changing the table",
+      "description": "Step 1 defines part 1 (the table is { 1 }, last committed frame 1). Step 2 is based on 1, defines part 2 and refers to part 7, which does not exist: the frame is rejected with needsFullSnapshot, and because a failed frame changes nothing, part 2 is NOT in the table and the last committed frame is still 1. Step 3 (based on 1, as step 2 was not committed) refers to part 2: missing, which shows step 2 left nothing behind. Step 4 (based on 1) refers to part 1 only: it resolves to the node of step 1, which shows the table was not emptied either.",
+      "references": true,
+      "steps": [
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1, "references": { "epoch": 1, "baseFrameRevision": 0 },
+            "root": [{ "i": "/a", "g": "c", "t": "Stack", "c": [{ "i": "/a/kept", "g": "c", "t": "Text", "d": 1, "c": ["kept"] }] }]
+          },
+          "expect": {
+            "codes": [],
+            "tree": [{ "i": "/a", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [{ "i": "/a/kept", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["kept"] }] }]
+          }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 2, "references": { "epoch": 1, "baseFrameRevision": 1 },
+            "root": [{ "i": "/a", "g": "c", "t": "Stack", "c": [{ "r": 1 }, { "i": "/a/new", "g": "c", "t": "Text", "d": 2, "c": ["new"] }, { "r": 7 }] }]
+          },
+          "expect": { "rejected": true, "needsFullSnapshot": true, "codes": ["MISSING_REFERENCE"] }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 3, "references": { "epoch": 1, "baseFrameRevision": 1 },
+            "root": [{ "i": "/a", "g": "c", "t": "Stack", "c": [{ "r": 1 }, { "r": 2 }] }]
+          },
+          "expect": { "rejected": true, "needsFullSnapshot": true, "codes": ["MISSING_REFERENCE"] }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 4, "references": { "epoch": 1, "baseFrameRevision": 1 },
+            "root": [{ "i": "/a", "g": "c", "t": "Stack", "c": [{ "r": 1 }] }]
+          },
+          "expect": {
+            "codes": [],
+            "tree": [{ "i": "/a", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [{ "i": "/a/kept", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["kept"] }] }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "a frame based on a frame the host did not commit",
+      "description": "Step 1 is committed (frame 1). Step 2 says it is based on frame 2, which this host never committed (it was lost or refused): FRAME_BASE_MISMATCH with needsFullSnapshot, although part 1 exists. Step 3 is the full snapshot the host asked for: a new epoch, base 0, no reference; it replaces the table. Step 4 is based on it and resolves the new part 1.",
+      "references": true,
+      "steps": [
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1, "references": { "epoch": 1, "baseFrameRevision": 0 },
+            "root": [{ "i": "/t", "g": "c", "t": "Text", "d": 1, "c": ["one"] }]
+          },
+          "expect": { "codes": [], "tree": [{ "i": "/t", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["one"] }] }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 3, "references": { "epoch": 1, "baseFrameRevision": 2 },
+            "root": [{ "r": 1 }]
+          },
+          "expect": { "rejected": true, "needsFullSnapshot": true, "codes": ["FRAME_BASE_MISMATCH"] }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 4, "references": { "epoch": 2, "baseFrameRevision": 0 },
+            "root": [{ "i": "/t", "g": "c", "t": "Text", "d": 1, "c": ["two"] }]
+          },
+          "expect": { "codes": [], "tree": [{ "i": "/t", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["two"] }] }
+        },
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 5, "references": { "epoch": 2, "baseFrameRevision": 4 },
+            "root": [{ "r": 1 }]
+          },
+          "expect": { "codes": [], "tree": [{ "i": "/t", "g": "c", "t": "Text", "p": {}, "e": {}, "c": ["two"] }] }
+        }
+      ]
+    },
+    {
+      "name": "the kind is the host's, whatever the guest claims",
+      "description": "Under portable/1 a Button is a catalog component (c) although the frame says h, and div is a portable primitive (p) although the frame says c. No diagnostic: the claim is simply not read.",
+      "steps": [
+        {
+          "frame": {
+            "protocol": "genui.tree/1", "runtimeEpoch": 1, "frameRevision": 1,
+            "root": [{ "i": "/x", "g": "h", "t": "Button", "c": ["b"] }, { "i": "/y", "g": "c", "t": "div" }]
+          },
+          "expect": {
+            "codes": [],
+            "tree": [{ "i": "/x", "g": "c", "t": "Button", "p": {}, "e": {}, "c": ["b"] }, { "i": "/y", "g": "p", "t": "div", "p": {}, "e": {}, "c": [] }]
+          }
+        }
+      ]
+    }
+  ],
+  "events": {
+    "description": "A surface 's1'. Three committed states, in order. A: the first part has arrived (epoch 3, frame 5). B: a chunk was appended and a second button exists; the guest instance is the same, so the epoch is still 3, and the first button is still in the tree (frame 6). C: the source was finished and the guest instance replaced: epoch 4, frames start again at 1, the second button is gone. 'committed.runtimeEpoch' is the epoch of the guest instance the session runs; 'committed.frame' is the envelope of the committed frame. An event is live only if surface, epoch, frame, node id, event name and handler all are the committed frame's.",
+    "states": {
+      "A": {
+        "surfaceId": "s1", "runtimeEpoch": 3, "tableIsCurrent": true, "frame": { "runtimeEpoch": 3, "frameRevision": 5 },
+        "tree": [{ "i": "s", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [{ "i": "s/first", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 0, "e": 3 } }, "c": ["first"] }] }]
+      },
+      "B": {
+        "surfaceId": "s1", "runtimeEpoch": 3, "tableIsCurrent": true, "frame": { "runtimeEpoch": 3, "frameRevision": 6 },
+        "tree": [{ "i": "s", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [
+          { "i": "s/first", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 0, "e": 3 } }, "c": ["first"] },
+          { "i": "s/second", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 1, "e": 3 } }, "c": ["second"] }
+        ] }]
+      },
+      "C": {
+        "surfaceId": "s1", "runtimeEpoch": 4, "tableIsCurrent": true, "frame": { "runtimeEpoch": 4, "frameRevision": 1 },
+        "tree": [{ "i": "s", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [{ "i": "s/first", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 0, "e": 4 } }, "c": ["first"] }] }]
+      },
+      "C-before-its-first-frame": {
+        "surfaceId": "s1", "runtimeEpoch": 4, "tableIsCurrent": false, "frame": { "runtimeEpoch": 3, "frameRevision": 6 },
+        "tree": [{ "i": "s", "g": "c", "t": "Stack", "p": {}, "e": {}, "c": [
+          { "i": "s/first", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 0, "e": 3 } }, "c": ["first"] },
+          { "i": "s/second", "g": "c", "t": "Button", "p": {}, "e": { "click": { "h": 1, "e": 3 } }, "c": ["second"] }
+        ] }]
+      }
+    },
+    "cases": [
+      { "name": "the first button, in the frame that shows it", "state": "A", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 5, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "live" },
+      { "name": "the first button after the appended chunk: the part is still there, same epoch, the new frame", "state": "B", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "live" },
+      { "name": "the new button of the appended chunk", "state": "B", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/second", "name": "click", "handler": 1 }, "expect": "live" },
+      { "name": "an event still labelled with frame 5 after frame 6 was committed", "state": "B", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 5, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "stale" },
+      { "name": "the second button's handler id sent for the first button", "state": "B", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 1 }, "expect": "stale" },
+      { "name": "an event name the node does not have", "state": "B", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "change", "handler": 0 }, "expect": "stale" },
+      { "name": "an event for another surface", "state": "B", "event": { "surfaceId": "s2", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "stale" },
+      { "name": "the old epoch's first button after the guest was replaced", "state": "C", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "stale" },
+      { "name": "the same button under the new epoch and its frame", "state": "C", "event": { "surfaceId": "s1", "epoch": 4, "frameRevision": 1, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "live" },
+      { "name": "the removed button, relabelled with the new epoch and frame", "state": "C", "event": { "surfaceId": "s1", "epoch": 4, "frameRevision": 1, "nodeId": "s/second", "name": "click", "handler": 1 }, "expect": "stale" },
+      { "name": "the guest was replaced and has not rendered yet: the old tree is on screen, its handlers are gone", "state": "C-before-its-first-frame", "event": { "surfaceId": "s1", "epoch": 3, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "stale" },
+      { "name": "the same, claiming the new epoch", "state": "C-before-its-first-frame", "event": { "surfaceId": "s1", "epoch": 4, "frameRevision": 6, "nodeId": "s/first", "name": "click", "handler": 0 }, "expect": "stale" }
+    ]
+  }
+}

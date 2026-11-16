@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { GUEST_MAX_DEPTH, GUEST_MAX_NODES, MAX_GUEST_DIAGNOSTICS, MAX_LOG_CHARS, MAX_RENDER_PASSES, MAX_SHARED_STATE_CHARS, MAX_TIMERS, MIN_TIMER_DELAY_MS, PRIMITIVE_TAGS, PROTOCOL } from "@genui/protocol";
 import type { GuestFrame, WireNode } from "@genui/protocol";
 import { compile } from "./helpers/legacyCompile";
+import semantic from "../../protocol/vectors/semantic.json";
 import { SANDBOX_RUNTIME, createBlock, initEngine } from "../src/index";
 import type { SandboxBlock, TickResult } from "../src/index";
 
@@ -47,6 +48,16 @@ describe("the frame the guest emits", () => {
     // position or add a level.
     expect(ids).toEqual(["/n:0/r/n:0/k:a~1b", "/n:0/r/n:0/k:a~01b", "/n:0/r/n:0/k:~0", "/n:0/r/n:0/k:n:0", "/n:0/r/n:0/k:plain", "/n:0/r/n:1"]);
     expect(new Set(ids).size).toBe(ids.length);
+    b.dispose();
+  });
+
+  it("vectors/semantic.json, ids: the hand-derived ids of keyed children", () => {
+    const b = mount();
+    b.load(compile(`export default function A() { return <Stack>{${JSON.stringify(semantic.ids.keys)}.map((k) => <Text key={k}>x</Text>)}<Text>no key</Text></Stack>; }`));
+    const f = frame(b.render());
+    expect(el(f.root[0]).i).toBe("/n:0/r");
+    expect(el(f.root[0]).c!.map((c) => el(c).i)).toEqual(semantic.ids.expectIds);
+    expect(f.diagnostics!.map((d) => d.code)).toEqual(semantic.ids.expectGuestCodes);
     b.dispose();
   });
 

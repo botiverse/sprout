@@ -4,6 +4,7 @@
     "noEmit": true,
     "lib": ["ES2022", "DOM"],
     "types": [],
+    "resolveJsonModule": true,
     "paths": {
       "@genui/compiler": ["../compiler/src/index.ts"],
       "@genui/protocol": ["../protocol/src/index.ts"],

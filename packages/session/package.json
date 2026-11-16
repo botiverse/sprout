@@ -7,9 +7,14 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
@@ -23,6 +28,7 @@
     "@genui/validator": "workspace:*"
   },
   "devDependencies": {
+    "ajv": "^8.20.0",
     "esbuild": "^0.28.2",
     "typescript": "6.0.3",
     "vitest": "^5.0.3"

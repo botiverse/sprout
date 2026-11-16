@@ -255,6 +255,9 @@ importers:
         specifier: workspace:*
         version: link:../validator
     devDependencies:
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2

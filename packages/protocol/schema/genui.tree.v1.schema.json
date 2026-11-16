@@ -18,6 +18,7 @@
     "surfaceId": { "type": "string", "minLength": 1, "description": "Host: the stable id of the surface." },
     "sourceRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the source the frame was made from." },
     "stateRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the confirmed shared state the frame was made from." },
+    "surfaceGeneration": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Host: the persistent generation of this surface id (a reused id starts a new one). Not the runtime epoch." },
     "catalogId": { "type": "string", "minLength": 1, "description": "Host: the catalog the frame was validated against." },
     "catalogVersion": { "type": "string", "minLength": 1 },
     "profile": { "enum": ["portable/1", "web-open/1"], "description": "Host: the surface's profile." },

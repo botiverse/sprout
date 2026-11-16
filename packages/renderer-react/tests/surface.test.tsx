@@ -398,13 +398,17 @@ describe("a stream handle that ends without a completion (ruling 15(2))", () => 
     expect(box().getAttribute("data-sprout-status")).toBe("preview");
     expect(box().getAttribute("data-sprout-inert")).toBe("source-replaced");
     expect(box().querySelector("[data-sprout-problems]")!.textContent).not.toContain("stopped");
+    // One statement about the picture, not two that disagree: no "what you change here may reset" on a read-only one.
+    expect(box().querySelector("[data-sprout-preview-note]")).toBe(null);
     expect(box().querySelector("[data-code]")).toBe(null);
     // The old preview is still the picture, and still read-only.
     expect(text(m.container)).toBe("count 0");
     expect(tree(m.container).hasAttribute("inert")).toBe(true);
     // The old run's late data does nothing; the new run draws and finishes.
     expect(first.appendSource(HELLO.slice(CUT))).toBe(false);
-    second.appendSource(HELLO);
+    second.appendSource(HELLO.slice(0, CUT));
+    expect([box().getAttribute("data-sprout-inert"), box().querySelector("[data-sprout-preview-note]") !== null]).toEqual([null, true]);
+    second.appendSource(HELLO.slice(CUT));
     expect(second.finishSource({ length: HELLO.length })).toBe(true);
     expect([box().getAttribute("data-sprout-status"), box().getAttribute("data-sprout-inert")]).toEqual(["ready", null]);
     button(m.container, "add").click();

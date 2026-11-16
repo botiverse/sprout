@@ -635,8 +635,12 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const shown = streaming ? view.problems.filter((p) => p.incomplete !== true && p.code !== "COMPILE_ERROR" && p.code !== "NO_ROOT_COMPONENT") : view.problems;
   const problems = shown.length > 0 || view.inertReason !== null ? <Problems problems={shown} view={{ status: view.status, inert: view.inert, inertReason: view.inertReason, hasTree: tree !== null }} render={props.renderProblems} /> : null;
   // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
-  const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;
-  const note = streaming && tree !== null && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
+  // Not beside a read-only picture (the previous version while a new one arrives, an
+  // old preview): "what you change here may reset" is false there, and the line that
+  // says why it does not respond is already shown (seen side by side in Chromium).
+  const previewNote = streaming && tree !== null && !view.inert;
+  const customNote = previewNote ? props.renderPreviewNote?.() : undefined;
+  const note = previewNote && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
   // Ruling 5: a write without an answer is said for as long as it lasts, with the way
   // to try the SAME request again. It is not shown as saved and not as failed.
   const retry = useCallback(() => {

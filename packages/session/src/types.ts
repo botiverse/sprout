@@ -327,6 +327,10 @@ export interface GuestRuntimeIdentity {
   readonly guestRuntimeVersion: string;
   readonly sha256: string;
   readonly abiVersion: number;
+  /** true: prepare() computed the digest of the script it evaluates and it is `sha256`.
+   *  false / absent: not verified here (no WebCrypto digest on this platform, or an
+   *  injected factory); `sha256` is then only what the build says. */
+  readonly digestVerified?: boolean;
 }
 
 export interface CompilerApi {

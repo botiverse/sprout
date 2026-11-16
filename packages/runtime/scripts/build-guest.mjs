@@ -31,7 +31,10 @@ async function guestSource() {
 
 /** The host ABI's version. Raise it when an entry point, a required binding or a calling
  *  rule changes incompatibly (the lists below are read off the script, this number is not). */
-export const ABI_VERSION = 1;
+export const ABI_VERSION = 2;
+/** Bindings the script refuses to start without, and entry points a host may leave uncalled. */
+export const REQUIRED_BINDINGS = ["__enter", "__log", "__now"];
+const OPTIONAL_ENTRIES = ["__cellStats", "__delta"];
 
 /** What each entry point is for, takes and returns. The NAMES and PARAMETERS come from the
  *  script; an entry without a line here, or a line without an entry, fails the build. */
@@ -50,9 +53,9 @@ const ENTRY_NOTES = {
   __cellStats: ["diagnostics of the cells / references caches (optional)", "none", "JSON { hits, misses, refs, cellEpoch, refEpoch }"],
 };
 const BINDING_NOTES = {
-  __log: "function (level: string, message: string): console.* of the program and the runtime's own warnings. Synchronous; the return value is ignored; must not throw.",
-  __now: "function (): number, the host's monotonic clock in ms. Synchronous. performance.now() and timer deadlines follow it.",
-  __enter: "function (): 1 | 0. Called by every entry point before it runs: the host answers 1 exactly once per host call into the guest and 0 otherwise, so program code cannot call an entry point from inside a call. Optional: without it entry points are not guarded.",
+  __log: "function (level: string, message: string): console.* of the program and the runtime's own warnings. REQUIRED. Synchronous; the return value is ignored; must not throw.",
+  __now: "function (): number, the host's monotonic clock in ms. REQUIRED. Synchronous. performance.now() and timer deadlines follow it.",
+  __enter: "function (name: string): 1 | 0. REQUIRED (the script throws while it is evaluated without it). Called by every entry point before it runs, with the entry point's own name: the host answers 1 exactly once per host call into the guest, and only for the entry point it is calling, and 0 otherwise, so program code cannot call an entry point from inside a call. A host must also check, after evaluating the script, that the binding is gone from the global and that an entry point it did not arm throws.",
   __denied: "function (what: string, origin: string, detail: string): the program tried a shared write, raft.reply or raft.openLink outside an event handler (origin names where: the render, a timer, the module body ...); the attempt was dropped. Optional: without it a warning goes to __log.",
   __sharedWrite: "function (json: string): a useSharedState setter ran in an event handler; json is the WHOLE shared object as JSON text (at most 64 KB). Synchronous. Optional: without it setters change the guest's copy only.",
   raft: "object { reply(text: string), openLink(url: string) }: the program's two requests to the host, called only from an event handler (the guest enforces it). Synchronous, return value ignored. Optional: missing functions are no-ops.",
@@ -62,10 +65,29 @@ const CAPABILITY_PROBES = ["useState", "useReducer", "useMemo", "useCallback", "
 
 /** Evaluates the script against a bare global and reads the ABI off it. */
 export function readAbi(source) {
-  const store = {};
+  // The required bindings are given (the script throws without them); it takes them off the global.
+  const given = Object.fromEntries(REQUIRED_BINDINGS.map((name) => [name, () => 1]));
+  const store = { ...given };
   const wanted = new Set();
-  const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && !(key in target) && wanted.add(key), target[key]) });
+  const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && (!(key in target) || target[key] === given[key]) && wanted.add(key), target[key]) });
   new Function("globalThis", source)(bare);
+  for (const name of REQUIRED_BINDINGS) if (name in store) throw new Error(`the script leaves the required binding ${name} on the global`);
+  let unguarded = true;
+  try {
+    const probe = { ...given, __enter: () => 0 };
+    new Function("globalThis", source)(probe);
+    probe.__schedule();
+  } catch (error) {
+    unguarded = !/is the host's to call/.test(String(error && error.message));
+  }
+  if (unguarded) throw new Error("an entry point runs although __enter answered 0");
+  let startsWithout = true;
+  try {
+    new Function("globalThis", source)({ __log: () => 1, __now: () => 1 });
+  } catch {
+    startsWithout = false;
+  }
+  if (startsWithout) throw new Error("the script starts without __enter");
   const params = new Map([...source.matchAll(/entry\("(__\w+)", function \(([^)]*)\)/g)].map((m) => [m[1], m[2].split(",").map((p) => p.trim()).filter(Boolean)]));
   const own = Object.getOwnPropertyNames(store);
   // An entry point: a non-enumerable, non-writable function the script defined under a __ name.
@@ -89,8 +111,9 @@ export function readAbi(source) {
   };
   return {
     abiVersion: ABI_VERSION,
-    entryPoints: entryNames.sort().map((name) => ({ name, params: params.get(name) })),
+    entryPoints: entryNames.sort().map((name) => ({ name, params: params.get(name), required: !OPTIONAL_ENTRIES.includes(name) })),
     hostBindings: bindings,
+    requiredBindings: [...REQUIRED_BINDINGS],
     hooks: own.filter((name) => /^use[A-Z]/.test(name) && capability(name) === "implemented").sort(),
     reactNamespace: Object.keys(store.React).sort(),
     programGlobals: own.filter((name) => !name.startsWith("__") && !/^use[A-Z]/.test(name)).sort(),
@@ -131,16 +154,36 @@ callbacks, and the host calls \`__tick\` when one is due.
 
 Each is a non-writable function on the global. Arguments and results are strings and
 numbers only (JSON text for anything structured); a failure is a thrown Error whose
-message the host reports. With \`__enter\` bound, an entry point runs only when the host
-has just armed it (one entry per host call).
+message the host reports. An entry point runs only when the host has just armed it
+(\`__enter\`: one entry per host call, by name). "Required" means a host must find it on
+the global after evaluating the script and refuse the script otherwise; an optional one
+may be left uncalled.
 
-| Entry | Parameters | When the host calls it | Returns |
-|---|---|---|---|
-${abi.entryPoints.map((e) => `| \`${e.name}\` | ${e.params.length ? list(e.params) : "none"}: ${ENTRY_NOTES[e.name][1]} | ${ENTRY_NOTES[e.name][0]} | ${ENTRY_NOTES[e.name][2]} |`).join("\n")}
+| Entry | Required | Parameters | When the host calls it | Returns |
+|---|---|---|---|---|
+${abi.entryPoints.map((e) => `| \`${e.name}\` | ${e.required ? "yes" : "optional"} | ${e.params.length ? list(e.params) : "none"}: ${ENTRY_NOTES[e.name][1]} | ${ENTRY_NOTES[e.name][0]} | ${ENTRY_NOTES[e.name][2]} |`).join("\n")}
+
+### What a host verifies before it makes a surface
+
+1. The file's sha256 is the manifest's (the digest says which file it is, not that it fits).
+2. \`abiVersion\` is the one the host implements.
+3. After evaluating: every required entry point is a function on the global; the
+   required bindings (${list(abi.requiredBindings)}) are no longer on the global (the script took
+   them; evaluation throws when one is missing).
+4. An entry point the host did not arm throws "... is the host's to call".
+
+The script calls its entry points' inner functions directly and keeps the built-ins its
+own logic needs (\`Reflect.apply\`, \`Object.defineProperty\`, \`JSON.parse\` / \`stringify\`,
+the \`Map\` methods, \`Function\`, \`Error\` ...) from before any program ran, so a program
+that replaces \`Function.prototype.apply\` / \`call\` or those built-ins is not handed an
+unguarded function. This is source hardening, not a proof: the host still checks every
+frame (a frame is a claim) and, independently, the kind of call a shared write or an
+action arrived in.
 
 ## 3. Order of calls
 
-1. Create the context; put the bindings of section 1 on its global; evaluate the script.
+1. Create the context; put the bindings of section 1 on its global; evaluate the script;
+   verify it (section 2).
 2. \`__defineHosts(json)\`, then \`__epoch(n)\`.
 3. \`__sharedLoad(json)\` when the host already holds a confirmed shared state.
 4. Load: \`__load(code, requireDefault)\` for a whole program, or \`__loadParts(...)\` per
@@ -186,7 +229,7 @@ export async function guestRuntime() {
   const info = `// GENERATED by scripts/build-guest.mjs from src/sandboxRuntime.ts. Do not edit: run
 // \`node scripts/build-guest.mjs\` after the guest runtime changed (a test compares).
 /** Which guest runtime this package evaluates: the identity of dist/guest-runtime.js. */
-export const GUEST_RUNTIME_INFO = ${JSON.stringify({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion }, null, 2)} as const;
+export const GUEST_RUNTIME_INFO = ${JSON.stringify({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.map((e) => e.name), requiredBindings: manifest.abi.requiredBindings }, null, 2)} as const;
 `;
   return { source, manifest, info, doc: abiDoc(manifest) };
 }

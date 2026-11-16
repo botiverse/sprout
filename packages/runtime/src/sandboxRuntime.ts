@@ -102,16 +102,48 @@
 export const SANDBOX_RUNTIME: string = String.raw`
 (function (G) {
   "use strict";
+  // ---- primordials -------------------------------------------------------------------
+  // This script runs before any program, in the realm the program will run in. A program
+  // can replace every built-in afterwards (Function.prototype.apply / call, Map.prototype
+  // methods, JSON, Object.defineProperty ...). So what the runtime's own logic calls is
+  // taken here, once, and called through Reflect.apply (itself taken here): no internal
+  // function is ever the receiver or an argument of a method that is looked up later.
+  var rApply = Reflect.apply;
+  var defineProp = Object.defineProperty, freeze = Object.freeze, objectIs = Object.is;
+  var hasOwnFn = Object.prototype.hasOwnProperty;
+  function hasOwn(o, k) { return rApply(hasOwnFn, o, [k]); }
+  var jsonParse = JSON.parse, jsonStringify = JSON.stringify;
+  var isArray = Array.isArray, StringC = String, NumberC = Number, ErrorC = Error, FunctionC = Function, ProxyC = Proxy, MapC = Map;
+  var mGet = MapC.prototype.get, mSet = MapC.prototype.set, mDelete = MapC.prototype.delete, mForEach = MapC.prototype.forEach;
+  var mSize = Object.getOwnPropertyDescriptor(MapC.prototype, "size").get;
+  function mapGet(m, k) { return rApply(mGet, m, [k]); }
+  function mapSet(m, k, v) { rApply(mSet, m, [k, v]); }
+  function mapDelete(m, k) { rApply(mDelete, m, [k]); }
+  function mapForEach(m, fn) { rApply(mForEach, m, [fn]); }
+  function mapSize(m) { return rApply(mSize, m, []); }
+  function mapFirstKey(m) {
+    var first, found = false;
+    mapForEach(m, function (v, k) { if (!found) { found = true; first = k; } });
+    return first;
+  }
+  var sSlice = StringC.prototype.slice;
+  function strSlice(s, a, b) { return rApply(sSlice, s, [a, b]); }
+
   var FRAGMENT = { $frag: true };
+  // Host functions are taken out of the global object: agent code cannot call them.
   var hostLog = G.__log;
   delete G.__log;
   var hostNow = G.__now;
   delete G.__now;
-  // Host functions are taken out of the global object: agent code cannot call them.
   var hostEnter = G.__enter;
   delete G.__enter;
   var hostDenied = G.__denied;
   delete G.__denied;
+  // Without these three there is no log, no clock and NO GUARD on the entry points: the
+  // script refuses to start instead of running unguarded.
+  if (typeof hostLog !== "function" || typeof hostNow !== "function" || typeof hostEnter !== "function") {
+    throw new ErrorC("guest runtime: the host bindings __log, __now and __enter are required");
+  }
 
   // ---- origins: what agent code is running, for what it may ask of the host ----------
   // "module" (a program or statement body), "render" (a component body), "effect" (a
@@ -123,23 +155,30 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // by a handler (a timer, a promise) does not inherit the handler's origin.
   var origin = "none";
   function denied(what, detail) {
-    if (typeof hostDenied === "function") hostDenied(what, origin, String(detail).slice(0, 200));
+    if (typeof hostDenied === "function") hostDenied(what, origin, strSlice(StringC(detail), 0, 200));
     else hostLog("warn", what + " from " + origin + " was dropped: only an event handler may do this");
   }
-  // Every entry point below is the host's to call. The host function __enter answers 1
-  // once per call the host makes; agent code that calls an entry point itself (it runs
-  // inside such a call) gets 0 and an error. So agent code cannot dispatch to itself to
-  // look like an event, or load / tick / set the epoch.
+  // Every entry point below is the host's to call. The host function __enter(name)
+  // answers 1 once per call the host makes, for the entry point the host is calling;
+  // agent code that calls an entry point itself (it runs inside such a call) gets 0 and
+  // an error. So agent code cannot dispatch to itself to look like an event, or load /
+  // tick / set the epoch.
+  // The inner function is called DIRECTLY, with its (at most six) parameters by name:
+  // not through fn.apply / fn.call, which a program can replace and would then be handed
+  // the unguarded inner function as its receiver.
+  // An entry starts and ends with origin "none" whatever the last call left: a call the
+  // host interrupted (its time budget) unwinds without running a finally block, so the
+  // origin of an interrupted event handler must not be the next call's.
   function entry(name, fn) {
-    var guarded = function () {
-      if (typeof hostEnter === "function" && hostEnter() !== 1) throw new Error(name + " is the host's to call");
-      var before = origin;
-      try { return fn.apply(undefined, arguments); } finally { origin = before; }
+    var guarded = function (a, b, c, d, e, f) {
+      if (hostEnter(name) !== 1) throw new ErrorC(name + " is the host's to call");
+      origin = "none";
+      try { return fn(a, b, c, d, e, f); } finally { origin = "none"; }
     };
-    Object.defineProperty(G, name, { value: guarded, writable: false, configurable: false, enumerable: false });
+    defineProp(G, name, { value: guarded, writable: false, configurable: false, enumerable: false });
   }
 
-  var instances = new Map(); // path -> { name, hooks: [], gen }
+  var instances = new MapC(); // path -> { name, hooks: [], gen }
   var handlers = [];         // fn id -> function, of the last render that succeeded
   var building = [];         // handler table of the render in progress
   var jsxNames = {};         // capitalized names the loaded code uses as JSX tags
@@ -172,7 +211,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var delta = false;         // the host keeps tree parts by id
   var refSeq = 0;            // last id given to a tree part
   var refDefs = 0;           // ids given in this refEpoch
-  var stable = new Map();    // negative handler id -> { f, e: refEpoch }
+  var stable = new MapC();    // negative handler id -> { f, e: refEpoch }
   var stableSeq = 0;
   var stableSwept = 0;       // refEpoch of the last tree that came out
   var refOutEpoch = 0, refOutFrame = 0; // the reference frame that came out last: its refEpoch and frameRevision
@@ -192,7 +231,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var getProto = Object.getPrototypeOf, arrayProto = Array.prototype, objectProto = Object.prototype, ownKeys = Object.keys;
   var MAX_COMPARED = 64;
   function sameDep(a, b, depth) {
-    if (Object.is(a, b)) return true;
+    if (objectIs(a, b)) return true;
     var t = typeof a, i;
     if (t !== typeof b || a === null || b === null || depth > 2) return false;
     if (t === "function") {
@@ -207,7 +246,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (proto !== getProto(b)) return false;
     if (proto === arrayProto) {
       if (a.length !== b.length || a.length > MAX_COMPARED) return false;
-      for (i = 0; i < a.length; i++) if (!Object.is(a[i], b[i]) && !(typeof a[i] === "function" && sameDep(a[i], b[i], depth + 1))) return false;
+      for (i = 0; i < a.length; i++) if (!objectIs(a[i], b[i]) && !(typeof a[i] === "function" && sameDep(a[i], b[i], depth + 1))) return false;
       return true;
     }
     if (proto !== objectProto || a.$el === true) return false;
@@ -215,7 +254,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (keys.length > MAX_COMPARED || keys.length !== ownKeys(b).length) return false;
     for (i = 0; i < keys.length; i++) {
       var k = keys[i], u = a[k], v = b[k];
-      if (!Object.is(u, v) && !(typeof u === "function" && sameDep(u, v, depth + 1))) return false;
+      if (!objectIs(u, v) && !(typeof u === "function" && sameDep(u, v, depth + 1))) return false;
       if (v === undefined && !(k in b)) return false;
     }
     return true;
@@ -223,13 +262,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var cellFns = {};          // cell id -> function (values it reads) { return h(...) }, compiled once
   function cellCode(id) {
     var fn = cellFns[id];
-    if (fn === undefined) throw new Error("Unknown cell " + id);
+    if (fn === undefined) throw new ErrorC("Unknown cell " + id);
     return fn;
   }
   function newCell() { return { g: gen, n: 0, d: null, v: undefined, e: 0 }; }
   function cell(id, deps, thunk) {
     var inst = cur;
-    if (inst === null) return thunk ? thunk() : cellCode(id).apply(undefined, deps);
+    if (inst === null) return thunk ? thunk() : rApply(cellCode(id), undefined, deps);
     var cells = inst.cells;
     if (cells === undefined) cells = inst.cells = {};
     var c = cells[id];
@@ -247,7 +286,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
         if (i === n) { cellHits++; return c.v; }
       }
     }
-    var v = thunk ? thunk() : cellCode(id).apply(undefined, deps);
+    var v = thunk ? thunk() : rApply(cellCode(id), undefined, deps);
     c.d = deps; c.v = v; c.e = cellEpoch;
     if (v !== null && typeof v === "object" && v.$el === true) v.$c = true;
     cellMisses++;
@@ -256,7 +295,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function tagFunction(id, deps, fn, name) {
     if (typeof fn !== "function") return fn;
     fn.$i = id; fn.$d = deps;
-    if (name && fn.name === "") { try { Object.defineProperty(fn, "name", { value: name, configurable: true }); } catch (e) {} }
+    if (name && fn.name === "") { try { defineProp(fn, "name", { value: name, configurable: true }); } catch (e) {} }
     return fn;
   }
 
@@ -265,12 +304,12 @@ export const SANDBOX_RUNTIME: string = String.raw`
     for (var i = 2; i < arguments.length; i++) children.push(arguments[i]);
     var p = props || {};
     if (children.length === 0 && p.children !== undefined) children = [p.children];
-    return { $el: true, type: type, props: p, key: p.key != null ? String(p.key) : null, children: children };
+    return { $el: true, type: type, props: p, key: p.key != null ? StringC(p.key) : null, children: children };
   }
 
   // ---- hooks -------------------------------------------------------------
   function slot(kind, make) {
-    if (!cur) throw new Error("Hooks can only be called inside a component");
+    if (!cur) throw new ErrorC("Hooks can only be called inside a component");
     var i = hookIdx++;
     var s = cur.hooks[i];
     // A different kind at the same index means the code changed shape (streaming): start over.
@@ -279,13 +318,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
   function depsChanged(a, b) {
     if (!a || !b || a.length !== b.length) return true;
-    for (var i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return true;
+    for (var i = 0; i < a.length; i++) if (!objectIs(a[i], b[i])) return true;
     return false;
   }
   // Cheap fingerprint of an initial value, to notice that newly loaded code spells it differently.
   function signature(v) {
     if (typeof v === "function") return "fn:" + v.toString();
-    try { return JSON.stringify(v); } catch (e) { return "?"; }
+    try { return jsonStringify(v); } catch (e) { return "?"; }
   }
   function useReducer(reducer, initArg, init) {
     var s = slot("state", function () {
@@ -293,7 +332,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
       st.set = function (action) {
         var next = st.reducer(st.v, action);
         st.touched = true;
-        if (!Object.is(next, st.v)) { st.v = next; dirty = true; }
+        if (!objectIs(next, st.v)) { st.v = next; dirty = true; }
       };
       return st;
     });
@@ -314,7 +353,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   delete G.__sharedWrite;
   var SHARED_MAX = 65536;
   var shared = {};           // key -> value: the block's saved object
-  function hasShared(key) { return Object.prototype.hasOwnProperty.call(shared, key); }
+  function hasShared(key) { return hasOwn(shared, key); }
   // key -> the initial value the loaded code gives it, for the hooks the renders since the
   // last load read. The host reads it (__sharedDefaults) to create a saved state that
   // does not exist yet; nothing in here changes what a hook returns.
@@ -323,13 +362,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var out = {};
     for (var k in sharedDefaults) {
       var json;
-      try { json = JSON.stringify(sharedDefaults[k] === undefined ? null : sharedDefaults[k]); } catch (e) { json = undefined; }
-      if (typeof json === "string") out[k] = JSON.parse(json);
+      try { json = jsonStringify(sharedDefaults[k] === undefined ? null : sharedDefaults[k]); } catch (e) { json = undefined; }
+      if (typeof json === "string") out[k] = jsonParse(json);
     }
-    return JSON.stringify(out);
+    return jsonStringify(out);
   });
   function useSharedState(key, init) {
-    if (typeof key !== "string" || key === "") throw new Error("useSharedState(key, initial): key must be a non-empty string");
+    if (typeof key !== "string" || key === "") throw new ErrorC("useSharedState(key, initial): key must be a non-empty string");
     var s = slot("shared", function () {
       var st = { key: key, initV: undefined, ver: -1 };
       st.set = function (action) {
@@ -338,14 +377,14 @@ export const SANDBOX_RUNTIME: string = String.raw`
         if (origin !== "event") { denied("state", k); return; }
         var prev = hasShared(k) ? shared[k] : st.initV;
         var next = typeof action === "function" ? action(prev) : action;
-        var json = JSON.stringify(next === undefined ? null : next);
-        if (typeof json !== "string") throw new Error("useSharedState(\"" + k + "\"): the value must be JSON (no functions)");
+        var json = jsonStringify(next === undefined ? null : next);
+        if (typeof json !== "string") throw new ErrorC("useSharedState(\"" + k + "\"): the value must be JSON (no functions)");
         var had = hasShared(k), old = shared[k];
-        shared[k] = JSON.parse(json);
-        var whole = JSON.stringify(shared);
+        shared[k] = jsonParse(json);
+        var whole = jsonStringify(shared);
         if (whole.length > SHARED_MAX) {
           if (had) shared[k] = old; else delete shared[k];
-          throw new Error("useSharedState: the block's shared state would be " + whole.length + " characters, the limit is " + SHARED_MAX);
+          throw new ErrorC("useSharedState: the block's shared state would be " + whole.length + " characters, the limit is " + SHARED_MAX);
         }
         dirty = true;
         if (typeof hostShared === "function") hostShared(whole);
@@ -364,13 +403,13 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // The host's saved object (JSON text). Returns the new tree, or "" when nothing changed
   // (or nothing is loaded yet).
   entry("__sharedLoad", function (json) {
-    var next = JSON.parse(json);
-    if (!next || typeof next !== "object" || Array.isArray(next)) return "";
-    if (JSON.stringify(next) === JSON.stringify(shared)) return "";
+    var next = jsonParse(json);
+    if (!next || typeof next !== "object" || isArray(next)) return "";
+    if (jsonStringify(next) === jsonStringify(shared)) return "";
     shared = next;
     agentRan();
     cur = null; dirty = false;
-    return root ? JSON.stringify(renderTree(false)) : "";
+    return root ? jsonStringify(renderTree(false)) : "";
   });
 
   function useMemo(fn, deps) {
@@ -384,7 +423,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (s.ver !== codeVersion) {
       s.ver = codeVersion;
       var sig = signature(init);
-      if (sig !== s.sig) { s.sig = sig; if (Object.is(s.ref.current, s.init)) s.ref.current = init; s.init = init; }
+      if (sig !== s.sig) { s.sig = sig; if (objectIs(s.ref.current, s.init)) s.ref.current = init; s.init = init; }
     }
     return s.ref;
   }
@@ -418,8 +457,8 @@ export const SANDBOX_RUNTIME: string = String.raw`
     for (var i = 0; i < inst.hooks.length; i++) if (inst.hooks[i].kind === "effect") runCleanup(inst.hooks[i]);
   }
   function sweep() {
-    instances.forEach(function (inst, path) {
-      if (inst.gen !== gen) { unmount(inst); instances.delete(path); }
+    mapForEach(instances, function (inst, path) {
+      if (inst.gen !== gen) { unmount(inst); mapDelete(instances, path); }
     });
   }
 
@@ -439,16 +478,16 @@ export const SANDBOX_RUNTIME: string = String.raw`
       if (t === "function") {
         var name = eventName(k), fnId;
         if (name === null) { note("PROP_DROPPED", "<" + tag + ">: the function in prop \"" + k + "\" is not an event handler (on...) and was left out", id); continue; }
-        if (owner > 0) { stable.set(--stableSeq, { f: v, e: refEpoch }); fnId = stableSeq; }
+        if (owner > 0) { mapSet(stable, --stableSeq, { f: v, e: refEpoch }); fnId = stableSeq; }
         else { building.push(v); fnId = building.length - 1; }
         if (events === null) events = {};
         events[name] = { h: fnId, e: runtimeEpoch };
       }
-      else if (v && v.$evt === true) p[k] = String(v);
+      else if (v && v.$evt === true) p[k] = StringC(v);
       else if (t === "string" || t === "number" || t === "boolean") p[k] = v;
       else if (v && t === "object" && !v.$el) {
         // Objects (e.g. style={{...}}) are passed as data so the host can count and drop them.
-        try { p[k] = JSON.parse(JSON.stringify(v)); } catch (e) {}
+        try { p[k] = jsonParse(jsonStringify(v)); } catch (e) {}
       }
     }
     return p;
@@ -460,9 +499,9 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function emit(node, path, seg, out, depth, hd) {
     if (node == null || typeof node === "boolean") return;
     if (typeof node === "string") { out.push(node); return; }
-    if (typeof node === "number") { out.push(String(node)); return; }
-    if (depth > MAX_DEPTH) throw new Error("UI tree is too deep");
-    if (Array.isArray(node)) {
+    if (typeof node === "number") { out.push(StringC(node)); return; }
+    if (depth > MAX_DEPTH) throw new ErrorC("UI tree is too deep");
+    if (isArray(node)) {
       var used = {};
       for (var i = 0; i < node.length; i++) {
         var child = node[i];
@@ -472,19 +511,19 @@ export const SANDBOX_RUNTIME: string = String.raw`
         var s = child && child.$el && child.key != null ? "k:" + escapeKey(child.key) : "n:" + i;
         // Duplicate keys (easy to hit mid-stream: key={s.na -> key={s}) would merge two
         // instances into one path; the later one gets the identity of its position.
-        if (used[s] === true) { note("DUPLICATE_KEY", "Two children have the key \"" + String(child && child.key).slice(0, 60) + "\"; the later one is told apart by its position (under " + (path || "/") + ")"); s = "n:" + i; }
+        if (used[s] === true) { note("DUPLICATE_KEY", "Two children have the key \"" + StringC(child && child.key).slice(0, 60) + "\"; the later one is told apart by its position (under " + (path || "/") + ")"); s = "n:" + i; }
         used[s] = true;
         emit(child, path + "/" + s, seg === "" ? s : seg + "/" + s, out, depth, hd);
       }
       return;
     }
-    if (node.$evt === true) { out.push(String(node)); return; }
-    if (!node.$el) throw new Error("Objects are not valid as a UI child");
+    if (node.$evt === true) { out.push(StringC(node)); return; }
+    if (!node.$el) throw new ErrorC("Objects are not valid as a UI child");
     if (!delta) { emitElement(node, path, seg, out, depth, hd); return; }
     var s = node.$s, j;
     if (s !== undefined && s.e === refEpoch && s.seg === seg && s.path === path && s.hd === hd && s.depth === depth) {
       // The same element at the same place: what it rendered to is with the host.
-      if ((nodeCount += s.n) > MAX_NODES) throw new Error("UI tree is too large");
+      if ((nodeCount += s.n) > MAX_NODES) throw new ErrorC("UI tree is too large");
       for (j = 0; j < s.items.length; j++) out.push(s.items[j]);
       for (j = 0; j < s.insts.length; j++) { s.insts[j].gen = gen; instLog.push(s.insts[j]); }
       s.g = gen;
@@ -508,16 +547,16 @@ export const SANDBOX_RUNTIME: string = String.raw`
     madeParts.push(node);
   }
   function emitElement(node, path, seg, out, depth, hd) {
-    if (++nodeCount > MAX_NODES) throw new Error("UI tree is too large");
+    if (++nodeCount > MAX_NODES) throw new ErrorC("UI tree is too large");
     var type = node.type;
     if (type === FRAGMENT) { emit(node.children, path, seg, out, depth + 1, hd); return; }
     if (typeof type === "function") {
       var name = type.name || "Anonymous";
-      var inst = instances.get(path);
+      var inst = mapGet(instances, path);
       if (!inst || inst.name !== name) {
         if (inst) unmount(inst);
         inst = { name: name, hooks: [], gen: gen };
-        instances.set(path, inst);
+        mapSet(instances, path, inst);
       }
       inst.gen = gen;
       if (delta) instLog.push(inst);
@@ -546,29 +585,29 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // instance. A load does not change it.
   entry("__epoch", function (n) { runtimeEpoch = n; });
   entry("__defineHosts", function (json) {
-    var names = JSON.parse(json);
+    var names = jsonParse(json);
     // Capitalized names become globals; lower-case ones (svg elements) are plain JSX
     // strings and need none.
-    for (var i = 0; i < names.length; i++) if (/^[A-Z]/.test(names[i])) G[names[i]] = Object.freeze({ $host: names[i] });
+    for (var i = 0; i < names.length; i++) if (/^[A-Z]/.test(names[i])) G[names[i]] = freeze({ $host: names[i] });
   });
 
   // ---- timers and frames: a table of callbacks, run by the host's clock -------------
   var MIN_DELAY = 4, MAX_TIMERS = 64;
-  var timers = new Map();   // id -> { fn, at, every, raf, load }
+  var timers = new MapC();   // id -> { fn, at, every, raf, load }
   var nextTimerId = 1;
   var loading = 0;          // the module body is running (timers started now belong to this load): 1 whole program or a finished statement, 2 the unfinished tail
   var runningTimer = 0;     // id of the callback being run; still set if the tick was interrupted
   var droppedTimers = 0;
   function addTimer(fn, delay, every, raf) {
     if (typeof fn !== "function") return 0;
-    var ms = Number(delay);
+    var ms = NumberC(delay);
     if (!(ms >= MIN_DELAY)) ms = MIN_DELAY;
     var id = nextTimerId++;
-    timers.set(id, { fn: fn, at: raf ? 0 : hostNow() + ms, every: every ? ms : 0, raf: raf, load: loading });
-    while (timers.size > MAX_TIMERS) { timers.delete(timers.keys().next().value); droppedTimers++; }
+    mapSet(timers, id, { fn: fn, at: raf ? 0 : hostNow() + ms, every: every ? ms : 0, raf: raf, load: loading });
+    while (mapSize(timers) > MAX_TIMERS) { mapDelete(timers, mapFirstKey(timers)); droppedTimers++; }
     return id;
   }
-  function clearTimer(id) { timers.delete(id); }
+  function clearTimer(id) { mapDelete(timers, id); }
   function reportDropped() {
     if (!droppedTimers) return;
     hostLog("warn", "more than " + MAX_TIMERS + " pending timers: dropped the " + droppedTimers + " oldest");
@@ -583,31 +622,31 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // What the host's scheduler needs: is a frame callback pending, and when is the next timer due.
   function schedule() {
     var next = null, raf = false;
-    timers.forEach(function (t) {
+    mapForEach(timers, function (t) {
       if (t.raf) raf = true;
       else if (next === null || t.at < next) next = t.at;
     });
-    return { r: raf, n: next, c: timers.size };
+    return { r: raf, n: next, c: mapSize(timers) };
   }
-  entry("__schedule", function () { reportDropped(); return JSON.stringify(schedule()); });
+  entry("__schedule", function () { reportDropped(); return jsonStringify(schedule()); });
 
   // Runs what is due at nowMs. Returns { t: frame or null, r, n, c }: the frame only when a
   // callback changed state (one render for the whole tick).
   entry("__tick", function (nowMs) {
-    if (runningTimer) { timers.delete(runningTimer); runningTimer = 0; }
+    if (runningTimer) { mapDelete(timers, runningTimer); runningTimer = 0; }
     cur = null; dirty = false;
     var due = [];
-    timers.forEach(function (t, id) { if (t.raf || t.at <= nowMs) due.push(id); });
+    mapForEach(timers, function (t, id) { if (t.raf || t.at <= nowMs) due.push(id); });
     if (due.length) agentRan();
     for (var i = 0; i < due.length; i++) {
-      var id = due[i], t = timers.get(id);
+      var id = due[i], t = mapGet(timers, id);
       if (!t) continue; // cleared by an earlier callback of this tick
       if (t.every) t.at = nowMs + t.every; // one call however many periods were missed
-      else timers.delete(id);
+      else mapDelete(timers, id);
       runningTimer = t.every ? id : 0;
       origin = "timer";
       try { t.fn(t.raf ? nowMs : undefined); }
-      catch (e) { hostLog("error", "timer callback: " + (e && e.message ? e.message : String(e))); }
+      catch (e) { hostLog("error", "timer callback: " + (e && e.message ? e.message : StringC(e))); }
       origin = "none";
       runningTimer = 0;
     }
@@ -615,19 +654,19 @@ export const SANDBOX_RUNTIME: string = String.raw`
     reportDropped();
     var s = schedule();
     s.t = tree;
-    return JSON.stringify(s);
+    return jsonStringify(s);
   });
 
   // A capitalized name used as a JSX tag that is not defined anywhere (an unknown
   // <Iframe>) resolves to a host marker too instead of throwing a ReferenceError, so the
   // host can render an "Unknown component" notice in place and keep the rest of the tree.
   // Agent code runs inside with(scope); only those tag names are answered by the proxy.
-  var scope = new Proxy({}, {
+  var scope = new ProxyC({}, {
     has: function (_, k) { return typeof k === "string" && jsxNames[k] === true && !(k in G); },
     get: function (_, k) { return typeof k === "string" ? { $host: k } : undefined; }
   });
   function requireStub(name) {
-    throw new Error('import is not supported in generated UI code (tried to import "' + name +
+    throw new ErrorC('import is not supported in generated UI code (tried to import "' + name +
       '"). React hooks and all components are available as globals.');
   }
 
@@ -645,17 +684,17 @@ export const SANDBOX_RUNTIME: string = String.raw`
       return "typeof " + n + " === 'function' ? " + n + " : undefined";
     }).join(",") + "];";
     var exportsObj = {}, moduleObj = { exports: exportsObj };
-    var fn = new Function("exports", "module", "require", "__scope", "with (__scope) {\n" + code + tail + "\n}");
+    var fn = new FunctionC("exports", "module", "require", "__scope", "with (__scope) {\n" + code + tail + "\n}");
     // Timers the previous run of the module body started are this body's to start again.
-    timers.forEach(function (t, id) { if (t.load) timers.delete(id); });
+    mapForEach(timers, function (t, id) { if (t.load) mapDelete(timers, id); });
     var cands;
     loading = 1; origin = "module";
     try { cands = fn(exportsObj, moduleObj, requireStub, scope); } finally { loading = 0; origin = "none"; }
     var next = typeof exportsObj.default === "function" ? exportsObj.default : null;
     // No default export: the LAST top-level capitalized function is the root.
-    if (!next && requireDefault) throw new Error("Waiting for the default export");
+    if (!next && requireDefault) throw new ErrorC("Waiting for the default export");
     for (var i = cands.length - 1; !next && i >= 0; i--) if (cands[i]) next = cands[i];
-    if (!next) throw new Error("No root component: export default a function component");
+    if (!next) throw new ErrorC("No root component: export default a function component");
     root = next;
     codeVersion++;
     // Every value of the program is new: nothing a cell holds can be compared.
@@ -678,8 +717,8 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var m, names = part.n, ret = [];
     tagRe2.lastIndex = 0;
     while ((m = tagRe2.exec(part.c))) tags[m[1]] = true;
-    for (var i = 0; i < names.length; i++) ret.push(JSON.stringify(names[i]) + ":typeof " + names[i] + "==='undefined'?undefined:" + names[i]);
-    var fn = new Function("exports", "module", "require", "__scope", "__mod",
+    for (var i = 0; i < names.length; i++) ret.push(jsonStringify(names[i]) + ":typeof " + names[i] + "==='undefined'?undefined:" + names[i]);
+    var fn = new FunctionC("exports", "module", "require", "__scope", "__mod",
       "with (__scope) { with (__mod) {\n" + part.c + "\n;return {" + ret.join(",") + "};\n} }");
     var vals;
     loading = kind; origin = "module";
@@ -698,22 +737,22 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // call by id. Each becomes a function once; like the parts it sees the names of the
   // program through with (mod).
   entry("__loadParts", function (reset, appendedJson, tailJson, requireDefault, stale, cellsJson) {
-    var appended = JSON.parse(appendedJson), tail = JSON.parse(tailJson), i;
+    var appended = jsonParse(appendedJson), tail = jsonParse(tailJson), i;
     if (reset || stale) agentRan();
     if (reset) cellFns = {};
     if (reset) {
       mod = {}; modExports = {}; modOrder = []; modTags = {}; tailNames = [];
-      timers.forEach(function (t, id) { if (t.load) timers.delete(id); });
+      mapForEach(timers, function (t, id) { if (t.load) mapDelete(timers, id); });
     }
     // What the previous run of the tail declared and started is this run's to do again.
-    timers.forEach(function (t, id) { if (t.load === 2) timers.delete(id); });
+    mapForEach(timers, function (t, id) { if (t.load === 2) mapDelete(timers, id); });
     for (i = 0; i < tailNames.length; i++) delete mod[tailNames[i]];
     tailNames = [];
-    var defs = cellsJson ? JSON.parse(cellsJson) : [], m;
+    var defs = cellsJson ? jsonParse(cellsJson) : [], m;
     for (i = 0; i < defs.length; i++) {
       tagRe2.lastIndex = 0;
       while ((m = tagRe2.exec(defs[i].c))) modTags[m[1]] = true;
-      cellFns[defs[i].i] = new Function("__scope", "__mod",
+      cellFns[defs[i].i] = new FunctionC("__scope", "__mod",
         "with (__scope) { with (__mod) { return function (" + defs[i].p.join(",") + ") { return " + defs[i].c + "\n; }; } }")(scope, mod);
     }
     var tags = {};
@@ -721,7 +760,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     jsxNames = tags;
     for (i = 0; i < appended.length; i++) {
       try { runPart(appended[i], 1, modTags); }
-      catch (e) { throw new Error("finished statement: " + (e && e.message ? e.message : String(e))); }
+      catch (e) { throw new ErrorC("finished statement: " + (e && e.message ? e.message : StringC(e))); }
     }
     for (k in modTags) tags[k] = true;
     for (i = 0; i < tail.length; i++) {
@@ -729,17 +768,17 @@ export const SANDBOX_RUNTIME: string = String.raw`
       runPart(tail[i], 2, tags);
     }
     var next = typeof modExports.default === "function" ? modExports.default : null;
-    if (!next && requireDefault) throw new Error("Waiting for the default export");
+    if (!next && requireDefault) throw new ErrorC("Waiting for the default export");
     for (i = modOrder.length - 1; !next && i >= 0; i--) {
       if (/^[A-Z]/.test(modOrder[i]) && typeof mod[modOrder[i]] === "function") next = mod[modOrder[i]];
     }
-    if (!next) throw new Error("No root component: export default a function component");
+    if (!next) throw new ErrorC("No root component: export default a function component");
     root = next;
     codeVersion++;
   });
 
   function renderTree(full) {
-    if (!root) throw new Error("Nothing loaded");
+    if (!root) throw new ErrorC("Nothing loaded");
     var out, loops = 0, epoch = 0, stable0 = stableSeq;
     // The host lost track (full), or most of the ids it holds are no longer in the tree.
     if (delta && (full || refDefs > 4 * lastNodes + 512)) newRefEpoch();
@@ -764,7 +803,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
       // host was sent before stays valid (a prefix that fails keeps the tree on screen).
       for (var j = 0; j < madeParts.length; j++) madeParts[j].$s = undefined;
       madeParts = [];
-      for (j = stable0 - 1; j >= stableSeq; j--) stable.delete(j);
+      for (j = stable0 - 1; j >= stableSeq; j--) mapDelete(stable, j);
       throw e;
     }
     goodRoot = root;
@@ -773,7 +812,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     if (delta && stableSwept !== epoch) {
       // The tree that goes out holds no handler of an earlier refEpoch.
       stableSwept = epoch;
-      stable.forEach(function (h, id) { if (h.e !== epoch) stable.delete(id); });
+      mapForEach(stable, function (h, id) { if (h.e !== epoch) mapDelete(stable, id); });
     }
     var frame = { protocol: PROTOCOL, runtimeEpoch: runtimeEpoch, frameRevision: ++frameSeq };
     if (delta) {
@@ -786,10 +825,10 @@ export const SANDBOX_RUNTIME: string = String.raw`
     frame.root = out;
     return frame;
   }
-  entry("__render", function (full) { return JSON.stringify(renderTree(full === 1)); });
+  entry("__render", function (full) { return jsonStringify(renderTree(full === 1)); });
   // on: 1 = the host keeps the nodes it was sent with "d": id and takes { r: id } for them.
   entry("__delta", function (on) { delta = on === 1; newRefEpoch(); });
-  entry("__cellStats", function () { return JSON.stringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); });
+  entry("__cellStats", function () { return jsonStringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); });
 
   function noop() {}
   function makeEvent(d) {
@@ -799,7 +838,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     var e = {
       $evt: true, target: target, currentTarget: target, value: value, checked: checked,
       preventDefault: noop, stopPropagation: noop,
-      toString: function () { return value === undefined ? String(checked) : value; }
+      toString: function () { return value === undefined ? StringC(checked) : value; }
     };
     // What the host copied off the DOM event (open mode): type, key, pointer position ...
     for (var k in d) if (!(k in e)) { var v = d[k]; if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") e[k] = v; }
@@ -807,19 +846,20 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
 
   entry("__dispatch", function (id, argsJson) {
-    var f = id < 0 ? (stable.get(id) || {}).f : handlers[id];
+    var held = id < 0 ? mapGet(stable, id) : undefined;
+    var f = id < 0 ? (held ? held.f : undefined) : (hasOwn(handlers, id) ? handlers[id] : undefined);
     if (typeof f !== "function") return "";
     cur = null; dirty = false;
     agentRan();
-    var args = JSON.parse(argsJson);
+    var args = jsonParse(argsJson);
     for (var i = 0; i < args.length; i++) {
       if (args[i] && typeof args[i] === "object" && args[i].$event) args[i] = makeEvent(args[i].$event);
     }
     // The one place agent code runs as "event": the handler itself, not the render or
     // the effects that follow, and not a timer it starts.
     origin = "event";
-    try { Function.prototype.apply.call(f, undefined, args); } finally { origin = "none"; }
-    return dirty ? JSON.stringify(renderTree(false)) : "";
+    try { rApply(f, undefined, args); } finally { origin = "none"; }
+    return dirty ? jsonStringify(renderTree(false)) : "";
   });
 
   // raft.reply / raft.openLink: the host's two actions. Only an event handler may ask.
@@ -831,11 +871,11 @@ export const SANDBOX_RUNTIME: string = String.raw`
         if (typeof host === "function") host(value);
       };
     }
-    Object.defineProperty(G, "raft", { value: Object.freeze({ reply: action("reply", hostReply), openLink: action("openLink", hostOpenLink) }), writable: false, configurable: false, enumerable: true });
+    defineProp(G, "raft", { value: freeze({ reply: action("reply", hostReply), openLink: action("openLink", hostOpenLink) }), writable: false, configurable: false, enumerable: true });
   })();
   // Capabilities this runtime does not have are named, so that a program that uses one
   // fails with a clear message instead of a ReferenceError.
-  G.useAction = function () { throw new Error("UNSUPPORTED_CAPABILITY: useAction is not available in this host"); };
+  G.useAction = function () { throw new ErrorC("UNSUPPORTED_CAPABILITY: useAction is not available in this host"); };
 
   // ---- globals for agent code ----------------------------------------------
   function fmt(args) {
@@ -843,7 +883,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
     for (var i = 0; i < args.length; i++) {
       var a = args[i];
       if (typeof a === "string") parts.push(a);
-      else { try { parts.push(JSON.stringify(a)); } catch (e) { parts.push(String(a)); } }
+      else { try { parts.push(jsonStringify(a)); } catch (e) { parts.push(StringC(a)); } }
     }
     return parts.join(" ").slice(0, 2000);
   }

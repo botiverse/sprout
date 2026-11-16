@@ -1,3 +1,104 @@
+# Notes for step 7 (architect's must-fix batch: guest entry security first; then DECISIONS-step5 leftovers)
+
+**Where an older section says something else, this section holds.** One commit per item;
+each item says what was done, what was tested and what was NOT.
+
+## 1. Guest security: required `__enter`, entry points that cannot be handed over (CONTRACT-step6 H)
+
+**RESOLVED** (source hardening; see "not audited" below: this is not a sandbox proof).
+
+What was wrong:
+
+- `__enter` was optional: without it the script ran with unguarded entry points
+  ("if hostEnter is not a function, skip the check").
+- The entry wrapper called its inner function with `fn.apply(undefined, arguments)`. A
+  program that replaced `Function.prototype.apply` was called with the UNGUARDED inner
+  function as its receiver. From a timer it could then call the inner `__dispatch`: the
+  handler ran with origin "event" and a shared write left the guest. Reproduced
+  (`guestHardening.test.ts`, "the attack is real", against a copy of the script with that
+  one line put back).
+- Found while auditing, not in the ruling: a call the host interrupts (time budget)
+  unwinds in QuickJS WITHOUT running `finally` blocks, so an event handler that never
+  returned left `origin === "event"` behind, and agent code that the next host call
+  runs outside a render (a `toJSON` of a shared default in `__sharedDefaults`) could
+  write shared state. Reproduced the same way ("is real").
+
+What changed (`packages/runtime/src/sandboxRuntime.ts`, `sandbox.ts`, `scripts/build-guest.mjs`):
+
+- The script throws while it is evaluated unless `__log`, `__now` and `__enter` are
+  functions. ABI: `requiredBindings`, and `required` per entry point (`__cellStats`,
+  `__delta` optional). **`abiVersion` is 2**: a required binding and the signature
+  `__enter(name)` are a change of the host contract.
+- `__enter(name)`: the guard passes its entry point's name; the web host arms ONE name
+  per host call and answers 1 only for it. A refused entry is reported
+  (`onDenied("entry", "during <call>", name)`; the session: `EFFECT_SUPPRESSED`, phase
+  `engine`, "the program called the host's entry point __dispatch itself ...").
+- The wrapper calls `fn(a, b, c, d, e, f)` directly (no `apply` / `call` / `arguments`)
+  and sets `origin = "none"` when it starts and when it ends.
+- Built-ins the runtime's own logic calls are taken before any program runs and used
+  through a captured `Reflect.apply`: `Object.defineProperty` / `freeze` / `is`,
+  `hasOwnProperty`, `JSON.parse` / `stringify`, `Array.isArray`, `String`, `Number`,
+  `Error`, `Function`, `Proxy`, `Map` and its `get` / `set` / `delete` / `forEach` /
+  `size`, `String.prototype.slice` (for the denied detail). `handlers[id]` and the
+  stable-handler lookup no longer read through a prototype.
+- After evaluating the script EVERY context is verified (`createBlock`): each entry
+  point of `GUEST_RUNTIME_INFO.entryPoints` is a function, the required bindings are
+  gone from the global, and an entry point that was not armed throws. Failure is
+  `GuestAbiError`; `checkGuestRuntime()` does it once without a block.
+- `prepare()` (through `quickjsRuntime`) runs that check and compares the sha256 of the
+  script it evaluates with `GUEST_RUNTIME_INFO.sha256` (WebCrypto): failure is
+  `ConfigurationError`. `Prepared.guestRuntime.digestVerified` says whether the digest
+  was computed (false where there is no `crypto.subtle`: then it is only the build's word).
+
+Asset: `dist/guest-runtime.js` **41,320 bytes, sha256
+`695fde690b4c1d537ac42a5a61ef07e4162949100506f831b38840504c07d6d3`, version
+`0.0.0+695fde690b4c`, abiVersion 2** (was 38,662 / `2fff75ea...` / ABI 1). `GUEST-ABI.md`
+regenerated (required column, "what a host verifies"). For Kotlin: `__enter` now takes
+the entry's name and is required; the script throws without it.
+
+Audited (every line of `sandboxRuntime.ts` was read for a prototype-looked-up call or a
+global looked up at call time, with the question "can a function that sets
+`origin = "event"`, or a host function, become the receiver or an argument of something
+a program can replace?"):
+
+- The only functions that set `origin = "event"` are the inner `__dispatch`; host
+  functions are called directly (`hostShared(json)`, `host(value)`, `hostEnter(name)`).
+  After the change neither is ever a receiver or an argument of a looked-up method.
+- Callbacks the runtime passes to `Map.prototype.forEach` (sweep, timers) are now
+  passed to the captured `forEach` only.
+- No `for...of`, spread, destructuring, `Symbol.iterator`, `Promise`, `async` or
+  `.bind` in the script (checked by reading and by `grep`); the host runs no promise jobs.
+
+NOT hardened, on purpose, and why it gives no authority (stated, not proven):
+
+- String / Array / RegExp prototype methods on the PROGRAM'S OWN values (`push` on
+  output arrays, `slice`, `replace`, `exec`, `charCodeAt`, `indexOf`, `join`, `map`) and
+  `Object.prototype` pollution (`for...in`, `toJSON`, index setters on
+  `Array.prototype`). A program can thereby change what ITS OWN frame, schedule or
+  shared-defaults JSON says, or break its own surface. A frame is a claim: the session
+  validates it (epoch, frame revision, kinds, props) and decides effects by the kind of
+  call, a second time, independently of the guest's `origin`.
+- `Object.keys` / `getPrototypeOf` in `sameDep` were already captured; `Object.is`
+  is now too.
+- Not checked: the QuickJS engine itself, the wasm boundary, memory limits, `ctx.dump`
+  of hostile objects on the host side, timing channels. No fuzzing was done. Kotlin's
+  host was not touched or run.
+
+Tests (2026-11-16, one worker, through tools/heavy.sh): runtime `guestHardening` 11 (the
+script refuses to start without `__enter`; three weakened scripts and a non-script are
+refused by `checkGuestRuntime`; a program that replaces `apply` / `call` / `bind` /
+`Map.prototype.get` / `forEach` / `JSON.parse` / `stringify` / `Object.defineProperty` /
+`Array.prototype[Symbol.iterator]` / `Reflect.apply` / `Promise`: renders, an honest
+click writes, a nested dispatch is refused and reported, a timer cannot become an
+event, 0 internal functions were seen; the two "is real" controls; another block before
+and after is unaffected; the interrupted handler), `guestAsset` 7 (updated). session
+`sessionGuestSecurity` 4 (prepare fails with `ConfigurationError` for a script without
+the guard / that leaves `__enter` / without `__tick` / that is not a runtime / with
+another digest; the hostile program on a session with a second and a later surface).
+Vectors: `session-semantic.json` 23 scenarios (one changed: the refused entry is now
+also `EFFECT_SUPPRESSED`; one new: the replaced built-ins). Whole runtime suite 97,
+session 277, renderer 46; typecheck 12 projects.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

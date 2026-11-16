@@ -35,11 +35,11 @@ describe("dist/guest-runtime.js", () => {
     expect(GUEST_RUNTIME_SOURCE === SANDBOX_RUNTIME).toBe(true);
     // The host has one place where a runtime script enters a context, and it is that constant.
     const host = readFileSync(at("src/sandbox.ts"), "utf8");
-    expect(host.match(/evalCode\([^)]*"genui-runtime\.js"\)/g)).toEqual(['evalCode(GUEST_RUNTIME_SOURCE, "genui-runtime.js")']);
+    expect(host.match(/evalCode\([^)]*"genui-runtime\.js"\)/g)).toEqual(['evalCode(options.guestSource ?? GUEST_RUNTIME_SOURCE, "genui-runtime.js")']);
   });
 
   it("the committed identity (GUEST_RUNTIME_INFO) is current; the build is deterministic", async () => {
-    expect(GUEST_RUNTIME_INFO).toEqual({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256: manifest.sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion });
+    expect(GUEST_RUNTIME_INFO).toEqual({ guestRuntimeVersion: manifest.guestRuntimeVersion, sha256: manifest.sha256, bytes: manifest.bytes, file: manifest.file, abiVersion: manifest.abi.abiVersion, entryPoints: manifest.abi.entryPoints.map((e) => e.name), requiredBindings: manifest.abi.requiredBindings });
     const again = await guestRuntime();
     expect(again.manifest).toEqual(manifest);
     expect(again.info).toBe(readFileSync(at("src/guestRuntimeInfo.ts"), "utf8"));
@@ -48,9 +48,9 @@ describe("dist/guest-runtime.js", () => {
   it("is one self-contained script: it evaluates with nothing but the language's own globals", () => {
     const text = readFileSync(at("dist/guest-runtime.js"), "utf8");
     expect(/^\s*(import|export)\s/m.test(text)).toBe(false);
-    // A bare object stands for the context's global: no DOM, no Node, no host function is
-    // needed to evaluate the script (the host's functions are looked up when they are called).
-    const bare: Record<string, unknown> = {};
+    // A bare object stands for the context's global: no DOM, no Node; of the host only the
+    // three required bindings (the script refuses to start without them).
+    const bare: Record<string, unknown> = { __log() {}, __now: () => 0, __enter: () => 1 };
     new Function("globalThis", "window", "document", "process", "require", "module", text)(bare, undefined, undefined, undefined, undefined, undefined);
     expect(typeof bare.useState).toBe("function");
     expect(Object.keys(bare.React as object)).toEqual(expect.arrayContaining(["createElement", "Fragment", "useState", "useEffect"]));
@@ -62,10 +62,13 @@ describe("dist/guest-runtime.js", () => {
     expect(abi.abiVersion).toBe(ABI_VERSION);
     expect(GUEST_RUNTIME_INFO.abiVersion).toBe(ABI_VERSION);
     // Enumerated here, independently of the build script: evaluate the asset against a bare global.
-    const store: Record<string, unknown> = {};
+    const required: Record<string, unknown> = { __log() {}, __now: () => 0, __enter: () => 1 };
+    const store: Record<string, unknown> = { ...required };
     const read = new Set<string>();
-    const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && !(key in target) && read.add(key), target[key as string]) });
+    const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && (!(key in target) || target[key] === required[key]) && read.add(key), target[key as string]) });
     new Function("globalThis", text)(bare);
+    expect(abi.requiredBindings).toEqual(Object.keys(required).sort());
+    expect(abi.entryPoints.filter((e) => !e.required).map((e) => e.name)).toEqual(["__cellStats", "__delta"]);
     const own = Object.getOwnPropertyNames(store);
     const entries = own.filter((name) => name.startsWith("__") && typeof store[name] === "function" && !Object.getOwnPropertyDescriptor(store, name)!.writable);
     expect(abi.entryPoints.map((e) => e.name)).toEqual(entries.sort());

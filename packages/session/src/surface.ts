@@ -276,12 +276,14 @@ export class SurfaceImpl implements Surface {
         onDenied: (what, origin, detail) => {
           const from = ORIGIN_TEXT[origin] ?? ORIGIN_TEXT.none!;
           const message =
-            what === "state"
+            what === "entry"
+              ? `the program called the host's entry point ${detail} itself (${origin}): refused; only the host dispatches events, loads, ticks and renders`
+              : what === "state"
               ? `shared state write (${detail}) was dropped [origin: ${origin}]: ${from} may change local state only; only an event handler may write shared state`
               : `raft.${what} was dropped [origin: ${origin}]: ${from} may not ask for an action; only an event handler may`;
           if (!this.cur || this.cur.denied.has(message)) return;
           this.cur.denied.add(message);
-          this.report("EFFECT_SUPPRESSED", what === "state" ? "state" : "action", message);
+          this.report("EFFECT_SUPPRESSED", what === "entry" ? "engine" : what === "state" ? "state" : "action", message);
         },
       },
       { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs, epoch: ++this.runtimeEpoch },

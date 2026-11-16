@@ -4,18 +4,46 @@
  * WebAssembly is refused); everything after it is synchronous.
  */
 import { StreamCompiler, compileStrict } from "@genui/compiler";
-import { GUEST_RUNTIME_INFO, createBlock, initEngine } from "@genui/runtime";
-import { BudgetError, SurfaceImpl, checkLimit } from "./surface";
+import { GUEST_RUNTIME_INFO, GUEST_RUNTIME_SOURCE, GuestAbiError, checkGuestRuntime, createBlock, initEngine } from "@genui/runtime";
+import { BudgetError, ConfigurationError, SurfaceImpl, checkLimit } from "./surface";
 import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
 
-/** @genui/runtime's QuickJS, one runtime per surface. */
-export async function quickjsRuntime(options: PrepareOptions["engine"] = {}): Promise<GuestRuntimeFactory> {
+/** sha256 of a text's UTF-8 bytes as hex, or null where the platform has no WebCrypto digest. */
+async function sha256Hex(text: string): Promise<string | null> {
+  const subtle = (globalThis as { crypto?: { subtle?: { digest?(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } } }).crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") return null;
+  const bytes = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/**
+ * @genui/runtime's QuickJS, one runtime per surface.
+ *
+ * Before any surface exists the guest runtime script is evaluated once and verified
+ * against the host ABI (every entry point, the required bindings, the entry guard), and
+ * its digest is compared with the identity this package reports. A script that does not
+ * fit is a ConfigurationError here, not a crash at the first event. `guestSource` is the
+ * script to run instead of the canonical one (tests of exactly this check).
+ */
+export async function quickjsRuntime(options: PrepareOptions["engine"] = {}, guestSource: string = GUEST_RUNTIME_SOURCE): Promise<GuestRuntimeFactory> {
   const info = await initEngine(options);
+  try {
+    checkGuestRuntime(guestSource);
+  } catch (error) {
+    if (error instanceof GuestAbiError) throw new ConfigurationError(`guest runtime: ${error.message}`);
+    throw error;
+  }
+  const digest = await sha256Hex(guestSource);
+  if (digest !== null && digest !== GUEST_RUNTIME_INFO.sha256) {
+    throw new ConfigurationError(`guest runtime: the script's sha256 is ${digest}, the identity of this build (${GUEST_RUNTIME_INFO.guestRuntimeVersion}) says ${GUEST_RUNTIME_INFO.sha256}`);
+  }
   return {
     engine: `quickjs-emscripten (${info.kind})`,
     isolated: true,
-    guestRuntime: { guestRuntimeVersion: GUEST_RUNTIME_INFO.guestRuntimeVersion, sha256: GUEST_RUNTIME_INFO.sha256, abiVersion: GUEST_RUNTIME_INFO.abiVersion },
-    createGuest: (hostNames, callbacks, blockOptions) => createBlock(hostNames, callbacks, { ...blockOptions, isolated: true }),
+    guestRuntime: { guestRuntimeVersion: GUEST_RUNTIME_INFO.guestRuntimeVersion, sha256: GUEST_RUNTIME_INFO.sha256, abiVersion: GUEST_RUNTIME_INFO.abiVersion, digestVerified: digest !== null },
+    createGuest: (hostNames, callbacks, blockOptions) => createBlock(hostNames, callbacks, { ...blockOptions, isolated: true, guestSource }),
   };
 }
 

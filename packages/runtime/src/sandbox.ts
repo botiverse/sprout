@@ -26,6 +26,7 @@
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
 import type { GuestFrame } from "@genui/protocol";
+import { GUEST_RUNTIME_INFO } from "./guestRuntimeInfo";
 import { SANDBOX_RUNTIME } from "./sandboxRuntime";
 
 /** The one script this host evaluates in a new context before any program: the canonical
@@ -84,6 +85,11 @@ export class SandboxError extends Error {
 }
 
 export class FinishedStatementError extends SandboxError {}
+
+/** The evaluated guest runtime script does not offer the host ABI this host needs: an
+ *  entry point is missing, a required binding was not taken, or the entry points are not
+ *  guarded by `__enter`. No block is made from such a script. */
+export class GuestAbiError extends Error {}
 
 /** The interrupt state of one runtime: when the running call must stop, and whether it was stopped. */
 interface Deadline {
@@ -154,7 +160,9 @@ export interface BlockCallbacks {
   onSharedWrite?(json: string): void;
   /** Agent code that was not an event handler asked for a shared-state write ("state",
    *  detail = the key) or an action ("reply" / "openLink"): the guest dropped it. `origin`
-   *  is where the code ran: "render", "module", "effect", "timer" or "none". */
+   *  is where the code ran: "render", "module", "effect", "timer" or "none".
+   *  Also what = "entry": agent code called one of the host's entry points itself
+   *  (detail = its name, origin = "during <the host's call>"); the HOST refused it. */
   onDenied?(what: string, origin: string, detail: string): void;
 }
 
@@ -219,6 +227,21 @@ export interface BlockOptions {
   /** The runtime epoch of this guest instance: `runtimeEpoch` of its frames and `e` of
    *  their event bindings. Whoever creates the instance assigns it. Default 1. */
   epoch?: number;
+  /** The guest runtime script to evaluate instead of the canonical one. It is verified
+   *  against the same ABI (GuestAbiError). For tests of that verification and for a host
+   *  that pins another build; whoever passes it answers for its identity. */
+  guestSource?: string;
+}
+
+/**
+ * Evaluates a guest runtime script in a context of its own and verifies the host ABI
+ * (every entry point is there, the required bindings were taken off the global, an
+ * entry point refuses a call the host did not arm). Throws GuestAbiError; the context
+ * is freed either way. prepare() of @genui/session calls it once, so a script that
+ * does not fit fails there and not at the first surface.
+ */
+export function checkGuestRuntime(source: string = GUEST_RUNTIME_SOURCE): void {
+  createBlock([], { onLog() {}, onReply() {}, onOpenLink() {} }, { isolated: true, guestSource: source }).dispose();
 }
 
 export function createBlock(hostNames: string[], cb: BlockCallbacks, options: BlockOptions = {}): SandboxBlock {
@@ -244,11 +267,27 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   ctx.setProp(ctx.global, "__log", log);
   // One host call into the guest may enter one of the guest's entry points once (the
   // guest asks through __enter): agent code cannot call them from inside a call.
-  let entered = true;
-  const enter = ctx.newFunction("__enter", () => {
-    if (entered) return ctx.newNumber(0);
-    entered = true;
-    return ctx.newNumber(1);
+  // The host arms the ONE entry point it is about to call, by name; the guest's guard
+  // passes its own name. Anything else (a second entry in the same call, another entry
+  // than the armed one, any entry while the script or a program is being evaluated) is
+  // answered 0 and reported: it is agent code calling the host's entry points.
+  let armed: string | null = null;
+  let calling = "start";
+  let probing = false;
+  const enter = ctx.newFunction("__enter", (handle) => {
+    const name = handle ? ctx.dump(handle) : undefined;
+    if (armed !== null && name === armed) {
+      armed = null;
+      return ctx.newNumber(1);
+    }
+    if (!probing) {
+      try {
+        cb.onDenied?.("entry", `during ${calling}`, String(name).slice(0, 64));
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    return ctx.newNumber(0);
   });
   ctx.setProp(ctx.global, "__enter", enter);
   enter.dispose();
@@ -281,16 +320,18 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   openLink.dispose();
   raft.dispose();
 
-  const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = callBudget): T => {
+  const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = callBudget, arm = true): T => {
     if (!alive) throw new SandboxError("Sandbox context is disposed", false);
     state.hit = false;
     state.at = performance.now() + budget;
-    entered = false;
+    // Only a call of an entry point arms it; evaluating the runtime script arms nothing.
+    armed = arm && what !== "runtime" ? what : null;
+    calling = what;
     let res;
     try {
       res = body();
     } finally {
-      entered = true;
+      armed = null;
     }
     if (res.error) {
       const msg = describeError(ctx, res.error);
@@ -302,7 +343,8 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     return out;
   };
   const call = (name: string, ...args: (string | number)[]): string => callWithin(callBudget, name, ...args);
-  const callWithin = (budget: number, name: string, ...args: (string | number)[]): string =>
+  const callWithin = (budget: number, name: string, ...args: (string | number)[]): string => callEntry(budget, true, name, ...args);
+  const callEntry = (budget: number, arm: boolean, name: string, ...args: (string | number)[]): string =>
     run(
       name,
       () => {
@@ -317,10 +359,44 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
       },
       (h) => (ctx.typeof(h) === "string" ? ctx.getString(h) : ""),
       budget,
+      arm,
     );
 
+  /** The ABI of the script that was just evaluated (GUEST-ABI.md): see GuestAbiError. */
+  const verifyAbi = (): void => {
+    const typeOf = (name: string): string => {
+      const handle = ctx.getProp(ctx.global, name);
+      try {
+        return ctx.typeof(handle);
+      } finally {
+        handle.dispose();
+      }
+    };
+    for (const name of GUEST_RUNTIME_INFO.entryPoints) if (typeOf(name) !== "function") throw new GuestAbiError(`the guest runtime script has no entry point ${name} (host ABI ${GUEST_RUNTIME_INFO.abiVersion})`);
+    // A required binding still on the global was not taken by the script: nothing uses
+    // it (for __enter: nothing guards the entry points) and a program could call it.
+    for (const name of GUEST_RUNTIME_INFO.requiredBindings) if (typeOf(name) !== "undefined") throw new GuestAbiError(`the guest runtime script did not take the required host binding ${name}`);
+    // The guard itself: an entry point the host did not arm must refuse.
+    let refused = false;
+    probing = true;
+    try {
+      callEntry(STARTUP_BUDGET_MS, false, "__schedule");
+    } catch (e) {
+      refused = e instanceof SandboxError && !e.interrupted && e.message.includes("is the host's to call");
+    } finally {
+      probing = false;
+    }
+    if (!refused) throw new GuestAbiError("the guest runtime script does not guard its entry points with the required host binding __enter");
+  };
+
   try {
-    run("runtime", () => ctx.evalCode(GUEST_RUNTIME_SOURCE, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
+    try {
+      run("runtime", () => ctx.evalCode(options.guestSource ?? GUEST_RUNTIME_SOURCE, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
+    } catch (e) {
+      // The script itself refuses to start without its required bindings.
+      throw e instanceof SandboxError && !e.interrupted ? new GuestAbiError(`the guest runtime script did not start: ${e.message}`) : e;
+    }
+    verifyAbi();
     callWithin(STARTUP_BUDGET_MS, "__defineHosts", JSON.stringify(hostNames));
     if (options.epoch !== undefined) callWithin(STARTUP_BUDGET_MS, "__epoch", options.epoch);
   } catch (e) {

@@ -1,0 +1,236 @@
+/**
+ * The generated interface inside an agent message: a SproutSurface in the host's frame,
+ * as this viewer, and the "Details" disclosure under it (how it was delivered, its
+ * session calls and timings, its diagnostics, its writes).
+ */
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { Badge, Skeleton } from "@botiverse/raft-ui";
+import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "@genui/catalog-raft-ui";
+import type { Diagnostic } from "@genui/protocol";
+import { SproutSurface } from "@genui/renderer-react";
+import type { ProblemState, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
+import type { FrameResult, Prepared } from "@genui/session";
+import type { ChatAgentMessage } from "../../../demo-server/src/wire";
+import { createPaneHost } from "../hostAdapter";
+import type { ServerConnection } from "../serverClient";
+import { TimingStats } from "../timing";
+import { ChevronIcon } from "./icons";
+import type { FeedInput } from "./surfaceFeed";
+
+const COMPILER = { incremental: true, cells: false } as const;
+const SOURCE_KINDS: readonly SproutCallKind[] = ["source", "append", "deferred", "finish"];
+const ORDER: readonly SproutCallKind[] = ["source", "append", "deferred", "finish", "dispatch", "tick", "state", "result"];
+const MAX_LINES = 40;
+const ms = (value: number): string => value.toFixed(value < 10 ? 2 : 1);
+
+/** Diagnostics that are part of an unfinished or stopped source, not news about the interface. */
+const expected = (diagnostic: Diagnostic, status: string): boolean => diagnostic.incomplete === true || diagnostic.code === "SOURCE_ABANDONED" || status === "preview" || status === "empty";
+
+/** Why a picture does not respond, in the page's words. The codes are in "Details". */
+const INERT: Record<string, [drawn: string, nothing: string]> = {
+  "source-cancelled": ["Stopped. This is an unfinished preview: it does not respond and saves nothing.", "Stopped before anything was drawn."],
+  "source-error": ["The answer broke off. This is an unfinished preview: it does not respond and saves nothing.", "The answer broke off before anything was drawn."],
+  "final-invalid": ["The finished interface could not be run. This is its last preview and it does not respond.", "The finished interface could not be run."],
+  "frame-rejected": ["The last update could not be shown. This is the picture before it; it responds again with the next update.", "The interface could not be shown."],
+  "source-replaced": ["A new version is being drawn. This is the previous one and it does not respond for the moment.", "A new version is being drawn."],
+  "stale-preview": ["Still being written. This is an earlier preview and it does not respond yet.", "Still being written."],
+  disposed: ["This interface is closed.", "This interface is closed."],
+};
+function problemsText(problems: readonly Diagnostic[], state: ProblemState): ReactNode {
+  const words = state.inertReason ? INERT[state.inertReason]?.[state.hasTree ? 0 : 1] : null;
+  const codes = [...new Set(problems.filter((p) => p.code !== "SOURCE_ABANDONED").map((p) => p.code))];
+  if (!words && codes.length === 0) return <span />;
+  return (
+    <div data-sprout-problems="" role="status" className="chat-problems">
+      {words ? <div>{words}</div> : null}
+      {codes.length ? <div>{words ? "" : "This interface has a problem. "}See Details ({codes.join(", ")}).</div> : null}
+    </div>
+  );
+}
+
+export interface ChatBlockProps {
+  engine: Prepared | null;
+  message: ChatAgentMessage;
+  input: FeedInput;
+  connection: ServerConnection;
+  viewerId: string;
+  /** The page's adapters that are not this block's own (resources, links). */
+  host: SproutHostAdapters;
+  /** Older blocks are not kept running by themselves (the page's budget of guest instances). */
+  autoLive: boolean;
+}
+
+interface Info {
+  status: string;
+  nodes: number;
+  frames: number;
+  epoch: number;
+}
+
+function Placeholder({ children }: { children: ReactNode }) {
+  return (
+    <div className="chat-block-wait" data-testid="block-wait" role="status">
+      <Skeleton variant="line" className="h-3 w-2/5" />
+      <Skeleton variant="block" className="h-16 w-full" />
+      <span className="text-footnote text-foreground-muted">{children}</span>
+    </div>
+  );
+}
+
+export const ChatBlock = memo(function ChatBlock({ engine, message, input, connection, viewerId, host, autoLive }: ChatBlockProps) {
+  const identity = message.surface!;
+  const [opened, setOpened] = useState(false);
+  const live = autoLive || opened;
+  if (!engine) return <Placeholder>Starting the engine…</Placeholder>;
+  if (input.kind === "none") return <Placeholder>Drawing the interface…</Placeholder>;
+  if (!live) {
+    return (
+      <div className="chat-block-paused" data-testid="block-paused">
+        <span>This interface is resting to keep the page light. Its saved state is on the server.</span>
+        <button type="button" className="chat-link" onClick={() => setOpened(true)}>Open it</button>
+      </div>
+    );
+  }
+  return <LiveBlock key={`${identity.surfaceId}:${identity.surfaceGeneration}`} engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} />;
+});
+
+function LiveBlock({ engine, message, input, connection, viewerId, host }: Omit<ChatBlockProps, "autoLive" | "engine"> & { engine: Prepared }) {
+  const identity = message.surface!;
+  const lines = useRef<string[]>([]);
+  const dirty = useRef(false);
+  // One coordinator per mounted surface (hostAdapter.ts); read once, at mount.
+  const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
+    lines.current.push(entry.what);
+    if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
+    dirty.current = true;
+  } }) : null));
+  useEffect(() => () => pane?.dispose(), [pane]);
+  const fullHost = useMemo(() => (pane ? { ...host, ...pane.adapters } : host), [host, pane]);
+
+  // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
+  // refs and drawn on a timer, so the readout adds no renders to the path it measures.
+  const stats = useRef<TimingStats | null>(null);
+  stats.current ??= new TimingStats();
+  const diagnostics = useRef<{ n: number; kind: string; diagnostic: Diagnostic; expected: boolean }[]>([]);
+  const counter = useRef(0);
+  const info = useRef<Info>({ status: "empty", nodes: 0, frames: 0, epoch: 0 });
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (!dirty.current) return;
+      dirty.current = false;
+      setTick((n) => n + 1);
+    }, 250);
+    return () => clearInterval(id);
+  }, []);
+  const onDiagnostics = useCallback((found: readonly Diagnostic[], context: { kind: string }) => {
+    for (const diagnostic of found) diagnostics.current.push({ n: ++counter.current, kind: context.kind, diagnostic, expected: expected(diagnostic, info.current.status) });
+    if (diagnostics.current.length > MAX_LINES) diagnostics.current.splice(0, diagnostics.current.length - MAX_LINES);
+    dirty.current = true;
+  }, []);
+  const onTiming = useCallback((timing: SproutTiming) => {
+    stats.current!.add(timing);
+    dirty.current = true;
+  }, []);
+  const onResult = useCallback((result: FrameResult, kind: SproutCallKind) => {
+    pane?.onResult(result, kind);
+    info.current.status = result.status;
+    if (result.frame) {
+      info.current.nodes = result.frame.stats.nodes;
+      info.current.frames++;
+      info.current.epoch = result.frame.envelope.runtimeEpoch;
+    }
+    dirty.current = true;
+  }, [pane]);
+
+  const rows = stats.current.rows().sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
+  const sourceFrames = rows.filter((row) => SOURCE_KINDS.includes(row.kind)).reduce((sum, row) => sum + row.frames, 0);
+  const how = message.delivery === "oneshot" ? "one-shot" : "streamed";
+  const fromSaved = input.kind === "source" && message.delivery === "stream";
+  // The tag beside "Details" is for what a reader should know about; an unfinished source's
+  // own complaints while it streams are listed inside, not flagged.
+  const codes = [...new Set(diagnostics.current.filter((entry) => !entry.expected).map((entry) => entry.diagnostic.code))];
+  const label = (
+    <span className="chat-frame-label">
+      <span>Interface generated by Sprout agent</span>
+      {message.sourceRevision > 1 ? <span data-testid="block-version">version {message.sourceRevision}</span> : null}
+    </span>
+  );
+  return (
+    <div className="chat-block" data-testid="block" data-surface={identity.surfaceId} data-input={input.kind} data-status={info.current.status}>
+      {/* Real input events inside this element are the gestures an action needs (hostAdapter.ts). */}
+      <div ref={pane ? pane.attach : undefined}>
+        <SproutSurface
+          engine={engine}
+          surfaceId={identity.surfaceId}
+          surfaceGeneration={identity.surfaceGeneration}
+          catalog={RAFT_UI_CATALOG}
+          components={RAFT_UI_RENDERERS}
+          profile="portable/1"
+          compiler={COMPILER}
+          source={input.kind === "source" ? input.source : undefined}
+          stream={input.kind === "stream" ? input.stream : undefined}
+          host={fullHost}
+          label={label}
+          maxHeight={720}
+          onDiagnostics={onDiagnostics}
+          onTiming={onTiming}
+          onResult={onResult}
+          renderPreviewNote={() => "Still being written: nothing is saved or sent yet."}
+          renderProblems={problemsText}
+        />
+      </div>
+      <details className="chat-details" data-testid="block-details" data-delivery={message.delivery} data-source-frames={sourceFrames} data-frames={info.current.frames} data-status={info.current.status} data-codes={codes.join(",")}>
+        <summary>
+          <ChevronIcon width={12} height={12} className="chat-details-chevron" />
+          <span>Details</span>
+          <Badge appearance="soft" variant="muted" data-testid="delivery-tag">{how}</Badge>
+          {codes.length ? <Badge appearance="soft" variant="warning">{codes.length === 1 ? codes[0] : `${codes.length} diagnostics`}</Badge> : null}
+        </summary>
+        <div className="chat-details-body">
+          <p>
+            {message.delivery === "oneshot"
+              ? "One-shot: the page waited for the whole answer, then gave the surface its complete source in one step (no preview frames)."
+              : fromSaved
+                ? "Streamed when it was written. This page drew it from the saved source in one step (a reload, or a viewer who joined later)."
+                : "Streamed: the source was appended as the model wrote it; each piece that compiled drew a preview frame, and the server's end of the turn finished it."}
+          </p>
+          <dl>
+            <div><dt>surface</dt><dd>{identity.scopeId} / {identity.surfaceId} · generation {identity.surfaceGeneration}</dd></div>
+            <div><dt>status</dt><dd>{info.current.status} · {info.current.nodes} nodes · runtime epoch {info.current.epoch}</dd></div>
+            <div><dt>frames</dt><dd><b data-testid="source-frames">{sourceFrames}</b> while the source arrived · {info.current.frames} in all</dd></div>
+            <div><dt>source</dt><dd>revision {message.sourceRevision || "none yet"} · answered by {message.provider}</dd></div>
+          </dl>
+          {rows.length ? (
+            <table>
+              <thead>
+                <tr><th>session call</th><th>calls</th><th>frames</th><th>p50 ms</th><th>p95 ms</th><th>max ms</th><th>commit p95 ms</th></tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.kind}><td>{row.kind}</td><td>{row.calls}</td><td>{row.frames}</td><td>{ms(row.p50)}</td><td>{ms(row.p95)}</td><td>{ms(row.max)}</td><td>{row.frames ? ms(row.commitP95) : "–"}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+          <div className="chat-details-log" data-testid="block-diagnostics">
+            <b>Diagnostics</b> {counter.current === 0 ? "none" : `(${counter.current})`}
+            {diagnostics.current.map((entry) => (
+              <div key={entry.n}><code>{entry.diagnostic.code}</code> [{entry.expected ? "while unfinished, " : ""}{entry.kind}, {entry.diagnostic.phase}{entry.diagnostic.line === undefined ? "" : `, line ${entry.diagnostic.line}`}] {entry.diagnostic.message}</div>
+            ))}
+          </div>
+          {lines.current.length ? (
+            <div className="chat-details-log" data-testid="block-writes">
+              <b>Shared state and actions</b>
+              {lines.current.map((line, index) => (
+                // oxlint-disable-next-line react/no-array-index-key -- An append-only log.
+                <div key={index}>{line}</div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </details>
+    </div>
+  );
+}

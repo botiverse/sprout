@@ -1,0 +1,35 @@
+/**
+ * What a person is told when the server says no, in their words rather than the wire's.
+ * `place`: a "banner" stays (a condition: nothing works until it changes); a "toast" is
+ * the receipt of one thing that did not happen.
+ */
+export interface Notice {
+  place: "banner" | "toast";
+  tone: "warning" | "error";
+  title: string;
+  description: string;
+}
+
+export function sendFailure(error: { status?: number; code?: string; message?: string }): Notice {
+  const said = (error.message ?? "").trim();
+  const sentence = said ? (/[.!?…]$/.test(said) ? said : `${said}.`) : "";
+  const upper = sentence ? sentence[0]!.toUpperCase() + sentence.slice(1) : "";
+  switch (error.status) {
+    case 0:
+      return { place: "banner", tone: "warning", title: "Can't reach the demo server", description: "Your message was not sent. It is still in the box; send it again when the server is back." };
+    case 401:
+      return { place: "banner", tone: "warning", title: "This link's access token was not accepted", description: "The server may have been restarted with a new token. Open the page again with the address it printed." };
+    case 403:
+      return { place: "banner", tone: "warning", title: "The server refused this page", description: "It only answers pages opened on this machine's own address." };
+    case 429:
+      return { place: "toast", tone: "warning", title: "Not sent: the server is at a limit", description: upper || "Try again in a moment." };
+    case 409:
+      return { place: "toast", tone: "warning", title: "Not sent", description: "The server already has another message under this one's id. Send it again." };
+    case 413:
+      return { place: "toast", tone: "warning", title: "Not sent: the message is too long", description: upper || "Shorten it and send again." };
+    case 503:
+      return { place: "toast", tone: "error", title: "Not sent: the server could not save it", description: "Nothing was changed. Try again." };
+    default:
+      return { place: "toast", tone: "error", title: "Not sent", description: upper || "The server could not handle the message." };
+  }
+}

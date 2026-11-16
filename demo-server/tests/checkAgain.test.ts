@@ -12,7 +12,7 @@ import { resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatBlock } from "../../demo/src/chat/ChatBlock";
 import type { ChatBlockProps } from "../../demo/src/chat/ChatBlock";
-import { ACTION_UNCONFIRMED, BLOCK_NO_ACCESS, CHECK_NO_ACCESS, CHECK_STOPPED } from "../../demo/src/chat/blockNotice";
+import { ACTION_UNCONFIRMED, BLOCK_NO_ACCESS, CHECK_NO_ACCESS, CHECK_STOPPED, INIT_UNCONFIRMED } from "../../demo/src/chat/blockNotice";
 import { FeedRegistry } from "../../demo/src/chat/surfaceFeed";
 import type { ServerHold } from "../../demo/src/durability";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -62,7 +62,12 @@ interface Sent {
 /** Every write and action that left the page, in order. */
 let sent: Sent[] = [];
 /** The server gets the next action and answers; the answer does not reach the page. */
-const lose = { action: false };
+const lose = {
+  action: false,
+  /** The interface's own initialisation: the next N of them do not reach the server ("request": the connection broke), or reach it and their answer is lost ("answer"). */
+  init: 0,
+  initHow: "request" as "request" | "answer",
+};
 /**
  * This file answers in the server's place: the next change of a person (`set`: with this
  * outcome for its id, kept back until `release` is called), and every request of a path
@@ -86,6 +91,8 @@ beforeAll(async () => {
 beforeEach(() => {
   sent = [];
   lose.action = false;
+  lose.init = 0;
+  lose.initHow = "request";
   fake.set = fake.action = null;
   fake.hold = true;
   fake.release = null;
@@ -103,6 +110,11 @@ beforeEach(() => {
     const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
     const entry: Sent = { path, id: body.operationId ?? body.requestId ?? "", what, status: "lost" };
     sent.push(entry);
+    if (what === "init" && lose.init > 0) {
+      lose.init--;
+      if (lose.initHow === "answer") await realFetch(input as string, init);
+      throw new TypeError("the connection broke (test)");
+    }
     const played = what === "set" ? fake.set : what === "action" ? fake.action : null;
     if (played) {
       const outcome = played(body);
@@ -706,5 +718,152 @@ describe("a server that stopped taking changes for longer than a bounded host ma
     await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
     expect(block.writeCheck()).toBeNull();
     expect(block.line()).toBeNull();
+  });
+});
+
+describe("the interface's own INITIALISATION without an answer (real surface, session, guest, bridge, server): recovered on the page, without a reload", () => {
+  const inits = () => sent.filter((request) => request.what === "init");
+  const initLine = (block: ReturnType<typeof mountBlock>) => block.data("block-init")?.textContent ?? null;
+  const initCheck = (block: ReturnType<typeof mountBlock>) => block.data("block-init-check")?.textContent ?? null;
+  /** A server with the form, whose state was never initialised (no page has drawn it yet), and a block whose initialisation gets no answer. */
+  async function uninitialised(how: "request" | "answer" = "request", failures = 1) {
+    const { dir, a } = await withForm();
+    expect(a.read()?.revision ?? 0).toBe(0);
+    lose.init = failures;
+    lose.initHow = how;
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => initLine(block) !== null, "the line about the initialisation", block.container);
+    return { dir, a, block };
+  }
+
+  const STARTING = "Unconfirmed: the server has not confirmed this interface's starting state. What you change here is not sent or saved until it has. Check again to ask the server for it.";
+
+  it("the request never reached the server: the block says so; a change made meanwhile is held, not sent; 'Check again' sends the SAME request, the state is confirmed, the line goes, the held change is then sent; one init id ever", async () => {
+    const { a, block } = await uninitialised("request");
+    expect(initLine(block)).toBe(STARTING);
+    expect(STARTING).toBe(INIT_UNCONFIRMED);
+    expect(STARTING).not.toMatch(/reload/i);
+    expect(inits()).toHaveLength(1);
+    const id = inits()[0]!.id;
+    expect(a.read()?.revision ?? 0).toBe(0);
+
+    // A change behind it: the bridge holds it (it is not sent on a state that is not confirmed). The line above says that; nothing claims it was saved.
+    block.button("Tick")!.click();
+    await sleep(250);
+    expect(sent.map((request) => request.what)).toEqual(["init"]);
+    expect(initLine(block)).toBe(STARTING);
+    expect(block.line()).toBeNull();
+
+    block.data("block-init-retry")!.click();
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    // The original request, again, answered; then the change that waited, under its own id.
+    await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the held change at the server", block.container);
+    expect(sent.map((request) => `${request.what}:${request.what === "init" ? (request.id === id ? "same" : "OTHER") : "own"}:${request.status}`)).toEqual(["init:same:lost", "init:same:200", "set:own:200"]);
+    expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
+    await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
+    expect(initCheck(block)).toBeNull();
+    expect(block.data("block-init-refused")).toBeNull();
+    expect(block.line()).toBeNull();
+  });
+
+  it("the server TOOK the request and its answer was lost; the page is refused access and accepted again: the block asks by itself, the same request is answered from the server's record, the line goes; one init id ever", async () => {
+    const { a, block } = await uninitialised("answer");
+    const id = inits()[0]!.id;
+    // The server has the starting state; the page does not know.
+    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    expect(initLine(block)).toBe(STARTING);
+
+    fake.refuse.set("/api/conversation", true);
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    fake.refuse.delete("/api/conversation");
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the pause line", block.container);
+    expect(inits()).toHaveLength(1);
+    // Accepted again (asked by the page): nobody presses anything.
+    expect(await block.connection.probeAccess()).toBe(true);
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:lost", "same:200"]);
+    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    // The interface works on the confirmed state.
+    block.button("Tick")!.click();
+    await until(() => a.read()?.state.ticked === true, "a change afterwards", block.container);
+  });
+
+  it("'Check again' while the surface is suspended, and while the connection is refused: not asked, the cause of THAT check is shown, nothing is sent; resumed, the same request is asked and answered", async () => {
+    const { a, block } = await uninitialised("request");
+    const id = inits()[0]!.id;
+    const bridge = budget.panes.at(-1)!.bridge;
+    const pressInit = async () => {
+      const before = initCheck(block);
+      block.data("block-init-retry")!.click();
+      await until(() => initCheck(block) !== null && initCheck(block) !== "Checking with the server…" && initCheck(block) !== before, "the check's result", block.container);
+    };
+    // INJECTED: a host that suspended the surface for want of permission (the connection is accepted).
+    bridge.suspendExternalCapabilities({ cause: "authorization", reason: "injected by the test" });
+    await pressInit();
+    expect(initCheck(block)).toBe("Still unconfirmed. It cannot be checked right now: this page has no permission here. Nothing was sent again.");
+    expect(initLine(block)).toBe(STARTING);
+    bridge.resumeExternalCapabilities();
+    // The connection itself is refused (a 401), also its health: the check asks the health and is told no.
+    fake.refuse.set("/api/conversation", true);
+    fake.refuse.set("/api/health", true);
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the pause line", block.container);
+    await pressInit();
+    expect(initCheck(block)).toBe(CHECK_NO_ACCESS);
+    expect(inits()).toHaveLength(1);
+    expect(a.read()?.revision ?? 0).toBe(0);
+
+    // Accepted again: the person's check goes out as the same request.
+    fake.refuse.clear();
+    block.data("block-init-retry")!.click();
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`).slice(-1)).toEqual(["same:200"]);
+    expect(new Set(inits().map((request) => request.id))).toEqual(new Set([id]));
+    expect(a.read()).toMatchObject({ revision: 1 });
+  });
+
+  it("past the bounds for asking by itself: the block's own check is declined and says so, with the button; the person's 'Check again' opens them for the same request, which is answered", async () => {
+    budget.current = { maxElapsedMs: 150 };
+    const { a, block } = await uninitialised("request");
+    const id = inits()[0]!.id;
+    await sleep(300);
+    // A server that had stopped is ready again (as the channel tells the block): it asks by itself, once.
+    block.render(a.owner(), HALTED);
+    await until(() => block.holdLine() !== null, "the hold line", block.container);
+    expect((block.data("block-init-retry") as HTMLButtonElement).disabled).toBe(true);
+    block.render(a.owner(), null);
+    await until(() => initCheck(block) !== null, "the result of asking by itself", block.container);
+    expect(initCheck(block)).toBe(CHECK_STOPPED);
+    expect(initLine(block)).toBe(STARTING);
+    expect(inits()).toHaveLength(1);
+    expect((block.data("block-init-retry") as HTMLButtonElement).disabled).toBe(false);
+
+    block.data("block-init-retry")!.click();
+    await until(() => initLine(block) === null, "the line to go", block.container);
+    expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:lost", "same:200"]);
+    expect(a.read()).toMatchObject({ revision: 1 });
+  });
+
+  it("the interface gets a NEWER VERSION while its initialisation is unanswered: the old request is asked once more (the same id) and the server refuses it as the old version's; the block says that it was refused, not that the starting state is confirmed; a change afterwards is sent", async () => {
+    const { a, block } = await uninitialised("request");
+    const id = inits()[0]!.id;
+    // Someone's message makes the server publish version 2 of the interface.
+    const response = await fetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: SCOPE, clientMessageId: "m-other-message-0002", text: "again", target: { messageId: "a_1" } }) });
+    expect(response.status).toBe(200);
+    await until(() => a.owner().sourceRevision === 2 && a.owner().status === "done", "revision 2");
+    await a.server.app.idle();
+    block.render(a.owner());
+    await until(() => block.revision() === "2", "the interface at revision 2", block.container);
+    await until(() => initLine(block) === null, "the unconfirmed line to go", block.container);
+    // What this library head does: the new program's initialisation waits on the OLD frozen request, which is sent again and refused (STALE_EVENT).
+    expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:lost", "same:200"]);
+    expect(a.read()?.revision ?? 0).toBe(0);
+    expect(block.data("block-init-refused")!.textContent).toBe("The server refused the request for this interface's starting state, so nothing was saved by it. What you change here is no longer held back.");
+    expect(block.data("block-init-refused")!.dataset.code).toBe("STALE_EVENT");
+    expect(block.data("block-init-retry")).toBeNull();
+    // True to its word: a change is sent now.
+    block.button("Tick")!.click();
+    await until(() => a.read()?.state.ticked === true, "the change at the server", block.container);
+    expect(sent.at(-1)).toMatchObject({ what: "set", status: 200 });
   });
 });

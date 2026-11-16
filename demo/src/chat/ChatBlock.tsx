@@ -20,12 +20,14 @@ import { PRIMITIVES } from "../primitives";
 import { accessWords } from "../access";
 import type { AccessCause, ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
+import { GestureBook, INIT_REFUSED, INIT_UNCONFIRMED, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
 import type { CheckResult, NoticeState, Waiting } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
 import { canChange } from "./target";
 
+/** What "Check again" can be about: a change, a request to the agent, the interface's own initialisation. */
+type CheckKind = "write" | "action" | "init";
 const COMPILER = { incremental: true, cells: false } as const;
 const SOURCE_KINDS: readonly SproutCallKind[] = ["source", "append", "deferred", "finish"];
 const ORDER: readonly SproutCallKind[] = ["source", "append", "deferred", "finish", "dispatch", "tick", "state", "result"];
@@ -190,10 +192,17 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // "Check again": what came of asking again for a request without an answer (blockNotice.ts,
   // CheckResult). One check is out at a time for the block: a change that was saved WITH a
   // request to the agent is one request of the bridge, and either button asks for it.
-  const [check, setCheck] = useState<{ write: CheckResult | null; action: CheckResult | null; writeCause: AccessCause | null; actionCause: AccessCause | null }>({ write: null, action: null, writeCause: null, actionCause: null });
+  // Three kinds, each with its own result and the cause of ITS check: a change, a request
+  // to the agent, and the interface's own initialisation (not the person's doing, another
+  // request with another line: it is not merged with the changes).
+  const [check, setCheck] = useState<{ write: CheckResult | null; action: CheckResult | null; init: CheckResult | null; writeCause: AccessCause | null; actionCause: AccessCause | null; initCause: AccessCause | null }>({ write: null, action: null, init: null, writeCause: null, actionCause: null, initCause: null });
   const checking = useRef(false);
-  /** The requests the block holds as "no answer": the changes, and the requests to the agent. */
-  const unsure = useRef({ write: new Set<string>(), action: new Set<string>() });
+  /** The requests the block holds as "no answer": the changes, the requests to the agent, and the interface's initialisation (its operation id). */
+  const unsure = useRef({ write: new Set<string>(), action: new Set<string>(), init: null as string | null });
+  /** The initialisation is without an answer (drawn: its line and its "Check again"). */
+  const [initOpen, setInitOpen] = useState(false);
+  /** An initialisation that had been without an answer was then refused: the server's code (for "Details"; the line has no code). */
+  const [initRefused, setInitRefused] = useState<string | null>(null);
   /** Once, after the check that is out: the next thing to ask again (a server that is back). */
   const afterCheck = useRef<(() => void) | null>(null);
   /** The surface handed a request to the bridge (read around its own retry: did it ask at all?). */
@@ -204,9 +213,9 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    * check). It is kept with that check's result and belongs to it alone: the other kind's
    * line, and what the cause is later, do not change it.
    */
-  const checked = useCallback((kind: "write" | "action", result: CheckResult | null, cause: AccessCause | null = null) => {
+  const checked = useCallback((kind: CheckKind, result: CheckResult | null, cause: AccessCause | null = null) => {
     if (result !== "checking") checking.current = false;
-    const key = kind === "write" ? "writeCause" : "actionCause";
+    const key = `${kind}Cause` as const;
     setCheck((held) => (held[kind] === result && held[key] === cause ? held : { ...held, [kind]: result, [key]: result === "no-access" ? cause : null }));
     if (result === "checking") return;
     const next = afterCheck.current;
@@ -217,8 +226,33 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    * A check that was out came back without an answer: asked and nothing; or the CONNECTION
    * refused the page while it was out (its own gate: the cause is the connection's, read now).
    */
-  const without = useCallback((kind: "write" | "action") => (connection.accessRefused ? checked(kind, "no-access", connection.accessCause) : checked(kind, "still")), [connection, checked]);
+  const without = useCallback((kind: CheckKind) => (connection.accessRefused ? checked(kind, "no-access", connection.accessCause) : checked(kind, "still")), [connection, checked]);
   const [waiting] = useState((): Waiting => ({
+    init(operationId: string, how: "unsure" | "settled" | "refused", code?: string) {
+      if (how !== "unsure") {
+        // Answered: there is no initialisation without an answer any more. A refusal of one
+        // that HAD been unconfirmed is said (its line just went; silence would read as "confirmed").
+        // A refusal of one that was never unconfirmed is the ordinary life of a surface
+        // (not bound yet, a preview) and is not news.
+        const wasOpen = unsure.current.init !== null;
+        // (One request can be answered to several initialisations that waited on it: the same refusal again changes nothing.)
+        if (how === "refused" && wasOpen) setInitRefused(code ?? "");
+        else if (how === "settled") setInitRefused(null);
+        if (!wasOpen) return;
+        unsure.current.init = null;
+        setInitOpen(false);
+        return checked("init", null);
+      }
+      setInitRefused(null);
+      const first = unsure.current.init === null;
+      // A later initialisation of the surface waits on the first request: the block holds ONE as unanswered.
+      unsure.current.init = operationId;
+      setInitOpen(true);
+      // As for a change: declined by the bridge (its code; for FORBIDDEN its cause, read inside this call), or asked and no answer again.
+      if (code === "FORBIDDEN") checked("init", "no-access", paneRef.current?.suspensionCause() ?? null);
+      else if (code === "RETRY_BUDGET_EXHAUSTED") checked("init", checkResultOf(code));
+      else if (!first && checking.current) without("init");
+    },
     unsure(request: string, code: string | undefined) {
       if (!request.startsWith("w:")) return;
       const first = !unsure.current.write.has(request);
@@ -330,27 +364,51 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     if (!asked.ok) checked("action", checkResultOf(asked.code), asked.code === "FORBIDDEN" ? asked.suspensionCause ?? null : null);
     return asked.ok;
   }, [pane, checked, without]);
-  /** By itself (a server that is back): what was left without an answer is asked again, each as the SAME request: the change first, then the request to the agent. */
+  /**
+   * Ask again for the interface's initialisation: the SAME request the bridge holds (its
+   * first one, frozen: id, body, revisions), through the bridge's own recovery for it. The
+   * surface has no retry for it (it is not the surface's pending change). The answer comes
+   * to the surface as its initialisation's answer (waiting.init above).
+   */
+  const checkInit = useCallback((byPerson: boolean): boolean => {
+    if (!pane || checking.current || unsure.current.init === null) return false;
+    checking.current = true;
+    checked("init", "checking");
+    const asked = pane.retryInit({ byPerson });
+    if (!asked.ok) checked("init", checkResultOf(asked.code), asked.code === "FORBIDDEN" ? asked.suspensionCause ?? null : null);
+    return asked.ok;
+  }, [pane, checked]);
+  /**
+   * By itself (a server that is back): what was left without an answer is asked again, each
+   * as the SAME request, one after the other: the initialisation first (everything else
+   * waits on it), then the change, then the request to the agent.
+   */
   const checkAll = useCallback(() => {
     // A check is out (the person's own): this one follows it.
     if (checking.current) return void (afterCheck.current = () => again.current());
-    let went = false;
-    afterCheck.current = () => {
-      went = true;
-      checkAction(false);
+    const steps = [() => checkInit(false), () => checkWrite(false), () => checkAction(false)];
+    const from = (index: number): void => {
+      for (let step = index; step < steps.length; step++) {
+        let went = false;
+        // When this step's result is in (also: at once, inside the call), the next one is asked.
+        afterCheck.current = () => {
+          went = true;
+          from(step + 1);
+        };
+        if (steps[step]!() || went) return;
+        afterCheck.current = null;
+      }
     };
-    if (checkWrite(false) || went) return;
-    afterCheck.current = null;
-    checkAction(false);
-  }, [checkWrite, checkAction]);
+    from(0);
+  }, [checkInit, checkWrite, checkAction]);
   /**
    * The person pressed "Check again". While the server does not accept this page nothing of
    * the request is sent: the server is asked first whether it accepts the page again (a read
    * of its health), and only then is the request asked for.
    */
-  const press = useCallback((kind: "write" | "action") => {
+  const press = useCallback((kind: CheckKind) => {
     if (checking.current) return;
-    const ask = () => void (kind === "write" ? checkWrite(true) : checkAction(true));
+    const ask = () => void (kind === "init" ? checkInit(true) : kind === "write" ? checkWrite(true) : checkAction(true));
     if (!connection.accessRefused) return ask();
     checking.current = true;
     checked(kind, "checking");
@@ -360,7 +418,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       checking.current = false;
       ask();
     });
-  }, [connection, checked, checkWrite, checkAction]);
+  }, [connection, checked, checkInit, checkWrite, checkAction]);
   const again = useRef(checkAll);
   again.current = checkAll;
   // The server does not accept this page's access token (ServerConnection.accessRefused): the pane sends nothing.
@@ -455,6 +513,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // A server that takes no changes says more than "it does not accept this page" when both are so.
   const holdLine = blockHoldWords(hold ?? null, { before: kinds.filter((kind) => kind === "before").length, during: kinds.filter((kind) => kind === "during").length }) ?? (accessCause ? accessWords(accessCause).block : null);
   const actionUnconfirmed = notice?.action === "unconfirmed" || earlier?.action === "unconfirmed";
+  /** A check is out: one at a time for the block. */
+  const busy = check.write === "checking" || check.action === "checking" || check.init === "checking";
   const label = (
     <span className="chat-frame-label">
       <span>Interface generated by Sprout agent</span>
@@ -498,7 +558,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
                 <span>Unconfirmed: the server has not confirmed your last change here. It may or may not be saved.</span>
                 {/* What came of "Check again", when it did not settle it. */}
                 {check.write ? <span data-testid="block-uncertain-check" role="status">{checkWords("write", check.write, check.writeCause)}</span> : null}
-                {check.write === "cannot" ? null : <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold || check.write === "checking" || check.action === "checking"} onClick={() => press("write")}>Check again</Button>}
+                {check.write === "cannot" ? null : <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold || busy} onClick={() => press("write")}>Check again</Button>}
               </span>
             );
           }}
@@ -506,17 +566,22 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
         />
       </GrowBox>
       {/* Always there, so that a reader's screen reader is told when a line appears in it. */}
-      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice || earlier || holdLine ? "" : undefined}>
-        {notice || earlier || holdLine ? (
+      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice || earlier || holdLine || initOpen || initRefused !== null ? "" : undefined}>
+        {notice || earlier || holdLine || initOpen || initRefused !== null ? (
           <>
             <AlertIcon width={14} height={14} />
             <span className="chat-block-notice-lines">
               {/* The server takes no changes: what that means for this interface. Not a refusal, and not dismissible: it goes with the hold. */}
               {holdLine ? <span data-testid="block-hold" data-hold={hold ? hold.kind : "no-access"} data-cause={hold ? undefined : accessCause ?? undefined}>{holdLine}</span> : null}
+              {/* The interface's own initialisation has no answer: said, with the way to ask for the same request again. Not dismissible: it goes when it is answered. */}
+              {initOpen ? <span data-testid="block-init">{INIT_UNCONFIRMED}</span> : null}
+              {!initOpen && initRefused !== null ? <span data-testid="block-init-refused" data-code={initRefused}>{INIT_REFUSED}</span> : null}
+              {initOpen && check.init ? <span data-testid="block-init-check" data-check={check.init}>{checkWords("init", check.init, check.initCause)}</span> : null}
+              {initOpen && check.init !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-init-retry" disabled={!!hold || busy} onClick={() => press("init")}>Check again</Button> : null}
               {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
               {/* What came of "Check again", when it did not settle it. */}
               {actionUnconfirmed && check.action ? <span data-testid="block-action-check" data-check={check.action}>{checkWords("action", check.action, check.actionCause)}</span> : null}
-              {actionUnconfirmed && check.action !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold || check.action === "checking" || check.write === "checking"} onClick={() => press("action")}>Check again</Button> : null}
+              {actionUnconfirmed && check.action !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold || busy} onClick={() => press("action")}>Check again</Button> : null}
               {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
               {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
             </span>

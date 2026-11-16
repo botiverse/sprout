@@ -10,7 +10,7 @@ import { ACCESS_CAUSES, accessWords } from "../../demo/src/access";
 import { composerStatus } from "../../demo/src/chat/composer";
 import type { AccessCause } from "../../demo/src/serverClient";
 import { LOCAL_DROP_REASONS } from "@sprout-ui/state-action";
-import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_NO_ACCESS, CHECK_STOPPED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, notSentCode, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
+import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_NO_ACCESS, CHECK_STOPPED, GestureBook, INIT_REFUSED, INIT_UNCONFIRMED, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, notSentCode, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
 import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
@@ -632,6 +632,40 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     expect(composer("host-policy")).toBe("The host does not allow this page to submit from here, so nothing can be sent.");
     expect(composer("unknown")).toBe("This can't be submitted right now; nothing was sent.");
     expect(composer(null)).toBe(composer("unknown"));
+  });
+
+  it("the interface's own initialisation is told apart from the person's requests: unanswered, answered, refused, with the bridge's code; it is never counted as a change of the person", () => {
+    const heard: string[] = [];
+    const calls: string[] = [];
+    let reply: (receipt: unknown) => void = () => undefined;
+    const tracked = trackAdapters({ proposeState: (_effect: unknown, give: (receipt: unknown) => void) => void (reply = give) } as never, {
+      started: (request) => void calls.push(`started ${request}`),
+      answered: (request) => void calls.push(`answered ${request}`),
+      unsure: (request) => void calls.push(`unsure ${request}`),
+      init: (operationId, how, code) => void heard.push(`${operationId}:${how}${code ? `:${code}` : ""}`),
+    });
+    const passed: unknown[] = [];
+    (tracked as unknown as { proposeState(effect: unknown, reply: (receipt: unknown) => void): void }).proposeState({ type: "initState", operationId: "i.1" }, (receipt) => passed.push(receipt));
+    reply({ type: "uncertain", operationId: "i.1" });
+    reply({ type: "uncertain", operationId: "i.1", code: "RETRY_BUDGET_EXHAUSTED" });
+    reply({ type: "uncertain", operationId: "i.1", code: "FORBIDDEN" });
+    reply({ type: "denied", operationId: "i.1", code: "STALE_EVENT" });
+    reply({ type: "snapshot", operationId: "i.1", revision: 1, state: {} });
+    expect(heard).toEqual(["i.1:unsure", "i.1:unsure:RETRY_BUDGET_EXHAUSTED", "i.1:unsure:FORBIDDEN", "i.1:refused:STALE_EVENT", "i.1:settled"]);
+    // Every receipt went on to the surface unchanged, and none of it was booked as a request of the person.
+    expect(passed).toHaveLength(5);
+    expect(calls).toEqual([]);
+    // The words: nothing is claimed as saved, and a reload is not named as the way.
+    expect(INIT_UNCONFIRMED).toBe("Unconfirmed: the server has not confirmed this interface's starting state. What you change here is not sent or saved until it has. Check again to ask the server for it.");
+    expect(INIT_REFUSED).toBe("The server refused the request for this interface's starting state, so nothing was saved by it. What you change here is no longer held back.");
+    for (const words of [INIT_UNCONFIRMED, INIT_REFUSED]) {
+      expect(words).not.toMatch(/reload/i);
+      // "nothing was saved" and "not sent or saved" are the only uses of the word.
+      expect(words.replace("nothing was saved", "").replace("not sent or saved", "")).not.toMatch(/saved/);
+    }
+    expect(checkWords("init", "stopped")).toBe(CHECK_STOPPED);
+    expect(checkWords("init", "no-access", "authorization")).toBe(checkWords("write", "no-access", "authorization"));
+    expect(checkWords("init", "cannot")).toBe(checkWords("write", "cannot"));
   });
 
   it("the result of 'Check again' is read from the bridge's code", () => {

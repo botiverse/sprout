@@ -78,6 +78,11 @@ export interface PaneHost {
    * Whether this pane ever put that change ("write", its operation id) or that request to the
    * agent ("action", its request id) ON THE WIRE: the page's own record, made at the one
    * place a request is made. false: whatever was said of it, the server never saw it.
+   * A change that was saved WITH a request to the agent travels inside that request under
+   * an id the bridge makes for the save, and is answered under its own: each such change is
+   * recorded under its own id too, when (and only when) that request is really made. Which
+   * changes those are is read from the dispatch they came from (`onResult`: the changes
+   * and the request of one handler run), not from any timing.
    */
   wasSent(kind: "write" | "action", id: string): boolean;
   /** The shared bridge itself (tests; nothing in the page reaches into it). */
@@ -224,7 +229,13 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       wired.delete(id);
     }
   };
-  async function asked<T>(ids: readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
+  /**
+   * For each request to the agent: the changes made in the SAME handler run (the same
+   * dispatch result), by their own operation ids. When the bridge sends that request with
+   * the changes inside it (`saveOperations`), these are the changes that are on the wire.
+   */
+  const savedWith = new Map<string, string[]>();
+  async function asked<T>(ids: () => readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
     if (disposed || replaced()) return never();
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
@@ -233,7 +244,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     // long, below, and hands nothing over; this is the same rule at the last step before the
     // wire.) Whether the page is accepted again is asked by the page, not from here.
     if (connection.accessRefused) throw new ServerError(401, "UNAUTHORIZED", "not sent: the server does not accept this page's access token");
-    wire(ids);
+    // Here, and only here, the request is really made: what it carries is on the wire from now.
+    wire(ids());
     try {
       const outcome = await run();
       return replaced() ? never() : outcome;
@@ -251,15 +263,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const transport: SurfaceHostTransport = {
     sendStateProposal: (input) =>
       asked<ProposeStateOutcome>(
-        [`w:${input.operationId}`],
+        () => [`w:${input.operationId}`],
         // 507: the server's record quota, with a denied outcome in the body.
         async () => proposeOutcomeOf(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), identity, input.operationId),
         (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
       ),
     sendAction: (input, gesture) =>
       asked<EmitActionOutcome>(
-        // A change saved with the action travels in it.
-        [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`] : [])],
+        // Changes saved with the action travel in it: the bridge's id for the save, and each change's own id.
+        () => [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`, ...(savedWith.get(input.requestId) ?? []).map((id) => `w:${id}`)] : [])],
         // 429: over the quota, with a denied outcome in the body.
         async () => actionOutcomeOf(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), identity, input.requestId),
         (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
@@ -305,6 +317,18 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     adapters: made.adapters as unknown as PaneHost["adapters"],
     onResult(result, kind, info) {
       if (disposed || replaced()) return;
+      if (kind === "dispatch") {
+        // One handler run: its changes and its requests to the agent (see savedWith).
+        const effects = result.effects as readonly { type: string; operationId?: string; requestId?: string }[];
+        const changes = effects.flatMap((effect) => (effect.type === "proposeState" && typeof effect.operationId === "string" ? [effect.operationId] : []));
+        if (changes.length > 0) {
+          for (const effect of effects) if (effect.type === "emitAction" && typeof effect.requestId === "string") savedWith.set(effect.requestId, changes);
+          for (const id of savedWith.keys()) {
+            if (savedWith.size <= 256) break;
+            savedWith.delete(id);
+          }
+        }
+      }
       made.onResult(result as unknown as BridgeFrameResultLike, kind, info);
     },
     attach(element) {

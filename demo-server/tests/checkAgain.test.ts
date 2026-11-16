@@ -60,7 +60,14 @@ const lose = { action: false };
  * outcome for its id, kept back until `release` is called), and every request of a path
  * in `refuse` with 401.
  */
-const fake = { set: null as ((input: { operationId?: string; identity?: unknown }) => unknown) | null, release: null as (() => void) | null, refuse: new Set<string>() };
+const fake = {
+  set: null as ((input: { operationId?: string; identity?: unknown }) => unknown) | null,
+  /** The same for the next request to the agent (with the change it carries). `hold`: keep its answer back until `release`. */
+  action: null as ((input: { requestId?: string; identity?: unknown }) => unknown) | null,
+  hold: true,
+  release: null as (() => void) | null,
+  refuse: new Set<string>(),
+};
 const servers: DemoServer[] = [];
 const unmounts: (() => void)[] = [];
 let engine: unknown;
@@ -70,7 +77,8 @@ beforeAll(async () => {
 beforeEach(() => {
   sent = [];
   lose.action = false;
-  fake.set = null;
+  fake.set = fake.action = null;
+  fake.hold = true;
   fake.release = null;
   fake.refuse = new Set();
   budget.current = undefined;
@@ -84,10 +92,12 @@ beforeEach(() => {
     const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
     const entry: Sent = { path, id: body.operationId ?? body.requestId ?? "", what, status: "lost" };
     sent.push(entry);
-    if (what === "set" && fake.set) {
-      const outcome = fake.set(body);
-      fake.set = null;
-      await new Promise<void>((release) => (fake.release = release));
+    const played = what === "set" ? fake.set : what === "action" ? fake.action : null;
+    if (played) {
+      const outcome = played(body);
+      if (what === "set") fake.set = null;
+      else fake.action = null;
+      if (fake.hold) await new Promise<void>((release) => (fake.release = release));
       entry.status = 200;
       return new Response(JSON.stringify({ outcome }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -358,6 +368,79 @@ describe("FORBIDDEN is said by what became of THAT request, not by the page's ac
     expect(people().map((request) => request.id)).toEqual([first]);
     // The earlier click's refusal is not rewritten by the later one.
     expect(block.earlier()).toBeNull();
+  });
+});
+
+describe("FORBIDDEN for ONE click that saves and asks the agent (one request on the wire, the change inside it under the bridge's own id)", () => {
+  const FORBIDDEN_ACTION = (input: { requestId?: string; identity?: unknown }) => ({ kind: "denied", identity: input.identity, code: "FORBIDDEN", message: "Actor lacks write permission for surface", requestId: input.requestId });
+  const REFUSED = "That click was not saved: the server refused it. What you entered was put back to what is saved. Nothing was sent to the agent.";
+  const NOT_SENT = "That click was not saved: the server does not accept this page's access token, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.";
+  async function form() {
+    const { a } = await withForm();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Submit") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    return { a, block };
+  }
+  /** Another request of the page is refused access (401): the pane is paused. */
+  async function refuseAccess(block: ReturnType<typeof mountBlock>) {
+    fake.refuse.add("/api/conversation");
+    await block.connection.request("GET", `/api/conversation?scopeId=${SCOPE}`).catch(() => undefined);
+    expect(block.connection.accessRefused).toBe(true);
+    await until(() => block.holdLine() === BLOCK_NO_ACCESS, "the block's line about access", block.container);
+  }
+
+  it("really sent and refused by the server: the change AND the request are said as refused by the server; neither as 'not sent'", async () => {
+    const { a, block } = await form();
+    fake.hold = false;
+    fake.action = FORBIDDEN_ACTION;
+    block.button("Submit")!.click();
+    await until(() => block.line() !== null, "the block's line", block.container);
+    await sleep(100);
+    // One sentence for the click: its change was refused by the server, and (the same request) nothing reached the agent. Not "not sent".
+    expect(block.line()).toBe(REFUSED);
+    expect(block.line()).not.toMatch(/not sent|access token/);
+    expect(block.earlier()).toBeNull();
+    expect(people().map((request) => request.what)).toEqual(["action"]);
+    expect(a.actions()).toBe(0);
+  });
+
+  it("the same click while the page's access is refused (never sent): both are said as not sent, and nothing leaves the page", async () => {
+    const { a, block } = await form();
+    await refuseAccess(block);
+    block.button("Submit")!.click();
+    await until(() => block.line() !== null, "the block's line", block.container);
+    await sleep(100);
+    expect(block.line()).toBe(NOT_SENT);
+    expect(block.line()).not.toContain("refused");
+    expect(block.earlier()).toBeNull();
+    expect(people()).toEqual([]);
+    expect(a.actions()).toBe(0);
+  });
+
+  it("a mix: the earlier click was sent and its refusal arrives during the access pause (the server's refusal); a new click during the pause is not sent", async () => {
+    const { a, block } = await form();
+    fake.action = FORBIDDEN_ACTION;
+    block.button("Submit")!.click();
+    await until(() => fake.release !== null, "the request, sent, its answer held");
+    await refuseAccess(block);
+    expect(block.line()).toBeNull();
+    fake.release!();
+    fake.release = null;
+    await until(() => block.line() !== null, "the block's line", block.container);
+    await sleep(100);
+    expect(block.line()).toBe(REFUSED);
+    expect(block.line()).not.toMatch(/not sent|access token/);
+    expect(block.connection.accessRefused).toBe(true);
+    const first = block.line();
+    // A new click during the pause.
+    block.button("Submit")!.click();
+    await until(() => block.line() !== first, "the new click's line", block.container);
+    await sleep(100);
+    expect(block.line()).toBe(NOT_SENT);
+    expect(block.earlier()).toBeNull();
+    expect(people().map((request) => request.what)).toEqual(["action"]);
+    expect(a.actions()).toBe(0);
   });
 });
 

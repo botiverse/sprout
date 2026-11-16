@@ -295,6 +295,39 @@ describe("what is an answer to a request", () => {
   });
 });
 
+describe("the pane's record of what it put on the wire, for a click that saves AND asks the agent (one request)", () => {
+  it("made when the request is really made, under the action's id, the bridge's id for the save AND each change's own id; a click that was gated before the request records none of them", async () => {
+    const a = await setup();
+    const bodies: { requestId?: string; saveOperations?: { operationId: string } }[] = [];
+    net.change["/api/action"] = (body) => void bodies.push(body.input as never);
+    // A change (two keys: one effect, as the session batches a handler's writes) and a request to the agent in one handler run.
+    a.surface.gesture();
+    a.surface.dispatch({ write: [["note", "one"], ["more", "two"]], id: "g.1" }, { action: "summarize", id: "r-atomic-0000001", reply: (r) => a.results.push(r) });
+    await until(() => a.results.length === 1, "the receipt");
+    expect(sent).toEqual([{ path: "/api/action", id: "r-atomic-0000001" }]);
+    const merged = bodies[0]!.saveOperations!.operationId;
+    // The change is in the request under an id the bridge made for the save: not its own.
+    expect(merged).not.toBe("g.1");
+    expect(a.host.wasSent("action", "r-atomic-0000001")).toBe(true);
+    expect(a.host.wasSent("write", merged)).toBe(true);
+    expect(a.host.wasSent("write", "g.1")).toBe(true);
+    expect(a.host.wasSent("write", "g.3")).toBe(false);
+
+    // The page is refused access (another request's 401): the same kind of click now never reaches a request.
+    net.answer["/api/action"] = () => json(401, { error: { code: "UNAUTHORIZED", message: "no" } });
+    a.act("r-refusing-00001");
+    await until(() => a.connection.accessRefused, "the refusal");
+    net.answer = {};
+    const out = sent.length;
+    a.surface.gesture();
+    a.surface.dispatch({ write: [["note", "three"]], id: "g.4" }, { action: "summarize", id: "r-gated-00000001" });
+    await sleep(80);
+    expect(sent.length).toBe(out);
+    expect(a.host.wasSent("write", "g.4")).toBe(false);
+    expect(a.host.wasSent("action", "r-gated-00000001")).toBe(false);
+  });
+});
+
 describe("how often an unanswered request may be asked again", () => {
   const NOT_READY = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
 

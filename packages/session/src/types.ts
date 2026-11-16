@@ -145,18 +145,28 @@ export interface FrameResult {
  *    put on top of it;
  *  - "conflict": the host answered the edit with `conflict`; it and the edits behind it go;
  *  - "denied": the host answered the edit with `denied`; it and the edits that depended
- *    on it go.
- * These four are every reason the SESSION itself ever gives. An entry can also carry a
- * reason the session did not decide: the one a host gave in a `withdrawn` receipt
- * (DroppedReason, below). A consumer tells them apart with `isDropReason`; for a value
+ *    on it go;
+ *  - "source-unbound": the surface has no binding an edit can be committed under (the
+ *    host unbound its source, or the same revision went back to being written). Nothing
+ *    replaced the program: a consumer must not say "a new version", only that the
+ *    interface cannot save now and the change was not sent.
+ * The first four are every reason the SESSION itself ever decides (SESSION_DROP_REASONS).
+ * "source-unbound" is decided by the host's bridge, which owns the binding, and reaches
+ * the session in a `withdrawn` receipt; the session knows what it means and never gives
+ * it on its own. An entry can also carry a reason this session does not know: another
+ * word a host gave in a `withdrawn` receipt (DroppedReason, below). A consumer tells
+ * them apart with `isDropReason`; for a value
  * that fails it, or an entry without a reason (a result made by an older session), it
  * shows a neutral "your local change was withdrawn, for a reason this host does not
  * know" and nothing more specific: in particular it never guesses "replaced by a new
  * version".
  */
-export const DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
+export const SESSION_DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
+export const DROP_REASONS = [...SESSION_DROP_REASONS, "source-unbound"] as const;
 export type DropReason = (typeof DROP_REASONS)[number];
-/** Is `value` one of the four reasons this session knows the meaning of? */
+/** A reason the session decides itself (drop()): never "source-unbound". */
+export type SessionDropReason = (typeof SESSION_DROP_REASONS)[number];
+/** Is `value` one of the reasons this session knows the meaning of (DROP_REASONS)? */
 export function isDropReason(value: unknown): value is DropReason {
   return typeof value === "string" && (DROP_REASONS as readonly string[]).includes(value);
 }
@@ -269,7 +279,7 @@ export type StateReceipt = ReceiptIdentity &
      * sent to the server. NOT an answer of the server: nothing was refused and nothing was
      * saved. The session takes the named operation and the edits made after it (they were
      * computed on it) out of what it shows and hands them back as `droppedOperations`
-     * with `reason` (DroppedReason: one of the four DropReason values, or the host's own
+     * with `reason` (DroppedReason: one of the DropReason values, or the host's own
      * word of 1 to 64 UTF-16 units passed on as it is; anything else becomes
      * "unspecified"). An operation that is in flight AHEAD of the named one is
      * not touched: it is still waited for and answered by its own receipt. `revision` /

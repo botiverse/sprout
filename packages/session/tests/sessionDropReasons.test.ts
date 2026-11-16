@@ -5,8 +5,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { DROP_REASONS, UNSPECIFIED_DROP_REASON, droppedReasonOf, isDropReason, prepare } from "../src/index";
-import type { DropReason, DroppedOperation, DroppedReason, Effect, FrameResult, Prepared } from "../src/index";
+import { DROP_REASONS, SESSION_DROP_REASONS, UNSPECIFIED_DROP_REASON, droppedReasonOf, isDropReason, prepare } from "../src/index";
+import type { DropReason, DroppedOperation, DroppedReason, Effect, SessionDropReason, FrameResult, Prepared } from "../src/index";
 import { allText, click, codes, surfaceOf } from "./helpers";
 
 let prepared: Prepared;
@@ -109,12 +109,12 @@ describe("DroppedOperation.reason: each reason from its real path", () => {
     surface.dispose();
   });
 
-  it("all four reasons were produced above, and every entry of every such result has one", () => {
-    const seen = new Set<DropReason>();
+  it("all four of the session's own reasons were produced above (never \"source-unbound\", which only a host gives), and every entry of every such result has one", () => {
+    const seen = new Set<string>();
     const take = (result: FrameResult) => {
       for (const entry of result.droppedOperations ?? []) {
         // What the session decides itself is always one of the four.
-        expect(isDropReason(entry.reason)).toBe(true);
+        expect(SESSION_DROP_REASONS as readonly string[]).toContain(entry.reason);
         expect(Object.keys(entry).sort()).toEqual(["operationId", "operations", "reason"]);
         if (isDropReason(entry.reason)) seen.add(entry.reason);
       }
@@ -127,7 +127,8 @@ describe("DroppedOperation.reason: each reason from its real path", () => {
     take(s.surface.applyState({ type: "conflict", operationId: s.sent.operationId, revision: 9, state: { v: 9 } }));
     s = edited(2);
     take(s.surface.applyState({ type: "denied", operationId: s.sent.operationId, code: "NO" }));
-    expect([...seen].sort()).toEqual([...DROP_REASONS].sort());
+    expect([...seen].sort()).toEqual([...SESSION_DROP_REASONS].sort());
+    expect(DROP_REASONS).toEqual([...SESSION_DROP_REASONS, "source-unbound"]);
   });
 });
 
@@ -172,8 +173,8 @@ describe("the reason is data, decided where the drop is decided", () => {
 });
 
 describe("the type", () => {
-  it("DropReason is the four the session gives; a dropped entry's reason is a DroppedReason: a switch over it needs a default, isDropReason narrows", () => {
-    // Over the session's own four a switch is exhaustive (the compiler knows there is no fifth).
+  it("DropReason is the five known reasons (four the session gives, plus the host's 'source-unbound'); a dropped entry's reason is a DroppedReason: a switch over it needs a default, isDropReason narrows", () => {
+    // Over the known reasons a switch is exhaustive (the compiler knows there is no sixth).
     const own = (reason: DropReason): string => {
       switch (reason) {
         case "source-switched":
@@ -184,6 +185,8 @@ describe("the type", () => {
           return "someone else's change came first";
         case "denied":
           return "not allowed";
+        case "source-unbound":
+          return "this interface cannot save now; the change was not sent";
       }
     };
     // Over an entry's reason it is NOT: a host's `withdrawn` receipt may have given another word.
@@ -194,19 +197,24 @@ describe("the type", () => {
         case "concurrent-state":
         case "conflict":
         case "denied":
+        case "source-unbound":
           return "known";
       }
     };
-    // What a host does: the four it knows, and neutral words for everything else. No cast.
+    // What a host does: the reasons it knows, and neutral words for everything else. No cast.
     const words = (reason: DroppedReason | undefined): string => (isDropReason(reason) ? own(reason) : "your local change was withdrawn, for a reason this host does not know");
-    expect(DROP_REASONS.map(words)).toEqual(["replaced by a new version", "the saved data changed", "someone else's change came first", "not allowed"]);
+    expect(DROP_REASONS.map(words)).toEqual(["replaced by a new version", "the saved data changed", "someone else's change came first", "not allowed", "this interface cannot save now; the change was not sent"]);
     expect([words(undefined), words("something-newer"), words(UNSPECIFIED_DROP_REASON)]).toEqual(Array.from({ length: 3 }, () => "your local change was withdrawn, for a reason this host does not know"));
     expect(withoutDefault("something-newer")).toBeUndefined();
-    // isDropReason narrows to the four.
+    // isDropReason narrows to the known reasons.
     const narrowed = (reason: DroppedReason): DropReason | null => (isDropReason(reason) ? reason : null);
     expect([narrowed("denied"), narrowed("unspecified"), narrowed("Denied"), narrowed("")]).toEqual(["denied", null, null, null]);
     expect([isDropReason(undefined), isDropReason(null), isDropReason(3), isDropReason(["denied"]), isDropReason("toString")]).toEqual([false, false, false, false, false]);
-    expect(new Set(DROP_REASONS).size).toBe(4);
+    expect(new Set(DROP_REASONS).size).toBe(5);
+    // What the session decides itself is narrower: "source-unbound" is not assignable to it.
+    // @ts-expect-error -- the session never gives "source-unbound" on its own
+    const sessionOwn: SessionDropReason = "source-unbound";
+    expect(sessionOwn).toBe("source-unbound");
     expect((DROP_REASONS as readonly string[]).includes(UNSPECIFIED_DROP_REASON)).toBe(false);
   });
 
@@ -224,12 +232,12 @@ describe("the type", () => {
     expect(closed).toBe("superseded-by-policy");
     // In the source: drop() is typed with DropReason; only the receipt's path goes through handBack with a DroppedReason.
     const source = readFileSync(fileURLToPath(new URL("../src/surface.ts", import.meta.url)), "utf8");
-    expect(source).toContain("private drop(operations: PendingOperation[], reason: DropReason,");
+    expect(source).toContain("private drop(operations: PendingOperation[], reason: SessionDropReason,");
     expect(source).toContain("private handBack(operations: PendingOperation[], reason: DroppedReason,");
     // No cast of a reason anywhere in the session.
     for (const file of ["surface.ts", "types.ts", "sharedOps.ts"]) {
       const text = readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), "utf8");
-      expect(text.match(/as (DropReason|DroppedReason)\b/g) ?? [], file).toEqual([]);
+      expect(text.match(/as (DropReason|DroppedReason|SessionDropReason)\b/g) ?? [], file).toEqual([]);
     }
   });
 

@@ -200,9 +200,9 @@ describe("onResult hands on why a local edit was withdrawn", () => {
     expect(held).toMatchObject([{ type: "proposeState", sourceRevision: 7 }]);
     m.render(ui(8));
     const dropped = w.results.flatMap((r) => (r.result.droppedOperations ?? []).map((d) => ({ ...d, kind: r.kind, at: r.info.sourceRevision })));
-    // The type the host's callback gets is the session's: a DroppedReason, narrowed to the four known ones by isDropReason (no cast).
+    // The type the host's callback gets is the session's: a DroppedReason, narrowed to the known ones by isDropReason (no cast).
     const given = dropped[0]?.reason;
-    const reason: "source-switched" | "concurrent-state" | "conflict" | "denied" | null = given !== undefined && isDropReason(given) ? given : null;
+    const reason: "source-switched" | "concurrent-state" | "conflict" | "denied" | "source-unbound" | null = given !== undefined && isDropReason(given) ? given : null;
     expect(reason).toBe("source-switched");
     expect(dropped).toEqual([{ operationId: held[0]!.operationId, operations: held[0]!.operations, reason: "source-switched", kind: "source", at: 8 }]);
     m.unmount();

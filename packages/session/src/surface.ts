@@ -28,7 +28,7 @@ import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
   CompilerApi,
   DispatchInput,
-  DropReason,
+  SessionDropReason,
   DroppedOperation,
   DroppedReason,
   Effect,
@@ -1260,12 +1260,12 @@ export class SurfaceImpl implements Surface {
    * the caller's: the decision that is being made here, as data. The diagnostic (`code`,
    * `why`) is words for a person and a log; nothing reads the reason out of it.
    */
-  private drop(operations: PendingOperation[], reason: DropReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+  private drop(operations: PendingOperation[], reason: SessionDropReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
     this.handBack(operations, reason, code, why);
   }
 
   /** The list is written here and nowhere else. `reason`: the session's own (drop(),
-   *  one of the four), or a host's from a `withdrawn` receipt, validated (droppedReasonOf). */
+   *  one of SESSION_DROP_REASONS), or a host's from a `withdrawn` receipt, validated (droppedReasonOf). */
   private handBack(operations: PendingOperation[], reason: DroppedReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
     if (operations.length === 0) return;
     for (const p of operations) this.cur!.dropped.push({ operationId: p.operationId, operations: p.operations, reason });
@@ -1297,7 +1297,7 @@ export class SurfaceImpl implements Surface {
       // The named one is the request that is out: the host says it was never sent on, so
       // no answer will come for it.
       if (out && out.operationId === id) shared.out = null;
-      // The receipt's reason as data: one of the four, or (a newer host) its own word
+      // The receipt's reason as data: one of DROP_REASONS, or (a newer host) its own word
       // passed on as it is; what is not a short string is "unspecified". Never a guess.
       const reason = droppedReasonOf(receipt.reason);
       const gone = shared.pending.splice(at);

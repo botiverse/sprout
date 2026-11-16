@@ -15,8 +15,8 @@ export type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 export { STATE_COORDINATOR_REQUIREMENTS } from "./coordinator";
 export type { CoordinatorChange, CoordinatorRequestState, CoordinatorView, StateCoordinator, StateIntent } from "./coordinator";
 export type { RepeatedDiagnostics } from "./types";
-export { DROP_REASONS, UNSPECIFIED_DROP_REASON, droppedReasonOf, isDropReason } from "./types";
-export type { DropReason, DroppedOperation, DroppedReason } from "./types";
+export { DROP_REASONS, SESSION_DROP_REASONS, UNSPECIFIED_DROP_REASON, droppedReasonOf, isDropReason } from "./types";
+export type { DropReason, DroppedOperation, DroppedReason, SessionDropReason } from "./types";
 export type {
   CompilerApi, CompilerFeatures, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, GuestRuntimeIdentity, HostScheduler, InertReason, PrepareOptions, Prepared, ReceiptIdentity, ResultReceipt, SessionDiagnostic,
   SessionDiagnosticPhase, StateOperation, StateReceipt, Surface, SurfaceEnvelope, SurfaceFrame, SurfaceHost, SurfaceLimits, SurfaceOptions,

@@ -148,7 +148,7 @@ export function ChatApp({ devHref }: { devHref: string }) {
                   <span className="chat-header-status" title={line.text}><Status presence={line.presence} size="sm" role="img" aria-label={line.text} /></span>
                   <label className="chat-switch" data-disabled={wide ? undefined : ""} title={wide ? "Two side-by-side viewers of this channel with separate identities, to watch shared state stay in sync." : "Needs a wider window: the two viewers are shown side by side."}>
                     <Switch checked={split} disabled={!wide} onCheckedChange={(on) => setSecond(on)} aria-label="Show a second viewer" data-testid="second-viewer-switch" />
-                    <span>Show a second viewer</span>
+                    <span className="chat-switch-text">Show a second viewer</span>
                   </label>
                 </div>
               </PanelHeader>

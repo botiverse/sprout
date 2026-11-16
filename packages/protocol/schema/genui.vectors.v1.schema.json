@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://genui.invalid/schema/genui.vectors.v1.schema.json",
+  "title": "genui test vector file",
+  "type": "object",
+  "required": ["format", "protocol", "catalog", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": "genui.vectors/1" },
+    "protocol": { "const": "genui.tree/1" },
+    "description": { "type": "string" },
+    "catalog": { "type": "string", "description": "File name of the catalog, next to this file." },
+    "cases": { "type": "array", "items": { "$ref": "#/$defs/case" } }
+  },
+  "$defs": {
+    "case": {
+      "type": "object",
+      "required": ["name", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "open": { "type": "boolean", "description": "false (default): the catalog's open policy is ignored (strict mode)." },
+        "idPrefix": { "type": "string", "description": "Default \"t-\"." },
+        "references": { "type": "boolean", "description": "true: one reference table lives across the steps of the case." },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/step" } }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["frame", "schemaValid", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "frame": { "description": "The raw frame handed to the validator. Any JSON." },
+        "schemaValid": { "type": "boolean", "description": "Whether frame passes genui.tree.v1.schema.json." },
+        "expect": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "error": { "const": "MISSING_REFERENCE", "description": "The validator refuses the frame; the host asks the guest for a full snapshot. tree, codes and stats are absent." },
+            "tree": { "$ref": "genui.tree.v1.schema.json#/$defs/validatedItems" },
+            "codes": { "type": "array", "items": { "$ref": "genui.tree.v1.schema.json#/$defs/diagnosticCode" }, "description": "The code of every diagnostic of the result. Compare as a multiset (sort both sides)." },
+            "stats": {
+              "type": "object",
+              "required": ["nodes", "droppedProps", "droppedEvents", "unknownComponents"],
+              "additionalProperties": false,
+              "properties": {
+                "nodes": { "type": "integer" },
+                "droppedProps": { "type": "integer" },
+                "droppedEvents": { "type": "integer" },
+                "unknownComponents": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

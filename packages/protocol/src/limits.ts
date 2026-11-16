@@ -1,0 +1,70 @@
+/**
+ * Limits of the protocol, as named constants. The numbers are the prototype's
+ * (slock 64956a559d) unless a comment says otherwise. `schema/genui.limits.v1.json` holds
+ * the same numbers for implementations in other languages; tests/protocol.test.ts keeps
+ * the two equal.
+ */
+
+/** Host side: nodes of one frame (text nodes are not counted). Over it the tree is one notice. */
+export const MAX_NODES = 5000;
+/** Host side: nesting of nodes; the items of `root` are level 1. As in the prototype, a
+ *  children array of a node at level 40 is already too deep, even an empty one. */
+export const MAX_DEPTH = 40;
+/** Guest side hard stops; the host enforces the lower limits above. */
+export const GUEST_MAX_NODES = 20000;
+export const GUEST_MAX_DEPTH = 120;
+/** Render passes of one frame (state set while rendering or by an effect). */
+export const MAX_RENDER_PASSES = 10;
+
+/** Characters of a node id kept by the validator. The prototype kept 200 of a key that was
+ *  relative to the parent node; the id is now the path from the root, so it is longer. */
+export const MAX_NODE_ID_CHARS = 1000;
+/** Characters of an unknown name repeated in a notice or a diagnostic. */
+export const MAX_NAME_CHARS = 60;
+/** Characters of a diagnostic message (the prototype showed the first line, 300 characters). */
+export const MAX_DIAGNOSTIC_MESSAGE_CHARS = 300;
+/** Diagnostics one validated frame carries; the rest is only counted (new in this step). */
+export const MAX_DIAGNOSTICS = 32;
+/** Diagnostics the guest puts in one frame (new in this step). */
+export const MAX_GUEST_DIAGNOSTICS = 8;
+
+/** Catalog prop kinds. */
+export const DEFAULT_STRING_CHARS = 500;
+export const MAX_URL_CHARS = 2000;
+export const MAX_PAINT_CHARS = 80;
+export const MAX_LENGTH_CHARS = 20;
+export const MAX_COORDINATE = 100000;
+export const MAX_ID_CHARS = 41;
+export const MAX_TRANSFORM_CHARS = 400;
+export const MAX_TRANSFORM_FUNCTIONS = 8;
+/** `ariaLabel` of an svg root, taken from its <title>. */
+export const MAX_TITLE_CHARS = 200;
+
+/** Open mode (web HTML / CSS extension). */
+export const MAX_TAG_CHARS = 40;
+export const MAX_ATTRIBUTE_TEXT = 8000;
+export const MAX_STYLE_PROPERTIES = 200;
+export const MAX_STYLE_VALUE_CHARS = 2000;
+export const MAX_STYLE_TEXT = 20000;
+
+/** Handler arguments, host to guest. */
+export const MAX_EVENT_FIELDS = 24;
+export const MAX_EVENT_STRING_CHARS = 4000;
+
+/** Guest: timers, shared state, log lines, host function arguments. */
+export const MIN_TIMER_DELAY_MS = 4;
+export const MAX_TIMERS = 64;
+export const MAX_SHARED_STATE_CHARS = 65536;
+export const MAX_LOG_CHARS = 2000;
+export const MAX_HOST_ARGUMENT_CHARS = 4000;
+
+/** Every limit by name, as `schema/genui.limits.v1.json` lists them. */
+export const LIMITS = {
+  MAX_NODES, MAX_DEPTH, GUEST_MAX_NODES, GUEST_MAX_DEPTH, MAX_RENDER_PASSES,
+  MAX_NODE_ID_CHARS, MAX_NAME_CHARS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS, MAX_GUEST_DIAGNOSTICS,
+  DEFAULT_STRING_CHARS, MAX_URL_CHARS, MAX_PAINT_CHARS, MAX_LENGTH_CHARS, MAX_COORDINATE, MAX_ID_CHARS,
+  MAX_TRANSFORM_CHARS, MAX_TRANSFORM_FUNCTIONS, MAX_TITLE_CHARS,
+  MAX_TAG_CHARS, MAX_ATTRIBUTE_TEXT, MAX_STYLE_PROPERTIES, MAX_STYLE_VALUE_CHARS, MAX_STYLE_TEXT,
+  MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS,
+  MIN_TIMER_DELAY_MS, MAX_TIMERS, MAX_SHARED_STATE_CHARS, MAX_LOG_CHARS, MAX_HOST_ARGUMENT_CHARS,
+} as const;

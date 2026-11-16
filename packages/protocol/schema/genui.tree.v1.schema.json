@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://genui.invalid/schema/genui.tree.v1.schema.json",
+  "title": "genui.tree/1 frame",
+  "description": "One render of a surface. The root schema is the frame as the guest runtime emits it; the host fields (surfaceId, sourceRevision, stateRevision) are optional here and required by $defs/completeFrame. The envelope uses long keys. Nodes use the compact keys listed in x-genui-keys.",
+  "x-genui-keys": {
+    "node": { "i": "id", "g": "kind", "t": "type", "p": "props", "e": "events", "c": "children", "d": "definesPart" },
+    "reference": { "r": "part" },
+    "eventBinding": { "h": "handler", "e": "epoch" },
+    "kind": { "c": "component", "p": "primitive", "h": "html" }
+  },
+  "x-genui-primitive-tags": ["div", "span", "svg", "path", "circle", "rect", "g", "text", "linearGradient", "stop"],
+  "type": "object",
+  "required": ["protocol", "runtimeEpoch", "frameRevision", "root"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": { "const": "genui.tree/1" },
+    "surfaceId": { "type": "string", "minLength": 1, "description": "Host: the stable id of the surface." },
+    "sourceRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the source the frame was made from." },
+    "stateRevision": { "type": "integer", "minimum": 0, "description": "Host: revision of the confirmed shared state the frame was made from." },
+    "runtimeEpoch": { "type": "integer", "minimum": 0, "description": "Guest: program loads into this guest so far. Handler ids are issued under it." },
+    "frameRevision": { "type": "integer", "minimum": 1, "description": "Guest: frames this guest produced so far, from 1." },
+    "references": {
+      "description": "Present exactly when the frame is in reference mode (a negotiated optimisation; without it the frame is a full tree and must hold no reference and no d). Parts are valid for one epoch: a frame with another epoch empties the host's table.",
+      "type": "object",
+      "required": ["epoch"],
+      "additionalProperties": false,
+      "properties": { "epoch": { "type": "integer", "minimum": 0 } }
+    },
+    "diagnostics": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/diagnostic" } },
+    "root": { "$ref": "#/$defs/items", "description": "The top-level items in order." }
+  },
+  "if": { "not": { "required": ["references"] } },
+  "then": { "properties": { "root": { "$ref": "#/$defs/fullItems" } } },
+  "$defs": {
+    "completeFrame": {
+      "description": "The frame with the host fields.",
+      "allOf": [{ "$ref": "#" }, { "required": ["surfaceId", "sourceRevision", "stateRevision"] }]
+    },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/item" } },
+    "item": {
+      "oneOf": [{ "$ref": "#/$defs/text" }, { "$ref": "#/$defs/node" }, { "$ref": "#/$defs/reference" }]
+    },
+    "text": { "type": "string", "description": "A text node is a bare string. Neighbouring strings are not merged." },
+    "node": {
+      "type": "object",
+      "required": ["i", "g", "t"],
+      "additionalProperties": false,
+      "properties": {
+        "i": { "title": "id", "type": "string", "minLength": 1, "description": "Made by the guest: the path of the node from the root (child index or k:<key> per level). Unique within a frame; the same logical node keeps it across frames." },
+        "g": { "title": "kind", "enum": ["c", "p", "h"], "description": "c: registered catalog component. p: cross-platform primitive (x-genui-primitive-tags). h: web open-mode HTML / CSS extension element. From the guest it is a claim; the validator sets it." },
+        "t": { "title": "type", "type": "string", "minLength": 1, "description": "Component name or tag." },
+        "p": { "title": "props", "type": "object", "description": "JSON values only. Never a handler: those are in e. Absent means empty.", "additionalProperties": { "$ref": "#/$defs/json" } },
+        "e": { "title": "events", "type": "object", "description": "Event name (click for the JSX prop onClick) to binding. Absent means empty.", "additionalProperties": { "$ref": "#/$defs/eventBinding" } },
+        "c": { "title": "children", "$ref": "#/$defs/items", "description": "Absent means empty." },
+        "d": { "title": "definesPart", "type": "integer", "minimum": 1, "description": "Reference mode only: the host keeps what this node validates to as part d of the current reference epoch." }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "required": ["r"],
+      "additionalProperties": false,
+      "properties": { "r": { "title": "part", "type": "integer", "minimum": 1, "description": "The part sent earlier in this reference epoch with d equal to r, at the same place. A host that does not have it asks for a full snapshot." } }
+    },
+    "fullItems": { "type": "array", "items": { "$ref": "#/$defs/fullItem" } },
+    "fullItem": {
+      "description": "An item of a full-tree frame: no reference, no d.",
+      "oneOf": [
+        { "$ref": "#/$defs/text" },
+        { "allOf": [{ "$ref": "#/$defs/node" }, { "not": { "required": ["d"] } }, { "properties": { "c": { "$ref": "#/$defs/fullItems" } } }] }
+      ]
+    },
+    "eventBinding": {
+      "type": "object",
+      "required": ["h", "e"],
+      "additionalProperties": false,
+      "properties": {
+        "h": { "title": "handler", "type": "integer", "description": "Handler id: 0.. by position in the frame, negative for a handler inside a kept part. Only ever handed back to the guest." },
+        "e": { "title": "epoch", "type": "integer", "minimum": 0, "description": "runtimeEpoch of the frame that first carried the binding." }
+      }
+    },
+    "json": {
+      "description": "A bounded JSON value.",
+      "oneOf": [
+        { "type": ["null", "boolean", "number", "string"] },
+        { "type": "array", "items": { "$ref": "#/$defs/json" } },
+        { "type": "object", "additionalProperties": { "$ref": "#/$defs/json" } }
+      ]
+    },
+    "diagnosticCode": {
+      "enum": [
+        "COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "EMPTY_TREE", "DUPLICATE_KEY", "TIMERS_DROPPED", "TIMERS_PAUSED", "ENGINE_FAILED",
+        "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "INVALID_NODE", "UNKNOWN_COMPONENT", "UNSUPPORTED_CAPABILITY", "PROP_DROPPED", "EVENT_DROPPED", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "MISSING_REFERENCE"
+      ]
+    },
+    "diagnostic": {
+      "type": "object",
+      "required": ["code", "phase", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/diagnosticCode" },
+        "phase": { "enum": ["compile", "load", "render", "validate", "event", "timer", "engine"] },
+        "message": { "type": "string", "maxLength": 300 },
+        "line": { "type": "integer", "minimum": 1 },
+        "nodeId": { "type": "string" }
+      }
+    },
+    "handlerArguments": {
+      "description": "Host to guest: the arguments of one handler call.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/handlerArgument" }
+    },
+    "handlerArgument": {
+      "oneOf": [
+        { "type": ["null", "boolean", "number"] },
+        { "type": "string", "maxLength": 4000 },
+        { "$ref": "#/$defs/eventArgument" }
+      ]
+    },
+    "eventArgument": {
+      "type": "object",
+      "required": ["$event"],
+      "additionalProperties": false,
+      "properties": {
+        "$event": {
+          "description": "Flat plain fields of an input / pointer / key event. The guest reads value and checked into event.target and copies the other fields onto the event object.",
+          "type": "object",
+          "maxProperties": 24,
+          "properties": {
+            "value": { "type": "string", "maxLength": 4000 },
+            "checked": { "type": "boolean" },
+            "type": { "type": "string" },
+            "key": { "type": "string" },
+            "code": { "type": "string" },
+            "clientX": { "type": "number" },
+            "clientY": { "type": "number" },
+            "offsetX": { "type": "number" },
+            "offsetY": { "type": "number" },
+            "deltaX": { "type": "number" },
+            "deltaY": { "type": "number" },
+            "button": { "type": "number" },
+            "shiftKey": { "type": "boolean" },
+            "ctrlKey": { "type": "boolean" },
+            "altKey": { "type": "boolean" },
+            "metaKey": { "type": "boolean" }
+          },
+          "additionalProperties": { "oneOf": [{ "type": ["boolean", "number"] }, { "type": "string", "maxLength": 4000 }] }
+        }
+      }
+    },
+    "validatedItems": { "type": "array", "items": { "$ref": "#/$defs/validatedItem" } },
+    "validatedItem": {
+      "description": "A node after validation: every key present, g set by the validator, no reference. The type $notice (kind c) is made by the host: p.code is a diagnostic code and the only child is the text fallback.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["i", "g", "t", "p", "e", "c"],
+          "additionalProperties": false,
+          "properties": {
+            "i": { "type": "string" },
+            "g": { "enum": ["c", "p", "h"] },
+            "t": { "type": "string" },
+            "p": {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  { "type": ["string", "number", "boolean"] },
+                  { "type": "object", "additionalProperties": { "type": ["string", "number"] } }
+                ]
+              }
+            },
+            "e": { "type": "object", "additionalProperties": { "$ref": "#/$defs/eventBinding" } },
+            "c": { "$ref": "#/$defs/validatedItems" }
+          }
+        }
+      ]
+    }
+  }
+}

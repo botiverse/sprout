@@ -14,7 +14,7 @@ import { readSse } from "../src/sse";
 import type { ChatMessage, GenerateEvent, GeneratePollResponse, ServerEvent, WsServerFrame } from "../src/wire";
 import { faultFs, fileError } from "./faultFs";
 import type { Faults } from "./faultFs";
-import { cleanDirs, ident, init, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, init, set, tempDir } from "./helpers";
 
 const FILE = "sprout-demo.json";
 const SCOPE = "channel-1";
@@ -42,7 +42,7 @@ function rig(dir = tempDir()): Rig {
 }
 async function open(r: Rig, options: Partial<ServerOptions> = {}) {
   const provider: ModelProvider = { name: "scripted", model: null, runTurn: (turn, io) => (r.turns.push(turn), r.agent.run(turn, io)) };
-  const server = createDemoServer({ dataDir: r.dir, provider, fs: faultFs(r.faults), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: r.dir, provider, fs: faultFs(r.faults), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

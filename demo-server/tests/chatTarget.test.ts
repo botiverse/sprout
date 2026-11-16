@@ -258,7 +258,8 @@ describe("a message sent about an interface, as the page sees it (real server, c
     const receipts: StateReceipt[] = [];
     const pushed: StateReceipt[] = [];
     pane.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
-    const write = (operationId: string, key: string, value: unknown) => pane.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision: 0, operations: [{ op: "set" as const, key, value: value as never }] }, (r) => receipts.push(r));
+    // `sourceRevision`: the revision of the program that writes (the session's). The server takes a NEW write only from the revision its message holds.
+    const write = (operationId: string, key: string, value: unknown, sourceRevision = 1) => pane.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision, operationId, baseRevision: 0, operations: [{ op: "set" as const, key, value: value as never }] }, (r) => receipts.push(r));
     write("w.1", "done", { "Draft the spec": true });
     await until(() => receipts.length === 1, "the write");
     expect(receipts[0]).toMatchObject({ type: "accepted", revision: 1 });
@@ -279,9 +280,16 @@ describe("a message sent about an interface, as the page sees it (real server, c
     expect(canChange(revised)).toBe(true);
     // What was saved in it is there, and the pane that was mounted all along goes on writing on it.
     expect(v.server.app.read("viewer:test", identity)).toMatchObject({ revision: 1, state: { done: { "Draft the spec": true } } });
-    write("w.2", "note", "after the new version");
-    await until(() => receipts.length === 2, "a write after the new version");
-    expect(receipts[1]).toMatchObject({ type: "accepted", revision: 2, state: { done: { "Draft the spec": true }, note: "after the new version" } });
+    // A write the OLD program (revision 1) makes now is refused, and changes nothing...
+    write("w.stale", "note", "from the old version");
+    await until(() => receipts.length === 2, "a write of the old version");
+    expect(receipts[1]).toMatchObject({ type: "denied", code: "STALE_EVENT" });
+    expect(v.server.app.read("viewer:test", identity)).toMatchObject({ revision: 1, state: { done: { "Draft the spec": true } } });
+    // ...and the new program's (revision 2, as the page's frame of the new source says) is taken.
+    pane.onResult({ status: "ready", frame: { envelope: { sourceRevision: 2, runtimeEpoch: 1, frameRevision: 2 } } } as unknown as FrameResult, "finish");
+    write("w.2", "note", "after the new version", 2);
+    await until(() => receipts.length === 3, "a write after the new version");
+    expect(receipts[2]).toMatchObject({ type: "accepted", revision: 2, state: { done: { "Draft the spec": true }, note: "after the new version" } });
 
     // The answer's row, in every copy this viewer ever held of it: never a surface, no feed, no stream handle.
     const copies = v.held.get(second.answer.id)!;

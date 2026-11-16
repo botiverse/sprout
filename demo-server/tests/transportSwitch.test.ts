@@ -17,7 +17,7 @@ import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import { readSse } from "../src/sse";
 import type { GenerateEvent, GeneratePollResponse } from "../src/wire";
-import { cleanDirs, ident, init, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, init, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 const proxies: Server[] = [];
@@ -59,7 +59,7 @@ function counting(inner: ModelProvider) {
 
 async function start(options: Partial<ServerOptions> = {}, scripted: { chunkSize?: number; delayMs?: number } = { chunkSize: 16, delayMs: 2 }) {
   const { provider, seen } = counting(options.provider ?? new ScriptedProvider(scripted));
-  const server = createDemoServer({ dataDir: tempDir(), ...options, provider });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), ...options, provider });
   servers.push(server);
   const { url } = await server.listen(0);
   const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

@@ -15,7 +15,7 @@ import { createDemoServer } from "../src/server";
 import type { DemoServer } from "../src/server";
 import { faultFs, fileError } from "./faultFs";
 import type { Faults } from "./faultFs";
-import { A, GESTURE, act, cleanDirs, ident, init, makeApp, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, A, GESTURE, act, cleanDirs, ident, init, makeApp, set, tempDir } from "./helpers";
 
 const FILE = "sprout-demo.json";
 const servers: DemoServer[] = [];
@@ -198,7 +198,7 @@ describe("the everyday commit", () => {
     const inner = new ScriptedProvider({ chunkSize: 64 });
     const provider: ModelProvider = { name: "scripted", model: null, runTurn: (turn, io) => (turns.push(turn), inner.runTurn(turn, io)) };
     const open = async (fs?: ReturnType<typeof faultFs>) => {
-      const server = createDemoServer({ dataDir: dir, provider, ...(fs ? { fs } : {}) });
+      const server = createDemoServer({ ...SOURCES_AT_1, dataDir: dir, provider, ...(fs ? { fs } : {}) });
       servers.push(server);
       const { url } = await server.listen(0);
       const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

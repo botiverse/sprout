@@ -13,7 +13,7 @@ import type { ModelProvider } from "../src/provider";
 import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
-import { cleanDirs, ident, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 const stops: (() => void)[] = [];
@@ -33,7 +33,7 @@ const until = async (test: () => boolean, what: string) => {
 const frame = (frameRevision: number, status = "ready", runtimeEpoch = 1) => ({ status, frame: { envelope: { sourceRevision: 1, runtimeEpoch, frameRevision } } }) as unknown as FrameResult;
 
 async function setup(options: Partial<ServerOptions> = {}) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider(), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const identity = ident("editor-block", "demo-message-1");

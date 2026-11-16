@@ -16,7 +16,7 @@ import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer } from "../src/server";
 import type { ServerEvent, StatePush } from "../src/wire";
-import { cleanDirs, ident, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, set, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 const proxies: Server[] = [];
@@ -45,7 +45,7 @@ const revisions = (receipts: readonly (StateReceipt | StatePush)[]) => receipts.
 
 /** A real server on a new, empty data directory. `port` / `accessToken`: those of the one it stands in for. */
 async function serverOn(port = 0, accessToken?: string) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider(), ...(accessToken ? { accessToken } : {}) });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), ...(accessToken ? { accessToken } : {}) });
   servers.push(server);
   const address = await server.listen(port);
   return { server, ...address, read: () => server.app.read("viewer:test", identity) };

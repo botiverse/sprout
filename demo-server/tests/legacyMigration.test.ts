@@ -3,14 +3,15 @@
 // (src/dataFile.ts, src/server.ts). The files are the REAL ones in
 // test-fixtures/engine-snapshots, the requests the ones in their ledgers, over real HTTP.
 //
-// The conversion itself is the state engine package's to ship. Here it is
-// tests/legacyConverter.ts, a test-only reference; the first block pins it to the real engine.
+// The conversion is the state engine package's own (`migrateLegacyEngineSnapshot`), as
+// this server ships it (src/legacyMigration.ts): every scenario below runs with it. Only
+// the tests about a conversion that FAILS put something else in its place.
 import { copyFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AuthoritativeStateEngine } from "@sprout-ui/state-action";
-import type { EmitActionInput, HostAuthorizer, ProposeStateInput } from "@sprout-ui/state-action";
+import type { HostAuthorizer } from "@sprout-ui/state-action";
 import { afterEach, describe, expect, it } from "vitest";
 import { DemoApp } from "../src/app";
 import { DataFileError, classifyEngineText, loadDataFile } from "../src/dataFile";
@@ -24,7 +25,9 @@ import type { ChatAgentMessage, ChatMessage } from "../src/wire";
 import { faultFs, fileError } from "./faultFs";
 import type { Faults } from "./faultFs";
 import { cleanDirs, tempDir } from "./helpers";
-import { actionDigest, operationDigest, referenceLegacyConversion } from "./legacyConverter";
+
+/** The conversion this server ships: the state engine's, with this host's limits. */
+const convert = legacyEngineMigration();
 
 const FIXTURES = fileURLToPath(new URL("../../test-fixtures/engine-snapshots/", import.meta.url));
 const FILE = "sprout-demo.json";
@@ -67,7 +70,7 @@ function countingProvider(): { provider: ModelProvider; turns: TurnRequest[] } {
   return { turns, provider: { name: "scripted", model: null, runTurn: (turn, io) => (turns.push(turn), inner.runTurn(turn, io)) } };
 }
 /** `migrate`: the conversion the server is given; null for none (what main.ts has today). */
-async function start(dir: string, options: Partial<ServerOptions> = {}, migrate: LegacyEngineMigration | null = referenceLegacyConversion) {
+async function start(dir: string, options: Partial<ServerOptions> = {}, migrate: LegacyEngineMigration | null = convert) {
   const { provider, turns } = countingProvider();
   const lines: string[] = [];
   const server = createDemoServer({ dataDir: dir, provider, log: (line) => void lines.push(line), ...(migrate ? { migrateLegacyEngineSnapshot: migrate } : {}), ...options });
@@ -89,38 +92,14 @@ async function start(dir: string, options: Partial<ServerOptions> = {}, migrate:
 }
 const everyone: HostAuthorizer = { canRead: () => true, canWrite: () => true, canEmitAction: () => true };
 
-describe("the test-only reference conversion is pinned to the real engine", () => {
-  it("computes the digests the V2 engine stores for the same requests (public API only)", () => {
-    const engine = new AuthoritativeStateEngine(everyone);
-    const identity = { scopeId: "s", surfaceId: "ui", surfaceGeneration: 1, stateSchemaVersion: 1 };
-    const writes: [string, ProposeStateInput][] = [
-      ["viewer:a", { identity, sourceRevision: 1, expectedRevision: 0, operationId: "w1", operations: [{ op: "init", initialState: { b: { z: 1, a: [true, null, "é"] }, a: "" } }] }],
-      ["viewer:a", { identity, sourceRevision: 1, expectedRevision: 1, operationId: "w2", operations: [{ op: "set", key: "a", value: { y: 2, x: 1 } }, { op: "delete", key: "b" }] }],
-      ["viewer:b", { identity, sourceRevision: 2, expectedRevision: 2, operationId: "w3", operations: [{ op: "set", key: 'k "quoted"', value: 1.5 }] }],
-    ];
-    for (const [actorId, input] of writes) expect(engine.proposeState(actorId, input).kind).toBe("accepted");
-    expect(engine.agentPatchState("agent:demo", { identity, sourceRevision: 0, expectedRevision: 3, operationId: "agent:demo:act_1:patch:2", updates: { summary: 'a "b"' } }).kind).toBe("accepted");
-    const actions: [string, EmitActionInput][] = [
-      ["viewer:a", { identity, sourceRevision: 1, action: "reply", requestId: "r1", expectedStateRevision: 4, payload: { text: "summarize", more: { b: 1, a: 2 } } }],
-      ["viewer:b", { identity, sourceRevision: 1, action: "reply", requestId: "r2", expectedStateRevision: 4, payload: null, saveOperations: { operationId: "save-1", operations: [{ op: "set", key: "a", value: "saved" }] } }],
-    ];
-    for (const [actorId, input] of actions) expect(engine.emitAction(actorId, input)).toMatchObject({ kind: "receipt", status: "queued" });
-
-    const [record] = (JSON.parse(engine.exportSnapshot()) as { records: { opResults: [string, { sha256: string }][]; actionReceipts: [string, { sha256: string }][] }[] }).records;
-    const stored = new Map([...record!.opResults, ...record!.actionReceipts].map(([key, value]) => [key, value.sha256]));
-    for (const [actorId, input] of writes) expect(operationDigest({ actorId, ...input })).toBe(stored.get(JSON.stringify([actorId, input.operationId])));
-    expect(operationDigest({ actorId: "agent:demo", identity, sourceRevision: 0, expectedRevision: 3, operations: [{ op: "set", key: "summary", value: 'a "b"' }] })).toBe(stored.get(JSON.stringify(["agent:demo", "agent:demo:act_1:patch:2"])));
-    for (const [actorId, input] of actions) expect(actionDigest({ actorId, ...input, saveOperations: input.saveOperations ?? null })).toBe(stored.get(JSON.stringify([actorId, input.requestId])));
-    expect(stored.size).toBe(writes.length + 1 + actions.length + 1);
-  });
-
+describe("the state engine's conversion on real legacy data", () => {
   it("the engine part of the live demo's file: converted, loaded strictly, and every stored request is still the old request", () => {
     const legacyText = readFileSync(join(FIXTURES, "premerge-v1.sanitized.json"), "utf8");
     expect(classifyEngineText(legacyText)).toEqual({ kind: "legacy" });
     // Through the host's whole check: an outer file around it (it has no host part of its own).
     const dir = tempDir();
     writeFileSync(join(dir, FILE), JSON.stringify({ format: 1, engine: legacyText, host: { surfaces: [], deliveries: {}, turns: {} } }));
-    const text = loadDataFile({ file: join(dir, FILE), importEngine: (snapshot) => AuthoritativeStateEngine.fromSnapshot(everyone, snapshot).exportSnapshot(), migrateLegacyEngineSnapshot: referenceLegacyConversion })!;
+    const text = loadDataFile({ file: join(dir, FILE), importEngine: (snapshot) => AuthoritativeStateEngine.fromSnapshot(everyone, snapshot).exportSnapshot(), migrateLegacyEngineSnapshot: convert })!;
     const engine = AuthoritativeStateEngine.fromSnapshot(everyone, (JSON.parse(text) as { engine: string }).engine);
     const legacy = JSON.parse(legacyText) as { records: { tupleKey: string; revision: number; opResults: [string, { fingerprint: string; outcome: any }][]; actionReceipts: [string, { fingerprint: string; outcome: any }][] }[] };
     let writes = 0;
@@ -150,7 +129,7 @@ describe("the test-only reference conversion is pinned to the real engine", () =
 
 describe("detection: what a file is, is read from it first", () => {
   const legacyEngine = () => JSON.parse(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as Record<string, any>;
-  const v2Engine = () => JSON.parse((referenceLegacyConversion(JSON.stringify(legacyEngine())) as { ok: true; snapshot: string }).snapshot) as Record<string, any>;
+  const v2Engine = () => JSON.parse((convert(JSON.stringify(legacyEngine())) as { ok: true; snapshot: string }).snapshot) as Record<string, any>;
   const withEngine = (engine: unknown): string => {
     const dir = tempDir();
     const outer = JSON.parse(fixtureBytes("legacy-quiet").toString("utf8"));
@@ -161,7 +140,7 @@ describe("detection: what a file is, is read from it first", () => {
   const refused = async (dir: string, code: string) => {
     const before = readFileSync(join(dir, FILE));
     let asked = 0;
-    const { server } = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    const { server } = await start(dir, {}, (text) => (asked++, convert(text)));
     expect(server.notReady).toMatchObject({ code });
     expect(asked).toBe(0);
     expect(readFileSync(join(dir, FILE)).equals(before)).toBe(true);
@@ -229,11 +208,9 @@ describe("detection: what a file is, is read from it first", () => {
 });
 
 describe("a legacy file without a migration, or with one that fails: kept, and the server not ready", () => {
-  it("this server ships no conversion yet: a legacy file is refused by name, byte for byte kept", async () => {
-    // What main.ts passes today.
-    expect(legacyEngineMigration()).toBeUndefined();
+  it("a server that was given no conversion: a legacy file is refused by name, byte for byte kept", async () => {
     const dir = dataDirOf("legacy-quiet");
-    const { server, get, post, lines, turns, url } = await start(dir, {}, legacyEngineMigration() ?? null);
+    const { server, get, post, lines, turns, url } = await start(dir, {}, null);
     expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_UNAVAILABLE" });
     expect(server.notReady!.reason).toContain("migrateLegacyEngineSnapshot");
     expect(() => server.app).toThrow(/not ready/);
@@ -269,7 +246,7 @@ describe("a legacy file without a migration, or with one that fails: kept, and t
   });
 
   it("a conversion that refuses, throws, or does not carry the file's content writes nothing at all", async () => {
-    const good = () => JSON.parse((referenceLegacyConversion(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as { ok: true; snapshot: string }).snapshot);
+    const good = () => JSON.parse((convert(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as { ok: true; snapshot: string }).snapshot);
     const changed = (change: (snapshot: any) => void): LegacyEngineMigration => () => {
       const snapshot = good();
       change(snapshot);
@@ -459,7 +436,7 @@ describe("the migration's file steps: each one fails when it did not do what it 
 
     // Recovery 1: started again. The file there is V2: loaded like any other, no migration.
     let asked = 0;
-    const second = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    const second = await start(dir, {}, (text) => (asked++, convert(text)));
     expect(second.server.notReady).toBeNull();
     expect(asked).toBe(0);
     await second.server.app.idle();
@@ -470,7 +447,7 @@ describe("the migration's file steps: each one fails when it did not do what it 
 
     // Recovery 2: the backup put back in the file's place. Migrated again, from the start.
     copyFileSync(join(dir, BACKUP), join(dir, FILE));
-    const third = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    const third = await start(dir, {}, (text) => (asked++, convert(text)));
     expect(third.server.notReady).toBeNull();
     expect(asked).toBe(1);
     await third.server.app.idle();
@@ -504,6 +481,59 @@ describe("the migration's file steps: each one fails when it did not do what it 
       await server.app.idle();
       expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done" });
     }
+  });
+});
+
+describe("what the state engine's conversion makes of the fixtures, and where the source authority comes from afterwards", () => {
+  it("legacy-quiet: every old state is kept as a recent revision, the last cause is the last stored write, the outbox is the legacy one", async () => {
+    const dir = dataDirOf("legacy-quiet");
+    const legacy = JSON.parse(JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).engine) as { outbox: unknown[]; records: { opResults: [string, { outcome: { revision: number; state: unknown } }][] }[] };
+    const { server } = await start(dir);
+    expect(server.notReady).toBeNull();
+    const record = onDisk(dir).engine.records[0] as unknown as { revision: number; lastCause: unknown; recentSnapshots: { revision: number; state: unknown }[]; updatedByActor: string };
+    // Revisions 1..4, each with the state the old server answered that write with (and the action's receipt state at 3).
+    expect(record.recentSnapshots.map((entry) => entry.revision)).toEqual([1, 2, 3, 4]);
+    for (const [, stored] of legacy.records[0]!.opResults) expect(record.recentSnapshots.find((entry) => entry.revision === stored.outcome.revision)!.state).toEqual(stored.outcome.state);
+    // Inferred from the stored write that made the record's revision, by the record's last writer; no `source` (the legacy file has none).
+    expect(record.lastCause).toEqual({ actorId: "agent:demo", operationId: "agent:demo:act_1:patch:2", baseRevision: 3 });
+    expect(record.updatedByActor).toBe("agent:demo");
+    // The outbox entry whose delivery is done is carried, not dropped and not delivered (the host's records decide).
+    expect(onDisk(dir).engine.outbox).toEqual(legacy.outbox);
+    expect(onDisk(dir).host.deliveries.act_1.status).toBe("done");
+  });
+
+  it("the authority of a migrated surface is its message's sourceRevision in the host part: new writes are judged against it", async () => {
+    const dir = dataDirOf("legacy-quiet");
+    const before = JSON.parse(fixtureBytes("legacy-quiet").toString("utf8")).host;
+    expect(before.messages[SCOPE].filter((m: ChatAgentMessage) => m.kind === "agent" && m.surface).map((m: ChatAgentMessage) => [m.surface!.surfaceId, m.sourceRevision])).toEqual([["ui-1", 1], ["ui-2", 1]]);
+    expect(before.sources).toBeUndefined();
+    const { server, post, state } = await start(dir);
+    const ui1 = { scopeId: SCOPE, surfaceId: "ui-1", surfaceGeneration: 1, stateSchemaVersion: 1 };
+    expect(server.app.sourceRevision(ui1)).toBe(1);
+    expect(server.app.sourceRevision({ ...ui1, surfaceId: "ui-2" })).toBe(1);
+    const write = (operationId: string, sourceRevision: number) => post("/api/state/propose", { viewerId: "fixture-a", input: { identity: ui1, sourceRevision, expectedRevision: 4, operationId, operations: [{ op: "set", key: "note", value: operationId }] } });
+    for (const sourceRevision of [0, 2]) expect((await write(`op-new-${sourceRevision}`, sourceRevision)).body.outcome).toMatchObject({ kind: "denied", code: "STALE_EVENT" });
+    expect((await state("ui-1")).revision).toBe(4);
+    expect((await write("op-new-1", 1)).body.outcome).toMatchObject({ kind: "accepted", revision: 5 });
+    // The agent's old patch was sent with sourceRevision 0 (the old host's constant): its RETRY is still its receipt.
+    expect(JSON.stringify(onDisk(dir).engine.records[0]!.opResults.map(([key]) => key))).toContain("agent:demo:act_1:patch:2");
+  });
+
+  it("legacy-generate-running: ui-3 (an answer that never got a source) is readable and takes no write", async () => {
+    const dir = dataDirOf("legacy-generate-running");
+    const { server, post, state } = await start(dir);
+    const ui3 = { scopeId: SCOPE, surfaceId: "ui-3", surfaceGeneration: 1, stateSchemaVersion: 1 };
+    expect(server.app.sourceRevision(ui3)).toBeNull();
+    expect(await state("ui-3")).toMatchObject({ revision: 0, state: {} });
+    for (const sourceRevision of [0, 1]) {
+      const refused = await post("/api/state/propose", { viewerId: "fixture-a", input: { identity: ui3, sourceRevision, expectedRevision: 0, operationId: `op-ui3-${sourceRevision}`, operations: [{ op: "init", initialState: { a: 1 } }] } });
+      expect([refused.status, refused.body.outcome.kind, refused.body.outcome.code]).toEqual([200, "denied", "UNSUPPORTED_CAPABILITY"]);
+    }
+    const action = await post("/api/action", { viewerId: "fixture-a", input: { identity: ui3, sourceRevision: 1, action: "reply", requestId: "req-ui3", expectedStateRevision: 0, payload: { text: "summarize" } }, gesture: request("legacy-quiet", 8).body.gesture });
+    expect(action.body.outcome).toMatchObject({ kind: "denied", code: "UNSUPPORTED_CAPABILITY" });
+    expect(await state("ui-3")).toMatchObject({ revision: 0, state: {} });
+    expect(onDisk(dir).engine.records.map((r) => r.tupleKey)).toEqual([JSON.stringify([SCOPE, "ui-1"])]);
+    expect(onDisk(dir).engine.outbox).toEqual([]);
   });
 });
 
@@ -542,7 +572,7 @@ describe("legacy-quiet, migrated: everything that was settled stays settled", ()
     // A second start: a V2 file like any other. Nothing is migrated again, nothing delivered.
     await server.close();
     let asked = 0;
-    const again = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    const again = await start(dir, {}, (text) => (asked++, convert(text)));
     expect(again.server.notReady).toBeNull();
     expect(asked).toBe(0);
     await again.server.app.idle();

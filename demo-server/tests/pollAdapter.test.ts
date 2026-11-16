@@ -16,7 +16,7 @@ import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import type { ServerEvent } from "../src/wire";
-import { cleanDirs, ident, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 const proxies: Server[] = [];
@@ -88,7 +88,7 @@ async function bufferingProxy(target: string, options: ProxyOptions = {}) {
 }
 
 async function setup(options: Partial<ServerOptions> = {}) {
-  const server = createDemoServer({ dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 7, delayMs: 2 }), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider({ chunkSize: 7, delayMs: 2 }), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const identity = ident("editor-block", "demo-message-1");

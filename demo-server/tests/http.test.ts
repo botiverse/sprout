@@ -12,7 +12,7 @@ import { createDemoServer, staticFile } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import { readSse } from "../src/sse";
 import type { GenerateEvent, ServerEvent } from "../src/wire";
-import { GESTURE, act, cleanDirs, ident, init, set, tempDir } from "./helpers";
+import { SOURCES_AT_1, GESTURE, act, cleanDirs, ident, init, set, tempDir } from "./helpers";
 
 const servers: DemoServer[] = [];
 const streams: AbortController[] = [];
@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 async function start(options: Partial<ServerOptions> = {}, dataDir = tempDir()) {
-  const server = createDemoServer({ dataDir, provider: new ScriptedProvider({ chunkSize: 16 }), ...options });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir, provider: new ScriptedProvider({ chunkSize: 16 }), ...options });
   servers.push(server);
   const { url } = await server.listen(0);
   const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

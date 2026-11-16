@@ -20,7 +20,7 @@ import type { ModelProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import type { ChatAgentMessage, ChatSendResponse, ServerEvent, WsServerFrame } from "../src/wire";
-import { cleanDirs, ident, tempDir } from "./helpers";
+import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
 
 const SCOPE = "channel";
 const servers: DemoServer[] = [];
@@ -58,7 +58,7 @@ function counting(inner: ModelProvider) {
 
 async function start(options: Partial<ServerOptions> = {}) {
   const count = counting(options.provider ?? new ScriptedProvider({ cadence: { chars: [2, 6], ms: [1, 3], seed: 7 } }));
-  const server = createDemoServer({ dataDir: tempDir(), ...options, provider: count.provider });
+  const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), ...options, provider: count.provider });
   servers.push(server);
   const { url, port } = await server.listen(0);
   const headers = { "content-type": "application/json", "x-sprout-token": server.accessToken };

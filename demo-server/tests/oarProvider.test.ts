@@ -878,7 +878,9 @@ describe("the OAR provider behind the app (a chat channel)", () => {
     expect(inputs[1]).toContain("<interfaces>");
     expect(inputs[1]).toContain('"surfaceId":"ui-1"');
     expect(inputs[1]).toContain('"state":{"votes":{"amy":"tea"}}');
-    expect(inputs[1]).not.toContain('"source"');
+    // The short form carries no source: the session wrote it. (The state engine's view names the field, empty.)
+    expect(inputs[1]).toContain('"source":null');
+    expect(inputs[1]).not.toContain("useSharedState");
     expect(inputs[1]).toContain('<new_message>\n"What did I ask you for?"\n</new_message>');
     expect(inputs[1]).toContain("```genui id=ui-2");
 
@@ -893,7 +895,7 @@ describe("the OAR provider behind the app (a chat channel)", () => {
     oneSession();
     expect(inputs[2]).not.toContain("<conversation>");
     expect(inputs[2]).toContain("<interfaces>");
-    expect(inputs[2]).toContain('"thisTurnIsAboutIt":true');
+    expect(inputs[2]).toContain('"isBoundTarget":true');
     expect(inputs[2]).toContain("<action_payload>");
     expect(read).toMatchObject({ isError: false, body: { ok: true, surfaceId: "ui-1", revision: 1, entries: { votes: { amy: "tea" } } } });
     const reply = app.messages(SCOPE).at(-1)!;

@@ -5,8 +5,8 @@ are read off the script itself (it is evaluated against a bare global and enumer
 the sentences are kept in the build script and the build fails when they and the script
 disagree. The same data is in `dist/guest-runtime.manifest.json` under `abi`.
 
-Asset: `dist/guest-runtime.js`, 42811 bytes, sha256 `2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b`,
-`guestRuntimeVersion` `0.0.0+2cad9da79d23`. One plain script (ES2020, no
+Asset: `dist/guest-runtime.js`, 43026 bytes, sha256 `91fba6ee8587b9eb0d4efd447f751720049640cb0309c7f3da3096047328c75e`,
+`guestRuntimeVersion` `0.0.0+91fba6ee8587`. One plain script (ES2020, no
 imports, no DOM, no Node): evaluate it once in a fresh context, as a script, before any
 program. Everything is synchronous: the guest never awaits the host and the host never
 runs promise jobs for it.
@@ -101,7 +101,7 @@ refuse) is the host's; the guest shows its own copy until `__sharedLoad` replace
 - Hooks (globals, and on `React`): `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
 - `React`: `Fragment`, `createElement`, `useCallback`, `useEffect`, `useMemo`, `useReducedMotion`, `useReducer`, `useRef`, `useSharedState`, `useState`.
 - Other globals for programs: `Fragment`, `React`, `cancelAnimationFrame`, `clearInterval`, `clearTimeout`, `console`, `h`, `performance`, `raft`, `requestAnimationFrame`, `setInterval`, `setTimeout`.
-- Globals for COMPILED code only (the compiler emits them; not an API for authors): `__c`, `__f`.
+- Globals for COMPILED code only (the compiler emits them; not an API for authors): `__F`, `__c`, `__f`, `__h`.
 
 | Name | In this script |
 |---|---|

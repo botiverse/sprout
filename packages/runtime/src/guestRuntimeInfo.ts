@@ -2,9 +2,9 @@
 // `node scripts/build-guest.mjs` after the guest runtime changed (a test compares).
 /** Which guest runtime this package evaluates: the identity of dist/guest-runtime.js. */
 export const GUEST_RUNTIME_INFO = {
-  "guestRuntimeVersion": "0.0.0+2cad9da79d23",
-  "sha256": "2cad9da79d23c6d3b9e4695d19b01202d8dd55be380684abe80ac8dd5339e67b",
-  "bytes": 42811,
+  "guestRuntimeVersion": "0.0.0+91fba6ee8587",
+  "sha256": "91fba6ee8587b9eb0d4efd447f751720049640cb0309c7f3da3096047328c75e",
+  "bytes": 43026,
   "file": "guest-runtime.js",
   "abiVersion": 2,
   "entryPoints": [

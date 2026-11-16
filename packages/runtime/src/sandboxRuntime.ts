@@ -690,7 +690,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // requireDefault (streaming): a prefix of the program may only contain helper
   // components so far; rendering one of them as the root would flash a wrong UI.
   entry("__load", function (code, requireDefault) {
-    var m, tags = {}, tagRe = /\bh\(\s*([A-Z][\w$]*)\s*[,)]/g;
+    var m, tags = {}, tagRe = /\b(?:__)?h\(\s*([A-Z][\w$]*)\s*[,)]/g;
     while ((m = tagRe.exec(code))) tags[m[1]] = true;
     jsxNames = tags;
     var names = [], re = /^[ \t]?(?:async[ \t]+)?(?:function[ \t]+|(?:const|let|var)[ \t]+)([A-Z][\w$]*)/gm;
@@ -727,7 +727,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // reassigned by a closure of the SAME statement is not seen changing by the others.
   // The finished block is loaded whole by __load, where that cannot happen.)
   var mod = {}, modExports = {}, modOrder = [], modTags = {}, tailNames = [];
-  var tagRe2 = /\bh\(\s*([A-Z][\w$]*)\s*[,)]/g;
+  var tagRe2 = /\b(?:__)?h\(\s*([A-Z][\w$]*)\s*[,)]/g;
   function runPart(part, kind, tags) {
     var m, names = part.n, ret = [];
     tagRe2.lastIndex = 0;
@@ -917,6 +917,10 @@ export const SANDBOX_RUNTIME: string = String.raw`
 
   var hooks = { useState: useState, useSharedState: useSharedState, useReducer: useReducer, useMemo: useMemo, useCallback: useCallback, useRef: useRef, useEffect: useEffect, useReducedMotion: useReducedMotion };
   G.h = h;
+  // What compiled JSX calls (the compiler emits these two names): not h / Fragment,
+  // which a program may use for a variable of its own: items.map((h) => <Row />).
+  G.__h = h;
+  G.__F = FRAGMENT;
   G.__c = cell;
   G.__f = tagFunction;
   G.Fragment = FRAGMENT;

@@ -1,0 +1,29 @@
+{
+  "name": "@genui/session",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "bench": "node scripts/build-bench.mjs && node --expose-gc dist-bench/bench.mjs"
+  },
+  "dependencies": {
+    "@genui/compiler": "workspace:*",
+    "@genui/protocol": "workspace:*",
+    "@genui/runtime": "workspace:*",
+    "@genui/validator": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "6.0.3",
+    "vitest": "^5.0.3"
+  }
+}

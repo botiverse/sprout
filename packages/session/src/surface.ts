@@ -1,0 +1,916 @@
+/**
+ * One surface: source / state / event in, frame out, synchronously.
+ *
+ * This is the orchestration the prototype's GenUI.tsx ran inside a React component
+ * (runSource, readTree, dispatch, the tick scheduler, the shared-state effect), without
+ * React: compile (tolerant while the source arrives, strict when it is finished), load
+ * into the guest (by statements, or whole), render, validate against the catalog, keep
+ * the identity of what did not change, and stamp the envelope. What the prototype did
+ * with setState / flushSync is the FrameResult a call returns; what it did with
+ * requestAnimationFrame / setTimeout / IntersectionObserver is the injected host clock,
+ * `tick` and `setVisibility`.
+ *
+ * Every public method is synchronous and returns a FrameResult. None of them throws for
+ * something the source, the guest or a receipt did: that is a diagnostic.
+ */
+import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PROTOCOL } from "@genui/protocol";
+import type { JsonValue, VNode } from "@genui/protocol";
+import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
+import { FinishedStatementError, TickBudget } from "@genui/runtime";
+import type { SandboxBlock } from "@genui/runtime";
+import { MissingPartError, TreeRefs, boundHandlerArguments, isSafeUrl, shareTree, validateFrame } from "@genui/validator";
+import type { ValidatedFrame } from "@genui/validator";
+import { collectBindings, staleEventReason } from "./eventValidity";
+import type { LiveBindings } from "./eventValidity";
+import { FrameGate } from "./frameGate";
+import { SharedState, operationsOfWrite } from "./sharedOps";
+import type { SharedObject } from "./sharedOps";
+import type {
+  CompilerApi, Effect, FrameResult, GuestRuntimeFactory, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
+  SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
+} from "./types";
+
+export const DEFAULT_LIMITS = {
+  memoryBytes: 32 * 1024 * 1024,
+  stackBytes: 256 * 1024,
+  callBudgetMs: 50,
+  maxSourceChars: 262144,
+  maxPendingOperations: 32,
+  maxPendingRequests: 32,
+  maxCatchUpMs: 1000,
+} as const;
+
+/** The streaming compiler of the current revision and what it has handed the guest so far. */
+interface StreamState {
+  compiler: StreamCompiler;
+  pending: CompiledStatement[];
+  pendingCells: CellDefinition[];
+  started: boolean;
+  /** The program is loaded whole on every update (it runs top-level statements, or a
+   *  finished statement needed a later one). */
+  whole: boolean;
+  /** With cells: the program turned out to be loaded whole and is compiled without them. */
+  plain: boolean;
+  lastCode: string | null;
+}
+
+/** What one public call gathers. */
+interface Call {
+  diagnostics: SessionDiagnostic[];
+  effects: Effect[];
+  frame: SurfaceFrame | null;
+  /** The guest was called: its schedule may have changed. */
+  guest: boolean;
+  deferred: boolean;
+  /** Raw requests of the guest during this call, in order. */
+  writes: string[];
+  replies: string[];
+  links: string[];
+}
+
+/** Where a guest call came from, for what may leave the sandbox. */
+type Origin = "render" | "event" | "timer";
+
+const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+export class SurfaceImpl implements Surface {
+  private block: SandboxBlock;
+  private readonly limits: { [K in keyof typeof DEFAULT_LIMITS]: number };
+  private readonly incremental: boolean;
+  private readonly cells: boolean;
+  private readonly idPrefix: string;
+  private disposed = false;
+  private statusValue: SurfaceStatus = "empty";
+
+  // ---- source ----
+  private revision: number | null = null;
+  private text = "";
+  /** finishSource was called for this revision (whatever came of it). */
+  private finished = false;
+  private stream: StreamState | null = null;
+  private refs: TreeRefs | null = null;
+  private wholeTreesOnly = false;
+  /** The code that is loaded in the guest, when it was loaded whole by load(); else null. */
+  private loadedWhole: string | null = null;
+  /** The revision of the program the guest holds. */
+  private programRevision = 0;
+  /** The frame the surface holds was rendered by the program that is loaded now. */
+  private shownLoad = false;
+  /** The guest has run agent code (a load was tried). */
+  private guestUsed = false;
+  /** A person's event reached the guest since this revision started. */
+  private interacted = false;
+  /** Frame revisions used up by earlier guest instances of this surface. */
+  private frameBase = 0;
+  private readonly gate: FrameGate<null> | null;
+
+  // ---- frame ----
+  private frame: SurfaceFrame | null = null;
+  private bindings: LiveBindings | null = null;
+  /** The guest's handler table is the one of `frame` (see eventValidity.ts). */
+  private tableIsCurrent = false;
+
+  // ---- state and effects ----
+  private readonly shared: SharedState;
+  /** The shared object the guest holds, as far as the session knows. */
+  private guestView: SharedObject;
+  /** The strict program of this revision was loaded and rendered: effects may leave. */
+  private effectsOpen = false;
+  private initSent = false;
+  private readonly pendingRequests = new Set<string>();
+  private idSeq = 0;
+
+  // ---- time ----
+  private visibility: Visibility = { visible: true, foreground: true, reducedMotion: false };
+  /** host.now() minus the guest's clock: the time the surface spent frozen beyond the catch-up. */
+  private clockOffset = 0;
+  private frozenAt: number | null = null;
+  private sched: { r: boolean; n: number | null } = { r: false, n: null };
+  private readonly budget = new TickBudget();
+  private pausedReported = false;
+  private armedFrame: number | null = null;
+  private armedTimer: unknown = null;
+
+  private cur: Call | null = null;
+
+  constructor(private readonly options: SurfaceOptions, private readonly factory: GuestRuntimeFactory, private readonly compiler: CompilerApi) {
+    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.incremental = options.compiler?.incremental ?? true;
+    this.cells = (options.compiler?.cells ?? false) && this.incremental;
+    this.idPrefix = options.idPrefix ?? "gu-";
+    this.shared = new SharedState(options.initialState, this.limits.maxPendingOperations);
+    this.guestView = {};
+    const host = options.host;
+    this.block = this.createGuest();
+    const policy = options.scheduling;
+    this.gate =
+      policy && policy.kind === "coalescePerFrame"
+        ? new FrameGate<null>(() => {
+            if (this.disposed) return;
+            const call = this.open();
+            this.runPreview();
+            host.onFrame?.(this.close(call));
+          }, policy.fallbackMs, policy.clock)
+        : null;
+  }
+
+  /** A guest instance: a QuickJS runtime and context of its own, holding the session's view of the shared state. */
+  private createGuest(): SandboxBlock {
+    const host = this.options.host;
+    const block = this.factory.createGuest(
+      Object.keys(this.options.catalog.components),
+      {
+        onLog: (level, message) => {
+          // The guest runtime logs a timer callback that threw; it is also a diagnostic.
+          if (level === "error" && message.startsWith("timer callback: ")) this.report("RUNTIME_ERROR", "timer", message);
+          if (level === "warn" && message.startsWith("more than ")) this.report("TIMERS_DROPPED", "timer", message);
+          host.log?.(level, message);
+        },
+        onReply: (text) => void this.cur?.replies.push(text),
+        onOpenLink: (url) => void this.cur?.links.push(url),
+        onSharedWrite: (json) => void this.cur?.writes.push(json),
+      },
+      { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs },
+    );
+    // The saved shared state, if there is one: the first render uses it.
+    const view = this.shared.view();
+    if (this.shared.revision !== 0 || Object.keys(view).length) block.loadShared(JSON.stringify(view));
+    this.guestView = view;
+    return block;
+  }
+
+  /**
+   * Throw the guest instance away and start a new one: no hook state, timer, effect or
+   * global of the old one survives. Handlers of the tree on screen stop being live (the
+   * tree itself stays until the new instance renders).
+   */
+  private resetGuest(): void {
+    this.block.dispose();
+    this.frameBase = this.frame?.envelope.frameRevision ?? this.frameBase;
+    this.refs = null;
+    this.stream = null;
+    this.loadedWhole = null;
+    this.shownLoad = false;
+    this.tableIsCurrent = false;
+    this.bindings = null;
+    this.guestUsed = false;
+    this.interacted = false;
+    this.sched = { r: false, n: null };
+    this.block = this.createGuest();
+  }
+
+  // ---- the frame of a call ----------------------------------------------------------
+
+  private open(): Call {
+    const call: Call = { diagnostics: [], effects: [], frame: null, guest: false, deferred: false, writes: [], replies: [], links: [] };
+    this.cur = call;
+    return call;
+  }
+
+  private close(call: Call): FrameResult {
+    if (call.guest && !this.disposed) this.readSchedule();
+    this.cur = null;
+    const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue };
+    if (call.deferred) result.deferred = true;
+    return result;
+  }
+
+  private rejected(): FrameResult {
+    return {
+      changed: false,
+      frame: null,
+      diagnostics: [{ code: "SURFACE_DISPOSED", phase: "engine", message: `surface ${this.options.surfaceId} is disposed` }],
+      effects: [],
+      status: "disposed",
+    };
+  }
+
+  private report(code: SessionDiagnostic["code"], phase: SessionDiagnosticPhase, message: string, line?: number): void {
+    const diagnostic: SessionDiagnostic = { code, phase, message: message.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS) };
+    if (line !== undefined) diagnostic.line = line;
+    this.cur?.diagnostics.push(diagnostic);
+  }
+
+  /** A guest call threw. Returns whether it was the time budget. */
+  private fail(e: unknown, phase: SessionDiagnosticPhase): boolean {
+    const message = firstLine(e);
+    const interrupted = (e as { interrupted?: unknown } | null)?.interrupted === true;
+    const code = interrupted ? "INTERRUPTED" : /Waiting for the default export|No root component/.test(message) ? "NO_ROOT_COMPONENT" : "RUNTIME_ERROR";
+    this.report(code, phase, message);
+    return interrupted;
+  }
+
+  private guest(): SandboxBlock {
+    if (this.cur) this.cur.guest = true;
+    return this.block;
+  }
+
+  // ---- guest frame -> validated frame ------------------------------------------------
+
+  /** A frame from the guest, validated. With references: the parts it refers to are put
+   *  back; if one is missing (or the surface cannot use them) the whole tree is asked for. */
+  private read(raw: unknown): ValidatedFrame {
+    const options = { idPrefix: this.idPrefix };
+    const catalog = this.options.catalog;
+    const refs = this.refs;
+    if (!refs) return validateFrame(raw, catalog, options);
+    try {
+      const valid = validateFrame(raw, catalog, { ...options, refs });
+      if (!refs.unsafe) return valid;
+    } catch (e) {
+      if (!(e instanceof MissingPartError)) throw e;
+      return validateFrame(JSON.parse(this.guest().render(true)), catalog, { ...options, refs });
+    }
+    this.wholeTreesOnly = true;
+    this.refs = null;
+    this.guest().setReferences(false);
+    return validateFrame(JSON.parse(this.guest().render()), catalog, options);
+  }
+
+  /** The guest rendered `raw`: make it the surface's frame. False: it was not kept. */
+  private show(raw: unknown, phase: SessionDiagnosticPhase, preview: boolean): boolean {
+    let valid: ValidatedFrame;
+    try {
+      valid = this.read(raw);
+    } catch (e) {
+      this.fail(e, phase);
+      // A render happened whose tree is not shown: the ids on screen are not the guest's any more.
+      this.tableIsCurrent = false;
+      return false;
+    }
+    for (const diagnostic of valid.diagnostics) this.cur?.diagnostics.push(diagnostic);
+    // A prefix whose root returns nothing yet must not blank a UI that is already there.
+    if (preview && valid.tree.length === 0) {
+      this.report("EMPTY_TREE", "render", "Nothing to render yet");
+      this.tableIsCurrent = false;
+      return false;
+    }
+    const tree: VNode[] = this.incremental ? shareTree(this.frame?.tree ?? null, valid.tree, this.refs ?? undefined).nodes : valid.tree;
+    const envelope: SurfaceFrame["envelope"] = {
+      protocol: PROTOCOL,
+      surfaceId: this.options.surfaceId,
+      sourceRevision: this.programRevision,
+      stateRevision: this.shared.revision,
+      runtimeEpoch: valid.envelope?.runtimeEpoch ?? this.frame?.envelope.runtimeEpoch ?? 0,
+      frameRevision: valid.envelope ? this.frameBase + valid.envelope.frameRevision : (this.frame?.envelope.frameRevision ?? 0) + 1,
+    };
+    if (this.options.surfaceGeneration !== undefined) envelope.surfaceGeneration = this.options.surfaceGeneration;
+    this.frame = { envelope, tree, stats: valid.stats };
+    this.bindings = null;
+    this.tableIsCurrent = true;
+    this.shownLoad = true;
+    if (this.cur) this.cur.frame = this.frame;
+    return true;
+  }
+
+  // ---- what the guest asked of the host ------------------------------------------------
+
+  private newId(kind: "operation" | "request"): string {
+    return this.options.host.newId?.(kind) ?? `${this.options.surfaceId}/${++this.idSeq}`;
+  }
+
+  private effectBase() {
+    const base: { surfaceId: string; surfaceGeneration?: number; sourceRevision: number } = { surfaceId: this.options.surfaceId, sourceRevision: this.programRevision };
+    if (this.options.surfaceGeneration !== undefined) base.surfaceGeneration = this.options.surfaceGeneration;
+    return base;
+  }
+
+  /**
+   * After a guest call: turn what it asked for into effects, or drop it. `json` is the
+   * frame text the call returned; when a shared-state write is dropped the guest is
+   * given the session's view back and the frame of that render replaces it.
+   *
+   *  - Before the strict program of this revision has rendered (streaming preview,
+   *    final-invalid, error): nothing leaves and nothing is kept for later.
+   *  - From a render or a module body (origin "render"): nothing leaves.
+   *  - From a timer: shared-state writes leave; reply / openLink do not (no person acted).
+   *  - From an event: all leave.
+   */
+  private settle(origin: Origin, json: string): string {
+    const call = this.cur!;
+    const why = !this.effectsOpen ? "the source is not finished: interact again when it is" : origin === "render" ? "a render or the module body may not do this" : null;
+    let resync = false;
+    if (call.writes.length) {
+      const operations: StateOperation[] = [];
+      for (const write of call.writes) {
+        const mapped = operationsOfWrite(this.guestView, write);
+        if (!mapped) continue;
+        this.guestView = mapped.whole;
+        operations.push(...mapped.operations);
+      }
+      call.writes = [];
+      if (operations.length) {
+        const keys = operations.map((o) => o.key).join(", ");
+        if (why) {
+          this.report("EFFECT_SUPPRESSED", "state", `shared state write (${keys}) was not sent: ${why}`);
+          resync = true;
+        } else if (this.shared.full) {
+          this.report("STATE_QUEUE_FULL", "state", `shared state write (${keys}) was not taken: ${this.shared.pending.length} operations wait for the host`);
+          resync = true;
+        } else {
+          const pending = { operationId: this.newId("operation"), baseRevision: this.shared.revision, operations };
+          this.shared.pending.push(pending);
+          call.effects.push({ type: "proposeState", ...this.effectBase(), ...pending });
+        }
+      }
+    }
+    const actionWhy = why ?? (origin === "timer" ? "a timer may not do this" : null);
+    for (const text of call.replies) {
+      if (actionWhy) this.report("EFFECT_SUPPRESSED", "event", `raft.reply was not sent: ${actionWhy}`);
+      else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "event", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
+      else {
+        const requestId = this.newId("request");
+        this.pendingRequests.add(requestId);
+        call.effects.push({ type: "emitAction", ...this.effectBase(), action: "reply", requestId, expectedStateRevision: this.shared.revision, payload: { text } });
+      }
+    }
+    call.replies = [];
+    for (const url of call.links) {
+      if (!isSafeUrl(url)) this.report("LINK_BLOCKED", "event", `raft.openLink: not an http(s) URL: ${url}`);
+      else if (actionWhy) this.report("EFFECT_SUPPRESSED", "event", `raft.openLink was not sent: ${actionWhy}`);
+      else call.effects.push({ type: "navigate", surfaceId: this.options.surfaceId, url });
+    }
+    call.links = [];
+    if (resync) {
+      const again = this.putShared();
+      if (again) json = again;
+      // What that render asked for is dropped too (once: no loop with an effect that writes on every render).
+      if (call.writes.length || call.replies.length || call.links.length) this.report("EFFECT_SUPPRESSED", "state", "a render asked for an effect again: dropped");
+      call.writes = [];
+      call.replies = [];
+      call.links = [];
+    }
+    return json;
+  }
+
+  /** Give the guest the session's view of the shared state. Returns the frame text, or "". */
+  private putShared(): string {
+    const view = this.shared.view();
+    try {
+      const json = this.guest().loadShared(JSON.stringify(view));
+      this.guestView = view;
+      return json;
+    } catch (e) {
+      this.fail(e, "state");
+      return "";
+    }
+  }
+
+  // ---- source ----------------------------------------------------------------------------
+
+  private startRevision(revision: number, text: string): void {
+    this.gate?.cancel();
+    this.revision = revision;
+    this.text = text;
+    this.finished = false;
+    this.stream = null;
+    this.effectsOpen = false;
+    this.initSent = false;
+    this.interacted = false;
+    this.statusValue = this.frame ? "preview" : "empty";
+  }
+
+  private tooLarge(length: number): boolean {
+    if (length <= this.limits.maxSourceChars) return false;
+    this.report("SOURCE_TOO_LARGE", "source", `the source would be ${length} characters, the limit is ${this.limits.maxSourceChars}`);
+    return true;
+  }
+
+  /** New text was taken for the unfinished revision: draw it, now or in the next frame. */
+  private textArrived(): void {
+    if (this.statusValue === "empty" && this.text.trim() === "") return;
+    if (this.gate) {
+      this.gate.push(null);
+      this.cur!.deferred = true;
+    } else this.runPreview();
+  }
+
+  setSource(input: { revision: number; source: string; finished?: boolean }): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const { revision, source } = input;
+    if (!Number.isSafeInteger(revision) || typeof source !== "string") {
+      this.report("SOURCE_CONFLICT", "source", "setSource needs an integer revision and a string source");
+    } else if (this.revision !== null && revision < this.revision) {
+      this.report("SOURCE_STALE", "source", `revision ${revision} is older than ${this.revision}`);
+    } else if (this.tooLarge(source.length)) {
+      // nothing taken
+    } else if (this.revision === null || revision > this.revision) {
+      this.startRevision(revision, source);
+      if (input.finished) this.finish();
+      else this.textArrived();
+    } else if (this.finished) {
+      // The same revision again: a duplicate when it is the same text.
+      if (source !== this.text) this.report("SOURCE_STALE", "source", `revision ${revision} is finished: an edit needs a new revision`);
+    } else if (!source.startsWith(this.text)) {
+      this.report("SOURCE_CONFLICT", "source", `the source does not continue revision ${revision} (${this.text.length} characters received): an edit needs a new revision`);
+    } else {
+      const grew = source.length > this.text.length;
+      this.text = source;
+      if (input.finished) this.finish();
+      else if (grew) this.textArrived();
+    }
+    return this.close(call);
+  }
+
+  appendSource(input: { revision: number; offset: number; text: string }): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const { revision, offset, text } = input;
+    if (!Number.isSafeInteger(revision) || !Number.isSafeInteger(offset) || offset < 0 || typeof text !== "string") {
+      this.report("SOURCE_CONFLICT", "source", "appendSource needs an integer revision, an offset >= 0 and a string text");
+    } else if (this.revision !== null && revision < this.revision) {
+      this.report("SOURCE_STALE", "source", `revision ${revision} is older than ${this.revision}`);
+    } else if (this.revision === null || revision > this.revision) {
+      // The first segment of a new revision.
+      if (offset !== 0) this.report("SOURCE_GAP", "source", `revision ${revision} starts at offset ${offset}: the text before it is missing`);
+      else if (!this.tooLarge(text.length)) {
+        this.startRevision(revision, text);
+        this.textArrived();
+      }
+    } else if (offset > this.text.length) {
+      this.report("SOURCE_GAP", "source", `offset ${offset} is past the ${this.text.length} characters received: ${offset - this.text.length} are missing; nothing was applied`);
+    } else {
+      const known = this.text.slice(offset, offset + text.length);
+      if (text.slice(0, known.length) !== known) {
+        this.report("SOURCE_CONFLICT", "source", `the segment at offset ${offset} differs from the text received: an edit needs a new revision`);
+      } else if (known.length === text.length) {
+        // A duplicate segment: nothing to do.
+      } else if (this.finished) {
+        this.report("SOURCE_STALE", "source", `revision ${revision} is finished: more text needs a new revision`);
+      } else if (!this.tooLarge(offset + text.length)) {
+        this.text += text.slice(known.length);
+        this.textArrived();
+      }
+    }
+    return this.close(call);
+  }
+
+  finishSource(input: { revision: number; digest?: string; length?: number }): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    if (this.revision === null || input.revision !== this.revision) {
+      this.report("SOURCE_STALE", "source", `revision ${input.revision} is not the current revision ${this.revision ?? "(none)"}`);
+    } else if (!this.finished) {
+      this.finish(input);
+    }
+    return this.close(call);
+  }
+
+  /** One update of a source that is still arriving (the prototype's runSource, streaming). */
+  private runPreview(): void {
+    this.statusValue = "preview";
+    const block = this.guest();
+    if (this.cells && !this.stream && !this.wholeTreesOnly) {
+      block.setReferences(true);
+      this.refs = new TreeRefs();
+    }
+    const stream = (this.stream ??= {
+      compiler: new this.compiler.StreamCompiler(this.incremental, this.cells ? {} : null),
+      pending: [], pendingCells: [], started: false, whole: !this.incremental, plain: false, lastCode: null,
+    });
+    let r;
+    try {
+      r = stream.compiler.update(this.text);
+    } catch (e) {
+      this.report("COMPILE_ERROR", "compile", firstLine(e));
+      return;
+    }
+    if (r.reset) {
+      stream.pending = [];
+      stream.pendingCells = [];
+      stream.started = false;
+    }
+    for (const part of r.appended) stream.pending.push(part);
+    for (const cell of r.cells) stream.pendingCells.push(cell);
+    // A top-level statement that does something (a call, a loop) must run once per load,
+    // from a clean slate: such a program is loaded whole on every update.
+    if (!stream.whole && !(r.appended.every((part) => part.declaration) && r.tail.every((part) => part.declaration))) stream.whole = true;
+    // Nothing the guest would see has changed (the text was inside a tag that is not
+    // complete yet, say): the tree on screen is still the tree of this code. With cells,
+    // also while the program has no default export.
+    if (this.incremental && (r.code === stream.lastCode || (this.cells && !r.hasDefault))) return;
+    stream.lastCode = r.code;
+    let json = "";
+    this.guestUsed = true;
+    this.shownLoad = false;
+    try {
+      if (!stream.whole) {
+        try {
+          const appended = stream.pending;
+          const cells = stream.pendingCells;
+          stream.pending = [];
+          stream.pendingCells = [];
+          const reset = !stream.started;
+          stream.started = true;
+          this.loadedWhole = null;
+          block.loadParts(reset, appended, r.tail, true, r.staleCells, cells);
+        } catch (e) {
+          if (!(e instanceof FinishedStatementError)) throw e;
+          // A finished statement needs something a later one declares: loaded whole from here on.
+          stream.whole = true;
+        }
+      }
+      if (stream.whole) {
+        if (this.cells && !stream.plain) {
+          // A program that is loaded whole has no finished statements to keep cells for.
+          stream.plain = true;
+          stream.compiler = new this.compiler.StreamCompiler(true, null);
+          r = stream.compiler.update(this.text);
+          stream.lastCode = r.code;
+        }
+        this.loadedWhole = null;
+        block.load(r.code, true);
+        this.loadedWhole = r.code;
+      }
+      this.programRevision = this.revision!;
+    } catch (e) {
+      this.fail(e, "load");
+      this.settle("render", "");
+      return;
+    }
+    try {
+      json = block.render();
+    } catch (e) {
+      this.fail(e, "render");
+    }
+    json = this.settle("render", json);
+    if (json) this.show(JSON.parse(json), "render", true);
+  }
+
+  /** The complete source: strict compile, reuse or reload, render (the prototype's runSource, not streaming). */
+  private finish(check: { digest?: string; length?: number } = {}): void {
+    this.gate?.cancel();
+    this.finished = true;
+    const invalid = (code: SessionDiagnostic["code"], phase: SessionDiagnosticPhase, message: string, line?: number) => {
+      this.statusValue = "final-invalid";
+      this.report(code, phase, message, line);
+    };
+    if (check.length !== undefined && check.length !== this.text.length) {
+      return invalid("SOURCE_DIGEST_MISMATCH", "source", `the finished source should have ${check.length} characters, ${this.text.length} were received`);
+    }
+    if (check.digest !== undefined) {
+      const digest = this.options.host.digest;
+      if (!digest) this.report("SOURCE_DIGEST_UNCHECKED", "source", "finishSource got a digest and the host has no digest function: not checked");
+      else if (digest(this.text) !== check.digest) return invalid("SOURCE_DIGEST_MISMATCH", "source", "the digest of the source received is not the one given");
+    }
+    let code: string;
+    try {
+      code = this.compiler.compileStrict(this.text);
+    } catch (e) {
+      const message = firstLine(e);
+      const at = /\((\d+):\d+\)\s*$/.exec(message);
+      return invalid("COMPILE_ERROR", "compile", message, at ? Number(at[1]) : undefined);
+    }
+    const block = this.guest();
+    this.stream = null;
+    // The finished program has no cells: its tree comes whole.
+    if (this.refs) {
+      this.refs = null;
+      block.setReferences(false);
+    }
+    // Reuse: only a program that was loaded whole from exactly these bytes, and whose
+    // render is the frame on screen. Nothing runs again then.
+    const reuse = this.loadedWhole === code && this.shownLoad && this.tableIsCurrent && this.frame !== null;
+    this.programRevision = this.revision!;
+    if (reuse) this.frame!.envelope.sourceRevision = this.programRevision;
+    else {
+      // The product must be what a source that arrived whole gives. A guest that ran
+      // prefixes of the program may hold state only a prefix could have made, so it is
+      // replaced, unless a person used the preview: then the instance (their local
+      // state) is kept, and replaced only if the finished program cannot render in it.
+      let fresh = !this.guestUsed;
+      if (!fresh && !this.interacted) {
+        this.resetGuest();
+        fresh = true;
+      }
+      let ok = this.loadAndRenderFinal(code, fresh);
+      if (!ok && !fresh) {
+        this.resetGuest();
+        ok = this.loadAndRenderFinal(code, true);
+      }
+      if (!ok) {
+        this.statusValue = "error";
+        return;
+      }
+    }
+    this.statusValue = "ready";
+    this.effectsOpen = true;
+    this.offerInitialState();
+  }
+
+  /** Load the strict program and render it. `last`: report what fails (false: a retry follows). */
+  private loadAndRenderFinal(code: string, last: boolean): boolean {
+    const block = this.guest();
+    const before = this.cur!.diagnostics.length;
+    this.guestUsed = true;
+    this.shownLoad = false;
+    let json = "";
+    try {
+      this.loadedWhole = null;
+      block.load(code, false);
+      this.loadedWhole = code;
+      try {
+        json = block.render();
+      } catch (e) {
+        this.fail(e, "render");
+      }
+    } catch (e) {
+      this.fail(e, "load");
+    }
+    json = this.settle("render", json);
+    const ok = json !== "" && this.show(JSON.parse(json), "render", false);
+    if (!ok && !last) this.cur!.diagnostics.length = before;
+    return ok;
+  }
+
+  /** Once per revision, when no saved state exists: the defaults of the program's keys. */
+  private offerInitialState(): void {
+    if (this.initSent || this.shared.revision !== 0 || this.shared.pending.length) return;
+    this.initSent = true;
+    let defaults: Record<string, JsonValue>;
+    try {
+      defaults = JSON.parse(this.guest().sharedDefaults()) as Record<string, JsonValue>;
+    } catch {
+      return;
+    }
+    if (Object.keys(defaults).length === 0) return;
+    this.cur!.effects.push({ type: "initState", ...this.effectBase(), expectedRevision: 0, state: defaults });
+  }
+
+  // ---- events ------------------------------------------------------------------------------
+
+  dispatch(input: { frameRevision: number; handler: number; epoch: number; event?: unknown; args?: readonly unknown[] }): FrameResult {
+    if (this.disposed) {
+      const result = this.rejected();
+      result.diagnostics.push({ code: "STALE_EVENT", phase: "event", message: staleEventReason({ disposed: true, currentFrameRevision: null, tableIsCurrent: false, bindings: null, event: input })! });
+      return result;
+    }
+    const call = this.open();
+    if (this.frame && !this.bindings) this.bindings = collectBindings(this.frame.tree);
+    const stale = staleEventReason({
+      disposed: false,
+      currentFrameRevision: this.frame?.envelope.frameRevision ?? null,
+      tableIsCurrent: this.tableIsCurrent,
+      bindings: this.bindings,
+      event: input,
+    });
+    if (stale !== null) {
+      this.report("STALE_EVENT", "event", stale);
+      return this.close(call);
+    }
+    const event = input.event;
+    const raw = input.args ?? (event === undefined ? [] : [event !== null && typeof event === "object" && !("$event" in event) ? { $event: event } : event]);
+    let json = "";
+    this.interacted = true;
+    try {
+      json = this.guest().dispatch(input.handler, JSON.stringify(boundHandlerArguments(raw)));
+    } catch (e) {
+      this.fail(e, "event");
+    }
+    json = this.settle("event", json);
+    if (json) this.show(JSON.parse(json), "event", false);
+    return this.close(call);
+  }
+
+  // ---- state -----------------------------------------------------------------------------------
+
+  private rerenderFromState(): void {
+    const json = this.settle("render", this.putShared());
+    if (json) this.show(JSON.parse(json), "state", false);
+    else if (this.frame) {
+      // The tree did not change, the revision it stands on may have.
+      this.frame.envelope.stateRevision = this.shared.revision;
+    }
+  }
+
+  applyState(receipt: StateReceipt): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const shared = this.shared;
+    if (receipt.type === "snapshot") {
+      if (receipt.revision < shared.revision) this.report("STALE_RECEIPT", "state", `state revision ${receipt.revision} is older than ${shared.revision}`);
+      else if (receipt.revision > shared.revision) {
+        shared.revision = receipt.revision;
+        shared.confirmed = receipt.state;
+        this.rerenderFromState();
+      }
+    } else if (receipt.type === "accepted") {
+      if (!shared.accept(receipt.operationId, receipt.revision, receipt.state)) this.report("STALE_RECEIPT", "state", `operation ${receipt.operationId} is not waiting`);
+      else this.rerenderFromState();
+    } else {
+      const dropped = shared.rollback(receipt.operationId);
+      if (!dropped) this.report("STALE_RECEIPT", "state", `operation ${receipt.operationId} is not waiting`);
+      else {
+        if (receipt.type === "conflict") {
+          shared.revision = receipt.revision;
+          shared.confirmed = receipt.state;
+          this.report("STATE_CONFLICT", "state", `state changed to revision ${receipt.revision} before ${receipt.operationId}; taken back: ${dropped.join(", ")}`);
+        } else this.report("STATE_DENIED", "state", `${receipt.code}; taken back: ${dropped.join(", ")}`);
+        this.rerenderFromState();
+      }
+    }
+    return this.close(call);
+  }
+
+  applyResult(receipt: ResultReceipt): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    if (!this.pendingRequests.delete(receipt.requestId)) {
+      this.report("STALE_RECEIPT", "event", `request ${receipt.requestId} is not waiting`);
+    } else if (receipt.state && receipt.committedStateRevision !== undefined && receipt.committedStateRevision > this.shared.revision) {
+      this.shared.revision = receipt.committedStateRevision;
+      this.shared.confirmed = receipt.state;
+      this.rerenderFromState();
+    }
+    return this.close(call);
+  }
+
+  pendingOperations() {
+    return this.shared.pending.map((p) => ({ ...p }));
+  }
+
+  // ---- time ----------------------------------------------------------------------------------
+
+  private get frozen(): boolean {
+    return !(this.visibility.visible && this.visibility.foreground);
+  }
+
+  /** The guest's clock: the host's, standing still while the surface is frozen. */
+  private guestNow(): number {
+    return (this.frozenAt ?? this.options.host.now()) - this.clockOffset;
+  }
+
+  private readSchedule(): void {
+    try {
+      const next = JSON.parse(this.block.schedule()) as { r?: unknown; n?: unknown };
+      this.sched = { r: next.r === true, n: typeof next.n === "number" ? next.n : null };
+    } catch {
+      this.sched = { r: false, n: null };
+    }
+    this.arm();
+  }
+
+  private disarm(): void {
+    const scheduler = this.options.host.scheduler;
+    if (!scheduler) return;
+    if (this.armedFrame !== null) scheduler.cancelFrame(this.armedFrame);
+    if (this.armedTimer !== null) scheduler.clearTimer(this.armedTimer);
+    this.armedFrame = null;
+    this.armedTimer = null;
+  }
+
+  /** With a host scheduler: (re)arm it for the guest's schedule. Nothing is armed while
+   *  nothing is pending, or while the surface is frozen (setVisibility arms again). */
+  private arm(): void {
+    const scheduler = this.options.host.scheduler;
+    if (!scheduler) return;
+    this.disarm();
+    if (this.disposed || this.frozen || (!this.sched.r && this.sched.n === null)) return;
+    const now = this.options.host.now();
+    const wait = this.budget.pausedFor(now);
+    const run = () => {
+      this.armedFrame = null;
+      this.armedTimer = null;
+      if (this.disposed) return;
+      const result = this.tick();
+      this.options.host.onFrame?.(result);
+    };
+    if (wait > 0) this.armedTimer = scheduler.setTimer(() => {
+      this.armedTimer = null;
+      this.arm();
+    }, wait);
+    else if (this.sched.r) this.armedFrame = scheduler.requestFrame(run);
+    else this.armedTimer = scheduler.setTimer(run, Math.max(0, this.sched.n! + this.clockOffset - now));
+  }
+
+  schedule(): SurfaceSchedule {
+    const now = this.options.host.now();
+    const wait = this.disposed ? 0 : this.budget.pausedFor(now);
+    return { frame: this.sched.r, nextAt: this.sched.n === null ? null : this.sched.n + this.clockOffset, pausedUntil: wait > 0 ? now + wait : 0, frozen: this.frozen };
+  }
+
+  tick(nowMs?: number): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const host = this.options.host;
+    const now = nowMs ?? host.now();
+    if (this.frozen) {
+      this.report("NOT_VISIBLE", "timer", "the surface is not visible: timers do not run");
+      return this.close(call);
+    }
+    const wait = this.budget.pausedFor(now);
+    if (wait > 0) {
+      if (!this.pausedReported) this.report("TIMERS_PAUSED", "timer", `timers are over their time budget: paused for ${Math.ceil(wait)} ms`);
+      this.pausedReported = true;
+      return this.close(call);
+    }
+    this.pausedReported = false;
+    const t0 = host.now();
+    let result: { t: unknown; r?: unknown; n?: unknown } | null = null;
+    let interrupted = false;
+    try {
+      result = JSON.parse(this.block.tick(now - this.clockOffset)) as { t: unknown };
+    } catch (e) {
+      interrupted = this.fail(e, "timer");
+    }
+    const t1 = host.now();
+    this.budget.record(t1, t1 - t0, interrupted);
+    const again = this.settle("timer", "");
+    const raw = again ? JSON.parse(again) : result?.t;
+    if (raw) this.show(raw, "timer", false);
+    if (result && !again) {
+      // The schedule after the tick came with it.
+      this.sched = { r: result.r === true, n: typeof result.n === "number" ? result.n : null };
+      this.arm();
+    } else call.guest = true;
+    return this.close(call);
+  }
+
+  setVisibility(visibility: Partial<Visibility>): FrameResult {
+    if (this.disposed) return this.rejected();
+    const call = this.open();
+    const was = this.frozen;
+    this.visibility = { ...this.visibility, ...visibility };
+    const now = this.options.host.now();
+    if (!was && this.frozen) {
+      this.frozenAt = now;
+      this.disarm();
+    } else if (was && !this.frozen) {
+      // Back: the guest's clock goes on from where it stood plus at most maxCatchUpMs, so
+      // a timer that fell behind runs once and nothing sees an unbounded jump in time.
+      const away = now - (this.frozenAt ?? now);
+      this.clockOffset += Math.max(0, away - this.limits.maxCatchUpMs);
+      this.frozenAt = null;
+      this.arm();
+    }
+    return this.close(call);
+  }
+
+  // ---- the rest -------------------------------------------------------------------------------
+
+  current(): SurfaceFrame | null {
+    return this.frame;
+  }
+
+  status(): SurfaceStatus {
+    return this.statusValue;
+  }
+
+  memory(): { used: number; malloc: number } {
+    return this.disposed ? { used: 0, malloc: 0 } : this.block.memory();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    // The guest goes, and every timer in it; nothing of the host's may fire after.
+    this.disarm();
+    this.gate?.cancel();
+    this.disposed = true;
+    this.statusValue = "disposed";
+    this.shared.pending.length = 0;
+    this.pendingRequests.clear();
+    this.bindings = null;
+    this.block.dispose();
+  }
+}

@@ -1,0 +1,234 @@
+import { beforeAll, describe, expect, it } from "vitest";
+import { COUNTER_SOURCE, POLL_SOURCE } from "../../../test-fixtures/genuiExamples";
+import type { Prepared } from "../src/index";
+import { allText, click, codes, feed, prepareCounting, shape, surfaceOf } from "./helpers";
+import type { Counters } from "./helpers";
+
+let prepared: Prepared;
+let counters: Counters;
+beforeAll(async () => {
+  ({ prepared, counters } = await prepareCounting());
+});
+
+const HELLO = `export default function A() {
+  return <Stack><Text>one</Text><Text>two</Text></Stack>;
+}
+`;
+
+describe("appendSource: offsets", () => {
+  it("a duplicate segment is a no-op: no frame, no diagnostic, no guest call", () => {
+    const surface = surfaceOf(prepared);
+    surface.appendSource({ revision: 1, offset: 0, text: HELLO.slice(0, 60) });
+    const before = { ...counters };
+    const frame = surface.current();
+    for (const [offset, text] of [[0, HELLO.slice(0, 60)], [10, HELLO.slice(10, 30)], [60, ""]] as const) {
+      const again = surface.appendSource({ revision: 1, offset, text });
+      expect(again).toMatchObject({ changed: false, frame: null, diagnostics: [], effects: [], status: "preview" });
+    }
+    expect(counters).toEqual(before);
+    expect(surface.current()).toBe(frame);
+    // A segment that overlaps what is there and goes on: only the new part is taken.
+    surface.appendSource({ revision: 1, offset: 50, text: HELLO.slice(50) });
+    expect(surface.finishSource({ revision: 1, length: HELLO.length }).status).toBe("ready");
+    expect(allText(surface.current()!.tree)).toBe("onetwo");
+    surface.dispose();
+  });
+
+  it("a gap is a diagnostic and no frame; the text is not skipped over", () => {
+    const surface = surfaceOf(prepared);
+    surface.appendSource({ revision: 1, offset: 0, text: HELLO.slice(0, 40) });
+    const before = { ...counters };
+    const gap = surface.appendSource({ revision: 1, offset: 45, text: HELLO.slice(45) });
+    expect(gap.changed).toBe(false);
+    expect(codes(gap)).toEqual(["SOURCE_GAP"]);
+    expect(gap.diagnostics[0]!.message).toContain("5 are missing");
+    expect(counters).toEqual(before);
+    // The missing segment arrives, then the rest again: the source is whole.
+    surface.appendSource({ revision: 1, offset: 40, text: HELLO.slice(40, 45) });
+    surface.appendSource({ revision: 1, offset: 45, text: HELLO.slice(45) });
+    expect(surface.finishSource({ revision: 1, length: HELLO.length }).status).toBe("ready");
+    expect(allText(surface.current()!.tree)).toBe("onetwo");
+    // A new revision that does not start at 0 is a gap too.
+    expect(codes(surface.appendSource({ revision: 2, offset: 3, text: "x" }))).toEqual(["SOURCE_GAP"]);
+    surface.dispose();
+  });
+
+  it("text that differs from what was received needs a new revision", () => {
+    const surface = surfaceOf(prepared);
+    surface.appendSource({ revision: 1, offset: 0, text: HELLO });
+    const tree = surface.current()!.tree;
+    const edit = surface.appendSource({ revision: 1, offset: 10, text: "CHANGED" });
+    expect(codes(edit)).toEqual(["SOURCE_CONFLICT"]);
+    expect(edit.changed).toBe(false);
+    expect(codes(surface.setSource({ revision: 1, source: HELLO.replace("one", "uno") }))).toEqual(["SOURCE_CONFLICT"]);
+    expect(surface.current()!.tree).toBe(tree);
+    // The same revision with a longer text that continues it is a snapshot: taken.
+    const more = surface.setSource({ revision: 1, source: `${HELLO}// more\n` });
+    expect(more.diagnostics).toEqual([]);
+    // The edit as revision 2 is drawn, and its frames carry the new revision.
+    const next = surface.setSource({ revision: 2, source: HELLO.replace("one", "uno") });
+    expect(next.changed).toBe(true);
+    expect(next.frame!.envelope.sourceRevision).toBe(2);
+    expect(allText(next.frame!.tree)).toBe("unotwo");
+    // Revision 1 is over.
+    expect(codes(surface.appendSource({ revision: 1, offset: HELLO.length, text: "x" }))).toEqual(["SOURCE_STALE"]);
+    expect(codes(surface.finishSource({ revision: 1 }))).toEqual(["SOURCE_STALE"]);
+    surface.dispose();
+  });
+
+  it("more text for a finished revision is refused; the same text again is a duplicate", () => {
+    const surface = surfaceOf(prepared);
+    surface.setSource({ revision: 1, source: HELLO, finished: true });
+    expect(codes(surface.appendSource({ revision: 1, offset: HELLO.length, text: "more" }))).toEqual(["SOURCE_STALE"]);
+    expect(surface.appendSource({ revision: 1, offset: 0, text: HELLO }).diagnostics).toEqual([]);
+    expect(surface.setSource({ revision: 1, source: HELLO }).diagnostics).toEqual([]);
+    expect(surface.finishSource({ revision: 1 })).toMatchObject({ changed: false, status: "ready", diagnostics: [] });
+    surface.dispose();
+  });
+
+  it("a source over the limit is refused", () => {
+    const surface = surfaceOf(prepared, { limits: { maxSourceChars: 50 } });
+    surface.appendSource({ revision: 1, offset: 0, text: HELLO.slice(0, 40) });
+    expect(codes(surface.appendSource({ revision: 1, offset: 40, text: HELLO.slice(40) }))).toEqual(["SOURCE_TOO_LARGE"]);
+    surface.dispose();
+  });
+});
+
+describe("finishSource", () => {
+  // A program with a top-level statement is loaded whole while it streams.
+  const WHOLE = `globalThis.loads = (globalThis.loads || 0) + 1;
+export default function A() {
+  const [n, setN] = useState(0);
+  return <Stack><Text>loads {globalThis.loads} n {n}</Text><Button onClick={() => setN(n + 1)}>add</Button></Stack>;
+}
+`;
+
+  it("reuses the loaded program when the strict output is the bytes that are loaded: nothing runs again", () => {
+    const surface = surfaceOf(prepared);
+    surface.appendSource({ revision: 1, offset: 0, text: WHOLE });
+    const preview = surface.current()!;
+    expect(allText(preview.tree)).toBe("loads 1 n 0add");
+    click(surface, "add");
+    const before = { ...counters };
+    const frame = surface.current()!;
+    const end = surface.finishSource({ revision: 1 });
+    expect(end).toMatchObject({ changed: false, frame: null, status: "ready", diagnostics: [] });
+    expect(counters).toEqual(before);
+    expect(surface.current()).toBe(frame);
+    // The handlers of the tree on screen are the ones of the loaded program: still live.
+    expect(allText(click(surface, "add").frame!.tree)).toBe("loads 1 n 2add");
+    surface.dispose();
+  });
+
+  it("reloads once when the bytes differ (here: the program was loaded by statements)", () => {
+    const surface = surfaceOf(prepared);
+    feed(surface, POLL_SOURCE, 64);
+    const before = { ...counters };
+    const end = surface.finishSource({ revision: 1 });
+    expect(end.status).toBe("ready");
+    expect(end.changed).toBe(true);
+    expect(counters.load - before.load).toBe(1);
+    expect(counters.render - before.render).toBe(1);
+    // A second finish does nothing.
+    const again = { ...counters };
+    expect(surface.finishSource({ revision: 1 })).toMatchObject({ changed: false, status: "ready" });
+    expect(counters).toEqual(again);
+    surface.dispose();
+  });
+
+  it("the finished program starts from a new guest, unless a person used the preview", () => {
+    const untouched = surfaceOf(prepared);
+    feed(untouched, COUNTER_SOURCE, 64);
+    let created = counters.created;
+    untouched.finishSource({ revision: 1 });
+    expect(counters.created - created).toBe(1);
+    untouched.dispose();
+
+    const used = surfaceOf(prepared);
+    feed(used, COUNTER_SOURCE, 64);
+    const label = allText(used.current()!.tree);
+    expect(label).toBe("Clicked 0 times");
+    expect(click(used, label).changed).toBe(true);
+    const afterClick = allText(used.current()!.tree);
+    expect(afterClick).toBe("Clicked 1 times");
+    created = counters.created;
+    expect(used.finishSource({ revision: 1 }).status).toBe("ready");
+    expect(counters.created - created).toBe(0);
+    // Their local state is still there.
+    expect(allText(used.current()!.tree)).toBe(afterClick);
+    used.dispose();
+  });
+
+  it("final-invalid: the complete source does not compile; the last valid tree stays and nothing leaves", () => {
+    const surface = surfaceOf(prepared);
+    const broken = HELLO.replace("</Stack>;", "</Stack>;\n  return <Oops");
+    surface.appendSource({ revision: 1, offset: 0, text: broken });
+    const preview = surface.current()!;
+    expect(allText(preview.tree)).toBe("onetwo");
+    const end = surface.finishSource({ revision: 1 });
+    expect(end.status).toBe("final-invalid");
+    expect(end.changed).toBe(false);
+    expect(codes(end)).toEqual(["COMPILE_ERROR"]);
+    expect(end.diagnostics[0]!.phase).toBe("compile");
+    expect(end.diagnostics[0]!.line).toBeGreaterThan(1);
+    expect(surface.current()).toBe(preview);
+    expect(surface.status()).toBe("final-invalid");
+    // The revision is over; a corrected source is a new revision.
+    expect(codes(surface.appendSource({ revision: 1, offset: broken.length, text: " />" }))).toEqual(["SOURCE_STALE"]);
+    const fixed = surface.setSource({ revision: 2, source: HELLO, finished: true });
+    expect(fixed.status).toBe("ready");
+    surface.dispose();
+  });
+
+  it("final-invalid when the length or the digest is not that of the text received", () => {
+    const short = surfaceOf(prepared);
+    short.appendSource({ revision: 1, offset: 0, text: HELLO });
+    const end = short.finishSource({ revision: 1, length: HELLO.length + 4 });
+    expect(end.status).toBe("final-invalid");
+    expect(codes(end)).toEqual(["SOURCE_DIGEST_MISMATCH"]);
+    short.dispose();
+
+    const digest = (source: string) => `len:${source.length}`;
+    const checked = surfaceOf(prepared, { host: { now: () => 0, digest } });
+    checked.appendSource({ revision: 1, offset: 0, text: HELLO });
+    expect(checked.finishSource({ revision: 1, digest: "len:1" }).status).toBe("final-invalid");
+    checked.dispose();
+    const good = surfaceOf(prepared, { host: { now: () => 0, digest } });
+    good.appendSource({ revision: 1, offset: 0, text: HELLO });
+    expect(good.finishSource({ revision: 1, digest: digest(HELLO) })).toMatchObject({ status: "ready", diagnostics: [] });
+    good.dispose();
+    // No digest function: said, not silently passed.
+    const unchecked = surfaceOf(prepared);
+    unchecked.appendSource({ revision: 1, offset: 0, text: HELLO });
+    const result = unchecked.finishSource({ revision: 1, digest: "abc" });
+    expect(result.status).toBe("ready");
+    expect(codes(result)).toEqual(["SOURCE_DIGEST_UNCHECKED"]);
+    unchecked.dispose();
+  });
+
+  it("a finished program that cannot render is status error, with the tree that was there", () => {
+    const surface = surfaceOf(prepared);
+    const source = `export default function A() {\n  return <Stack><Text>ok</Text>{missing.value}</Stack>;\n}\n`;
+    surface.appendSource({ revision: 1, offset: 0, text: source.slice(0, source.indexOf("{missing")) });
+    expect(allText(surface.current()!.tree)).toBe("ok");
+    surface.appendSource({ revision: 1, offset: source.indexOf("{missing"), text: source.slice(source.indexOf("{missing")) });
+    const end = surface.finishSource({ revision: 1 });
+    expect(end.status).toBe("error");
+    expect(codes(end)).toContain("RUNTIME_ERROR");
+    expect(allText(surface.current()!.tree)).toBe("ok");
+    surface.dispose();
+  });
+
+  it("the streamed and the one-shot source give the same tree for a prefix-fragile program", () => {
+    // `seen.current = seen` is what a prefix of the last statement compiles to.
+    const source = `export default function A() {\n  const seen = useRef(0);\n  seen.current = seen.current || 1;\n  return <Text>seen {seen.current}</Text>;\n}\n`;
+    const whole = surfaceOf(prepared);
+    const expected = shape(whole.setSource({ revision: 1, source, finished: true }).frame!.tree);
+    whole.dispose();
+    const surface = surfaceOf(prepared);
+    feed(surface, source, 1);
+    expect(surface.finishSource({ revision: 1 }).status).toBe("ready");
+    expect(shape(surface.current()!.tree)).toBe(expected);
+    surface.dispose();
+  });
+});

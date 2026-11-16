@@ -20,4 +20,10 @@ export async function buildServer(entry = "src/main.ts", outfile = "dist/server.
   });
   return join(root, outfile);
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) console.log(await buildServer());
+// `--outdir <dir>` (relative to this package) builds beside a dist/ that is being served.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const at = process.argv.indexOf("--outdir");
+  const outdir = at > 0 ? process.argv[at + 1] : undefined;
+  if (at > 0 && !outdir) throw new Error("--outdir needs a directory");
+  console.log(await buildServer("src/main.ts", `${outdir ?? "dist"}/server.mjs`));
+}

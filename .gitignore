@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-next/
 *.tsbuildinfo
 dist-bench/
 demo-server/data/

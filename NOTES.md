@@ -618,6 +618,58 @@ platform's preference followed live: hook, attribute, SMIL; the host's setting w
 runtime `guestAsset` updated (the entry, the hook, the capability). Suites: runtime 97,
 session 311, renderer 59, raft-ui 23, protocol 16, demo-server 76; typecheck 12.
 
+## 10. Small leftovers: the outbox on disk, the access token file, `maxRecords`
+
+**Done**, with one limit named.
+
+- **Outbox** (`demo-server/src/app.ts`, `engineSnapshot`): an action's outbox entry is
+  left out of the durable file only when its delivery receipt (status `done` / `failed`
+  in `host.deliveries`) was ALREADY written by an earlier durable commit: never in the
+  write that records the receipt, never while it is queued or running. A crash between
+  delivery and receipt keeps the entry and it is delivered again. The idempotency
+  record (engine) and the delivery receipt stay, so a repeated request id after the
+  entry is gone, and after a restart, is still the old request and wakes nobody.
+  **Limit:** `AuthoritativeStateEngine` has no call to drop an outbox entry, so the
+  entry is filtered out of the snapshot text when the file is written and the engine's
+  in-memory list only shrinks at the next start (it is rebuilt from the file). While
+  the process runs, each write with settled entries parses and re-serialises the engine
+  snapshot once. For Kate: an `acknowledgeOutbox(actionId)` on the engine would remove
+  both. `DemoApp.outboxOnDisk()` reads the count from the last written file.
+- **`SPROUT_ACCESS_TOKEN_FILE`** (`src/accessToken.ts`): the token is read from that
+  file, so it is the same after a restart. It must be a regular file (no link), owned by
+  the server's user, with no group / other permission (0600 or stricter), holding 32 to
+  256 characters of `A-Z a-z 0-9 _ -`; otherwise the server does not start. A file that
+  does not exist is made exclusively with mode 0600 and 32 random bytes. The token is
+  then NOT printed (the log names the file); no error message contains it.
+- **`SPROUT_MAX_RECORDS`** (default 20000) -> `AppOptions.maxRecords`.
+
+Tests: demo-server `leftovers` 4 (the entry through queued / running / the receipt's
+write / the next write; restart: nothing delivered again, the old id is the old
+request, another body under it is refused; the crash before the receipt; the token file:
+made, kept, modes 0644 / 0640 / 0604 / 0660 refused, 0400 taken, a link, a directory and
+a short content refused, no message with the content). demo-server 80.
+
+## Step 7: what is still NOT DONE (for the next step)
+
+1. The session does not delegate to ONE state coordinator (item 7): interface written,
+   six things needed from `@sprout-ui/state-action`, the demo adapter not moved to
+   `uncertain` / `retryState`.
+2. Browser evidence for: reducedMotion (live switch, rAF / CSS layers / SMIL), the
+   resource rules in the network panel, the stream's cancelled state and the transport
+   switch in the page, the stale-preview and uncertain notices. Nothing of step 7 was
+   opened in a browser; the running demo server still serves the build from before it.
+3. Kotlin: abiVersion 2 (`__enter(name)` required, `__motion`, `useReducedMotion`),
+   `controlledProps`, the new codes (`SOURCE_ABANDONED`, `STATE_UNCERTAIN`), statuses
+   (`cancelled`, `error`), inert reasons, `Diagnostic.incomplete` / `.field`: data and
+   vectors exist, no Kotlin code was touched or run.
+4. Item 4: a live counter before the limit; web-open `<input value>` has no controlled rule.
+5. Items 8 / 11: a real decode and a resource budget per frame; asynchronous resource
+   preparation; the reason in `RESOURCE_BLOCKED`.
+6. 15(9) (a count / details entry for collapsed diagnostics in the surface), 15(12),
+   15(13), 10, 14, colour interpolation, a real-layout check of the inline text flow:
+   not started in this step.
+7. `initState` and `emitAction` have no uncertain state; no `getRequestStatus`.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
@@ -818,6 +870,8 @@ itself is unchanged: 38,662 bytes, sha256
 `2fff75eaa74619b7cbe54bc303472f18078fb9c97eb179fdcb77bd12067d5484`.
 
 ## Still NOT DONE after 6b (in the order asked)
+
+**Step 7 (top of this file) did items 1 to 7 of this list except what its own NOT DONE list names.**
 
 1. Item 4: `controlledProps` in the catalog, whole frame rejected for an over-limit
    controlled value, old picture read-only, native draft kept, `Input` value / change

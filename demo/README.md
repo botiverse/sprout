@@ -164,3 +164,19 @@ that having been seen in a browser, so the best grade below is "partly".
 | `src/chat/ChatApp.tsx`, `ChannelView.tsx`, `MessageRow.tsx`, `ChatBlock.tsx`, `Prose.tsx`, `icons.tsx`, `chat.css` | The chat page: shell, one viewer of the channel, a message, a message's interface with its "Details", prose |
 | `src/chat/chatStore.ts`, `prose.ts`, `surfaceFeed.ts`, `composer.ts`, `scrollStick.ts`, `errors.ts` | The chat's logic without a DOM (tested in `demo-server/tests/chatPage.test.ts`) |
 | `src/timing.ts` | p50 / p95 of what the renderer reports (`SproutTiming`) |
+
+## Streaming
+
+The chat page gets an answer over a WebSocket (`/api/ws`; then a streamed fetch, then long polls: `&transport=ws|stream|poll`
+in the fragment forces one) and reveals its words at a smooth pace behind the network; the interface is drawn at
+network pace. The agent's words are Markdown. `&trace=1` keeps arrival and paint times in `window.__sproutTrace`.
+See NOTES.md, "Notes for the chat demo's streaming".
+
+## NOTICE
+
+The streaming behaviour of the chat page (how text follows the network, Markdown re-parsed while it streams, the
+follow-the-end rule, one send / stop button) was designed after studying deepseek-ai/chat-demo (MIT License,
+Copyright (c) DeepSeek). No source code of it is included here; the same parser family is used
+(mdast-util-from-markdown, mdast-util-gfm, micromark-extension-gfm: MIT, their authors), and, as there, indented
+code is switched off in the parser.
+

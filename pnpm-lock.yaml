@@ -199,6 +199,9 @@ importers:
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
+      '@sprout-ui/state-action':
+        specifier: workspace:*
+        version: link:../packages/state-action
       react:
         specifier: ^19
         version: 19.3.1
@@ -228,7 +231,7 @@ importers:
   demo-server:
     dependencies:
       '@anthropic-ai/sdk':
-        specifier: '*'
+        specifier: ^1.8.0
         version: 1.8.0
       '@genui/catalog-raft-ui':
         specifier: workspace:*

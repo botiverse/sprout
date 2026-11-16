@@ -12,8 +12,9 @@
       "@genui/session": ["../packages/session/src/index.ts"],
       "@genui/validator": ["../packages/validator/src/index.ts"],
       "@genui/renderer-react": ["../packages/renderer-react/src/index.ts"],
-      "@genui/catalog-raft-ui": ["../packages/catalog-raft-ui/src/index.ts"]
+      "@genui/catalog-raft-ui": ["../packages/catalog-raft-ui/src/index.ts"],
+      "@sprout-ui/state-action": ["../packages/state-action/src/index.ts"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../test-fixtures/**/*.ts", "../packages/validator/src/url.d.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../test-fixtures/**/*.ts", "../demo-server/src/wire.ts", "../demo-server/src/fence.ts", "../demo-server/src/sse.ts", "../demo-server/src/cannedSources.ts", "../packages/validator/src/url.d.ts"]
 }

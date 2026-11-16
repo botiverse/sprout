@@ -9,6 +9,10 @@ import type { Diagnostic, Profile } from "@genui/protocol";
 import { SproutSurface } from "@genui/renderer-react";
 import type { SourceStream, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
 import type { FrameResult, Prepared } from "@genui/session";
+import type { SurfaceIdentity } from "@sprout-ui/state-action";
+import { createPaneHost } from "./hostAdapter";
+import type { StateLogEntry } from "./hostAdapter";
+import type { ServerConnection } from "./serverClient";
 import { TimingStats } from "./timing";
 import type { TimingRow } from "./timing";
 
@@ -29,6 +33,9 @@ export interface BlockProps {
   host: SproutHostAdapters;
   /** Show the diagnostics list open. */
   openDiagnostics?: boolean;
+  /** Shared state and actions through demo-server, as this viewer. The pane's adapter
+   *  lives as long as this Block: give the Block a new key when its surface is remade. */
+  server?: { connection: ServerConnection; identity: SurfaceIdentity; viewerId: string; latency(): number; log(entry: StateLogEntry): void };
 }
 
 interface Entry {
@@ -74,7 +81,11 @@ function TimingTable({ rows }: { rows: TimingRow[] }) {
   );
 }
 
-export function Block({ engine, surfaceId, label, source, stream, options, host, openDiagnostics = false }: BlockProps) {
+export function Block({ engine, surfaceId, label, source, stream, options, host, openDiagnostics = false, server }: BlockProps) {
+  // One coordinator per mounted surface (hostAdapter.ts); read once, at mount.
+  const [pane] = useState(() => (server ? createPaneHost(server) : null));
+  useEffect(() => () => pane?.dispose(), [pane]);
+  const fullHost = useMemo(() => (pane ? { ...host, ...pane.adapters } : host), [host, pane]);
   // Diagnostics and timings arrive inside the surface's synchronous calls (many per
   // second while a source streams): they are collected in refs and drawn on a timer, so
   // the readout does not add renders to the path it measures.
@@ -103,7 +114,8 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
     stats.current!.add(timing);
     dirty.current = true;
   }, []);
-  const onResult = useCallback((result: FrameResult) => {
+  const onResult = useCallback((result: FrameResult, kind: SproutCallKind) => {
+    pane?.onResult(result, kind);
     info.current.status = result.status;
     if (result.frame) {
       info.current.nodes = result.frame.stats.nodes;
@@ -111,7 +123,7 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
       info.current.epoch = result.frame.envelope.runtimeEpoch;
     }
     dirty.current = true;
-  }, []);
+  }, [pane]);
   const clear = useCallback(() => {
     stats.current!.clear();
     entries.current = [];
@@ -123,9 +135,12 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
   const shown = entries.current;
   return (
     <div>
+      {/* Real input events inside this element are the gestures an action needs (hostAdapter.ts). */}
+      <div ref={pane ? pane.attach : undefined}>
       <SproutSurface
         engine={engine}
         surfaceId={surfaceId}
+        surfaceGeneration={server?.identity.surfaceGeneration}
         catalog={RAFT_UI_CATALOG}
         components={RAFT_UI_RENDERERS}
         profile={options.profile}
@@ -133,13 +148,14 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
         scheduling={options.coalesce ? "coalescePerFrame" : "immediate"}
         source={stream ? undefined : source}
         stream={stream}
-        host={host}
+        host={fullHost}
         label={label}
         maxHeight="80vh"
         onDiagnostics={onDiagnostics}
         onTiming={onTiming}
         onResult={onResult}
       />
+      </div>
       <div className="readout">
         <div>
           status <b>{info.current.status}</b> · {info.current.nodes} nodes · {info.current.frames} frames · runtime epoch {info.current.epoch} · profile {options.profile}

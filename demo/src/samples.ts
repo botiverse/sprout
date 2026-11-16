@@ -7,6 +7,7 @@ import { CELL_SOURCES } from "../../test-fixtures/cellSources";
 import { COUNTER_SOURCE, DASHBOARD_SOURCE, FORM_SOURCE, HOSTILE_SOURCE, MINI_TABLE_SOURCE, POLL_SOURCE } from "../../test-fixtures/genuiExamples";
 import { LARGE_SOURCE } from "../../test-fixtures/largeSource";
 import { AGENT_GUIDE_EXAMPLE } from "@genui/catalog-raft-ui";
+import { COUNTER_SOURCE as SHARED_COUNTER_SOURCE, TODO_SOURCE } from "../../demo-server/src/cannedSources";
 
 export interface Sample {
   id: string;
@@ -16,38 +17,6 @@ export interface Sample {
   needs?: "web-open/1";
   note?: string;
 }
-
-const SHARED_CHECKLIST = `const ITEMS = ["Draft the spec", "Extract the compiler", "Write the renderer", "Run it on a phone"];
-
-export default function Checklist() {
-  const [done, setDone] = useSharedState("done", {});
-  const [note, setNote] = useSharedState("note", "");
-  const [open, setOpen] = useState(true);
-  const count = ITEMS.filter((item) => done[item]).length;
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Shared checklist</CardTitle>
-        <CardDescription>{count} of {ITEMS.length} done. Ticks and the note are shared state; "open" is local.</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <Stack gap="sm">
-          <Progress value={count} max={ITEMS.length} label="Progress" showValue />
-          <Switch label="Show the items (local state)" checked={open} onCheckedChange={(c) => setOpen(c)} />
-          {open ? ITEMS.map((item) => (
-            <Checkbox key={item} label={item} checked={done[item] === true} onCheckedChange={(c) => setDone({ ...done, [item]: c })} />
-          )) : null}
-          <Input label="Note (try an input method: the composition is not interrupted)" value={note} onChange={(e) => setNote(e.target.value)} />
-          <Row gap="sm">
-            <Button variant="primary" onClick={() => raft.reply("Checklist: " + count + "/" + ITEMS.length + " done. " + note)}>Submit to the agent</Button>
-            <Link href="https://example.com/checklist-help">What is this?</Link>
-          </Row>
-        </Stack>
-      </CardContent>
-    </Card>
-  );
-}
-`;
 
 const CLOCK = `export default function Clock() {
   const [ticks, setTicks] = useState(0);
@@ -99,7 +68,8 @@ export default function NeedsModules() {
 `;
 
 export const SAMPLES: Sample[] = [
-  { id: "checklist", title: "Shared checklist (shared state, action, link, input)", source: SHARED_CHECKLIST },
+  { id: "todos", title: "Shared to-do list (shared state on the server; its buttons wake the agent)", source: TODO_SOURCE, note: "\"Ask the agent to summarize\" sends an action; the agent reads the saved state, writes `summary` and replies. This is also what the scripted provider answers a to-do prompt with." },
+  { id: "shared-counter", title: "Shared counter (shared state on the server)", source: SHARED_COUNTER_SOURCE },
   { id: "counter", title: "Counter (fixture)", source: COUNTER_SOURCE },
   { id: "poll", title: "Poll (fixture, small)", source: POLL_SOURCE },
   { id: "form", title: "Form (fixture)", source: FORM_SOURCE },

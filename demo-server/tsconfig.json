@@ -2,12 +2,18 @@
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "lib": ["ES2022"],
+    "lib": ["ES2022", "DOM"],
     "types": ["node"],
+    "jsx": "react-jsx",
     "paths": {
       "@genui/protocol": ["../packages/protocol/src/index.ts"],
-      "@sprout-ui/state-action": ["../packages/state-action/src/index.ts"]
+      "@sprout-ui/state-action": ["../packages/state-action/src/index.ts"],
+      "@genui/session": ["../packages/session/src/index.ts"],
+      "@genui/renderer-react": ["../packages/renderer-react/src/index.ts"],
+      "@genui/compiler": ["../packages/compiler/src/index.ts"],
+      "@genui/runtime": ["../packages/runtime/src/index.ts"],
+      "@genui/validator": ["../packages/validator/src/index.ts"]
     }
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "../demo/src/hostAdapter.ts", "../demo/src/serverClient.ts", "../demo/src/modelStream.ts"]
 }

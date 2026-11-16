@@ -15,6 +15,7 @@
     "@genui/renderer-react": "workspace:*",
     "@genui/session": "workspace:*",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "@sprout-ui/state-action": "workspace:*",
     "react": "^19",
     "react-dom": "^19"
   },

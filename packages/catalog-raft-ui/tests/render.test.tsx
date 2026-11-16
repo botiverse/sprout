@@ -21,6 +21,8 @@ function mount(ui: ReactNode) {
   flushSync(() => root.render(ui));
   return {
     container,
+    /** Render again (new props), synchronously. */
+    render: (next: ReactNode) => flushSync(() => root.render(next)),
     unmount() {
       flushSync(() => root.unmount());
       container.remove();
@@ -174,6 +176,63 @@ describe("raft-ui components through the renderer", () => {
     expect(s.tree.innerHTML).not.toContain("javascript:");
     expect(s.diagnostics.map((d) => d.code)).toContain("PROP_DROPPED");
     s.unmount();
+  });
+
+  it("Link in a preview (no source revision): never an href or a target in the document, activation reaches nothing; published, it opens through the gate once", () => {
+    const opened: string[] = [];
+    const diagnostics: Diagnostic[] = [];
+    const source = `export default function A() { return <Stack><Link href="https://example.com/docs">docs</Link><Link>plain</Link></Stack>; }`;
+    const ui = (revision?: number) => (
+      <SproutSurface engine={prepared} surfaceId="s" catalog={RAFT_UI_CATALOG} components={RAFT_UI_RENDERERS} source={source} {...(revision === undefined ? {} : { sourceRevision: revision })} host={{ openLink: (url) => void opened.push(url) }} onDiagnostics={(list) => void diagnostics.push(...list)} />
+    );
+    // Watched from before the first render: an anchor that had an address for a moment
+    // (drawn with one and stripped) leaves an attribute record; one that never had one leaves none.
+    const seen: string[] = [];
+    const scan = (records: MutationRecord[]) => {
+      for (const record of records) {
+        if (record.type === "attributes") {
+          if ((record.target as Element).tagName === "A" && ["href", "target", "xlink:href"].includes(record.attributeName ?? "")) seen.push(`${record.attributeName} changed`);
+          continue;
+        }
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          for (const a of [node, ...node.querySelectorAll("a")]) if (a.tagName === "A" && (a.hasAttribute("href") || a.hasAttribute("target"))) seen.push(a.outerHTML);
+        }
+      }
+    };
+    const observer = new MutationObserver(scan);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    const m = mount(ui());
+    const docs = () => m.container.querySelector<HTMLAnchorElement>("a[data-slot='markdown-link']")!;
+    // The look is raft-ui's link, the address is nowhere.
+    expect(docs().textContent).toBe("docs");
+    expect(docs().className).not.toBe("");
+    const look = docs().className;
+    expect([docs().hasAttribute("href"), docs().hasAttribute("target"), docs().hasAttribute("rel"), docs().hasAttribute("data-sprout-link-held")]).toEqual([false, false, false, true]);
+    expect(m.container.innerHTML).not.toContain("example.com");
+    scan(observer.takeRecords());
+    expect(seen).toEqual([]);
+    for (const event of [new MouseEvent("click", { bubbles: true, cancelable: true }), new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }), new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 })]) {
+      docs().dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(opened).toEqual([]);
+    const refused = diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY" && d.phase === "action");
+    expect(refused).toHaveLength(3);
+    expect(refused[0]!.message).toContain("is a preview without a source revision");
+    scan(observer.takeRecords());
+    expect(seen).toEqual([]);
+    observer.disconnect();
+
+    // Published as revision 4: the same link, now with its address, target and rel; one click, one call.
+    m.render(ui(4));
+    expect([docs().getAttribute("href"), docs().getAttribute("target"), docs().getAttribute("rel"), docs().hasAttribute("data-sprout-link-held")]).toEqual(["https://example.com/docs", "_blank", "noopener noreferrer", false]);
+    expect(docs().className).toBe(look);
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    docs().dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(opened).toEqual(["https://example.com/docs"]);
+    m.unmount();
   });
 
   it("Progress, Table, Badge, Avatar, Card, Separator render; a child given to a component without children is ignored", () => {

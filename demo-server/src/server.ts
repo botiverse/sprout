@@ -124,7 +124,10 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 }
 
 function startSse(response: ServerResponse): void {
-  response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+  // no-transform and the comment padding keep a proxy or tunnel in front of this server from
+  // holding the first small events back (seen through a Cloudflare quick tunnel).
+  response.writeHead(200, { "content-type": process.env.SPROUT_STREAM_CONTENT_TYPE || "text/event-stream", "cache-control": "no-cache, no-store, no-transform", connection: "keep-alive", "x-accel-buffering": "no" });
+  response.write(`: ${" ".repeat(2048)}\n\n`);
 }
 
 export function createDemoServer(options: ServerOptions): DemoServer {

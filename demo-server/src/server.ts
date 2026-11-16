@@ -38,6 +38,10 @@ export interface ServerOptions extends AppOptions {
    *  HEAD only, files inside the directory only. The page itself needs no token (it holds
    *  nothing); every /api request still does. */
   staticDir?: string;
+  /** One extra host name (a tunnel's, exact, lower case) whose Host and Origin are accepted
+   *  beside loopback, for showing the demo to someone outside this machine. The server
+   *  still listens on 127.0.0.1 only and every /api request still needs the token. */
+  publicHost?: string;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -144,7 +148,8 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     const method = request.method ?? "GET";
     // A page of another site (or a name that resolves here) is not a client of this server.
     const origin = request.headers.origin;
-    if (!LOOPBACK.test(request.headers.host ?? "") || (origin !== undefined && !LOOPBACK.test(origin.replace(/^https?:\/\//, "")))) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
+    const allowed = (name: string): boolean => LOOPBACK.test(name) || (options.publicHost !== undefined && name.toLowerCase() === options.publicHost);
+    if (!allowed(request.headers.host ?? "") || (origin !== undefined && !allowed(origin.replace(/^https?:\/\//, "")))) throw new RequestError(403, "FORBIDDEN_ORIGIN", "only this machine's loopback may call this server");
     if (!path.startsWith("/api/")) {
       if (!options.staticDir || (method !== "GET" && method !== "HEAD")) throw new RequestError(404, "NOT_FOUND", "no such path");
       // The raw path, not URL's: "/a/../b" must be judged as it was sent.

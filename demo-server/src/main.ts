@@ -3,6 +3,7 @@
  *
  *   SPROUT_PORT              default 8787 (always on 127.0.0.1)
  *   SPROUT_DATA_DIR          default ./data next to this package
+ *   SPROUT_PUBLIC_HOST       one extra accepted Host/Origin (a tunnel's host name); default none
  *   SPROUT_STATIC_DIR        a directory to serve as the page (the built demo: demo/dist); default none
  *   SPROUT_PROVIDER          scripted | claude-cli | anthropic. Default: anthropic when
  *                            ANTHROPIC_API_KEY is set, else scripted.
@@ -49,6 +50,7 @@ async function main(): Promise<void> {
     maxPromptChars: int("SPROUT_MAX_PROMPT_CHARS", 4000),
     turnDeadlineMs: int("SPROUT_TURN_DEADLINE_MS", 120_000),
     ...(env.SPROUT_STATIC_DIR ? { staticDir: resolve(env.SPROUT_STATIC_DIR) } : {}),
+    ...(env.SPROUT_PUBLIC_HOST ? { publicHost: env.SPROUT_PUBLIC_HOST.toLowerCase() } : {}),
     log: (line) => console.log(line),
   });
   const { url } = await server.listen(int("SPROUT_PORT", 8787));

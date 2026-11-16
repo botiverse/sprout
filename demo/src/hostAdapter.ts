@@ -89,7 +89,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const { connection, identity, viewerId } = options;
   const actorId = `viewer:${viewerId}`;
   const sessionInstanceId = crypto.randomUUID();
-  const coordinator = new ClientStateSession({ identity, sessionInstanceId });
   const where = { surfaceId: identity.surfaceId, surfaceGeneration: identity.surfaceGeneration };
   const log = (what: string) => options.log({ at: Date.now(), client: viewerId, what });
 
@@ -98,7 +97,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const replaced = () => connection.logEpoch !== born;
   let disposed = false;
   let listener: Reply<StateReceipt> | null = null;
-  let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
   /** The frame the coordinator's tokens are bound to, and the newest committed one. */
   let committed = { sourceRevision: 0, runtimeEpoch: 1, frameRevision: 0 };
   /** The surface's program is one the host published, and `committed` is of it (onResult). */
@@ -106,6 +104,28 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   let bound = committed;
   let token: UserActivationToken | null = null;
   let element: HTMLElement | null = null;
+
+  /**
+   * ONE BINDING of this pane to a program the host published: its own coordinator, the
+   * requests it sent, the replies it owes, the actions that wait in it.
+   *
+   * A binding lasts while the surface runs sources of the host's (one revision after
+   * another: the coordinator's own source-switch rule, driven by the host's real numbers
+   * through advanceFrame). When the surface stops being bound to any published source (it
+   * becomes a preview) the binding is RETIRED, whole: there is no number to tell its
+   * coordinator, and none is made up (not 0, not "the next one"). What it had not sent is
+   * withdrawn and answered; the request it had out keeps its envelope and its answer is
+   * still applied to ITS coordinator and handed on for what it is; nothing is promoted in
+   * it afterwards. When the surface is bound again, to whatever revision the host says, a
+   * NEW binding is made with a new coordinator, as the surface itself makes a new session
+   * surface: it learns the saved state from the server's snapshots and knows nothing of the
+   * old one's queue.
+   */
+  function makeBinding() {
+  const coordinator = new ClientStateSession({ identity, sessionInstanceId });
+  /** Retired (see above): its queue is dead; only the answer of what was out is still taken. */
+  let retired = false;
+  let initReply: { id: string; reply: Reply<StateReceipt> } | null = null;
   /** How many times pending writes were taken back (a conflict, a denial, a newer snapshot). */
   let discards = 0;
   const sent = new Set<string>();
@@ -117,19 +137,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       if (diagnostic.code === "STATE_CONFLICT") discards++;
       log(`${diagnostic.code}: ${diagnostic.message}`);
     }
-  };
-  const bind = () => {
-    bound = committed;
-    coordinator.advanceFrame(bound);
-  };
-
-  // ---- gestures ---------------------------------------------------------------------------
-  // A token exists only from a trusted input event inside this pane's element until the
-  // end of that event's task, for this mount, this identity and the frame committed then.
-  const onGesture = (event: Event) => {
-    if (!event.isTrusted) return;
-    token = coordinator.mintActivationToken();
-    setTimeout(() => (token = null), 0);
   };
 
   // ---- writes -----------------------------------------------------------------------------
@@ -153,7 +160,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
 
   function pump(): void {
     const proposal = coordinator.currentOutboundProposal();
-    if (!proposal || sent.has(proposal.operationId) || disposed || replaced()) return;
+    if (retired || !proposal || sent.has(proposal.operationId) || disposed || replaced()) return;
     sent.add(proposal.operationId);
     void transmit(proposal);
   }
@@ -198,7 +205,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   }
 
   function onPush(push: StatePush): void {
-    if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
+    if (retired || disposed || replaced() || !sameIdentity(push.identity, identity)) return;
     // This pane's own write: its answer comes (or came) on the request itself.
     if (push.origin && push.origin.actorId === actorId && sent.has(push.origin.operationId)) return;
     // Revision 0 says "nothing saved yet": it confirms nothing and must not end a write that is out.
@@ -211,9 +218,45 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     flushActions();
   }
 
+  // ---- a source switch ------------------------------------------------------------------------
+  /**
+   * The surface no longer runs the program this bridge's unsent work was made in. What has
+   * NOT left the page is withdrawn here and answered at once, so the person is told and
+   * nothing of it can go out later (never under a new id either):
+   *   - a write that was queued behind the one that is out: denied with `code`;
+   *   - an action that waited for that write: "not sent", with `code`;
+   *   - the gesture token: gone (it was of the old program's frame).
+   * The request that IS out keeps the envelope it left with (its source revision
+   * included). Its answer is still applied to the coordinator and handed to the surface as
+   * what it is; it ends that request and starts nothing. For a NEW REVISION of the host's
+   * the coordinator is told that revision by the caller (advanceFrame) and its own
+   * source-switch rule withdraws its queue; for a PREVIEW the whole binding is retired
+   * (makeBinding). `code`: "STALE_EVENT" (a newer revision took the program's place) or
+   * "PREVIEW_NOT_FINISHED" (there is no published source any more).
+   */
+  function leaveSource(code: "STALE_EVENT" | "PREVIEW_NOT_FINISHED"): void {
+    discards++;
+    for (const action of waiting.splice(0)) {
+      log(`action ${action.input.action} not sent: the interface's source changed before the write it waited for was answered (${code})`);
+      action.reply({ requestId: action.input.requestId, ...where, status: `not sent: ${code}` });
+    }
+    for (const chain of new Set(chains.values())) {
+      // Out (or on its way out): answered by its own request.
+      if (chain.ids.some((id) => sent.has(id))) {
+        chain.broken = true;
+        continue;
+      }
+      for (const id of chain.ids) chains.delete(id);
+      log(`write ${chain.effectId} withdrawn before it was sent: the interface's source changed (${code})`);
+      chain.reply({ type: "denied", ...where, operationId: chain.effectId, code });
+    }
+    // An initialisation that was not sent belongs to the old program too; the new one makes its own.
+    if (initReply && !sent.has(initReply.id)) initReply = null;
+  }
+
   // ---- actions ------------------------------------------------------------------------------
   function flushActions(): void {
-    if (coordinator.pendingCount > 0) return;
+    if (retired || coordinator.pendingCount > 0) return;
     for (const action of waiting.splice(0)) {
       if (action.discards !== discards) action.reply({ requestId: action.input.requestId, ...where, status: "not sent: the change it was made with was not saved" });
       else void sendAction({ ...action.input, expectedStateRevision: coordinator.currentStateRevision }, action.reply);
@@ -249,54 +292,106 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const unsubscribePush = connection.onPush(identity.scopeId, identity.surfaceId, onPush);
 
   return {
+    coordinator,
+    drain,
+    /** The surface runs another revision of the host's now (the caller tells the coordinator which). */
+    leave: leaveSource,
+    /** The surface is bound to no published source any more: see makeBinding. */
+    retire(code: "PREVIEW_NOT_FINISHED") {
+      leaveSource(code);
+      retired = true;
+      unsubscribePush();
+    },
+    dispose: unsubscribePush,
+    proposeState(effect: Parameters<NonNullable<SproutHostAdapters["proposeState"]>>[0], reply: Reply<StateReceipt>) {
+      if (effect.type === "initState") {
+        // Exactly one create-if-absent per finished source, with its own operation id.
+        const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
+        drain();
+        if (!proposal) return;
+        initReply = { id: proposal.operationId, reply };
+        pump();
+        return;
+      }
+      // One effect is ONE compare-and-set batch (K5 decision). The coordinator carries one
+      // key per write and has no batch entry, and a second queue beside it is not an
+      // option, so an effect with several keys is refused here, whole and visibly: it is
+      // never sent as a chain whose partial success could be reported as the batch's.
+      // (demo-server itself commits a batch atomically: POST /api/state/propose.)
+      if (effect.operations.length !== 1) {
+        log(`UNSUPPORTED_CAPABILITY: one interaction changed ${effect.operations.length} shared keys (${effect.operations.map((o) => o.key).join(", ")}); this page's coordinator saves one key per write, so nothing was saved. Change one key per handler.`);
+        reply({ type: "denied", ...where, operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
+        return;
+      }
+      const ids = [effect.operationId];
+      const chain: Chain = { effectId: effect.operationId, ids, reply };
+      for (const [index, operation] of effect.operations.entries()) {
+        const proposed = coordinator.proposeSet(operation.key, operation.value, ids[index]);
+        if (!proposed.ok) {
+          drain();
+          for (const id of ids) chains.delete(id);
+          reply({ type: "denied", ...where, operationId: effect.operationId, code: proposed.diagnostic.code });
+          return;
+        }
+        chains.set(ids[index]!, chain);
+      }
+      pump();
+    },
+    /** `used`: the gesture token of the event that asked (taken from the pane, used up). */
+    emitAction(effect: Parameters<NonNullable<SproutHostAdapters["emitAction"]>>[0], reply: Reply<ResultReceipt>, used: UserActivationToken | null, refuse: (why: string) => void) {
+      if (coordinator.pendingCount === 0) {
+        const prepared = coordinator.prepareAction({ action: effect.action, payload: effect.payload, requestId: effect.requestId, activationToken: used });
+        drain();
+        if (!prepared.ok) return refuse(prepared.diagnostic.code);
+        void sendAction(prepared.request, reply);
+        return;
+      }
+      // A write of this pane is unanswered (temporary guard, see the header): the gesture is
+      // checked and used up now, the action goes out when the write is confirmed.
+      const gesture = verifyUserActivationToken(used, { identity, sessionInstanceId, ...bound, action: effect.action });
+      if (!gesture.ok) return refuse(gesture.code);
+      waiting.push({ input: { identity, sourceRevision: bound.sourceRevision, action: effect.action, requestId: effect.requestId, payload: effect.payload as EmitActionInput["payload"] }, reply, discards });
+      log(`action ${effect.action} waits for this pane's unanswered write`);
+    },
+  };
+  }
+
+  /** The pane's present binding; null while the surface is bound to no published source. */
+  let binding: ReturnType<typeof makeBinding> | null = null;
+  const bind = () => {
+    bound = committed;
+    binding?.coordinator.advanceFrame(bound);
+    // (A new revision: the coordinator's own rule withdrew what it had queued; said in the log.)
+    binding?.drain();
+  };
+
+  // ---- gestures ---------------------------------------------------------------------------
+  // A token exists only from a trusted input event inside this pane's element until the
+  // end of that event's task, for this mount, this identity and the frame committed then.
+  const onGesture = (event: Event) => {
+    if (!event.isTrusted) return;
+    token = binding ? binding.coordinator.mintActivationToken() : null;
+    setTimeout(() => (token = null), 0);
+  };
+
+  return {
     adapters: {
       proposeState(effect, reply) {
         // No published source stands behind what the surface shows (a preview, or a surface
         // that numbers its own sources): there is no revision of the host's to send this
         // under, so nothing is sent. (Such a surface is not given these adapters by the
         // renderer in the first place; this is the bridge's own side of the same rule.)
-        if (!authoritative) {
+        if (!authoritative || !binding) {
           log(`${effect.type} ${effect.operationId} not sent: the surface's source has no revision of the host's (a preview)`);
           if (effect.type === "proposeState") reply({ type: "denied", ...where, operationId: effect.operationId, code: "PREVIEW_NOT_FINISHED" });
           return;
         }
-        if (effect.type === "initState") {
-          // Exactly one create-if-absent per finished source, with its own operation id.
-          const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
-          drain();
-          if (!proposal) return;
-          initReply = { id: proposal.operationId, reply };
-          pump();
-          return;
-        }
-        // One effect is ONE compare-and-set batch (K5 decision). The coordinator carries one
-        // key per write and has no batch entry, and a second queue beside it is not an
-        // option, so an effect with several keys is refused here, whole and visibly: it is
-        // never sent as a chain whose partial success could be reported as the batch's.
-        // (demo-server itself commits a batch atomically: POST /api/state/propose.)
-        if (effect.operations.length !== 1) {
-          log(`UNSUPPORTED_CAPABILITY: one interaction changed ${effect.operations.length} shared keys (${effect.operations.map((o) => o.key).join(", ")}); this page's coordinator saves one key per write, so nothing was saved. Change one key per handler.`);
-          reply({ type: "denied", ...where, operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
-          return;
-        }
-        const ids = [effect.operationId];
-        const chain: Chain = { effectId: effect.operationId, ids, reply };
-        for (const [index, operation] of effect.operations.entries()) {
-          const proposed = coordinator.proposeSet(operation.key, operation.value, ids[index]);
-          if (!proposed.ok) {
-            drain();
-            for (const id of ids) chains.delete(id);
-            reply({ type: "denied", ...where, operationId: effect.operationId, code: proposed.diagnostic.code });
-            return;
-          }
-          chains.set(ids[index]!, chain);
-        }
-        pump();
+        binding.proposeState(effect, reply);
       },
       subscribeState(_surfaceId, receive) {
         listener = receive;
         // What the coordinator already holds (a snapshot that came before the surface subscribed).
-        if (coordinator.currentStateRevision > 0) receive({ type: "snapshot", ...where, revision: coordinator.currentStateRevision, state: asState(coordinator.effectiveState()) });
+        if (binding && binding.coordinator.currentStateRevision > 0) receive({ type: "snapshot", ...where, revision: binding.coordinator.currentStateRevision, state: asState(binding.coordinator.effectiveState()) });
         return () => {
           if (listener === receive) listener = null;
         };
@@ -308,31 +403,38 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
           log(`action ${effect.action} not sent: ${why}`);
           reply({ requestId: effect.requestId, ...where, status: `not sent: ${why}` });
         };
-        if (!authoritative) return refuse("PREVIEW_NOT_FINISHED");
-        if (coordinator.pendingCount === 0) {
-          const prepared = coordinator.prepareAction({ action: effect.action, payload: effect.payload, requestId: effect.requestId, activationToken: used });
-          drain();
-          if (!prepared.ok) return refuse(prepared.diagnostic.code);
-          void sendAction(prepared.request, reply);
-          return;
-        }
-        // A write of this pane is unanswered (temporary guard, see the header): the gesture is
-        // checked and used up now, the action goes out when the write is confirmed.
-        const gesture = verifyUserActivationToken(used, { identity, sessionInstanceId, ...bound, action: effect.action });
-        if (!gesture.ok) return refuse(gesture.code);
-        waiting.push({ input: { identity, sourceRevision: bound.sourceRevision, action: effect.action, requestId: effect.requestId, payload: effect.payload as EmitActionInput["payload"] }, reply, discards });
-        log(`action ${effect.action} waits for this pane's unanswered write`);
+        if (!authoritative || !binding) return refuse("PREVIEW_NOT_FINISHED");
+        binding.emitAction(effect, reply, used, refuse);
       },
     },
     onResult(result, kind, info) {
-      // Whose numbers this result's are. Not the host's: nothing of it is taken (its
-      // envelope's revision is the surface's own count and must never be sent as the host's).
-      authoritative = info?.revisionSpace === "authority" && info.sourceRevision !== null;
-      if (!authoritative) return;
+      // Whose numbers this result's are, and which of the host's revisions (null: none).
+      const was = authoritative ? committed.sourceRevision : null;
+      const now = info?.revisionSpace === "authority" && info.sourceRevision !== null ? info.sourceRevision : null;
+      authoritative = now !== null;
+      if (now === null) {
+        // Not the host's numbers: nothing of the result is taken (its envelope's revision is
+        // the surface's own count and must never be sent as the host's). Becoming a preview
+        // is NOT the publication of another revision: the coordinator is told no number.
+        // The binding is retired instead (makeBinding), and the gesture with it.
+        token = null;
+        binding?.retire("PREVIEW_NOT_FINISHED");
+        binding = null;
+        return;
+      }
+      // Bound to a source of the host's: a new binding after a preview (or at the start); on
+      // the present one, another revision withdraws what this bridge still held for the old
+      // program, before the coordinator is told the new number (bind, below).
+      if (!binding) binding = makeBinding();
+      else if (was !== null && now !== was) {
+        token = null;
+        binding.leave("STALE_EVENT");
+      }
+      const coordinator = binding.coordinator;
       const envelope = result.frame?.envelope;
       // The host's revision, as the surface was given it and the session carried it (the envelope's is the same number).
-      if (envelope) committed = { sourceRevision: info.sourceRevision!, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
-      else committed = { ...committed, sourceRevision: info.sourceRevision! };
+      if (envelope) committed = { sourceRevision: now, runtimeEpoch: envelope.runtimeEpoch, frameRevision: envelope.frameRevision };
+      else committed = { ...committed, sourceRevision: now };
       if (result.status === "ready") coordinator.markSourceFinished(committed.sourceRevision);
       else coordinator.markSourceStreaming(committed.sourceRevision);
       // An event's own result is handed over before its effects: the frame the gesture was
@@ -348,7 +450,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     },
     dispose() {
       disposed = true;
-      unsubscribePush();
+      binding?.dispose();
       if (element) for (const name of GESTURE_EVENTS) element.removeEventListener(name, onGesture, true);
       element = null;
       listener = null;

@@ -23,20 +23,47 @@
  * run was started) or the revision has ended, every call of the old writer does nothing
  * and returns false: a late event of an old stream cannot append to, finish, cancel or
  * fail a new one.
+ *
+ * WHICH SOURCE REVISION a run is (SourceBinding). Two numbers, never mixed:
+ *   - `revision` (handle, run): the handle's own count of its runs. Local, starts at 1
+ *     with every handle, says nothing to anyone else;
+ *   - `sourceRevision`: the HOST's revision of the source the run carries, bound when the
+ *     run starts (`start({ sourceRevision })`, `reset(...)`, `createSourceStream({
+ *     sourceRevision })`) and fixed for the run: appends, the completion, a cancel and
+ *     every late call belong to the run they were made on and are never relabelled to
+ *     the revision the host has moved on to.
+ * A run is one of three things:
+ *   - `sourceRevision: 7`: the host's revision 7. A surface passes the number UNCHANGED
+ *     to the session; frames, effects and results carry 7;
+ *   - no binding: a PREVIEW of a source that has no revision yet (the host does not know
+ *     it while the text is generated). A surface draws it and lets a person try it, and
+ *     sends nothing: no shared-state proposal, no action, no link. It is completed by
+ *     `publish(n)` (or by any new run bound to a number): the same text as a NEW run
+ *     that is revision n, which a surface runs as a new program bound to n. The
+ *     preview's frames are never relabelled;
+ *   - `sourceRevision: "local"`: the surface numbers the revisions itself and sends
+ *     effects under those numbers. Only for a host WITHOUT a source authority (a lab, a
+ *     test, a document page): against an authoritative host such numbers are wrong.
  */
+/** A run's source revision: the host's number, "local" (surface-numbered, no authority), or none (a preview). */
+export type SourceBinding = number | "local" | undefined;
 export type SourceStreamEvent =
   | { type: "append"; offset: number; text: string }
   | { type: "finish"; digest?: string; length?: number }
   | { type: "cancelled"; message?: string }
   | { type: "error"; message: string }
-  | { type: "reset" };
+  /** A new run began; `sourceRevision` is ITS binding (absent: a preview). */
+  | { type: "reset"; sourceRevision?: number | "local" };
 
 /** "open": text may still arrive. The other three are terminal for the revision. */
 export type SourceStreamState = "open" | "finished" | "cancelled" | "error";
 
 /** A writer bound to one revision of a handle (SourceStream.start). */
 export interface SourceRun {
+  /** The handle's local count of this run (not a source revision). */
   readonly revision: number;
+  /** The run's binding, fixed when it started. */
+  readonly sourceRevision: SourceBinding;
   /** The handle is still on this revision and it has not ended. */
   readonly live: boolean;
   /** Each returns false (and does nothing) when the run is no longer live. */
@@ -59,24 +86,36 @@ export interface SourceStream {
   cancel(message?: string): void;
   /** The unfinished revision's transport failed. Nothing happens when it has already ended. */
   fail(message: string): void;
-  /** Another source starts (an edit, a regeneration): a new source revision. */
-  reset(): void;
-  /** reset(), and a writer bound to the new revision (see the header). */
-  start(): SourceRun;
+  /** Another source starts (an edit, a regeneration): a new run, with its binding (none: a preview). */
+  reset(binding?: { sourceRevision?: number | "local" }): void;
+  /** reset(binding), and a writer bound to the new run (see the header). */
+  start(binding?: { sourceRevision?: number | "local" }): SourceRun;
+  /**
+   * The source of the current run has been published as the host's revision
+   * `sourceRevision`: a NEW run bound to it, holding the same text, finished (with the
+   * same completion check, or `check`). For a finished preview run; it also re-binds a
+   * finished run of another binding. Returns false and does nothing when the current run
+   * is not finished (an open, cancelled or failed run has no source to publish) or
+   * `sourceRevision` is not an integer >= 0.
+   */
+  publish(sourceRevision: number, check?: { digest?: string; length?: number }): boolean;
+  /** The binding of the current run (see the header). */
+  readonly sourceRevision: SourceBinding;
   /** Everything received for the current revision. */
   readonly text: string;
   readonly finished: boolean;
   readonly state: SourceStreamState;
   /** The message of cancel() / fail(), when the state is "cancelled" / "error". */
   readonly message: string | undefined;
-  /** Grows by one with every reset(). */
+  /** The handle's local run count: grows by one with every reset(). NOT a source revision. */
   readonly revision: number;
   readonly finishCheck: { digest?: string; length?: number } | undefined;
   subscribe(listener: (event: SourceStreamEvent) => void): () => void;
 }
 
-export function createSourceStream(initial: { text?: string; finished?: boolean } = {}): SourceStream {
+export function createSourceStream(initial: { text?: string; finished?: boolean; sourceRevision?: number | "local" } = {}): SourceStream {
   let text = initial.text ?? "";
+  let binding: SourceBinding = initial.sourceRevision;
   let state: SourceStreamState = initial.finished ? "finished" : "open";
   let message: string | undefined;
   let revision = 1;
@@ -116,17 +155,28 @@ export function createSourceStream(initial: { text?: string; finished?: boolean 
     fail(why) {
       end("error", why);
     },
-    reset() {
+    reset(next) {
       text = "";
       state = "open";
       message = undefined;
       finishCheck = undefined;
       revision++;
-      emit({ type: "reset" });
+      binding = next?.sourceRevision;
+      emit(binding === undefined ? { type: "reset" } : { type: "reset", sourceRevision: binding });
     },
-    start() {
-      stream.reset();
+    publish(sourceRevision, check) {
+      if (state !== "finished" || !Number.isSafeInteger(sourceRevision) || sourceRevision < 0) return false;
+      const published = text;
+      const completion = check ?? finishCheck;
+      stream.reset({ sourceRevision });
+      stream.appendSource(published, 0);
+      stream.finishSource(completion);
+      return true;
+    },
+    start(next) {
+      stream.reset(next);
       const mine = revision;
+      const bound = binding;
       const live = () => revision === mine && state === "open";
       const when = (run: () => void): boolean => {
         if (!live()) return false;
@@ -135,6 +185,7 @@ export function createSourceStream(initial: { text?: string; finished?: boolean 
       };
       return {
         revision: mine,
+        sourceRevision: bound,
         get live() {
           return live();
         },
@@ -158,6 +209,9 @@ export function createSourceStream(initial: { text?: string; finished?: boolean 
     },
     get revision() {
       return revision;
+    },
+    get sourceRevision() {
+      return binding;
     },
     get finishCheck() {
       return finishCheck;

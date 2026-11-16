@@ -6,6 +6,27 @@
  * compiler options makes a new one). Source comes in one of two ways: `source`, the
  * whole text at once, or `stream`, a handle the host pushes chunks into.
  *
+ * Source revisions are the HOST's. A whole source comes with `sourceRevision`, a stream
+ * binds one per run (sourceStream.ts): the number goes into the session unchanged, and
+ * the frames, effects and results that come out carry it. Nothing here counts for the
+ * host: a surface mounted on a message that is at revision 7 is at revision 7.
+ *   - same revision, same text (a second viewer, a reconnect, a remount): a replay; the
+ *     session runs no new program;
+ *   - same revision, another text: refused (SOURCE_CONFLICT), the picture stays;
+ *   - a new revision, also with the same bytes: a new program at that revision;
+ *   - an older revision than the surface holds: refused (SOURCE_STALE).
+ * WITHOUT a revision the surface is a PREVIEW of a source that has not been published:
+ * it is drawn and can be tried, and it sends nothing (the session is made without the
+ * state, action and navigation adapters, so a write stays in the block and a reply or a
+ * link is not delivered). When the source gets its revision the surface makes a NEW
+ * session surface for it: the formal program is bound to that revision from its first
+ * frame, no frame of the preview is relabelled, and what a person changed in the
+ * preview is not carried over. `sourceRevision="local"` is the explicit third way: the
+ * surface numbers revisions itself (1, 2, ...) and sends effects under those numbers,
+ * for a host that has no source authority to disagree with.
+ * A session surface belongs to one of these three (authority / local / preview): going
+ * from one to another makes a new one, so the numbers of one never meet the others'.
+ *
  * Synchronous commit. Every session call returns its frame, and the frame is on screen
  * before the call that caused it returns to the browser:
  *   - `source` (and what a stream already holds at mount) is fed from a layout effect:
@@ -42,7 +63,7 @@ import { REDUCED_MOTION_CSS, renderTree } from "./renderTree";
 import type { Dispatch, NoticeInfo, RenderContext, RendererMap } from "./renderTree";
 import { createTickScheduler } from "./scheduler";
 import type { TickScheduler } from "./scheduler";
-import type { SourceStream } from "./sourceStream";
+import type { SourceBinding, SourceStream } from "./sourceStream";
 
 export type ProposeStateEffect = Extract<Effect, { type: "proposeState" }>;
 export type InitStateEffect = Extract<Effect, { type: "initState" }>;
@@ -107,6 +128,22 @@ export interface SproutHostAdapters {
 
 export type SproutCallKind = "source" | "append" | "finish" | "abandon" | "motion" | "dispatch" | "tick" | "state" | "result" | "deferred";
 
+/** Whose numbers a surface's source revisions are (the header of this file). */
+export type SproutRevisionSpace = "authority" | "local" | "preview";
+
+/**
+ * With every result: the revision of the program the surface holds after it, in the
+ * host's terms. `sourceRevision` is the host's number when the surface is bound to one
+ * ("authority"), and null otherwise: the envelope of a "local" or "preview" frame has a
+ * number too (the surface's own count), which is NOT a revision of the host's and must
+ * not be sent to it as one. Effects carry their own `sourceRevision` (the program that
+ * asked); a "preview" surface emits none.
+ */
+export interface SproutResultInfo {
+  revisionSpace: SproutRevisionSpace;
+  sourceRevision: number | null;
+}
+
 export interface SproutTiming {
   kind: SproutCallKind;
   /** Wall time of the session call (compile, guest, validation), on environment.now(). Not the commit, not the paint. */
@@ -130,9 +167,24 @@ export interface SproutSurfaceProps {
   /** "portable/1" only: the primitives version (default "portable-primitives/1"; this
    *  renderer draws /1 and /2: RENDERER_PRIMITIVES_VERSIONS). Fixed for the surface's life. */
   primitivesVersion?: PrimitivesVersion;
-  /** The whole source, at once. A new string is a new source revision. */
+  /** The whole source, at once. */
   source?: string;
-  /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`. */
+  /**
+   * Which revision `source` is (with `stream`, each run has its own: sourceStream.ts).
+   *  - a number: the host's revision of this source, passed UNCHANGED to the session.
+   *    Keep it with the source: the same number with another text is refused
+   *    (SOURCE_CONFLICT), a new number is a new program even for the same text, the
+   *    same number and text again is a replay;
+   *  - absent: a preview without an authoritative revision. Drawn, can be tried, sends
+   *    nothing (no shared-state proposal, no action, no link), whatever adapters `host`
+   *    has. Give the number when the source is published: the program then runs anew,
+   *    bound to it (what was changed in the preview is not carried over);
+   *  - "local": the surface numbers revisions itself (a new string is the next one) and
+   *    sends effects under those numbers. ONLY for a host without a source authority.
+   */
+  sourceRevision?: number | "local";
+  /** Or: a handle the host pushes chunks into (createSourceStream). Wins over `source`
+   *  (and over `sourceRevision`: a stream's runs carry their own). */
   stream?: SourceStream;
   host?: SproutHostAdapters;
   /** The confirmed shared state, when the host has it at mount. */
@@ -157,8 +209,9 @@ export interface SproutSurfaceProps {
   /** Every diagnostic of every call (also the renderer's own: a refused event, a blocked link, a render error). */
   onDiagnostics?(diagnostics: readonly Diagnostic[], info: { surfaceId: string; kind: SproutCallKind | "renderer" }): void;
   onTiming?(timing: SproutTiming): void;
-  /** Every session result, after its frame was committed. */
-  onResult?(result: FrameResult, kind: SproutCallKind): void;
+  /** Every session result, after its frame was committed. `info` says which source
+   *  revision the surface's program is of, in the host's terms (SproutResultInfo). */
+  onResult?(result: FrameResult, kind: SproutCallKind, info: SproutResultInfo): void;
   /** The block's timers were paused for being over their time budget, or resumed. */
   onPausedChange?(paused: boolean): void;
   onLog?(level: string, message: string): void;
@@ -224,6 +277,8 @@ const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and w
  *  status line). The others (a dropped prop, a suppressed effect) only go to onDiagnostics. */
 const PROBLEM_CODES = new Set(["COMPILE_ERROR", "NO_ROOT_COMPONENT", "RUNTIME_ERROR", "INTERRUPTED", "ENGINE_FAILED", "UNSUPPORTED_PROTOCOL", "INVALID_FRAME", "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED", "SOURCE_GAP", "SOURCE_CONFLICT", "SOURCE_DIGEST_MISMATCH", "SOURCE_ABANDONED", "TIMERS_PAUSED", "INVALID_EVENT", "STATE_UNCERTAIN"]);
 
+const spaceOf = (binding: SourceBinding): SproutRevisionSpace => (typeof binding === "number" ? "authority" : binding === "local" ? "local" : "preview");
+
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300);
 
 /** What React itself refuses (an attribute it throws on, a component that throws) must
@@ -267,7 +322,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
 }
 
 function SurfaceInner(props: SproutSurfaceProps): ReactNode {
-  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, initialState, scheduling = "immediate", renderNotice } = props;
   const environment = props.environment ?? defaultEnvironment();
   const [view, setView] = useState<View>(EMPTY_VIEW);
   const [paused, setPaused] = useState(false);
@@ -281,7 +336,14 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const committed = useRef<SurfaceFrame | null>(null);
   const viewRef = useRef<View>(EMPTY_VIEW);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  /** The surface's own count, for "local" and "preview" (never used for the host's revisions). */
   const revisionRef = useRef(0);
+  // Whose numbers the source's revisions are: the stream's current run says it, or the prop.
+  // A stream's binding changes outside React (start / reset / publish): `rebind` renders again.
+  const [instance, rebind] = useState(0);
+  const space = spaceOf(stream ? stream.sourceRevision : sourceRevision);
+  const spaceRef = useRef(space);
+  spaceRef.current = space;
   /** > 0 while a call runs inside a React lifecycle: its frames are set, not flushed. */
   const inLifecycle = useRef(0);
   // Callbacks and adapters in a ref: the surface outlives any single render.
@@ -318,7 +380,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     const now = latest.current;
     report(result.diagnostics, kind);
     now.onTiming?.({ kind, sessionMs, commitMs: result.changed ? commitMs : 0, changed: result.changed });
-    now.onResult?.(result, kind);
+    const shown = spaceRef.current === "authority" ? (next.frame?.envelope.sourceRevision ?? null) : null;
+    now.onResult?.(result, kind, { revisionSpace: spaceRef.current, sourceRevision: shown });
     for (const effect of result.effects) handleEffect(effect, surface);
     schedulerRef.current?.arm();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- handleEffect is declared below and only reads refs.
@@ -365,9 +428,12 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const limitsKey = JSON.stringify(props.limits ?? null);
   // Which adapters exist is part of what the surface IS (its capabilities): a host that
   // adds or removes one gets a new surface.
-  const hasState = typeof props.host?.proposeState === "function";
-  const hasAction = typeof props.host?.emitAction === "function";
-  const hasNavigation = typeof props.host?.openLink === "function";
+  // A preview (no source revision) has none, whatever the host gave: nothing leaves it.
+  const sends = space !== "preview";
+  const hasState = sends && typeof props.host?.proposeState === "function";
+  const hasAction = sends && typeof props.host?.emitAction === "function";
+  const hasNavigation = sends && typeof props.host?.openLink === "function";
+  const withheld = !sends && (typeof props.host?.proposeState === "function" || typeof props.host?.emitAction === "function" || typeof props.host?.openLink === "function");
   const incremental = props.compiler?.incremental ?? true;
   const cells = props.compiler?.cells ?? false;
   useLayoutEffect(() => {
@@ -412,6 +478,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       viewRef.current = EMPTY_VIEW;
       committed.current = null;
       setView(EMPTY_VIEW);
+      // Said once per surface: the host's adapters are there and this surface does not use them.
+      if (withheld) report([{ code: "EFFECT_SUPPRESSED", phase: "engine", message: "this surface has no source revision: it is a preview. Shared state, actions and links are not sent until the source is given with its revision (sourceRevision, or a stream run bound to one)", origin: "host" }], "renderer");
     } catch (e) {
       // What the host asked for is known not to exist here (a primitives version): that is
       // said as what it is, and nothing is drawn. Only what is not such a refusal is ENGINE_FAILED.
@@ -432,16 +500,18 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       surface?.dispose();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- limitsKey stands for props.limits; initialState is read once, at creation.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report]);
 
   // ---- source -> the surface --------------------------------------------------------------
   // Declared after the effect above and with its dependencies: it runs again for a new surface.
   useLayoutEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return;
+    // The host's number unchanged; the surface's own count only where there is no authority.
+    const numberOf = (binding: SourceBinding): number => (typeof binding === "number" ? binding : ++revisionRef.current);
     if (!stream) {
       if (source === undefined || source.trim() === "") return;
-      const revision = ++revisionRef.current;
+      const revision = numberOf(sourceRevision);
       inLifecycle.current++;
       try {
         call("source", surface, (s) => s.setSource({ revision, source, finished: true }));
@@ -450,11 +520,22 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
       return;
     }
-    let revision = ++revisionRef.current;
+    // The run this effect reads, by its binding AT THIS MOMENT. A run of another space
+    // than the surface was made for (it began between the render and this effect) is not
+    // fed to it: the surface is made again for it, and that effect reads the handle.
+    let binding: SourceBinding = stream.sourceRevision;
+    if (spaceOf(binding) !== space) {
+      rebind((n) => n + 1);
+      return;
+    }
+    let revision = numberOf(binding);
     // The session knows this revision (something of it was given to it).
     let begun = false;
     // The revision on screen ended as cancelled / error.
     let ended = false;
+    // A run began that this session surface cannot take (see "reset" below): nothing more
+    // is fed from here; the surface that replaces this one reads the handle from its start.
+    let handedOver = false;
     /** The revision's stream ended without a completion: terminal, read-only, never "generating". */
     const abandon = (state: "cancelled" | "error", message: string | undefined) => {
       // A revision of which nothing arrived yet is made known first, so that it can end.
@@ -480,8 +561,24 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
     }
     return stream.subscribe((event) => {
+      if (handedOver) return;
       if (event.type === "reset") {
-        revision = ++revisionRef.current;
+        // The new run's binding is the event's: fixed when the run started, not read later.
+        const next: SourceBinding = event.sourceRevision;
+        // Another space (a preview that got its revision, an authority's run after a local
+        // one): its numbers are not this session surface's. And the SAME host revision
+        // again after it ended here as cancelled / failed (a reconnect of that revision):
+        // the session keeps an abandoned revision terminal. Both: a new session surface.
+        if (spaceOf(next) !== space || (typeof next === "number" && next === binding && ended)) {
+          handedOver = true;
+          // Outside React (a transport callback): at once, like a frame, so that the new
+          // surface is there for the run's first text.
+          if (inLifecycle.current > 0) rebind((n) => n + 1);
+          else flushSync(() => rebind((n) => n + 1));
+          return;
+        }
+        binding = next;
+        revision = numberOf(next);
         begun = false;
         if (ended) {
           // A new run after a stopped or failed one: the block must stop saying
@@ -505,7 +602,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       }
     });
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effect above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, source, stream, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, source, sourceRevision, stream, call]);
 
   // ---- confirmed state from elsewhere -----------------------------------------------------
   const subscribeState = props.host?.subscribeState;
@@ -520,7 +617,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
 
   // ---- motion: the host's policy, or the platform's preference -------------------------------
   const [systemReduced, setSystemReduced] = useState(() => environment.prefersReducedMotion?.() ?? false);
@@ -548,7 +645,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- The first list is the surface's identity (see the effects above).
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report, hasState, hasAction, hasNavigation, reducedMotion, call]);
 
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
@@ -572,7 +669,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       stopListening?.();
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, primitivesVersion, idPrefix, limitsKey, incremental, cells, scheduling, environment, space, instance, apply, report]);
 
   // ---- DOM event -> guest handler -> (maybe) a new frame, inside the event's task ------------
   const dispatch = useCallback<Dispatch>((node, name, payload) => {
@@ -679,6 +776,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         "data-sprout-surface": surfaceId,
         "data-sprout-status": view.status,
         "data-sprout-profile": profile,
+        // Whose numbers the frame's source revision is (a preview's and a local one's are the surface's own).
+        "data-sprout-revision-space": space,
         "data-sprout-primitives": profile === "portable/1" ? (primitivesVersion ?? PRIMITIVES_VERSION) : undefined,
         "data-sprout-inert": view.inert ? (view.inertReason ?? "") : undefined,
         // An old preview: the newest text drew nothing (ruling 7). Not the current frame.

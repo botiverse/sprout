@@ -38,7 +38,7 @@ describe("links never navigate: the host is asked", () => {
     const opened: [string, string][] = [];
     const host: SproutHostAdapters = { openLink: (url, info) => void opened.push([info.from, url]) };
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={LINKS} host={host} onDiagnostics={seen.onDiagnostics} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={LINKS} host={host} onDiagnostics={seen.onDiagnostics} />);
     const q = (selector: string) => m.container.querySelector(selector)!;
     // A click on a child of the anchor counts.
     const plain = click(q("#plain b") ?? q("a"));
@@ -224,7 +224,7 @@ describe("remote resources are denied unless the host's resolver returns a URL",
     const answers: Record<string, string> = { "https://a.example/1.png": "javascript:alert(1)", "https://a.example/2.png": "http://localhost:5173/2.png", "https://assets.example/v1/img/3.png": "https://assets.example/v1/img/3.png" };
     const asked: string[] = [];
     const host: SproutHostAdapters = { resolveResource: (url) => (asked.push(url), answers[url] ?? null) };
-    const plain = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={host} />);
+    const plain = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={host} />);
     // No policy: the script URL and the http URL are refused, a relative path is never asked about.
     expect(plain.container.querySelectorAll("img").length).toBe(0);
     expect(asked).toEqual(["https://a.example/1.png", "https://a.example/2.png"]);
@@ -233,7 +233,7 @@ describe("remote resources are denied unless the host's resolver returns a URL",
 
     asked.length = 0;
     const policy: SproutHostAdapters = { ...host, resourcePolicy: { httpOrigins: ["http://localhost:5173"], resourceBase: "https://assets.example/v1/" }, publicClasses: { btn: "host-button" } };
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={policy} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={source} host={policy} />);
     expect([...m.container.querySelectorAll("img")].map((img) => img.getAttribute("src"))).toEqual(["http://localhost:5173/2.png", "https://assets.example/v1/img/3.png"]);
     // "../4.png" would leave the base's directory: not asked about, not loaded.
     expect(asked).toEqual(["https://a.example/1.png", "https://a.example/2.png", "https://assets.example/v1/img/3.png"]);
@@ -255,7 +255,7 @@ describe("remote resources are denied unless the host's resolver returns a URL",
       },
     };
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="pics" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} host={host} onDiagnostics={seen.onDiagnostics} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="pics" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} host={host} onDiagnostics={seen.onDiagnostics} />);
     const root = tree(m.container);
     const own = root.querySelector<HTMLImageElement>("[id$=own]")!;
     expect(own.tagName).toBe("IMG");
@@ -332,7 +332,7 @@ describe("shared state and actions through the host adapters", () => {
   it("an explicit ephemeral adapter: the state lives in this window, every proposal is answered, and the block is labelled as not saved", () => {
     const seen = recorder();
     const store = createEphemeralState();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={store} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={store} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
     for (let i = 0; i < 40; i++) m.container.querySelector("button")!.click();
     expect(m.container.querySelector("button")!.textContent).toBe("n 40");
     expect(seen.codes()).not.toContain("STATE_QUEUE_FULL");
@@ -349,10 +349,10 @@ describe("shared state and actions through the host adapters", () => {
     expect(seen.codes()).toEqual(["UNSUPPORTED_CAPABILITY"]);
     m.unmount();
 
-    const worded = mount(<SproutSurface engine={prepared} surfaceId="t" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState()} renderEphemeralNote={() => null} />);
+    const worded = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="t" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState()} renderEphemeralNote={() => null} />);
     expect(frame(worded.container).querySelector("[data-sprout-ephemeral-note]")!.textContent).toContain("Only in this window");
     worded.unmount();
-    const own = mount(<SproutSurface engine={prepared} surfaceId="u" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState({ revision: 3, state: { n: 7 } })} initialState={{ revision: 3, state: { n: 7 } }} renderEphemeralNote={() => "仅此窗口，未保存"} />);
+    const own = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="u" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState({ revision: 3, state: { n: 7 } })} initialState={{ revision: 3, state: { n: 7 } }} renderEphemeralNote={() => "仅此窗口，未保存"} />);
     expect(frame(own.container).querySelector("[data-sprout-ephemeral-note]")!.textContent).toBe("仅此窗口，未保存");
     expect(own.container.querySelector("button")!.textContent).toBe("n 7");
     own.unmount();
@@ -369,7 +369,7 @@ describe("shared state and actions through the host adapters", () => {
       },
     };
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={seen.onDiagnostics} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={seen.onDiagnostics} />);
     const first = m.container.querySelector("button")!;
     first.click();
     first.click();
@@ -431,8 +431,8 @@ describe("shared state and actions through the host adapters", () => {
     };
     const a = recorder();
     const b = recorder();
-    const one = mount(<SproutSurface engine={prepared} surfaceId="shared" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={a.onDiagnostics} />);
-    const two = mount(<SproutSurface engine={prepared} surfaceId="shared" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={b.onDiagnostics} />);
+    const one = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="shared" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={a.onDiagnostics} />);
+    const two = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="shared" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} onDiagnostics={b.onDiagnostics} />);
     const label = (m: typeof one) => m.container.querySelector("button")!.textContent;
     one.container.querySelector("button")!.click();
     expect([label(one), label(two)]).toEqual(["n 1", "n 1"]);
@@ -462,7 +462,7 @@ describe("shared state and actions through the host adapters", () => {
         answer = reply;
       },
     };
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} />);
+    const m = mount(<SproutSurface sourceRevision="local" engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={host} />);
     [...m.container.querySelectorAll("button")].find((b) => b.textContent === "say")!.click();
     expect(actions).toMatchObject([{ type: "emitAction", surfaceId: "s", action: "reply", payload: { text: "hello" } }]);
     m.unmount();

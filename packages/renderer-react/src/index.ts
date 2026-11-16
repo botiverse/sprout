@@ -3,13 +3,13 @@
  * No design system: catalog components come in as a map (see @genui/catalog-raft-ui).
  */
 export { SproutSurface } from "./SproutSurface";
-export type { EmitActionEffect, InitStateEffect, ProblemState, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
+export type { EmitActionEffect, InitStateEffect, ProblemState, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutResultInfo, SproutRevisionSpace, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
 export { createEphemeralState } from "./ephemeralState";
 export type { EphemeralState } from "./ephemeralState";
 export { FRAME_WALL, SproutFrame } from "./SproutFrame";
 export type { SproutFrameProps } from "./SproutFrame";
 export { createSourceStream } from "./sourceStream";
-export type { SourceRun, SourceStream, SourceStreamEvent, SourceStreamState } from "./sourceStream";
+export type { SourceBinding, SourceRun, SourceStream, SourceStreamEvent, SourceStreamState } from "./sourceStream";
 export { browserEnvironment, defaultEnvironment } from "./environment";
 export type { SproutEnvironment } from "./environment";
 export { createTickScheduler } from "./scheduler";

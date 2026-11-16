@@ -37,6 +37,8 @@ function surface(source: string, more: { profile?: "portable/1" | "web-open/1"; 
       components={RAFT_UI_RENDERERS}
       profile={more.profile}
       source={source}
+      // A test page has no source authority: the surface numbers the revisions itself.
+      sourceRevision="local"
       host={{ openLink: (url) => more.onOpenLink?.(url) }}
       onDiagnostics={(list) => void diagnostics.push(...list)}
     />,

@@ -43,6 +43,21 @@ to their sources. The QuickJS WebAssembly file is a Vite asset
 `src/styles.css` loads Tailwind v4 and raft-ui's stylesheet the way
 `packages/catalog-raft-ui/README.md` says a host must.
 
+### Behind a tunnel or proxy that holds streamed responses back
+
+The page reads two things as streamed response bodies: the scope's events and a generate
+turn's text. Through a Cloudflare quick tunnel those bodies arrived only when the response
+ended, so the page stayed on "Connecting...". The page therefore has a second transport,
+long polls (each a response that ends):
+
+- it switches by itself when a streaming connect has not said `hello` within 4 s, and
+  stays on polls until the page is reloaded; the status line then ends with "· polling";
+- `#token=<token>&transport=poll` asks for polls from the start (no 4 s wait).
+
+Same events, same order and completion rules, same token and caps; "Stop" stops the
+server's turn through `POST /api/generate/<streamId>/cancel`. Text arrives in steps (one
+poll's worth at a time) rather than chunk by chunk. Endpoints: NOTES.md, "Notes for step 6c".
+
 ## What is on the page
 
 1. **Source** (left): a textarea, the samples (the fixture corpus and a few written for the
@@ -129,5 +144,5 @@ that having been seen in a browser, so the best grade below is "partly".
 | `src/samples.ts` | The samples and the hostile samples |
 | `src/modelStream.ts` | `ModelStream`, `ServerModelStream` (demo-server), `ReplayModelStream` (offline) |
 | `src/hostAdapter.ts` | One pane's adapter: `@sprout-ui/state-action`'s coordinator between the surface and demo-server, with the host-side guards NOTES.md lists |
-| `src/serverClient.ts` | The access token, JSON requests, the scope's event stream |
+| `src/serverClient.ts` | The access token, JSON requests, the scope's events and a generate turn's events over the transport in use ("stream" or "poll") |
 | `src/timing.ts` | p50 / p95 of what the renderer reports (`SproutTiming`) |

@@ -1,3 +1,100 @@
+# Notes for step 6c (a long-poll transport beside the streamed one)
+
+**Where steps 6 and 6b below say something else about how the page gets events, this section holds.**
+
+## Why
+
+Through a Cloudflare quick tunnel the two streamed responses the page reads with `fetch`
+(`GET /api/events`, `POST /api/generate`) were held back until the response ENDED: the
+page stayed on "Connecting..." for ever, and a generate would have arrived in one piece.
+`no-transform`, a padding comment and another content type (`94d5198`) did not change it.
+The streamed transport is unchanged and still the default; a second one was added in which
+every response ends. NOT verified through a real tunnel in this step (no tunnel or browser
+was started): what was run is the adapter against an in-test reverse proxy that answers
+only when the upstream response has ended.
+
+## Server (`demo-server/src/pollLog.ts`, `app.ts`, `server.ts`, `wire.ts`)
+
+All need `x-sprout-token` and a loopback (or `SPROUT_PUBLIC_HOST`) Host / Origin, as before.
+
+| Request | Answer |
+|---|---|
+| `GET /api/events?scopeId&viewerId&poll=1` | at once: `{ events: [{ type: "hello", ..., seq }, { type: "snapshot", ..., origin: null, seq }...], next }`. What a streaming connect sends first; every event carries the log's present number, which is `next` |
+| `GET /api/events?scopeId&viewerId&poll=1&after=<seq>` | the scope's events after `seq`: at once when there are some, else at the next event, else after the hold time (20 s) with `events: []`. `{ events: [{ ...ServerEvent, seq }], next }` |
+| the same, `seq` older than the ring or not a number of this log | `{ resync: true, events: [], next }`: ask again WITHOUT `after` (hello and current snapshots, as a fresh connect) |
+| `POST /api/generate` `{ viewerId, prompt, surface?, poll: true }` | at once `{ streamId }` (`gen_<n>`, the turn's id). 413 / 429 / 401 as the streamed request; 503 if the turn could not be recorded |
+| `GET /api/generate/<streamId>?after=<n>` | `{ events: GenerateEvent[], next, ended }`: the stream's events `n+1..next` in order (`start` is event 1; `after` defaults to 0), held like the events poll. `ended: true`: the terminal event is at or before `next`; a request at the end is answered at once and empty. 404: no polled stream with this id (never one, or dropped); 400: `after` beyond the stream |
+| `POST /api/generate/<streamId>/cancel` (no body) | `{ cancelled: true }` and the turn is aborted (provider signal; the claude-cli child is killed), `{ cancelled: false }` if it had ended, 404 if unknown. Works for a streamed turn's id too |
+
+- **The key of the events log is the scope**, not scope + viewer: `viewerId` is a claim
+  that filters nothing, every subscriber of a scope gets the same events today, and the
+  only per-connection part (hello + current snapshots, `origin: null`) is made per
+  request by the same function the streaming `subscribe` uses (`DemoApp.greeting`).
+- **Ring**: 500 events and 5 minutes per scope (`AppOptions.pollRing`). `floor` is the
+  last number the log can no longer answer for. `after < floor` or `after > head` is
+  `resync`, never "here is what I still have". A log exists only from a scope's first
+  poll; one nobody polled for the ring's age is dropped when another is made, and a log
+  made anew starts above every number given out.
+- **Numbers**: one counter for all scope logs, starting at the process's start time in
+  microseconds (`Date.now() * 1000`), so a cursor from before a restart is below every
+  floor of the new process and gets `resync`. Numbers of one scope grow but are not
+  consecutive; the reader only ever echoes `next`. (After a restart the access token is
+  new anyway, so today such a reader gets 401 first.)
+- **Generate**: the polled stream is the same events from the same `DemoApp.generate`
+  call (`startTurn` in `server.ts` is the one entry for both transports), so the caps,
+  the one-turn lock, the deadline and "only `done` completes" are the same code. The log
+  of a turn is not a ring (a turn is bounded by its deadline). Events there are NOT
+  wrapped with a `seq` field: a `text` event has its own `seq` (segment number), so the
+  position is implied (`after + 1 + index`).
+- **Terminal event**: exactly one per stream, at a fixed position; asking again returns
+  the same event at the same place. New event type `{ type: "cancelled", reason: "stop" |
+  "abandoned" }` (both transports) when the turn was stopped by the cancel endpoint or by
+  the server because nobody polled; the stored turn keeps status `failed` with the
+  engine's sentence. A deadline or a provider failure is still `error`.
+- **Abandoned**: a polled stream with no poll in flight for 60 s (`pollAbandonMs`) is
+  aborted. An ended stream stays readable for 60 s after its last poll (`pollKeepMs`),
+  then is 404. `pollHoldMs` is the 20 s. None of the three has an environment variable.
+- Not durable: logs and polled streams are memory only, like the subscriber list.
+
+## Page (`demo/src/serverClient.ts`, `modelStream.ts`, `App.tsx`)
+
+- `ServerConnection.transport`: `"stream"` by default; `"poll"` with `&transport=poll` in
+  the URL fragment, or by itself when a streaming connect (the fetch and its `hello`
+  together) took more than 4 s (`helloTimeoutMs`). The switch is for the life of the
+  page; the status line gets "· polling" (`data-testid="transport-note"`).
+- Events over polls go through the same handler as streamed ones (`take`). The cursor
+  survives a failed poll (the next one resumes after it); `resync` clears it. A poll with
+  no answer in 45 s is given up and asked again.
+- `ServerConnection.generate()` picks the transport. Polled: the events are handed to the
+  same `onEvent` of `ServerModelStream`, so placement by `seq` / offset, "again = no-op",
+  SOURCE_CONFLICT / SOURCE_GAP and "no `done`, no finish" are the one implementation. A
+  poll that fails without an answer is repeated from the same `after` (4 times, then the
+  run fails); 404 fails it at once. Abort (Stop) posts the cancel; the start request is
+  not aborted in flight, so a turn that began always gets its cancel.
+- A page that was closed cannot cancel: that is what the 60 s is for.
+- Through polls the text arrives a poll's worth at a time (one round trip per batch).
+
+## Tests (2026-11-16, one worker, through tools/heavy.sh)
+
+demo-server 64: the 48 of step 6b unchanged, `poll` 10 (fan-out to two viewers and a held
+poll; `after` resume and the empty answer; ring overflow, a foreign cursor and an unpolled
+scope -> resync; age; polled = streamed events; failure and deadline; cancel of a polled
+and of a streamed turn; abandoned / kept alive by polling; keep time; caps and token),
+`pollAdapter` 6 (the page's connection, pane adapter and stream adapter through an
+in-test buffering reverse proxy: forced poll; fallback after no hello, then the whole
+loop; no fallback on a streaming server; repeated and lost poll answers; Stop; abandoned).
+Typecheck of `demo-server` and `demo`: pass. No browser, no tunnel, no real model.
+
+## NOT DONE in 6c
+
+- The real tunnel was not tried (the running demo server was left alone; it serves the
+  old build until restarted).
+- The browser job (`job-sprout-loop.mjs`) has no poll run.
+- Stream mode's Stop still works by closing the response; it does not call the cancel endpoint.
+- No fallback in the other direction (poll back to stream) and no memory of the choice
+  across reloads (each load waits its 4 s unless the fragment says `transport=poll`).
+- If the events stream works but a streamed generate were held back, nothing detects it.
+
 # Notes for step 6b (the page opened in a real browser; static serving; K5 batch; record quota; guest ABI)
 
 **Where step 6 below says something else, this section holds.**

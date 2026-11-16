@@ -52,10 +52,21 @@ export type Outcome = OutcomeResult & {
   /** The gesture (one dispatch of the surface) the request came from: its number in the
    *  order the gestures were made. Equal means the same gesture, greater means a later one. */
   gesture: number;
+  /** The request itself ("w:<operationId>" / "a:<requestId>"), when the adapters' watcher made the outcome. */
+  request?: string;
 };
 
-type WriteWhy = "unsupported" | "conflict" | "limit" | "refused";
-type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused";
+/**
+ * "replaced": the server refused it because the interface has a NEWER source than the one
+ * the request was made in (STALE_EVENT) and the page saw that version arrive while the
+ * request was out. "cannot-save" / "cannot-send": the server takes nothing for this
+ * interface as the page asked (UNSUPPORTED_CAPABILITY: it has no published source; or a
+ * STALE_EVENT that no new version explains, code STALE_EVENT_NOT_REPLACED: see ChatBlock).
+ * "preview": the interface is still being written; the page did not send the request.
+ */
+type WriteWhy = "unsupported" | "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview";
+type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview";
+const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
 export interface BlockNotice {
   gesture: number;
   /** Why the change was not saved; null: no write of this gesture was refused. */
@@ -87,11 +98,19 @@ const NOTHING_WORKED = { write: false, action: false };
 export const NO_NOTICE: NoticeState = { latest: 0, notice: null, worked: NOTHING_WORKED, earlier: null };
 
 const writeWhy = (outcome: Outcome): WriteWhy =>
-  outcome.result === "unsupported" ? "unsupported" : outcome.result === "conflict" ? "conflict" : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
+  outcome.result === "unsupported" ? "unsupported"
+    : outcome.result === "conflict" ? "conflict"
+      : outcome.code === "LIMIT_EXCEEDED" ? "limit"
+        : outcome.code === "STALE_EVENT" ? "replaced"
+          : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-save"
+            : outcome.code === "PREVIEW_NOT_FINISHED" ? "preview" : "refused";
 const actionWhy = (outcome: Outcome): ActionWhy =>
   outcome.result === "conflict" ? "conflict"
-    : outcome.result === "not-sent" ? (outcome.code === "WRITE_NOT_SAVED" ? "write-not-saved" : "gesture")
-      : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
+    : outcome.code === "PREVIEW_NOT_FINISHED" ? "preview"
+      : outcome.code === "STALE_EVENT" ? "replaced"
+        : outcome.code !== undefined && CANNOT.has(outcome.code) ? "cannot-send"
+          : outcome.result === "not-sent" ? (outcome.code === "WRITE_NOT_SAVED" ? "write-not-saved" : "gesture")
+            : outcome.code === "LIMIT_EXCEEDED" ? "limit" : "refused";
 
 export function reduceNotice(state: NoticeState, outcome: Outcome): NoticeState {
   const worked = outcome.result === "saved" || outcome.result === "sent";
@@ -133,6 +152,15 @@ const WRITE: Record<WriteWhy, string> = {
   conflict: "someone else changed this first, and the interface now shows what they saved",
   limit: "the server is at a limit and takes no more changes for now",
   refused: "the server refused it",
+  // These two are whole sentences of their own (WRITE_WHOLE below); here for the "earlier" line.
+  replaced: "this interface was replaced by a newer version first",
+  "cannot-save": "this interface could not save changes then",
+  preview: "this interface is still being written, and nothing is saved or sent until it is finished",
+};
+/** Said whole, not as "... was not saved: <why>". */
+const WRITE_WHOLE: Partial<Record<WriteWhy, string>> = {
+  replaced: "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version.",
+  "cannot-save": "This interface cannot save changes right now. What you entered was put back to what is saved.",
 };
 const ACTION: Record<ActionWhy, string> = {
   gesture: "the page could not tie the request to your click. Try it once more",
@@ -140,11 +168,17 @@ const ACTION: Record<ActionWhy, string> = {
   conflict: "what it was based on changed first. Look at the interface as it is now and try again",
   limit: "the server is at a limit. Try again later",
   refused: "the server refused it",
+  replaced: "this interface was replaced by a newer version while you were using it. Try again in the new version",
+  "cannot-send": "this interface cannot send requests right now",
+  preview: "this interface is still being written, and nothing is saved or sent until it is finished",
 };
 
 /** One or two sentences: what became of what the person did, and whether the agent was told. */
 export function noticeText(notice: BlockNotice): string {
   if (notice.write !== null) {
+    const agent = notice.told ? "The agent was still told about the click." : "Nothing was sent to the agent.";
+    const whole = WRITE_WHOLE[notice.write];
+    if (whole) return `${whole} ${agent}`;
     const what = notice.action !== null || notice.told ? "That click" : "That change";
     const put = notice.write === "conflict" ? "" : " What you entered was put back to what is saved.";
     return `${what} was not saved: ${WRITE[notice.write]}.${put} ${notice.told ? "The agent was still told about the click." : "Nothing was sent to the agent."}`;
@@ -200,10 +234,16 @@ export class GestureBook {
 }
 
 /** How a write ended, from its receipt. null: not an end (no answer yet, or a snapshot). */
-export function outcomeOfWrite(receipt: StateReceipt): OutcomeResult | null {
+/**
+ * `keys`: how many keys the write's effect had. UNSUPPORTED_CAPABILITY is two different
+ * refusals under one code: of an effect with several keys it is THIS PAGE's (it saves one
+ * key per write and refuses such an effect whole: "unsupported"); of a one-key write it is
+ * the server's (the surface has no published source: it "cannot save").
+ */
+export function outcomeOfWrite(receipt: StateReceipt, keys = 1): OutcomeResult | null {
   if (receipt.type === "accepted") return { kind: "write", result: "saved" };
   if (receipt.type === "conflict") return { kind: "write", result: "conflict" };
-  if (receipt.type === "denied") return { kind: "write", result: receipt.code === "UNSUPPORTED_CAPABILITY" ? "unsupported" : "denied", code: receipt.code };
+  if (receipt.type === "denied") return { kind: "write", result: receipt.code === "UNSUPPORTED_CAPABILITY" && keys !== 1 ? "unsupported" : "denied", code: receipt.code };
   return null;
 }
 
@@ -242,10 +282,10 @@ export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook,
       // From here until its receipt the write is unanswered (`waiting`: for a server that takes no changes, durability.ts).
       waiting?.started(`w:${effect.operationId}`);
       propose(effect, (receipt) => {
-        if (outcomeOfWrite(receipt)) waiting?.answered(`w:${effect.operationId}`);
+        const outcome = outcomeOfWrite(receipt, effect.operations?.length ?? 1);
+        if (outcome) waiting?.answered(`w:${effect.operationId}`);
         reply(receipt);
-        const outcome = outcomeOfWrite(receipt);
-        if (outcome) tell({ ...outcome, gesture });
+        if (outcome) tell({ ...outcome, gesture, request: `w:${effect.operationId}` });
       });
     };
   }
@@ -258,8 +298,36 @@ export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook,
         waiting?.answered(`a:${effect.requestId}`);
         reply(receipt);
         const outcome = outcomeOfAction(receipt);
-        if (outcome) tell({ ...outcome, gesture });
+        if (outcome) tell({ ...outcome, gesture, request: `a:${effect.requestId}` });
       });
+    };
+  }
+  return out;
+}
+
+/**
+ * The same adapters, behind the rule of a preview: while the host has published no source
+ * for the interface (`published()` false: a chat answer that is still being written),
+ * nothing a person does in it is SENT. A write is answered here as denied and an action
+ * as not sent, both with PREVIEW_NOT_FINISHED, and no request leaves the page (the server
+ * would refuse it anyway: it has no source to hold the request against). The
+ * create-if-absent initialisation is not a person's doing and is passed on: the session
+ * only makes it for a source that has finished.
+ */
+export function guardUnpublished<T extends Watched>(adapters: T, published: () => boolean): T {
+  const out: T = { ...adapters };
+  const propose = adapters.proposeState;
+  if (propose) {
+    out.proposeState = (effect, reply) => {
+      if (effect.type === "proposeState" && !published()) return reply({ type: "denied", operationId: effect.operationId, code: "PREVIEW_NOT_FINISHED" });
+      propose(effect, reply);
+    };
+  }
+  const emit = adapters.emitAction;
+  if (emit) {
+    out.emitAction = (effect, reply) => {
+      if (!published()) return reply({ requestId: effect.requestId, status: "not sent: PREVIEW_NOT_FINISHED" });
+      emit(effect, reply);
     };
   }
   return out;

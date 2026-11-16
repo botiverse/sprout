@@ -18,8 +18,8 @@ import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
-import type { NoticeState } from "./blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, guardUnpublished, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
+import type { NoticeState, Outcome } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
 import { canChange } from "./target";
@@ -180,8 +180,14 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const heldOnce = useRef(false);
   if (hold) heldOnce.current = true;
   const [, setWaited] = useState(0);
+  // The message as it is now, for what is decided when a request is made or answered.
+  const messageRef = useRef(message);
+  messageRef.current = message;
+  /** The source revision the message had when each unanswered request was made. */
+  const madeAt = useRef(new Map<string, number>());
   const [waiting] = useState(() => ({
     started(request: string) {
+      if (!madeAt.current.has(request)) madeAt.current.set(request, messageRef.current.sourceRevision);
       // A request that comes again under its id (a retry) is the request it was.
       if (!unanswered.current.has(request)) unanswered.current.set(request, holdRef.current ? "during" : "before");
       if (holdRef.current) setWaited((n) => n + 1);
@@ -190,7 +196,21 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (unanswered.current.delete(request) && heldOnce.current) setWaited((n) => n + 1);
     },
   }));
-  const fullHost = useMemo(() => (pane ? { ...host, ...watchAdapters(pane.adapters, book, (outcome) => noticed(reduceNotice(noticeState.current, outcome)), waiting) } : host), [host, pane, book, noticed, waiting]);
+  const fullHost = useMemo(() => {
+    if (!pane) return host;
+    const told = (outcome: Outcome) => {
+      const made = outcome.request === undefined ? undefined : madeAt.current.get(outcome.request);
+      if (outcome.request !== undefined) madeAt.current.delete(outcome.request);
+      // STALE_EVENT says "your source revision is not the present one". That is "replaced
+      // while you were using it" only when a new version reached this page since the request
+      // was made; when none did, the page does not know why, and says only that it cannot save.
+      const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
+      noticed(reduceNotice(noticeState.current, outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome));
+    };
+    // Nearest the pane: nothing of a person's goes out for an interface without a published source (a preview).
+    const guarded = guardUnpublished(pane.adapters, () => messageRef.current.source !== undefined && messageRef.current.sourceRevision > 0);
+    return { ...host, ...watchAdapters(guarded, book, told, waiting) };
+  }, [host, pane, book, noticed, waiting]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
   // refs and drawn on a timer, so the readout adds no renders to the path it measures.

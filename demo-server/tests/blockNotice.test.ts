@@ -6,7 +6,7 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, guardUnpublished, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -408,7 +408,10 @@ describe("outcomes from what any state bridge gives: a result's effects and the 
     const state = {};
     expect(outcomeOfWrite({ type: "accepted", operationId: "o", revision: 1, state })).toEqual({ kind: "write", result: "saved" });
     expect(outcomeOfWrite({ type: "conflict", operationId: "o", revision: 1, state })).toEqual({ kind: "write", result: "conflict" });
-    expect(outcomeOfWrite({ type: "denied", operationId: "o", code: "UNSUPPORTED_CAPABILITY" })).toEqual({ kind: "write", result: "unsupported", code: "UNSUPPORTED_CAPABILITY" });
+    // One code, two refusals: of a write with several keys it is this page's ("unsupported"), of a one-key write the server's.
+    expect(outcomeOfWrite({ type: "denied", operationId: "o", code: "UNSUPPORTED_CAPABILITY" }, 2)).toEqual({ kind: "write", result: "unsupported", code: "UNSUPPORTED_CAPABILITY" });
+    expect(outcomeOfWrite({ type: "denied", operationId: "o", code: "UNSUPPORTED_CAPABILITY" })).toEqual({ kind: "write", result: "denied", code: "UNSUPPORTED_CAPABILITY" });
+    expect(outcomeOfWrite({ type: "denied", operationId: "o", code: "STALE_EVENT" }, 1)).toEqual({ kind: "write", result: "denied", code: "STALE_EVENT" });
     expect(outcomeOfWrite({ type: "denied", operationId: "o", code: "LIMIT_EXCEEDED" })).toEqual({ kind: "write", result: "denied", code: "LIMIT_EXCEEDED" });
     expect(outcomeOfWrite({ type: "uncertain", operationId: "o" })).toBeNull();
     expect(outcomeOfWrite({ type: "snapshot", revision: 1, state })).toBeNull();
@@ -446,6 +449,55 @@ describe("outcomes from what any state bridge gives: a result's effects and the 
     watched.emitAction({ requestId: "req-1" }, (receipt) => void order.push(`reply ${receipt.status}`));
     watched.openLink();
     expect(order).toEqual(["init reply", "reply denied", "told write", "reply denied: LIMIT_EXCEEDED", "told action", "link"]);
-    expect(told).toEqual([{ gesture: 1, kind: "write", result: "denied", code: "STATE_DENIED" }, { gesture: 1, kind: "action", result: "denied", code: "LIMIT_EXCEEDED" }]);
+    expect(told).toEqual([{ gesture: 1, request: "w:op-1", kind: "write", result: "denied", code: "STATE_DENIED" }, { gesture: 1, request: "a:req-1", kind: "action", result: "denied", code: "LIMIT_EXCEEDED" }]);
+  });
+});
+
+describe("the server's source authority, said on the block", () => {
+  const one = (outcome: Omit<Outcome, "gesture">) => noticeText(reduceNotice(NO_NOTICE, { ...outcome, gesture: 1 } as Outcome).notice!);
+  const REPLACED = "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version.";
+  const CANNOT = "This interface cannot save changes right now.";
+
+  it("STALE_EVENT is 'replaced by a newer version'; UNSUPPORTED_CAPABILITY of a one-key write, and a stale write that no new version explains, are 'cannot save right now'", () => {
+    expect(one({ kind: "write", result: "denied", code: "STALE_EVENT" })).toBe(`${REPLACED} Nothing was sent to the agent.`);
+    expect(one({ kind: "write", result: "denied", code: "UNSUPPORTED_CAPABILITY" })).toBe(`${CANNOT} What you entered was put back to what is saved. Nothing was sent to the agent.`);
+    expect(one({ kind: "write", result: "denied", code: "STALE_EVENT_NOT_REPLACED" })).toBe(`${CANNOT} What you entered was put back to what is saved. Nothing was sent to the agent.`);
+    // The page's own refusal of a write with several keys keeps its own words.
+    expect(one({ kind: "write", result: "unsupported", code: "UNSUPPORTED_CAPABILITY" })).toContain("this interface tried something this page does not support");
+    for (const code of ["STALE_EVENT", "UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]) expect(one({ kind: "write", result: "denied", code })).not.toMatch(CODE);
+  });
+
+  it("the same two for an action, and with the write of the same click", () => {
+    expect(one({ kind: "action", result: "denied", code: "STALE_EVENT" })).toBe("Nothing was sent to the agent: this interface was replaced by a newer version while you were using it. Try again in the new version. What is saved in this interface was not changed.");
+    expect(one({ kind: "action", result: "denied", code: "UNSUPPORTED_CAPABILITY" })).toBe("Nothing was sent to the agent: this interface cannot send requests right now. What is saved in this interface was not changed.");
+    const both = [{ gesture: 1, kind: "write", result: "denied", code: "STALE_EVENT" }, { gesture: 1, kind: "action", result: "not-sent", code: "WRITE_NOT_SAVED" }] as Outcome[];
+    expect(noticeText(both.reduce(reduceNotice, NO_NOTICE).notice!)).toBe(`${REPLACED} Nothing was sent to the agent.`);
+    // Said late, beside a newer click's result: as an earlier one's.
+    const late = [{ gesture: 2, kind: "write", result: "saved" }, { gesture: 1, kind: "write", result: "denied", code: "STALE_EVENT" }] as Outcome[];
+    expect(earlierText(late.reduce(reduceNotice, NO_NOTICE).earlier!)).toBe("An earlier change was not saved: this interface was replaced by a newer version first.");
+  });
+
+  it("a preview sends nothing: a person's write and action are answered here (PREVIEW_NOT_FINISHED), the initialisation passes, and a published interface is not touched", () => {
+    const sent: string[] = [];
+    const inner = {
+      proposeState: (effect: { type: string; operationId: string }, reply: (receipt: StateReceipt) => void) => (sent.push(`${effect.type} ${effect.operationId}`), reply({ type: "accepted", operationId: effect.operationId, revision: 1, state: {} })),
+      emitAction: (effect: { requestId: string }, reply: (receipt: ResultReceipt) => void) => (sent.push(`action ${effect.requestId}`), reply({ requestId: effect.requestId, status: "queued for the agent", committedStateRevision: 1 })),
+    };
+    let published = false;
+    const guarded = guardUnpublished(inner as never, () => published) as unknown as typeof inner;
+    const answers: unknown[] = [];
+    guarded.proposeState({ type: "proposeState", operationId: "op-1" }, (receipt) => answers.push(receipt));
+    guarded.emitAction({ requestId: "req-1" }, (receipt) => answers.push(receipt));
+    guarded.proposeState({ type: "initState", operationId: "init-1" }, (receipt) => answers.push(receipt.type));
+    expect(sent).toEqual(["initState init-1"]);
+    expect(answers).toEqual([{ type: "denied", operationId: "op-1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "req-1", status: "not sent: PREVIEW_NOT_FINISHED" }, "accepted"]);
+    // What the block then says of them: still being written, nothing saved or sent.
+    const told = [{ gesture: 1, ...outcomeOfWrite(answers[0] as StateReceipt)! }, { gesture: 1, ...outcomeOfAction(answers[1] as ResultReceipt)! }] as Outcome[];
+    expect(noticeText(told.reduce(reduceNotice, NO_NOTICE).notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(one({ kind: "action", result: "not-sent", code: "PREVIEW_NOT_FINISHED" })).toContain("this interface is still being written");
+    published = true;
+    guarded.proposeState({ type: "proposeState", operationId: "op-2" }, () => undefined);
+    guarded.emitAction({ requestId: "req-2" }, () => undefined);
+    expect(sent).toEqual(["initState init-1", "proposeState op-2", "action req-2"]);
   });
 });

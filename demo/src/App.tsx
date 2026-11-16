@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import wasmUrl from "@jitl/quickjs-wasmfile-release-sync/wasm?url";
 import type { Profile } from "@genui/protocol";
-import { createSourceStream } from "@genui/renderer-react";
+import { createEphemeralState, createSourceStream } from "@genui/renderer-react";
 import type { SproutHostAdapters } from "@genui/renderer-react";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
@@ -244,6 +244,18 @@ export function App() {
   const fromServer = useMemo(() => new ServerModelStream(connection, `page-${TAB}`), [connection]);
   // A new surface (and with it a new coordinator) whenever the surface would be remade.
   const paneKey = `${profile}:${cells}:${coalesce}`;
+  // Whose source the block has. A sample or the editor's text is THIS PAGE's: the server never
+  // published it, so it is no authority for it and saves nothing for it (it refuses such a
+  // write, and has no route that would take a page's source). Its shared state is therefore
+  // kept in this window only, by the library's explicit adapter, which labels the block so.
+  // Only an answer the server generated (it arrives as a stream) is the server's source, and
+  // only for that one is state saved and shared between the two readers.
+  const ownSource = main.source !== undefined;
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- A new store whenever the block is mounted again (its key below).
+  const windowA = useMemo(() => ({ ...base, ...createEphemeralState() }), [base, paneKey, ownSource]);
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
+  const windowB = useMemo(() => ({ ...base, ...createEphemeralState() }), [base, paneKey, ownSource]);
+  const stateKey = `${paneKey}:${ownSource ? "window" : "server"}`;
 
   if (error) return <div className="page"><div className="panel">The engine could not start: {error}</div></div>;
   if (!engine) return <div className="page"><div className="panel">Starting the engine (QuickJS, WebAssembly)...</div></div>;
@@ -288,18 +300,19 @@ export function App() {
 
       <main className="message" data-testid="message">
         <div className="author">Agent's message</div>
-        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }} data-testid="prose">{tidy(main.prose)}</p> : <p className="muted">The block below is a generated interface. Two readers are shown side by side: what one of them changes is saved on the server and appears for the other.</p>}
+        {main.prose.trim() ? <p style={{ whiteSpace: "pre-wrap" }} data-testid="prose">{tidy(main.prose)}</p> : <p className="muted">The block below is a generated interface. Two readers are shown side by side: for an answer the server generated, what one of them changes is saved on the server and appears for the other.</p>}
+        {ownSource ? <div className="banner" data-testid="window-state-note">This source is a sample or the editor's own text: the server did not publish it, so it saves nothing for it. What you change in the block is kept only in this window, separately for each reader, and is gone on a reload. Ask the agent (Generate) for an interface whose state is saved and shared.</div> : null}
         {connection.token ? null : <div className="banner" data-testid="no-server">No server connection: shared state and actions are unavailable in this page. Nothing is saved, and nothing pretends to be.</div>}
         <div data-testid="phase-note" data-phase={main.phase.kind}><PhaseNote phase={main.phase} /></div>
         <div className="panes">
           <div data-testid="pane-a">
             <div className="pane-title">Reader A</div>
-            <Block key={`a:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader A" source={main.source} stream={main.stream} options={options} host={serverA ? base : offline} server={serverA} />
+            <Block key={`a:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader A" source={main.source} stream={main.stream} options={options} host={ownSource ? windowA : serverA ? base : offline} server={ownSource ? undefined : serverA} />
           </div>
           {viewer ? (
             <div data-testid="pane-b">
               <div className="pane-title">Reader B (a second viewer of the same block)</div>
-              <Block key={`b:${paneKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader B" source={main.source} stream={main.stream} options={options} host={serverB ? base : offline} server={serverB} />
+              <Block key={`b:${stateKey}`} engine={engine} surfaceId={EDITOR_SURFACE.surfaceId} label="Generated interface · reader B" source={main.source} stream={main.stream} options={options} host={ownSource ? windowB : serverB ? base : offline} server={ownSource ? undefined : serverB} />
             </div>
           ) : null}
         </div>

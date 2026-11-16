@@ -16,6 +16,7 @@ import { ChannelView } from "../../demo/src/chat/ChannelView";
 import { ANSWER_PAUSED, ANSWER_WAITS, SEND_NOT_KEPT, SEND_UNCONFIRMED } from "../../demo/src/durability";
 import type { ServerInfo } from "../../demo/src/chat/ChannelView";
 import { ServerConnection } from "../../demo/src/serverClient";
+import { TODO_SOURCE_REVISED } from "../src/cannedSources";
 import { ScriptedProvider } from "../src/provider";
 import type { ModelProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
@@ -30,7 +31,7 @@ interface StubProps {
   surfaceId: string;
   primitivesVersion?: string;
   source?: string;
-  host: { proposeState(effect: unknown, reply: (receipt: unknown) => void): void };
+  host: { proposeState(effect: unknown, reply: (receipt: unknown) => void): void; emitAction(effect: unknown, reply: (receipt: unknown) => void): void };
   onResult(result: unknown, kind: string): void;
 }
 const surfaces = new Map<string, StubProps>();
@@ -77,7 +78,14 @@ const sends = {
   /** The next send's answer is kept back until `release()`. */
   hold: false,
   release: null as (() => void) | null,
+  /** Every request of the page, "METHOD /path". */
+  paths: [] as string[],
+  /** The next write of an interface is kept back BEFORE it reaches the server, until `releaseWrite()`. */
+  holdWrite: false,
+  releaseWrite: null as (() => void) | null,
 };
+/** Node's fetch, for what the TEST asks a server itself (another viewer's message). */
+let plainFetch: typeof fetch = fetch;
 let base = "";
 /** Each ChannelView's connection and the handler it gave it (to say something on a connection's behalf). */
 const views: { connection: ServerConnection; onEvent: (event: unknown, generation: number) => void }[] = [];
@@ -87,6 +95,10 @@ beforeEach(() => {
   sends.lose = 0;
   sends.hold = false;
   sends.release = null;
+  sends.paths = [];
+  sends.holdWrite = false;
+  sends.releaseWrite = null;
+  plainFetch = globalThis.fetch;
   surfaces.clear();
   finished.clear();
   views.length = 0;
@@ -100,6 +112,11 @@ beforeEach(() => {
   // The page asks its own origin ("/api/..."); node's fetch needs the whole address.
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input).startsWith("/") ? base + String(input) : String(input);
+    sends.paths.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+    if (url.endsWith("/api/state/propose") && sends.holdWrite) {
+      sends.holdWrite = false;
+      await new Promise<void>((release) => (sends.releaseWrite = release));
+    }
     if (!url.endsWith("/api/chat/send")) return realFetch(url, init);
     sends.bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
     const answer = await realFetch(url, init);
@@ -123,6 +140,7 @@ beforeEach(() => {
 afterEach(async () => {
   for (const unmount of unmounts.splice(0)) unmount();
   sends.release?.();
+  sends.releaseWrite?.();
   for (const server of servers.splice(0)) await server.kill();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -680,4 +698,118 @@ describe("a send whose result is unconfirmed, and the server that halted on it (
     expect(receipts[0]).toMatchObject({ type: "accepted" });
     expect(b.server.app.read("viewer:test", agentOf(b.server, "a_1").surface!)).toMatchObject({ state: { note: "kept or not" } });
   });
+});
+
+// ---- the server's source authority ------------------------------------------------------------
+
+describe("an interface and the source the server holds for it (the real ChannelView and ChatBlock; the interface itself is a stub)", () => {
+  const set = (operationId: string, key: string, value: unknown) => ({ type: "proposeState", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision: 0, operations: [{ op: "set", key, value }] });
+  const writes = () => sends.paths.filter((path) => path === "POST /api/state/propose").length;
+  /** The scripted agent, and for "restyle" a new version of the interface the message is about. */
+  const revising = (): ModelProvider => {
+    const scripted = new ScriptedProvider({ chunkSize: 40, delayMs: 2 });
+    return { name: "scripted", model: null, runTurn: async (turn, io) => {
+      if (turn.kind === "generate" && /restyle/.test(turn.prompt ?? "")) return void io.text(`Restyled.\n\n\`\`\`genui id=${turn.surfaceId}\n${TODO_SOURCE_REVISED}\`\`\`\n`);
+      return scripted.runTurn(turn, io);
+    } };
+  };
+  /** Another viewer sends a message about a_1 that makes the server publish a new version of its interface. */
+  const reviseByAnother = async (a: Awaited<ReturnType<typeof serverOn>>, page: ReturnType<typeof mount>) => {
+    const sent = await plainFetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: "channel-generative-ui", clientMessageId: "m-another-viewer-0001", text: "restyle it", target: { messageId: "a_1" } }) });
+    expect(sent.status).toBe(200);
+    await until(() => agentOf(a.server, "a_1").sourceRevision === 2, "the server's new version");
+    // The page has it too: the block is given the new source.
+    await until(() => Number(page.one('[data-testid="stub-surface"]')?.dataset.sourceLength) === agentOf(a.server, "a_1").source!.length, "the new version on the page");
+  };
+
+  it("while its message is still being written nothing a person does in the block is sent: no request leaves the page, and the block says why; once it is finished a write is saved", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: new ScriptedProvider({ chunkSize: 12, delayMs: 25 }) });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await until(() => finished.has("ui-1") && page.one('[data-testid="message"][data-kind="agent"]')?.dataset.status === "running", "the block of the running answer");
+    expect(agentOf(a.server, "a_1")).toMatchObject({ status: "running", sourceRevision: 0 });
+    const host = surfaces.get("ui-1")!.host;
+    const receipts: unknown[] = [];
+    host.proposeState(set("w.1", "note", "too early"), (receipt) => receipts.push(receipt));
+    host.emitAction({ type: "emitAction", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId: "r.1", expectedStateRevision: 0, payload: { text: "summarize" } }, (receipt) => receipts.push(receipt));
+    expect(receipts).toEqual([{ type: "denied", operationId: "w.1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "r.1", status: "not sent: PREVIEW_NOT_FINISHED" }]);
+    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
+    // (Two requests of the stub, each its own gesture: the line is the later one's, the action's.)
+    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("Nothing was sent to the agent: this interface is still being written, and nothing is saved or sent until it is finished. What is saved in this interface was not changed.");
+    expect(agentOf(a.server, "a_1").status).toBe("running");
+    // Nothing went to the server for it: no write, no action.
+    await sleep(100);
+    expect(sends.paths.filter((path) => path === "POST /api/state/propose" || path === "POST /api/action")).toEqual([]);
+
+    await page.answered("a_1");
+    await until(() => agentOf(a.server, "a_1").sourceRevision === 1, "the published source");
+    const saved: { type: string }[] = [];
+    host.proposeState(set("w.2", "note", "now it is finished"), (receipt) => saved.push(receipt as { type: string }));
+    await until(() => saved.length === 1, "the write");
+    expect(saved[0]).toMatchObject({ type: "accepted", revision: 1 });
+    expect(writes()).toBe(1);
+    await until(() => page.one('[data-testid="block-notice-text"]') === null, "the line to go");
+  });
+
+  it("STALE_EVENT while a new version arrived during the request: 'replaced by a newer version', the block already has the new source, and nothing is sent again", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await page.answered("a_1");
+    await until(() => finished.has("ui-1"), "the block");
+    const host = surfaces.get("ui-1")!.host;
+    // A write made in version 1 is on its way...
+    sends.holdWrite = true;
+    const receipts: { type: string; code?: string }[] = [];
+    host.proposeState(set("w.1", "note", "made in version 1"), (receipt) => receipts.push(receipt as { type: string }));
+    await until(() => sends.releaseWrite !== null, "the write, on its way");
+    // ...when the interface gets a new version.
+    await reviseByAnother(a, page);
+    sends.releaseWrite!();
+    sends.releaseWrite = null;
+    await until(() => receipts.length === 1, "the server's answer");
+    expect(receipts[0]).toMatchObject({ type: "denied", code: "STALE_EVENT" });
+    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
+    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
+    expect(Number(page.one('[data-testid="stub-surface"]')!.dataset.sourceLength)).toBe(TODO_SOURCE_REVISED.length);
+    // Not saved, and not sent a second time under any id.
+    await sleep(700);
+    expect(writes()).toBe(1);
+    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)?.revision ?? 0).toBe(0);
+  });
+
+  it("a write the server calls stale although no new version arrived since it was made is not blamed on a replacement: 'cannot save changes right now', and nothing is sent again", async () => {
+    const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await page.answered("a_1");
+    await until(() => finished.has("ui-1"), "the block");
+    const host = surfaces.get("ui-1")!.host;
+    const first: { type: string }[] = [];
+    host.proposeState(set("w.1", "note", "saved in version 1"), (receipt) => first.push(receipt as { type: string }));
+    await until(() => first.length === 1, "the first write");
+    expect(first[0]).toMatchObject({ type: "accepted" });
+    await reviseByAnother(a, page);
+    // The stub interface goes on saying source revision 1 (as a surface that numbers its sources itself does on a message at 2).
+    const second: { type: string; code?: string }[] = [];
+    host.proposeState(set("w.2", "note", "made after the new version"), (receipt) => second.push(receipt as { type: string }));
+    await until(() => second.length === 1, "the server's answer");
+    expect(second[0]).toMatchObject({ type: "denied", code: "STALE_EVENT" });
+    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
+    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("This interface cannot save changes right now. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    await sleep(700);
+    expect(writes()).toBe(2);
+    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ revision: 1, state: { note: "saved in version 1" } });
+  });
+
+  // These need the surface to be told the host's source revision (the renderer's new
+  // `sourceRevision` entry point; ChatBlock passes only the source today). Until that is
+  // wired, a pane mounted on a message that is already at revision 2 sends revision 1.
+  it.todo("a pane mounted on a message already at source revision 2 writes successfully");
+  it.todo("a second viewer mounted after a revision writes, and both viewers see it");
+  it.todo("after a server restart a tick in a revised interface is saved");
+  it.todo("a live pane that received revision 2 keeps writing");
 });

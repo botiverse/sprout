@@ -32,6 +32,7 @@ import type {
   ProposeStateInput,
   ProposeStateOutcome,
   SourceAuthority,
+  SurfaceHostGestureMeta,
   SurfaceIdentity,
 } from "../src";
 
@@ -2235,23 +2236,44 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     bridge.adapters.proposeState(writeOp, (r) => writeReceipts.push(r));
     await new Promise((r) => setTimeout(r, 0));
 
-    // Attempt 1 returned gen-2 -> MUST NOT settle, MUST NOT emit `saved`, `inFlight` remains active!
-    expect(writeReceipts).toHaveLength(0);
-    expect(outcomes).toHaveLength(0);
+    // Attempt 1 returned gen-2 -> MUST NOT settle or emit `saved`; completed invalid attempt transitions to `uncertain` (`R6-4`)!
+    expect(writeReceipts).toEqual([
+      expect.objectContaining({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "uncertain",
+        operationId: "op-r4-write-1",
+      }),
+    ]);
+    expect(outcomes).toEqual([
+      expect.objectContaining({
+        kind: "write",
+        operationId: "op-r4-write-1",
+        result: "uncertain",
+        code: "STATE_UNCERTAIN",
+      }),
+    ]);
     expect(bridge.session.hasInFlightWrite).toBe(true);
+    expect(bridge.session.inFlightStatus).toBe("uncertain");
     expect(diagnostics).toContain("state:GENERATION_MISMATCH");
 
-    // Transition to uncertain & retry -> Attempt 2 returns `wrong-op-id` -> STILL MUST NOT settle!
-    bridge.session.markInFlightUncertain("test retry 1", 1_000);
+    // Retry -> Attempt 2 returns `wrong-op-id` -> STILL MUST NOT settle, immediately `uncertain` again!
+    writeReceipts.length = 0;
+    outcomes.length = 0;
     bridge.adapters.proposeState(writeOp, (r) => writeReceipts.push(r));
     await new Promise((r) => setTimeout(r, 0));
-    expect(writeReceipts).toHaveLength(0);
-    expect(outcomes).toHaveLength(0);
+    expect(writeReceipts).toEqual([
+      expect.objectContaining({
+        type: "uncertain",
+        operationId: "op-r4-write-1",
+      }),
+    ]);
     expect(bridge.session.hasInFlightWrite).toBe(true);
+    expect(bridge.session.inFlightStatus).toBe("uncertain");
     expect(diagnostics).toContain("state:STALE_RECEIPT");
 
     // Retry again -> Attempt 3 returns genuine matching identity + operationId -> settles cleanly!
-    bridge.session.markInFlightUncertain("test retry 2", 1_100);
+    writeReceipts.length = 0;
     bridge.adapters.proposeState(writeOp, (r) => writeReceipts.push(r));
     await new Promise((r) => setTimeout(r, 0));
     expect(writeReceipts).toEqual([
@@ -2266,7 +2288,8 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     ]);
     expect(bridge.session.currentStateRevision).toBe(1);
 
-    // Part B: Atomic `save+action` ignores wrong-requestId and wrong-surfaceId responses without settling `saveOperations`!
+    // Part B: Atomic `save+action` ignores wrong-requestId and wrong-surfaceId responses without settling `saveOperations`,
+    // immediately transitioning the completed attempt to `uncertain` (`R6-4`) so retry works without waiting for a timer!
     bridge.notifyTrustedGesture();
     const saveEffect: BridgeStateEffect = {
       type: "proposeState",
@@ -2294,19 +2317,15 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     bridge.adapters.emitAction!(actEffect, (r) => atomicActReceipts.push(r));
     await new Promise((r) => setTimeout(r, 0));
 
-    // Attempt 1 returned `wrong-request-id`: NEITHER action NOR coalesced state op may settle!
-    expect(coalescedReceipts).toHaveLength(0);
-    expect(atomicActReceipts).toHaveLength(0);
+    // Attempt 1 returned `wrong-request-id`: NEITHER action NOR coalesced state op may settle; both become `uncertain`!
+    expect(coalescedReceipts).toEqual([expect.objectContaining({ type: "uncertain", operationId: "op-r4-coalesced-2" })]);
+    expect(atomicActReceipts).toEqual([expect.objectContaining({ requestId: "req-r4-atomic-2", uncertain: true })]);
     expect(bridge.session.currentStateRevision).toBe(1);
     expect(bridge.session.hasInFlightWrite).toBe(true);
-    expect(bridge.session.getActionStatus("req-r4-atomic-2")?.submissionStatus).toBe("submitting");
-
-    // Mark uncertain via timer/manual + retry -> Attempt 2 returns `ui-foreign` -> STILL ignored!
-    // Wait for `uncertainAfterMs` or trigger via `session`? Let's wait/advance: actually let's test via a dedicated timer scheduler or `session`:
-    // Wait: `inFlightAction.uncertain` becomes true when `uncertainAfterMs` fires; let's wait 2_050ms? No, keep tests fast (<20ms)!
+    expect(bridge.session.getActionStatus("req-r4-atomic-2")?.submissionStatus).toBe("uncertain");
     bridge.dispose();
 
-    // Fast deterministic check with custom scheduler for Part B retry through `wrong-request-id` -> `ui-foreign` -> genuine!
+    // Deterministic check for Part B retry through `wrong-request-id` -> `surfaceGeneration: 2` -> genuine!
     const timersB = new Map<number, () => void>();
     let timerSeqB = 1;
     let actAttemptB = 0;
@@ -2376,19 +2395,14 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     bridgeB.adapters.emitAction!(actEffect, (r) => actRecB.push(r));
     await new Promise((r) => setTimeout(r, 0));
 
-    // Attempt 1 (`wrong-request-id`) was ignored AND the uncertain timer is STILL armed!
-    expect(stateRecB).toHaveLength(0);
-    expect(actRecB).toHaveLength(0);
-    for (const cb of Array.from(timersB.values())) cb();
+    // Attempt 1 (`wrong-request-id`) immediately transitioned to `uncertain` without settling!
     expect(stateRecB[0]?.type).toBe("uncertain");
     expect(actRecB[0]?.uncertain).toBe(true);
 
-    // Attempt 2 (`surfaceGeneration: 2`) is ALSO ignored without clearing recovery state!
+    // Attempt 2 (`surfaceGeneration: 2`) is ALSO rejected without settling, returning `uncertain`!
     const stateRetry1: BridgeStateReceipt[] = [];
     bridgeB.adapters.proposeState(saveEffect, (r) => stateRetry1.push(r));
     await new Promise((r) => setTimeout(r, 0));
-    expect(stateRetry1).toHaveLength(0);
-    for (const cb of Array.from(timersB.values())) cb();
     expect(stateRetry1[0]?.type).toBe("uncertain");
 
     // Attempt 3 (genuine response) settles BOTH coalesced state op and action!
@@ -2574,14 +2588,17 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
       cancelledActionRequestIds: [],
     });
 
-    // Queued W2 and waiting action report `SOURCE_UNBOUND` (NEVER `STATE_CONFLICT` or `FORBIDDEN`)!
+    // Queued W2 gets structured local `withdrawn` + draft (`R6-2`), and waiting action reports `SOURCE_UNBOUND`!
     expect(w2Receipts).toEqual([
       {
         surfaceId: IDENTITY.surfaceId,
         surfaceGeneration: 1,
-        type: "denied",
+        type: "withdrawn",
         operationId: "w2-rev7",
-        code: "SOURCE_UNBOUND",
+        reason: "source-switched",
+        draftOperations: [{ op: "set", key: "count", value: 9 }],
+        revision: 1,
+        state: { count: 7 },
       },
     ]);
     expect(waitingActReceipts).toEqual([
@@ -2671,9 +2688,12 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
       {
         surfaceId: IDENTITY.surfaceId,
         surfaceGeneration: 1,
-        type: "denied",
+        type: "withdrawn",
         operationId: "w-never-external",
-        code: "SOURCE_UNBOUND",
+        reason: "source-switched",
+        draftOperations: [{ op: "set", key: "count", value: 10 }],
+        revision: 2,
+        state: { count: 8 },
       },
     ]);
     expect(sentState.map((s) => s.operationId)).toEqual(["init-rev7", "w1-rev7"]);
@@ -3081,7 +3101,8 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     bridge.adapters.emitAction!(actBare2, (r) => actBare2Receipts.push(r));
     await new Promise((r) => setTimeout(r, 0));
 
-    // Direct coordinator call with wrong-ID naming `act-after-w2` MUST NOT overwrite `act-after-w2`'s `queued` status!
+    // Direct coordinator call with wrong-ID naming `act-after-w2` MUST NOT overwrite `act-after-w2`'s `queued` status,
+    // while `act-bare-2`'s wrong-ID transport response immediately transitioned `act-bare-2` to `uncertain` (`R6-4`)!
     bridge.session.applyActionOutcome({
       kind: "denied",
       identity: IDENTITY,
@@ -3090,12 +3111,10 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
       requestId: "act-after-w2",
     });
     expect(bridge.session.getActionStatus("act-after-w2")?.status).toBe("queued");
-    expect(bridge.session.getActionStatus("act-bare-2")?.submissionStatus).toBe("submitting");
-    expect(actBare2Receipts).toHaveLength(0);
-
-    // Fire deadline + retry `act-bare-2` -> genuine response settles `act-bare-2` while `act-after-w2` remains `queued`!
-    for (const cb of Array.from(timers.values())) cb();
+    expect(bridge.session.getActionStatus("act-bare-2")?.submissionStatus).toBe("uncertain");
     expect(actBare2Receipts[0]?.uncertain).toBe(true);
+
+    // Retry `act-bare-2` -> genuine response settles `act-bare-2` while `act-after-w2` remains `queued`!
     expect(bridge.retryUncertainAction("act-bare-2")).toBe(true);
     await new Promise((r) => setTimeout(r, 0));
     expect(actBare2Receipts[1]).toMatchObject({ requestId: "act-bare-2", status: "queued for the agent" });
@@ -3899,5 +3918,783 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
     });
 
     bridge.dispose();
+  });
+
+  it("R6-1 & msg=d1fc4a43: enforces live suspension gate before first transport handoff across prepared state, bare action, and atomic save+action while preserving external uncertain recovery and coalescedOperationIds", async () => {
+    const sentProposals: ProposeStateInput[] = [];
+    const sentActions: Array<{ input: EmitActionInput; gesture: SurfaceHostGestureMeta }> = [];
+    const outcomes: BridgeInteractionOutcomeEvent[] = [];
+    let failExternalWriteOnce = true;
+
+    const bridge = createSurfaceHostBridge({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-r6-1",
+      onInteractionOutcome: (ev) => outcomes.push(ev),
+      transport: {
+        async sendStateProposal(input) {
+          sentProposals.push(input);
+          if (failExternalWriteOnce) {
+            failExternalWriteOnce = false;
+            throw new Error("503 external outage");
+          }
+          return {
+            kind: "accepted",
+            identity: IDENTITY,
+            revision: input.expectedRevision + 1,
+            state: { saved: true },
+            operationId: input.operationId,
+          };
+        },
+        async sendAction(input, gesture) {
+          sentActions.push({ input, gesture });
+          return {
+            kind: "receipt",
+            identity: IDENTITY,
+            actionId: "act_r6_1",
+            requestId: input.requestId,
+            committedStateRevision: input.saveOperations ? input.expectedStateRevision + 1 : input.expectedStateRevision,
+            state: { saved: true, submitted: true },
+            status: "queued",
+          };
+        },
+      },
+    });
+
+    bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+
+    // 1. Prepared outbound state write + dependent queued write: suspend BEFORE adapter consumption!
+    const prepW1: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "prep-w1",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "draft", value: "alpha" }],
+    };
+    const prepW2: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "prep-w2",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "draft2", value: "beta" }],
+    };
+    bridge.onResult(makeFrameResult("ready", 2, [prepW1, prepW2], { sourceRevision: 1 }), "dispatch");
+    bridge.suspendExternalCapabilities("401 revoked before adapter handoff");
+
+    const prepW1Receipts: BridgeStateReceipt[] = [];
+    const prepW2Receipts: BridgeStateReceipt[] = [];
+    bridge.adapters.proposeState(prepW1, (r) => prepW1Receipts.push(r));
+    bridge.adapters.proposeState(prepW2, (r) => prepW2Receipts.push(r));
+    expect(sentProposals).toHaveLength(0);
+    expect(prepW1Receipts).toEqual([
+      { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "prep-w1", code: "FORBIDDEN" },
+    ]);
+    expect(prepW2Receipts).toEqual([
+      {
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "withdrawn",
+        operationId: "prep-w2",
+        reason: "denied",
+        draftOperations: [{ op: "set", key: "draft2", value: "beta" }],
+        revision: 0,
+        state: {},
+      },
+    ]);
+    // Local intent retained in `getDiscardedDrafts`!
+    expect(bridge.session.getDiscardedDrafts().map((d) => d.operationId)).toEqual(["prep-w1", "prep-w2"]);
+    expect(outcomes.find((o) => o.kind === "write" && o.operationId === "prep-w1")).toMatchObject({
+      result: "denied",
+      code: "FORBIDDEN",
+      local: true,
+    });
+
+    // 2. Resume -> prepare bare action -> suspend BEFORE `adapters.emitAction` -> zero transport calls!
+    bridge.resumeExternalCapabilities();
+    bridge.notifyTrustedGesture();
+    const prepAct: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "prep-act-1",
+      expectedStateRevision: 0,
+      payload: { text: "blocked bare" },
+    };
+    bridge.onResult(makeFrameResult("ready", 3, [prepAct], { sourceRevision: 1 }), "dispatch");
+    bridge.suspendExternalCapabilities("401 before bare action handoff");
+    const prepActReceipts: BridgeResultReceipt[] = [];
+    bridge.adapters.emitAction!(prepAct, (r) => prepActReceipts.push(r));
+    expect(sentActions).toHaveLength(0);
+    expect(prepActReceipts).toEqual([
+      { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, requestId: "prep-act-1", status: "denied: FORBIDDEN" },
+    ]);
+    expect(outcomes.find((o) => o.kind === "action" && o.requestId === "prep-act-1")).toMatchObject({
+      result: "denied",
+      code: "FORBIDDEN",
+      local: true,
+    });
+
+    // 3. Resume -> prepare atomic `save+action` -> suspend directly via `bridge.session.suspendExternalCapabilities()`
+    //    BEFORE adapter consumption -> live pre-handoff gate STILL blocks transport!
+    bridge.resumeExternalCapabilities();
+    bridge.notifyTrustedGesture();
+    const prepSave: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "prep-save-op",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "k", value: 1 }],
+    };
+    const prepSaveAct: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "prep-save-act",
+      expectedStateRevision: 0,
+      payload: { text: "blocked atomic" },
+    };
+    bridge.onResult(makeFrameResult("ready", 4, [prepSave, prepSaveAct], { sourceRevision: 1 }), "dispatch");
+    bridge.session.suspendExternalCapabilities("direct session suspend before handoff");
+
+    const prepSaveReceipts: BridgeStateReceipt[] = [];
+    const prepSaveActReceipts: BridgeResultReceipt[] = [];
+    bridge.adapters.proposeState(prepSave, (r) => prepSaveReceipts.push(r));
+    bridge.adapters.emitAction!(prepSaveAct, (r) => prepSaveActReceipts.push(r));
+    expect(sentProposals).toHaveLength(0);
+    expect(sentActions).toHaveLength(0);
+    expect(prepSaveReceipts).toEqual([
+      { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "prep-save-op", code: "FORBIDDEN" },
+    ]);
+    expect(prepSaveActReceipts).toEqual([
+      { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, requestId: "prep-save-act", status: "denied: FORBIDDEN" },
+    ]);
+
+    // 4. Resume -> genuinely external write enters `uncertain` -> suspend & resume preserves exact frozen ID/envelope,
+    //    and atomic `save+action` exposes immutable `gesture.coalescedOperationIds`!
+    bridge.resumeExternalCapabilities();
+    const extW1: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "ext-w1",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "saved", value: true }],
+    };
+    bridge.onResult(makeFrameResult("ready", 5, [extW1], { sourceRevision: 1 }), "dispatch");
+    const extW1Receipts: BridgeStateReceipt[] = [];
+    bridge.adapters.proposeState(extW1, (r) => extW1Receipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sentProposals).toHaveLength(1);
+    expect(extW1Receipts[0]?.type).toBe("uncertain");
+
+    bridge.suspendExternalCapabilities("401 while ext-w1 is already uncertain");
+    // Truly external request MUST NOT be wiped or turned into a local failure!
+    expect(bridge.session.inFlightStatus).toBe("uncertain");
+    expect(bridge.session.currentOutboundProposal()?.operationId).toBe("ext-w1");
+    bridge.adapters.proposeState(extW1, (r) => extW1Receipts.push(r));
+    expect(sentProposals).toHaveLength(1);
+    expect(extW1Receipts[1]).toMatchObject({ type: "uncertain", operationId: "ext-w1", code: "FORBIDDEN" });
+
+    bridge.resumeExternalCapabilities();
+    bridge.adapters.proposeState(extW1, (r) => extW1Receipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sentProposals).toHaveLength(2);
+    expect(sentProposals[1]).toBe(sentProposals[0]);
+    expect(extW1Receipts[2]).toMatchObject({ type: "accepted", operationId: "ext-w1", revision: 1 });
+
+    // Verify `gesture.coalescedOperationIds` on atomic `save+action`!
+    bridge.notifyTrustedGesture();
+    const coalWrite: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "guest-op-coal-1",
+      baseRevision: 1,
+      operations: [{ op: "set", key: "submitted", value: true }],
+    };
+    const coalAct: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "req-coal-1",
+      expectedStateRevision: 1,
+      payload: { text: "atomic ok" },
+    };
+    bridge.onResult(makeFrameResult("ready", 6, [coalWrite, coalAct], { sourceRevision: 1, stateRevision: 1 }), "dispatch");
+    bridge.adapters.proposeState(coalWrite, () => {});
+    bridge.adapters.emitAction!(coalAct, () => {});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sentActions).toHaveLength(1);
+    expect(sentActions[0]!.gesture.coalescedOperationIds).toEqual(["guest-op-coal-1"]);
+    expect(Object.isFrozen(sentActions[0]!.gesture.coalescedOperationIds)).toBe(true);
+
+    bridge.dispose();
+  });
+
+  it("R6-2: unifies unbindSource() and same-source streaming onto synchronous local withdrawn + draftOperations for both registered and planned-unconsumed queued writes while holding external W1", async () => {
+    for (const entryPoint of ["unbind", "streaming"] as const) {
+      for (const registrationMode of ["registered", "planned"] as const) {
+        let releaseW1!: (outcome: ProposeStateOutcome) => void;
+        const sentIds: string[] = [];
+        const outcomes: BridgeInteractionOutcomeEvent[] = [];
+
+        const bridge = createSurfaceHostBridge({
+          identity: IDENTITY,
+          actorId: "viewer:alice",
+          sessionInstanceId: `sess-r6-2-${entryPoint}-${registrationMode}`,
+          initialSnapshot: { revision: 1, state: { count: 1 } },
+          onInteractionOutcome: (ev) => outcomes.push(ev),
+          transport: {
+            sendStateProposal(input) {
+              sentIds.push(input.operationId);
+              return new Promise<ProposeStateOutcome>((resolve) => {
+                releaseW1 = resolve;
+              });
+            },
+          },
+        });
+
+        bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+
+        const w1: BridgeStateEffect = {
+          type: "proposeState",
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          sourceRevision: 1,
+          operationId: "w1-held",
+          baseRevision: 1,
+          operations: [{ op: "set", key: "count", value: 2 }],
+        };
+        const w2: BridgeStateEffect = {
+          type: "proposeState",
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          sourceRevision: 1,
+          operationId: "w2-never-external",
+          baseRevision: 1,
+          operations: [{ op: "set", key: "count", value: 3 }],
+        };
+
+        const w1Receipts: BridgeStateReceipt[] = [];
+        const w2Receipts: BridgeStateReceipt[] = [];
+        bridge.onResult(makeFrameResult("ready", 2, [w1], { sourceRevision: 1, stateRevision: 1 }), "dispatch");
+        bridge.adapters.proposeState(w1, (r) => w1Receipts.push(r));
+        expect(sentIds).toEqual(["w1-held"]);
+
+        bridge.onResult(makeFrameResult("ready", 3, [w2], { sourceRevision: 1, stateRevision: 1 }), "dispatch");
+        if (registrationMode === "registered") {
+          bridge.adapters.proposeState(w2, (r) => w2Receipts.push(r));
+        }
+
+        // Trigger source retire BEFORE releasing W1!
+        if (entryPoint === "unbind") {
+          bridge.unbindSource("entered unpublished preview");
+        } else {
+          bridge.onResult(makeFrameResult("preview", 4, [], { sourceRevision: 1, stateRevision: 1 }), "source");
+        }
+
+        if (registrationMode === "planned") {
+          bridge.adapters.proposeState(w2, (r) => w2Receipts.push(r));
+        }
+
+        // Assert BEFORE releasing held W1!
+        expect(w1Receipts).toHaveLength(0);
+        expect(w2Receipts).toEqual([
+          {
+            surfaceId: IDENTITY.surfaceId,
+            surfaceGeneration: 1,
+            type: "withdrawn",
+            operationId: "w2-never-external",
+            reason: "source-switched",
+            draftOperations: [{ op: "set", key: "count", value: 3 }],
+            revision: 1,
+            state: { count: 1 },
+          },
+        ]);
+        expect(outcomes).toEqual([
+          expect.objectContaining({
+            kind: "write",
+            operationId: "w2-never-external",
+            result: "withdrawn",
+            reason: "source-switched",
+            draftOperations: [{ op: "set", key: "count", value: 3 }],
+          }),
+        ]);
+
+        // Now release held W1 -> settles W1 independently ONCE and NEVER re-settles W2!
+        releaseW1({
+          kind: "accepted",
+          identity: IDENTITY,
+          revision: 2,
+          state: { count: 2 },
+          operationId: "w1-held",
+        });
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(sentIds).toEqual(["w1-held"]);
+        expect(w1Receipts).toEqual([
+          {
+            surfaceId: IDENTITY.surfaceId,
+            surfaceGeneration: 1,
+            type: "accepted",
+            operationId: "w1-held",
+            revision: 2,
+            state: { count: 2 },
+          },
+        ]);
+        expect(w2Receipts).toHaveLength(1);
+        expect(outcomes.filter((o) => o.kind === "write" && o.operationId === "w2-never-external")).toHaveLength(1);
+
+        bridge.dispose();
+      }
+    }
+  });
+
+  it("R6-3: enforces maxElapsedMs on default public retryUncertainWriteWithStatus(id) without explicit nowMs and renews window only via explicit resetBudget / rearmUncertainRecovery", () => {
+    let clockMs = 10_000;
+    const outboundLog: ProposeStateInput[] = [];
+    const session = new ClientStateSession({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-r6-3",
+      now: () => clockMs,
+      retryBudget: { maxAttempts: 4, maxElapsedMs: 30_000 },
+    });
+    session.asStateCoordinator({ send: (p) => outboundLog.push(p) });
+    session.markSourceFinished(1);
+
+    const p1 = session.proposeOperations([{ op: "set", key: "v", value: 1 }], {
+      operationId: "op-r6-3",
+      sourceRevision: 1,
+    });
+    expect(p1.ok).toBe(true);
+    expect(outboundLog).toHaveLength(1);
+
+    // Mark uncertain using default clock (`10_000`) -> advance past 30s (`45_000`) -> call default `retryUncertainWriteWithStatus("op-r6-3")` OMITTING `nowMs`!
+    session.markInFlightUncertain("504 timeout");
+    session.drainDiagnostics();
+    clockMs = 45_000;
+
+    const expiredDefault = session.retryUncertainWriteWithStatus("op-r6-3");
+    expect(expiredDefault).toMatchObject({
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+    });
+    expect(session.retryUncertainWrite("op-r6-3")).toBe(false);
+    expect(outboundLog).toHaveLength(1);
+    expect(session.drainDiagnostics().map((d) => d.code)).toContain("RETRY_BUDGET_EXHAUSTED");
+
+    // Explicit `rearmUncertainRecovery()` (with default clock!) renews window while keeping exact frozen proposal!
+    expect(session.rearmUncertainRecovery()).toEqual({
+      ok: true,
+      operationId: "op-r6-3",
+      requestId: null,
+    });
+    clockMs = 50_000;
+    const afterRearm = session.retryUncertainWriteWithStatus("op-r6-3");
+    expect(afterRearm).toMatchObject({
+      ok: true,
+      attempts: 2,
+    });
+    expect(outboundLog).toHaveLength(2);
+    expect(outboundLog[1]).toBe(outboundLog[0]);
+  });
+
+  it("R6-4 & R6-5: transitions completed malformed/uncorrelated state & action attempts to uncertain without uncertainAfterMs, and resolves split-record action retry without mutating session on failed calls", async () => {
+    let writeAttempt = 0;
+    let actionAttempt = 0;
+    let releaseActionAttempt1!: (outcome: EmitActionOutcome) => void;
+    const sentState: ProposeStateInput[] = [];
+    const sentAction: EmitActionInput[] = [];
+
+    // Note: `uncertainAfterMs` is intentionally OMITTED!
+    const bridge = createSurfaceHostBridge({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-r6-4-5",
+      transport: {
+        async sendStateProposal(input): Promise<ProposeStateOutcome> {
+          writeAttempt += 1;
+          sentState.push(input);
+          if (writeAttempt === 1) {
+            return { kind: "mystery", identity: IDENTITY, operationId: input.operationId } as unknown as ProposeStateOutcome;
+          }
+          if (writeAttempt === 2) {
+            return {
+              kind: "accepted",
+              // missing required `identity`!
+              revision: 1,
+              state: { n: 1 },
+              operationId: input.operationId,
+            } as unknown as ProposeStateOutcome;
+          }
+          return {
+            kind: "accepted",
+            identity: IDENTITY,
+            revision: input.expectedRevision + 1,
+            state: input.operationId === "w1-no-timer" ? { n: 1 } : { n: 1, m: 2 },
+            operationId: input.operationId,
+          };
+        },
+        sendAction(input): Promise<EmitActionOutcome> {
+          actionAttempt += 1;
+          sentAction.push(input);
+          if (actionAttempt === 1) {
+            return new Promise<EmitActionOutcome>((resolve) => {
+              releaseActionAttempt1 = resolve;
+            });
+          }
+          if (actionAttempt === 2) {
+            return Promise.resolve({
+              kind: "denied",
+              requestId: input.requestId,
+              code: "BOGUS_CODE",
+              message: "invalid denial code",
+            } as unknown as EmitActionOutcome);
+          }
+          return Promise.resolve({
+            kind: "receipt",
+            identity: IDENTITY,
+            actionId: "act_r6_ok",
+            requestId: input.requestId,
+            committedStateRevision: input.expectedStateRevision,
+            state: { n: 1, m: 2 },
+            status: "queued",
+          });
+        },
+      },
+    });
+
+    bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+
+    // Part 1 (R6-4 state, no timer): queue `w2` behind `w1`; malformed attempts 1 & 2 mark `w1` uncertain without releasing `w2`!
+    const w1: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "w1-no-timer",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "n", value: 1 }],
+    };
+    const w2: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "w2-queued-behind",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "m", value: 2 }],
+    };
+    const w1Receipts: BridgeStateReceipt[] = [];
+    const w2Receipts: BridgeStateReceipt[] = [];
+    bridge.onResult(makeFrameResult("ready", 2, [w1], { sourceRevision: 1 }), "dispatch");
+    bridge.adapters.proposeState(w1, (r) => w1Receipts.push(r));
+    bridge.onResult(makeFrameResult("ready", 3, [w2], { sourceRevision: 1 }), "dispatch");
+    bridge.adapters.proposeState(w2, (r) => w2Receipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(w1Receipts).toEqual([expect.objectContaining({ type: "uncertain", operationId: "w1-no-timer" })]);
+    expect(w2Receipts).toHaveLength(0);
+    expect(sentState.map((s) => s.operationId)).toEqual(["w1-no-timer"]);
+
+    // Retry #1 -> missing `identity` on `accepted` -> STILL `uncertain`, `w2` STILL held!
+    bridge.adapters.proposeState(w1, (r) => w1Receipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(w1Receipts).toHaveLength(2);
+    expect(w1Receipts[1]).toMatchObject({ type: "uncertain", operationId: "w1-no-timer" });
+    expect(w2Receipts).toHaveLength(0);
+
+    // Retry #2 -> valid `accepted` -> settles `w1` AND promotes `w2`!
+    bridge.adapters.proposeState(w1, (r) => w1Receipts.push(r));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(w1Receipts[2]).toMatchObject({ type: "accepted", operationId: "w1-no-timer", revision: 1 });
+    expect(sentState.map((s) => s.operationId)).toEqual(["w1-no-timer", "w1-no-timer", "w1-no-timer", "w2-queued-behind"]);
+
+    // Part 2 (R6-5 + R6-4 action):
+    bridge.notifyTrustedGesture();
+    const act1: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "act-r6-5",
+      expectedStateRevision: 2,
+      payload: { text: "split check" },
+    };
+    bridge.onResult(makeFrameResult("ready", 4, [act1], { sourceRevision: 1, stateRevision: 2 }), "dispatch");
+    const act1Receipts: BridgeResultReceipt[] = [];
+    bridge.adapters.emitAction!(act1, (r) => act1Receipts.push(r));
+
+    // Calling `retryUncertainActionWithStatus` while still `"submitting"` (not uncertain) or with unknown ID:
+    // fails cleanly with `STALE_RECEIPT` and ZERO mutation to session status, budget, or transport!
+    expect(bridge.retryUncertainActionWithStatus("act-r6-5")).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
+    expect(bridge.retryUncertainActionWithStatus("unknown-req-id")).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
+    expect(bridge.session.getActionStatus("act-r6-5")?.submissionStatus).toBe("submitting");
+    expect(sentAction).toHaveLength(1);
+
+    // Split-record case (`R6-5`): mark uncertain directly via `bridge.session.markActionUncertain("act-r6-5")`!
+    // `bridge.retryUncertainActionWithStatus("act-r6-5")` MUST succeed AND transmit Attempt 2!
+    bridge.session.markActionUncertain("act-r6-5", "public session mark");
+    const splitRetry = bridge.retryUncertainActionWithStatus("act-r6-5");
+    expect(splitRetry).toEqual({ ok: true, id: "act-r6-5", attempts: 2 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sentAction).toHaveLength(2);
+    expect(sentAction[1]).toBe(sentAction[0]);
+    // Attempt 2 returned malformed `BOGUS_CODE` denial (`R6-4` no timer) -> immediately marked `uncertain`!
+    expect(bridge.session.getActionStatus("act-r6-5")?.submissionStatus).toBe("uncertain");
+    expect(act1Receipts.at(-1)).toMatchObject({ requestId: "act-r6-5", uncertain: true });
+
+    // Attempt 1's stale late promise resolution is ignored by `sendGeneration`, and Attempt 3 succeeds!
+    releaseActionAttempt1({
+      kind: "denied",
+      identity: IDENTITY,
+      code: "FORBIDDEN",
+      message: "stale attempt 1",
+      requestId: "act-r6-5",
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bridge.session.getActionStatus("act-r6-5")?.submissionStatus).toBe("uncertain");
+
+    expect(bridge.retryUncertainActionWithStatus("act-r6-5")).toEqual({ ok: true, id: "act-r6-5", attempts: 3 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(act1Receipts.at(-1)).toMatchObject({
+      requestId: "act-r6-5",
+      status: "queued for the agent",
+      committedStateRevision: 2,
+    });
+
+    bridge.dispose();
+  });
+
+  it("Concurrent / duplicate initState (msg=47cee363): attaches same-identity waiters across accepted/conflict/denied/uncertain, rejects revision-0/defaults as initialized, fences foreign identity, and never revives retired incarnations", async () => {
+    const runInitScenario = async (mode: "accepted" | "conflict" | "denied" | "uncertain_then_accepted") => {
+      let resolveInit!: (outcome: ProposeStateOutcome) => void;
+      let rejectInit!: (err: Error) => void;
+      let sendCount = 0;
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: `sess-init-${mode}`,
+        transport: {
+          sendStateProposal(input) {
+            sendCount += 1;
+            if (mode === "uncertain_then_accepted" && sendCount === 2) {
+              return Promise.resolve({
+                kind: "accepted",
+                identity: IDENTITY,
+                revision: 1,
+                state: { ready: true },
+                operationId: input.operationId,
+              });
+            }
+            return new Promise<ProposeStateOutcome>((resolve, reject) => {
+              resolveInit = resolve;
+              rejectInit = reject;
+            });
+          },
+        },
+      });
+
+      const inc1 = { name: "inc-1" };
+      const inc2 = { name: "inc-2" };
+      const inc3 = { name: "inc-3" };
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true, surface: inc1 });
+
+      // `revision: 0` push sets `hasFetchedSnapshot` on the coordinator, which MUST NOT be treated as initialized!
+      bridge.applyPush({ identity: IDENTITY, revision: 0, state: {} });
+
+      const init1: BridgeStateEffect = {
+        type: "initState",
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        sourceRevision: 1,
+        operationId: "init-1",
+        expectedRevision: 0,
+        defaults: { ready: true },
+        schemaVersion: 1,
+      };
+      const init2: BridgeStateEffect = { ...init1, operationId: "init-2" };
+      const initForeign: BridgeStateEffect = { ...init1, surfaceId: "ui-foreign", operationId: "init-foreign" };
+      const initWrongGen: BridgeStateEffect = { ...init1, surfaceGeneration: 99, operationId: "init-wrong-gen" };
+
+      const r1: BridgeStateReceipt[] = [];
+      const r2: BridgeStateReceipt[] = [];
+      const rForeign: BridgeStateReceipt[] = [];
+      const rWrongGen: BridgeStateReceipt[] = [];
+
+      bridge.adapters.proposeState(init1, (r) => r1.push(r));
+      expect(sendCount).toBe(1);
+
+      // Foreign identity / generation rejected immediately without attaching or sending!
+      bridge.adapters.proposeState(initForeign, (r) => rForeign.push(r));
+      bridge.adapters.proposeState(initWrongGen, (r) => rWrongGen.push(r));
+      expect(rForeign).toEqual([
+        { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "init-foreign", code: "STALE_RECEIPT" },
+      ]);
+      expect(rWrongGen).toEqual([
+        { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "init-wrong-gen", code: "GENERATION_MISMATCH" },
+      ]);
+      expect(sendCount).toBe(1);
+
+      // Mount `inc2` (retiring `inc1`) while `init-1` is still in flight!
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true, surface: inc2 });
+
+      if (mode === "uncertain_then_accepted") {
+        // First transition `init-1` to `uncertain`, THEN arrive `init-2`!
+        rejectInit(new Error("init timeout"));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(r1).toEqual([expect.objectContaining({ type: "uncertain", operationId: "init-1" })]);
+
+        // `init-2` arriving while `init-1` is `uncertain` MUST NOT receive rev-0 snapshot/defaults!
+        bridge.adapters.proposeState(init2, (r) => r2.push(r));
+        expect(sendCount).toBe(1);
+        expect(r2).toEqual([expect.objectContaining({ type: "uncertain", operationId: "init-2" })]);
+
+        // Retry `init-1` -> settles BOTH `init-1` and `init-2` with their own `operationId`s!
+        bridge.adapters.proposeState({
+          type: "proposeState",
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          sourceRevision: 1,
+          operationId: "init-1",
+          baseRevision: 0,
+          operations: [],
+        }, (r) => r1.push(r));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(sendCount).toBe(2);
+        expect(r1.at(-1)).toEqual({
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "snapshot",
+          operationId: "init-1",
+          revision: 1,
+          state: { ready: true },
+        });
+        expect(r2.at(-1)).toEqual({
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "snapshot",
+          operationId: "init-2",
+          revision: 1,
+          state: { ready: true },
+        });
+        bridge.dispose();
+        return;
+      }
+
+      bridge.adapters.proposeState(init2, (r) => {
+        r2.push(r);
+        // Simulate retired `inc2` attempting to call `bridge.onResult` when late init settles!
+        bridge.onResult(makeFrameResult("ready", 2, [], { sourceRevision: 1, stateRevision: 1 }), "finish", {
+          revisionSpace: "authority",
+          sourceRevision: 1,
+          surface: inc2,
+        });
+      });
+      expect(sendCount).toBe(1);
+
+      // Retire `inc2` too (`bindSource` to `inc3`, then `unbindSource`!) BEFORE `init-1` answers!
+      bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true, surface: inc3 });
+      bridge.unbindSource("retired before init settled");
+      expect(bridge.session.isSourceUnbound).toBe(true);
+
+      if (mode === "accepted") {
+        resolveInit({
+          kind: "accepted",
+          identity: IDENTITY,
+          revision: 1,
+          state: { ready: true },
+          operationId: "init-1",
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        expect(r1).toEqual([
+          { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "snapshot", operationId: "init-1", revision: 1, state: { ready: true } },
+        ]);
+        expect(r2).toEqual([
+          { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "snapshot", operationId: "init-2", revision: 1, state: { ready: true } },
+        ]);
+        // Retired `inc2`'s callback inside `r2` MUST NOT have re-opened the unbound bridge!
+        expect(bridge.session.isSourceUnbound).toBe(true);
+
+        // Re-bind fresh `inc4` -> subsequent `init-3` answers `snapshot` immediately with ZERO new writes!
+        bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 2, frameRevision: 1, finished: true, surface: { name: "inc-4" } });
+        const r3: BridgeStateReceipt[] = [];
+        bridge.adapters.proposeState({ ...init1, operationId: "init-3" }, (r) => r3.push(r));
+        expect(sendCount).toBe(1);
+        expect(r3).toEqual([
+          { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "snapshot", operationId: "init-3", revision: 1, state: { ready: true } },
+        ]);
+      } else if (mode === "conflict") {
+        resolveInit({
+          kind: "conflict",
+          identity: IDENTITY,
+          revision: 4,
+          state: { ready: false, fromPeer: 42 },
+          operationId: "init-1",
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        expect(r1).toEqual([
+          {
+            surfaceId: IDENTITY.surfaceId,
+            surfaceGeneration: 1,
+            type: "snapshot",
+            operationId: "init-1",
+            revision: 4,
+            state: { ready: false, fromPeer: 42 },
+          },
+        ]);
+        expect(r2).toEqual([
+          {
+            surfaceId: IDENTITY.surfaceId,
+            surfaceGeneration: 1,
+            type: "snapshot",
+            operationId: "init-2",
+            revision: 4,
+            state: { ready: false, fromPeer: 42 },
+          },
+        ]);
+        expect(bridge.session.isSourceUnbound).toBe(true);
+      } else {
+        resolveInit({
+          kind: "denied",
+          code: "FORBIDDEN",
+          message: "no write access",
+          operationId: "init-1",
+        } as ProposeStateOutcome);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(r1).toEqual([
+          { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "init-1", code: "FORBIDDEN" },
+        ]);
+        expect(r2).toEqual([
+          { surfaceId: IDENTITY.surfaceId, surfaceGeneration: 1, type: "denied", operationId: "init-2", code: "FORBIDDEN" },
+        ]);
+        expect(bridge.session.currentStateRevision).toBe(0);
+        expect(bridge.session.isSourceUnbound).toBe(true);
+      }
+
+      bridge.dispose();
+    };
+
+    await runInitScenario("accepted");
+    await runInitScenario("conflict");
+    await runInitScenario("denied");
+    await runInitScenario("uncertain_then_accepted");
   });
 });

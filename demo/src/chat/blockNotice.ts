@@ -82,6 +82,18 @@ export type Outcome = OutcomeResult & {
  */
 type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | "no-access";
 /**
+ * The PAGE's word for a withdrawal whose reason is "source-switched" while the interface
+ * is a preview. The bridge (and the session) have one reason, "source-switched", for a
+ * change that is not carried into another program; it covers two different things: the
+ * interface got a NEWER VERSION (a new revision of the host's), and the interface lost
+ * its published source and is being written (a preview). "Replaced by a newer version"
+ * is false for the second: nothing has replaced it yet. Which of the two it is, the pane
+ * knows (the surface says whose revision it runs under), so the sentence is chosen by
+ * that fact: "still being written", as for the request to the agent of the same click
+ * (the bridge's code SOURCE_UNBOUND).
+ */
+export const ENTERED_PREVIEW = "page:entered-preview";
+/**
  * A withdrawn change, by its reason: the session's four (`DropReason`), each with its
  * sentence. What is not one of them by the session's own guard (`isDropReason`: an
  * "unspecified", a word of a later version, nothing at all) is "withdrawn": neutral, and
@@ -89,6 +101,7 @@ type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | 
  * until it has a sentence here.
  */
 function withdrawnWhy(reason: unknown): WriteWhy {
+  if (reason === ENTERED_PREVIEW) return "preview";
   if (!isDropReason(reason)) return "withdrawn";
   switch (reason) {
     case "source-switched": return "replaced";
@@ -106,9 +119,10 @@ type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused
 /**
  * Not sent because the server does not accept this page's access token. The bridge's code
  * for what it refuses locally while it is suspended is FORBIDDEN, which is also a code of
- * the server's own denials. ChatBlock gives the outcome this code when, by the pane's own
- * record, that request was never put on the wire; a FORBIDDEN for a request that WAS sent
- * is the server's refusal and keeps its code, whatever the page's access is by then.
+ * the server's own denials. `outcomeOfEvent` gives the outcome this code when the request
+ * never left the page: the bridge says it refused it before the transport (`local`), or,
+ * by the pane's own record, it was never put on the wire. A FORBIDDEN for a request that
+ * WAS sent is the server's refusal and keeps its code, whatever the page's access is by then.
  */
 export const ACCESS_REFUSED_CODE = "ACCESS_REFUSED";
 const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
@@ -312,6 +326,9 @@ export class GestureBook {
   }
 }
 
+/** The reason a withdrawal is said by: the feeder's own, or the page's `ENTERED_PREVIEW` (see there). For both feeders. */
+export const withdrawalReason = (reason: string | undefined, facts: OutcomeFacts): string | undefined => (reason === "source-switched" && facts.preview === true ? ENTERED_PREVIEW : reason);
+
 /** What the state bridge says of one request (its `onInteractionOutcome`): a result and a code, no words. */
 export interface BridgeOutcomeEvent {
   kind: "write" | "action";
@@ -321,30 +338,44 @@ export interface BridgeOutcomeEvent {
   code?: string;
   /** Of a "withdrawn" write: the bridge's enumerated reason. */
   reason?: string;
+  /** The bridge refused it itself, before its transport was ever called. (It says nothing of the wire for a request that was handed over.) */
+  local?: boolean;
+}
+/** What the HOST knows about a request and its pane, beside the bridge's account. */
+export interface OutcomeFacts {
+  /** The pane's own record: this request was put on the wire (hostAdapter.ts, wasSent). Unknown: taken as sent. */
+  sent?: boolean;
+  /** The surface is a preview now (it runs under no revision of the host's). */
+  preview?: boolean;
 }
 /**
  * The bridge's account of a request as this file's Outcome. null: nothing to say on the
  * block's line (a WRITE without an answer is said by the surface itself, in its own
  * "unconfirmed" note with the way to ask again; an unknown result is not guessed at).
  */
-export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook): Outcome | null {
+export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook, facts: OutcomeFacts = {}): Outcome | null {
+  // FORBIDDEN for a request that never left the page (refused in the bridge before the
+  // transport, or never put on the wire by the transport): "not sent, no access". For one
+  // that was sent it is the server's own refusal and stays that.
+  const code = event.code === "FORBIDDEN" && (event.local === true || facts.sent === false) ? { code: ACCESS_REFUSED_CODE } : event.code ? { code: event.code } : {};
   if (event.kind === "write") {
     const id = event.operationId ?? "";
     const at = { gesture: book.of("write", id), request: `w:${id}` };
     if (event.result === "saved") return { kind: "write", result: "saved", ...at };
     if (event.result === "conflict") return { kind: "write", result: "conflict", ...at };
     // "unsupported" is the bridge's word for a denial with the code UNSUPPORTED_CAPABILITY: said by its code.
-    if (event.result === "denied" || event.result === "unsupported") return { kind: "write", result: "denied", ...(event.code ? { code: event.code } : {}), ...at };
+    if (event.result === "denied" || event.result === "unsupported") return { kind: "write", result: "denied", ...code, ...at };
     // The bridge held it and withdrew it before it was ever sent: said by its reason, as the session's withdrawals are.
-    if (event.result === "withdrawn") return { kind: "write", result: "withdrawn", reason: event.reason, ...at };
+    if (event.result === "withdrawn") return { kind: "write", result: "withdrawn", reason: withdrawalReason(event.reason, facts), ...at };
     return null;
   }
   const id = event.requestId ?? "";
   const at = { gesture: book.of("action", id), request: `a:${id}` };
-  const code = event.code ? { code: event.code } : {};
   if (event.result === "sent") return { kind: "action", result: "sent", ...at };
   if (event.result === "conflict") return { kind: "action", result: "conflict", ...at };
-  if (event.result === "not-sent" || event.result === "denied" || event.result === "uncertain") return { kind: "action", result: event.result, ...code, ...at };
+  // An unanswered request is unanswered whatever its code: it is not "not sent".
+  if (event.result === "uncertain") return { kind: "action", result: "uncertain", ...(event.code ? { code: event.code } : {}), ...at };
+  if (event.result === "not-sent" || event.result === "denied") return { kind: "action", result: event.result, ...code, ...at };
   return null;
 }
 

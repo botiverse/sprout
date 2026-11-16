@@ -19,8 +19,8 @@
  *     commits both or neither);
  *   - `subscribeStatePush`: the connection's snapshots of this surface;
  *   - the rules of THIS page's transport. An ANSWER TO A REQUEST is only: the engine's
- *     outcome, checked to be one of that route's for that request's id and this surface
- *     (`proposeOutcomeOf` / `actionOutcomeOf`), or the server's refusal of that request's body
+ *     outcome, which the bridge checks to be one of that route's for that request's id and
+ *     this surface (`outcomeIn` below), or the server's refusal of that request's body
  *     (`refusesBody` below). Everything else says nothing about the request and is thrown,
  *     which the bridge turns into an uncertain request that keeps its id: no answer, a 5xx
  *     (also 503 RESULT_UNCONFIRMED and NOT_READY of a halted server), a 401/403 (the server
@@ -39,7 +39,7 @@
  */
 import type { SproutCallKind, SproutHostAdapters, SproutResultInfo } from "@genui/renderer-react";
 import type { FrameResult } from "@genui/session";
-import { attachDomActivation, createSurfaceHostBridge, isActionDenialCode, isStateDenialCode } from "@sprout-ui/state-action";
+import { attachDomActivation, createSurfaceHostBridge } from "@sprout-ui/state-action";
 import type { BridgeFrameResultLike, BridgeInteractionOutcomeEvent, BridgeResultReceipt, EmitActionOutcome, ProposeStateOutcome, SurfaceHostBridge, SurfaceHostTransport, SurfaceIdentity, UncertainRetryResult } from "@sprout-ui/state-action";
 import { sameIdentity } from "../../demo-server/src/wire";
 import { ServerError } from "./serverClient";
@@ -81,8 +81,7 @@ export interface PaneHost {
    * A change that was saved WITH a request to the agent travels inside that request under
    * an id the bridge makes for the save, and is answered under its own: each such change is
    * recorded under its own id too, when (and only when) that request is really made. Which
-   * changes those are is read from the dispatch they came from (`onResult`: the changes
-   * and the request of one handler run), not from any timing.
+   * changes those are is said by the bridge with the request (`gesture.coalescedOperationIds`).
    */
   wasSent(kind: "write" | "action", id: string): boolean;
   /** The shared bridge itself (tests; nothing in the page reaches into it). */
@@ -130,69 +129,17 @@ export const PAGE_RETRY_BUDGET = { maxAttempts: 5, maxElapsedMs: 10 * 60_000 } a
 const refusesBody = (error: unknown): error is ServerError =>
   error instanceof ServerError && ((error.status === 400 && error.code === "INVALID_REQUEST") || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE"));
 
-/** ServerError.code of an answer that carries no outcome of the request it was given for. */
-const NO_OUTCOME = "NO_OUTCOME";
-const notAnOutcome = (why: string) => new ServerError(0, NO_OUTCOME, `the server's answer is not an outcome of this request (${why})`);
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const isRevision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-/** A surface identity on the wire, and the pane's own. */
-const isOwn = (value: unknown, identity: SurfaceIdentity): boolean =>
-  isObject(value) && typeof value.scopeId === "string" && typeof value.surfaceId === "string" && typeof value.surfaceGeneration === "number" && typeof value.stateSchemaVersion === "number" && sameIdentity(value as unknown as SurfaceIdentity, identity);
-
 /**
- * THE BOUNDARY of an answer. What the routes return is the library's `ProposeStateOutcome`
- * / `EmitActionOutcome` (types.ts), and a body is one of them only when it is checked to
- * be: a kind that route returns, every field that kind requires, with a legal value, for
- * THIS request (its id) and THIS surface (the pane's identity). The denial codes are the
- * library's lists (`isStateDenialCode`, `isActionDenialCode`), not a copy. Anything else
- * (an unknown kind, a missing field, a code that is not one, another surface, another id)
- * is not an answer: thrown, so the request is unconfirmed under its id AT ONCE, and the
- * person can ask again. (The bridge checks the shape at its own entry too, and what it
- * does with a body that is none is different: it ignores it without a word, the request
- * stays "in flight", and only its no-answer timer, 10 s on this page and none by default,
- * makes it unconfirmed. So this check is kept: it is this transport's rule of what an
- * answer is, and the bridge's is the net behind it.)
- * A `denied` may come without an identity (demo-server's own denials of an action do,
- * app.ts `deny`); when it has one it must be the pane's.
+ * The outcome in a body the server gave for a request (200, or 429 / 507 with an outcome).
+ * WHETHER IT IS ONE is the bridge's check, at its entry: a kind that route returns, every
+ * field that kind requires, the request's own id, this surface's identity, a denial code
+ * from the library's lists. A body that fails it (also: no outcome at all) makes that
+ * attempt unconfirmed at once, under its id, with what waits behind it held. This
+ * transport used to make the same check itself; it would be a copy now, and is gone
+ * (paneAnswers.test.ts holds the cases, through whichever layer decides). What stays here
+ * is what the bridge cannot know: that an HTTP exchange failed around the request.
  */
-function proposeOutcomeOf(answer: unknown, identity: SurfaceIdentity, operationId: string): ProposeStateOutcome {
-  const outcome = isObject(answer) ? answer.outcome : undefined;
-  if (!isObject(outcome)) throw notAnOutcome("no outcome");
-  if (outcome.operationId !== operationId) throw notAnOutcome("another operation's");
-  if (outcome.kind === "accepted" || outcome.kind === "conflict") {
-    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
-    if (!isRevision(outcome.revision) || !isObject(outcome.state)) throw notAnOutcome(`a malformed "${outcome.kind}"`);
-    if (outcome.kind === "accepted" && outcome.committedRevision !== undefined && !isRevision(outcome.committedRevision)) throw notAnOutcome('a malformed "accepted"');
-    return outcome as unknown as ProposeStateOutcome;
-  }
-  if (outcome.kind === "denied") {
-    if (outcome.identity !== undefined && !isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
-    if (!isStateDenialCode(outcome.code) || typeof outcome.message !== "string") throw notAnOutcome('a malformed "denied"');
-    return outcome as unknown as ProposeStateOutcome;
-  }
-  throw notAnOutcome("an unknown kind");
-}
-function actionOutcomeOf(answer: unknown, identity: SurfaceIdentity, requestId: string): EmitActionOutcome {
-  const outcome = isObject(answer) ? answer.outcome : undefined;
-  if (!isObject(outcome)) throw notAnOutcome("no outcome");
-  if (outcome.requestId !== requestId) throw notAnOutcome("another request's");
-  if (outcome.kind === "receipt") {
-    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
-    if (typeof outcome.actionId !== "string" || outcome.actionId === "" || !isRevision(outcome.committedStateRevision) || !isObject(outcome.state) || (outcome.status !== "queued" && outcome.status !== "duplicate") || (outcome.stateRevision !== undefined && !isRevision(outcome.stateRevision))) throw notAnOutcome('a malformed "receipt"');
-    return outcome as unknown as EmitActionOutcome;
-  }
-  if (outcome.kind === "conflict") {
-    if (!isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
-    if (!isRevision(outcome.currentStateRevision) || !isObject(outcome.state)) throw notAnOutcome('a malformed "conflict"');
-    return outcome as unknown as EmitActionOutcome;
-  }
-  if (outcome.kind === "denied") {
-    if (outcome.identity !== undefined && !isOwn(outcome.identity, identity)) throw notAnOutcome("not this surface's");
-    if (!isActionDenialCode(outcome.code) || typeof outcome.message !== "string") throw notAnOutcome('a malformed "denied"');
-    return outcome as unknown as EmitActionOutcome;
-  }
-  throw notAnOutcome("an unknown kind");
-}
+const outcomeIn = <T>(answer: unknown): T => (typeof answer === "object" && answer !== null ? (answer as { outcome?: unknown }).outcome : undefined) as T;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** An answer that is never given: of a pane whose log was replaced. */
@@ -229,12 +176,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       wired.delete(id);
     }
   };
-  /**
-   * For each request to the agent: the changes made in the SAME handler run (the same
-   * dispatch result), by their own operation ids. When the bridge sends that request with
-   * the changes inside it (`saveOperations`), these are the changes that are on the wire.
-   */
-  const savedWith = new Map<string, string[]>();
   async function asked<T>(ids: () => readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
     if (disposed || replaced()) return never();
     const latency = options.latency();
@@ -265,15 +206,15 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       asked<ProposeStateOutcome>(
         () => [`w:${input.operationId}`],
         // 507: the server's record quota, with a denied outcome in the body.
-        async () => proposeOutcomeOf(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), identity, input.operationId),
+        async () => outcomeIn<ProposeStateOutcome>(await connection.request<unknown>("POST", "/api/state/propose", { viewerId, input }, [200, 507])),
         (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
       ),
     sendAction: (input, gesture) =>
       asked<EmitActionOutcome>(
-        // Changes saved with the action travel in it: the bridge's id for the save, and each change's own id.
-        () => [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`, ...(savedWith.get(input.requestId) ?? []).map((id) => `w:${id}`)] : [])],
+        // Changes saved with the action travel in it: the bridge's id for the save, and each change's own id, which the bridge names (`coalescedOperationIds`).
+        () => [`a:${input.requestId}`, ...(input.saveOperations ? [`w:${input.saveOperations.operationId}`, ...(gesture.coalescedOperationIds ?? []).map((id) => `w:${id}`)] : [])],
         // 429: over the quota, with a denied outcome in the body.
-        async () => actionOutcomeOf(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), identity, input.requestId),
+        async () => outcomeIn<EmitActionOutcome>(await connection.request<unknown>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507])),
         (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
       ),
     // demo-server commits an action's saveOperations with the action, or neither.
@@ -291,9 +232,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     sessionInstanceId: crypto.randomUUID(),
     transport,
     uncertainAfterMs: options.uncertainAfterMs ?? 10_000,
-    // The clock for the bounds of asking again, given explicitly: without one the bridge
-    // asks the coordinator about a change's retry with no time, and the window is not applied.
-    now: () => Date.now(),
     // demo-server's request validators take exactly the fields of its wire and refuse any
     // other (validate.ts, parsePropose / parseAction): the envelopes go out without the
     // library's optional `clientSessionId`, as its option for such a wire provides.
@@ -317,18 +255,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     adapters: made.adapters as unknown as PaneHost["adapters"],
     onResult(result, kind, info) {
       if (disposed || replaced()) return;
-      if (kind === "dispatch") {
-        // One handler run: its changes and its requests to the agent (see savedWith).
-        const effects = result.effects as readonly { type: string; operationId?: string; requestId?: string }[];
-        const changes = effects.flatMap((effect) => (effect.type === "proposeState" && typeof effect.operationId === "string" ? [effect.operationId] : []));
-        if (changes.length > 0) {
-          for (const effect of effects) if (effect.type === "emitAction" && typeof effect.requestId === "string") savedWith.set(effect.requestId, changes);
-          for (const id of savedWith.keys()) {
-            if (savedWith.size <= 256) break;
-            savedWith.delete(id);
-          }
-        }
-      }
       made.onResult(result as unknown as BridgeFrameResultLike, kind, info);
     },
     attach(element) {

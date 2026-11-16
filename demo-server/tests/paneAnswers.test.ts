@@ -409,26 +409,39 @@ describe("how often an unanswered request may be asked again", () => {
   });
 });
 
-describe("the bridge's own check of an outcome's shape (why the transport keeps its own)", () => {
-  it("handed a body that is no outcome of the route, the bridge says nothing and keeps the request 'in flight': only its no-answer timer makes it unconfirmed", async () => {
+describe("who checks an outcome's shape: the bridge, at its entry (the transport hands the body's outcome on as it came)", () => {
+  it("handed a body that is no outcome of the route, the bridge makes that attempt unconfirmed AT ONCE (no timer), under its id, holds what waits behind it, and a later valid answer settles it", async () => {
     const identity = ident("editor-block", "demo-message-1");
     const events: string[] = [];
+    let valid = false;
+    const asked: string[] = [];
     const bridge = createSurfaceHostBridge({
-      identity, actorId: "viewer:a", sessionInstanceId: "s-1", uncertainAfterMs: 300,
-      transport: { sendStateProposal: async (input) => ({ kind: "unknown", identity, operationId: input.operationId }) as never },
-      onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}`),
+      identity, actorId: "viewer:a", sessionInstanceId: "s-1",
+      // No `uncertainAfterMs`: nothing here is the work of a timer.
+      transport: { sendStateProposal: async (input) => {
+        asked.push(input.operationId);
+        return (valid ? { kind: "accepted", identity, revision: 1, state: { x: 1 }, operationId: input.operationId } : { kind: "unknown", identity, operationId: input.operationId }) as never;
+      } },
+      onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}${"code" in event && event.code ? `:${event.code}` : ""}`),
     });
     stops.push(() => bridge.dispose());
     const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => false, wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
     surface.source(1);
     const receipts: StateReceipt[] = [];
     surface.dispatch({ write: [["x", 1]], id: "w.1", reply: (r) => receipts.push(r) });
-    await sleep(150);
-    // Nothing yet: not refused (good), and not said to be unconfirmed either.
-    expect(receipts).toEqual([]);
-    expect(events).toEqual([]);
-    expect(bridge.session.inFlightStatus).not.toBe("uncertain");
-    await until(() => receipts.length === 1, "the timer's word");
+    await until(() => receipts.length === 1, "the bridge's word");
     expect(receipts[0]).toMatchObject({ type: "uncertain", operationId: "w.1" });
+    expect(events).toEqual(["write:uncertain:STATE_UNCERTAIN"]);
+    // What is made behind it waits.
+    const behind: StateReceipt[] = [];
+    surface.dispatch({ write: [["y", 2]], id: "w.2", reply: (r) => behind.push(r) });
+    await sleep(60);
+    expect(behind).toEqual([]);
+    expect(asked).toEqual(["w.1"]);
+    valid = true;
+    surface.retry("w.1", (r) => receipts.push(r));
+    await until(() => receipts.length === 2, "the valid answer");
+    expect(receipts[1]).toMatchObject({ type: "accepted", operationId: "w.1", revision: 1 });
+    expect(asked.slice(0, 2)).toEqual(["w.1", "w.1"]);
   });
 });

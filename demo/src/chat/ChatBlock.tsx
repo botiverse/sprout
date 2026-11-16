@@ -19,7 +19,7 @@ import type { PaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { ACCESS_REFUSED_CODE, BLOCK_NO_ACCESS, GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
+import { BLOCK_NO_ACCESS, GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters, withdrawalReason } from "./blockNotice";
 import type { CheckResult, NoticeState, Waiting } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -240,6 +240,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // pane's own record of what it sent). The page's access at this moment says nothing about
     // that: a request sent long ago can be answered after another one was refused access.
     const sent = paneRef.current?.wasSent(event.kind, event.kind === "write" ? event.operationId : event.requestId) ?? true;
+    // And whether the surface is a preview at this moment (for why a held change was withdrawn: blockNotice.ts, ENTERED_PREVIEW).
+    const preview = space.current.revisionSpace !== "authority";
     queueMicrotask(() => {
     // How the bridge says a request of the person ended: a result and a code, never words.
     // Taken after the surface has had the receipt (the bridge says it just before it hands the
@@ -250,7 +252,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (event.result === "uncertain") unsure.current.action.add(event.requestId);
       else if (unsure.current.action.delete(event.requestId)) checked("action", null);
     }
-    const outcome = outcomeOfEvent(event, book);
+    const outcome = outcomeOfEvent(event, book, { sent, preview });
     if (!outcome) return;
     // One withdrawal, one line: the session may list the same change (onResult below).
     if (outcome.kind === "write" && outcome.result === "withdrawn" && !firstWithdrawal(event.kind === "write" ? event.operationId : "")) return void madeAt.current.delete(outcome.request ?? "");
@@ -260,11 +262,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // while you were using it" only when a new version reached this page since the request
     // was made; when none did, the page does not know why, and says only that it cannot save.
     const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
-    // FORBIDDEN for a request that was NEVER put on the wire is the bridge's own refusal of it
-    // while it is suspended for want of access (hostAdapter.ts): "not sent, no access". For a
-    // request that was sent it is the server's answer to it, and is said as the server's
-    // refusal, whatever the page's access is now.
-    const said = outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome.code === "FORBIDDEN" && !sent && outcome.result !== "uncertain" ? { ...outcome, code: ACCESS_REFUSED_CODE } : outcome;
+    const said = outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome;
     noticed(reduceNotice(noticeState.current, said));
     });
   } }) : null));
@@ -410,11 +408,12 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     const held = (result.droppedOperations ?? []).filter((dropped) => !madeAt.current.has(`w:${dropped.operationId}`) && firstWithdrawal(dropped.operationId));
     if (held.length > 0) {
       const gesture = book.of("write", held[0]!.operationId);
-      for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: dropped.reason, gesture, request: `w:${dropped.operationId}` }));
+      for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: withdrawalReason(dropped.reason, { preview: resultInfo.revisionSpace !== "authority" }), gesture, request: `w:${dropped.operationId}` }));
     }
+    // Before the bridge is told: what it says in this call is about the surface as it is now.
+    space.current = resultInfo;
     // With whose numbers the result's source revision is (the host's, or none): the bridge sends under the host's only.
     pane?.onResult(result, kind, resultInfo);
-    space.current = resultInfo;
     info.current.status = result.status;
     if (result.frame) {
       info.current.nodes = result.frame.stats.nodes;

@@ -6,7 +6,7 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_STOPPED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
+import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_STOPPED, ENTERED_PREVIEW, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters, withdrawalReason } from "../../demo/src/chat/blockNotice";
 import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
@@ -545,6 +545,45 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     }
     // FORBIDDEN that is the server's own denial (the page is accepted) stays what it is.
     expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "denied", code: "FORBIDDEN" }).notice!)).toContain("the server refused it");
+  });
+
+  it("FORBIDDEN is 'not sent, no access' only for a request that never left the page: refused in the bridge before the transport (`local`), or never put on the wire by the pane's record; a sent request's FORBIDDEN is the server's refusal", () => {
+    const one = (event: Parameters<typeof outcomeOfEvent>[0], facts?: Parameters<typeof outcomeOfEvent>[2]) => outcomeOfEvent(event, new GestureBook(), facts)!;
+    const write = { kind: "write" as const, operationId: "w.1", result: "denied", code: "FORBIDDEN" };
+    const action = { kind: "action" as const, requestId: "a.1", result: "not-sent", code: "FORBIDDEN" };
+    // Sent (the pane's record), not local: the server's word.
+    expect(one(write, { sent: true }).code).toBe("FORBIDDEN");
+    expect(one({ ...action, result: "denied" }, { sent: true }).code).toBe("FORBIDDEN");
+    // No facts given: nothing is rewritten.
+    expect(one(write).code).toBe("FORBIDDEN");
+    // Refused in the bridge before the transport.
+    expect(one({ ...write, local: true }, { sent: true }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one({ ...action, local: true }).code).toBe(ACCESS_REFUSED_CODE);
+    // Handed to the transport, which never made the request (the pane's record).
+    expect(one(write, { sent: false }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one(action, { sent: false }).code).toBe(ACCESS_REFUSED_CODE);
+    // `local` on another code changes nothing; an unanswered request stays unanswered, with its code.
+    expect(one({ ...write, code: "SOURCE_UNBOUND", local: true }, { sent: false }).code).toBe("SOURCE_UNBOUND");
+    expect(one({ kind: "action", requestId: "a.1", result: "uncertain", code: "FORBIDDEN", local: true }, { sent: false })).toMatchObject({ result: "uncertain", code: "FORBIDDEN" });
+  });
+
+  it("a change withdrawn with the reason 'source-switched' while the surface is a PREVIEW is said as 'still being written', not as 'replaced by a newer version' (nothing has replaced it); at a new revision it is 'replaced'", () => {
+    const event = { kind: "write" as const, operationId: "w.1", result: "withdrawn", reason: "source-switched" };
+    const STILL = "That change was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.";
+    const inPreview = outcomeOfEvent(event, new GestureBook(), { preview: true })!;
+    expect(inPreview).toMatchObject({ result: "withdrawn", reason: ENTERED_PREVIEW });
+    expect(noticeText(reduceNotice(NO_NOTICE, inPreview).notice!)).toBe(STILL);
+    expect(noticeText(reduceNotice(NO_NOTICE, inPreview).notice!)).not.toContain("replaced");
+    const atRevision = outcomeOfEvent(event, new GestureBook(), { preview: false })!;
+    expect(noticeText(reduceNotice(NO_NOTICE, atRevision).notice!)).toContain("replaced by a newer version");
+    // The same for the session's feeder, and only for that one reason.
+    expect(withdrawalReason("source-switched", { preview: true })).toBe(ENTERED_PREVIEW);
+    for (const reason of ["concurrent-state", "conflict", "denied", "unspecified", undefined]) expect(withdrawalReason(reason, { preview: true })).toBe(reason);
+    // With the request to the agent of the same click (the bridge's SOURCE_UNBOUND): one sentence.
+    const book = new GestureBook();
+    book.note([{ type: "proposeState", operationId: "w.1" }, { type: "emitAction", requestId: "a.1" }]);
+    const both = [outcomeOfEvent(event, book, { preview: true })!, outcomeOfEvent({ kind: "action", requestId: "a.1", result: "not-sent", code: "SOURCE_UNBOUND" }, book, { preview: true })!].reduce(reduceNotice, NO_NOTICE);
+    expect(noticeText(both.notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
   });
 
   it("the result of 'Check again' is read from the bridge's code", () => {

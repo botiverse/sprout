@@ -965,7 +965,13 @@ export class SurfaceImpl implements Surface {
       return;
     }
     if (Object.keys(defaults).length === 0) return;
-    this.cur!.effects.push({ type: "initState", ...this.effectBase(), expectedRevision: 0, defaults, schemaVersion: this.options.stateSchemaVersion ?? 1 });
+    // An initialisation is a request like a write: it needs an id that cannot repeat.
+    const operationId = this.newId("operation");
+    if (operationId === null) {
+      this.report("UNSUPPORTED_CAPABILITY", "state", "the shared state's defaults were not proposed: the host gave no unique operation id");
+      return;
+    }
+    this.cur!.effects.push({ type: "initState", ...this.effectBase(), operationId, expectedRevision: 0, defaults, schemaVersion: this.options.stateSchemaVersion ?? 1 });
   }
 
   // ---- events ------------------------------------------------------------------------------

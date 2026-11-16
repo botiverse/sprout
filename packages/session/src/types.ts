@@ -113,8 +113,12 @@ export type Effect =
    *  0): a PROPOSAL of the program's useSharedState defaults. Only the trusted host
    *  creates (if absent) and answers with a `snapshot` receipt: the state it created, or
    *  the state that already existed (the surface not having a snapshot does not mean the
-   *  server has no state). `schemaVersion` is SurfaceOptions.stateSchemaVersion. */
-  | { type: "initState"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; expectedRevision: 0; defaults: Record<string, JsonValue>; schemaVersion: number }
+   *  server has no state). `schemaVersion` is SurfaceOptions.stateSchemaVersion.
+   *  `operationId`: the id of this initialisation request, from the same generator as a
+   *  write's (unique across mounts): a host retries with it, and tells this request from
+   *  another viewer's or from the proposal of a later source. The answer is still a
+   *  snapshot; it may carry the id back. */
+  | { type: "initState"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; operationId: string; expectedRevision: 0; defaults: Record<string, JsonValue>; schemaVersion: number }
   /** raft.reply(text) -> action "reply", payload { text }. */
   | { type: "emitAction"; surfaceId: string; surfaceGeneration?: number; sourceRevision: number; action: string; requestId: string; expectedStateRevision: number; payload: JsonValue }
   /** raft.openLink(url), http(s) only. */
@@ -135,7 +139,9 @@ export type StateReceipt = ReceiptIdentity &
     | { type: "accepted"; operationId: string; revision: number; state: Record<string, JsonValue> }
     | { type: "conflict"; operationId: string; revision: number; state: Record<string, JsonValue> }
     | { type: "denied"; operationId: string; code: string }
-    | { type: "snapshot"; revision: number; state: Record<string, JsonValue> }
+    /** `operationId`: present when the snapshot answers an initState request (its id). A
+     *  snapshot without one synchronises the state and answers no particular request. */
+    | { type: "snapshot"; revision: number; state: Record<string, JsonValue>; operationId?: string }
   );
 
 /** The answer to an emitAction. `state` (with `committedStateRevision`) is applied like a snapshot. */

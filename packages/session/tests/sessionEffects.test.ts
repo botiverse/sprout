@@ -104,7 +104,27 @@ describe("effects of a finished surface", () => {
 
   it("offers the defaults once for a state that does not exist (create-if-absent)", () => {
     const { surface, first } = ready();
-    expect(first.effects).toEqual([{ type: "initState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, expectedRevision: 0, defaults: { done: [], title: "list" }, schemaVersion: 1 }]);
+    expect(first.effects).toEqual([{ type: "initState", surfaceId: "s1", surfaceGeneration: 4, sourceRevision: 1, operationId: expect.stringMatching(/^[0-9a-f]{32}\.\d+$/), expectedRevision: 0, defaults: { done: [], title: "list" }, schemaVersion: 1 }]);
+    // DECISIONS-step5 item 13: the proposal has an operation id of its own: another mount
+    // (a second viewer, a reload) and a later source's proposal each have another one,
+    // and a write of the same surface never shares it.
+    const initId = (first.effects[0] as { operationId: string }).operationId;
+    const again = ready();
+    const otherId = (again.first.effects[0] as { operationId: string }).operationId;
+    expect(otherId).not.toBe(initId);
+    const later = again.surface.setSource({ revision: 2, source: TODO.replace('"list"', '"list 2"'), finished: true });
+    const laterId = (later.effects.find((e) => e.type === "initState") as { operationId: string }).operationId;
+    expect(new Set([initId, otherId, laterId]).size).toBe(3);
+    // The answer is a snapshot; one that names the request is taken like any other.
+    expect(again.surface.applyState({ type: "snapshot", operationId: laterId, revision: 1, state: { done: ["a"], title: "saved" } }).diagnostics).toEqual([]);
+    expect(label(again.surface)).toBe("saved:a");
+    again.surface.dispose();
+    // Without a unique id the defaults are not proposed (and it is said), rather than sent under an id that could repeat.
+    const noIds = surfaceOf(prepared, { host: { now: () => 0, newId: () => "" } });
+    const refused = noIds.setSource({ revision: 1, source: TODO, finished: true });
+    expect(refused.effects).toEqual([]);
+    expect(refused.diagnostics.map((d) => d.code)).toEqual(["UNSUPPORTED_CAPABILITY"]);
+    noIds.dispose();
     surface.dispose();
     const known = ready({ initialState: { revision: 3, state: { done: ["b"], title: "saved" } } });
     expect(known.first.effects).toEqual([]);

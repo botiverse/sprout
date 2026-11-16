@@ -160,7 +160,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     if (!chain) {
       // The create-if-absent initialisation: the session takes its answer as a snapshot.
       if (initReply?.id === outcome.operationId) {
-        if (outcome.kind !== "denied") initReply.reply({ type: "snapshot", ...where, revision: outcome.revision, state: asState(outcome.state) });
+        if (outcome.kind !== "denied") initReply.reply({ type: "snapshot", ...where, operationId: outcome.operationId, revision: outcome.revision, state: asState(outcome.state) });
         initReply = null;
       }
     } else if (outcome.kind === "accepted" && discards === before && !chain.broken) {
@@ -233,7 +233,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       proposeState(effect, reply) {
         if (effect.type === "initState") {
           // Exactly one create-if-absent per finished source, with its own operation id.
-          const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject);
+          const proposal = coordinator.buildCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
           drain();
           if (!proposal) return;
           initReply = { id: proposal.operationId, reply };

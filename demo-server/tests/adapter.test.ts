@@ -58,7 +58,7 @@ async function setup(options: Partial<ServerOptions> = {}) {
     return {
       host, log, receipts, pushed, results,
       gesture: (isTrusted = true) => listener!({ isTrusted }),
-      init: (defaults: Record<string, never> | Record<string, unknown>) => host.adapters.proposeState!({ type: "initState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, expectedRevision: 0, defaults: defaults as never, schemaVersion: 1 }, (r) => receipts.push(r)),
+      init: (defaults: Record<string, never> | Record<string, unknown>) => host.adapters.proposeState!({ type: "initState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId: `${name}.init`, expectedRevision: 0, defaults: defaults as never, schemaVersion: 1 }, (r) => receipts.push(r)),
       write: (operations: [string, unknown][], baseRevision = 0) => {
         const operationId = `${name}.${++op}`;
         host.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision, operations: operations.map(([key, value]) => ({ op: "set" as const, key, value: value as never })) }, (r) => receipts.push(r));
@@ -76,7 +76,7 @@ describe("shared state through the coordinator", () => {
     const a = await pane("a");
     a.init({ done: {}, note: "A's default" });
     await until(() => a.receipts.length === 1, "the answer to the init");
-    expect(a.receipts[0]).toMatchObject({ type: "snapshot", surfaceId: "editor-block", surfaceGeneration: 1, revision: 1, state: { note: "A's default" } });
+    expect(a.receipts[0]).toMatchObject({ type: "snapshot", operationId: "a.init", surfaceId: "editor-block", surfaceGeneration: 1, revision: 1, state: { note: "A's default" } });
     const b = await pane("b");
     // B connected after the state existed: it has the snapshot and proposes no defaults over it.
     await until(() => b.pushed.length === 1, "the snapshot on connect");
@@ -84,9 +84,9 @@ describe("shared state through the coordinator", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(b.receipts).toEqual([]);
     expect(read()).toMatchObject({ revision: 1, state: { note: "A's default" } });
-    // The init went out under an id of its own, as this viewer's.
+    // The init went out under the session's operation id, as this viewer's.
     const file = JSON.parse(server.app["lastGood"] as string) as { engine: string };
-    expect(file.engine).toMatch(/viewer:a\\",\\"[0-9a-f-]{36}:init:1\\"\]/);
+    expect(file.engine).toContain(String.raw`[\"viewer:a\",\"a.init\"]`);
   });
 
   it("an accepted write is answered once; the other viewer gets it as a snapshot; the writer does not get its own echo", async () => {

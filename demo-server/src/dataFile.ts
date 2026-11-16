@@ -28,23 +28,46 @@
  *      with the same generation, schema version, revision, state and last writer, the same
  *      idempotency keys (write results, action receipts) with the same revisions and
  *      action ids, the same outbox in the same order, the same action counter;
- *   3. the original file is copied, byte for byte, to
- *      `sprout-demo.json.premigration-<first 16 hex of its sha256>` (0600, fsynced, read
- *      back and compared; one that is there already must be the same bytes);
- *   4. the new file, `{ format: 1, engine: <the V2 text the strict import accepted, as it
- *      exports it again>, host: <the host part, untouched> }`, is written beside the
- *      original (temp file, fsync), renamed over it, the directory fsynced, and read back.
+ *   3. BACKUP. The original file is copied, byte for byte, to
+ *      `sprout-demo.json.premigration-<first 16 hex of its sha256>` (0600; every byte
+ *      written, fsynced, read back and compared; the directory synced). One that is there
+ *      already must be the same bytes;
+ *   4. TEMP. The new file, `{ format: 1, engine: <the V2 text the strict import accepted,
+ *      as it exports it again>, host: <the host part, untouched> }`, is written BESIDE the
+ *      original (every byte, fsync) and read back and compared, size and content, BEFORE
+ *      anything is done with it;
+ *   5. RENAME over the original;
+ *   6. CONFIRM: the directory is synced, and the file is read back and compared again.
  *
  * The host part is not looked into and not changed: the message log, the deliveries with
  * their journals, the turns, the surfaces, the counters and the log's identity are the
- * same values after as before. Only after step 4 does the server go on: it loads the new
+ * same values after as before. Only after step 6 does the server go on: it loads the new
  * file like any other, delivers again what was accepted and not finished, and takes writes.
  *
- * ANY FAILURE, at any step, is a DataFileError: the original file is byte for byte what it
- * was, no engine is started (an EMPTY one least of all), and the server does not become
- * ready (server.ts: it stays up, answers 503 NOT_READY, and says why at /api/health).
- * Steps 1 and 2 write nothing at all. A failure in step 3 or 4 can leave the backup (a
- * copy of the original; harmless, and the next start accepts it) and never a temp file.
+ * ANY FAILURE, at any step, is a DataFileError: no engine is started (an EMPTY one least
+ * of all), and the server does not become ready (server.ts: it stays up, answers 503
+ * NOT_READY, and says why at /api/health). What is true of the FILE depends on the step,
+ * and the error says which (`DataFileError.fileReplaced`, and the reason's words):
+ *
+ *   steps 1, 2          nothing was written at all. The original is unchanged.
+ *   steps 3, 4, 5       LEGACY_MIGRATION_WRITE_FAILED. The original is unchanged (a rename
+ *                       that fails did not happen). No temp file stays. A backup this run
+ *                       made stays only when it was complete and synced; a backup that
+ *                       could not be finished is removed again.
+ *   step 6              LEGACY_MIGRATION_UNCONFIRMED. THE ORIGINAL HAS BEEN REPLACED by the
+ *                       migrated file, and it is not known that the disk will keep that
+ *                       (the directory sync failed), or that the file is what was written
+ *                       (the read-back differs). The original's bytes are in the backup,
+ *                       which was verified before. The server does NOT go on with a file
+ *                       it could not confirm: no delivery is resumed, no write is taken.
+ *                       RECOVERY, by the operator: start the server again. It reads the
+ *                       file that is really there: a V2 file is loaded like any other (the
+ *                       migration is over), a legacy one (the rename did not last) is
+ *                       migrated again, a damaged one is refused. Or: stop it and put the
+ *                       backup back (see ROLLBACK), which undoes the migration.
+ *
+ * Cleaning up after an error (removing the temp file, looking at what is on disk) cannot
+ * change which error is reported: a cleanup that fails is passed over.
  *
  * ROLLBACK. A server from before the engine's rewrite must NEVER read a migrated file: it
  * does not check the format, would load V2 records as if they were its own and answer
@@ -54,8 +77,10 @@
  * after the migration is lost by that; there is no way to carry it back.
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { fileErrorText, fsyncDirectory, nodeFs, removeQuietly, verifyFile, writeFileSynced } from "./durableFile";
+import type { DurableFs } from "./durableFile";
 
 /** The conversion, owned by the state engine's package. It must not throw for a text it does not understand: it says so. */
 export type LegacyEngineMigration = (legacyEngineText: string) => { ok: true; snapshot: string } | { ok: false; reason: string };
@@ -71,19 +96,27 @@ export type DataFileErrorCode =
   | "LEGACY_MIGRATION_UNAVAILABLE"
   /** The conversion said no, threw, or gave something that is not the legacy file's content in V2. */
   | "LEGACY_MIGRATION_FAILED"
-  /** The backup or the new file could not be written. */
-  | "LEGACY_MIGRATION_WRITE_FAILED";
+  /** The backup or the new file could not be written, or not renamed. The original is unchanged. */
+  | "LEGACY_MIGRATION_WRITE_FAILED"
+  /** The migrated file REPLACED the original and could not be confirmed (directory sync, read-back). */
+  | "LEGACY_MIGRATION_UNCONFIRMED";
 
-/** The file is there and this server cannot go on with it. The file was not changed. */
+/**
+ * The file is there and this server cannot go on with it. Nothing was started in its
+ * place. `fileReplaced` false: the file is byte for byte what it was. true (only
+ * LEGACY_MIGRATION_UNCONFIRMED): the migrated file is in its place, unconfirmed, and the
+ * original's bytes are in the backup the reason names.
+ */
 export class DataFileError extends Error {
   override name = "DataFileError";
   constructor(
     readonly code: DataFileErrorCode,
-    /** For an operator: what is wrong. No content of the file. */
+    /** For an operator: what is wrong, and at which step. No content of the file. */
     readonly reason: string,
     readonly file: string,
+    readonly fileReplaced = false,
   ) {
-    super(`${file} cannot be loaded (${reason}); it was left as it is, and nothing was started in its place`);
+    super(`${file} cannot be loaded (${reason}); ${fileReplaced ? "the file HAS BEEN REPLACED by its migrated form, which could not be confirmed" : "it was left as it is"}, and nothing was started in its place`);
   }
 }
 
@@ -203,29 +236,7 @@ function notCarried(legacy: Carried, v2: Carried): string | null {
   return null;
 }
 
-// ---- the files ------------------------------------------------------------------------------------
-
-function fsyncDirectory(directory: string): void {
-  try {
-    const fd = openSync(directory, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    // Not every platform lets a directory be fsynced; the rename itself happened.
-  }
-}
-function writeSynced(path: string, bytes: Buffer, flags: "w" | "wx"): void {
-  const fd = openSync(path, flags, 0o600);
-  try {
-    writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
+// ---- the load ---------------------------------------------------------------------------------------
 
 export interface LoadOptions {
   /** The durable file. */
@@ -236,6 +247,8 @@ export interface LoadOptions {
   log?: (line: string) => void;
   /** Tests: return true to make the write of the migrated file fail (after its temp file was written, before the rename). */
   failMigrationWrite?: () => boolean;
+  /** Tests: file calls to use in place of node's while the backup and the migrated file are written. */
+  fs?: Partial<DurableFs>;
 }
 
 /**
@@ -299,28 +312,72 @@ export function loadDataFile(options: LoadOptions): string | null {
   const lost = notCarried(carried(JSON.parse(engineText) as Record<string, unknown>, true), carried(JSON.parse(exported) as Record<string, unknown>, false));
   if (lost !== null) return refuse("LEGACY_MIGRATION_FAILED", `the migrated engine snapshot does not hold what the legacy one held: ${lost}`);
 
-  // 3. The backup: the original's bytes, under the name of their hash.
+  const fs: DurableFs = { ...nodeFs, ...options.fs };
+  const directory = dirname(file);
   const sha = createHash("sha256").update(original).digest("hex");
   const backup = `${file}.premigration-${sha.slice(0, 16)}`;
   const temp = `${file}.migrating.tmp`;
-  const next = JSON.stringify({ format: 1, engine: exported, host: outer.host });
+  const next = Buffer.from(JSON.stringify({ format: 1, engine: exported, host: outer.host }), "utf8");
+  /** Is the file still the original? Asked while an error is handled: a read that fails says "not known". */
+  const originalIs = (): string => {
+    try {
+      return readFileSync(file).equals(original) ? "the original file is unchanged" : "THE FILE IS NOT THE ORIGINAL (unexpected at this step)";
+    } catch {
+      return "whether the original file is unchanged could not be read";
+    }
+  };
+  const notWritten = (step: string, error: unknown): never => refuse("LEGACY_MIGRATION_WRITE_FAILED", `the migration stopped at the step "${step}" (${fileErrorText(error)}); ${originalIs()}`);
+
+  // 3. BACKUP: the original's bytes, under the name of their hash.
+  let madeBackup = false;
   try {
-    if (!existsSync(backup)) writeSynced(backup, original, "wx");
-    if (!readFileSync(backup).equals(original)) throw new Error("the backup does not hold the original's bytes");
-    fsyncDirectory(dirname(file));
-    // 4. The new file: beside the original, then over it.
-    writeSynced(temp, Buffer.from(next, "utf8"), "w");
-    if (options.failMigrationWrite?.()) throw new Error("write failure (test)");
-    renameSync(temp, file);
-    fsyncDirectory(dirname(file));
-    if (readFileSync(file, "utf8") !== next) throw new Error("the file read back is not what was written");
+    if (!existsSync(backup)) {
+      madeBackup = true;
+      writeFileSynced(fs, backup, original, "wx");
+    }
+    verifyFile(fs, backup, original, "the backup");
+    fsyncDirectory(fs, directory);
   } catch (error) {
-    rmSync(temp, { force: true });
-    // Before the rename nothing touched the original. After it (a read-back that differs)
-    // the original's bytes are in the backup, and the reason says so.
-    const intact = existsSync(file) && readFileSync(file).equals(original);
-    return refuse("LEGACY_MIGRATION_WRITE_FAILED", `the migrated file could not be written (${error instanceof Error ? error.message.slice(0, 120) : "error"}); ${intact ? "the original file is unchanged" : `THE FILE IS NOT THE ORIGINAL ANY MORE: its bytes are in ${backup}`}`);
+    // A backup of ours that is not known to be whole and kept would stand in the way of
+    // the next start (its name promises the original's bytes). One that was there stays.
+    if (madeBackup) removeQuietly(fs, backup);
+    return notWritten(madeBackup ? "write the backup of the original" : "check the backup of the original that is already there", error);
+  }
+  // 4. TEMP: beside the original, whole and read back BEFORE it replaces anything.
+  try {
+    writeFileSynced(fs, temp, next, "w");
+    verifyFile(fs, temp, next, "the migrated file (still beside the original)");
+    if (options.failMigrationWrite?.()) throw new Error("write failure (test)");
+  } catch (error) {
+    removeQuietly(fs, temp);
+    return notWritten("write the migrated file beside the original", error);
+  }
+  // 5. RENAME over the original. A rename that throws did not happen.
+  try {
+    fs.renameSync(temp, file);
+  } catch (error) {
+    removeQuietly(fs, temp);
+    return notWritten("rename the migrated file over the original", error);
+  }
+  // 6. CONFIRM. From here the file IS the migrated one: an error is about that file.
+  const unconfirmed = (step: string, error: unknown): never => {
+    throw new DataFileError(
+      "LEGACY_MIGRATION_UNCONFIRMED",
+      `the migrated file REPLACED the original, and the step "${step}" failed (${fileErrorText(error)}): the result is not confirmed and this server does not go on with it. The original's bytes are in ${backup} (sha256 ${sha}). To recover: start the server again (it reads the file that is really there: a V2 file is loaded, a legacy one migrated again, a damaged one refused), or stop it and put that backup back in the file's place`,
+      file,
+      true,
+    );
+  };
+  try {
+    fsyncDirectory(fs, directory);
+  } catch (error) {
+    return unconfirmed("sync the directory after the rename (is the rename kept?)", error);
+  }
+  try {
+    verifyFile(fs, file, next, "the migrated file in its place");
+  } catch (error) {
+    return unconfirmed("read the migrated file back from its place", error);
   }
   options.log?.(`data file MIGRATED from the legacy engine snapshot to V2 (${(JSON.parse(engineText) as { records: unknown[] }).records.length} surface records). The file as it was: ${backup} (sha256 ${sha}). A server from before the migration must never read the new file: to go back, stop this server and put that whole backup in its place.`);
-  return next;
+  return next.toString("utf8");
 }

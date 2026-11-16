@@ -40,7 +40,7 @@ import { extname, resolve, sep } from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
-import { CapError, DemoApp, DurabilityError } from "./app";
+import { CapError, DemoApp, DurabilityError, HaltedError, UnconfirmedError } from "./app";
 import type { AppOptions, ChatTurn } from "./app";
 import { DataFileError } from "./dataFile";
 import type { DataFileErrorCode } from "./dataFile";
@@ -156,13 +156,21 @@ export interface DemoServer {
   /** The host. NOT READY (below): there is none, and reading this throws. */
   readonly app: DemoApp;
   /**
-   * null when the server works. Else why it does not (the data file could not be loaded,
-   * or could not be migrated: dataFile.ts): the server listens, GET /api/health answers 503
-   * with this (to a caller with the token), every other route answers 503 NOT_READY, no
-   * turn runs and NOTHING is written to the data directory. It stays so until the process
-   * is started again.
+   * null when the server works. Else why it does not, until the process is started again:
+   *
+   *   - the data file could not be loaded or migrated (dataFile.ts, DataFileError). There
+   *     is no host: every route but the health answers 503 NOT_READY, no turn runs, and
+   *     this server writes nothing to the data directory. (What the failed load itself
+   *     left there, the error says: nothing, a backup, or with
+   *     LEGACY_MIGRATION_UNCONFIRMED the migrated file in the original's place.)
+   *   - DURABILITY_UNCONFIRMED: a commit of the running host was renamed into place and
+   *     could not be made durable (app.ts, persist). The host halted: the request of that
+   *     commit got 503 RESULT_UNCONFIRMED, every write and turn after it 503 NOT_READY,
+   *     reads still answer.
+   *
+   * GET /api/health answers 503 with this, to a caller with the token.
    */
-  readonly notReady: { code: DataFileErrorCode; reason: string } | null;
+  readonly notReady: { code: DataFileErrorCode | "DURABILITY_UNCONFIRMED"; reason: string } | null;
   readonly accessToken: string;
   /** Listens on 127.0.0.1. Port 0: any free port. */
   listen(port?: number): Promise<{ port: number; url: string }>;
@@ -241,7 +249,7 @@ function notReadyServer(options: ServerOptions, error: DataFileError): DemoServe
   const allowedRequest = originRule(options.publicHost);
   const notReady = { code: error.code, reason: error.reason };
   let address = "";
-  options.log?.(`NOT READY (${error.code}): ${error.message}. The server stays up and answers 503 NOT_READY; nothing is written to the data directory. See GET /api/health.`);
+  options.log?.(`NOT READY (${error.code}): ${error.message}. The server stays up and answers 503 NOT_READY; it takes no write and runs no turn. See GET /api/health.`);
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
     const fail = (status: number, code: string, message: string) => json(response, status, { error: { code, message } } satisfies ErrorBody);
@@ -288,7 +296,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
   try {
     loaded = new DemoApp(options);
   } catch (error) {
-    // Only what dataFile.ts refused: the file is there and was left as it is. Anything
+    // Only what dataFile.ts refused (what is true of the file then, the error says). Anything
     // else that stops a host from being made is not known to be safe to stay up over.
     if (!(error instanceof DataFileError)) throw error;
     return notReadyServer(options, error);
@@ -424,7 +432,11 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
     if (!equalSecret(request.headers["x-sprout-token"], accessToken)) throw new RequestError(401, "UNAUTHORIZED", "the demo access token is missing or wrong (open the page with the #token=... the server printed)");
 
-    if (path === "/api/health" && method === "GET") return json(response, 200, { ok: true, provider: app.provider.name, model: app.provider.model });
+    if (path === "/api/health" && method === "GET") {
+      // A commit that could not be confirmed halted the host (app.ts, persist): said here, as a server that never became ready says it.
+      if (app.halted) return json(response, 503, { ok: false, ready: false, provider: app.provider.name, model: app.provider.model, notReady: app.halted });
+      return json(response, 200, { ok: true, provider: app.provider.name, model: app.provider.model });
+    }
 
     if (path === "/api/state" && method === "GET") {
       const snapshot = app.read(parseViewer(url.searchParams.get("viewerId")), queryIdentity(url.searchParams));
@@ -590,8 +602,13 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       ? [error.status, error.code, error.message]
       : error instanceof CapError
         ? [429, "LIMIT_EXCEEDED", error.message]
-        : error instanceof DurabilityError
-          ? [503, "DURABILITY_FAILED", error.message]
+        : error instanceof UnconfirmedError
+          ? // Written, renamed, not confirmed durable: neither applied-for-sure nor refused.
+            [503, "RESULT_UNCONFIRMED", error.message]
+          : error instanceof HaltedError
+            ? [503, "NOT_READY", error.message]
+            : error instanceof DurabilityError
+              ? [503, "DURABILITY_FAILED", error.message]
           : [500, "INTERNAL", "the server failed to handle the request"];
 
   // ---- the WebSocket transport ---------------------------------------------------------------
@@ -802,7 +819,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
 
   return {
     app,
-    notReady: null,
+    get notReady() {
+      return app.halted;
+    },
     accessToken,
     url: () => address,
     listen: (port = 0) =>

@@ -30,13 +30,15 @@
  * Pushes to viewers are NOT in the outbox: a viewer that (re)connects is sent the current
  * snapshot of every surface of its scope, so a lost push is repaired by the next connect.
  */
-import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, writeSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { AuthoritativeStateEngine } from "@sprout-ui/state-action";
 import type { EmitActionInput, EmitActionOutcome, HostAuthorizer, JsonObject, JsonValue, OutboxActionRecord, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity } from "@sprout-ui/state-action";
 import { RAFT_UI_CATALOG } from "../../packages/catalog-raft-ui/src/catalog";
 import { loadDataFile } from "./dataFile";
 import type { LegacyEngineMigration } from "./dataFile";
+import { fileErrorText, fsyncDirectory, nodeFs, removeQuietly, writeFileSynced } from "./durableFile";
+import type { DurableFs } from "./durableFile";
 import { parseFences } from "./fence";
 import { EventLog } from "./pollLog";
 import type { AgentTools, ModelProvider, ToolResult, TurnMemory, TurnRequest } from "./provider";
@@ -64,6 +66,16 @@ const CONTEXT = { maxMessages: 40, maxChars: 40_000, maxMessageChars: 2_000, max
 const FILE = "sprout-demo.json";
 
 export class DurabilityError extends Error {}
+/**
+ * A change was written and renamed into place, and the last step that makes it durable
+ * failed: whether the disk keeps it is NOT KNOWN. It was not refused and it is not
+ * confirmed (HTTP 503 RESULT_UNCONFIRMED). The request's id stays what it is: the file
+ * that is really there after a restart decides, and the same id sent again then gets the
+ * recorded outcome, or is a new request.
+ */
+export class UnconfirmedError extends DurabilityError {}
+/** After an UnconfirmedError: this host takes no write and runs no turn until it is started again (HTTP 503 NOT_READY). */
+export class HaltedError extends DurabilityError {}
 /** A cap of this host was reached (HTTP 429). */
 export class CapError extends Error {}
 
@@ -140,6 +152,8 @@ export interface AppOptions {
   migrateLegacyEngineSnapshot?: LegacyEngineMigration;
   /** Tests: return true to make the write of a migrated file fail. */
   failMigrationWrite?: () => boolean;
+  /** Tests: file calls to use in place of node's for the durable writes (the commit, the migration). */
+  fs?: Partial<DurableFs>;
   /** Tests: return true to make the next durable write fail. */
   failWrite?: () => boolean;
   /** Tests: do not deliver actions to the agent (as if the process died right after the write). */
@@ -228,6 +242,7 @@ export class DemoApp {
       ...(options.migrateLegacyEngineSnapshot ? { migrateLegacyEngineSnapshot: options.migrateLegacyEngineSnapshot } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.failMigrationWrite ? { failMigrationWrite: options.failMigrationWrite } : {}),
+      ...(options.fs ? { fs: options.fs } : {}),
     });
     this.restore();
   }
@@ -321,34 +336,64 @@ export class DemoApp {
     return this.lastGood === null ? 0 : (JSON.parse(parseFile(this.lastGood).engine) as { outbox: unknown[] }).outbox.length;
   }
 
-  /** The one durable commit. Throws DurabilityError after putting memory back. */
+  /**
+   * Why this host stopped taking writes and running turns, or null. Set by a commit whose
+   * file was renamed into place and could not be made durable (persist, below); it lasts
+   * until the process is started again, which reads the file that is really there.
+   */
+  get halted(): { code: "DURABILITY_UNCONFIRMED"; reason: string } | null {
+    return this.halt;
+  }
+  private halt: { code: "DURABILITY_UNCONFIRMED"; reason: string } | null = null;
+  private refuseWhenHalted(): void {
+    if (this.halt) throw new HaltedError(`this server takes no writes and runs no turns until it is started again: ${this.halt.reason}`);
+  }
+
+  /**
+   * The one durable commit: the whole file beside itself (every byte written, fsync),
+   * renamed over itself, the directory synced. How it can fail:
+   *
+   *   BEFORE the rename (the temp file could not be written whole, or not renamed): the
+   *   file is the last written one. Memory is put back to it and DurabilityError says "not
+   *   applied". The host goes on serving.
+   *
+   *   AFTER the rename (the directory could not be synced: durableFile.ts says which
+   *   errors count): the file IS the new one and the disk may or may not keep it. Memory
+   *   is NOT put back (it would then be older than the file while writes go on). The host
+   *   HALTS: UnconfirmedError for this change, HaltedError for every write and turn after
+   *   it, running turns are stopped, nothing more is delivered. The next start decides
+   *   from the file that is there.
+   */
   private persist(): void {
     if (this.dead) throw new DurabilityError("the server has stopped");
+    if (this.halt) {
+      // A change made in memory by a caller that did not ask first: taken back, not written.
+      this.restore();
+      this.refuseWhenHalted();
+    }
     const text = JSON.stringify({ format: 1, engine: this.engineSnapshot(), host: this.host } satisfies FileShape);
+    const fs: DurableFs = { ...nodeFs, ...this.options.fs };
+    const temp = `${this.file}.tmp`;
+    let renamed = false;
     try {
       if (this.options.failWrite?.()) throw new Error("write failure (test)");
-      const temp = `${this.file}.tmp`;
-      const fd = openSync(temp, "w", 0o600);
-      try {
-        writeSync(fd, text);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
+      writeFileSynced(fs, temp, Buffer.from(text, "utf8"), "w");
+      fs.renameSync(temp, this.file);
+      renamed = true;
+      fsyncDirectory(fs, this.options.dataDir);
+    } catch (error) {
+      if (renamed) {
+        // Memory and the file say the same; what is not known is whether the disk keeps the file.
+        this.lastGood = text;
+        this.halt = { code: "DURABILITY_UNCONFIRMED", reason: `a change was written and renamed into place, but the directory could not be synced (${fileErrorText(error)}), so it is not known that the disk keeps it. Start the server again: it reads the file that is really there` };
+        for (const controller of this.running) controller.abort();
+        this.options.log?.(`durable write UNCONFIRMED: ${this.halt.reason}. No write is taken and no turn runs until then.`);
+        throw new UnconfirmedError("the change was written, but it could not be confirmed that the disk keeps it: its result is unconfirmed (not refused). This server takes no more writes until it is started again; the same request sent after that gets its recorded outcome if it was kept");
       }
-      renameSync(temp, this.file);
-      try {
-        const dir = openSync(this.options.dataDir, "r");
-        try {
-          fsyncSync(dir);
-        } finally {
-          closeSync(dir);
-        }
-      } catch {
-        // Not every platform lets a directory be fsynced; the rename itself happened.
-      }
-    } catch {
+      // A cleanup that fails changes nothing about what failed.
+      removeQuietly(fs, temp);
       this.restore();
-      this.options.log?.("durable write FAILED: memory was put back to the last written state");
+      this.options.log?.(`durable write FAILED before the file was replaced (${fileErrorText(error)}): memory was put back to the last written state`);
       throw new DurabilityError("the change could not be saved; it was not applied");
     }
     this.lastGood = text;
@@ -404,6 +449,7 @@ export class DemoApp {
   static readonly RECORDS_FULL = "This server's request record is full: no new write or action is accepted (nothing was evicted; earlier requests still get their stored answers)";
 
   propose(actorId: string, input: ProposeStateInput): ProposeStateOutcome {
+    this.refuseWhenHalted();
     const key = this.recordKey(input.identity, actorId, input.operationId);
     if (this.recordsFull(key)) return { kind: "denied", identity: input.identity, code: "LIMIT_EXCEEDED", message: DemoApp.RECORDS_FULL, operationId: input.operationId };
     const before = this.read(AGENT_ACTOR, input.identity)?.revision ?? -1;
@@ -507,6 +553,7 @@ export class DemoApp {
 
   /** `status` is the HTTP status: 200, or 429 when the surface is over its quota. */
   action(actorId: string, input: EmitActionInput, gesture: GestureClaim): { status: number; outcome: EmitActionOutcome } {
+    this.refuseWhenHalted();
     const deny = (code: "UNKNOWN_ACTION" | "INVALID_JSON_VALUE" | "LIMIT_EXCEEDED", message: string, status = 200) => ({ status, outcome: { kind: "denied" as const, requestId: input.requestId, code, message } });
     const check = Object.prototype.hasOwnProperty.call(DECLARED_ACTIONS, input.action) ? DECLARED_ACTIONS[input.action]! : null;
     if (!check) return deny("UNKNOWN_ACTION", `Action "${input.action}" is not declared by this host`);
@@ -778,7 +825,8 @@ export class DemoApp {
   }
 
   private async runActionTurn(record: OutboxActionRecord): Promise<void> {
-    if (this.dead) return;
+    // Halted: an accepted action stays accepted in the file and is delivered by the next start.
+    if (this.dead || this.halt) return;
     const delivery = this.host.deliveries[record.actionId];
     if (!delivery || delivery.status === "done" || delivery.status === "failed") return;
     const scopeId = record.identity.scopeId;
@@ -873,6 +921,7 @@ export class DemoApp {
    *  OWN surface identity (never one shared by the channel's messages), in the turn's first
    *  file write; the turn's tools are bound to that surface. */
   async generate(actorId: string, request: GenerateRequest, send: (event: GenerateEvent) => void, signal: AbortSignal, chat?: ChatTurn): Promise<void> {
+    this.refuseWhenHalted();
     if (this.busy) throw new CapError("A model turn is already running on this server (one at a time); try again when it has finished");
     const maxMessages = this.options.maxMessages ?? 400;
     if (chat && (this.host.messages[chat.scopeId]?.length ?? 0) + 2 > maxMessages) throw new CapError(`This channel holds ${maxMessages} messages, which is all this demo server keeps; start it with a new data directory for a new conversation`);

@@ -5,7 +5,7 @@
 //
 // The conversion itself is the state engine package's to ship. Here it is
 // tests/legacyConverter.ts, a test-only reference; the first block pins it to the real engine.
-import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,8 @@ import type { ModelProvider, TurnRequest } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import type { ChatAgentMessage, ChatMessage } from "../src/wire";
+import { faultFs, fileError } from "./faultFs";
+import type { Faults } from "./faultFs";
 import { cleanDirs, tempDir } from "./helpers";
 import { actionDigest, operationDigest, referenceLegacyConversion } from "./legacyConverter";
 
@@ -338,6 +340,170 @@ describe("a legacy file without a migration, or with one that fails: kept, and t
     expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
     expect(readFileSync(backup, "utf8")).toBe("something else");
     expect(existsSync(join(dir, `${FILE}.migrating.tmp`))).toBe(false);
+  });
+});
+
+describe("the migration's file steps: each one fails when it did not do what it is for", () => {
+  const NAME = "legacy-unfinished-action" as const;
+  const original = fixtureBytes(NAME);
+  const BACKUP = `${FILE}.premigration-${createHash("sha256").update(original).digest("hex").slice(0, 16)}`;
+  const TEMP = `${FILE}.migrating.tmp`;
+  const isTemp = (path: string) => path.endsWith(TEMP);
+  const isBackup = (path: string) => path.endsWith(BACKUP);
+  /** Starts on the fixture with these faults; the original must not have been replaced. */
+  const notWritten = async (faults: Faults, reason: RegExp, left: string[]) => {
+    const dir = dataDirOf(NAME);
+    const fs = faultFs(faults);
+    const { server, turns } = await start(dir, { fs });
+    expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_WRITE_FAILED" });
+    expect(server.notReady!.reason).toMatch(reason);
+    expect(server.notReady!.reason).toContain("the original file is unchanged");
+    expect(server.notReady!.reason).not.toContain(dir);
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual(left.sort());
+    if (left.includes(BACKUP)) expect(readFileSync(join(dir, BACKUP)).equals(original)).toBe(true);
+    // The rename over the original was never even tried.
+    expect(fs.calls.filter((call) => call === `rename ${TEMP} -> ${FILE}`)).toHaveLength(faults.rename ? 1 : 0);
+    expect(turns).toHaveLength(0);
+    return { dir, fs };
+  };
+
+  it("several short writes that succeed in the end: every byte is written, and the migration is whole", async () => {
+    const dir = dataDirOf(NAME);
+    const fs = faultFs({ write: (_path, nth) => ({ write: nth % 3 === 0 ? 1 : 97 }) });
+    const { server, turns } = await start(dir, { fs });
+    expect(server.notReady).toBeNull();
+    expect(fs.calls.filter((call) => call === `write ${TEMP}`).length).toBeGreaterThan(100);
+    expect(fs.calls.filter((call) => call === `write ${BACKUP}`).length).toBeGreaterThan(100);
+    expect(readFileSync(join(dir, BACKUP)).equals(original)).toBe(true);
+    expect(onDisk(dir).engine).toMatchObject({ snapshotFormat: "sprout-engine-snapshot/v2", version: 2 });
+    expect(onDisk(dir).host.surfaces).toEqual(JSON.parse(original.toString("utf8")).host.surfaces);
+    // The order of the steps: the temp file is synced and read back BEFORE the rename, the directory after.
+    const steps = fs.calls.filter((call) => !call.startsWith("write "));
+    expect(steps).toEqual([`fsync ${BACKUP}`, `read ${BACKUP}`, "fsync directory", `fsync ${TEMP}`, `read ${TEMP}`, `rename ${TEMP} -> ${FILE}`, "fsync directory", `read ${FILE}`, ...steps.slice(8)]);
+    // The everyday commits after it take the same short writes.
+    await server.app.idle();
+    expect(turns).toHaveLength(1);
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done", attempts: 2 });
+  });
+
+  it("a short write followed by ENOSPC, of the migrated file: the original was not replaced", async () => {
+    const { fs } = await notWritten({ write: (path, nth) => (isTemp(path) ? (nth === 1 ? { write: 100 } : (() => { throw fileError("ENOSPC"); })()) : undefined) }, /step "write the migrated file beside the original" \(ENOSPC\)/, [FILE, BACKUP]);
+    expect(fs.calls).toContain(`rm ${TEMP}`);
+  });
+
+  it("a short write followed by ENOSPC, of the backup: nothing is left but the original", async () => {
+    await notWritten({ write: (path, nth) => (isBackup(path) ? (nth === 1 ? { write: 100 } : (() => { throw fileError("ENOSPC"); })()) : undefined) }, /step "write the backup of the original" \(ENOSPC\)/, [FILE]);
+  });
+
+  it("a write that makes no progress is a failure, not a loop", async () => {
+    await notWritten({ write: (path, nth) => (isTemp(path) && nth > 1 ? { write: 0 } : isTemp(path) ? { write: 10 } : undefined) }, /reported 0 written/, [FILE, BACKUP]);
+  });
+
+  it("a write that reports more than it wrote is caught by the read-back BEFORE the rename", async () => {
+    // The truncated file exists, complete as far as every return value says.
+    await notWritten({ write: (path, _nth, length) => (isTemp(path) ? { write: Math.floor(length / 2), report: length } : undefined) }, /the migrated file \(still beside the original\) is \d+ bytes, not the \d+ that were written/, [FILE, BACKUP]);
+    await notWritten({ write: (path, _nth, length) => (isBackup(path) ? { write: Math.floor(length / 2), report: length } : undefined) }, /the backup is \d+ bytes, not the \d+ that were written/, [FILE]);
+    // The same size, other bytes.
+    await notWritten({ read: (path) => (isTemp(path) ? Buffer.alloc(statSync(path).size, 0x20) : undefined) }, /does not hold the bytes that were written/, [FILE, BACKUP]);
+  });
+
+  it("a sync that fails, of a file or of the directory before the rename: not written", async () => {
+    await notWritten({ fsync: (path) => { if (isTemp(path)) throw fileError("EIO"); } }, /step "write the migrated file beside the original" \(EIO\)/, [FILE, BACKUP]);
+    await notWritten({ fsync: (path) => { if (isBackup(path)) throw fileError("EIO"); } }, /step "write the backup of the original" \(EIO\)/, [FILE]);
+    // The directory, for the backup's name: a backup that is not known to be kept is taken away again.
+    await notWritten({ fsync: (_path, directory) => { if (directory) throw fileError("EIO"); } }, /step "write the backup of the original" \(EIO\)/, [FILE]);
+  });
+
+  it("a rename that fails did not happen", async () => {
+    await notWritten({ rename: () => { throw fileError("EIO"); } }, /step "rename the migrated file over the original" \(EIO\)/, [FILE, BACKUP]);
+  });
+
+  it("a cleanup that fails while an error is handled does not replace the error", async () => {
+    const dir = dataDirOf(NAME);
+    const { server } = await start(dir, { fs: faultFs({ write: (path) => (isTemp(path) ? (() => { throw fileError("ENOSPC"); })() : undefined), rm: () => { throw fileError("EACCES"); } }) });
+    expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_WRITE_FAILED" });
+    expect(server.notReady!.reason).toMatch(/step "write the migrated file beside the original" \(ENOSPC\); the original file is unchanged/);
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(true);
+    // The same for a backup that could not be taken away again.
+    const other = dataDirOf(NAME);
+    const second = await start(other, { fs: faultFs({ fsync: (path) => { if (isBackup(path)) throw fileError("EIO"); }, rm: () => { throw fileError("EACCES"); } }) });
+    expect(second.server.notReady!.reason).toMatch(/step "write the backup of the original" \(EIO\)/);
+    expect(readFileSync(join(other, FILE)).equals(original)).toBe(true);
+  });
+
+  it("the directory sync fails AFTER the rename: replaced and unconfirmed, not ready; a restart reads what is there", async () => {
+    const dir = dataDirOf(NAME);
+    let directorySyncs = 0;
+    const first = await start(dir, { fs: faultFs({ fsync: (_path, directory) => { if (directory && ++directorySyncs === 2) throw fileError("EIO"); } }) });
+    expect(first.server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_UNCONFIRMED" });
+    const { reason } = first.server.notReady!;
+    expect(reason).toMatch(/the migrated file REPLACED the original, and the step "sync the directory after the rename \(is the rename kept\?\)" failed \(EIO\)/);
+    expect(reason).toContain(BACKUP);
+    expect(reason).toContain("To recover: start the server again");
+    expect(reason).not.toContain("unchanged");
+    expect(first.lines.filter((line) => line.startsWith("NOT READY (LEGACY_MIGRATION_UNCONFIRMED)"))).toHaveLength(1);
+    expect(first.lines[0]).toContain("HAS BEEN REPLACED");
+    expect(first.lines.some((line) => line.includes("MIGRATED"))).toBe(false);
+    // The file IS the migrated one; the original's bytes are in the backup; no temp file.
+    expect(readFileSync(join(dir, FILE)).equals(original)).toBe(false);
+    expect(onDisk(dir).engine).toMatchObject({ version: 2 });
+    expect(readFileSync(join(dir, BACKUP)).equals(original)).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual([FILE, BACKUP].sort());
+    // Not ready on an unconfirmed file: the accepted action is NOT delivered, no write is taken.
+    expect(first.turns).toHaveLength(0);
+    expect((await first.get("/api/health")).body).toMatchObject({ ok: false, ready: false, notReady: { code: "LEGACY_MIGRATION_UNCONFIRMED" } });
+    expect((await first.post("/api/action", request(NAME, 13).body)).body.error.code).toBe("NOT_READY");
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "running", attempts: 1 });
+    await first.server.close();
+
+    // Recovery 1: started again. The file there is V2: loaded like any other, no migration.
+    let asked = 0;
+    const second = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    expect(second.server.notReady).toBeNull();
+    expect(asked).toBe(0);
+    await second.server.app.idle();
+    expect(second.turns).toHaveLength(1);
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done", attempts: 2 });
+    expect((await second.state("ui-1")).revision).toBe(6);
+    await second.server.close();
+
+    // Recovery 2: the backup put back in the file's place. Migrated again, from the start.
+    copyFileSync(join(dir, BACKUP), join(dir, FILE));
+    const third = await start(dir, {}, (text) => (asked++, referenceLegacyConversion(text)));
+    expect(third.server.notReady).toBeNull();
+    expect(asked).toBe(1);
+    await third.server.app.idle();
+    expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done", attempts: 2 });
+  });
+
+  it("the read-back AFTER the rename differs: replaced and unconfirmed, not ready", async () => {
+    const dir = dataDirOf(NAME);
+    let renamed = false;
+    const fs = faultFs({ rename: () => void (renamed = true), read: (path) => (renamed && path.endsWith(`/${FILE}`) ? Buffer.from("{}") : undefined) });
+    const { server, turns, post } = await start(dir, { fs });
+    expect(server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_UNCONFIRMED" });
+    expect(server.notReady!.reason).toMatch(/REPLACED the original, and the step "read the migrated file back from its place" failed \(the migrated file in its place is 2 bytes, not the \d+ that were written\)/);
+    expect(server.notReady!.reason).toContain(BACKUP);
+    expect(readFileSync(join(dir, BACKUP)).equals(original)).toBe(true);
+    expect(turns).toHaveLength(0);
+    expect((await post("/api/state/propose", request(NAME, 12).body)).body.error.code).toBe("NOT_READY");
+    // A read that throws, at the same step: the same state.
+    const other = dataDirOf(NAME);
+    let moved = false;
+    const second = await start(other, { fs: faultFs({ rename: () => void (moved = true), read: (path) => { if (moved && path.endsWith(`/${FILE}`)) throw fileError("EIO"); return undefined; } }) });
+    expect(second.server.notReady).toMatchObject({ code: "LEGACY_MIGRATION_UNCONFIRMED" });
+    expect(second.server.notReady!.reason).toMatch(/"read the migrated file back from its place" failed \(EIO\)/);
+  });
+
+  it("a directory that cannot be synced on this filesystem (EINVAL, ENOTSUP) is not a failure", async () => {
+    for (const code of ["EINVAL", "ENOTSUP"]) {
+      const dir = dataDirOf(NAME);
+      const { server } = await start(dir, { fs: faultFs({ fsync: (_path, directory) => { if (directory) throw fileError(code); } }) });
+      expect([code, server.notReady]).toEqual([code, null]);
+      await server.app.idle();
+      expect(onDisk(dir).host.deliveries.act_2).toMatchObject({ status: "done" });
+    }
   });
 });
 

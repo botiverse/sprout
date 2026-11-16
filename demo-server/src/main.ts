@@ -114,7 +114,7 @@ async function main(): Promise<void> {
   const { url } = await server.listen(int("SPROUT_PORT", 8787));
   // The data file could not be loaded (the reason was logged, once, when the server was
   // made): the process stays up, not ready, so that the reason can be read at /api/health
-  // instead of scrolling by in a restart loop. Nothing is written to the data directory.
+  // instead of scrolling by in a restart loop. It takes no write and runs no turn.
   console.log(`sprout demo server on ${url} (provider ${provider.name}${provider.model ? `, model ${provider.model}` : ""})${server.notReady ? " — NOT READY, see above" : ""}`);
   if (stableToken) {
     // A token from a file is never written to the log, in any form.

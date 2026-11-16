@@ -15,8 +15,9 @@
  *     action waits for the write's answer and goes out on the revision it confirmed, or
  *     is not sent when the write was not accepted;
  *   - the session's proposeState effect may carry several one-key operations under one
- *     id; the coordinator takes one key per call, so they go out one after the other and
- *     the session gets one answer for its id;
+ *     id, which must be ONE compare-and-set batch; the coordinator takes one key per call
+ *     and has no batch entry, so such an effect is refused whole (UNSUPPORTED_CAPABILITY,
+ *     nothing saved) rather than split into a chain that could half-apply;
  *   - a request that could not be answered (network) is repeated with the same id and
  *     body until it is; nothing else is sent meanwhile and the page says so.
  * Nothing here re-sends a write after a conflict or a newer snapshot.
@@ -240,7 +241,17 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
           pump();
           return;
         }
-        const ids = effect.operations.length === 1 ? [effect.operationId] : effect.operations.map((_, index) => `${effect.operationId}/${index + 1}`);
+        // One effect is ONE compare-and-set batch (K5 decision). The coordinator carries one
+        // key per write and has no batch entry, and a second queue beside it is not an
+        // option, so an effect with several keys is refused here, whole and visibly: it is
+        // never sent as a chain whose partial success could be reported as the batch's.
+        // (demo-server itself commits a batch atomically: POST /api/state/propose.)
+        if (effect.operations.length !== 1) {
+          log(`UNSUPPORTED_CAPABILITY: one interaction changed ${effect.operations.length} shared keys (${effect.operations.map((o) => o.key).join(", ")}); this page's coordinator saves one key per write, so nothing was saved. Change one key per handler.`);
+          reply({ type: "denied", ...where, operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
+          return;
+        }
+        const ids = [effect.operationId];
         const chain: Chain = { effectId: effect.operationId, ids, reply };
         for (const [index, operation] of effect.operations.entries()) {
           const proposed = coordinator.proposeSet(operation.key, operation.value, ids[index]);

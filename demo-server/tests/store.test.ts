@@ -59,6 +59,31 @@ describe("compare-and-set", () => {
     expect(app.read(A, id)).toMatchObject({ revision: 1, state: { x: "first" } });
   });
 
+  it("several operations in one request are ONE batch: all at the expected revision or none, one revision, one idempotency record", () => {
+    const app = makeApp(tempDir());
+    const id = ident();
+    const events: ServerEvent[] = [];
+    app.subscribe("msg-1", (event) => events.push(event));
+    const batch = (operationId: string, expectedRevision: number, pairs: [string, unknown][]) => ({ identity: id, sourceRevision: 1, expectedRevision, operationId, operations: pairs.map(([key, value]) => ({ op: "set" as const, key, value: value as never })) });
+    const first = app.propose(A, batch("b1", 0, [["x", 1], ["y", 2], ["x", 3]]));
+    // One revision for the three operations, applied in order (the later x wins); one push.
+    expect(first).toMatchObject({ kind: "accepted", revision: 1, state: { x: 3, y: 2 } });
+    expect(events.filter((e) => e.type === "snapshot")).toHaveLength(1);
+    // The retry of the batch is the stored receipt; the id with another batch is refused.
+    expect(app.propose(A, batch("b1", 0, [["x", 1], ["y", 2], ["x", 3]]))).toEqual(first);
+    expect(app.propose(A, batch("b1", 0, [["x", 1], ["y", 2]]))).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+    expect(app.propose(A, batch("b1", 0, [["y", 2], ["x", 1], ["x", 3]]))).toMatchObject({ kind: "denied", code: "REQUEST_ID_CONFLICT" });
+    // A batch on an old revision: a conflict, none of its keys written.
+    expect(app.propose(B, batch("b2", 0, [["a", 1], ["b", 2]]))).toMatchObject({ kind: "conflict", revision: 1, state: { x: 3, y: 2 } });
+    // One operation of a batch is not acceptable (a reserved key; a state that would be too large): nothing of the batch is applied.
+    expect(app.propose(B, batch("b3", 1, [["a", 1], ["__proto__", 2], ["c", 3]]))).toMatchObject({ kind: "denied" });
+    expect(app.propose(B, batch("b4", 1, [["a", 1], ["big", "x".repeat(70_000)]]))).toMatchObject({ kind: "denied", code: "PAYLOAD_TOO_LARGE" });
+    expect(app.read(A, id)).toEqual({ identity: id, revision: 1, state: { x: 3, y: 2 } });
+    expect(events.filter((e) => e.type === "snapshot")).toHaveLength(1);
+    // A refused batch left no idempotency record behind: its id can carry a valid batch.
+    expect(app.propose(B, batch("b3", 1, [["a", 1], ["c", 3]]))).toMatchObject({ kind: "accepted", revision: 2, state: { x: 3, y: 2, a: 1, c: 3 } });
+  });
+
   it("identities whose joined text would be equal do not share a record", () => {
     const app = makeApp(tempDir());
     const one = ident("c", "a::b");

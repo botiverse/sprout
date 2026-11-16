@@ -118,13 +118,19 @@ describe("shared state through the coordinator", () => {
     expect(read()).toMatchObject({ revision: 1, state: { note: "from A" } });
   });
 
-  it("several one-key operations under one id go out one after the other and are answered once", async () => {
+  it("an effect with several keys is one batch: this coordinator cannot carry it, so it is refused whole and nothing is saved", async () => {
     const { read, pane } = await setup();
     const a = await pane("a");
     const id = a.write([["x", 1], ["y", 2], ["z", 3]]);
-    await until(() => a.receipts.length === 1, "the answer");
-    expect(a.receipts[0]).toEqual({ type: "accepted", surfaceId: "editor-block", surfaceGeneration: 1, operationId: id, revision: 3, state: { x: 1, y: 2, z: 3 } });
-    expect(read().revision).toBe(3);
+    // Refused at once, as the whole effect: never a chain that could apply x and y and report on z.
+    expect(a.receipts).toEqual([{ type: "denied", surfaceId: "editor-block", surfaceGeneration: 1, operationId: id, code: "UNSUPPORTED_CAPABILITY" }]);
+    expect(a.log.at(-1)).toMatch(/^UNSUPPORTED_CAPABILITY: one interaction changed 3 shared keys \(x, y, z\)/);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(read()).toMatchObject({ revision: 0, state: {} });
+    // The pane is not stuck: a one-key write goes through.
+    a.write([["x", 1]]);
+    await until(() => a.receipts.length === 2, "the next write");
+    expect(a.receipts[1]).toMatchObject({ type: "accepted", revision: 1, state: { x: 1 } });
   });
 
   it("an unreachable server leaves the write unconfirmed: the same request is repeated, nothing else is sent, then it is answered once", async () => {

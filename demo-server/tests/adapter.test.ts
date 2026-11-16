@@ -14,6 +14,7 @@ import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer, ServerOptions } from "../src/server";
 import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
+import { driveSurface } from "./paneDriver";
 
 const servers: DemoServer[] = [];
 const stops: (() => void)[] = [];
@@ -48,23 +49,23 @@ async function setup(options: Partial<ServerOptions> = {}) {
     const host: PaneHost = createPaneHost({ connection, identity, viewerId: name, latency: () => latency, log: (entry) => log.push(entry.what) });
     stops.push(() => host.dispose());
     const receipts: StateReceipt[] = [];
-    const pushed: StateReceipt[] = [];
     const results: ResultReceipt[] = [];
-    host.adapters.subscribeState!(identity.surfaceId, (receipt) => pushed.push(receipt));
-    let listener: ((event: { isTrusted: boolean }) => void) | null = null;
-    host.attach({ addEventListener: (_: string, handler: typeof listener) => void (listener = handler), removeEventListener: () => undefined } as unknown as HTMLElement);
-    host.onResult(frame(1), "finish", { revisionSpace: "authority", sourceRevision: 1 });
+    // The pane's surface, as a real one drives the bridge (paneDriver.ts): at the host's revision 1.
+    const surface = driveSurface(host, identity);
+    surface.source(1);
     let op = 0;
     return {
-      host, log, receipts, pushed, results,
-      gesture: (isTrusted = true) => listener!({ isTrusted }),
-      init: (defaults: Record<string, never> | Record<string, unknown>) => host.adapters.proposeState!({ type: "initState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId: `${name}.init`, expectedRevision: 0, defaults: defaults as never, schemaVersion: 1 }, (r) => receipts.push(r)),
-      write: (operations: [string, unknown][], baseRevision = 0) => {
+      host, log, receipts, results, surface,
+      pushed: surface.pushed,
+      gesture: (isTrusted = true) => surface.gesture(isTrusted),
+      init: (defaults: Record<string, never> | Record<string, unknown>) => surface.init(`${name}.init`, defaults, (r) => receipts.push(r)),
+      /** One handler run that changes these keys. */
+      write: (operations: [string, unknown][]) => {
         const operationId = `${name}.${++op}`;
-        host.adapters.proposeState!({ type: "proposeState", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision, operations: operations.map(([key, value]) => ({ op: "set" as const, key, value: value as never })) }, (r) => receipts.push(r));
+        surface.dispatch({ write: operations, id: operationId, reply: (r) => receipts.push(r) });
         return operationId;
       },
-      action: (text: string, requestId: string) => host.adapters.emitAction!({ type: "emitAction", surfaceId: identity.surfaceId, surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId, expectedStateRevision: 0, payload: { text } }, (r) => results.push(r)),
+      action: (text: string, requestId: string) => surface.dispatch({ action: text, id: requestId, reply: (r) => results.push(r) }),
     };
   };
   return { server, url, identity, read, pane };
@@ -82,7 +83,8 @@ describe("shared state through the coordinator", () => {
     await until(() => b.pushed.length === 1, "the snapshot on connect");
     b.init({ done: {}, note: "B's default" });
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(b.receipts).toEqual([]);
+    // Answered with the state that exists (the shared bridge answers an init with the snapshot); B's defaults were not saved over it.
+    expect(b.receipts).toMatchObject([{ type: "snapshot", operationId: "b.init", revision: 1, state: { note: "A's default" } }]);
     expect(read()).toMatchObject({ revision: 1, state: { note: "A's default" } });
     // The init went out under the session's operation id, as this viewer's.
     const file = JSON.parse(server.app["lastGood"] as string) as { engine: string };
@@ -118,33 +120,45 @@ describe("shared state through the coordinator", () => {
     expect(read()).toMatchObject({ revision: 1, state: { note: "from A" } });
   });
 
-  it("an effect with several keys is one batch: this coordinator cannot carry it, so it is refused whole and nothing is saved", async () => {
+  it("an effect with several keys is one batch: it goes out as ONE request and is saved whole", async () => {
     const { read, pane } = await setup();
     const a = await pane("a");
+    const b = await pane("b");
     const id = a.write([["x", 1], ["y", 2], ["z", 3]]);
-    // Refused at once, as the whole effect: never a chain that could apply x and y and report on z.
-    expect(a.receipts).toEqual([{ type: "denied", surfaceId: "editor-block", surfaceGeneration: 1, operationId: id, code: "UNSUPPORTED_CAPABILITY" }]);
-    expect(a.log.at(-1)).toMatch(/^UNSUPPORTED_CAPABILITY: one interaction changed 3 shared keys \(x, y, z\)/);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(read()).toMatchObject({ revision: 0, state: {} });
-    // The pane is not stuck: a one-key write goes through.
-    a.write([["x", 1]]);
-    await until(() => a.receipts.length === 2, "the next write");
-    expect(a.receipts[1]).toMatchObject({ type: "accepted", revision: 1, state: { x: 1 } });
+    await until(() => a.receipts.length === 1, "the answer");
+    // One answer for the whole effect, one revision: never x and y applied and z reported on.
+    expect(a.receipts).toEqual([{ type: "accepted", surfaceId: "editor-block", surfaceGeneration: 1, operationId: id, revision: 1, state: { x: 1, y: 2, z: 3 } }]);
+    expect(read()).toMatchObject({ revision: 1, state: { x: 1, y: 2, z: 3 } });
+    await until(() => b.pushed.length === 1, "the other viewer's push");
+    expect(b.pushed).toMatchObject([{ type: "snapshot", revision: 1, state: { x: 1, y: 2, z: 3 } }]);
   });
 
-  it("an unreachable server leaves the write unconfirmed: the same request is repeated, nothing else is sent, then it is answered once", async () => {
+  it("a write the server could not answer for is UNCERTAIN: not repeated by itself, nothing else is sent behind it, and asked again as the same request it is answered once", async () => {
     let fail = true;
     const { read, pane } = await setup({ failWrite: () => fail });
     const a = await pane("a");
-    a.write([["x", 1]]);
-    await until(() => a.log.some((line) => line.startsWith("UNCONFIRMED")), "the unconfirmed notice");
-    expect(a.receipts).toEqual([]);
+    const first = a.write([["x", 1]]);
+    await until(() => a.receipts.length === 1, "the answer that says no answer");
+    expect(a.receipts[0]).toMatchObject({ type: "uncertain", operationId: first });
+    expect(a.log.some((line) => line.startsWith("WRITE_UNCERTAIN"))).toBe(true);
     expect(read().revision).toBe(0);
+    // A second change waits behind it: it is not sent while the first has no answer.
+    const behind: StateReceipt[] = [];
+    a.surface.dispatch({ write: [["y", 2]], id: "a.behind", reply: (r) => behind.push(r) });
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(behind).toEqual([]);
+    expect(read().revision).toBe(0);
+    // The server works again; nothing happens by itself...
     fail = false;
-    await until(() => a.receipts.length === 1, "the answer after the retry");
-    expect(a.receipts[0]).toMatchObject({ type: "accepted", revision: 1 });
-    expect(read()).toMatchObject({ revision: 1, state: { x: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(read().revision).toBe(0);
+    // ...until the surface asks again for THAT request (its retry): answered once, and then the one behind it goes.
+    const again: StateReceipt[] = [];
+    a.surface.retry(first, (r) => again.push(r));
+    await until(() => again.length === 1 && behind.length === 1, "the answers after the retry");
+    expect(again[0]).toMatchObject({ type: "accepted", operationId: first, revision: 1, state: { x: 1 } });
+    expect(behind[0]).toMatchObject({ type: "accepted", operationId: "a.behind", revision: 2, state: { x: 1, y: 2 } });
+    expect(read()).toMatchObject({ revision: 2, state: { x: 1, y: 2 } });
   });
 });
 
@@ -161,11 +175,11 @@ describe("actions need a gesture on this pane's committed frame", () => {
     a.gesture(false); // a synthetic event (dispatchEvent from a script)
     a.action("summarize", "req-untrusted");
     expect(a.results[1]!.status).toBe("not sent: USER_ACTIVATION_REQUIRED");
-    // A gesture, then another frame is committed (a timer's render): the token is of the old frame.
+    // A gesture, then another frame is committed (a timer's render): the gesture does not outlive the frame it was made on.
     a.gesture();
-    a.host.onResult(frame(2), "tick", { revisionSpace: "authority", sourceRevision: 1 });
+    a.surface.tick();
     a.action("summarize", "req-stale");
-    expect(a.results[2]!.status).toBe("not sent: STALE_ACTIVATION_TOKEN");
+    expect(a.results[2]!.status).toBe("not sent: USER_ACTIVATION_REQUIRED");
     // A gesture made in another pane does not serve this one.
     b.gesture();
     a.action("summarize", "req-other-pane");
@@ -186,34 +200,60 @@ describe("actions need a gesture on this pane's committed frame", () => {
     expect(server.app.conversation("demo-message-1")).toHaveLength(1);
   });
 
-  it("an action made with an unanswered write waits for it and stands on the revision it confirmed", async () => {
+  it("one click that changes two keys and calls the agent is ONE request: the keys and the action are saved together, once, with one entry for the agent", async () => {
+    const { read, pane, server } = await setup();
+    const a = await pane("a");
+    const b = await pane("b");
+    const requests: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: unknown, init?: RequestInit) => (/\/api\/(state\/propose|action)$/.test(String(input)) && requests.push(`${new URL(String(input)).pathname} ${Object.keys((JSON.parse(String(init?.body)) as { input: object }).input).includes("saveOperations") ? "with saveOperations" : "plain"}`), realFetch(input as string, init))) as typeof fetch;
+    try {
+      // setSavedNote(note); setSubmitted(true); raft.reply("summarize") in one handler.
+      a.gesture();
+      a.surface.dispatch({ write: [["savedNote", "my text"], ["submitted", true]], id: "a.save", reply: (r) => a.receipts.push(r) }, { action: "summarize", id: "req-1", reply: (r) => a.results.push(r) });
+      await until(() => a.results.length === 1 && a.receipts.length === 1, "the answers");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(requests).toEqual(["/api/action with saveOperations"]);
+    expect(a.receipts[0]).toMatchObject({ type: "accepted", operationId: "a.save", revision: 1, state: { savedNote: "my text", submitted: true } });
+    expect(a.results[0]).toMatchObject({ requestId: "req-1", status: "queued for the agent", committedStateRevision: 1 });
+    await server.app.idle();
+    // Once: one turn of the agent, on the state the click saved (its own summary is revision 2).
+    expect(server.app.conversation("demo-message-1")).toHaveLength(1);
+    expect(read()).toMatchObject({ revision: 2, state: { savedNote: "my text", submitted: true } });
+    await until(() => b.pushed.some((p) => p.type === "snapshot" && p.revision === 2), "the other viewer's pushes");
+  });
+
+  it("a second click while the first click's write is out: its action waits for that write and then stands on the revision it confirmed", async () => {
     const { read, pane, server } = await setup();
     const a = await pane("a", 120);
-    // One click: a setter and raft.reply in the same handler.
-    a.gesture();
     a.write([["done", { "Draft the spec": true }]]);
+    a.gesture();
     a.action("summarize", "req-1");
     expect(a.results).toEqual([]);
-    expect(a.log.at(-1)).toMatch(/waits for this pane's unanswered write/);
     await until(() => a.results.length === 1, "the receipt");
+    expect(a.receipts[0]).toMatchObject({ type: "accepted", revision: 1 });
     expect(a.results[0]).toMatchObject({ status: "queued for the agent", committedStateRevision: 1 });
     await server.app.idle();
     // One write of the viewer and one of the agent: the click's change was not sent twice.
     expect(read()).toMatchObject({ revision: 2, state: { done: { "Draft the spec": true }, summary: "1 done (Draft the spec)" } });
   });
 
-  it("an action whose write was not saved is not sent", async () => {
-    const { pane, server } = await setup();
+  it("a save that is refused takes its action with it: nothing is delivered to the agent, and both are answered as not saved / not sent", async () => {
+    const { read, pane, server } = await setup();
     const a = await pane("a");
     const b = await pane("b", 150);
+    // B's click: a change and the agent, in one handler. A's write lands first.
     b.gesture();
-    b.write([["note", "B"]]);
-    b.action("summarize", "req-b");
+    b.surface.dispatch({ write: [["note", "B"]], id: "b.save", reply: (r) => b.receipts.push(r) }, { action: "summarize", id: "req-b", reply: (r) => b.results.push(r) });
     a.write([["note", "A"]]);
-    await until(() => b.results.length === 1, "the action's answer");
-    expect(b.results[0]!.status).toBe("not sent: the change it was made with was not saved");
+    await until(() => b.results.length === 1 && b.receipts.length === 1, "the answers to B's click");
+    expect(b.receipts[0]).toMatchObject({ type: "conflict", operationId: "b.save", revision: 1, state: { note: "A" } });
+    expect(b.results[0]!.status).toMatch(/^(conflict|not sent)/);
     await server.app.idle();
     expect(server.app.conversation("demo-message-1")).toEqual([]);
+    expect(read()).toMatchObject({ revision: 1, state: { note: "A" } });
   });
 });
 

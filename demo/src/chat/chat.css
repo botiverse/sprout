@@ -138,6 +138,10 @@
 .chat-block-notice > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .chat-block-notice-lines { display: flex; flex-direction: column; gap: 2px; }
 .chat-block-notice-dismiss { flex: none; width: 22px; height: 22px; min-height: 0; padding: 0; color: var(--foreground-muted); }
+/* A request without an answer: the sentence and the way to ask again, on one wrapping line. */
+.chat-uncertain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--warning-strong, var(--foreground)); }
+.chat-uncertain > span { flex: 1 1 14em; min-width: 0; }
+.chat-block-notice-retry { align-self: flex-start; }
 .chat-problems { display: flex; flex-direction: column; gap: 2px; color: var(--warning-strong, var(--foreground)); }
 .chat-frame-label { display: inline-flex; gap: 8px; align-items: baseline; }
 .chat-frame-label > span + span { padding: 0 6px; border-radius: 999px; border: 1px solid var(--line-strong); font-size: 11px; }

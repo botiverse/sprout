@@ -18,7 +18,7 @@ import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
 import type { NoticeState, Outcome } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -161,16 +161,13 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     if (next.notice !== held.notice) setNotice(next.notice);
     if (next.earlier !== held.earlier) setEarlier(next.earlier);
   }, []);
-  const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
-    lines.current.push(entry.what);
-    if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
-    dirty.current = true;
-  } }) : null));
-  useEffect(() => () => pane?.dispose(), [pane]);
-  // The pane's adapters, with each write's and action's receipt also read for the notice; which
-  // requests are one gesture is read from the surface's results (onResult below). Nothing of
-  // this depends on which state bridge the pane is.
+  // Which requests are one gesture is read from the surface's results (onResult below).
   const [book] = useState(() => new GestureBook());
+  // The message as it is now, for what is decided when a request is made or answered.
+  const messageRef = useRef(message);
+  messageRef.current = message;
+  /** The source revision the message had when each unanswered request was made (it is in flight from then on). */
+  const madeAt = useRef(new Map<string, number>());
   // The requests of this block that have no receipt yet, and whether each was made before or
   // while the page knew that the server takes no changes. Drawn only while there is a hold
   // (or when one of them is answered after one), so ordinary writes add no renders.
@@ -180,11 +177,6 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const heldOnce = useRef(false);
   if (hold) heldOnce.current = true;
   const [, setWaited] = useState(0);
-  // The message as it is now, for what is decided when a request is made or answered.
-  const messageRef = useRef(message);
-  messageRef.current = message;
-  /** The source revision the message had when each unanswered request was made. */
-  const madeAt = useRef(new Map<string, number>());
   const [waiting] = useState(() => ({
     started(request: string) {
       if (!madeAt.current.has(request)) madeAt.current.set(request, messageRef.current.sourceRevision);
@@ -196,21 +188,41 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (unanswered.current.delete(request) && heldOnce.current) setWaited((n) => n + 1);
     },
   }));
-  const fullHost = useMemo(() => {
-    if (!pane) return host;
-    const told = (outcome: Outcome) => {
-      const made = outcome.request === undefined ? undefined : madeAt.current.get(outcome.request);
-      if (outcome.request !== undefined) madeAt.current.delete(outcome.request);
-      // STALE_EVENT says "your source revision is not the present one". That is "replaced
-      // while you were using it" only when a new version reached this page since the request
-      // was made; when none did, the page does not know why, and says only that it cannot save.
-      const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
-      noticed(reduceNotice(noticeState.current, outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome));
-    };
-    // (An interface without a published source is a preview: the surface is given no revision
-    // for it and then uses none of these adapters, so nothing of a person's goes out.)
-    return { ...host, ...watchAdapters(pane.adapters, book, told, waiting) };
-  }, [host, pane, book, noticed, waiting]);
+  // One bridge per mounted surface (hostAdapter.ts: the library's shared bridge over this page's connection); made once, at mount.
+  const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
+    lines.current.push(entry.what);
+    if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
+    dirty.current = true;
+  }, onOutcome: (event) => queueMicrotask(() => {
+    // How the bridge says a request of the person ended: a result and a code, never words.
+    // Taken after the surface has had the receipt (the bridge says it just before it hands the
+    // receipt on): what the session withdraws BECAUSE of that receipt is of later clicks and
+    // is said first, the answered request then stands beside it as the earlier one.
+    const outcome = outcomeOfEvent(event, book);
+    if (!outcome) return;
+    const made = outcome.request === undefined ? undefined : madeAt.current.get(outcome.request);
+    if (outcome.request !== undefined && outcome.result !== "uncertain") madeAt.current.delete(outcome.request);
+    // STALE_EVENT says "your source revision is not the present one". That is "replaced
+    // while you were using it" only when a new version reached this page since the request
+    // was made; when none did, the page does not know why, and says only that it cannot save.
+    const replaced = made !== undefined && messageRef.current.sourceRevision !== made;
+    noticed(reduceNotice(noticeState.current, outcome.code === "STALE_EVENT" && !replaced ? { ...outcome, code: "STALE_EVENT_NOT_REPLACED" } : outcome));
+  }) }) : null));
+  useEffect(() => () => pane?.dispose(), [pane]);
+  // The bridge's adapters, with a note of which requests are unanswered (for a server that takes no changes).
+  const fullHost = useMemo(() => (pane ? { ...host, ...trackAdapters(pane.adapters, waiting) } : host), [host, pane, waiting]);
+  // An unconfirmed write is asked again by the surface itself (its own retry); kept to do so when the server is back.
+  const retryWrite = useRef<(() => void) | null>(null);
+  const wasHeld = useRef(false);
+  useEffect(() => {
+    // The server is back (durability.ts: confirmed ready after a hello): what was left without
+    // an answer is asked again, each as the SAME request. Nothing is asked while it holds.
+    if (hold) return void (wasHeld.current = true);
+    if (!wasHeld.current) return;
+    wasHeld.current = false;
+    retryWrite.current?.();
+    pane?.retryAction();
+  }, [hold, pane]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
   // refs and drawn on a timer, so the readout adds no renders to the path it measures.
@@ -313,6 +325,16 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
           onTiming={onTiming}
           onResult={onResult}
           renderPreviewNote={() => "Still being written: nothing is saved or sent yet."}
+          renderUncertain={({ retry }) => {
+            // A write with no answer: not failed, not saved for sure. The surface keeps the change on show and offers to ask again (the same request).
+            retryWrite.current = retry;
+            return (
+              <span className="chat-uncertain" data-testid="block-uncertain">
+                <span>Unconfirmed: the server has not confirmed your last change here. It may or may not be saved.</span>
+                <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold} onClick={retry}>Check again</Button>
+              </span>
+            );
+          }}
           renderProblems={problemsText}
         />
       </GrowBox>
@@ -325,6 +347,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
               {/* The server takes no changes: what that means for this interface. Not a refusal, and not dismissible: it goes with the hold. */}
               {holdLine ? <span data-testid="block-hold">{holdLine}</span> : null}
               {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
+              {notice?.action === "unconfirmed" || earlier?.action === "unconfirmed" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold} onClick={() => pane?.retryAction()}>Check again</Button> : null}
               {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
               {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
             </span>

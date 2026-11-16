@@ -50,6 +50,7 @@ interface StubProps {
   };
   onResult(result: unknown, kind: string, info: { revisionSpace: "authority" | "local" | "preview"; sourceRevision: number | null }): void;
   onDiagnostics(found: readonly { code: string; phase: string; message: string }[], context: { kind: string }): void;
+  renderUncertain?(info: { attempts: number; retry(): void }): unknown;
 }
 /** What the stub's NEXT result at a revision of the host's carries as the session's `droppedOperations` (then emptied). */
 const stubNext: { dropped: { operationId: string; operations: { op: "set"; key: string; value: unknown }[] }[] } = { dropped: [] };
@@ -61,6 +62,10 @@ interface Stub {
   told: (number | null)[];
   /** Snapshots of other people's writes the host pushed to it. */
   pushed: { revision?: number; state?: Record<string, unknown> }[];
+  /** The confirmed state revision the interface stands on (from receipts and snapshots), as the session keeps it. */
+  stateRevision: number;
+  /** ONE dispatch of the interface with several effects (a handler that writes and calls the agent). */
+  dispatch(effects: { effect: unknown; reply: (receipt: unknown) => void }[]): void;
 }
 /** By surface id: the stub mounted last under it. */
 const surfaces = new Map<string, StubProps>();
@@ -75,12 +80,54 @@ vi.mock("../../packages/renderer-react/dist/index.js", async () => {
   const R = req(join(import.meta.dirname, "../../demo/src/chat/ChatBlock.tsx"))("react") as { createElement(type: string, props: Record<string, unknown>, ...children: unknown[]): unknown; useEffect(run: () => void | (() => void), deps: unknown[]): void; useState<T>(initial: T | (() => T)): [T, (next: (held: T) => T) => void] };
   const SproutSurface = (props: StubProps) => {
     const [stub] = R.useState<Stub>(() => {
-      const made: Stub = { props, revision: null, told: [], pushed: [] };
+      const made: Stub = { props, revision: null, told: [], pushed: [], stateRevision: 0, dispatch: () => undefined };
       stubs.push(made);
       return made;
     });
-    stub.props = props;
-    surfaces.set(props.surfaceId, props);
+    // What a test asks of the interface goes the way a real click goes: the surface first hands
+    // the host the RESULT of the dispatch that made the effect (the bridge plans from it), then
+    // the effect itself to its adapter. One effect per call here; `dispatch` takes several.
+    const result = (effects: unknown[]) => {
+      const at = stub.revision;
+      props.onResult({ status: at === null ? "preview" : "ready", effects, frame: { envelope: { sourceRevision: at ?? 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "dispatch", at === null ? { revisionSpace: "preview", sourceRevision: null } : { revisionSpace: "authority", sourceRevision: at });
+    };
+    // As the session stamps an effect: the program's source revision and the confirmed state revision it stands on.
+    const bound = <T extends object>(effect: T): T => ({ ...effect, sourceRevision: stub.revision ?? 1, ...((effect as { type?: string }).type === "emitAction" ? { expectedStateRevision: stub.stateRevision } : { baseRevision: stub.stateRevision }) });
+    /** The receipt on its way to the test: the confirmed revision it carries is the interface's from now on; a
+     *  write without an answer is offered again as the surface offers it (its own retry: the same effect). */
+    const taking = (effect: unknown, reply: (receipt: unknown) => void) => (receipt: unknown) => {
+      const got = receipt as { type?: string; revision?: number; committedStateRevision?: number };
+      const revision = got.revision ?? got.committedStateRevision;
+      if (typeof revision === "number" && revision > stub.stateRevision) stub.stateRevision = revision;
+      if (got.type === "uncertain") props.renderUncertain?.({ attempts: 1, retry: () => props.host.proposeState(effect, taking(effect, reply)) });
+      reply(receipt);
+    };
+    const acting: StubProps = {
+      ...props,
+      host: {
+        ...props.host,
+        proposeState: (effect, reply) => {
+          const made = bound(effect as object);
+          result([made]);
+          props.host.proposeState(made, taking(made, reply));
+        },
+        emitAction: (effect, reply) => {
+          const made = bound(effect as object);
+          result([made]);
+          props.host.emitAction(made, taking(made, reply));
+        },
+      },
+    };
+    stub.props = acting;
+    stub.dispatch = (effects) => {
+      const made = effects.map(({ effect, reply }) => ({ effect: bound(effect as { type: string }), reply }));
+      result(made.map((entry) => entry.effect));
+      for (const { effect, reply } of made) {
+        if (effect.type === "emitAction") props.host.emitAction(effect, taking(effect, reply));
+        else props.host.proposeState(effect, taking(effect, reply));
+      }
+    };
+    surfaces.set(props.surfaceId, acting);
     // A stream's binding changes outside React (a new run, a publish): drawn again, as the surface does.
     const [, again] = R.useState(0);
     R.useEffect(() => props.stream?.subscribe(() => again((n) => n + 1)), [props.stream]);
@@ -100,7 +147,10 @@ vi.mock("../../packages/renderer-react/dist/index.js", async () => {
       props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: revision, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } }, ...(dropped.length ? { droppedOperations: dropped } : {}) }, "finish", { revisionSpace: "authority", sourceRevision: revision });
       finished.add(props.surfaceId);
     }, [revision]);
-    R.useEffect(() => props.host.subscribeState?.(props.surfaceId, (receipt) => void stub.pushed.push(receipt)), []);
+    R.useEffect(() => props.host.subscribeState?.(props.surfaceId, (receipt) => {
+      if (typeof receipt.revision === "number" && receipt.revision > stub.stateRevision) stub.stateRevision = receipt.revision;
+      stub.pushed.push(receipt);
+    }), []);
     const text = props.stream ? props.stream.text : props.source;
     return R.createElement("div", { "data-testid": "stub-surface", "data-stub": stubs.indexOf(stub), "data-surface": props.surfaceId, "data-revision": revision ?? "", "data-source-length": text?.length ?? 0 });
   };
@@ -494,20 +544,23 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     expect(region.textContent).toBe("");
     expect(region.dataset.shown).toBeUndefined();
 
-    // What a guest's Submit handler does: two keys in one write. Refused by the page, whole.
-    // The page mounts every surface with the host's one choice of primitives (wire.ts).
-    expect(surfaces.get("ui-1")!.primitivesVersion).toBe("portable-primitives/2");
+    // A request the page refuses at once: the interface asks for the agent with no click of the person behind it.
     const host = surfaces.get("ui-1")!.host;
+    const action = (requestId: string) => {
+      const results: { status: string }[] = [];
+      host.emitAction({ type: "emitAction", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId, expectedStateRevision: 0, payload: { text: "summarize" } }, (receipt) => results.push(receipt as { status: string }));
+      return results;
+    };
     const write = (operationId: string, operations: [string, unknown][]) => {
       const receipts: { type: string; code?: string }[] = [];
       host.proposeState({ type: "proposeState", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, operationId, baseRevision: 0, operations: operations.map(([key, value]) => ({ op: "set", key, value })) }, (receipt) => receipts.push(receipt as { type: string }));
       return receipts;
     };
-    expect(write("w.1", [["savedNote", "my text"], ["submitted", true]])).toMatchObject([{ type: "denied", code: "UNSUPPORTED_CAPABILITY" }]);
+    expect(action("r.1")).toMatchObject([{ requestId: "r.1", status: expect.stringMatching(/^not sent: /) }]);
     await until(() => region.dataset.shown === "", "the line");
     expect(page.one('[data-testid="block-notice"]')).toBe(region);
     const text = page.one('[data-testid="block-notice-text"]')!.textContent!;
-    expect(text).toBe("That change was not saved: this interface tried something this page does not support. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(text).toBe("Nothing was sent to the agent: the page could not tie the request to your click. Try it once more. What is saved in this interface was not changed.");
     expect(text).not.toMatch(/[A-Z]{2,}_[A-Z]/);
     // "Details" is closed, and it is where the code is.
     const details = page.one('[data-testid="block-details"]') as HTMLDetailsElement;
@@ -521,16 +574,19 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     expect(region.textContent).toBe("");
     expect(page.one('[data-testid="block-notice-dismiss"]')).toBeNull();
 
-    // Refused again; the next write this page can save (another request of the person, a moment later) clears it.
-    write("w.2", [["a", 1], ["b", 2]]);
+    // Refused again; the next write this page saves (another request of the person, a moment later) clears it.
+    action("r.2");
     await until(() => region.dataset.shown === "", "the line again");
     await sleep(100);
-    const saved = write("w.3", [["note", "kept"]]);
+    // Two keys in one write (what a "Submit" handler does): one request, saved whole.
+    const saved = write("w.3", [["note", "kept"], ["submitted", true]]);
     await until(() => saved.length === 1, "the write");
     expect(saved[0]).toMatchObject({ type: "accepted" });
     await until(() => region.dataset.shown === undefined, "the line to go with the saved write");
     expect(region.textContent).toBe("");
-    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ state: { note: "kept" } });
+    expect(sends.writes.filter((input) => input.operationId === "w.3")).toMatchObject([{ operations: [{ op: "set", key: "note", value: "kept" }, { op: "set", key: "submitted", value: true }] }]);
+    expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ state: { note: "kept", submitted: true } });
+
   });
 });
 
@@ -747,21 +803,26 @@ describe("a send whose result is unconfirmed, and the server that halted on it (
     const receipts: { type: string }[] = [];
     faults.fsync = directorySyncFails;
     host.proposeState({ type: "proposeState", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, operationId: "w.1", baseRevision: 0, operations: [{ op: "set", key: "note", value: "kept or not" }] }, (receipt) => receipts.push(receipt as { type: string }));
-    await until(() => page.one('[data-testid="block-hold"]') !== null || receipts.length > 0, "the block's line or an answer");
-    expect({ receipts, banner: page.one('[data-testid="banner-hold"]')?.dataset.hold ?? null, halted: a.server.notReady?.code ?? null }).toEqual({ receipts: [], banner: "halted", halted: "DURABILITY_UNCONFIRMED" });
+    await until(() => page.one('[data-testid="block-hold"]') !== null, "the block's line");
     faults.fsync = undefined;
     expect(page.one('[data-testid="block-hold"]')!.textContent).toBe("Unconfirmed: the server stopped before it confirmed your last change here. It may or may not be saved. It is settled when the server is back.");
-    // Not a refusal, and nothing was answered to the interface: it shows the change as the person made it.
+    // Not a refusal: the interface was told "no answer" (it keeps the change on show and can ask again), nothing else.
     expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
-    expect(receipts).toEqual([]);
+    expect(receipts).toMatchObject([{ type: "uncertain", operationId: "w.1" }]);
     expect(page.one('[data-testid="banner-hold"]')).not.toBeNull();
+    // Asked once: nothing is sent again while the server holds.
+    await sleep(600);
+    expect(sends.writes.filter((input) => input.operationId === "w.1")).toHaveLength(1);
 
     servers.splice(servers.indexOf(a.server), 1);
     await a.server.close();
     const b = await serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
-    // The same request (its id) is answered by the server that is back: the line goes with its receipt.
-    await until(() => receipts.length === 1 && page.one('[data-testid="block-hold"]') === null, "the write to be settled", 20_000);
-    expect(receipts[0]).toMatchObject({ type: "accepted" });
+    // The server is back: the SAME request is asked again, once, and answered; the line goes with its receipt.
+    await until(() => receipts.length === 2 && page.one('[data-testid="block-hold"]') === null, "the write to be settled", 20_000);
+    expect(receipts[1]).toMatchObject({ type: "accepted" });
+    const asked = sends.writes.filter((input) => input.operationId === "w.1");
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toEqual(asked[0]);
     expect(b.server.app.read("viewer:test", agentOf(b.server, "a_1").surface!)).toMatchObject({ state: { note: "kept or not" } });
   });
 });
@@ -802,7 +863,7 @@ describe("an interface and the source the server holds for it (the real ChannelV
     host.proposeState(set("w.1", "note", "too early"), (receipt) => receipts.push(receipt));
     host.emitAction({ type: "emitAction", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, action: "reply", requestId: "r.1", expectedStateRevision: 0, payload: { text: "summarize" } }, (receipt) => receipts.push(receipt));
     // (The real surface does not even call the host's adapters in a preview; the stub does, and the page's bridge answers.)
-    expect(receipts).toMatchObject([{ type: "denied", operationId: "w.1", code: "PREVIEW_NOT_FINISHED" }, { requestId: "r.1", status: "not sent: PREVIEW_NOT_FINISHED" }]);
+    expect(receipts).toMatchObject([{ type: "denied", operationId: "w.1", code: "SOURCE_UNBOUND" }, { requestId: "r.1", status: "denied: SOURCE_UNBOUND" }]);
     await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
     // (Two requests of the stub, each its own gesture: the line is the later one's, the action's.)
     expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("Nothing was sent to the agent: this interface is still being written, and nothing is saved or sent until it is finished. What is saved in this interface was not changed.");

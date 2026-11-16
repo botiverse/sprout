@@ -7,6 +7,13 @@ A Vite + React page built on the extracted packages: `@genui/session` (`prepare`
 the agent and the model stream are `demo-server`'s (step 6): the page simulates none of
 them. Nothing of the prototype's web app is imported. Private; no package depends on it.
 
+**Step 6b: the page was opened in Chromium** (Playwright, through the runner's job
+`tools/browser/job-sprout-loop.mjs`) served by demo-server itself
+(`SPROUT_STATIC_DIR=demo/dist`): render, generate, shared state between the two readers,
+action -> agent -> reply, reload, server restart, no token. Results per step and
+provider, and the bugs it found, are in the root `NOTES.md`, "Notes for step 6b". What
+follows about "never opened" describes steps 4 to 6.
+
 **Step 6:** `src/hostAdapter.ts` and `ServerModelStream` (`src/modelStream.ts`) are tested
 in node against a real server (`demo-server/tests/adapter.test.ts`, 11 tests). The React
 wiring around them, the gesture listeners on a real DOM and the Vite `/api` proxy have

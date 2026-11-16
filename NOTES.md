@@ -1,13 +1,136 @@
+# Notes for step 6b (the page opened in a real browser; static serving; K5 batch; record quota; guest ABI)
+
+**Where step 6 below says something else, this section holds.**
+
+## The loop in Chromium
+
+Job: `tools/browser/job-sprout-loop.mjs` (outside this repository, run only through
+`tools/browser/run-browser-job.sh <job> <repo> <outDir> [scripted|claude-cli]`). It
+spawns the built `demo-server/dist/server.mjs` on a free loopback port with a temporary
+data directory and `SPROUT_STATIC_DIR=demo/dist`, opens `http://127.0.0.1:<port>/#token=...`
+in Playwright Chromium and asserts. Build first: `vite build` in `demo`, `node
+scripts/build.mjs` in `demo-server`. Screenshots: `../loop-check/` (next to the repo).
+
+| Step | scripted (3 runs; the last two 9 of 9) | claude-cli, `claude-opus-5-5` (1 run, 2 real turns) |
+|---|---|---|
+| (a) page renders, no console / page errors | pass | pass |
+| (b) Generate streams, the block grows as a preview, finishes | pass: preview node counts 4 -> 7 -> 11 -> 15, then `ready` with 16 nodes | pass: 4 -> 5 -> ... -> 19 nodes while streaming, then `ready`, 21 nodes. **The model's source compiled and rendered**: a "Release checklist" card with a badge, six checkboxes, a notes input and a "Summarize the checklist" button. No change to the system prompt or the guide was needed |
+| (c) a click in reader A is saved, reader B shows it (and B to A) | pass | not run (as planned) |
+| (d) block button -> "queued for the agent" -> turn -> state write in both readers -> reply shown | pass | pass: the model called `read_state` and `patch_state` (revision 1 -> 2, key `summary`), both readers showed the summary, the reply was listed |
+| (e) reload keeps the token (fragment), the state, the reply | pass | not run |
+| (f) server killed (SIGKILL) and restarted on the same data, reload | pass: revision kept, a new write worked | not run |
+| (g) no token: the page says so, Generate is disabled, a click is refused, the server's state does not change, the page makes no API call | pass | not run |
+| looks: developer tools open, dark theme, 420 px wide (no horizontal overflow) | pass | - |
+
+Diagnostics seen while a source streamed, with both providers: `NO_ROOT_COMPONENT`
+("Waiting for the default export"), `EMPTY_TREE` and, for one or two chunks,
+`RUNTIME_ERROR` ("cannot read property 'Symbol.iterator' of null": a prefix that ends
+inside a hook's destructuring). All in previews; none after the finish. The readout
+keeps them in its (closed) diagnostics list. NOT examined further.
+Real model turns used: 2 in step 6, 2 here (4 of the allowed ~8 + 4).
+The first scripted run reported one console error, `ERR_INCOMPLETE_CHUNKED_ENCODING`:
+the page's event stream being cut by the job's own SIGKILL of the server in (f). The
+job now sets that one aside for the kill; nothing else was ever reported.
+
+After a server restart the access token is a NEW one (it is made at start): the page
+must be opened with the new `#token=`. A page left open with the old token says
+"Server not reachable: ... token is missing or wrong" and saves nothing.
+
+## Page-level bugs found and fixed
+
+- The page lost its token on reload (it removed the fragment and kept the token in
+  memory only): the fragment is left alone now (`6999654`).
+- The to-do list's second button was cut off at the frame's edge in a pane (a `Row` does
+  not wrap by itself): `wrap` in the canned sources (`6b6f598`).
+- The gap a block leaves in the agent's prose showed as several blank lines (`6b6f598`).
+- Layout for showing it: title, server status, "Ask the agent for an interface", the
+  agent's message with the two readers and the agent's replies as the main thing; source
+  editor, samples, toggles, logs, fixture and hostile samples in a closed "Developer
+  tools"; each block's timing table and diagnostics closed (`6b6f598`).
+- Not a bug, seen in the log: the second reader's own create-if-absent comes back as a
+  conflict (the state exists) and the coordinator logs `STALE_RECEIPT` for the late
+  answer. Correct, but noisy wording in the developer log.
+
+## K5 decision (one effect = one CAS batch; one queue)
+
+- Server: a request's `operations[]` is already ONE batch in the engine (all at the
+  expected revision or none, one revision, one idempotency record). Tested now
+  (`store.test.ts`: order, retry, id reused with another batch, old revision, one
+  unacceptable operation in the batch).
+- Client, **what was chosen**: the demo is restricted to single-key effects. The
+  coordinator has no batch entry (`proposeSet` takes one key), and sending the batch
+  around it would make the adapter a second queue owner. An effect with several keys is
+  refused whole: `denied` / `UNSUPPORTED_CAPABILITY` to the session, a sentence in the
+  page's log naming the keys, nothing saved. The chain of single-key writes of step 6
+  (guard 4 below) is gone. For Kate: a batch enqueue on `ClientStateSession` taking the
+  effect's `{ operationId, operations[] }` as one entry.
+- One queue: the session (`sharedOps.ts`) sends one effect at a time and keeps its own
+  overlay; the coordinator mirrors it, so its queue never holds more than the one write
+  that is out (plus the init). Two overlays still exist in memory; only one decides what
+  is sent. Removing one of them needs the package or the session to change. NOT DONE.
+
+## Idempotency records and the outbox are never evicted
+
+Checked against the rule: the engine never drops an `opResults` / `actionReceipts`
+entry or an outbox entry, and demo-server never did either. What was missing was the
+quota: the host now counts recorded ids (`host.known`, in the same durable write) and at
+`maxRecords` (default 20000; `AppOptions.maxRecords`, no environment variable yet)
+refuses NEW writes, actions and agent patches with `LIMIT_EXCEEDED` and a message that
+says nothing was evicted (HTTP 507); a recorded id still gets its stored answer. Tests:
+an old write and an old pure action retried after 150 other requests and after a
+restart (same receipt, one delivery); the quota. Outbox entries are never removed at
+all (not even after delivery): the file only grows (K4). Bodies are not stored
+separately; the engine keeps a full state copy per accepted write.
+
+## Guest runtime ABI
+
+`packages/runtime/GUEST-ABI.md` (generated, committed) and `abi` in
+`dist/guest-runtime.manifest.json`: `abiVersion` 1, the 12 entry points with their
+parameters, the 6 bindings the script reads from the global (`__log`, `__now`,
+`__enter`, `__denied`, `__sharedWrite`, `raft`), hooks, globals, a capability table
+(`useAction`: a stub that throws; `createContext`, `useContext`, `useLayoutEffect`,
+`useId`, `useTransition`, `useReducedMotion`, `forwardRef`, `memo`: absent). Names,
+parameters and lists are read off the script by evaluating it against a bare global;
+the sentences (what a call is for, what it returns, the order of calls) are written in
+`scripts/build-guest.mjs` from reading the web host and are NOT machine-checked beyond
+"every entry and binding has one". Tests: the lists equal an independent enumeration;
+the web host injects exactly those bindings and calls exactly those entry points.
+`Prepared.guestRuntime` carries version, sha256 and ABI version (`ac507de`). The asset
+itself is unchanged: 38,662 bytes, sha256
+`2fff75eaa74619b7cbe54bc303472f18078fb9c97eb179fdcb77bd12067d5484`.
+
+## Still NOT DONE after 6b (in the order asked)
+
+1. Item 4: `controlledProps` in the catalog, whole frame rejected for an over-limit
+   controlled value, old picture read-only, native draft kept, `Input` value / change
+   4000 code points on both sides. Not started.
+2. Item 7: a stale preview is read-only when the guest's bindings changed. Not started.
+3. 15(8), library: `SproutSurface` without `proposeState` / `emitAction` still accepts
+   writes into a state of that mount and answers actions "unhandled". Not started (the
+   demo passes refusing adapters instead).
+4. 15(2), library: the `SourceStream` handle has no cancelled / error state. Not started.
+5. Items 11, 15(11) (resolver result checks, className namespacing). Not started.
+6. reducedMotion (rAF pause, `useReducedMotion`, renderer CSS / SMIL). Not started.
+7. Also open: item 5 in the session (uncertain state, fence rule with vectors), 15(9),
+   15(12), 15(13), 8, 10, 14; a real-layout check of the inline text flow; the
+   preview-time `RUNTIME_ERROR` above; `maxRecords` as an environment variable; a
+   stable access token across restarts.
+
+## Tests (2026-11-16, one worker, through tools/heavy.sh)
+
+demo-server 48: `store` 12, `actions` 10, `fence` 5, `http` 10, `adapter` 11. runtime
+`guestAsset` 7. session `sessionCapabilities` 4. renderer `surface` 20. `pnpm -r run
+typecheck`: 12 projects pass. `smoke.mjs`: 5 of 5. Browser job: as in the table.
+
 # Notes for step 6 (demo-server, the state/action package, the agent loop; first items of DECISIONS-step5)
 
 Design sources: `HOST-API-REVIEW.txt` (the revised host contract), `DECISIONS-step5.txt`
 (report section 17; it wins over older text), the coordinator's messages during the step.
 **Where the notes of steps 1 to 5 below say something else, this section holds.**
 
-**Not run in a browser.** The page was built (`vite build`) and typechecked; nobody
-opened it. Its adapter and its stream adapter are tested in node against a real server;
-the React wiring around them (Block, App, the gesture listeners on a real DOM, the Vite
-`/api` proxy) has not been exercised at all. No Kotlin.
+**Step 6 itself was not run in a browser; step 6b (above) opened the page in Chromium.**
+Still never exercised: the Vite dev server's `/api` proxy (6b serves the built page from
+demo-server itself). No Kotlin.
 
 Commits: `3841fcc` (Kate's packages, unmodified), `cc8799d` (demo-server), `ab4f28e`
 (demo wiring), `b0043ee` (item 6), `0bb9d54` (item 12), `48e163b` (item 13), `82308a0` (item 9),
@@ -121,10 +244,8 @@ temporary and each listed for the package's author below**:
    verified and consumed at once with `verifyUserActivationToken`, the action waits and
    goes out on the revision the write confirmed, or is **not sent** when the write was
    not accepted ("not sent: the change it was made with was not saved").
-4. A session effect with several one-key operations under one id is sent as a chain of
-   single-key writes; the session gets one answer (K5). Not atomic: a conflict in the
-   middle leaves the earlier keys saved (the session is told `conflict` with the
-   confirmed state).
+4. (Replaced in step 6b.) A session effect with several keys is refused whole
+   (`UNSUPPORTED_CAPABILITY`); it is no longer sent as a chain of single-key writes.
 5. A request without an answer (network error, 5xx) is **uncertain**: it is repeated
    with the same id and body, with a growing pause, for as long as the pane is mounted;
    nothing else is sent meanwhile; the page's log says `UNCONFIRMED`. There is no
@@ -249,9 +370,8 @@ Line numbers are `packages/state-action/src/coordinator.ts` as copied.
    `--setting-sources ""`, `--permission-prompts none`, `--no-session-persistence`. Its
    stderr is discarded (not logged), so a CLI failure is reported only as "ended without
    a result (exit N)".
-9. **The access token is in the URL fragment once** and then only in the page's memory:
-   a reload loses it (the page then says "no server" and saves nothing). Alternative:
-   `sessionStorage`.
+9. **RESOLVED in step 6b:** the access token stays in the URL fragment, so a reload has
+   it; it is stored nowhere else.
 10. **At-least-once + journal** was chosen over exactly-once (which a file and an
     external model cannot give). With a real model a redelivered turn may answer
     differently the second time.

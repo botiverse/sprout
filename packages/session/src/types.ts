@@ -236,6 +236,19 @@ export interface SurfaceOptions {
    *  else) is answered with an UNSUPPORTED_CAPABILITY diagnostic on the first call and is
    *  false in `surface.capabilities()`: it is never accepted and ignored. */
   capabilities?: Record<string, unknown>;
+  /**
+   * Which of the surface's effects the host EXECUTES (ruling 15(8)): `state` (proposeState
+   * / initState go to a host that answers with receipts), `action` (emitAction),
+   * `navigation` (navigate). `false`: there is no such host adapter. The request is then
+   * not emitted and not accepted locally: UNSUPPORTED_CAPABILITY, a shared value the
+   * handler set is taken back, `surface.capabilities()` says false. Local state (useState,
+   * useReducer, timers) is not affected.
+   *
+   * Default: all true. The session cannot see whether its caller executes the effects it
+   * is handed (they are data in FrameResult.effects); a caller that does not must say so
+   * here. `SproutSurface` sets each from the adapter functions its host gave.
+   */
+  adapters?: { state?: boolean; action?: boolean; navigation?: boolean };
   /** The confirmed shared state, when the host has it already. Default: revision 0, {}. */
   initialState?: { revision: number; state: Record<string, JsonValue> };
   /** The version of the shared state's shape, echoed in initState. Default 1. */

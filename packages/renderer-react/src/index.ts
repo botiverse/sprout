@@ -4,6 +4,8 @@
  */
 export { SproutSurface } from "./SproutSurface";
 export type { EmitActionEffect, InitStateEffect, ProblemState, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
+export { createEphemeralState } from "./ephemeralState";
+export type { EphemeralState } from "./ephemeralState";
 export { FRAME_WALL, SproutFrame } from "./SproutFrame";
 export type { SproutFrameProps } from "./SproutFrame";
 export { createSourceStream } from "./sourceStream";

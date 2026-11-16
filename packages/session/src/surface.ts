@@ -553,6 +553,10 @@ export class SurfaceImpl implements Surface {
         if (stateWhy) {
           this.report("EFFECT_SUPPRESSED", "state", `shared state write (${keys}) was not sent: ${stateWhy}`);
           resync = true;
+        } else if (this.options.adapters?.state === false) {
+          // No host state: the write is NOT accepted into a state of this surface's own.
+          this.report("UNSUPPORTED_CAPABILITY", "state", `shared state write (${keys}) was not saved: this surface has no host adapter for shared state (local state still works; nothing was saved or shared)`);
+          resync = true;
         } else if (this.shared.full) {
           this.report("STATE_QUEUE_FULL", "state", `shared state write (${keys}) was not taken: ${this.shared.pending.length} operations wait for the host`);
           resync = true;
@@ -573,6 +577,7 @@ export class SurfaceImpl implements Surface {
     for (const text of call.replies) {
       const replyWhy = actionWhy ?? off("reply");
       if (replyWhy) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${replyWhy}`);
+      else if (this.options.adapters?.action === false) this.report("UNSUPPORTED_CAPABILITY", "action", "raft.reply was not sent: this surface has no host adapter for actions (nothing was delivered to anyone)");
       else if (this.pendingRequests.size >= this.limits.maxPendingRequests) this.report("EFFECT_SUPPRESSED", "action", `raft.reply was not sent: ${this.pendingRequests.size} requests wait for a result`);
       else {
         const requestId = this.newId("request");
@@ -588,6 +593,7 @@ export class SurfaceImpl implements Surface {
     for (const url of call.links) {
       if (!isSafeUrl(url)) this.report("LINK_BLOCKED", "action", `raft.openLink: not an http(s) URL: ${url}`);
       else if (actionWhy ?? off("openLink")) this.report("EFFECT_SUPPRESSED", "action", `raft.openLink was not sent: ${actionWhy ?? off("openLink")}`);
+      else if (this.options.adapters?.navigation === false) this.report("UNSUPPORTED_CAPABILITY", "action", "raft.openLink was not sent: this surface has no host adapter for navigation (nothing was opened)");
       else call.effects.push({ type: "navigate", surfaceId: this.options.surfaceId, url });
     }
     call.links = [];
@@ -997,6 +1003,11 @@ export class SurfaceImpl implements Surface {
       return;
     }
     if (Object.keys(defaults).length === 0) return;
+    if (this.options.adapters?.state === false) {
+      // Said once per finished source: the program's shared values are its defaults, here only.
+      this.report("UNSUPPORTED_CAPABILITY", "state", `useSharedState (${Object.keys(defaults).join(", ").slice(0, 120)}) is not saved or shared: this surface has no host adapter for shared state`);
+      return;
+    }
     // An initialisation is a request like a write: it needs an id that cannot repeat.
     const operationId = this.newId("operation");
     if (operationId === null) {
@@ -1310,7 +1321,9 @@ export class SurfaceImpl implements Surface {
   capabilities(): Record<string, boolean> {
     const asked = this.options.capabilities ?? {};
     const out: Record<string, boolean> = {};
-    for (const name of Object.keys(SUPPORTED_CAPABILITIES)) out[name] = SUPPORTED_CAPABILITIES[name]! && asked[name] !== false;
+    const adapters = this.options.adapters ?? {};
+    const adapted: Record<string, boolean | undefined> = { sharedState: adapters.state, reply: adapters.action, openLink: adapters.navigation };
+    for (const name of Object.keys(SUPPORTED_CAPABILITIES)) out[name] = SUPPORTED_CAPABILITIES[name]! && asked[name] !== false && adapted[name] !== false;
     for (const name of Object.keys(asked)) if (!Object.hasOwn(out, name)) out[name] = false;
     return out;
   }

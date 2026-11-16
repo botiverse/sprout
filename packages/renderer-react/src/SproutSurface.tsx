@@ -27,7 +27,7 @@ import type { ReactNode, SyntheticEvent } from "react";
 // The reason is in the header: frames that arrive outside React's render are committed at once.
 import { flushSync } from "react-dom";
 import type { Catalog, Diagnostic, JsonValue, Profile, ResourceKind } from "@genui/protocol";
-import { applyOperations, coalescePerFrame } from "@genui/session";
+import { coalescePerFrame } from "@genui/session";
 import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
 import { SproutFrame } from "./SproutFrame";
@@ -47,8 +47,23 @@ export type InitStateEffect = Extract<Effect, { type: "initState" }>;
 export type EmitActionEffect = Extract<Effect, { type: "emitAction" }>;
 
 /** The host's side of what a block may ask for. Each is optional; see the defaults. */
+/**
+ * What the host does for a surface. EVERY function is optional and NOTHING is made up
+ * when one is missing (ruling 15(8)): without `proposeState` the block's shared state
+ * is unavailable, without `emitAction` its actions, without `openLink` its links. The
+ * program's request then gets UNSUPPORTED_CAPABILITY (shown in the block's status line
+ * when it stopped a save or an action) and nothing is accepted locally. Local state
+ * (useState) works without any adapter. For a demo on one machine there is
+ * `createEphemeralState()`: an explicit adapter that keeps the state in this window, and
+ * the surface labels the block as such.
+ */
 export interface SproutHostAdapters {
+  /** true: `proposeState` keeps the state in this window only (createEphemeralState). The
+   *  surface then says so on the block ("Only in this window: not saved or shared"); a
+   *  host cannot switch that label off, only word it (renderEphemeralNote). */
+  ephemeral?: boolean;
   /**
+   * Without it shared state is UNSUPPORTED_CAPABILITY (not a state of this mount).
    * Shared state, out: a setter ran (proposeState) or the finished program offers its
    * defaults for a create-if-absent (initState). Answer through `reply`, now or later:
    * accepted / conflict / denied for a proposal, a snapshot for an init.
@@ -57,12 +72,14 @@ export interface SproutHostAdapters {
   proposeState?(effect: ProposeStateEffect | InitStateEffect, reply: (receipt: StateReceipt) => void): void;
   /** Shared state, in: confirmed state someone else saved. Returns how to unsubscribe. */
   subscribeState?(surfaceId: string, listener: (receipt: StateReceipt) => void): () => void;
-  /** An action of the block (raft.reply -> action "reply"). Default: answered "unhandled". */
+  /** An action of the block (raft.reply -> action "reply"). Without it the action is
+   *  UNSUPPORTED_CAPABILITY and is not emitted. */
   emitAction?(effect: EmitActionEffect, reply: (receipt: ResultReceipt) => void): void;
   /**
    * A link was activated: an <a> of the tree was clicked ("link"), or a handler called
    * raft.openLink ("guest"). Only http(s) URLs arrive. Nothing has navigated and nothing
-   * will: the host shows the real target and opens it, or does not. Default: nothing.
+   * will: the host shows the real target and opens it, or does not. Without it a link
+   * does nothing and says so (UNSUPPORTED_CAPABILITY).
    */
   openLink?(url: string, info: { surfaceId: string; from: "link" | "guest" }): void;
   /**
@@ -131,6 +148,9 @@ export interface SproutSurfaceProps {
   renderNotice?(info: NoticeInfo): ReactNode;
   /** A host's own text for the block's error state. Default: the diagnostics' messages. */
   renderProblems?(problems: readonly Diagnostic[], state: ProblemState): ReactNode;
+  /** A host's own words for the label of a block whose state is ephemeral (host.ephemeral).
+   *  The label itself cannot be removed: null / undefined gives the default sentence. */
+  renderEphemeralNote?(): ReactNode;
   /** A host's own text for a block that is still being generated (default: an English sentence). Return null for none. */
   renderPreviewNote?(): ReactNode;
 }
@@ -163,6 +183,8 @@ const INERT_TEXT: Record<InertReason, string> = {
   disposed: "This block is closed.",
 };
 /** Ruling 2 / 3: a preview says that it is one. */
+/** Ruling 15(8): an ephemeral adapter is labelled. */
+const EPHEMERAL_NOTE = "Only in this window: what you change here is not saved and not shared.";
 const PREVIEW_NOTE = "Still being generated: nothing is saved or sent yet, and what you change here may reset when it is finished.";
 
 /** Diagnostics that mean the block is not what its author meant (shown in the frame's
@@ -234,8 +256,6 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   useLayoutEffect(() => {
     latest.current = props;
   });
-  /** The default shared state: this mount's own, every proposal accepted. */
-  const localState = useRef<{ revision: number; state: Record<string, JsonValue> }>({ revision: 0, state: {} });
 
   const report = useCallback((diagnostics: readonly Diagnostic[], kind: SproutCallKind | "renderer") => {
     if (diagnostics.length) latest.current.onDiagnostics?.(diagnostics, { surfaceId: latest.current.surfaceId, kind });
@@ -245,7 +265,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   const apply = useCallback((result: FrameResult, kind: SproutCallKind, sessionMs: number, surface: Surface) => {
     if (surfaceRef.current !== surface) return;
     const before = viewRef.current;
-    const found = result.diagnostics.filter((d) => PROBLEM_CODES.has(d.code));
+    // Also what stopped a save, an action or a link for want of a host adapter (15(8), 15(9)).
+    const found = result.diagnostics.filter((d) => PROBLEM_CODES.has(d.code) || (d.code === "UNSUPPORTED_CAPABILITY" && (d.phase === "state" || d.phase === "action")));
     // The error state follows the last call that said something about the block: a
     // source call always (it clears what a previous source left), another call when it
     // found a problem or drew a frame.
@@ -293,23 +314,15 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       const reply = (receipt: StateReceipt) => {
         if (alive()) call("state", surface, (s) => s.applyState(receipt));
       };
+      // No adapter (it was there at mount and is gone): refused, never accepted locally.
       if (host?.proposeState) host.proposeState(effect, reply);
-      else {
-        const local = localState.current;
-        if (effect.type === "initState") {
-          if (local.revision === 0) localState.current = { revision: 1, state: effect.defaults };
-          reply({ type: "snapshot", ...localState.current });
-        } else {
-          localState.current = { revision: local.revision + 1, state: applyOperations(local.state, effect.operations) };
-          reply({ type: "accepted", operationId: effect.operationId, ...localState.current });
-        }
-      }
+      else if (effect.type === "proposeState") reply({ type: "denied", operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
     } else if (effect.type === "emitAction") {
       const reply = (receipt: ResultReceipt) => {
         if (alive()) call("result", surface, (s) => s.applyResult(receipt));
       };
       if (host?.emitAction) host.emitAction(effect, reply);
-      else reply({ requestId: effect.requestId, status: "unhandled" });
+      else reply({ requestId: effect.requestId, status: "unsupported" });
     } else if (effect.type === "navigate") {
       host?.openLink?.(effect.url, { surfaceId: effect.surfaceId, from: "guest" });
     }
@@ -317,6 +330,11 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
 
   // ---- the surface: made at mount, disposed at unmount --------------------------------
   const limitsKey = JSON.stringify(props.limits ?? null);
+  // Which adapters exist is part of what the surface IS (its capabilities): a host that
+  // adds or removes one gets a new surface.
+  const hasState = typeof props.host?.proposeState === "function";
+  const hasAction = typeof props.host?.emitAction === "function";
+  const hasNavigation = typeof props.host?.openLink === "function";
   const incremental = props.compiler?.incremental ?? true;
   const cells = props.compiler?.cells ?? false;
   useLayoutEffect(() => {
@@ -324,8 +342,9 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
     let surface: Surface | null = null;
     try {
       const now = latest.current;
-      if (now.initialState) localState.current = now.initialState;
       const created = engine.createSurface({
+        // What the host gave an adapter for; the rest is unavailable, not simulated.
+        adapters: { state: hasState, action: hasAction, navigation: hasNavigation },
         surfaceId,
         ...(surfaceGeneration === undefined ? {} : { surfaceGeneration }),
         catalog,
@@ -430,7 +449,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       inLifecycle.current--;
     }
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above: the first list is the surface's identity.
-  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call]);
+  }, [engine, surfaceId, surfaceGeneration, catalog, profile, idPrefix, limitsKey, incremental, cells, scheduling, environment, apply, report, subscribeState, call, hasState, hasAction, hasNavigation]);
 
   // ---- visibility: off screen or in a hidden tab nothing ticks ------------------------------
   useLayoutEffect(() => {
@@ -480,7 +499,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
 
   const openLink = useCallback((url: string, from: "link" | "guest" = "link") => {
     if (viewRef.current.inert) return;
-    if (isSafeUrl(url)) latest.current.host?.openLink?.(url, { surfaceId: latest.current.surfaceId, from });
+    if (isSafeUrl(url) && !latest.current.host?.openLink) report([{ code: "UNSUPPORTED_CAPABILITY", phase: "action", message: "the link was not opened: this surface has no host adapter for navigation", origin: "host" }], "renderer");
+    else if (isSafeUrl(url)) latest.current.host?.openLink?.(url, { surfaceId: latest.current.surfaceId, from });
     else report([{ code: "LINK_BLOCKED", phase: "action", message: `not an http(s) URL: ${url.slice(0, 200)}`, origin: "host" }], "renderer");
   }, [report]);
 
@@ -526,7 +546,8 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
   // A preview with something on screen says that it is a preview (interactions in it are local and may reset).
   const customNote = streaming && tree !== null ? props.renderPreviewNote?.() : undefined;
   const note = streaming && tree !== null && customNote !== null ? <div data-sprout-preview-note="">{customNote ?? PREVIEW_NOTE}</div> : null;
-  const status = problems || note ? <>{note}{problems}</> : null;
+  const ephemeral = props.host?.ephemeral === true ? <div data-sprout-ephemeral-note="">{props.renderEphemeralNote?.() ?? EPHEMERAL_NOTE}</div> : null;
+  const status = problems || note || ephemeral ? <>{ephemeral}{note}{problems}</> : null;
 
   return (
     <SproutFrame

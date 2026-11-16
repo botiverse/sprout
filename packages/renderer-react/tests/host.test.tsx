@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
-import { SproutSurface } from "../src/index";
+import { SproutSurface, createEphemeralState } from "../src/index";
 import type { EmitActionEffect, SproutHostAdapters } from "../src/index";
 import { TEST_CATALOG, TEST_COMPONENTS, fakeEnvironment, frame, mount, recorder, text, tree } from "./helpers";
 
@@ -242,14 +242,81 @@ describe("shared state and actions through the host adapters", () => {
   return <Stack><Button onClick={() => setN(n + 1)}>n {n}</Button><Button onClick={() => raft.reply("hello")}>say</Button></Stack>;
 }
 `;
-  it("default: an in-memory state of the mount, every proposal accepted", () => {
+  const MIXED = `export default function A() {
+  const [n, setN] = useSharedState("n", 0);
+  const [k, setK] = useState(0);
+  return <Stack><Button onClick={() => setN(n + 1)}>n {n}</Button><Button onClick={() => setK(k + 1)}>k {k}</Button><Button onClick={() => raft.reply("hello")}>say</Button><Button onClick={() => raft.openLink("https://example.com/")}>go</Button><Link href="https://example.com/a">a</Link></Stack>;
+}
+`;
+  const buttonOf = (container: HTMLElement, start: string) => [...container.querySelectorAll("button")].find((b) => b.textContent!.startsWith(start))!;
+
+  it("no host adapter (15(8)): shared state, actions and links are UNSUPPORTED_CAPABILITY and nothing is accepted locally; local state works", () => {
     const seen = recorder();
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={MIXED} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
+    // The finished program is told once that its shared values are not saved; no initState goes anywhere.
+    expect(seen.results[0]!.result.effects).toEqual([]);
+    expect(seen.diagnostics).toMatchObject([{ kind: "source", code: "UNSUPPORTED_CAPABILITY" }]);
+    expect(seen.diagnostics[0]!.message).toContain("useSharedState (n) is not saved or shared");
+    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("no host adapter for shared state");
+    expect(frame(m.container).querySelector("[data-sprout-ephemeral-note]")).toBe(null);
+    seen.diagnostics.length = 0;
+
+    // Local state: as ever.
+    buttonOf(m.container, "k").click();
+    buttonOf(m.container, "k").click();
+    expect(buttonOf(m.container, "k").textContent).toBe("k 2");
+    expect(seen.diagnostics).toEqual([]);
+
+    // A shared write: refused, said, taken back. No receipt was made up (no "state" call).
+    buttonOf(m.container, "n").click();
+    expect(buttonOf(m.container, "n").textContent).toBe("n 0");
+    expect(seen.diagnostics).toMatchObject([{ kind: "dispatch", code: "UNSUPPORTED_CAPABILITY" }]);
+    expect(seen.diagnostics[0]!.message).toContain("shared state write (n) was not saved");
+    expect(seen.results.at(-1)!.result.effects).toEqual([]);
+    expect(seen.kinds()).not.toContain("state");
+    expect(frame(m.container).querySelector("[data-sprout-problems]")!.textContent).toContain("was not saved");
+    expect(buttonOf(m.container, "k").textContent).toBe("k 2");
+    seen.diagnostics.length = 0;
+
+    // An action and a navigation: the same; nothing is answered "unhandled" as if someone had it.
+    buttonOf(m.container, "say").click();
+    buttonOf(m.container, "go").click();
+    expect(seen.diagnostics.map((d) => [d.code, d.message.slice(0, 26)])).toEqual([["UNSUPPORTED_CAPABILITY", "raft.reply was not sent: t"], ["UNSUPPORTED_CAPABILITY", "raft.openLink was not sent"]]);
+    expect(seen.kinds()).not.toContain("result");
+    seen.diagnostics.length = 0;
+    // A link of the tree: not followed (as always), and it says that nothing opens it.
+    m.container.querySelector("a")!.click();
+    expect(seen.diagnostics).toMatchObject([{ kind: "renderer", code: "UNSUPPORTED_CAPABILITY" }]);
+    m.unmount();
+  });
+
+  it("an explicit ephemeral adapter: the state lives in this window, every proposal is answered, and the block is labelled as not saved", () => {
+    const seen = recorder();
+    const store = createEphemeralState();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={store} onResult={seen.onResult} onDiagnostics={seen.onDiagnostics} />);
     for (let i = 0; i < 40; i++) m.container.querySelector("button")!.click();
     expect(m.container.querySelector("button")!.textContent).toBe("n 40");
     expect(seen.codes()).not.toContain("STATE_QUEUE_FULL");
     expect(seen.kinds()).toContain("state");
+    expect(store.read()).toEqual({ revision: 41, state: { n: 40 } });
+    // The label: outside the block's content, and not removable by the host's wording hook.
+    const box = frame(m.container);
+    const note = box.querySelector("[data-sprout-ephemeral-note]")!;
+    expect(note.textContent).toBe("Only in this window: what you change here is not saved and not shared.");
+    expect(box.querySelector("[data-sprout-content]")!.contains(note)).toBe(false);
+    // Actions are still not available: the ephemeral adapter is for state only.
+    seen.diagnostics.length = 0;
+    [...m.container.querySelectorAll("button")].find((b) => b.textContent === "say")!.click();
+    expect(seen.codes()).toEqual(["UNSUPPORTED_CAPABILITY"]);
     m.unmount();
+
+    const worded = mount(<SproutSurface engine={prepared} surfaceId="t" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState()} renderEphemeralNote={() => null} />);
+    expect(frame(worded.container).querySelector("[data-sprout-ephemeral-note]")!.textContent).toContain("Only in this window");
+    worded.unmount();
+    const own = mount(<SproutSurface engine={prepared} surfaceId="u" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={SHARED} host={createEphemeralState({ revision: 3, state: { n: 7 } })} initialState={{ revision: 3, state: { n: 7 } }} renderEphemeralNote={() => "仅此窗口，未保存"} />);
+    expect(frame(own.container).querySelector("[data-sprout-ephemeral-note]")!.textContent).toBe("仅此窗口，未保存");
+    expect(own.container.querySelector("button")!.textContent).toBe("n 7");
+    own.unmount();
   });
 
   it("two surfaces on one store: a change in one is in the other at once; a conflict is shown", () => {

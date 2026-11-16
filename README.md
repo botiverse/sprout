@@ -186,8 +186,11 @@ transport.onDone = () => stream.finishSource();
   commits their frame inside `flushSync`. That is the one place. A host pushes chunks
   from a transport callback, a timer or an event handler, not from a render or an effect.
 - **Host adapters** (`host`): `proposeState(effect, reply)` / `subscribeState(surfaceId,
-  listener)` for shared state (default: an in-memory state of the mount, every proposal
-  accepted), `emitAction(effect, reply)` (default: answered "unhandled"),
+  listener)` for shared state, `emitAction(effect, reply)` (NO default for either: without
+  the adapter the block's shared state / actions / links are `UNSUPPORTED_CAPABILITY`,
+  said in the block's status line, and nothing is accepted locally; local `useState`
+  works; `createEphemeralState()` is an explicit this-window-only state adapter that the
+  surface labels "Only in this window: ... not saved"),
   `openLink(url, { surfaceId, from })` (default: nothing happens). `environment`: clock,
   frames, timers, visibility (default: the browser's).
   `resolveResource(url, kind, info)`: remote resources are denied by default; an image,

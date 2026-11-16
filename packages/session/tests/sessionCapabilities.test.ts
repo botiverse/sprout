@@ -85,3 +85,47 @@ describe("the guest runtime's identity", () => {
     expect((await prepare({ budget: { maxGuests: 4 } })).guestRuntime).toEqual(real.guestRuntime);
   });
 });
+
+describe("a surface whose host has no adapter for an effect (ruling 15(8))", () => {
+  const MIXED = `export default function A() {
+  const [n, setN] = useSharedState("n", 0);
+  const [k, setK] = useState(0);
+  return <Stack><Text>n {n} k {k} </Text><Button onClick={() => setN(n + 1)}>+</Button><Button onClick={() => setK(k + 1)}>local</Button><Button onClick={() => raft.reply("hi")}>say</Button><Button onClick={() => raft.openLink("https://example.com/")}>go</Button></Stack>;
+}
+`;
+  it("no state adapter: no initState, a write is UNSUPPORTED_CAPABILITY and taken back, nothing is pending; local state works", async () => {
+    const prepared = await prepare();
+    const surface = prepared.createSurface({ surfaceId: "s", catalog: PROTOTYPE_CATALOG, host: { now: () => 0 }, adapters: { state: false, action: false, navigation: false } });
+    expect(surface.capabilities()).toMatchObject({ sharedState: false, reply: false, openLink: false, timers: true });
+    const first = surface.setSource({ revision: 1, finished: true, source: MIXED });
+    expect(first).toMatchObject({ status: "ready", inert: false, effects: [] });
+    expect(first.diagnostics).toMatchObject([{ code: "UNSUPPORTED_CAPABILITY", phase: "state" }]);
+    expect(first.diagnostics[0]!.message).toContain("useSharedState (n) is not saved or shared");
+    const local = click(surface, "local");
+    expect([local.effects, codes(local), allText(surface.current()!.tree)]).toEqual([[], [], "n 0 k 1 +localsaygo"]);
+    const write = click(surface, "+");
+    expect([write.effects, codes(write), allText(surface.current()!.tree)]).toEqual([[], ["UNSUPPORTED_CAPABILITY"], "n 0 k 1 +localsaygo"]);
+    expect(write.diagnostics[0]).toMatchObject({ phase: "state" });
+    expect(surface.pendingOperations()).toEqual([]);
+    const say = click(surface, "say");
+    expect([say.effects, codes(say), say.diagnostics[0]!.phase]).toEqual([[], ["UNSUPPORTED_CAPABILITY"], "action"]);
+    const go = click(surface, "go");
+    expect([go.effects, codes(go)]).toEqual([[], ["UNSUPPORTED_CAPABILITY"]]);
+    surface.dispose();
+  });
+
+  it("each adapter is its own: with state only, writes leave and actions do not; the default (a caller that takes the effects) is unchanged", async () => {
+    const prepared = await prepare();
+    const some = prepared.createSurface({ surfaceId: "s", catalog: PROTOTYPE_CATALOG, host: { now: () => 0 }, adapters: { state: true, action: false } });
+    expect(some.setSource({ revision: 1, finished: true, source: MIXED }).effects.map((e) => e.type)).toEqual(["initState"]);
+    expect(click(some, "+").effects.map((e) => e.type)).toEqual(["proposeState"]);
+    expect(codes(click(some, "say"))).toEqual(["UNSUPPORTED_CAPABILITY"]);
+    expect(click(some, "go").effects.map((e) => e.type)).toEqual(["navigate"]);
+    some.dispose();
+    const all = prepared.createSurface({ surfaceId: "t", catalog: PROTOTYPE_CATALOG, host: { now: () => 0 } });
+    all.setSource({ revision: 1, finished: true, source: MIXED });
+    expect(click(all, "say").effects.map((e) => e.type)).toEqual(["emitAction"]);
+    expect(all.capabilities()).toMatchObject({ sharedState: true, reply: true, openLink: true });
+    all.dispose();
+  });
+});

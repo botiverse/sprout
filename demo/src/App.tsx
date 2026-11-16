@@ -18,7 +18,6 @@ import type { ServerEvent, TurnEntry } from "../../demo-server/src/wire";
 import { DASHBOARD_SOURCE } from "../../test-fixtures/genuiExamples";
 import { Block } from "./Block";
 import type { BlockOptions } from "./Block";
-import { offlineAdapters } from "./hostAdapter";
 import type { StateLogEntry } from "./hostAdapter";
 import { ReplayModelStream, ServerModelStream } from "./modelStream";
 import type { ModelStream, ModelStreamRequest } from "./modelStream";
@@ -216,8 +215,10 @@ export function App() {
     // The host shows the real target; nothing has navigated.
     openLink: (url, info) => setPendingLink({ url, surfaceId: info.surfaceId, from: info.from }),
   }), []);
-  // Without a server nothing external exists: a write or an action is refused, not faked.
-  const offline = useMemo<SproutHostAdapters>(() => ({ ...base, ...offlineAdapters(logState) }), [base, logState]);
+  // Without a server nothing external exists. The page passes NO state / action adapter
+  // then and the library refuses (UNSUPPORTED_CAPABILITY in the block's status line and
+  // diagnostics): the page no longer has refusing adapters of its own.
+  const offline = base;
   const paneServer = useCallback((name: string) => (connection.token ? { connection, identity: EDITOR_SURFACE, viewerId: `${name}-${TAB}`, latency: () => latencyRef.current, log: logState } : undefined), [connection, logState]);
   const serverA = useMemo(() => paneServer("pane-a"), [paneServer]);
   const serverB = useMemo(() => paneServer("pane-b"), [paneServer]);

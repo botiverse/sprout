@@ -321,19 +321,3 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     },
   };
 }
-
-/** No server: nothing external is available, and nothing pretends to be saved. */
-export function offlineAdapters(log: (entry: StateLogEntry) => void): Pick<SproutHostAdapters, "proposeState" | "emitAction"> {
-  const say = (what: string) => log({ at: Date.now(), client: "page", what });
-  return {
-    proposeState(effect, reply) {
-      if (effect.type === "initState") return;
-      say(`UNSUPPORTED_CAPABILITY: no state server; ${effect.operationId} was not saved`);
-      reply({ type: "denied", operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
-    },
-    emitAction(effect, reply) {
-      say(`UNSUPPORTED_CAPABILITY: no server; action ${effect.action} was not sent`);
-      reply({ requestId: effect.requestId, status: "not sent: no server" });
-    },
-  };
-}

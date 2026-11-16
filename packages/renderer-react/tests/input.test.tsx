@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { prepare } from "@genui/session";
 import type { Prepared, StateReceipt } from "@genui/session";
-import { SproutSurface, eventFields, toHandlerArgs } from "../src/index";
+import { SproutSurface, createEphemeralState, eventFields, toHandlerArgs } from "../src/index";
 import type { SproutHostAdapters } from "../src/index";
 import { TEST_CATALOG, TEST_COMPONENTS, composition, frame, mount, recorder, text, typeInto } from "./helpers";
 
@@ -61,7 +61,7 @@ function remoteState() {
 
 describe("text fields", () => {
   it("typing reaches the guest and the field shows the guest's value in the same task", () => {
-    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} />);
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} source={FIELD} host={createEphemeralState()} />);
     const field = m.container.querySelector("input")!;
     typeInto(field, "ab");
     expect(text(m.container)).toBe("[ab]");

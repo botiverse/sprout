@@ -278,6 +278,48 @@ changed: the event limit of the test Input is its 200); raft-ui `catalog` + `ren
 (+2). Suites: validator 248, session 289, renderer 48, protocol 16, compiler 114,
 demo-server 76; typecheck 12 projects.
 
+## 4. Item 15(8), library: no host adapter = no external capability; an ephemeral adapter is labelled
+
+**RESOLVED.**
+
+- **Session**: `SurfaceOptions.adapters?: { state?, action?, navigation? }`. `false` =
+  the host executes no such effect: a shared write in an event handler is
+  `UNSUPPORTED_CAPABILITY` (phase `state`), the guest's value is taken back, nothing is
+  pending; no `initState` is emitted (one `UNSUPPORTED_CAPABILITY` per finished source
+  that names the keys); `raft.reply` / `raft.openLink` are `UNSUPPORTED_CAPABILITY`
+  (phase `action`) and no effect is emitted; `capabilities()` says false. Local state,
+  timers and rendering are untouched.
+- **`SproutSurface`**: the in-memory "state of the mount, every proposal accepted" and
+  the "unhandled" action answer are GONE. It passes `adapters` from which functions the
+  host gave (`proposeState`, `emitAction`, `openLink`); adding or removing one makes a
+  new surface. A blocked save / action shows in the block's status line
+  (`UNSUPPORTED_CAPABILITY` of phase state / action joined the shown problems); a link
+  of the tree without `openLink` reports it too.
+- **`createEphemeralState(initial?)`** (`renderer-react/src/ephemeralState.ts`, exported):
+  the explicit this-window store, `ephemeral: true`. A surface whose host has that mark
+  shows `data-sprout-ephemeral-note` ("Only in this window: what you change here is not
+  saved and not shared.") outside the content box; `renderEphemeralNote` may word it but
+  cannot remove it. It is a state adapter only: actions stay unsupported.
+- **Demo**: `offlineAdapters` (refusing adapters of the page's own) removed; without a
+  server the page passes no state / action adapter and the library refuses.
+
+**Chosen where the ruling was unclear:** in the SESSION the default of `adapters` stays
+"all present". The session hands effects to its caller as data and cannot see whether
+they are executed; making "absent" the default there would turn every existing caller
+(and the Kotlin-side vectors) silent. So "default unavailable" holds where the adapter's
+absence is observable: in `SproutSurface`. A direct caller of the session that executes
+nothing must pass `adapters: { ... false }`. Say if the session's default should flip.
+
+Not done: `subscribeState` without `proposeState` is not refused (it only applies
+snapshots); the ephemeral label is English unless the host words it.
+
+Tests: session `sessionCapabilities` 6 (+2: no adapters; one adapter of three, and the
+default); renderer `host` (+1, 1 rewritten: no adapter: no effect, no made-up receipt,
+visible problem, local state works, link reports; the ephemeral adapter: 40 writes
+answered, label present, not removable, wording hook, initial state); `input` one test
+now passes the ephemeral adapter. Suites: session 291, renderer 49, raft-ui 23,
+demo-server 76; typecheck 12 projects.
+
 # Notes for step 6c (a long-poll transport beside the streamed one)
 
 **Where steps 6 and 6b below say something else about how the page gets events, this section holds.**

@@ -14,7 +14,7 @@
  *   GET  /api/generate/<streamId>?after=<n>                    JSON { events, next, ended, resync? } (long poll;
  *                                                              the id of a streamed turn works too: one stream, one log)
  *   POST /api/generate/<streamId>/cancel                       JSON { cancelled } (streamed or polled)
- *   POST /api/chat/send       { viewerId, scopeId, clientMessageId, text, delivery? } -> { userMessage, agentMessage, duplicate }
+ *   POST /api/chat/send       { viewerId, scopeId, clientMessageId, text, delivery?, target? } -> { userMessage, agentMessage, duplicate }
  *                             (a new message of the channel and the agent's answer to it, which has its own
  *                             surface; the answer arrives as the scope's events: message, message-text;
  *                             Stop is POST /api/generate/<agentMessage.turnId>/cancel)
@@ -449,7 +449,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       // A resend (the first answer was lost): the messages it made then; no second turn, no cap spent.
       const before = answer(true);
       if (before) return json(response, 200, before);
-      const { turn, finished } = startTurn({ viewerId: body.viewerId, actorId: body.actorId, prompt: body.text }, () => undefined, { scopeId: body.scopeId, clientMessageId: body.clientMessageId, delivery: body.delivery ?? "stream" });
+      // The host resolves the target: a message of THIS channel that has an interface, or the send is refused.
+      if (body.target && !app.chatInterface(body.scopeId, body.target.messageId)) throw new RequestError(404, "NOT_FOUND", "target: no message with an interface has this id in this channel");
+      const { turn, finished } = startTurn({ viewerId: body.viewerId, actorId: body.actorId, prompt: body.text }, () => undefined, { scopeId: body.scopeId, clientMessageId: body.clientMessageId, delivery: body.delivery ?? "stream", ...(body.target ? { target: body.target } : {}) });
       if (turn.streamId === null) {
         // A cap (429), thrown here before any message was made; else the first file write failed.
         await finished;

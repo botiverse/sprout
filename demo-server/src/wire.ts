@@ -79,6 +79,12 @@ export interface ChatSendRequest {
   text: string;
   /** Default "stream". */
   delivery?: ChatDelivery;
+  /** The message is ABOUT the interface of this earlier agent message (the person chose
+   *  it, for example with "Change this interface"). The host checks that the message is
+   *  in this channel and has an interface; the turn is then bound to THAT surface: a block
+   *  with its id is a new version of it (same identity, saved state kept), and no new
+   *  surface is made. Without it a message can only read earlier interfaces. */
+  target?: { messageId: string };
 }
 export interface ChatSendResponse {
   userMessage: ChatUserMessage;
@@ -107,8 +113,9 @@ export interface ChatUserMessage extends ChatMessageBase {
   text: string;
 }
 export type ChatCause =
-  /** The answer to a person's message. */
-  | { kind: "generate"; userMessageId: string }
+  /** The answer to a person's message. `targetMessageId`: the earlier message whose
+   *  interface the person's message was about (ChatSendRequest.target). */
+  | { kind: "generate"; userMessageId: string; targetMessageId?: string }
   /** The answer to an action from the interface of the message `messageId`. */
   | { kind: "action"; actionId: string; action: string; label: string; actorId: string; messageId: string; surfaceId: string };
 export interface ChatAgentMessage extends ChatMessageBase {

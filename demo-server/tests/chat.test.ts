@@ -377,6 +377,55 @@ describe("the chat's message log", () => {
     expect(again.interfaces[0]).toMatchObject({ surfaceId: one.surfaceId, thisTurnIsAboutIt: true });
   });
 
+  it("a message sent ABOUT an earlier interface (the host resolves the target) makes a new version of it: same surface, saved state kept, no new surface", async () => {
+    const seen: { surfaceId: string | null; userText: string }[] = [];
+    const patched: unknown[] = [];
+    const provider: ModelProvider = {
+      name: "scripted",
+      model: null,
+      async runTurn(request, io) {
+        seen.push({ surfaceId: request.surfaceId, userText: request.userText });
+        if (request.kind === "generate" && /restyle it/.test(request.prompt ?? "")) {
+          patched.push(await io.tools.patchState(request.surfaceId!, "note", "seen", 1));
+          io.text(`Restyled.\n\n\`\`\`genui id=${request.surfaceId}\n${TODO_SOURCE_REVISED}\`\`\`\n`);
+          return;
+        }
+        return new ScriptedProvider().runTurn(request, io);
+      },
+    };
+    const s = await start({ provider });
+    const first = await s.ask("a to-do list", ID);
+    const one = first.surface!;
+    await s.post("/api/state/propose", { viewerId: "you", input: init(one, "op-init-1", { done: { "Draft the spec": true } }) });
+    const events = await s.viewer();
+    const reply = await s.ask("restyle it", ID2, { target: { messageId: first.id } });
+    expect(reply.cause).toEqual({ kind: "generate", userMessageId: expect.any(String), targetMessageId: first.id });
+    expect(reply.surface).toBeNull();
+    expect(reply.source).toBeUndefined();
+    expect(reply.revises).toEqual({ messageId: first.id, sourceRevision: 2 });
+    const owner = await s.agent(first.id);
+    expect(owner.source).toBe(TODO_SOURCE_REVISED);
+    expect(owner.sourceRevision).toBe(2);
+    expect(owner.surface).toEqual(one);
+    // The turn was bound to the earlier surface: told its source, and its patch was accepted there.
+    expect(seen[1]!.surfaceId).toBe(one.surfaceId);
+    expect(seen[1]!.userText).toContain("<current_source>");
+    expect(patched[0]).toMatchObject({ ok: true, kind: "accepted", revision: 2 });
+    expect(await s.state(one.surfaceId)).toMatchObject({ revision: 2, state: { done: { "Draft the spec": true }, note: "seen" } });
+    // Readers are told about both messages.
+    await until(() => events.some((e) => e.type === "message" && e.message.id === first.id && e.message.kind === "agent" && e.message.sourceRevision === 2), "the owner's new version");
+    // A resend is the same messages.
+    expect((await s.send("restyle it", ID2, { target: { messageId: first.id } })).body).toMatchObject({ duplicate: true, agentMessage: { id: reply.id } });
+
+    // The target must be a message of this channel that has an interface.
+    for (const messageId of ["nope", reply.id, (await s.messages())[0]!.id]) {
+      const refused = await s.send("change it", `client-msg-9${messageId.length}${messageId.slice(0, 3)}xx`, { target: { messageId } });
+      expect([refused.status, refused.body.error.code]).toEqual([404, "NOT_FOUND"]);
+    }
+    expect((await s.send("change it", "client-msg-0077", { target: { messageId: 5 } })).status).toBe(400);
+    expect((await s.messages()).length).toBe(4);
+  });
+
   it("the conversation context keeps the newest messages and counts what it left out", async () => {
     const texts: string[] = [];
     const provider: ModelProvider = { name: "scripted", model: null, async runTurn(request, io) { texts.push(request.userText); io.text("ok\n"); } };

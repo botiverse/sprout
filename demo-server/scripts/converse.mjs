@@ -6,6 +6,8 @@
 //
 // Steps, in order:
 //   say=<text>      a person's message; waits for the agent's answer and prints it
+//   about=<text>    the same, sent ABOUT the last interface (ChatSendRequest.target): the
+//                   agent may then send a new version of that interface, state kept
 //   fill=<json>     what a reader would save in the LAST interface: an object of
 //                   useSharedState keys (the first write of a surface is its init, later
 //                   ones set one key each)
@@ -26,7 +28,7 @@ const out = flag("out", "");
 const steps = args.filter((a) => !a.startsWith("--")).map((a) => {
   const at = a.indexOf("=");
   const kind = a.slice(0, at);
-  if (kind !== "say" && kind !== "fill") throw new Error(`expected say=<text> or fill=<json>, got ${a.slice(0, 40)}`);
+  if (kind !== "say" && kind !== "about" && kind !== "fill") throw new Error(`expected say=<text>, about=<text> or fill=<json>, got ${a.slice(0, 40)}`);
   return { kind, value: kind === "fill" ? JSON.parse(a.slice(at + 1)) : a.slice(at + 1) };
 });
 if (steps.length === 0) throw new Error("nothing to do: give say=<text> / fill=<json> steps");
@@ -88,7 +90,7 @@ try {
       continue;
     }
     const started = Date.now();
-    const { agentMessage } = await post("/api/chat/send", { viewerId: "reader", scopeId: SCOPE, clientMessageId: `converse-${Date.now()}-${index}`, text: step.value });
+    const { agentMessage } = await post("/api/chat/send", { viewerId: "reader", scopeId: SCOPE, clientMessageId: `converse-${Date.now()}-${index}`, text: step.value, ...(step.kind === "about" ? { target: { messageId: last.id } } : {}) });
     let message = agentMessage;
     while (message.status === "queued" || message.status === "running") {
       await sleep(1000);
@@ -96,9 +98,10 @@ try {
     }
     if (message.status !== "done") failed = true;
     if (typeof message.source === "string") last = message;
+    else if (message.revises) last = (await log()).find((m) => m.id === message.revises.messageId);
     const prose = message.text.replace(/```genui[^\n]*\n[\s\S]*?\n```/g, (block) => `[interface block, ${block.length} characters]`);
-    console.log(`--- say: ${step.value}`);
-    console.log(`--- agent (${message.status}${message.error ? `: ${message.error}` : ""}, ${((Date.now() - started) / 1000).toFixed(1)} s, block: ${typeof message.source === "string" ? message.surface.surfaceId : "none"}, tools: ${message.tools.join(" | ") || "none"})`);
+    console.log(`--- ${step.kind}: ${step.value}`);
+    console.log(`--- agent (${message.status}${message.error ? `: ${message.error}` : ""}, ${((Date.now() - started) / 1000).toFixed(1)} s, block: ${typeof message.source === "string" ? message.surface.surfaceId : message.revises ? `new version ${message.revises.sourceRevision} of ${last.surface.surfaceId}` : "none"}, tools: ${message.tools.join(" | ") || "none"})`);
     console.log(prose.trim());
   }
   if (out) writeFileSync(resolve(out), JSON.stringify(await log(), null, 1));

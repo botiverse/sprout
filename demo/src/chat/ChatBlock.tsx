@@ -19,7 +19,7 @@ import { PRIMITIVES } from "../primitives";
 import { accessWords } from "../access";
 import type { AccessCause, ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters, withdrawalReason } from "./blockNotice";
+import { GestureBook, NO_NOTICE, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
 import type { CheckResult, NoticeState, Waiting } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -237,11 +237,9 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
   }, onOutcome: (event, known) => {
-    // The host's facts about THIS request (whether it was put on the wire; why the page was
-    // not accepted when it was refused) come with the event, frozen when the bridge said it
-    // (hostAdapter.ts, PaneOutcomeFacts): the page's access NOW says nothing about them.
-    // And whether the surface is a preview at this moment (for why a held change was withdrawn: blockNotice.ts, ENTERED_PREVIEW).
-    const preview = space.current.revisionSpace !== "authority";
+    // Whether THIS request was put on the wire comes with the event, taken when the bridge
+    // said it (hostAdapter.ts, PaneOutcomeFacts); why the bridge refused one itself is on the
+    // event (its frozen suspension cause). The page's access NOW says nothing about either.
     queueMicrotask(() => {
     // How the bridge says a request of the person ended: a result and a code, never words.
     // Taken after the surface has had the receipt (the bridge says it just before it hands the
@@ -252,7 +250,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (event.result === "uncertain") unsure.current.action.add(event.requestId);
       else if (unsure.current.action.delete(event.requestId)) checked("action", null);
     }
-    const outcome = outcomeOfEvent(event, book, { sent: known.sent, cause: known.cause, preview });
+    const outcome = outcomeOfEvent(event, book, { sent: known.sent });
     if (!outcome) return;
     // One withdrawal, one line: the session may list the same change (onResult below).
     if (outcome.kind === "write" && outcome.result === "withdrawn" && !firstWithdrawal(event.kind === "write" ? event.operationId : "")) return void madeAt.current.delete(outcome.request ?? "");
@@ -409,7 +407,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     const held = (result.droppedOperations ?? []).filter((dropped) => !madeAt.current.has(`w:${dropped.operationId}`) && firstWithdrawal(dropped.operationId));
     if (held.length > 0) {
       const gesture = book.of("write", held[0]!.operationId);
-      for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: withdrawalReason(dropped.reason, { preview: resultInfo.revisionSpace !== "authority" }), gesture, request: `w:${dropped.operationId}` }));
+      for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: dropped.reason, gesture, request: `w:${dropped.operationId}` }));
     }
     // Before the bridge is told: what it says in this call is about the surface as it is now.
     space.current = resultInfo;

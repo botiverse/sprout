@@ -90,17 +90,13 @@ export interface PaneHost {
   dispose(): void;
 }
 
-/** The host's own facts about a request, taken when the bridge reports its end. */
+/**
+ * The host's own fact about a request, taken when the bridge reports its end: whether it
+ * was put on the wire (wasSent). WHY a request was refused before it left is not the
+ * host's to record any more: the bridge freezes its suspension cause on the event.
+ */
 export interface PaneOutcomeFacts {
-  /** It was put on the wire (wasSent). */
   sent: boolean;
-  /**
-   * Why the server did not accept the page when this request was refused or held back:
-   * the cause recorded at the transport's gate for this request if it was stopped there,
-   * otherwise the cause that stood when the bridge said this. null: the page was accepted.
-   * It says why a request was NOT SENT; for one that was sent it means nothing.
-   */
-  cause: AccessCause | null;
 }
 
 export interface PaneHostOptions {
@@ -194,8 +190,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       wired.delete(id);
     }
   };
-  /** What the transport's gate stopped before the request ("w:<id>" / "a:<id>"), and under which cause. */
-  const gatedUnder = new Map<string, AccessCause>();
   async function asked<T>(ids: () => readonly string[], run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
     if (disposed || replaced()) return never();
     const latency = options.latency();
@@ -204,16 +198,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     // The server does not accept this page: nothing is sent. (The bridge is suspended for as
     // long, below, and hands nothing over; this is the same rule at the last step before the
     // wire.) Whether the page is accepted again is asked by the page, not from here.
-    if (connection.accessRefused) {
-      // Why, as it stands at this decision; kept with the request (an outcome said later is said by this cause).
-      const cause = connection.accessCause ?? "unknown";
-      for (const id of ids()) gatedUnder.set(id, cause);
-      for (const id of gatedUnder.keys()) {
-        if (gatedUnder.size <= 512) break;
-        gatedUnder.delete(id);
-      }
-      throw new ServerError(0, "ACCESS_REFUSED", `not sent: ${accessWords(cause).action}`);
-    }
+    // (The bridge, suspended, hands nothing over; this is the same rule at the last step before the wire.)
+    if (connection.accessRefused) throw new ServerError(0, "ACCESS_REFUSED", `not sent: ${accessWords(connection.accessCause).action}`);
     // Here, and only here, the request is really made: what it carries is on the wire from now.
     wire(ids());
     try {
@@ -269,7 +255,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     ...(options.onOutcome ? { onInteractionOutcome: (event: BridgeInteractionOutcomeEvent) => {
       const key = event.kind === "write" ? `w:${event.operationId}` : `a:${event.requestId}`;
       // Taken now, while the bridge says it.
-      options.onOutcome!(event, { sent: wired.has(key), cause: gatedUnder.get(key) ?? (connection.accessRefused ? connection.accessCause ?? "unknown" : null) });
+      options.onOutcome!(event, { sent: wired.has(key) });
     } } : {}),
   });
   bridge = made;
@@ -278,15 +264,19 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   // nothing; what is out and unanswered keeps its id and stays unanswered; a new change or
   // request is refused at once, locally, with the code FORBIDDEN (the block says it as "not
   // sent: no access", never as the server's refusal of it). Resumed when access is back.
-  // THE SEAM for the cause: `suspendExternalCapabilities` takes a free-text reason today and
-  // no cause. When the library takes one (its pending `suspensionCause`, frozen on each
-  // local refusal event), `cause` is handed over here and `PaneOutcomeFacts.cause` is read
-  // from the event instead of from this host's own record.
-  const access = (refused: boolean, cause: AccessCause | null) => (refused ? made.suspendExternalCapabilities(`not accepted by the server (${cause ?? "unknown"})`) : made.resumeExternalCapabilities());
+  // The cause of the refusal that stands goes to the bridge with the suspension (its
+  // `SuspensionCause`, the same four words as the connection's AccessCause): the bridge
+  // freezes it on every refusal it makes itself while suspended, and the block words that
+  // refusal by the event's cause. The connection tells a cause again when the SAME refusal
+  // is made precise by its body ("unknown" -> "host-policy"), or a newer refusal has
+  // another: the bridge is then suspended again with that cause, which replaces the one it
+  // held (what it refused before keeps the cause frozen on its own event).
+  const access = (refused: boolean, cause: AccessCause | null) => (refused ? made.suspendExternalCapabilities({ cause: cause ?? "unknown", reason: `the server does not accept this page (${cause ?? "unknown"})` }) : made.resumeExternalCapabilities());
   if (connection.accessRefused) access(true, connection.accessCause);
   unwatch = connection.onAccess((refused, cause) => {
     if (!disposed && !replaced()) access(refused, cause);
   });
+
 
   return {
     adapters: made.adapters as unknown as PaneHost["adapters"],

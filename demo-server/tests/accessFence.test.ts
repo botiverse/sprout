@@ -435,7 +435,9 @@ describe("a refusal is taken when its STATUS arrives; its body, when it has been
 
   it("403 with its body still on the way: the page is refused at once (cause unknown) and a pane's next request does not leave; the body arrives with the server's origin code: the cause becomes host-policy, and listeners are told", async () => {
     const { connection, told } = await live();
-    const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: () => undefined });
+    /** The cause the bridge froze on each refusal it made itself, by operation id. */
+    const frozen = new Map<string, string | undefined>();
+    const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: () => undefined, onOutcome: (event) => void (event.kind === "write" && "suspensionCause" in event && frozen.set(event.operationId, event.suspensionCause)) });
     stops.push(() => host.dispose());
     const surface = driveSurface(host, identity);
     surface.source(1);
@@ -453,12 +455,24 @@ describe("a refusal is taken when its STATUS arrives; its body, when it has been
     expect(receipts).toHaveLength(1);
     expect(receipts[0]).toMatchObject({ type: "denied", code: "FORBIDDEN" });
     expect(out.filter((request) => request.startsWith("POST"))).toEqual([]);
+    // The bridge was suspended with the cause as it stood: unknown. That is what the refusal of this change carries.
+    expect(host.bridge.session.suspensionCause).toBe("unknown");
+    expect(frozen.get("a.1")).toBe("unknown");
 
     slow.finish();
     expect(await done).toEqual({ status: 403, code: "FORBIDDEN_ORIGIN" });
     expect(connection.accessRefused).toBe(true);
     expect(connection.accessCause).toBe("host-policy");
     expect(told).toEqual(["true:unknown", "true:host-policy"]);
+    // The bridge learns the precise cause of the SAME refusal (suspended again with it): a change refused from now on carries it...
+    expect(host.bridge.session.isExternalCapabilitiesSuspended).toBe(true);
+    expect(host.bridge.session.suspensionCause).toBe("host-policy");
+    surface.dispatch({ write: [["x", 2]], id: "a.2", reply: (r) => receipts.push(r) });
+    expect(receipts.at(-1)).toMatchObject({ type: "denied", operationId: "a.2", code: "FORBIDDEN" });
+    expect(frozen.get("a.2")).toBe("host-policy");
+    // ...and the one refused before keeps the cause it was refused under.
+    expect(frozen.get("a.1")).toBe("unknown");
+    expect(out.filter((request) => request.startsWith("POST"))).toEqual([]);
   });
 
   it("403 with its body on the way, access restored meanwhile, then the body arrives: nothing changes", async () => {

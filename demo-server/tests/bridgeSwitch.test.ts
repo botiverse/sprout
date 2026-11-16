@@ -6,7 +6,7 @@
 // left keeps its envelope and its answer is still taken for what it is.
 import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ENTERED_PREVIEW, GestureBook, NO_NOTICE, noticeText, outcomeOfEvent, reduceNotice } from "../../demo/src/chat/blockNotice";
+import { GestureBook, NO_NOTICE, noticeText, outcomeOfEvent, reduceNotice } from "../../demo/src/chat/blockNotice";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -79,8 +79,8 @@ async function setup() {
   const outcomes: Outcome[] = [];
   const book = new GestureBook();
   const host = createPaneHost({ connection, identity, viewerId: "you", latency: () => 0, uncertainAfterMs: 60_000, log: (entry) => void log.push(entry.what), onOutcome: (event) => {
-    // With the host's facts, as ChatBlock gives them: whether the surface is a preview now, and whether the request was put on the wire.
-    const facts = { preview: surface.sourceRevision === null, sent: host.wasSent(event.kind, event.kind === "write" ? event.operationId : event.requestId) };
+    // With the host's fact, as ChatBlock gives it: whether the request was put on the wire.
+    const facts = { sent: host.wasSent(event.kind, event.kind === "write" ? event.operationId : event.requestId) };
     return queueMicrotask(() => {
     const outcome = outcomeOfEvent(event, book, facts);
     if (!outcome) return;
@@ -133,15 +133,15 @@ describe("the bridge when the surface leaves its program while a write is out", 
     // The surface is a preview now (no revision of the host's stands behind it).
     api.surface.preview();
     // At once, without waiting for the first write's answer: the unsent write is WITHDRAWN (the bridge's reason, and the draft; not a denial), the action is not sent.
-    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", operationId: "w.2", reason: "source-switched", draftOperations: [{ op: "set", key: "second", value: "never sent" }] });
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", operationId: "w.2", reason: "source-unbound", draftOperations: [{ op: "set", key: "second", value: "never sent" }] });
     expect(api.results.get("act.1")).toMatchObject({ requestId: "act.1", status: "not sent: SOURCE_UNBOUND" });
     await tick();
-    // The bridge's one reason for it is "source-switched"; the page, which knows the surface is a preview, does not say "replaced by a newer version".
+    // The bridge's own reason for it, "source-unbound" (not "source-switched": nothing replaced the interface), is what the page words it by.
     expect(api.outcomes).toEqual([
-      { kind: "write", result: "withdrawn", reason: ENTERED_PREVIEW, gesture: 2, request: "w:w.2" },
+      { kind: "write", result: "withdrawn", reason: "source-unbound", gesture: 2, request: "w:w.2" },
       { kind: "action", result: "not-sent", code: "SOURCE_UNBOUND", gesture: 2, request: "a:act.1" },
     ]);
-    expect(api.line()).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(api.line()).toBe("This interface can't save right now; this change was not sent. Nothing was sent to the agent.");
     // A click in the preview makes nothing either.
     api.click(api.write("w.3", "third", "in the preview"), api.ask("act.2"));
     // (A click made IN the preview is refused as that: it was never held.)
@@ -157,6 +157,7 @@ describe("the bridge when the surface leaves its program while a write is out", 
     expect(api.read()).toMatchObject({ revision: 1, state: { first: "sent" } });
     expect(api.read()!.state).not.toHaveProperty("second");
     // The late answer of the earlier click does not take the later click's line away.
+    // (The line is the latest click's by now: the one made IN the preview, refused as that.)
     expect(api.line()).toContain("this interface is still being written");
 
     // The source is published again at the same revision: a new click works, on top of what the first write saved, and nothing old comes back with it.
@@ -313,7 +314,7 @@ describe("the bridge when the surface leaves its program while a write is out", 
     await until(() => api.receipts.get("w.1")?.type === "uncertain", "the first write to be uncertain");
     expect(requests).toHaveLength(1);
     api.surface.preview();
-    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", reason: "source-switched", draftOperations: [{ op: "set", key: "second", value: "queued" }] });
+    expect(api.receipts.get("w.2")).toMatchObject({ type: "withdrawn", reason: "source-unbound", draftOperations: [{ op: "set", key: "second", value: "queued" }] });
     expect(api.results.get("act.1")).toMatchObject({ status: "not sent: SOURCE_UNBOUND" });
     // The first write is still what it was: unanswered, under its id.
     expect(api.receipts.get("w.1")).toMatchObject({ type: "uncertain", operationId: "w.1" });

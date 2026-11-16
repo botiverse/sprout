@@ -9,7 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ACCESS_CAUSES, accessWords } from "../../demo/src/access";
 import { composerStatus } from "../../demo/src/chat/composer";
 import type { AccessCause } from "../../demo/src/serverClient";
-import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_NO_ACCESS, CHECK_STOPPED, ENTERED_PREVIEW, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, notSentCode, reduceNotice, trackAdapters, withdrawalReason } from "../../demo/src/chat/blockNotice";
+import { LOCAL_DROP_REASONS } from "@sprout-ui/state-action";
+import { ACCESS_REFUSED_CODE, ACTION_UNCONFIRMED, CHECK_NO_ACCESS, CHECK_STOPPED, GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, checkResultOf, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, notSentCode, reduceNotice, trackAdapters } from "../../demo/src/chat/blockNotice";
 import { DROP_REASONS, UNSPECIFIED_DROP_REASON, isDropReason } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
@@ -550,54 +551,58 @@ describe("the bridge's own withdrawals and its codes for 'not sent', through the
     expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "denied", code: "FORBIDDEN" }).notice!)).toContain("the server refused it");
   });
 
-  it("FORBIDDEN is 'not sent, no access' only for a request that never left the page: refused in the bridge before the transport (`local`), or never put on the wire by the pane's record; a sent request's FORBIDDEN is the server's refusal", () => {
+  it("FORBIDDEN is 'not sent' only for a request that never left the page (refused in the bridge before the transport, `local`; or never put on the wire by the pane's record), and WHY is the cause the bridge froze on that event; a sent request's FORBIDDEN is the server's refusal", () => {
     const one = (event: Parameters<typeof outcomeOfEvent>[0], facts?: Parameters<typeof outcomeOfEvent>[2]) => outcomeOfEvent(event, new GestureBook(), facts)!;
     const write = { kind: "write" as const, operationId: "w.1", result: "denied", code: "FORBIDDEN" };
     const action = { kind: "action" as const, requestId: "a.1", result: "not-sent", code: "FORBIDDEN" };
-    // Sent (the pane's record), not local: the server's word.
+    // Sent (the pane's record), not local: the server's word. No facts given: nothing is rewritten.
     expect(one(write, { sent: true }).code).toBe("FORBIDDEN");
     expect(one({ ...action, result: "denied" }, { sent: true }).code).toBe("FORBIDDEN");
-    // No facts given: nothing is rewritten.
     expect(one(write).code).toBe("FORBIDDEN");
-    // Refused in the bridge before the transport, while the page was refused for want of authentication (the host's record).
-    expect(one({ ...write, local: true }, { sent: true, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
-    expect(one({ ...action, local: true }, { cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
-    // Handed to the transport, which never made the request (the pane's record).
-    expect(one(write, { sent: false, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
-    expect(one(action, { sent: false, cause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
-    // `local` (or "never sent") says THAT it did not leave, never WHY: with no cause known it is not "wrong access token".
-    for (const facts of [undefined, {}, { cause: null }, { sent: false }, { sent: false, cause: null }]) {
+    // Refused in the bridge before the transport, suspended for want of authentication (the event's own frozen cause).
+    expect(one({ ...write, local: true, suspensionCause: "authentication" }, { sent: true }).code).toBe(ACCESS_REFUSED_CODE);
+    expect(one({ ...action, local: true, suspensionCause: "authentication" }).code).toBe(ACCESS_REFUSED_CODE);
+    // Each cause has its own code; one that is none of the bridge's words is not trusted.
+    expect(one({ ...write, local: true, suspensionCause: "authorization" }).code).toBe(notSentCode("authorization"));
+    expect(one({ ...write, local: true, suspensionCause: "host-policy" }).code).toBe(notSentCode("host-policy"));
+    for (const suspensionCause of ["unknown", "Authentication", "token", ""]) expect(one({ ...write, local: true, suspensionCause }).code).toBe(notSentCode(null));
+    // `local` (or "never sent") says THAT it did not leave, never WHY: with no cause on the event it is not "wrong access token".
+    for (const facts of [undefined, {}, { sent: false }]) {
       expect(one({ ...write, local: true }, facts).code).toBe(notSentCode(null));
       expect(one({ ...write, local: true }, facts).code).not.toBe(ACCESS_REFUSED_CODE);
     }
+    expect(one(write, { sent: false }).code).toBe(notSentCode(null));
     // `local` on another code changes nothing; an unanswered request stays unanswered, with its code.
     expect(one({ ...write, code: "SOURCE_UNBOUND", local: true }, { sent: false }).code).toBe("SOURCE_UNBOUND");
-    expect(one({ kind: "action", requestId: "a.1", result: "uncertain", code: "FORBIDDEN", local: true }, { sent: false })).toMatchObject({ result: "uncertain", code: "FORBIDDEN" });
+    expect(one({ kind: "action", requestId: "a.1", result: "uncertain", code: "FORBIDDEN", local: true, suspensionCause: "authentication" }, { sent: false })).toMatchObject({ result: "uncertain", code: "FORBIDDEN" });
   });
 
-  it("a change withdrawn with the reason 'source-switched' while the surface is a PREVIEW is said as 'still being written', not as 'replaced by a newer version' (nothing has replaced it); at a new revision it is 'replaced'", () => {
-    const event = { kind: "write" as const, operationId: "w.1", result: "withdrawn", reason: "source-switched" };
-    const STILL = "That change was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.";
-    const inPreview = outcomeOfEvent(event, new GestureBook(), { preview: true })!;
-    expect(inPreview).toMatchObject({ result: "withdrawn", reason: ENTERED_PREVIEW });
-    expect(noticeText(reduceNotice(NO_NOTICE, inPreview).notice!)).toBe(STILL);
-    expect(noticeText(reduceNotice(NO_NOTICE, inPreview).notice!)).not.toContain("replaced");
-    const atRevision = outcomeOfEvent(event, new GestureBook(), { preview: false })!;
-    expect(noticeText(reduceNotice(NO_NOTICE, atRevision).notice!)).toContain("replaced by a newer version");
-    // The same for the session's feeder, and only for that one reason.
-    expect(withdrawalReason("source-switched", { preview: true })).toBe(ENTERED_PREVIEW);
-    for (const reason of ["concurrent-state", "conflict", "denied", "unspecified", undefined]) expect(withdrawalReason(reason, { preview: true })).toBe(reason);
+  it("WHICH withdrawal it was comes from the reason alone: 'source-unbound' (the interface lost its source) is 'can't save right now; not sent', never 'replaced by a newer version'; 'source-switched' is the replacement; the page's own surface state is not consulted", () => {
+    const withdrawnBy = (reason: string) => outcomeOfEvent({ kind: "write" as const, operationId: "w.1", result: "withdrawn", reason }, new GestureBook())!;
+    const UNBOUND = "This interface can't save right now; this change was not sent. Nothing was sent to the agent.";
+    expect(withdrawnBy("source-unbound")).toMatchObject({ result: "withdrawn", reason: "source-unbound" });
+    expect(noticeText(reduceNotice(NO_NOTICE, withdrawnBy("source-unbound")).notice!)).toBe(UNBOUND);
+    // It claims neither a newer version nor that the change was kept anywhere.
+    expect(UNBOUND).not.toMatch(/replaced|newer|version|kept|draft|saved,/);
+    expect(noticeText(reduceNotice(NO_NOTICE, withdrawnBy("source-switched")).notice!)).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
+    // The same sentence from the session's feeder (the reason as the session hands it on).
+    expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "withdrawn", reason: "source-unbound" }).notice!)).toBe(UNBOUND);
+    // Said late, beside a newer click's result.
+    const late = [{ gesture: 2, kind: "write", result: "saved" } as Outcome, { gesture: 1, kind: "write", result: "withdrawn", reason: "source-unbound" } as Outcome].reduce(reduceNotice, NO_NOTICE);
+    expect(earlierText(late.earlier!)).toBe("An earlier change was not saved: this interface could not save then, and the change was not sent.");
     // With the request to the agent of the same click (the bridge's SOURCE_UNBOUND): one sentence.
     const book = new GestureBook();
     book.note([{ type: "proposeState", operationId: "w.1" }, { type: "emitAction", requestId: "a.1" }]);
-    const both = [outcomeOfEvent(event, book, { preview: true })!, outcomeOfEvent({ kind: "action", requestId: "a.1", result: "not-sent", code: "SOURCE_UNBOUND" }, book, { preview: true })!].reduce(reduceNotice, NO_NOTICE);
-    expect(noticeText(both.notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    const both = [outcomeOfEvent({ kind: "write", operationId: "w.1", result: "withdrawn", reason: "source-unbound" }, book)!, outcomeOfEvent({ kind: "action", requestId: "a.1", result: "not-sent", code: "SOURCE_UNBOUND" }, book)!].reduce(reduceNotice, NO_NOTICE);
+    expect(noticeText(both.notice!)).toBe(UNBOUND);
+    // Every reason the bridge has has a sentence of its own (whether or not the session's own guard knows the reason).
+    for (const reason of LOCAL_DROP_REASONS) expect(noticeText(reduceNotice(NO_NOTICE, withdrawnBy(reason)).notice!), reason).not.toBe(WITHDRAWN_NEUTRAL);
   });
 
-  it("WHY a request was not sent is said by the cause the host recorded for it: the access token only for 'authentication'; 'authorization' is no permission; 'host-policy' is the host's origin rule; unknown (or none) is neutral", () => {
+  it("WHY a request was not sent is said by the cause frozen on its event: the access token only for 'authentication'; 'authorization' is no permission; 'host-policy' is the host's origin rule; unknown (or none) is neutral", () => {
     const said = (kind: "write" | "action", cause: AccessCause | null) => {
       const event = kind === "write" ? { kind, operationId: "w.1", result: "denied", code: "FORBIDDEN", local: true } : { kind, requestId: "a.1", result: "not-sent", code: "FORBIDDEN", local: true };
-      return noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent(event, new GestureBook(), { cause })!).notice!);
+      return noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ ...event, ...(cause === null ? {} : { suspensionCause: cause }) }, new GestureBook())!).notice!);
     };
     const put = " What you entered was put back to what is saved. Nothing was sent to the agent.";
     const kept = " What is saved in this interface was not changed.";
@@ -652,15 +657,18 @@ describe("a change the session withdrew before it was sent, by the session's rea
   const REPLACED = "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.";
   const CONFLICT = "That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.";
 
-  it("each of the session's four reasons has its sentence, and the page knows every reason the session has", () => {
+  it("every reason the bridge or the session can give has its sentence: the page knows each of them", () => {
     const sentences: Record<string, string> = {
       "source-switched": REPLACED,
+      "source-unbound": "This interface can't save right now; this change was not sent. Nothing was sent to the agent.",
       "concurrent-state": CONFLICT,
       conflict: CONFLICT,
       denied: "That change was not saved: the change before it was refused, so this one was never sent. What you entered was put back to what is saved. Nothing was sent to the agent.",
     };
-    expect(Object.keys(sentences).sort()).toEqual([...DROP_REASONS].sort());
-    for (const reason of DROP_REASONS) {
+    // The bridge's list is the wider one; whatever the session's list has is among these.
+    expect(Object.keys(sentences).sort()).toEqual([...LOCAL_DROP_REASONS].sort());
+    for (const reason of DROP_REASONS) expect(Object.keys(sentences), reason).toContain(reason);
+    for (const reason of LOCAL_DROP_REASONS) {
       expect(said(reason)).toBe(sentences[reason]);
       expect(said(reason)).not.toMatch(CODE);
       expect(said(reason)).not.toBe(WITHDRAWN_NEUTRAL);

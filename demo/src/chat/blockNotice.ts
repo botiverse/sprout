@@ -45,6 +45,8 @@
  */
 import type { SproutHostAdapters } from "@genui/renderer-react";
 import { isDropReason } from "@genui/session";
+import { LOCAL_DROP_REASONS, isSuspensionCause } from "@sprout-ui/state-action";
+import type { LocalDropReason } from "@sprout-ui/state-action";
 import { accessWords } from "../access";
 import type { AccessCause } from "../serverClient";
 
@@ -82,31 +84,29 @@ export type Outcome = OutcomeResult & {
  * STALE_EVENT that no new version explains, code STALE_EVENT_NOT_REPLACED: see ChatBlock).
  * "preview": the interface is still being written; the page did not send the request.
  */
-type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn" | NotSentWhy;
+type WriteWhy = "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "unbound" | "behind-refused" | "withdrawn" | NotSentWhy;
 /**
- * The PAGE's word for a withdrawal whose reason is "source-switched" while the interface
- * is a preview. The bridge (and the session) have one reason, "source-switched", for a
- * change that is not carried into another program; it covers two different things: the
- * interface got a NEWER VERSION (a new revision of the host's), and the interface lost
- * its published source and is being written (a preview). "Replaced by a newer version"
- * is false for the second: nothing has replaced it yet. Which of the two it is, the pane
- * knows (the surface says whose revision it runs under), so the sentence is chosen by
- * that fact: "still being written", as for the request to the agent of the same click
- * (the bridge's code SOURCE_UNBOUND).
+ * A withdrawn change, by its reason: the reasons of whoever can withdraw one. The bridge's
+ * list (`LOCAL_DROP_REASONS`) is the wider one and is the one switched over; the session's
+ * (`isDropReason`) are among them. (`source-unbound` is decided by the bridge; the session
+ * hands it on as given. The mapping does not depend on whether the session's own guard
+ * names it.)
+ *   - "source-switched": the interface got a NEWER VERSION (a new revision of the host's);
+ *   - "source-unbound": the interface lost its published source (it is being written
+ *     again, or is a preview): it cannot save right now. Nothing replaced it;
+ *   - "concurrent-state" / "conflict": the saved state moved on first;
+ *   - "denied": the change before it was refused.
+ * What is none of them (an "unspecified", a word of a later version, nothing at all) is
+ * "withdrawn": neutral. WHICH it is comes from the reason alone: the page does not look at
+ * its own surface to guess. The switch is over the whole type: a new reason does not
+ * compile until it has a sentence here.
  */
-export const ENTERED_PREVIEW = "page:entered-preview";
-/**
- * A withdrawn change, by its reason: the session's four (`DropReason`), each with its
- * sentence. What is not one of them by the session's own guard (`isDropReason`: an
- * "unspecified", a word of a later version, nothing at all) is "withdrawn": neutral, and
- * never "replaced". The switch is over the whole type: a fifth reason does not compile
- * until it has a sentence here.
- */
+const isLocalDropReason = (value: unknown): value is LocalDropReason => isDropReason(value) || (typeof value === "string" && (LOCAL_DROP_REASONS as readonly string[]).includes(value));
 function withdrawnWhy(reason: unknown): WriteWhy {
-  if (reason === ENTERED_PREVIEW) return "preview";
-  if (!isDropReason(reason)) return "withdrawn";
+  if (!isLocalDropReason(reason)) return "withdrawn";
   switch (reason) {
     case "source-switched": return "replaced";
+    case "source-unbound": return "unbound";
     case "concurrent-state": return "conflict";
     case "conflict": return "conflict";
     case "denied": return "behind-refused";
@@ -252,6 +252,8 @@ const WRITE: Record<WriteWhy, string> = {
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
   "behind-refused": "the change before it was refused, so this one was never sent",
   withdrawn: "it was withdrawn",
+  // A whole sentence of its own (WRITE_WHOLE below); here for the "earlier" line.
+  unbound: "this interface could not save then, and the change was not sent",
   ...(Object.fromEntries(Object.entries(CAUSE_OF).map(([why, cause]) => [why, accessWords(cause).write])) as Record<NotSentWhy, string>),
 };
 /** The neutral sentence for a withdrawn change whose reason this page does not know. Whole, with nothing added. */
@@ -260,6 +262,8 @@ export const WITHDRAWN_NEUTRAL = "Your change here was withdrawn; it was not sav
 const WRITE_WHOLE: Partial<Record<WriteWhy, string>> = {
   replaced: "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version.",
   "cannot-save": "This interface cannot save changes right now. What you entered was put back to what is saved.",
+  // Nothing replaced the interface, and nothing was kept of the change anywhere: only that it was not sent.
+  unbound: "This interface can't save right now; this change was not sent.",
 };
 const ACTION: Record<ActionWhy, string> = {
   gesture: "the page could not tie the request to your click. Try it once more",
@@ -339,9 +343,6 @@ export class GestureBook {
   }
 }
 
-/** The reason a withdrawal is said by: the feeder's own, or the page's `ENTERED_PREVIEW` (see there). For both feeders. */
-export const withdrawalReason = (reason: string | undefined, facts: OutcomeFacts): string | undefined => (reason === "source-switched" && facts.preview === true ? ENTERED_PREVIEW : reason);
-
 /** What the state bridge says of one request (its `onInteractionOutcome`): a result and a code, no words. */
 export interface BridgeOutcomeEvent {
   kind: "write" | "action";
@@ -353,20 +354,17 @@ export interface BridgeOutcomeEvent {
   reason?: string;
   /** The bridge refused it itself, before its transport was ever called. (It says nothing of the wire for a request that was handed over.) */
   local?: boolean;
+  /**
+   * Of a refusal the bridge made itself while it was suspended: WHY it was suspended, as it
+   * stood at that decision and frozen on the event then (the bridge's `SuspensionCause`).
+   * A request that was sent and refused by the server has none.
+   */
+  suspensionCause?: string;
 }
 /** What the HOST knows about a request and its pane, beside the bridge's account. */
 export interface OutcomeFacts {
   /** The pane's own record: this request was put on the wire (hostAdapter.ts, wasSent). Unknown: taken as sent. */
   sent?: boolean;
-  /** The surface is a preview now (it runs under no revision of the host's). */
-  preview?: boolean;
-  /**
-   * Why the server did not accept the page when the request was refused before it left
-   * (hostAdapter.ts, PaneOutcomeFacts.cause, frozen then). null or absent: the page was
-   * accepted, or it is not known: the neutral sentence. NEVER inferred from the refusal
-   * itself: `local` and FORBIDDEN say that it did not leave, not why.
-   */
-  cause?: AccessCause | null;
 }
 /**
  * The bridge's account of a request as this file's Outcome. null: nothing to say on the
@@ -377,8 +375,10 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook, fac
   // FORBIDDEN for a request that never left the page (refused in the bridge before the
   // transport, or never put on the wire by the transport): "not sent, no access". For one
   // that was sent it is the server's own refusal and stays that.
-  // WHY it did not leave is the cause the host recorded for it (the token only for "authentication"; none known: neutral).
-  const code = event.code === "FORBIDDEN" && (event.local === true || facts.sent === false) ? { code: notSentCode(facts.cause) } : event.code ? { code: event.code } : {};
+  // WHY is the cause the BRIDGE froze on the event when it refused it (the token only for
+  // "authentication"; none on the event: neutral). It is never inferred from the refusal.
+  const cause = isSuspensionCause(event.suspensionCause) ? event.suspensionCause : null;
+  const code = event.code === "FORBIDDEN" && (event.local === true || facts.sent === false) ? { code: notSentCode(cause) } : event.code ? { code: event.code } : {};
   if (event.kind === "write") {
     const id = event.operationId ?? "";
     const at = { gesture: book.of("write", id), request: `w:${id}` };
@@ -387,7 +387,7 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook, fac
     // "unsupported" is the bridge's word for a denial with the code UNSUPPORTED_CAPABILITY: said by its code.
     if (event.result === "denied" || event.result === "unsupported") return { kind: "write", result: "denied", ...code, ...at };
     // The bridge held it and withdrew it before it was ever sent: said by its reason, as the session's withdrawals are.
-    if (event.result === "withdrawn") return { kind: "write", result: "withdrawn", reason: withdrawalReason(event.reason, facts), ...at };
+    if (event.result === "withdrawn") return { kind: "write", result: "withdrawn", reason: event.reason, ...at };
     return null;
   }
   const id = event.requestId ?? "";

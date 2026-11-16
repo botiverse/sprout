@@ -81,8 +81,8 @@ async function setup(more: Partial<PaneHostOptions> = {}) {
   const log: string[] = [];
   const outcomes: string[] = [];
   /** Each outcome with the host's facts about that request, as the pane froze them when the bridge said it. */
-  const known: { id: string; local: boolean | undefined; code: string | undefined; facts: PaneOutcomeFacts }[] = [];
-  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event, facts) => (known.push({ id: event.kind === "write" ? event.operationId : event.requestId, local: "local" in event ? event.local : undefined, code: "code" in event ? event.code : undefined, facts }), outcomes.push(`${event.kind}:${event.result}${event.result === "withdrawn" ? `:${event.reason}` : event.code ? `:${event.code}` : ""}`)), ...more });
+  const known: { id: string; local: boolean | undefined; code: string | undefined; cause: string | undefined; facts: PaneOutcomeFacts }[] = [];
+  const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: (entry) => log.push(entry.what), onOutcome: (event, facts) => (known.push({ id: event.kind === "write" ? event.operationId : event.requestId, local: "local" in event ? event.local : undefined, code: "code" in event ? event.code : undefined, cause: "suspensionCause" in event ? event.suspensionCause : undefined, facts }), outcomes.push(`${event.kind}:${event.result}${event.result === "withdrawn" ? `:${event.reason}` : event.code ? `:${event.code}` : ""}`)), ...more });
   stops.push(() => host.dispose());
   const surface = driveSurface(host, identity);
   surface.source(1);
@@ -361,14 +361,16 @@ describe("the cause a request was refused under travels with THAT request", () =
     const third = a.write([["x", 3]]);
     expect(a.receipts.at(-1)).toMatchObject({ type: "denied", operationId: third, code: "FORBIDDEN" });
 
-    // What the pane froze for each, read NOW (after every change): each has the cause it was refused under; none was sent.
+    // What the BRIDGE froze on each event, read NOW (after every change): each has the cause it was refused under; none was sent.
     const of = (id: string) => a.known.find((entry) => entry.id === id)!;
-    expect(of(first)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "host-policy" } });
-    expect(of(second)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "authentication" } });
-    expect(of(third)).toMatchObject({ code: "FORBIDDEN", facts: { sent: false, cause: "unknown" } });
+    expect(of(first)).toMatchObject({ code: "FORBIDDEN", local: true, cause: "host-policy", facts: { sent: false } });
+    expect(of(second)).toMatchObject({ code: "FORBIDDEN", local: true, cause: "authentication", facts: { sent: false } });
+    expect(of(third)).toMatchObject({ code: "FORBIDDEN", local: true, cause: "unknown", facts: { sent: false } });
+    // The bridge holds the cause of the refusal that stands (handed to it with the suspension).
+    expect(a.host.bridge.session.suspensionCause).toBe("unknown");
     expect(sent).toEqual([]);
     // And the sentences they give, said late (the page's cause is "unknown" by now).
-    const say = (id: string) => noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ kind: "write", operationId: id, result: "denied", code: of(id).code!, ...(of(id).local === undefined ? {} : { local: of(id).local! }) }, new GestureBook(), of(id).facts)!).notice!);
+    const say = (id: string) => noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ kind: "write", operationId: id, result: "denied", code: of(id).code!, ...(of(id).local === undefined ? {} : { local: of(id).local! }), ...(of(id).cause === undefined ? {} : { suspensionCause: of(id).cause! }) }, new GestureBook(), of(id).facts)!).notice!);
     expect(say(first)).toContain("the host does not allow this page to submit from here, so it was not sent");
     expect(say(second)).toContain("the server does not accept this page's access token, so it was not sent");
     expect(say(third)).toContain("this can't be submitted right now, so it was not sent");
@@ -382,8 +384,41 @@ describe("the cause a request was refused under travels with THAT request", () =
     const sentOne = a.write([["x", 1]]);
     await until(() => a.receipts.length === 1, "the server's denial");
     net.answer = {};
-    expect(a.known.find((entry) => entry.id === sentOne)).toMatchObject({ code: "FORBIDDEN", facts: { sent: true, cause: null } });
+    expect(a.known.find((entry) => entry.id === sentOne)).toMatchObject({ code: "FORBIDDEN", facts: { sent: true } });
     expect(a.known.find((entry) => entry.id === sentOne)!.local).not.toBe(true);
+    expect(a.known.find((entry) => entry.id === sentOne)!.cause).toBeUndefined();
+    // That denial is of THAT change. The bridge does not suspend the pane for it: a later change goes out and is answered.
+    expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(false);
+    expect(a.host.bridge.session.suspensionCause).toBeNull();
+    const later = a.write([["x", 2]]);
+    await until(() => a.receipts.length === 2, "the later change's answer");
+    expect(a.receipts[1]).toMatchObject({ type: "accepted", operationId: later });
+    expect(a.known.find((entry) => entry.id === later)).toMatchObject({ facts: { sent: true } });
+  });
+});
+
+describe("the coordinator suspended ITSELF for want of permission (its own 'authorization')", () => {
+  // The coordinator does that when a request's STATUS is reconciled as FORBIDDEN by the server
+  // (`reconcileRequestStatus`). Nothing in the bridge's request path calls it today (a sent
+  // request's FORBIDDEN outcome suspends nothing: the test above), so this test makes that
+  // reconciliation directly on the bridge's session; everything after it is the page's path.
+  it("a later click is refused in the bridge with the cause 'authorization' frozen on its event: said as 'no permission', never as the access token; the connection was never refused", async () => {
+    const a = await setup();
+    const identity = ident("editor-block", "demo-message-1");
+    a.host.bridge.session.reconcileRequestStatus({ kind: "denied", identity, id: "a.0", code: "FORBIDDEN", message: "Actor lacks write permission for surface" } as never);
+    expect(a.host.bridge.session.isExternalCapabilitiesSuspended).toBe(true);
+    expect(a.host.bridge.session.suspensionCause).toBe("authorization");
+    expect(a.connection.accessRefused).toBe(false);
+
+    const id = a.write([["x", 1]]);
+    expect(a.receipts).toHaveLength(1);
+    expect(a.receipts[0]).toMatchObject({ type: "denied", operationId: id, code: "FORBIDDEN" });
+    const event = a.known.find((entry) => entry.id === id)!;
+    expect(event).toMatchObject({ code: "FORBIDDEN", local: true, cause: "authorization", facts: { sent: false } });
+    expect(sent).toEqual([]);
+    const said = noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ kind: "write", operationId: id, result: "denied", code: event.code!, local: event.local!, suspensionCause: event.cause! }, new GestureBook(), event.facts)!).notice!);
+    expect(said).toBe("That change was not saved: this page has no permission to change this, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(said).not.toMatch(/token|the server refused it/);
   });
 });
 

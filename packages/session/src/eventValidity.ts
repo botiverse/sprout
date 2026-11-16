@@ -4,7 +4,9 @@
  * A handler id is an opaque number that means something only in the handler table the
  * guest holds now; that table is replaced by every render. It is never enough to call
  * the guest. An event is live exactly when all of these hold:
- *  1. the surface is not disposed, and the event names this surface (when it names one);
+ *  1. the surface is not disposed, is not inert (a finishSource that failed leaves the
+ *     old picture with every interaction off), and the event names this surface (when
+ *     it names one);
  *  2. the guest's handler table is the one of the committed tree (it is not after a
  *     render whose tree the session did not commit);
  *  3. the event's runtime epoch is the epoch of the current guest instance, which is
@@ -59,6 +61,8 @@ export interface EventValidityInput {
   frame: { runtimeEpoch: number; frameRevision: number } | null;
   /** The guest's handler table belongs to that frame. */
   tableIsCurrent: boolean;
+  /** finishSource failed: the tree on screen is a picture, none of its events is live. */
+  inert?: boolean;
   /** The bindings of the committed tree. */
   bindings: LiveBindings | null;
   event: SurfaceEvent;
@@ -69,6 +73,7 @@ export function staleEventReason(input: EventValidityInput): string | null {
   const { event, frame } = input;
   if (input.disposed) return "the surface is disposed";
   if (event.surfaceId !== undefined && event.surfaceId !== input.surfaceId) return `the event is for surface ${String(event.surfaceId).slice(0, 60)}`;
+  if (input.inert) return "the finished source is invalid: the tree on screen is inert until a new source revision";
   if (!frame || !input.bindings) return "the surface has no frame";
   if (frame.runtimeEpoch !== input.runtimeEpoch || !input.tableIsCurrent) return "the handlers of the frame on screen are gone (the guest was replaced, or rendered a tree that was not shown)";
   if (event.epoch !== input.runtimeEpoch) return `runtime epoch ${event.epoch} is not the current epoch ${input.runtimeEpoch}`;

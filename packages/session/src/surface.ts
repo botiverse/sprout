@@ -99,8 +99,15 @@ export class SurfaceImpl implements Surface {
   private shownLoad = false;
   /** The guest has run agent code (a load was tried). */
   private guestUsed = false;
-  /** A person's event reached the guest since this revision started. */
-  private interacted = false;
+  /**
+   * What agent code this guest instance has executed since it was made: nothing yet
+   * (null), nothing but whole loads of one program text (`{ code }`), or anything else
+   * ("mixed": statement loads, prefixes, different texts). finishSource may keep an
+   * instance only in the `{ code }` case, for exactly that text.
+   */
+  private executed: { code: string } | "mixed" | null = null;
+  /** finishSource failed: the picture on screen stays, nothing of it is live (see `finish`). */
+  private inertValue = false;
   /** The epoch of the guest instance: assigned here, when an instance is created. */
   private runtimeEpoch = 0;
   /** The last frame revision accepted from the current guest instance. */
@@ -198,7 +205,7 @@ export class SurfaceImpl implements Surface {
     this.tableIsCurrent = false;
     this.bindings = null;
     this.guestUsed = false;
-    this.interacted = false;
+    this.executed = null;
     this.sched = { r: false, n: null };
     this.block = this.createGuest();
   }
@@ -214,7 +221,7 @@ export class SurfaceImpl implements Surface {
   private close(call: Call): FrameResult {
     if (call.guest && !this.disposed) this.readSchedule();
     this.cur = null;
-    const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue };
+    const result: FrameResult = { changed: call.frame !== null, frame: call.frame, diagnostics: call.diagnostics, effects: call.effects, status: this.statusValue, inert: this.inertValue };
     if (call.deferred) result.deferred = true;
     return result;
   }
@@ -226,6 +233,7 @@ export class SurfaceImpl implements Surface {
       diagnostics: [{ code: "SURFACE_DISPOSED", phase: "engine", message: `surface ${this.options.surfaceId} is disposed` }],
       effects: [],
       status: "disposed",
+      inert: true,
     };
   }
 
@@ -432,7 +440,7 @@ export class SurfaceImpl implements Surface {
     this.stream = null;
     this.effectsOpen = false;
     this.initSent = false;
-    this.interacted = false;
+    this.inertValue = false;
     this.statusValue = this.frame ? "preview" : "empty";
   }
 
@@ -570,6 +578,7 @@ export class SurfaceImpl implements Surface {
           const reset = !stream.started;
           stream.started = true;
           this.loadedWhole = null;
+          this.executed = "mixed";
           block.loadParts(reset, appended, r.tail, true, r.staleCells, cells);
         } catch (e) {
           if (!(e instanceof FinishedStatementError)) throw e;
@@ -586,6 +595,7 @@ export class SurfaceImpl implements Surface {
           stream.lastCode = r.code;
         }
         this.loadedWhole = null;
+        this.noteWholeLoad(r.code);
         block.load(r.code, true);
         this.loadedWhole = r.code;
       }
@@ -604,13 +614,40 @@ export class SurfaceImpl implements Surface {
     if (json) this.show(json, "render", true);
   }
 
-  /** The complete source: strict compile, reuse or reload, render (the prototype's runSource, not streaming). */
+  /** A whole load of `code` is about to run in the current instance (also when it then fails). */
+  private noteWholeLoad(code: string): void {
+    this.executed = this.executed === null || (this.executed !== "mixed" && this.executed.code === code) ? { code } : "mixed";
+  }
+
+  /**
+   * The complete source: strict compile, then the product.
+   *
+   * The rule (architect's ruling on finishSource): the strict program runs in a NEW
+   * guest instance whenever the surface's instance has executed anything else: a prefix,
+   * statements loaded one by one, another text. A person's clicks in the preview do not
+   * change that (preview-local state may reset). The instance is kept only when, since
+   * it was made, it executed nothing but this same strict output loaded whole, its
+   * render is the frame on screen, and the shared state it holds is the session's view
+   * (the baseline a new instance would start from); then nothing runs again.
+   *
+   * The switch is a transaction: the new instance is made (under the next runtime
+   * epoch, with the confirmed shared state and pending operations loaded), the program
+   * is loaded and its first frame validated FIRST; only then is the old instance
+   * disposed. If anything fails (the digest / length check, the strict compile, the
+   * load, the render, the frame) the old instance and the old picture stay, the epoch is
+   * not advanced, the status is "final-invalid", and the surface is INERT: every event of
+   * the tree on screen is STALE_EVENT, no tick reaches the old instance, a receipt
+   * updates the session's state but draws nothing. A new source revision ends that.
+   */
   private finish(check: { digest?: string; length?: number } = {}): void {
     this.gate?.cancel();
     this.finished = true;
-    const invalid = (code: SessionDiagnostic["code"], phase: SessionDiagnosticPhase, message: string, line?: number) => {
+    const invalid = (code?: SessionDiagnostic["code"], phase?: SessionDiagnosticPhase, message?: string, line?: number) => {
       this.statusValue = "final-invalid";
-      this.report(code, phase, message, line);
+      this.inertValue = true;
+      this.tableIsCurrent = false;
+      this.disarm();
+      if (code && phase && message !== undefined) this.report(code, phase, message, line);
     };
     if (check.length !== undefined && check.length !== this.text.length) {
       return invalid("SOURCE_DIGEST_MISMATCH", "source", `the finished source should have ${check.length} characters, ${this.text.length} were received`);
@@ -628,52 +665,78 @@ export class SurfaceImpl implements Surface {
       const at = /\((\d+):\d+\)\s*$/.exec(message);
       return invalid("COMPILE_ERROR", "compile", message, at ? Number(at[1]) : undefined);
     }
-    const block = this.guest();
-    this.stream = null;
-    // The finished program has no cells: its tree comes whole.
-    if (this.refs) {
+    const reuse =
+      this.executed !== null && this.executed !== "mixed" && this.executed.code === code && this.loadedWhole === code &&
+      this.shownLoad && this.tableIsCurrent && this.frame !== null && this.refs === null &&
+      JSON.stringify(this.guestView) === JSON.stringify(this.shared.view());
+    if (reuse) {
+      this.stream = null;
+      this.programRevision = this.revision!;
+      this.frame!.envelope.sourceRevision = this.programRevision;
+    } else if (this.executed === null) {
+      // The instance has run nothing: the program is its first.
+      this.stream = null;
       this.refs = null;
-      block.setReferences(false);
-    }
-    // Reuse: only a program that was loaded whole from exactly these bytes, and whose
-    // render is the frame on screen. Nothing runs again then.
-    const reuse = this.loadedWhole === code && this.shownLoad && this.tableIsCurrent && this.frame !== null;
-    this.programRevision = this.revision!;
-    if (reuse) this.frame!.envelope.sourceRevision = this.programRevision;
-    else {
-      // The product must be what a source that arrived whole gives. A guest that ran
-      // prefixes of the program may hold state only a prefix could have made, so it is
-      // replaced, unless a person used the preview: then the instance (their local
-      // state) is kept, and replaced only if the finished program cannot render in it.
-      let fresh = !this.guestUsed;
-      if (!fresh && !this.interacted) {
-        this.resetGuest();
-        fresh = true;
-      }
-      let ok = this.loadAndRenderFinal(code, fresh);
-      if (!ok && !fresh) {
-        this.resetGuest();
-        ok = this.loadAndRenderFinal(code, true);
+      this.programRevision = this.revision!;
+      if (!this.loadAndRenderFinal(code)) return invalid();
+    } else {
+      // The transaction. Everything that belongs to the instance is put aside, the
+      // candidate takes its place for the load and the render, and one of the two goes.
+      const old = {
+        block: this.block, epoch: this.runtimeEpoch, lastGuestFrame: this.lastGuestFrame, guestView: this.guestView, sched: this.sched, executed: this.executed,
+        loadedWhole: this.loadedWhole, shownLoad: this.shownLoad, refs: this.refs, stream: this.stream, programRevision: this.programRevision, bindings: this.bindings,
+      };
+      this.disarm();
+      this.refs = null;
+      this.stream = null;
+      this.executed = null;
+      this.loadedWhole = null;
+      this.sched = { r: false, n: null };
+      let candidate: SandboxBlock | null = null;
+      let ok = false;
+      try {
+        candidate = this.block = this.createGuest();
+        this.programRevision = this.revision!;
+        ok = this.loadAndRenderFinal(code);
+      } catch (e) {
+        this.fail(e, "engine");
       }
       if (!ok) {
-        this.statusValue = "error";
-        return;
+        try {
+          candidate?.dispose();
+        } catch {
+          // The candidate is gone either way.
+        }
+        this.block = old.block;
+        this.runtimeEpoch = old.epoch;
+        this.lastGuestFrame = old.lastGuestFrame;
+        this.guestView = old.guestView;
+        this.sched = old.sched;
+        this.executed = old.executed;
+        this.loadedWhole = old.loadedWhole;
+        this.shownLoad = old.shownLoad;
+        this.refs = old.refs;
+        this.stream = old.stream;
+        this.programRevision = old.programRevision;
+        this.bindings = old.bindings;
+        return invalid();
       }
+      old.block.dispose();
     }
     this.statusValue = "ready";
     this.effectsOpen = true;
     this.offerInitialState();
   }
 
-  /** Load the strict program and render it. `last`: report what fails (false: a retry follows). */
-  private loadAndRenderFinal(code: string, last: boolean): boolean {
+  /** Load the strict program into the current instance and render it. */
+  private loadAndRenderFinal(code: string): boolean {
     const block = this.guest();
-    const before = this.cur!.diagnostics.length;
     this.guestUsed = true;
     this.shownLoad = false;
     let json = "";
     try {
       this.loadedWhole = null;
+      this.noteWholeLoad(code);
       block.load(code, false);
       this.loadedWhole = code;
       try {
@@ -685,9 +748,7 @@ export class SurfaceImpl implements Surface {
       this.fail(e, "load");
     }
     json = this.settle("render", json);
-    const ok = json !== "" && this.show(json, "render", false);
-    if (!ok && !last) this.cur!.diagnostics.length = before;
-    return ok;
+    return json !== "" && this.show(json, "render", false);
   }
 
   /** Once per revision, when no saved state exists: the defaults of the program's keys. */
@@ -713,6 +774,7 @@ export class SurfaceImpl implements Surface {
       runtimeEpoch: this.runtimeEpoch,
       frame: this.frame?.envelope ?? null,
       tableIsCurrent: this.tableIsCurrent,
+      inert: this.inertValue,
       bindings: this.bindings,
       event: input,
     };
@@ -731,7 +793,6 @@ export class SurfaceImpl implements Surface {
     const event = input.event;
     const raw = input.args ?? (event === undefined ? [] : [event !== null && typeof event === "object" && !("$event" in event) ? { $event: event } : event]);
     let json = "";
-    this.interacted = true;
     try {
       json = this.guest().dispatch(input.handler, JSON.stringify(boundHandlerArguments(raw)));
     } catch (e) {
@@ -745,6 +806,8 @@ export class SurfaceImpl implements Surface {
   // ---- state -----------------------------------------------------------------------------------
 
   private rerenderFromState(): void {
+    // Inert: the instance on screen is not the product; the state is kept, nothing is drawn.
+    if (this.inertValue) return;
     const json = this.settle("render", this.putShared());
     if (json) this.show(json, "state", false);
     else if (this.frame) {
@@ -837,7 +900,7 @@ export class SurfaceImpl implements Surface {
     const scheduler = this.options.host.scheduler;
     if (!scheduler) return;
     this.disarm();
-    if (this.disposed || this.frozen || (!this.sched.r && this.sched.n === null)) return;
+    if (this.disposed || this.inertValue || this.frozen || (!this.sched.r && this.sched.n === null)) return;
     const now = this.options.host.now();
     const wait = this.budget.pausedFor(now);
     const run = () => {
@@ -866,6 +929,8 @@ export class SurfaceImpl implements Surface {
     const call = this.open();
     const host = this.options.host;
     const now = nowMs ?? host.now();
+    // Inert (a failed finish): the instance on screen gets no tick.
+    if (this.inertValue) return this.close(call);
     if (this.frozen) {
       this.report("NOT_VISIBLE", "timer", "the surface is not visible: timers do not run");
       return this.close(call);
@@ -930,6 +995,10 @@ export class SurfaceImpl implements Surface {
 
   status(): SurfaceStatus {
     return this.statusValue;
+  }
+
+  inert(): boolean {
+    return this.disposed || this.inertValue;
   }
 
   memory(): { used: number; limit: number } {

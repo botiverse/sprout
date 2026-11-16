@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { COUNTER_SOURCE, POLL_SOURCE } from "../../../test-fixtures/genuiExamples";
 import type { Prepared } from "../src/index";
-import { PROTOTYPE_CATALOG, allText, click, codes, feed, prepareCounting, shape, surfaceOf } from "./helpers";
+import { PROTOTYPE_CATALOG, allText, button, click, codes, eventOf, feed, prepareCounting, shape, surfaceOf } from "./helpers";
 import type { Counters } from "./helpers";
 
 let prepared: Prepared;
@@ -166,27 +166,67 @@ export default function A() {
     surface.dispose();
   });
 
-  it("the finished program starts from a new guest, unless a person used the preview", () => {
+  it("the finished program runs in a new guest instance, also when a person used the preview", () => {
     const untouched = surfaceOf(prepared);
     feed(untouched, COUNTER_SOURCE, 64);
     let created = counters.created;
-    untouched.finishSource({ revision: 1 });
+    let disposed = counters.disposed;
+    const epoch = untouched.current()!.envelope.runtimeEpoch;
+    const done = untouched.finishSource({ revision: 1 });
     expect(counters.created - created).toBe(1);
+    expect(counters.disposed - disposed).toBe(1);
+    // The switch has a new runtime epoch, and frames count from 1 again.
+    expect(done.frame!.envelope).toMatchObject({ runtimeEpoch: epoch + 1, frameRevision: 1 });
+    expect(done.inert).toBe(false);
     untouched.dispose();
 
     const used = surfaceOf(prepared);
     feed(used, COUNTER_SOURCE, 64);
     const label = allText(used.current()!.tree);
     expect(label).toBe("Clicked 0 times");
+    const stale = { ...eventOf(used.current()!, button(used.current()!.tree, label)) };
     expect(click(used, label).changed).toBe(true);
-    const afterClick = allText(used.current()!.tree);
-    expect(afterClick).toBe("Clicked 1 times");
+    expect(allText(used.current()!.tree)).toBe("Clicked 1 times");
     created = counters.created;
-    expect(used.finishSource({ revision: 1 }).status).toBe("ready");
-    expect(counters.created - created).toBe(0);
-    // Their local state is still there.
-    expect(allText(used.current()!.tree)).toBe(afterClick);
+    disposed = counters.disposed;
+    const end = used.finishSource({ revision: 1 });
+    expect(end.status).toBe("ready");
+    expect(counters.created - created).toBe(1);
+    expect(counters.disposed - disposed).toBe(1);
+    // Preview-local state is not carried over: the product is what a one-shot source gives.
+    expect(allText(used.current()!.tree)).toBe("Clicked 0 times");
+    expect(used.current()!.envelope.runtimeEpoch).toBe(epoch + 1);
+    // An event of the preview's tree is of the old epoch.
+    expect(codes(used.dispatch(stale))).toEqual(["STALE_EVENT"]);
+    expect(allText(click(used, "Clicked 0 times").frame!.tree)).toBe("Clicked 1 times");
     used.dispose();
+  });
+
+  it("a program loaded whole is not kept when the instance ran another text before it", () => {
+    const surface = surfaceOf(prepared);
+    // Top-level statement: loaded whole on every update, so two different texts ran.
+    const cut = WHOLE.indexOf("<Button");
+    surface.appendSource({ revision: 1, offset: 0, text: WHOLE.slice(0, cut) });
+    surface.appendSource({ revision: 1, offset: cut, text: WHOLE.slice(cut) });
+    const created = counters.created;
+    const end = surface.finishSource({ revision: 1 });
+    expect(end.status).toBe("ready");
+    expect(counters.created - created).toBe(1);
+    expect(allText(surface.current()!.tree)).toBe("loads 1 n 0add");
+    surface.dispose();
+  });
+
+  it("the confirmed shared state is in the new instance", () => {
+    const source = `export default function A() {\n  const [n, setN] = useSharedState("n", 0);\n  return <Button onClick={() => setN(n + 1)}>n {n}</Button>;\n}\n`;
+    const surface = surfaceOf(prepared, { initialState: { revision: 4, state: { n: 7 } } });
+    feed(surface, source, 32);
+    expect(allText(surface.current()!.tree)).toBe("n 7");
+    surface.applyState({ type: "snapshot", revision: 5, state: { n: 9 } });
+    const end = surface.finishSource({ revision: 1 });
+    expect(end.status).toBe("ready");
+    expect(allText(end.frame!.tree)).toBe("n 9");
+    expect(end.frame!.envelope.stateRevision).toBe(5);
+    surface.dispose();
   });
 
   it("final-invalid: the complete source does not compile; the last valid tree stays and nothing leaves", () => {
@@ -203,10 +243,13 @@ export default function A() {
     expect(end.diagnostics[0]!.line).toBeGreaterThan(1);
     expect(surface.current()).toBe(preview);
     expect(surface.status()).toBe("final-invalid");
+    expect(end.inert).toBe(true);
+    expect(surface.inert()).toBe(true);
     // The revision is over; a corrected source is a new revision.
     expect(codes(surface.appendSource({ revision: 1, offset: broken.length, text: " />" }))).toEqual(["SOURCE_STALE"]);
     const fixed = surface.setSource({ revision: 2, source: HELLO, finished: true });
     expect(fixed.status).toBe("ready");
+    expect(fixed.inert).toBe(false);
     surface.dispose();
   });
 
@@ -236,17 +279,55 @@ export default function A() {
     unchecked.dispose();
   });
 
-  it("a finished program that cannot render is status error, with the tree that was there", () => {
+  it("a finished program that cannot render: the switch does not happen, the old picture stays and is inert", () => {
     const surface = surfaceOf(prepared);
-    const source = `export default function A() {\n  return <Stack><Text>ok</Text>{missing.value}</Stack>;\n}\n`;
-    surface.appendSource({ revision: 1, offset: 0, text: source.slice(0, source.indexOf("{missing")) });
-    expect(allText(surface.current()!.tree)).toBe("ok");
-    surface.appendSource({ revision: 1, offset: source.indexOf("{missing"), text: source.slice(source.indexOf("{missing")) });
+    const source = `export default function A() {\n  const [n, setN] = useState(0);\n  return <Stack><Button onClick={() => setN(n + 1)}>ok {n}</Button>{missing.value}</Stack>;\n}\n`;
+    const cut = source.indexOf("{missing");
+    surface.appendSource({ revision: 1, offset: 0, text: source.slice(0, cut) });
+    expect(allText(surface.current()!.tree)).toBe("ok 0");
+    expect(allText(click(surface, "ok 0").frame!.tree)).toBe("ok 1");
+    const picture = surface.current()!;
+    const event = eventOf(picture, button(picture.tree, "ok 1"));
+    surface.appendSource({ revision: 1, offset: cut, text: source.slice(cut) });
+    expect(surface.current()).toBe(picture);
+    const created = counters.created;
+    const disposed = counters.disposed;
     const end = surface.finishSource({ revision: 1 });
-    expect(end.status).toBe("error");
+    expect(end.status).toBe("final-invalid");
+    expect(end.inert).toBe(true);
+    expect(end.changed).toBe(false);
     expect(codes(end)).toContain("RUNTIME_ERROR");
-    expect(allText(surface.current()!.tree)).toBe("ok");
+    // A candidate instance was made and thrown away; the old one is still the surface's.
+    expect(counters.created - created).toBe(1);
+    expect(counters.disposed - disposed).toBe(1);
+    expect(surface.current()).toBe(picture);
+    expect(surface.current()!.envelope.runtimeEpoch).toBe(picture.envelope.runtimeEpoch);
+    // Nothing of the picture is live: not its events, not its timers, not a receipt.
+    const before = { ...counters };
+    const refused = surface.dispatch(event);
+    expect(codes(refused)).toEqual(["STALE_EVENT"]);
+    expect(refused.diagnostics[0]!.message).toContain("inert");
+    expect(refused).toMatchObject({ changed: false, inert: true });
+    expect(surface.tick()).toMatchObject({ changed: false, inert: true, diagnostics: [] });
+    expect(surface.applyState({ type: "snapshot", revision: 3, state: { a: 1 } })).toMatchObject({ changed: false, inert: true });
+    expect(counters).toEqual(before);
+    expect(surface.current()).toBe(picture);
+    // A new revision ends it, in a new instance under the next epoch.
+    const fixed = surface.setSource({ revision: 2, source: source.replace("{missing.value}", ""), finished: true });
+    expect(fixed).toMatchObject({ status: "ready", inert: false, changed: true });
+    expect(fixed.frame!.envelope.runtimeEpoch).toBe(picture.envelope.runtimeEpoch + 1);
+    expect(allText(click(surface, "ok 0").frame!.tree)).toBe("ok 1");
     surface.dispose();
+  });
+
+  it("a one-shot source that fails is final-invalid and inert, with nothing on screen", () => {
+    const surface = surfaceOf(prepared);
+    const end = surface.setSource({ revision: 1, source: "export default function A() { return <Text>{missing.value}</Text>; }", finished: true });
+    expect(end).toMatchObject({ status: "final-invalid", inert: true, changed: false, frame: null });
+    expect(codes(end)).toContain("RUNTIME_ERROR");
+    expect(surface.current()).toBeNull();
+    surface.dispose();
+    expect(surface.inert()).toBe(true);
   });
 
   it("the streamed and the one-shot source give the same tree for a prefix-fragile program", () => {

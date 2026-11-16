@@ -53,11 +53,10 @@ export type SurfaceStatus =
   | "preview"
   /** finishSource succeeded: the tree is the strict program's. */
   | "ready"
-  /** finishSource: the complete source does not compile (or is not the source that was
-   *  sent). The last valid tree stays; it is a preview, not the product. */
+  /** finishSource failed: the complete source is not the source that was sent, does not
+   *  compile, or could not be loaded / rendered / validated in its new guest instance.
+   *  The last valid tree stays as a picture: the surface is inert (FrameResult.inert). */
   | "final-invalid"
-  /** The finished program compiled but could not be loaded or rendered. */
-  | "error"
   | "disposed";
 
 export interface FrameResult {
@@ -69,6 +68,11 @@ export interface FrameResult {
   /** What the guest asked of the host in this call. Data: the session executes none of it. */
   effects: Effect[];
   status: SurfaceStatus;
+  /** The tree the host holds is a picture only: finishSource failed ("final-invalid"),
+   *  or the surface is disposed. Every event of it is refused as STALE_EVENT, its timers
+   *  do not run, and a receipt draws nothing, until a new source revision renders. A
+   *  renderer shows it as not interactive and sends no events. */
+  inert: boolean;
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
 }
@@ -220,6 +224,8 @@ export interface Surface {
   /** The last frame that came out, or null. */
   current(): SurfaceFrame | null;
   status(): SurfaceStatus;
+  /** See FrameResult.inert. */
+  inert(): boolean;
   schedule(): SurfaceSchedule;
   /** Operations sent as effects and not answered yet, oldest first. */
   pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[] }[];

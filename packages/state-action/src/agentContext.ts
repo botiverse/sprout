@@ -5,10 +5,11 @@ const DEFAULT_MAX_ENTRY_BYTES = 16_384;
 const DEFAULT_MAX_LIST_BYTES = 32_768;
 const DEFAULT_MAX_STATE_BYTES = 8_192;
 const DEFAULT_MAX_SOURCE_CHARS = 8_192;
+const MAX_OMITTED_SAMPLE_ITEMS = 64;
 
 export interface BuildSurfaceAgentContextParams {
   /**
-   * Optional authoritative engine + `actorId`: when provided, reads state via `engine.readAgentStateView`
+   * Optional authoritative engine + `actorId`: when provided, reads state via `engine.readSnapshot`
    * so `HostAuthorizer.canRead` and generation checks remain authoritative (`readOnly` never grants access).
    */
   readonly engine?: AuthoritativeStateEngine;
@@ -25,7 +26,8 @@ export interface BuildSurfaceAgentContextParams {
   readonly updatedByActor?: string | null;
   /**
    * Hard cap on the **final serialized JSON UTF-8 byte length** (`utf8ByteLength(JSON.stringify(entry))`)
-   * including all JSON string escapes, keys, and wrapper metadata.
+   * including all JSON string escapes, keys, omission metadata, and wrapper fields.
+   * Never silently increased: if even the minimum required metadata envelope cannot fit, returns `LIMIT_EXCEEDED`.
    */
   readonly maxBytes?: number;
   readonly maxStateBytes?: number;
@@ -44,7 +46,10 @@ export interface SurfaceAgentContextEntry {
   readonly untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA";
   readonly state: JsonObject;
   readonly stateTruncated: boolean;
+  /** Bounded sample of omitted state keys that fit within `maxBytes`. */
   readonly omittedStateKeys: readonly string[];
+  /** Exact total count of omitted state keys (including any key names trimmed from `omittedStateKeys`). */
+  readonly omittedStateKeyCount: number;
   readonly source: string | null;
   readonly sourceTruncated: boolean;
   readonly omittedSourceChars: number;
@@ -59,7 +64,10 @@ export type BuildSurfaceAgentContextOutcome =
 export interface BuildSurfaceAgentContextListParams {
   readonly items: readonly Omit<BuildSurfaceAgentContextParams, "ownSurfaceId">[];
   readonly ownSurfaceId?: string | null;
-  /** Hard cap on `utf8ByteLength(JSON.stringify(result))` across the entire list envelope. */
+  /**
+   * Hard cap on `utf8ByteLength(JSON.stringify(result))` across the entire list envelope.
+   * Never silently increased: if even the minimum list envelope cannot fit, returns `LIMIT_EXCEEDED`.
+   */
   readonly maxTotalBytes?: number;
   readonly maxEntryBytes?: number;
 }
@@ -68,11 +76,18 @@ export interface SurfaceAgentContextList {
   readonly untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA";
   readonly ownSurfaceId: string | null;
   readonly surfaces: readonly SurfaceAgentContextEntry[];
+  /** Bounded sample of omitted surface IDs that fit within `maxTotalBytes`. */
   readonly omittedSurfaceIds: readonly string[];
+  /** Exact total count of omitted surfaces (including any IDs trimmed from `omittedSurfaceIds`). */
+  readonly omittedSurfaceCount: number;
   readonly truncated: boolean;
   /** Exact UTF-8 byte length of `JSON.stringify(list)`. */
   readonly serializedBytes: number;
 }
+
+export type BuildSurfaceAgentContextListOutcome =
+  | { readonly ok: true; readonly list: SurfaceAgentContextList }
+  | { readonly ok: false; readonly code: StateDenialCode; readonly message: string };
 
 function cloneSurfaceIdentity(identity: SurfaceIdentity): SurfaceIdentity {
   return {
@@ -165,7 +180,7 @@ function packStateEntriesWithinBytes(
 
 function stabilizeEntryBytes(base: Omit<SurfaceAgentContextEntry, "serializedBytes">): SurfaceAgentContextEntry {
   let guess = 0;
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     const candidate: SurfaceAgentContextEntry = { ...base, serializedBytes: guess };
     const measured = utf8ByteLength(JSON.stringify(candidate));
     if (measured === guess) return candidate;
@@ -179,21 +194,38 @@ function stabilizeEntryBytes(base: Omit<SurfaceAgentContextEntry, "serializedByt
  * Formats a pure, host-policy-free agent context entry for one surface:
  * - Contains NO chat-history or prompt-wording policy;
  * - Enforces `HostAuthorizer.canRead` when `engine` + `actorId` are supplied;
- * - Counts budgets on the **final serialized JSON UTF-8 byte length** (including JSON escapes
- *   and wrapper metadata) and explicitly records `stateTruncated` / `omittedStateKeys` / `sourceTruncated`.
+ * - Strictly honors `maxBytes` on the **final serialized JSON UTF-8 byte length** (including JSON
+ *   escapes, omission metadata, and wrapper fields), bounding `omittedStateKeys` alongside exact
+ *   `omittedStateKeyCount` and failing closed with `LIMIT_EXCEEDED` if even the minimum envelope cannot fit.
  */
 export function tryBuildSurfaceAgentContext(
   params: BuildSurfaceAgentContextParams,
 ): BuildSurfaceAgentContextOutcome {
+  const maxTotalBytes = params.maxBytes ?? DEFAULT_MAX_ENTRY_BYTES;
+  if (typeof maxTotalBytes !== "number" || !Number.isFinite(maxTotalBytes) || maxTotalBytes < 1) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `maxBytes must be a positive finite byte budget (got ${String(params.maxBytes)})`,
+    };
+  }
+  const maxTotalInt = Math.floor(maxTotalBytes);
+  if (maxTotalInt < 1) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `maxBytes (${maxTotalBytes}) cannot fit a JSON object`,
+    };
+  }
+
   const cleanIdentity = cloneSurfaceIdentity(params.identity);
-  const maxTotalBytes = Math.max(512, params.maxBytes ?? DEFAULT_MAX_ENTRY_BYTES);
-  const maxStateBytes = Math.max(2, Math.min(params.maxStateBytes ?? DEFAULT_MAX_STATE_BYTES, maxTotalBytes));
-  const maxSourceChars = Math.max(0, params.maxSourceChars ?? DEFAULT_MAX_SOURCE_CHARS);
+  const requestedStateCap = params.maxStateBytes ?? DEFAULT_MAX_STATE_BYTES;
+  const maxStateBytes = Math.max(2, Math.min(Math.floor(requestedStateCap), maxTotalInt));
+  const maxSourceChars = Math.max(0, Math.floor(params.maxSourceChars ?? DEFAULT_MAX_SOURCE_CHARS));
 
   let stateRevision = params.stateRevision ?? 0;
   let updatedByActor: string | null = params.updatedByActor ?? null;
   let rawState: JsonObject = {};
-  let preOmittedKeys: string[] = [];
 
   if (params.engine !== undefined) {
     if (!params.actorId) {
@@ -217,17 +249,11 @@ export function tryBuildSurfaceAgentContext(
   const isBoundTarget = Boolean(params.ownSurfaceId && params.ownSurfaceId === cleanIdentity.surfaceId);
   const fullSource = typeof params.source === "string" ? params.source : null;
   const totalSourceCps = fullSource !== null ? Array.from(fullSource).length : 0;
-  const charCappedSource = fullSource !== null ? safeCodePointPrefix(fullSource, maxSourceChars) : null;
-
-  let packedState = packStateEntriesWithinBytes(rawState, maxStateBytes);
-  preOmittedKeys = packedState.omittedKeys;
-  let currentSource = charCappedSource ? charCappedSource.slice : null;
-  let omittedSourceChars = charCappedSource ? charCappedSource.omittedChars : 0;
-  let sourceTruncated = omittedSourceChars > 0;
 
   const makeEntry = (
     stateObj: JsonObject,
-    omittedKeys: readonly string[],
+    omittedKeysSample: readonly string[],
+    omittedKeyCount: number,
     stateTrunc: boolean,
     src: string | null,
     srcTrunc: boolean,
@@ -244,60 +270,138 @@ export function tryBuildSurfaceAgentContext(
       untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
       state: stateObj,
       stateTruncated: stateTrunc,
-      omittedStateKeys: omittedKeys,
+      omittedStateKeys: omittedKeysSample,
+      omittedStateKeyCount: omittedKeyCount,
       source: src,
       sourceTruncated: srcTrunc,
       omittedSourceChars: srcOmitted,
     });
 
-  let entry = makeEntry(
-    packedState.state,
-    preOmittedKeys,
-    packedState.truncated,
+  // Pre-flight check: verify the bare minimum envelope (empty state, empty omitted sample, minimal source) can fit in `maxTotalInt`!
+  const totalRawKeys = Object.keys(rawState).length;
+  const minSourceValue = fullSource !== null ? "" : null;
+  const minimumEnvelope = makeEntry(
+    {},
+    [],
+    totalRawKeys,
+    totalRawKeys > 0,
+    minSourceValue,
+    fullSource !== null && totalSourceCps > 0,
+    totalSourceCps,
+  );
+  if (minimumEnvelope.serializedBytes > maxTotalInt) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `Minimum surface context envelope (${minimumEnvelope.serializedBytes} UTF-8 bytes) exceeds maxBytes (${maxTotalInt})`,
+    };
+  }
+
+  const charCappedSource = fullSource !== null ? safeCodePointPrefix(fullSource, maxSourceChars) : null;
+  const packedState = packStateEntriesWithinBytes(rawState, maxStateBytes);
+  const allOmittedSet = new Set<string>(packedState.omittedKeys);
+  let mutableState: Record<string, JsonObject[string]> = { ...packedState.state };
+  const sortedKeptKeys = Object.keys(mutableState).sort();
+
+  let currentSource = charCappedSource ? charCappedSource.slice : null;
+  let omittedSourceChars = charCappedSource ? charCappedSource.omittedChars : 0;
+  let sourceTruncated = omittedSourceChars > 0;
+
+  const fitOmittedKeySample = (
+    stateObj: JsonObject,
+    allOmittedSorted: readonly string[],
+    src: string | null,
+    srcTrunc: boolean,
+    srcOmitted: number,
+  ): SurfaceAgentContextEntry => {
+    const count = allOmittedSorted.length;
+    const stateTrunc = count > 0;
+    const cappedCandidates = allOmittedSorted.slice(0, MAX_OMITTED_SAMPLE_ITEMS);
+    const fullSampleEntry = makeEntry(stateObj, cappedCandidates, count, stateTrunc, src, srcTrunc, srcOmitted);
+    if (fullSampleEntry.serializedBytes <= maxTotalInt || cappedCandidates.length === 0) {
+      return fullSampleEntry;
+    }
+    let lo = 0;
+    let hi = cappedCandidates.length - 1;
+    let best = makeEntry(stateObj, [], count, stateTrunc, src, srcTrunc, srcOmitted);
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const probe = makeEntry(
+        stateObj,
+        cappedCandidates.slice(0, mid),
+        count,
+        stateTrunc,
+        src,
+        srcTrunc,
+        srcOmitted,
+      );
+      if (probe.serializedBytes <= maxTotalInt) {
+        best = probe;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  };
+
+  let allOmittedSorted = Array.from(allOmittedSet).sort();
+  let entry = fitOmittedKeySample(
+    mutableState,
+    allOmittedSorted,
     currentSource,
     sourceTruncated,
     omittedSourceChars,
   );
 
-  // Step 1: If final serialized JSON exceeds `maxTotalBytes`, trim `source` first to fit exact byte budget.
-  if (entry.serializedBytes > maxTotalBytes && currentSource !== null && currentSource.length > 0) {
+  // Step 1: If final serialized JSON exceeds `maxTotalInt`, trim `source` first to fit exact byte budget.
+  if (entry.serializedBytes > maxTotalInt && currentSource !== null && currentSource.length > 0) {
     const emptySourceEntry = makeEntry(
-      packedState.state,
-      preOmittedKeys,
-      packedState.truncated,
+      mutableState,
+      [],
+      allOmittedSorted.length,
+      allOmittedSorted.length > 0,
       "",
       true,
       totalSourceCps,
     );
-    const availableForSourceJson = maxTotalBytes - emptySourceEntry.serializedBytes + 2; // +2 for `""`
+    const availableForSourceJson = maxTotalInt - emptySourceEntry.serializedBytes + 2; // +2 for `""`
     const fitted = fitCodePointsToJsonBytes(currentSource, totalSourceCps, availableForSourceJson);
     currentSource = fitted.slice;
     omittedSourceChars = fitted.omittedChars;
     sourceTruncated = sourceTruncated || fitted.truncated;
-    entry = makeEntry(
-      packedState.state,
-      preOmittedKeys,
-      packedState.truncated,
+    entry = fitOmittedKeySample(
+      mutableState,
+      allOmittedSorted,
       currentSource,
       sourceTruncated,
       omittedSourceChars,
     );
   }
 
-  // Step 2: If still over `maxTotalBytes`, drop `state` keys from the tail while recording `omittedStateKeys`
-  // (and account for the byte growth of `omittedStateKeys` itself!).
-  if (entry.serializedBytes > maxTotalBytes) {
-    const sortedKeptKeys = Object.keys(packedState.state).sort();
-    const mutableState: Record<string, JsonObject[string]> = { ...packedState.state };
-    const omittedSet = new Set<string>(preOmittedKeys);
+  // Step 2: If still over `maxTotalInt`, drop `state` keys from the tail while bounding `omittedStateKeys` sample!
+  while (entry.serializedBytes > maxTotalInt && sortedKeptKeys.length > 0) {
+    const droppedKey = sortedKeptKeys.pop()!;
+    delete mutableState[droppedKey];
+    allOmittedSet.add(droppedKey);
+    allOmittedSorted = Array.from(allOmittedSet).sort();
+    entry = fitOmittedKeySample(
+      mutableState,
+      allOmittedSorted,
+      currentSource,
+      sourceTruncated,
+      omittedSourceChars,
+    );
+  }
 
-    while (entry.serializedBytes > maxTotalBytes && sortedKeptKeys.length > 0) {
-      const droppedKey = sortedKeptKeys.pop()!;
-      delete mutableState[droppedKey];
-      omittedSet.add(droppedKey);
-      const nextOmitted = Array.from(omittedSet).sort();
-      entry = makeEntry(mutableState, nextOmitted, true, currentSource, sourceTruncated, omittedSourceChars);
-    }
+  // Final hard invariant check: NEVER return an oversized entry!
+  const finalBytes = utf8ByteLength(JSON.stringify(entry));
+  if (entry.serializedBytes !== finalBytes || finalBytes > maxTotalInt) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `Serialized surface context entry (${finalBytes} UTF-8 bytes) exceeds maxBytes (${maxTotalInt})`,
+    };
   }
 
   return { ok: true, entry };
@@ -305,7 +409,7 @@ export function tryBuildSurfaceAgentContext(
 
 /**
  * Convenience wrapper returning `SurfaceAgentContextEntry` directly (throwing `RangeError` if
- * `engine` authorization/generation rejects — use `tryBuildSurfaceAgentContext` for Result-style handling).
+ * authorization, generation, or `maxBytes` rejects — use `tryBuildSurfaceAgentContext` for Result-style handling).
  */
 export function buildSurfaceAgentContext(params: BuildSurfaceAgentContextParams): SurfaceAgentContextEntry {
   const res = tryBuildSurfaceAgentContext(params);
@@ -317,7 +421,7 @@ export function buildSurfaceAgentContext(params: BuildSurfaceAgentContextParams)
 
 function stabilizeListBytes(base: Omit<SurfaceAgentContextList, "serializedBytes">): SurfaceAgentContextList {
   let guess = 0;
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     const candidate: SurfaceAgentContextList = { ...base, serializedBytes: guess };
     const measured = utf8ByteLength(JSON.stringify(candidate));
     if (measured === guess) return candidate;
@@ -328,12 +432,30 @@ function stabilizeListBytes(base: Omit<SurfaceAgentContextList, "serializedBytes
 }
 
 /**
- * Builds a multi-surface agent context view within an exact total serialized JSON UTF-8 byte budget,
- * prioritizing `ownSurfaceId` first and recording any omitted surface IDs in `omittedSurfaceIds`.
+ * Result-style multi-surface agent context builder enforcing an exact total serialized JSON UTF-8 byte cap:
+ * - Never silently increases `maxTotalBytes`;
+ * - Prioritizes `ownSurfaceId` first;
+ * - Bounds `omittedSurfaceIds` alongside exact `omittedSurfaceCount` so omission metadata itself can never
+ *   push the final JSON past `maxTotalBytes`;
+ * - Fails closed with `LIMIT_EXCEEDED` if even the minimum list envelope cannot fit in `maxTotalBytes`.
  */
-export function buildSurfaceAgentContextList(params: BuildSurfaceAgentContextListParams): SurfaceAgentContextList {
-  const maxTotalBytes = Math.max(512, params.maxTotalBytes ?? DEFAULT_MAX_LIST_BYTES);
-  const maxEntryBytes = Math.min(params.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES, maxTotalBytes - 128);
+export function tryBuildSurfaceAgentContextList(
+  params: BuildSurfaceAgentContextListParams,
+): BuildSurfaceAgentContextListOutcome {
+  const rawMaxTotal = params.maxTotalBytes ?? DEFAULT_MAX_LIST_BYTES;
+  if (typeof rawMaxTotal !== "number" || !Number.isFinite(rawMaxTotal) || rawMaxTotal < 1) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `maxTotalBytes must be a positive finite byte budget (got ${String(params.maxTotalBytes)})`,
+    };
+  }
+  const maxTotalBytes = Math.floor(rawMaxTotal);
+  const rawMaxEntry = params.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
+  const maxEntryBytes =
+    typeof rawMaxEntry === "number" && Number.isFinite(rawMaxEntry) && rawMaxEntry >= 1
+      ? Math.min(Math.floor(rawMaxEntry), maxTotalBytes)
+      : maxTotalBytes;
   const ownSurfaceId = params.ownSurfaceId ?? null;
 
   const ordered = [...params.items].sort((a, b) => {
@@ -342,22 +464,40 @@ export function buildSurfaceAgentContextList(params: BuildSurfaceAgentContextLis
     return aBound - bBound;
   });
 
+  // Verify the minimum required list envelope can fit in `maxTotalBytes` before packing!
+  const minEmptyList = stabilizeListBytes({
+    untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
+    ownSurfaceId,
+    surfaces: [],
+    omittedSurfaceIds: [],
+    omittedSurfaceCount: ordered.length,
+    truncated: ordered.length > 0,
+  });
+  if (minEmptyList.serializedBytes > maxTotalBytes) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `Minimum surface context list envelope (${minEmptyList.serializedBytes} UTF-8 bytes) exceeds maxTotalBytes (${maxTotalBytes})`,
+    };
+  }
+
   const kept: SurfaceAgentContextEntry[] = [];
-  const omittedIds: string[] = [];
+  const omittedAllIds: string[] = [];
 
   for (let i = 0; i < ordered.length; i += 1) {
     const item = ordered[i]!;
-    const remainingIds = ordered.slice(i + 1).map((x) => x.identity.surfaceId);
-    const probeEmpty = stabilizeListBytes({
+    const remainingAfterCurrent = ordered.length - i - 1;
+    const skeletonWithoutCurrent = stabilizeListBytes({
       untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
       ownSurfaceId,
       surfaces: kept,
-      omittedSurfaceIds: [...omittedIds, item.identity.surfaceId, ...remainingIds],
+      omittedSurfaceIds: [],
+      omittedSurfaceCount: omittedAllIds.length + 1 + remainingAfterCurrent,
       truncated: true,
     });
-    const headroom = maxTotalBytes - probeEmpty.serializedBytes;
-    if (headroom < 512) {
-      omittedIds.push(item.identity.surfaceId);
+    const headroom = maxTotalBytes - skeletonWithoutCurrent.serializedBytes;
+    if (headroom < 64) {
+      omittedAllIds.push(item.identity.surfaceId);
       continue;
     }
     const built = tryBuildSurfaceAgentContext({
@@ -366,31 +506,93 @@ export function buildSurfaceAgentContextList(params: BuildSurfaceAgentContextLis
       maxBytes: Math.min(maxEntryBytes, headroom),
     });
     if (!built.ok) {
-      omittedIds.push(item.identity.surfaceId);
+      omittedAllIds.push(item.identity.surfaceId);
       continue;
     }
-    const candidateList = stabilizeListBytes({
+    const worstCaseRemainingOmitted = omittedAllIds.length + remainingAfterCurrent;
+    const candidateSkeleton = stabilizeListBytes({
       untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
       ownSurfaceId,
       surfaces: [...kept, built.entry],
-      omittedSurfaceIds: omittedIds,
-      truncated: omittedIds.length > 0 || built.entry.stateTruncated || built.entry.sourceTruncated,
+      omittedSurfaceIds: [],
+      omittedSurfaceCount: worstCaseRemainingOmitted,
+      truncated: worstCaseRemainingOmitted > 0 || built.entry.stateTruncated || built.entry.sourceTruncated,
     });
-    if (candidateList.serializedBytes <= maxTotalBytes) {
+    if (candidateSkeleton.serializedBytes <= maxTotalBytes) {
       kept.push(built.entry);
     } else {
-      omittedIds.push(item.identity.surfaceId);
+      omittedAllIds.push(item.identity.surfaceId);
     }
   }
 
-  return stabilizeListBytes({
+  const omittedCount = omittedAllIds.length;
+  const anyTruncated =
+    omittedCount > 0 || kept.some((entry) => entry.stateTruncated || entry.sourceTruncated);
+  const cappedIdCandidates = omittedAllIds.slice(0, MAX_OMITTED_SAMPLE_ITEMS);
+
+  let list = stabilizeListBytes({
     untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
     ownSurfaceId,
     surfaces: kept,
-    omittedSurfaceIds: omittedIds,
-    truncated:
-      omittedIds.length > 0 || kept.some((entry) => entry.stateTruncated || entry.sourceTruncated),
+    omittedSurfaceIds: cappedIdCandidates,
+    omittedSurfaceCount: omittedCount,
+    truncated: anyTruncated,
   });
+
+  if (list.serializedBytes > maxTotalBytes && cappedIdCandidates.length > 0) {
+    let lo = 0;
+    let hi = cappedIdCandidates.length - 1;
+    let best = stabilizeListBytes({
+      untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
+      ownSurfaceId,
+      surfaces: kept,
+      omittedSurfaceIds: [],
+      omittedSurfaceCount: omittedCount,
+      truncated: anyTruncated,
+    });
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const probe = stabilizeListBytes({
+        untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA",
+        ownSurfaceId,
+        surfaces: kept,
+        omittedSurfaceIds: cappedIdCandidates.slice(0, mid),
+        omittedSurfaceCount: omittedCount,
+        truncated: anyTruncated,
+      });
+      if (probe.serializedBytes <= maxTotalBytes) {
+        best = probe;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    list = best;
+  }
+
+  const finalListBytes = utf8ByteLength(JSON.stringify(list));
+  if (list.serializedBytes !== finalListBytes || finalListBytes > maxTotalBytes) {
+    return {
+      ok: false,
+      code: "LIMIT_EXCEEDED",
+      message: `Serialized surface context list (${finalListBytes} UTF-8 bytes) exceeds maxTotalBytes (${maxTotalBytes})`,
+    };
+  }
+
+  return { ok: true, list };
+}
+
+/**
+ * Builds a multi-surface agent context view within an exact total serialized JSON UTF-8 byte budget,
+ * prioritizing `ownSurfaceId` first, bounding `omittedSurfaceIds` alongside exact `omittedSurfaceCount`,
+ * and throwing `RangeError` if `maxTotalBytes` cannot fit even the minimum required list envelope.
+ */
+export function buildSurfaceAgentContextList(params: BuildSurfaceAgentContextListParams): SurfaceAgentContextList {
+  const res = tryBuildSurfaceAgentContextList(params);
+  if (!res.ok) {
+    throw new RangeError(`${res.code}: ${res.message}`);
+  }
+  return res.list;
 }
 
 // ---- Pure Scope & Turn-Bound Access Resolver for Agent Tools ----
@@ -415,13 +617,16 @@ export type ResolveAgentSurfaceAccessOutcome =
  * Pure scope/target access guard for agent surface tools:
  * - `"write"` is permitted ONLY on `boundSurface` (and within `scopeId` when given); an agent turn
  *   cannot mutate unbound surfaces in the channel merely by naming their ID.
- * - `"read"` allows reading `boundSurface` (default when `requestedSurfaceId` is omitted) or any
- *   surface returned by the host's `lookupInScope` within the same `scopeId`.
+ * - `"read"` allows reading `boundSurface` (default ONLY when `requestedSurfaceId` is omitted:
+ *   `undefined` or `null`) or any surface returned by the host's `lookupInScope` within `scopeId`.
+ * - Opaque identifiers are matched verbatim without `.trim()` normalization; an explicitly empty
+ *   string (`""`) is rejected rather than silently resolving to `boundSurface`.
  */
 export function resolveAgentSurfaceAccess(
   params: ResolveAgentSurfaceAccessParams,
 ): ResolveAgentSurfaceAccessOutcome {
-  const reqId = typeof params.requestedSurfaceId === "string" ? params.requestedSurfaceId.trim() : "";
+  const hasExplicitId = params.requestedSurfaceId !== undefined && params.requestedSurfaceId !== null;
+  const reqId = hasExplicitId ? params.requestedSurfaceId : null;
 
   if (params.mode === "write") {
     if (!params.boundSurface) {
@@ -438,18 +643,27 @@ export function resolveAgentSurfaceAccess(
         error: `Bound surface "${params.boundSurface.surfaceId}" belongs to a different scope`,
       };
     }
-    if (reqId.length > 0 && reqId !== params.boundSurface.surfaceId) {
-      return {
-        ok: false,
-        code: "FORBIDDEN",
-        error: `Turn is bound to surface "${params.boundSurface.surfaceId}"; writing "${reqId}" is forbidden`,
-      };
+    if (reqId !== null) {
+      if (reqId.length === 0) {
+        return {
+          ok: false,
+          code: "MISSING_SURFACE_ID",
+          error: "requestedSurfaceId must not be an empty string",
+        };
+      }
+      if (reqId !== params.boundSurface.surfaceId) {
+        return {
+          ok: false,
+          code: "FORBIDDEN",
+          error: `Turn is bound to surface "${params.boundSurface.surfaceId}"; writing "${reqId}" is forbidden`,
+        };
+      }
     }
     return { ok: true, identity: cloneSurfaceIdentity(params.boundSurface) };
   }
 
   // `mode === "read"`
-  if (!reqId) {
+  if (reqId === null) {
     if (!params.boundSurface) {
       return {
         ok: false,
@@ -465,6 +679,14 @@ export function resolveAgentSurfaceAccess(
       };
     }
     return { ok: true, identity: cloneSurfaceIdentity(params.boundSurface) };
+  }
+
+  if (reqId.length === 0) {
+    return {
+      ok: false,
+      code: "MISSING_SURFACE_ID",
+      error: "requestedSurfaceId must not be an empty string",
+    };
   }
 
   if (params.boundSurface && params.boundSurface.surfaceId === reqId) {

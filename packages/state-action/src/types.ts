@@ -232,6 +232,7 @@ export type ClientActionLifecycleStatus =
   | "ready"
   | "not_sent"
   | "submitting"
+  | "uncertain"
   | "queued"
   | "running"
   | "succeeded"
@@ -244,6 +245,7 @@ export type ClientActionSubmissionStatus =
   | "ready"
   | "not_sent"
   | "submitting"
+  | "uncertain"
   | "queued"
   | "conflict"
   | "denied";
@@ -258,6 +260,7 @@ export interface ClientActionStatusRecord {
   readonly executionStatus?: "running" | "succeeded" | "failed";
   readonly committedStateRevision?: number;
   readonly resultRevision?: number;
+  readonly attempts?: number;
   readonly result?: JsonValue;
   readonly code?: string;
   readonly error?: string;
@@ -271,6 +274,9 @@ export interface SurfaceDiagnostic {
     | ActionDenialCode
     | "STATE_CONFLICT"
     | "WRITE_UNCERTAIN"
+    | "STATE_UNCERTAIN"
+    | "RESULT_UNCONFIRMED"
+    | "SOURCE_UNBOUND"
     | "STALE_EVENT"
     | "STALE_RECEIPT"
     | "EFFECT_SUPPRESSED"
@@ -285,6 +291,7 @@ export interface SurfaceDiagnostic {
   readonly origin: "host";
   readonly message: string;
   readonly surfaceId: string;
+  readonly withdrawnOperationIds?: readonly string[];
 }
 
 /** Server-verified commit provenance attached to authoritative state pushes & commits (v10 §19 B / K2). */

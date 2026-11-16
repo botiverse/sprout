@@ -392,7 +392,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (!end) return { ...base, state: "running" };
     if (end.type === "done") return { ...base, state: "completed", length: end.length };
     if (end.type === "cancelled") return { ...base, state: "cancelled", reason: end.reason };
-    return { ...base, state: "error", message: end.type === "error" ? end.message : "the turn failed" };
+    return { ...base, state: "error", message: end.type === "error" ? end.message : "the turn failed", ...(end.type === "error" && end.code ? { code: end.code } : {}) };
   };
 
   const queryIdentity = (query: URLSearchParams) =>
@@ -495,7 +495,7 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       if (body.poll) {
         const { turn, finished } = startTurn(body, () => undefined);
         if (turn.streamId === null) {
-          // A cap: thrown here, 429, as on the streamed path. Else the turn could not even be recorded.
+          // A cap (429) or the first commit's own error (not applied / unconfirmed), thrown here as it is.
           await finished;
           throw new DurabilityError("the turn could not be started");
         }
@@ -535,6 +535,11 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     if (path === "/api/chat/send" && method === "POST") {
       const body = parseChatSend(await readJson(request));
       if (body.text.length > maxPrompt) throw new RequestError(413, "PROMPT_TOO_LARGE", `the message is over ${maxPrompt} characters`);
+      // A halted host confirms no write, a resend neither: the messages memory holds may be
+      // the ones of the very commit that could not be confirmed. (Reads stay what they are:
+      // GET /api/chat/messages shows what the file under its name holds and promises
+      // nothing about a send; a "duplicate: true" here would be that promise.)
+      app.refuseWhenHalted();
       const answer = (duplicate: boolean) => {
         const known = app.chatFind(body.scopeId, body.actorId, body.clientMessageId);
         if (!known) return null;
@@ -553,7 +558,9 @@ export function createDemoServer(options: ServerOptions): DemoServer {
       if (body.target && !app.chatInterface(body.scopeId, body.target.messageId)) throw new RequestError(404, "NOT_FOUND", "target: no message with an interface has this id in this channel");
       const { turn, finished } = startTurn({ viewerId: body.viewerId, actorId: body.actorId, prompt: body.text }, () => undefined, { scopeId: body.scopeId, clientMessageId: body.clientMessageId, delivery: body.delivery ?? "stream", ...(body.target ? { target: body.target } : {}) });
       if (turn.streamId === null) {
-        // A cap (429), thrown here before any message was made; else the first file write failed.
+        // Thrown here, as it is: a cap (429) before any message was made; the first commit
+        // "not applied" (DURABILITY_FAILED) or unconfirmed (RESULT_UNCONFIRMED: the file may
+        // hold the two messages; app.ts, generate). Never "not sent" for what may be there.
         await finished;
         throw new DurabilityError("the message could not be saved; it was not sent");
       }

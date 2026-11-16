@@ -345,7 +345,8 @@ export class DemoApp {
     return this.halt;
   }
   private halt: { code: "DURABILITY_UNCONFIRMED"; reason: string } | null = null;
-  private refuseWhenHalted(): void {
+  /** Throws HaltedError when this host is halted: for a caller about to answer a write (a retry too) from what memory holds. */
+  refuseWhenHalted(): void {
     if (this.halt) throw new HaltedError(`this server takes no writes and runs no turns until it is started again: ${this.halt.reason}`);
   }
 
@@ -377,6 +378,7 @@ export class DemoApp {
     let renamed = false;
     try {
       if (this.options.failWrite?.()) throw new Error("write failure (test)");
+      // Every byte or an error, then fsync (durableFile.ts). The file is NOT read back here: this commit trusts the write and fsync contract (a short count, an error); only the migration, once, reads back what it wrote.
       writeFileSynced(fs, temp, Buffer.from(text, "utf8"), "w");
       fs.renameSync(temp, this.file);
       renamed = true;
@@ -387,6 +389,8 @@ export class DemoApp {
         this.lastGood = text;
         this.halt = { code: "DURABILITY_UNCONFIRMED", reason: `a change was written and renamed into place, but the directory could not be synced (${fileErrorText(error)}), so it is not known that the disk keeps it. Start the server again: it reads the file that is really there` };
         for (const controller of this.running) controller.abort();
+        // Told to everyone who is reading, once (wire.ts, `halted`); a later connect is told in its greeting.
+        for (const scopeId of new Set([...this.subscribers.keys(), ...this.scopeLogs.keys()])) this.publish(scopeId, { type: "halted", scopeId, code: this.halt.code, message: this.halt.reason });
         this.options.log?.(`durable write UNCONFIRMED: ${this.halt.reason}. No write is taken and no turn runs until then.`);
         throw new UnconfirmedError("the change was written, but it could not be confirmed that the disk keeps it: its result is unconfirmed (not refused). This server takes no more writes until it is started again; the same request sent after that gets its recorded outcome if it was kept");
       }
@@ -476,6 +480,7 @@ export class DemoApp {
       const snapshot = this.read(AGENT_ACTOR, identity);
       if (snapshot && snapshot.revision > 0) events.push({ type: "snapshot", ...snapshot, origin: null });
     }
+    if (this.halt) events.push({ type: "halted", scopeId, code: this.halt.code, message: this.halt.reason });
     return events;
   }
 
@@ -922,6 +927,7 @@ export class DemoApp {
    *  file write; the turn's tools are bound to that surface. */
   async generate(actorId: string, request: GenerateRequest, send: (event: GenerateEvent) => void, signal: AbortSignal, chat?: ChatTurn): Promise<void> {
     this.refuseWhenHalted();
+    let started = false;
     if (this.busy) throw new CapError("A model turn is already running on this server (one at a time); try again when it has finished");
     const maxMessages = this.options.maxMessages ?? 400;
     if (chat && (this.host.messages[chat.scopeId]?.length ?? 0) + 2 > maxMessages) throw new CapError(`This channel holds ${maxMessages} messages, which is all this demo server keeps; start it with a new data directory for a new conversation`);
@@ -955,6 +961,7 @@ export class DemoApp {
         this.announce(chat.scopeId, user);
         this.announce(chat.scopeId, agent);
       } else this.persist();
+      started = true;
       send({ type: "start", streamId: turnId, provider: this.provider.name });
       const tools = this.makeTools(scopeId, identity, turnId, [], (line) => {
         entry.tools.push(line);
@@ -1023,6 +1030,12 @@ export class DemoApp {
       // The explicit completion: only this lets a reader finish the source.
       send({ type: "done", length: entry.text.length });
     } catch (error) {
+      // The turn's FIRST commit (its messages, its turn entry) failed, before anything was
+      // sent: the caller gets that error as it is, and with it what is true of the file.
+      // "Not applied" (the file was not replaced; memory was put back), or UNCONFIRMED (the
+      // file holds the turn's messages and it is not known that the disk keeps it; the host
+      // has halted). No stream begins either way, and nothing more is written here.
+      if (!started && error instanceof DurabilityError) throw error;
       entry.status = "failed";
       entry.error = safeMessage(error);
       const failed = message();
@@ -1040,8 +1053,13 @@ export class DemoApp {
         // Already reported by persist.
       }
       const after = message();
-      if (after && !this.dead) this.announce(chat!.scopeId, after);
-      send({ type: "error", message: entry.error });
+      // Halted: readers were told so; the message as memory has it is not announced as if it were settled.
+      if (after && !this.dead && !this.halt) this.announce(chat!.scopeId, after);
+      // How a stream that had begun ends when the host halted under it (wire.ts, GenerateEvent):
+      // its own last commit went unconfirmed, or another commit did and this turn was stopped.
+      if (error instanceof UnconfirmedError) send({ type: "error", code: "RESULT_UNCONFIRMED", message: "the answer was written, but it could not be confirmed that the disk keeps it: its result is unconfirmed. This server takes no more writes until it is started again" });
+      else if (this.halt) send({ type: "error", code: "NOT_READY", message: "the answer was stopped and its end was not saved: this server takes no writes and runs no turns until it is started again" });
+      else send({ type: "error", message: entry.error });
     } finally {
       this.pending--;
       this.generatingNow = false;

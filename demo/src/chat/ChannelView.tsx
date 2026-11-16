@@ -111,6 +111,9 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [targetLost, setTargetLost] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pending, setPending] = useState<readonly PendingSend[]>([]);
+  /** The send that is out, if one is: its words, and whether a log change has retired it
+   *  (its answer, when it comes, then ends nothing but itself). */
+  const out = useRef<{ text: string; retired: boolean } | null>(null);
 
   /** Every change of the log goes through here, outside React's render: the surfaces'
    *  stream handles are fed first, then the page is told. */
@@ -128,6 +131,19 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
       choiceRef.current = hold.choice;
       setChoice(hold.choice);
       if (hold.lost) setTargetLost(true);
+      // A send that is still out was made to the old log. It is over for this view NOW, not
+      // when (or if) its answer comes: its echo goes with the old rows, the composer is free,
+      // and its words are back in the box (unless the person has written something since).
+      const task = out.current;
+      if (task && !task.retired) {
+        task.retired = true;
+        out.current = null;
+        setPending([]);
+        setSending(false);
+        setDraft((held) => (held === "" ? task.text : held));
+        const failure = sendFailure({ status: 409, code: LOG_REPLACED });
+        toast.warning(failure.title, { description: failure.description });
+      }
     }
     setChat(next);
   }, [registry]);
@@ -261,6 +277,8 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     // id AND the delivery it was first sent with, whatever the switch says now (target.ts, sendAttempt).
     const attempt = sendAttempt(lastAttempt.current, text, about, deliveryOf(streaming), newClientMessageId);
     lastAttempt.current = attempt;
+    const task = { text, retired: false };
+    out.current = task;
     setSending(true);
     setNotice(null);
     // At once, before the server is asked: the message and the agent's "thinking" row.
@@ -272,11 +290,16 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     let outcome: SendOutcome = { ok: true };
     try {
       const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery, targetId: about }));
+      // Retired by a log change (above): whatever the old server answered is nobody's business now.
+      if (task.retired) return;
       // The connection refuses such an answer itself (LOG_REPLACED); the same rule on the log this view holds.
       if (chatRef.current.epoch !== epoch) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this message was on its way");
       put(applySent(chatRef.current, sent));
       setTargetLost(false);
     } catch (error) {
+      // Retired: the words went back and the person was told when the log changed. This late
+      // end touches nothing of the new log's composer (its draft, its own send, its notices).
+      if (task.retired) return;
       outcome = error instanceof ServerError ? { ok: false, status: error.status, code: error.code } : { ok: false };
       // Not sent: the echo goes, the words come back to the composer.
       setDraft((held) => (held === "" ? text : held));
@@ -284,12 +307,16 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
       if (failure.place === "banner") setNotice(failure);
       else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
     } finally {
-      if (lastAttempt.current === attempt) lastAttempt.current = attemptAfterSend(attempt, outcome);
-      // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
-      // It never puts one back, and never touches a choice made since (choiceAfterSend).
-      setChoice((held) => choiceAfterSend(held, chosen, outcome));
-      setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
-      setSending(false);
+      // A retired send ends here and nowhere else: `sending`, the echoes and the choice are the new log's.
+      if (!task.retired) {
+        if (out.current === task) out.current = null;
+        if (lastAttempt.current === attempt) lastAttempt.current = attemptAfterSend(attempt, outcome);
+        // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
+        // It never puts one back, and never touches a choice made since (choiceAfterSend).
+        setChoice((held) => choiceAfterSend(held, chosen, outcome));
+        setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
+        setSending(false);
+      }
     }
   }, [connection, viewerId, streaming, put, stick]);
   const submit = () => {

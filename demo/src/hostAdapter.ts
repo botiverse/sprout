@@ -50,20 +50,6 @@ export interface PaneHost {
   dispose(): void;
 }
 
-/**
- * How one thing the person did in the surface ended, for the page to say on the block
- * itself (chat/blockNotice.ts): a write of shared state, or an action for the agent. The
- * same moments the log lines above are written at; `code` is for "Details", not for a sentence.
- *   write:  "saved" | "unsupported" (refused here, whole: see the header) | "denied" | "conflict"
- *           (someone else's write came first; this one's change is taken back)
- *   action: "sent" (accepted and queued, or already queued) | "not-sent" (it never left the
- *           page: no verified gesture, or the write it came with was not saved) | "conflict"
- *           (the state it stood on changed first) | "denied" (the server refused it)
- */
-export type PaneInteraction =
-  | { kind: "write"; result: "saved" | "unsupported" | "denied" | "conflict"; code?: string }
-  | { kind: "action"; result: "sent" | "not-sent" | "conflict" | "denied"; code?: string };
-
 export interface PaneHostOptions {
   connection: ServerConnection;
   identity: SurfaceIdentity;
@@ -71,9 +57,6 @@ export interface PaneHostOptions {
   /** ms to wait before a write is sent (makes conflicts reproducible). */
   latency(): number;
   log(entry: StateLogEntry): void;
-  /** Every write and action of the person, when its end is known. Not the create-if-absent
-   *  initialisation and not other people's snapshots: those are not something this person did. */
-  onInteraction?(interaction: PaneInteraction): void;
 }
 
 type Reply<T> = (receipt: T) => void;
@@ -102,7 +85,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   const coordinator = new ClientStateSession({ identity, sessionInstanceId });
   const where = { surfaceId: identity.surfaceId, surfaceGeneration: identity.surfaceGeneration };
   const log = (what: string) => options.log({ at: Date.now(), client: viewerId, what });
-  const tell = (interaction: PaneInteraction) => options.onInteraction?.(interaction);
 
   /** The log this pane was made under. A fake connection of a test has none: never replaced. */
   const born = connection.logEpoch;
@@ -196,13 +178,11 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       if (outcome.operationId === chain.ids[chain.ids.length - 1]) {
         for (const id of chain.ids) chains.delete(id);
         chain.reply({ type: "accepted", ...where, operationId: chain.effectId, revision: outcome.revision, state: asState(outcome.state) });
-        tell({ kind: "write", result: "saved" });
       }
     } else {
       for (const id of chain.ids) chains.delete(id);
       if (outcome.kind === "denied") chain.reply({ type: "denied", ...where, operationId: chain.effectId, code: outcome.code });
       else chain.reply({ type: outcome.kind === "accepted" ? "accepted" : "conflict", ...where, operationId: chain.effectId, revision: outcome.revision, state: asState(outcome.state) });
-      tell(outcome.kind === "denied" ? { kind: "write", result: "denied", code: outcome.code } : { kind: "write", result: outcome.kind === "accepted" ? "saved" : "conflict" });
     }
     pump();
     flushActions();
@@ -226,10 +206,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
   function flushActions(): void {
     if (coordinator.pendingCount > 0) return;
     for (const action of waiting.splice(0)) {
-      if (action.discards !== discards) {
-        action.reply({ requestId: action.input.requestId, ...where, status: "not sent: the change it was made with was not saved" });
-        tell({ kind: "action", result: "not-sent", code: "WRITE_NOT_SAVED" });
-      } else void sendAction({ ...action.input, expectedStateRevision: coordinator.currentStateRevision }, action.reply);
+      if (action.discards !== discards) action.reply({ requestId: action.input.requestId, ...where, status: "not sent: the change it was made with was not saved" });
+      else void sendAction({ ...action.input, expectedStateRevision: coordinator.currentStateRevision }, action.reply);
     }
   }
 
@@ -246,7 +224,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       // Accepted and saved, waiting for the agent. Not "the agent has read it": that is the turn that follows.
       log(`action ${input.action} ${outcome.actionId}: ${outcome.status === "queued" ? "accepted and queued for the agent" : "already accepted (same request)"}, on state revision ${outcome.committedStateRevision}`);
       reply({ requestId: input.requestId, ...where, status: outcome.status === "queued" ? "queued for the agent" : "duplicate (already queued)", committedStateRevision: outcome.committedStateRevision, state: asState(outcome.state) });
-      tell({ kind: "action", result: "sent" });
     } else if (outcome.kind === "conflict") {
       log(`action ${input.action} NOT sent to the agent: the state is at revision ${outcome.currentStateRevision}, the action stood on ${input.expectedStateRevision}`);
       if (outcome.currentStateRevision > coordinator.currentStateRevision) {
@@ -254,11 +231,9 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
         drain();
       }
       reply({ requestId: input.requestId, ...where, status: "conflict: the state changed first; not sent", committedStateRevision: outcome.currentStateRevision, state: asState(outcome.state) });
-      tell({ kind: "action", result: "conflict" });
     } else {
       log(`action ${input.action} denied: ${outcome.code}: ${outcome.message}`);
       reply({ requestId: input.requestId, ...where, status: `denied: ${outcome.code}` });
-      tell({ kind: "action", result: "denied", code: outcome.code });
     }
   }
 
@@ -284,7 +259,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
         if (effect.operations.length !== 1) {
           log(`UNSUPPORTED_CAPABILITY: one interaction changed ${effect.operations.length} shared keys (${effect.operations.map((o) => o.key).join(", ")}); this page's coordinator saves one key per write, so nothing was saved. Change one key per handler.`);
           reply({ type: "denied", ...where, operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
-          tell({ kind: "write", result: "unsupported", code: "UNSUPPORTED_CAPABILITY" });
           return;
         }
         const ids = [effect.operationId];
@@ -295,7 +269,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
             drain();
             for (const id of ids) chains.delete(id);
             reply({ type: "denied", ...where, operationId: effect.operationId, code: proposed.diagnostic.code });
-            tell({ kind: "write", result: "denied", code: proposed.diagnostic.code });
             return;
           }
           chains.set(ids[index]!, chain);
@@ -316,7 +289,6 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
         const refuse = (why: string) => {
           log(`action ${effect.action} not sent: ${why}`);
           reply({ requestId: effect.requestId, ...where, status: `not sent: ${why}` });
-          tell({ kind: "action", result: "not-sent", code: why });
         };
         if (coordinator.pendingCount === 0) {
           const prepared = coordinator.prepareAction({ action: effect.action, payload: effect.payload, requestId: effect.requestId, activationToken: used });

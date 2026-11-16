@@ -15,7 +15,7 @@ import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { createPaneHost } from "../hostAdapter";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { NO_NOTICE, dismissNotice, noticeText, reduceNotice } from "./blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
 import type { NoticeState } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -146,7 +146,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // One coordinator per mounted surface (hostAdapter.ts); read once, at mount.
   // What the person is told on the block when something they did in it was refused
   // (blockNotice.ts). Held in a ref and drawn only when the notice itself changes: the
-  // interactions arrive inside the surface's own calls, and almost all of them are successes.
+  // outcomes arrive inside the surface's own calls, and almost all of them are successes.
   const noticeState = useRef<NoticeState>(NO_NOTICE);
   const [notice, setNotice] = useState(NO_NOTICE.notice);
   const noticed = useCallback((next: NoticeState) => {
@@ -158,9 +158,13 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     lines.current.push(entry.what);
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
-  }, onInteraction: (interaction) => noticed(reduceNotice(noticeState.current, interaction, performance.now())) }) : null));
+  } }) : null));
   useEffect(() => () => pane?.dispose(), [pane]);
-  const fullHost = useMemo(() => (pane ? { ...host, ...pane.adapters } : host), [host, pane]);
+  // The pane's adapters, with each write's and action's receipt also read for the notice; which
+  // requests are one gesture is read from the surface's results (onResult below). Nothing of
+  // this depends on which state bridge the pane is.
+  const [book] = useState(() => new GestureBook());
+  const fullHost = useMemo(() => (pane ? { ...host, ...watchAdapters(pane.adapters, book, (outcome) => noticed(reduceNotice(noticeState.current, outcome))) } : host), [host, pane, book, noticed]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
   // refs and drawn on a timer, so the readout adds no renders to the path it measures.
@@ -188,6 +192,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     dirty.current = true;
   }, []);
   const onResult = useCallback((result: FrameResult, kind: SproutCallKind) => {
+    // Before the surface executes them: the effects of one result are one gesture.
+    book.note(result.effects);
     pane?.onResult(result, kind);
     info.current.status = result.status;
     if (result.frame) {
@@ -196,7 +202,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       info.current.epoch = result.frame.envelope.runtimeEpoch;
     }
     dirty.current = true;
-  }, [pane]);
+  }, [pane, book]);
 
   const rows = stats.current.rows().sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
   const sourceFrames = rows.filter((row) => SOURCE_KINDS.includes(row.kind)).reduce((sum, row) => sum + row.frames, 0);

@@ -34,7 +34,7 @@ vi.mock("../../packages/renderer-react/dist/index.js", async () => {
   const SproutSurface = (props: StubProps) => {
     surfaces.set(props.surfaceId, props);
     // As a surface that finished its source: the coordinator's frame.
-    R.useEffect(() => props.onResult({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish"), []);
+    R.useEffect(() => props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish"), []);
     return R.createElement("div", { "data-testid": "stub-surface", "data-surface": props.surfaceId, "data-source-length": props.source?.length ?? 0 });
   };
   return { ...actual, SproutSurface };
@@ -283,6 +283,21 @@ describe("the chosen interface is of ONE log (the real ChannelView, two real ser
     const newSource = agentOf(b.server, "a_1").source!;
     await until(() => page.one('[data-testid="composer-target-lost"]') !== null, "the notice");
     expect(page.target()).toBeNull();
+    // The old send is over for this view NOW, while its answer is still on its way:
+    expect(sends.release).not.toBeNull();
+    // its words are back in the box and the box can be written in,
+    await until(() => page.box().value === "restyle it" && !page.box().disabled, "the words back in the box, at once");
+    // the timeline is the new log's and nothing else: no row of the old message, no "Thinking",
+    await until(() => page.rows().join(" | ") === "user:u_1 | agent:a_1:done", "the new log's rows only");
+    expect(page.all('[data-testid="message"][data-pending]')).toEqual([]);
+    expect(page.all('[data-testid="typing"]')).toEqual([]);
+    // and the composer is free: it would send, and says nothing of a send that is out.
+    await until(() => !(page.one('[data-testid="send-button"]') as HTMLButtonElement).disabled, "the composer to be free");
+    expect(page.one('[data-testid="composer-reason"]')!.textContent).not.toMatch(/Sending|answering/);
+    expect(page.one('[data-testid="stop-button"]')).toBeNull();
+    // The person goes on in the new log: other words in the box.
+    page.type("restyle it, in blue");
+    await until(() => page.box().value === "restyle it, in blue", "the new draft");
     // The person chooses the NEW log's a_1 (the same id).
     await until(() => Number(page.one('[data-testid="stub-surface"]')?.dataset.sourceLength) === newSource.length, "the new log's interface");
     page.one('[data-testid="change-interface"]')!.click();
@@ -292,9 +307,13 @@ describe("the chosen interface is of ONE log (the real ChannelView, two real ser
     // Now the old answer arrives ("accepted", with the old log's messages).
     sends.release!();
     sends.release = null;
-    await until(() => page.box().value === "restyle it", "the words back in the box");
-    await sleep(100);
-    // The new choice stands, nothing of the old log is in the timeline, and nothing was sent again by itself.
+    await sleep(200);
+    // It ended its own task and nothing else: the draft written since is as it was, the composer is still free,
+    expect(page.box().value).toBe("restyle it, in blue");
+    expect(page.box().disabled).toBe(false);
+    expect((page.one('[data-testid="send-button"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(page.one('[data-testid="banner-notice"]')).toBeNull();
+    // the new choice stands, nothing of the old log is in the timeline, and nothing was sent again by itself.
     expect(page.target()).toBe("a_1");
     expect(page.rows()).toEqual(["user:u_1", "agent:a_1:done"]);
     expect(sends.bodies).toHaveLength(2);
@@ -304,7 +323,7 @@ describe("the chosen interface is of ONE log (the real ChannelView, two real ser
     await until(() => !(page.one('[data-testid="send-button"]') as HTMLButtonElement).disabled, "the send button");
     page.key("Enter");
     await until(() => sends.bodies.length === 3, "the send");
-    expect(sends.bodies[2]).toMatchObject({ text: "restyle it", target: { messageId: "a_1" } });
+    expect(sends.bodies[2]).toMatchObject({ text: "restyle it, in blue", target: { messageId: "a_1" } });
     expect(sends.bodies[2]!.clientMessageId).not.toBe(sends.bodies[1]!.clientMessageId);
     await page.answered("a_2");
     await b.server.app.idle();
@@ -392,10 +411,10 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     expect(region.textContent).toBe("");
     expect(page.one('[data-testid="block-notice-dismiss"]')).toBeNull();
 
-    // Refused again; later a write this page can save clears it by itself.
+    // Refused again; the next write this page can save (another request of the person, a moment later) clears it.
     write("w.2", [["a", 1], ["b", 2]]);
     await until(() => region.dataset.shown === "", "the line again");
-    await sleep(1600);
+    await sleep(100);
     const saved = write("w.3", [["note", "kept"]]);
     await until(() => saved.length === 1, "the write");
     expect(saved[0]).toMatchObject({ type: "accepted" });

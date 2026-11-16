@@ -19,7 +19,7 @@
  *     grows: the view keys its rows and its feeds by it, so a new `a_1` of another log is
  *     never drawn with what an old `a_1` left behind.
  */
-import type { ChatAgentMessage, ChatMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
+import type { ChatAgentMessage, ChatDelivery, ChatMessage, ChatSendResponse, ChatUserMessage, ServerEvent } from "../../../demo-server/src/wire";
 
 export interface ChatState {
   /** The log is known (a `hello` arrived). Before that the page shows a skeleton, not "empty". */
@@ -124,4 +124,65 @@ export function repliesTo(messages: readonly ChatMessage[], messageId: string): 
  *  accounts): the page's two viewers call themselves you-… and mate-…. */
 export function authorOf(actorId: string): { name: string; initials: string; teammate: boolean } {
   return /^viewer:mate-/.test(actorId) ? { name: "Teammate", initials: "T", teammate: true } : { name: "You", initials: "Y", teammate: false };
+}
+
+// ---- the timeline: the log and what this viewer has just sent ------------------------------
+
+/**
+ * A message this viewer has just sent, shown at once (the local echo): the person's
+ * words and the agent's row with its "thinking" indicator, before the server has said
+ * anything. It is NOT in the log: `timeline` draws it with the log's rows until the log
+ * has its two messages, or until the send failed.
+ */
+export interface PendingSend {
+  clientMessageId: string;
+  user: ChatUserMessage;
+  agent: ChatAgentMessage;
+}
+export function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery, targetId: string | null, at: number = Date.now()): PendingSend {
+  const user: ChatUserMessage = { kind: "user", id: `pending-u-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER - 1, version: 0, at, actorId: `viewer:${viewerId}`, clientMessageId, text };
+  const agent: ChatAgentMessage = { kind: "agent", id: `pending-a-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER, version: 0, at, turnId: "", cause: { kind: "generate", userMessageId: user.id, ...(targetId === null ? {} : { targetMessageId: targetId }) }, status: "running", text: "", tools: [], delivery, provider: "", surface: null, sourceRevision: 0 };
+  return { clientMessageId, user, agent };
+}
+
+export interface TimelineRow {
+  /** The row's React key, the same before and after the server's message takes the echo's place. */
+  key: string;
+  message: ChatMessage;
+  /** Drawn from the local echo, not from the log. */
+  echo: boolean;
+}
+
+/**
+ * The rows of the timeline, in order: the log's messages, then what is left of the echoes.
+ *
+ * KEYS. A person's message and the answer to it are keyed by the sender's own id of the
+ * message (`clientMessageId`), which the echo has from the first moment and the log's
+ * messages have too (the answer through its `cause.userMessageId`). So the echo's two rows
+ * BECOME the log's rows: an update of the same elements, not an unmount and a mount (the
+ * thinking indicator, the reveal and the scroll anchor go on). The log's epoch is in every
+ * key: an id that comes again from ANOTHER log is another row, so the old one's surface,
+ * guest instance and coordinator are disposed.
+ *
+ * NO GAP. The two messages of a send reach a viewer as two events, the person's first. The
+ * echo is therefore given up one row at a time: its person's row when the log has that
+ * message, its agent's row only when the log has the ANSWER to it. Between the two events
+ * the row of the answer is still the echo's. (Giving both up at the first event left a
+ * moment, 6 to 30 ms in a browser, with no agent row at all: a flash and a remount.)
+ */
+export function timeline(state: Pick<ChatState, "messages" | "epoch">, pending: readonly PendingSend[]): TimelineRow[] {
+  const byId = new Map(state.messages.map((m) => [m.id, m]));
+  const pair = (kind: "u" | "a", actorId: string, clientMessageId: string) => `${state.epoch}:${kind}:${actorId}:${clientMessageId}`;
+  const rows: TimelineRow[] = state.messages.map((message) => {
+    if (message.kind === "user") return { key: pair("u", message.actorId, message.clientMessageId), message, echo: false };
+    const asked = message.cause.kind === "generate" ? byId.get(message.cause.userMessageId) : undefined;
+    return { key: asked?.kind === "user" ? pair("a", asked.actorId, asked.clientMessageId) : `${state.epoch}:${message.id}`, message, echo: false };
+  });
+  for (const echo of pending) {
+    const sent = state.messages.find((m): m is ChatUserMessage => m.kind === "user" && m.clientMessageId === echo.clientMessageId && m.actorId === echo.user.actorId);
+    if (!sent) rows.push({ key: pair("u", echo.user.actorId, echo.clientMessageId), message: echo.user, echo: true });
+    const answered = sent !== undefined && state.messages.some((m) => m.kind === "agent" && m.cause.kind === "generate" && m.cause.userMessageId === sent.id);
+    if (!answered) rows.push({ key: pair("a", echo.user.actorId, echo.clientMessageId), message: echo.agent, echo: true });
+  }
+  return rows;
 }

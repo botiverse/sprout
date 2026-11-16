@@ -37,12 +37,12 @@ import {
 import { createSourceStream } from "@genui/renderer-react";
 import type { SproutHostAdapters } from "@genui/renderer-react";
 import type { Prepared } from "@genui/session";
-import type { ChatAgentMessage, ChatDelivery, ChatMessage, ChatSendResponse, ChatUserMessage, ServerEvent } from "../../../demo-server/src/wire";
+import type { ChatAgentMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
 import { trace, traceNow } from "../trace";
-import { ServerConnection, ServerError } from "../serverClient";
+import { LOG_REPLACED, ServerConnection, ServerError } from "../serverClient";
 import type { ConnectionStatus, Transport } from "../serverClient";
-import { EMPTY_CHAT, agentActivity, applySent, reduceChat } from "./chatStore";
-import type { ChatState } from "./chatStore";
+import { EMPTY_CHAT, agentActivity, applySent, pendingSend, reduceChat, timeline } from "./chatStore";
+import type { ChatState, PendingSend } from "./chatStore";
 import { SUGGESTIONS, composerKey, composerStatus, deliveryOf, newClientMessageId } from "./composer";
 import { sendFailure } from "./errors";
 import type { Notice } from "./errors";
@@ -50,8 +50,8 @@ import { AlertIcon, ArrowDownIcon, CloseIcon, ReplyIcon, SendIcon, SproutIcon, S
 import { MessageRow, timeOf } from "./MessageRow";
 import { StickToEnd } from "./scrollStick";
 import { FeedRegistry } from "./surfaceFeed";
-import { aboutIndex, attemptAfterSend, chatSendBody, escapeClearsTarget, resolveTarget, sendAttempt, targetAfterSend } from "./target";
-import type { SendAttempt, SendOutcome } from "./target";
+import { aboutIndex, attemptAfterSend, chatSendBody, choiceAfterSend, escapeClearsTarget, holdAfterLogChange, resolveChoice, sendAttempt } from "./target";
+import type { SendAttempt, SendOutcome, TargetChoice } from "./target";
 
 /** The demo's one channel. Every message's interface is its own surface inside this scope. */
 export const CHANNEL_SCOPE = "channel-generative-ui";
@@ -86,25 +86,6 @@ interface PendingLink {
   from: "link" | "guest" | "message";
 }
 
-/**
- * A message this viewer has just sent, shown at once (the local echo): the person's
- * words and the agent's row with its "thinking" indicator, before the server has said
- * anything. It is NOT in the log (chatStore): it is drawn after the log's messages until
- * the log has a message with its `clientMessageId` (then the log's rows take its place,
- * under the same React keys, so nothing is mounted twice), or until the send failed.
- */
-interface PendingSend {
-  clientMessageId: string;
-  user: ChatUserMessage;
-  agent: ChatAgentMessage;
-}
-function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery, targetId: string | null): PendingSend {
-  const at = Date.now();
-  const user: ChatUserMessage = { kind: "user", id: `pending-u-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER - 1, version: 0, at, actorId: `viewer:${viewerId}`, clientMessageId, text };
-  const agent: ChatAgentMessage = { kind: "agent", id: `pending-a-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER, version: 0, at, turnId: "", cause: { kind: "generate", userMessageId: user.id, ...(targetId === null ? {} : { targetMessageId: targetId }) }, status: "running", text: "", tools: [], delivery, provider: "", surface: null, sourceRevision: 0 };
-  return { clientMessageId, user, agent };
-}
-const NONE_INPUT = { kind: "none" } as const;
 
 export function ChannelView({ role, engine, split, streaming, onStreaming, onServer }: ChannelViewProps) {
   const viewerId = `${role}-${TAB}`;
@@ -120,9 +101,14 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
   const lastAttempt = useRef<SendAttempt | null>(null);
-  /** "Change this interface": the message the next one is about (target.ts). An id that is
-   *  not a finished interface of this log (any more) is no target: `target` below. */
-  const [targetId, setTargetId] = useState<string | null>(null);
+  /** "Change this interface": the message the next one is about, and the log it is a message
+   *  of (target.ts, TargetChoice). A choice of another log, or of a message that is not a
+   *  finished interface (any more), is no target: `target` below. */
+  const [choice, setChoice] = useState<TargetChoice | null>(null);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  /** The log was replaced while an interface was chosen: said by the composer until the person chooses again. */
+  const [targetLost, setTargetLost] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pending, setPending] = useState<readonly PendingSend[]>([]);
 
@@ -130,8 +116,19 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
    *  stream handles are fed first, then the page is told. */
   const put = useCallback((next: ChatState) => {
     if (next === chatRef.current) return;
+    const replaced = next.epoch !== chatRef.current.epoch;
     chatRef.current = next;
     registry.sync(next.messages, next.epoch);
+    if (replaced) {
+      // Another log: its ids mean other messages. The chosen interface and the retry identity
+      // are of the old one and go NOW, in the same update as the new log (never one render in
+      // which the old choice reads as a message of the new log). The words in the box stay.
+      const hold = holdAfterLogChange(choiceRef.current, lastAttempt.current, next.epoch);
+      lastAttempt.current = hold.attempt;
+      choiceRef.current = hold.choice;
+      setChoice(hold.choice);
+      if (hold.lost) setTargetLost(true);
+    }
     setChat(next);
   }, [registry]);
 
@@ -157,9 +154,11 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [stick] = useState(() => new StickToEnd());
   const [away, setAway] = useState<{ stuck: boolean; unseen: number }>({ stuck: true, unseen: 0 });
-  // What is sent and not in the log yet: drawn after it (the local echo).
-  const echoes = useMemo(() => pending.filter((p) => !chat.messages.some((m) => m.kind === "user" && m.clientMessageId === p.clientMessageId)), [pending, chat.messages]);
-  const count = chat.messages.length + echoes.length * 2;
+  // The log's rows and what is left of the local echoes, under keys that do not change
+  // when the server's message takes an echo's place (chatStore, timeline).
+  const rows = useMemo(() => timeline(chat, pending), [chat, pending]);
+  const echoing = rows.some((row) => row.echo);
+  const count = rows.length;
   const countRef = useRef(count);
   countRef.current = count;
   const report = useCallback(() => setAway((held) => (held.stuck === stick.stuck && held.unseen === stick.unseen ? held : { stuck: stick.stuck, unseen: stick.unseen })), [stick]);
@@ -199,7 +198,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   useEffect(() => () => {
     if (glide.current !== null) cancelAnimationFrame(glide.current);
   }, []);
-  useLayoutEffect(follow, [follow, chat.messages, chat.loaded, echoes]);
+  useLayoutEffect(follow, [follow, rows, chat.loaded]);
   // A block that grows (a streamed interface, an opened disclosure) is new content too, and
   // so is a list that got shorter (a banner, a taller composer). Observed from a ref
   // callback: the list may put its content in the page after this component's effects ran.
@@ -240,18 +239,24 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
 
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
-  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoes.length > 0, sending: sending && echoes.length === 0, text: draft });
-  const target = useMemo(() => resolveTarget(chat.messages, targetId), [chat.messages, targetId]);
+  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft });
+  const target = useMemo(() => resolveChoice(chat, choice), [chat, choice]);
   const onChange = useCallback((messageId: string) => {
-    setTargetId(messageId);
+    // A choice of the log as it is now.
+    setChoice({ messageId, epoch: chatRef.current.epoch });
+    setTargetLost(false);
     inputRef.current?.focus();
   }, []);
   const dropTarget = useCallback(() => {
-    setTargetId(null);
+    setChoice(null);
+    setTargetLost(false);
     // The strip (and the button that was pressed) goes: the place to be is the textbox.
     inputRef.current?.focus();
   }, []);
-  const send = useCallback(async (text: string, about: string | null = null) => {
+  const send = useCallback(async (text: string, chosen: TargetChoice | null = null) => {
+    const about = chosen?.messageId ?? null;
+    /** The log this send is made in. An answer that comes back into another one is not used. */
+    const epoch = chatRef.current.epoch;
     // The same words about the same interface again after a failure are the same message: its
     // id AND the delivery it was first sent with, whatever the switch says now (target.ts, sendAttempt).
     const attempt = sendAttempt(lastAttempt.current, text, about, deliveryOf(streaming), newClientMessageId);
@@ -267,7 +272,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     let outcome: SendOutcome = { ok: true };
     try {
       const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery, targetId: about }));
+      // The connection refuses such an answer itself (LOG_REPLACED); the same rule on the log this view holds.
+      if (chatRef.current.epoch !== epoch) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this message was on its way");
       put(applySent(chatRef.current, sent));
+      setTargetLost(false);
     } catch (error) {
       outcome = error instanceof ServerError ? { ok: false, status: error.status, code: error.code } : { ok: false };
       // Not sent: the echo goes, the words come back to the composer.
@@ -278,13 +286,14 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     } finally {
       if (lastAttempt.current === attempt) lastAttempt.current = attemptAfterSend(attempt, outcome);
       // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
-      setTargetId((held) => targetAfterSend(held, about, outcome));
+      // It never puts one back, and never touches a choice made since (choiceAfterSend).
+      setChoice((held) => choiceAfterSend(held, chosen, outcome));
       setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));
       setSending(false);
     }
   }, [connection, viewerId, streaming, put, stick]);
   const submit = () => {
-    if (status.canSend) void send(draft.trim(), target?.id ?? null);
+    if (status.canSend) void send(draft.trim(), target ? choice : null);
   };
   const stop = useCallback((message: ChatAgentMessage) => {
     connection.request("POST", `/api/generate/${encodeURIComponent(message.turnId)}/cancel`, {}).catch(() => toast.warning("Could not stop the answer", { description: "It may have finished already, or the server can't be reached." }));
@@ -300,6 +309,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const onLink = useCallback((url: string) => setPendingLink({ url, from: "message" }), []);
   const byId = useMemo(() => new Map(chat.messages.map((m) => [m.id, m])), [chat.messages]);
   const about = useMemo(() => aboutIndex(chat.messages), [chat.messages]);
+  const echoAbout = useMemo(() => new Map(pending.flatMap((p) => (p.agent.cause.kind === "generate" && p.agent.cause.targetMessageId !== undefined ? [[p.clientMessageId, p.agent.cause.targetMessageId] as const] : []))), [pending]);
   const replies = useMemo(() => {
     const map = new Map<string, ChatAgentMessage[]>();
     for (const m of chat.messages) {
@@ -312,20 +322,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   }, [chat.messages]);
   const liveIds = useMemo(() => new Set(chat.messages.filter((m) => m.kind === "agent" && m.surface !== null).slice(-LIVE_BLOCKS).map((m) => m.id)), [chat.messages]);
   const NO_REPLIES = useMemo<ChatAgentMessage[]>(() => [], []);
-  /** A row's React key. A person's message and the answer to it are keyed by the sender's
-   *  own id of the message, which the local echo has too: the echo's rows BECOME the log's
-   *  rows (the thinking indicator and the reveal go on, nothing is mounted again). The
-   *  log's epoch is in every key: an id that comes again from ANOTHER log (chatStore) is
-   *  another row, so the old one's surface, guest instance and coordinator are disposed. */
-  const keyOf = (message: ChatMessage): string => {
-    if (message.kind === "user") return `${chat.epoch}:u:${message.actorId}:${message.clientMessageId}`;
-    const asked = message.cause.kind === "generate" ? byId.get(message.cause.userMessageId) : undefined;
-    return asked?.kind === "user" ? `${chat.epoch}:a:${asked.actorId}:${asked.clientMessageId}` : `${chat.epoch}:${message.id}`;
-  };
 
   const scripted = health?.provider === "scripted";
   const empty = chat.loaded && count === 0;
-  const first = chat.messages[0] ?? echoes[0]?.user;
+  const first = rows[0]?.message;
   let banner: ReactNode = null;
   if (!connection.token) {
     banner = (
@@ -401,32 +401,28 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                 <MessageListDateDivider><time dateTime={new Date(first!.at).toISOString().slice(0, 10)}>{new Intl.DateTimeFormat(undefined, { dateStyle: "long" }).format(first!.at)}</time></MessageListDateDivider>
               </>
             ) : null}
-            {chat.messages.map((message) => (
-              <MessageRow
-                key={keyOf(message)}
-                message={message}
-                replies={replies.get(message.id) ?? NO_REPLIES}
-                origin={message.kind === "agent" && message.cause.kind === "action" ? ((byId.get(message.cause.messageId) as ChatAgentMessage | undefined) ?? null) : null}
-                input={registry.input(message.id)}
-                engine={engine}
-                connection={connection}
-                viewerId={viewerId}
-                host={host}
-                autoLive={liveIds.has(message.id)}
-                onJump={onJump}
-                onLink={onLink}
-                aboutId={message.kind === "user" ? about.get(message.id) : undefined}
-                aboutAt={message.kind === "user" && about.has(message.id) ? byId.get(about.get(message.id)!)?.at : undefined}
-                onChange={connection.token ? onChange : undefined}
-              />
-            ))}
-            {echoes.flatMap((echo) => {
-              const shared = { replies: NO_REPLIES, origin: null, input: NONE_INPUT, engine, connection, viewerId, host, autoLive: false, onJump };
-              const echoAbout = echo.agent.cause.kind === "generate" ? echo.agent.cause.targetMessageId : undefined;
-              return [
-                <MessageRow key={`${chat.epoch}:u:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.user} {...shared} aboutId={echoAbout} aboutAt={echoAbout === undefined ? undefined : byId.get(echoAbout)?.at} />,
-                <MessageRow key={`${chat.epoch}:a:${echo.user.actorId}:${echo.clientMessageId}`} message={echo.agent} {...shared} />,
-              ];
+            {rows.map(({ key, message }) => {
+              // What a person's message was about: the message says it; an echo's answer row carries it until then.
+              const aboutId = message.kind === "user" ? (message.targetMessageId ?? about.get(message.id) ?? echoAbout.get(message.clientMessageId)) : undefined;
+              return (
+                <MessageRow
+                  key={key}
+                  message={message}
+                  replies={replies.get(message.id) ?? NO_REPLIES}
+                  origin={message.kind === "agent" && message.cause.kind === "action" ? ((byId.get(message.cause.messageId) as ChatAgentMessage | undefined) ?? null) : null}
+                  input={registry.input(message.id)}
+                  engine={engine}
+                  connection={connection}
+                  viewerId={viewerId}
+                  host={host}
+                  autoLive={liveIds.has(message.id)}
+                  onJump={onJump}
+                  onLink={onLink}
+                  aboutId={aboutId}
+                  aboutAt={aboutId === undefined ? undefined : byId.get(aboutId)?.at}
+                  onChange={connection.token ? onChange : undefined}
+                />
+              );
             })}
             <div className="chat-end" aria-hidden />
           </div>
@@ -468,6 +464,13 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
               <Button type="button" variant="ghost" size="icon-md" className="chat-target-dismiss" aria-label="Stop changing that interface" title="Stop changing that interface" data-testid="composer-target-dismiss" onClick={dropTarget}><CloseIcon width={14} height={14} /></Button>
             </div>
           ) : null}
+          {targetLost && !target ? (
+            <div className="chat-target" role="status" data-testid="composer-target-lost">
+              <AlertIcon width={13} height={13} />
+              <span className="chat-target-text chat-target-wrap">The server came back with another message log, so the interface you chose is not there any more. Your words are still in the box: choose an interface again, or send them as a new message.</span>
+              <Button type="button" variant="ghost" size="icon-md" className="chat-target-dismiss" aria-label="Dismiss this notice" title="Dismiss" data-testid="composer-target-lost-dismiss" onClick={() => setTargetLost(false)}><CloseIcon width={14} height={14} /></Button>
+            </div>
+          ) : null}
           <ComposerRoot onSubmit={(event) => {
             event.preventDefault();
             submit();
@@ -486,7 +489,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
                 onKeyDown={(event) => {
                   if (escapeClearsTarget({ key: event.key, isComposing: event.nativeEvent.isComposing }, draft, target !== null)) {
                     event.preventDefault();
-                    setTargetId(null);
+                    setChoice(null);
                     return;
                   }
                   if (composerKey({ key: event.key, shiftKey: event.shiftKey, altKey: event.altKey, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }) !== "send") return;

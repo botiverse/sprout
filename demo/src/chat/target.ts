@@ -25,6 +25,42 @@ export function resolveTarget(messages: readonly ChatMessage[], targetId: string
   return canChange(found) ? found : null;
 }
 
+/**
+ * What the composer holds for "Change this interface": a message id AND the log it is an
+ * id of (chatStore's `epoch`). Message ids are unique only inside one server log: after a
+ * server came back with another log, `a_2` there is another message with another
+ * interface, and a choice made before is not a choice of it.
+ */
+export interface TargetChoice {
+  messageId: string;
+  epoch: number;
+}
+/** The message a choice stands for in the log as it is now; null for a choice of another log. */
+export function resolveChoice(chat: { messages: readonly ChatMessage[]; epoch: number }, choice: TargetChoice | null): ChatAgentMessage | null {
+  return choice !== null && choice.epoch === chat.epoch ? resolveTarget(chat.messages, choice.messageId) : null;
+}
+const sameChoice = (a: TargetChoice | null, b: TargetChoice | null): boolean => (a === null || b === null ? a === b : a.messageId === b.messageId && a.epoch === b.epoch);
+/**
+ * targetAfterSend for choices. It only ever keeps `held` or lets go of it: the end of a
+ * send never puts a target back (the log may have been replaced while it was out, and the
+ * choice dropped), and a choice that is not the one the send went out with (another
+ * message, or the same id in another log) is not touched.
+ */
+export function choiceAfterSend(held: TargetChoice | null, sent: TargetChoice | null, outcome: SendOutcome): TargetChoice | null {
+  if (!sameChoice(held, sent)) return held;
+  if (outcome.ok) return null;
+  return targetGone(sent?.messageId ?? null, outcome) ? null : held;
+}
+/**
+ * The composer's hold when the log's epoch has changed: the choice and the retry identity
+ * (an id the OLD server may hold) are dropped at once; `lost` says whether there was a
+ * choice to tell the person about. The words in the box are not this function's and stay.
+ */
+export function holdAfterLogChange(choice: TargetChoice | null, attempt: SendAttempt | null, epoch: number): { choice: TargetChoice | null; attempt: SendAttempt | null; lost: boolean } {
+  const stale = choice !== null && choice.epoch !== epoch;
+  return { choice: stale ? null : choice, attempt: null, lost: stale || (attempt !== null && attempt.targetId !== null) };
+}
+
 export interface SendInput {
   viewerId: string;
   scopeId: string;
@@ -73,7 +109,8 @@ export function sendAttempt(held: SendAttempt | null, text: string, targetId: st
  *  as a new message. Anything else (no answer, a limit): kept, the next send of it is a retry. */
 export function attemptAfterSend(attempt: SendAttempt, outcome: SendOutcome): SendAttempt | null {
   if (outcome.ok) return null;
-  return targetGone(attempt.targetId, outcome) || (outcome.status === 409 && outcome.code === "ID_REUSED") ? null : attempt;
+  // LOG_REPLACED: the id was given to a server whose log is gone; the words are a new message for the new one.
+  return targetGone(attempt.targetId, outcome) || (outcome.status === 409 && (outcome.code === "ID_REUSED" || outcome.code === "LOG_REPLACED")) ? null : attempt;
 }
 
 export type SendOutcome = { ok: true } | { ok: false; status?: number | undefined; code?: string | undefined };

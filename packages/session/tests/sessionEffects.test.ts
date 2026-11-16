@@ -67,6 +67,21 @@ describe("effects while the source streams (preview)", () => {
     surface.dispose();
   });
 
+  it("with references on, a frame the session skipped is answered by one full snapshot, not by an exception", () => {
+    // The frame of the click is replaced by the frame after the write was taken back:
+    // the next frame the guest sends is based on a frame this host never committed.
+    const surface = surfaceOf(prepared, { compiler: { cells: true } });
+    surface.appendSource({ revision: 1, offset: 0, text: TODO });
+    for (let i = 0; i < 3; i++) {
+      const write = click(surface, "a");
+      expect(codes(write)).toEqual(["EFFECT_SUPPRESSED"]);
+      expect(write.changed).toBe(true);
+      expect(label(surface)).toBe("list:");
+    }
+    expect(surface.finishSource({ revision: 1 }).status).toBe("ready");
+    surface.dispose();
+  });
+
   it("local state and timers do run in the preview", () => {
     const surface = surfaceOf(prepared);
     surface.appendSource({ revision: 1, offset: 0, text: `export default function A() {\n  const [n, setN] = useState(0);\n  return <Button onClick={() => setN(n + 1)}>n {n}</Button>;\n}\n` });

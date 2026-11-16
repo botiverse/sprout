@@ -139,6 +139,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var stable = new Map();    // negative handler id -> { f, e: refEpoch }
   var stableSeq = 0;
   var stableSwept = 0;       // refEpoch of the last tree that came out
+  var refOutEpoch = 0, refOutFrame = 0; // the reference frame that came out last: its refEpoch and frameRevision
   var owner = 0;             // > 0 while a part that gets an id is being walked
   var instLog = [];          // component instances rendered in this pass, in order
   var madeParts = [];        // elements that got ids in this pass (taken back if it fails)
@@ -725,7 +726,12 @@ export const SANDBOX_RUNTIME: string = String.raw`
       stable.forEach(function (h, id) { if (h.e !== epoch) stable.delete(id); });
     }
     var frame = { protocol: PROTOCOL, runtimeEpoch: runtimeEpoch, frameRevision: ++frameSeq };
-    if (delta) frame.references = { epoch: epoch };
+    if (delta) {
+      // The frame is based on the reference frame that came out before it in this epoch;
+      // the first frame of an epoch is a full rebuild (base 0, no reference in it).
+      frame.references = { epoch: epoch, baseFrameRevision: refOutEpoch === epoch ? refOutFrame : 0 };
+      refOutEpoch = epoch; refOutFrame = frameSeq;
+    }
     if (notes.length) frame.diagnostics = notes;
     frame.root = out;
     return frame;

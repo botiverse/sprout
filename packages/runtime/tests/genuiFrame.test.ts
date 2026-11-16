@@ -118,16 +118,19 @@ export default function A() { return <Stack><Item key="a" label="x" /><Button di
     const code = (tail: string) => `exports.default = function A() { return h(Stack, null, __c("1-2", [], () => h(Stack, null, h(Text, null, "kept"))), h(Text, null, ${JSON.stringify(tail)})); };`;
     b.loadParts(true, [], [{ code: code("a"), names: [] }], true);
     const first = frame(b.render());
-    expect(first.references).toEqual({ epoch: expect.any(Number) });
+    // The first frame of a reference epoch is a full rebuild: base 0.
+    expect(first.references).toEqual({ epoch: expect.any(Number), baseFrameRevision: 0 });
     const part = el(el(first.root[0]).c![0]);
     expect(part).toMatchObject({ t: "Stack", d: 1 });
     b.loadParts(false, [], [{ code: code("ab"), names: [] }], true);
     const second = frame(b.render());
-    expect(second.references).toEqual(first.references);
+    // The next one is based on it.
+    expect(second.references).toEqual({ epoch: first.references!.epoch, baseFrameRevision: first.frameRevision });
     expect(el(second.root[0]).c).toEqual([{ r: 1 }, { i: "/n:0/r/n:1", g: "c", t: "Text", p: {}, c: ["ab"] }]);
     // A full render starts a new epoch and sends every node again.
     const full = frame(b.render(true));
     expect(full.references!.epoch).toBeGreaterThan(first.references!.epoch);
+    expect(full.references!.baseFrameRevision).toBe(0);
     expect(el(el(full.root[0]).c![0]).t).toBe("Stack");
     b.setReferences(false);
     expect(frame(b.render()).references).toBeUndefined();

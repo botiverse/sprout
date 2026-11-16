@@ -7,7 +7,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MissingPartError, TreeRefs, validateFrame } from "../dist/index.js";
+import { TreeRefs, validateFrame } from "../dist/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "../../protocol/vectors");
@@ -17,6 +17,7 @@ const catalog = JSON.parse(readFileSync(join(out, "catalog.basic.json"), "utf8")
 const frame = (root, more = {}) => ({ protocol: "genui.tree/1", runtimeEpoch: 1, frameRevision: 1, ...more, root });
 const n = (i, t, rest = {}, g = /^[a-z]/.test(t) ? "h" : "c") => ({ i, g, t, ...rest });
 const click = { click: { h: 0, e: 1 } };
+const ref = (epoch, baseFrameRevision) => ({ epoch, baseFrameRevision });
 
 const files = {
   "valid.json": {
@@ -73,35 +74,52 @@ const files = {
     ],
   },
   "references.json": {
-    description: "Reference mode (the envelope has references.epoch). One reference table lives across the steps of a case.",
+    description: "Reference mode (the envelope has references: { epoch, baseFrameRevision }). One reference table lives across the steps of a case. A frame that is rejected changes nothing in the table. These expected values are written by this validator; vectors/semantic.json holds the hand-derived ones.",
     cases: [
-      { name: "a part is sent once and referred to after", description: "Step 2 resolves { r: 1 } to the tree of step 1's node with d: 1; its handler keeps the id and epoch it was sent with. Step 3 is a full-tree frame: the table is left alone. Step 4 still resolves.",
+      { name: "a part is sent once and referred to after", description: "Step 2 is based on step 1 and resolves { r: 1 } to the tree of step 1's node with d: 1; its handler keeps the id it was sent with. Step 3 is a full-tree frame: the table is left alone. Step 4 is based on the reference frame committed last (2) and still resolves.",
         references: true,
         steps: [
-          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Stack", { d: 1, c: [n("/0/0/0", "Button", { e: { click: { h: -1, e: 1 } }, c: ["kept"] })] }), n("/0/1", "Text", { c: ["a"] })] })], { references: { epoch: 4 } }) },
-          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }, n("/0/1", "Text", { c: ["ab"] })] })], { references: { epoch: 4 }, runtimeEpoch: 2, frameRevision: 2 }) },
-          { schemaValid: true, frame: frame([n("/0", "Text", { c: ["full"] })], { runtimeEpoch: 3, frameRevision: 3 }) },
-          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }] })], { references: { epoch: 4 }, runtimeEpoch: 3, frameRevision: 4 }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Stack", { d: 1, c: [n("/0/0/0", "Button", { e: { click: { h: -1, e: 1 } }, c: ["kept"] })] }), n("/0/1", "Text", { c: ["a"] })] })], { references: ref(4, 0) }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }, n("/0/1", "Text", { c: ["ab"] })] })], { references: ref(4, 1), frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { c: ["full"] })], { frameRevision: 3 }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [{ r: 1 }] })], { references: ref(4, 2), frameRevision: 4 }) },
         ] },
-      { name: "a new epoch empties the table", references: true,
+      { name: "a new epoch is a full rebuild", description: "Step 2 opens epoch 2 but refers to a part: needsFullSnapshot, and the table is still epoch 1's. Step 3 opens epoch 2 properly (base 0, no reference) and replaces the table. Step 4 resolves the new part 1.", references: true,
         steps: [
-          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["a"] })], { references: { epoch: 1 } }) },
-          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 2 }, frameRevision: 2 }) },
-          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["again"] })], { references: { epoch: 2 }, frameRevision: 3 }) },
-          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 2 }, frameRevision: 4 }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["a"] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(2, 0), frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["again"] })], { references: ref(2, 0), frameRevision: 3 }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(2, 3), frameRevision: 4 }) },
+        ] },
+      { name: "a frame that is not based on the frame committed last", description: "Step 2 claims base 5; the host committed 1: FRAME_BASE_MISMATCH, needsFullSnapshot. Step 3, based on 1, is fine: step 2 changed nothing.", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["a"] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(1, 5), frameRevision: 6 }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(1, 1), frameRevision: 7 }) },
         ] },
       { name: "a part is only valid at the depth it was sent at", references: true,
         steps: [
-          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Text", { d: 1, c: ["a"] })] })], { references: { epoch: 1 } }) },
-          { schemaValid: true, frame: frame([{ r: 1 }], { references: { epoch: 1 }, frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Stack", { c: [n("/0/0", "Text", { d: 1, c: ["a"] })] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(1, 1), frameRevision: 2 }) },
         ] },
       { name: "a part that was refused stays refused", description: "The part's notice and its counts come back with the reference; its diagnostics are not repeated.", references: true,
         steps: [
-          { schemaValid: true, frame: frame([n("/0", "Nope", { d: 1 }), n("/1", "Button", { d: 2, p: { className: "x" }, c: ["b"] })], { references: { epoch: 1 } }) },
-          { schemaValid: true, frame: frame([{ r: 1 }, { r: 2 }], { references: { epoch: 1 }, frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([n("/0", "Nope", { d: 1 }), n("/1", "Button", { d: 2, p: { className: "x" }, c: ["b"] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([{ r: 1 }, { r: 2 }], { references: ref(1, 1), frameRevision: 2 }) },
         ] },
       { name: "a part the host never got", references: true,
-        steps: [{ schemaValid: true, frame: frame([{ r: 9 }], { references: { epoch: 1 } }) }] },
+        steps: [{ schemaValid: true, frame: frame([{ r: 9 }], { references: ref(1, 0) }) }] },
+      { name: "a part id is defined once per epoch", description: "Step 2 defines part 1 again: the frame is rejected. Step 3 still resolves the first part 1.", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["first"] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["second"] })], { references: ref(1, 1), frameRevision: 2 }) },
+          { schemaValid: true, frame: frame([{ r: 1 }], { references: ref(1, 1), frameRevision: 3 }) },
+        ] },
+      { name: "a part that comes twice in one frame", description: "Its node ids would occur twice: the frame is rejected.", references: true,
+        steps: [
+          { schemaValid: true, frame: frame([n("/0", "Text", { d: 1, c: ["a"] })], { references: ref(1, 0) }) },
+          { schemaValid: true, frame: frame([{ r: 1 }, { r: 1 }], { references: ref(1, 1), frameRevision: 2 }) },
+        ] },
     ],
   },
   "open.json": {
@@ -142,18 +160,14 @@ for (const [name, file] of Object.entries(files)) {
     const refs = c.references ? new TreeRefs() : undefined;
     const used = c.open ? catalog : { components: catalog.components };
     for (const step of c.steps) {
-      try {
-        const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
-        const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
-        step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
-        if (r.rejected) step.expect.rejected = true;
-        // A drawn tree of thousands of nodes is not written out: the counts say enough.
-        if (step.noTree) delete step.expect.tree;
-        delete step.noTree;
-      } catch (e) {
-        if (!(e instanceof MissingPartError)) throw e;
-        step.expect = { error: "MISSING_REFERENCE" };
-      }
+      const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
+      const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
+      step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
+      if (r.rejected) step.expect.rejected = true;
+      if (r.needsFullSnapshot) step.expect.needsFullSnapshot = true;
+      // A drawn tree of thousands of nodes is not written out: the counts say enough.
+      if (step.noTree) delete step.expect.tree;
+      delete step.noTree;
     }
   }
   const body = { format: "genui.vectors/1", protocol: "genui.tree/1", description: file.description, catalog: "catalog.basic.json", cases: file.cases };

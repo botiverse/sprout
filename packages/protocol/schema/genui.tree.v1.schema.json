@@ -21,11 +21,11 @@
     "runtimeEpoch": { "type": "integer", "minimum": 0, "description": "Guest: program loads into this guest so far. Handler ids are issued under it." },
     "frameRevision": { "type": "integer", "minimum": 1, "description": "Guest: frames this guest produced so far, from 1." },
     "references": {
-      "description": "Present exactly when the frame is in reference mode (a negotiated optimisation; without it the frame is a full tree and must hold no reference and no d). Parts are valid for one epoch: a frame with another epoch empties the host's table.",
+      "description": "Present exactly when the frame is in reference mode (a negotiated optimisation; without it the frame is a full tree and must hold no reference and no d). Parts are valid for one epoch, and a part id is defined once per epoch. baseFrameRevision is the frameRevision of the reference frame this one is based on: the host must have committed exactly that frame last, else it answers FRAME_BASE_MISMATCH and asks for a full snapshot. The first frame of an epoch has baseFrameRevision 0, holds no reference, and replaces the host's table when it validates. A frame that fails changes nothing in the table.",
       "type": "object",
-      "required": ["epoch"],
+      "required": ["epoch", "baseFrameRevision"],
       "additionalProperties": false,
-      "properties": { "epoch": { "type": "integer", "minimum": 0 } }
+      "properties": { "epoch": { "type": "integer", "minimum": 0 }, "baseFrameRevision": { "type": "integer", "minimum": 0 } }
     },
     "diagnostics": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/diagnostic" } },
     "root": { "$ref": "#/$defs/items", "description": "The top-level items in order." }

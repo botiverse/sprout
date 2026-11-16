@@ -784,7 +784,18 @@
             ]
           },
           "expect": {
-            "error": "MISSING_REFERENCE"
+            "tree": [],
+            "codes": [
+              "MISSING_REFERENCE"
+            ],
+            "stats": {
+              "nodes": 0,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            },
+            "rejected": true,
+            "needsFullSnapshot": true
           }
         }
       ]

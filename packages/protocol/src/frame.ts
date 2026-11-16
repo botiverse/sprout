@@ -77,8 +77,11 @@ export interface GuestFrame {
   runtimeEpoch: number;
   /** Frames this guest produced so far, from 1. */
   frameRevision: number;
-  /** Present exactly when the frame is in reference mode: the epoch of the reference table. */
-  references?: { epoch: number };
+  /** Present exactly when the frame is in reference mode: the epoch of the reference
+   *  table, and the `frameRevision` of the reference frame this one is based on (the one
+   *  that came out before it in the same epoch; 0 for the first frame of an epoch, which
+   *  is a full rebuild and holds no reference). */
+  references?: { epoch: number; baseFrameRevision: number };
   /** What the guest noticed while rendering (duplicate keys, function props that are not events). */
   diagnostics?: Diagnostic[];
   /** The top-level items, in order (a root component may return several, or text). */

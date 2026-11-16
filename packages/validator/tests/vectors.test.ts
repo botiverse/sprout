@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Catalog, VNode } from "@genui/protocol";
-import { MissingPartError, TreeRefs, validateFrame } from "../src/index";
+import { TreeRefs, validateFrame } from "../src/index";
 import catalog from "../../protocol/vectors/catalog.basic.json";
 import invalid from "../../protocol/vectors/invalid.json";
 import limits from "../../protocol/vectors/limits.json";
@@ -12,7 +12,7 @@ import valid from "../../protocol/vectors/valid.json";
 // implementation must.
 interface Step {
   frame: unknown;
-  expect: { error?: string; rejected?: boolean; tree?: unknown; codes?: string[]; stats?: Record<string, number> };
+  expect: { rejected?: boolean; needsFullSnapshot?: boolean; tree?: unknown; codes?: string[]; stats?: Record<string, number> };
 }
 interface Case {
   name: string;
@@ -30,24 +30,14 @@ describe.each(Object.entries(FILES))("vectors/%s.json", (_file, { cases }) => {
     const used: Catalog = c.open ? full : { components: full.components };
     for (const [index, step] of c.steps.entries()) {
       const at = `step ${index + 1}`;
-      let result: { tree: VNode[]; codes: string[]; stats: Record<string, number>; rejected: boolean } | null = null;
-      try {
-        const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
-        const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
-        result = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats, rejected: r.rejected };
-      } catch (e) {
-        if (!(e instanceof MissingPartError)) throw e;
-        expect(e.code, at).toBe("MISSING_REFERENCE");
-      }
-      if (step.expect.error) {
-        expect(result, at).toBeNull();
-        continue;
-      }
-      expect(result, at).not.toBeNull();
-      if (step.expect.tree !== undefined) expect(result!.tree, at).toEqual(step.expect.tree);
-      expect(result!.codes, at).toEqual([...step.expect.codes!].sort());
-      expect(result!.stats, at).toEqual(step.expect.stats);
-      expect(result!.rejected, at).toBe(step.expect.rejected === true);
+      const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
+      const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
+      const result = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats, rejected: r.rejected };
+      expect(r.needsFullSnapshot === true, at).toBe(step.expect.needsFullSnapshot === true);
+      if (step.expect.tree !== undefined) expect(result.tree, at).toEqual(step.expect.tree);
+      expect(result.codes, at).toEqual([...step.expect.codes!].sort());
+      expect(result.stats, at).toEqual(step.expect.stats);
+      expect(result.rejected, at).toBe(step.expect.rejected === true);
     }
   });
 });

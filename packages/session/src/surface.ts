@@ -18,7 +18,7 @@ import type { JsonValue, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
 import type { SandboxBlock } from "@genui/runtime";
-import { MissingPartError, TreeRefs, boundHandlerArguments, isSafeUrl, shareTree, validateFrame } from "@genui/validator";
+import { TreeRefs, boundHandlerArguments, isSafeUrl, shareTree, validateFrame } from "@genui/validator";
 import type { ValidatedFrame } from "@genui/validator";
 import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
@@ -250,20 +250,21 @@ export class SurfaceImpl implements Surface {
 
   // ---- guest frame -> validated frame ------------------------------------------------
 
-  /** A frame from the guest, validated. With references: the parts it refers to are put
-   *  back; if one is missing (or the surface cannot use them) the whole tree is asked for. */
+  /**
+   * A frame from the guest, validated. With references: when the validator says it
+   * needs a full snapshot (a part is missing, the frame is not based on the one
+   * committed last) the guest is asked for one, once; if that does not validate either,
+   * or the surface cannot use references, they are turned off and a whole tree is read.
+   * At most two extra renders, and no exception for anything the frame holds.
+   */
   private read(raw: unknown): ValidatedFrame {
     const options = { idPrefix: this.idPrefix };
     const catalog = this.options.catalog;
     const refs = this.refs;
     if (!refs) return validateFrame(raw, catalog, options);
-    try {
-      const valid = validateFrame(raw, catalog, { ...options, refs });
-      if (!refs.unsafe) return valid;
-    } catch (e) {
-      if (!(e instanceof MissingPartError)) throw e;
-      return validateFrame(JSON.parse(this.guest().render(true)), catalog, { ...options, refs });
-    }
+    let valid = validateFrame(raw, catalog, { ...options, refs });
+    if (valid.needsFullSnapshot) valid = validateFrame(JSON.parse(this.guest().render(true)), catalog, { ...options, refs });
+    if (!valid.needsFullSnapshot && !refs.unsafe) return valid;
     this.wholeTreesOnly = true;
     this.refs = null;
     this.guest().setReferences(false);

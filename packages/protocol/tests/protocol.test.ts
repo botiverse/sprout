@@ -27,7 +27,7 @@ const isVectorFile = ajv.compile(vectorsSchema);
 interface Step {
   frame: unknown;
   schemaValid: boolean;
-  expect: { error?: string; tree?: unknown };
+  expect: { tree?: unknown };
 }
 const FILES = { valid, invalid, references, open, limits } as unknown as Record<string, { cases: { name: string; steps: Step[] }[] }>;
 
@@ -76,7 +76,8 @@ describe("the frame schema", () => {
   it("a reference or a part definition needs the envelope's references field", () => {
     expect(isFrame({ ...guest, root: [{ r: 1 }] })).toBe(false);
     expect(isFrame({ ...guest, root: [{ i: "/0", g: "c", t: "Text", c: [{ i: "/0/0", g: "c", t: "Text", d: 1 }] }] })).toBe(false);
-    expect(isFrame({ ...guest, references: { epoch: 2 }, root: [{ r: 1 }, { i: "/0", g: "c", t: "Text", d: 2 }] })).toBe(true);
+    expect(isFrame({ ...guest, references: { epoch: 2, baseFrameRevision: 17 }, root: [{ r: 1 }, { i: "/0", g: "c", t: "Text", d: 2 }] })).toBe(true);
+    expect(isFrame({ ...guest, references: { epoch: 2 }, root: [] })).toBe(false);
   });
   it("refuses long keys, other kinds, handlers in props' place and extra fields", () => {
     expect(isFrame({ ...guest, root: [{ id: "/0", kind: "component", type: "Text" }] })).toBe(false);

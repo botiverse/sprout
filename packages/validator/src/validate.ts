@@ -42,7 +42,7 @@ export interface FrameEnvelope extends Partial<HostEnvelope> {
   protocol: typeof PROTOCOL;
   runtimeEpoch: number;
   frameRevision: number;
-  references?: { epoch: number };
+  references?: { epoch: number; baseFrameRevision: number };
 }
 
 export interface ValidatedFrame {
@@ -55,11 +55,15 @@ export interface ValidatedFrame {
    *  be relied on, or it is over a quota): `tree` is empty and is NOT what to show. The
    *  caller keeps the frame it had. */
   rejected: boolean;
+  /** Reference mode, with `rejected`: the frame refers to a part this host does not have
+   *  (MISSING_REFERENCE) or is not based on the frame committed last (FRAME_BASE_MISMATCH).
+   *  The reference table is as it was; the caller asks the guest for one full snapshot. */
+  needsFullSnapshot?: boolean;
 }
 
 /** Thrown inside the walk to refuse the whole frame; never leaves validateFrame. */
 class Rejection {
-  constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string) {}
+  constructor(readonly code: DiagnosticCode, readonly message: string, readonly nodeId?: string, readonly needsFullSnapshot = false) {}
 }
 
 /** Unicode code points of a string (limits on strings count these, not UTF-16 units). */
@@ -89,9 +93,10 @@ const titleOf = (children: VNode[]): string | undefined => {
 };
 
 /**
- * `raw`: the parsed JSON of a frame (schema/genui.tree.v1.schema.json). Throws
- * MissingPartError when the frame refers to a part `options.refs` does not have; every
- * other problem is a diagnostic.
+ * `raw`: the parsed JSON of a frame (schema/genui.tree.v1.schema.json). It does not
+ * throw for anything the frame holds: every problem is a diagnostic, and a frame that
+ * cannot be used is `rejected`. With `options.refs` the call is atomic for the table: a
+ * frame that is rejected has defined nothing.
  */
 export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateOptions = {}): ValidatedFrame {
   const idPrefix = options.idPrefix ?? "gu-";
@@ -119,11 +124,12 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   if (frame.protocol !== PROTOCOL) return refused("UNSUPPORTED_PROTOCOL", `This validator reads ${PROTOCOL}, the frame is ${typeof frame.protocol === "string" ? frame.protocol.slice(0, MAX_NAME_CHARS) : "without a protocol"}`);
   if (!isCount(frame.runtimeEpoch) || !isCount(frame.frameRevision, 1)) return refused("INVALID_FRAME", "runtimeEpoch and frameRevision must be integers");
   if (!Array.isArray(frame.root)) return refused("INVALID_FRAME", "root must be an array");
-  let refEpoch: number | null = null;
+  let reference: { epoch: number; baseFrameRevision: number } | null = null;
   if (frame.references !== undefined) {
-    const epoch = record(frame.references).epoch;
-    if (!isCount(epoch)) return refused("INVALID_FRAME", "references.epoch must be an integer");
-    refEpoch = epoch;
+    const { epoch, baseFrameRevision } = record(frame.references);
+    if (!isCount(epoch) || !isCount(baseFrameRevision)) return refused("INVALID_FRAME", "references.epoch and references.baseFrameRevision must be integers");
+    if (baseFrameRevision >= frame.frameRevision) return refused("INVALID_FRAME", "references.baseFrameRevision must be an earlier frame");
+    reference = { epoch, baseFrameRevision };
   }
   const envelope: FrameEnvelope = { protocol: PROTOCOL, runtimeEpoch: frame.runtimeEpoch, frameRevision: frame.frameRevision };
   const surfaceId = options.envelope?.surfaceId ?? frame.surfaceId;
@@ -132,7 +138,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   if (typeof surfaceId === "string" && surfaceId) envelope.surfaceId = surfaceId;
   if (isCount(sourceRevision)) envelope.sourceRevision = sourceRevision;
   if (isCount(stateRevision)) envelope.stateRevision = stateRevision;
-  if (refEpoch !== null) envelope.references = { epoch: refEpoch };
+  if (reference) envelope.references = reference;
 
   // What the guest noticed while rendering: passed on when it is well formed.
   if (Array.isArray(frame.diagnostics)) {
@@ -155,8 +161,16 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   const keyframes: string[] = [];
   let over: VNode | null = null;
 
-  const refs = options.refs;
-  if (refs) refs.begin(refEpoch);
+  // References are read only in a reference frame, and only with a table.
+  const refs = reference ? options.refs : undefined;
+  const needsFull = (code: DiagnosticCode, message: string): ValidatedFrame => {
+    refs?.rollback();
+    report(code, message, undefined, true);
+    return { tree: [], diagnostics, stats, envelope: null, rejected: true, needsFullSnapshot: true };
+  };
+  if (refs && reference && !refs.begin(reference.epoch, reference.baseFrameRevision)) {
+    return needsFull("FRAME_BASE_MISMATCH", `The frame is based on frame ${reference.baseFrameRevision} of reference epoch ${reference.epoch}; this host committed frame ${refs.lastFrame} of epoch ${refs.epoch} last`);
+  }
 
   /** A notice in place of what cannot be drawn: kind "c", type NOTICE_TYPE, the text fallback as its child. */
   const notice = (id: string, code: DiagnosticCode, text: string, detail: Record<string, PropValue>): VElement => ({ i: id, g: "c", t: NOTICE_TYPE, p: { code, ...detail }, e: {}, c: [text] });
@@ -275,7 +289,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       const node = n as { i?: unknown; t?: unknown; p?: unknown; e?: unknown; c?: unknown; r?: unknown; d?: unknown };
       if (typeof node.r === "number") {
         // A part this host already has: the same node object, as it was validated then.
-        const part = refs?.parts.get(node.r);
+        const part = refs?.get(node.r);
         if (!part || part.inSvg !== inSvg || part.depth !== depth) throw new MissingPartError(`part ${node.r}`);
         stats.nodes += part.stats.nodes;
         stats.droppedProps += part.stats.droppedProps;
@@ -305,13 +319,14 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         if (!inSvg) out.push(notice(key, "INVALID_NODE", "Invalid node", {}));
       } else place(node, node.t, key, depth, inSvg, out);
       if (before && refs && !over) {
-        refs.define(node.d as number, {
+        const defined = refs.define(node.d as number, {
           nodes: out.slice(before.out),
           ids: seenOrder.slice(before.ids),
           inSvg,
           depth,
           stats: { nodes: stats.nodes - before.nodes, droppedProps: stats.droppedProps - before.droppedProps, droppedEvents: stats.droppedEvents - before.droppedEvents, unknownComponents: stats.unknownComponents - before.unknownComponents },
         });
+        if (!defined) throw new Rejection("INVALID_FRAME", `Part ${String(node.d)} is defined twice in one reference epoch`);
       }
     }
     return out;
@@ -321,10 +336,13 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
   try {
     nodes = walk(frame.root, 1, false);
   } catch (e) {
+    if (e instanceof MissingPartError) return needsFull("MISSING_REFERENCE", `The frame refers to ${e.message}, which this host does not have at that place`);
     if (!(e instanceof Rejection)) throw e;
+    refs?.rollback();
     report(e.code, e.message, e.nodeId, true);
     return { tree: [], diagnostics, stats, envelope: null, rejected: true };
   }
+  refs?.commit(frame.frameRevision);
   if (refs && (keyframes.length > 0 || openContext.animated.length > 0)) refs.unsafe = true;
   if (keyframes.length) renameInlineAnimations(openContext.animated, keyframes, idPrefix);
   return { tree: over ? [over] : nodes, diagnostics, stats, envelope, rejected: false };

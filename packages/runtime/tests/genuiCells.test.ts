@@ -6,7 +6,7 @@ import { CORPUS } from "../../../test-fixtures/genuiExamples";
 import { HOST_COMPONENT_NAMES, PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG } from "../../../test-fixtures/prototypeCatalog";
 import { compile } from "./helpers/legacyCompile";
 import type { Catalog, VNode } from "@genui/protocol";
-import { MissingPartError, TreeRefs, shareTree, validateFrame } from "@genui/validator";
+import { TreeRefs, shareTree, validateFrame } from "@genui/validator";
 import { FinishedStatementError, createBlock, initEngine } from "../src/index";
 import type { SandboxBlock } from "../src/index";
 import { StreamCompiler, compileStrict } from "@genui/compiler";
@@ -74,13 +74,9 @@ class Streamer {
     const catalog: Catalog = this.open ? PROTOTYPE_OPEN_CATALOG : PROTOTYPE_CATALOG;
     const refs = this.refs;
     if (!refs) return validateFrame(raw, catalog, options).tree;
-    try {
-      const valid = validateFrame(raw, catalog, { ...options, refs });
-      if (!refs.unsafe) return valid.tree;
-    } catch (e) {
-      if (!(e instanceof MissingPartError)) throw e;
-      return validateFrame(JSON.parse(this.block.render(true)), catalog, { ...options, refs }).tree;
-    }
+    let valid = validateFrame(raw, catalog, { ...options, refs });
+    if (valid.needsFullSnapshot) valid = validateFrame(JSON.parse(this.block.render(true)), catalog, { ...options, refs });
+    if (!valid.needsFullSnapshot && !refs.unsafe) return valid.tree;
     this.refs = null;
     this.block.setReferences(false);
     return validateFrame(JSON.parse(this.block.render()), catalog, options).tree;
@@ -286,7 +282,7 @@ describe("cells under state, handlers, effects and timers", () => {
     const mid = COUNTER.indexOf("<Text>tail one") + 5;
     upTo(cached, COUNTER, mid);
     upTo(plain, COUNTER, COUNTER.length);
-    cached.refs!.parts.clear();
+    cached.refs!.clear();
     upTo(cached, COUNTER, COUNTER.length, mid + 1);
     expect(shape(cached.tree)).toBe(shape(plain.tree));
     cached.block.dispose();

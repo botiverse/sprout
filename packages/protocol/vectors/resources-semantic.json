@@ -1789,6 +1789,124 @@
      }
     }
    ]
+  },
+  {
+   "name": "CSS escapes are decoded before the resource check",
+   "description": "A browser decodes CSS escapes before it knows a function's name: u\\72l(, \\75rl(, \\000075 rl(, ur\\l( and U\\52 L( are all url(. Seven inline style properties that would load something, each written so that the text as written has no \"url(\" (or no url( at all: image-set(\"...\") and -webkit-image-set take a bare string as a URL): each is dropped with RESOURCE_BLOCKED, the plain color stays. The <style> element: one RESOURCE_BLOCKED; its two escaped declarations are dropped, the rule keeps its color. A mask attribute on an SVG rect with an escaped url( is RESOURCE_BLOCKED. An escape inside a quoted content string that names nothing to load stays. Hand-derived from CSS Syntax 3, 4.3.7.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://example.net/pixel": "https://example.net/pixel"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "div",
+        "p": {
+         "style": {
+          "color": "red",
+          "background": "u\\72l(https://example.net/pixel)",
+          "backgroundImage": "\\75rl(https://example.net/pixel)",
+          "borderImage": "\\000075 rl(https://example.net/pixel) 30",
+          "listStyleImage": "ur\\l(https://example.net/pixel)",
+          "maskImage": "U\\52 L(\"https://example.net/pixel\")",
+          "cursor": "image-set(\"https://example.net/pixel\" 1x), auto",
+          "content": "-webkit-image-set(\"https://example.net/pixel\" 1x)"
+         }
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "style",
+        "c": [
+         ".a { color: blue; background: u\\72l(https://example.net/pixel); list-style-image: \\69mage-set(\"https://example.net/pixel\" 1x) } .b::after { content: \"\\201C ok\" }"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "svg",
+        "c": [
+         {
+          "i": "/2/0",
+          "g": "h",
+          "t": "rect",
+          "p": {
+           "width": 4,
+           "height": 4,
+           "mask": "u\\72l(https://example.net/pixel)"
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "div",
+        "p": {
+         "style": {
+          "color": "red"
+         }
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "style",
+        "p": {},
+        "e": {},
+        "c": [
+         ".t-scope .t-c-a { color: blue }\n.t-scope .t-c-b::after { content: \"\\201C ok\" }"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "svg",
+        "p": {},
+        "e": {},
+        "c": [
+         {
+          "i": "/2/0",
+          "g": "h",
+          "t": "rect",
+          "p": {
+           "width": 4,
+           "height": 4
+          },
+          "e": {},
+          "c": []
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ]
   }
  ]
 }

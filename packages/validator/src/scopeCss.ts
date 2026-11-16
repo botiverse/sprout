@@ -6,10 +6,11 @@
  *    `animation` / `animation-name` declarations (and, by the caller, in inline styles);
  *  - `@media`, `@supports`, `@container` and `@layer` blocks are kept and scoped inside;
  *  - `@import`, `@font-face`, `@namespace`, `@charset`, `@page` and any other at-rule
- *    are dropped; a declaration with a `url(` that is not a `data:image/` URL or with
- *    `expression(` is dropped.
+ *    are dropped; a declaration that names something to load is dropped (see
+ *    hasUnsafeCssValue: decided on the text with its CSS escapes decoded).
  * It is a brace matcher, not a CSS parser: text it cannot follow is dropped, not kept.
  */
+import { cssResources, cssShape } from "./cssText";
 import { inlineImage } from "./resources";
 
 export interface ScopedCss {
@@ -22,19 +23,23 @@ export const MAX_STYLE_TEXT = 20000;
 const NESTING_AT_RULES = /^@(media|supports|container|layer)\b/i;
 const KEYFRAMES = /^@(?:-webkit-)?keyframes\s+([A-Za-z_][\w-]*)\s*$/i;
 
-/** `url(...)` is only ever an inline image; nothing is fetched for an agent's style. */
+/**
+ * Whether a declaration (or an inline style value, or an at-rule's condition) may not be
+ * emitted. `url(...)` is only ever an inline image; nothing is fetched for an agent's
+ * style. Decided on the text a browser sees after it decoded the escapes (cssText.ts):
+ *  - an escape outside a quoted string, a string or comment that is not closed, brackets
+ *    that do not pair up: refused as they are;
+ *  - `expression(`, `javascript:`, `@import` / `@font-face` / `@namespace`;
+ *  - any of CSS_RESOURCE_FUNCTIONS (`image-set(`, `image(`, `cross-fade(`, `element(`,
+ *    `paint(`, `src(`, `image-rect(`, with or without a vendor prefix);
+ *  - a `url(` whose target is not a bounded static inline PNG / JPEG / WebP (resources.ts).
+ */
 export function hasUnsafeCssValue(value: string): boolean {
-  const flat = value.replace(/\\[0-9a-f]{1,6}\s?|\\./gi, "x").toLowerCase();
-  if (flat.includes("expression(") || flat.includes("javascript:") || flat.includes("@import")) return true;
-  for (const match of flat.matchAll(/url\(\s*(['"]?)([^)]*)/g)) {
-    if (!match[2]!.trimStart().startsWith("data:image/")) return true;
-  }
-  // An inline image is a bounded static PNG / JPEG / WebP, not anything behind the
-  // prefix (resources.ts). Read from the text as written: base64 has upper and lower case.
-  for (const match of value.matchAll(/url\(\s*['"]?\s*([^)'"]*)/gi)) {
-    if (/^data:/i.test(match[1]!.trim()) && inlineImage(match[1]!.trim()) === undefined) return true;
-  }
-  return false;
+  const shape = cssShape(value);
+  if (shape.escapeOutsideString || shape.unterminated || shape.unbalanced) return true;
+  const found = cssResources(value);
+  if (found.script || found.atRule || found.resourceFunction) return true;
+  return found.urls.some((target) => inlineImage(target) === undefined);
 }
 
 /** Rewrites keyframes names inside an `animation` / `animation-name` value. */
@@ -141,6 +146,13 @@ function scopeSelector(selector: string, scope: string, classOf?: (name: string)
   return `.${scope} ${selector}`;
 }
 
+/** A selector may hold escapes (`.md\\:flex`); it may not leave a string or a bracket
+ *  open, which would take the rule's `{` (and what follows) into it. */
+function selectorIsWhole(prelude: string): boolean {
+  const shape = cssShape(prelude);
+  return !shape.unterminated && !shape.unbalanced;
+}
+
 function declarations(body: string, names: readonly string[], prefix: string): string {
   return splitOutside(body, ";")
     .filter((d) => d.includes(":") && !d.includes("{") && !hasUnsafeCssValue(d))
@@ -175,7 +187,7 @@ function scopeRules(rules: Rule[], scope: string, names: readonly string[], pref
         out.push(`${rule.prelude} { ${scopeRules(topLevelRules(rule.body), scope, names, prefix, classOf)} }`);
       }
       // any other at-rule (@import, @font-face, @namespace, @page ...) is dropped
-    } else if (rule.prelude && !/[{};@]/.test(rule.prelude)) {
+    } else if (rule.prelude && !/[{};@]/.test(rule.prelude) && selectorIsWhole(rule.prelude)) {
       const selectors = splitSelectors(rule.prelude).map((s) => scopeSelector(s, scope, classOf));
       if (selectors.length) out.push(`${selectors.join(", ")} { ${declarations(rule.body, names, prefix)} }`);
     }

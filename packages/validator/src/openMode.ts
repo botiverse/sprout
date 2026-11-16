@@ -41,6 +41,7 @@
  */
 import { checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
 import type { ResourcePolicy } from "./resources";
+import { cssResources, decodeCssEscapes } from "./cssText";
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
 import { MAX_DATA_IMAGE_CHARS, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { EventBinding, OpenPolicy, ResourceKind, StyleValue } from "@genui/protocol";
@@ -111,15 +112,17 @@ export const resourceKindOf = (tag: string): ResourceKind => (IMAGE_TAGS.include
 /** A URL attribute that links (the host is asked on activation) rather than loads. */
 const isLink = (tag: string, name: string): boolean => name === "cite" || ((name === "href" || name === "xlinkHref" || name === "xlink:href") && (tag === "a" || tag === "area"));
 
-/** Whether a remote url() value was the reason a CSS value fails (for the diagnostic's code). */
+/** Attributes a browser never reads as CSS: text for a person, where "image (1)" is just words. */
+const PROSE_ATTRIBUTES = new Set(["alt", "title", "placeholder", "label", "value", "defaultValue", "aria-label", "aria-description", "aria-valuetext", "aria-placeholder", "aria-roledescription", "summary", "abbr"]);
+
+/** Whether something the text would LOAD was the reason a CSS value fails (for the
+ *  diagnostic's code): a url() that is not a local #id or an inline image, a function
+ *  that takes a URL (image-set ...), @import / @font-face / @namespace. */
 export function cssLoadsResources(text: string): boolean {
-  const flatText = text.replace(/\\[0-9a-f]{1,6}\s?|\\./gi, "x").toLowerCase();
-  if (/@import|@font-face/.test(flatText)) return true;
-  for (const match of flatText.matchAll(/url\(\s*['"]?\s*([^)'"]*)/g)) {
-    const target = match[1]!.trim();
-    if (!target.startsWith("#") && !target.startsWith("data:image/")) return true;
-  }
-  return false;
+  // On the decoded text: `u\72l(https://...)` is url() to a browser (cssText.ts).
+  const found = cssResources(text);
+  if (found.atRule || found.resourceFunction) return true;
+  return found.urls.some((target) => !target.startsWith("#") && !target.toLowerCase().startsWith("data:image/"));
 }
 
 /**
@@ -308,9 +311,14 @@ export function openProps(tag: string, raw: Record<string, unknown>, ctx: OpenCo
         return ids.length && ids.every((i) => ID.test(i)) ? ids.map((i) => ctx.idPrefix + i).join(" ") : undefined;
       }
       if (smil && (name === "begin" || name === "end")) return rewriteSmilTiming(value, ctx);
+      // A presentation attribute is CSS to the browser (fill, filter, mask, cursor ...):
+      // a CSS escape that hides a resource function (`u\72l(...)`) is that function.
+      if (decodeCssEscapes(value) !== value && cssLoadsResources(value)) return BLOCKED;
       const rewritten = rewriteUrlReferences(value, ctx);
-      // A presentation attribute with a url() that would load something (fill, filter, mask ...).
-      return rewritten === undefined && cssLoadsResources(value) ? BLOCKED : rewritten;
+      // A url() that would load something, or (outside the attributes that are prose for
+      // a person) a function that takes a URL as a bare string: image-set("https://...").
+      if (rewritten === undefined) return cssLoadsResources(value) ? BLOCKED : undefined;
+      return !PROSE_ATTRIBUTES.has(name) && cssLoadsResources(value) ? BLOCKED : rewritten;
     })();
     if (keep === BLOCKED) blocked.push(name);
     else if (keep === undefined) dropped.push(name);

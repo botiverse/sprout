@@ -15,6 +15,8 @@ export {
   IMAGE_ELEMENTS, checkBinding, cssLoadsResources, hasScriptUrl, isOpenElement, isOpenEvent, openProps, openUrl, renameInlineAnimations, resolveResourceUrl, resourceKindOf,
 } from "./openMode";
 export type { OpenContext, OpenPropValue, OpenProps, OpenStyle, ResolveResource } from "./openMode";
+export { CSS_RESOURCE_FUNCTIONS, cssResources, cssShape, decodeCssEscapes } from "./cssText";
+export type { CssResources, CssShape } from "./cssText";
 export { MAX_STYLE_TEXT, hasUnsafeCssValue, renameAnimations, scopeCss } from "./scopeCss";
 export type { ScopedCss } from "./scopeCss";
 export { parseTransform } from "./motion";

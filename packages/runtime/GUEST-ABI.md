@@ -5,8 +5,8 @@ are read off the script itself (it is evaluated against a bare global and enumer
 the sentences are kept in the build script and the build fails when they and the script
 disagree. The same data is in `dist/guest-runtime.manifest.json` under `abi`.
 
-Asset: `dist/guest-runtime.js`, 43026 bytes, sha256 `91fba6ee8587b9eb0d4efd447f751720049640cb0309c7f3da3096047328c75e`,
-`guestRuntimeVersion` `0.0.0+91fba6ee8587`. One plain script (ES2020, no
+Asset: `dist/guest-runtime.js`, 44854 bytes, sha256 `52c911f833cad3b3286aa7a89bebc59525fd174a2c253106572fcd868495a9d7`,
+`guestRuntimeVersion` `0.0.0+52c911f833ca`. One plain script (ES2020, no
 imports, no DOM, no Node): evaluate it once in a fresh context, as a script, before any
 program. Everything is synchronous: the guest never awaits the host and the host never
 runs promise jobs for it.
@@ -48,6 +48,7 @@ may be left uncalled.
 | `__loadParts` | yes | `reset`, `appendedJson`, `tailJson`, `requireDefault`, `stale`, `cellsJson`: reset: 1 to drop what was loaded; appendedJson, tailJson: JSON arrays of { c: code, n: names }; requireDefault: 0 | 1; stale: 0 | 1 (cells are stale); cellsJson: JSON array of { i, p, c } or "" | a program that arrives in statements (streaming): the appended finished statements and the unfinished tail | nothing; throws (a message starting "finished statement: " asks the host to load the program whole) |
 | `__motion` | optional | `reduce`: reduce: 1 = reduce motion (frame callbacks are paused, useReducedMotion() is true), 0 = no reduction | when the host's motion policy is known to differ from the default (no reduction), and whenever it changes | JSON text of a frame when the policy changed and a program is loaded, else "" |
 | `__render` | yes | `full`: full: 1 for a complete tree without references, else 0 | after a load, and whenever the host wants the current tree | JSON text of a genui.tree/1 guest frame { protocol, runtimeEpoch, frameRevision, references?, diagnostics?, root } |
+| `__reports` | optional | none: none | to read the reports that repeat (optional): a timer callback that throws and the timer cap go to __log the FIRST time only; later ones are counted here. For the life of the instance | JSON { e: [{ l: level, m: text, n: times it was made }] in first-made order, s: reports that were not stored and not logged }. At most 32 entries, 300 UTF-16 units of text each, 8192 UTF-8 bytes of text in all |
 | `__schedule` | yes | none: none | to learn what to arm without running anything | JSON { r, n, c } as in __tick |
 | `__sharedDefaults` | yes | none: none | after a render of a finished program, to propose a create-if-absent initial state | JSON object: for each useSharedState key the last render read, the initial value the code gives it |
 | `__sharedLoad` | yes | `json`: json: JSON object, the whole confirmed shared state | before the first load when a confirmed shared state exists, and whenever a newer confirmed state arrives | JSON text of a frame when the tree changed, else "" |

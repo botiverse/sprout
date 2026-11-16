@@ -3,7 +3,7 @@
  * A catalog comes from the trusted host only; nothing here reads a frame.
  */
 import { eventTextLimit } from "./eventArgs";
-import { LIMITS, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
+import { LIMITS, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PROTOCOL, RESERVED_KEYS, WEB_OPEN_EVENTS, portableDefaults, portablePrimitives } from "@genui/protocol";
 import type { Catalog, ComponentSpec, OpenPolicy, Profile } from "@genui/protocol";
 
 export class CatalogError extends Error {}
@@ -36,11 +36,15 @@ export interface CapabilityManifest {
   catalogId: string | null;
   catalogVersion: string | null;
   profile: Profile;
-  /** portable/1 only: the version of the primitive schema and the primitives. */
+  /** portable/1 only: the version of the primitive schema this surface draws (the one
+   *  the host chose for it) and its primitives. */
   primitivesVersion: string | null;
+  /** portable/1 only: every primitives version this implementation can validate. A host
+   *  advertises the ones its renderer draws too; a peer picks one both ends list. */
+  primitivesVersions: readonly string[] | null;
   primitives: Record<string, ComponentSpec>;
   /** portable/1 only: the defaults, units and rules of portable-primitives/1 (the same for every host). */
-  portable: { defaults: typeof PORTABLE_DEFAULTS; units: typeof PORTABLE_UNITS; styleRules: typeof PORTABLE_STYLE_RULES; svgRules: typeof PORTABLE_SVG_RULES } | null;
+  portable: { defaults: NonNullable<ReturnType<typeof portableDefaults>>; units: typeof PORTABLE_UNITS; styleRules: typeof PORTABLE_STYLE_RULES; svgRules: typeof PORTABLE_SVG_RULES } | null;
   /** What this host uses where the contract says "the host's": the default font, font
    *  size and line height (in the text unit), and its catch-up bound for a resumed clock.
    *  null when the host did not say (a manifest must not claim what it does not know). */
@@ -65,16 +69,20 @@ export interface HostDefaults {
 }
 
 /** The manifest is generated from the catalog; it is never written by hand next to it. */
-export function capabilityManifest(catalog: Catalog, profile: Profile, hostDefaults: HostDefaults | null = null): CapabilityManifest {
+export function capabilityManifest(catalog: Catalog, profile: Profile, hostDefaults: HostDefaults | null = null, primitivesVersion: string = PRIMITIVES_VERSION): CapabilityManifest {
   const portable = profile === "portable/1";
+  const primitives = portable ? portablePrimitives(primitivesVersion) : null;
+  const defaults = portable ? portableDefaults(primitivesVersion) : null;
+  if (portable && (primitives === null || defaults === null)) throw new CatalogError(`the primitives version "${primitivesVersion.slice(0, 60)}" is not known here (known: ${PRIMITIVES_VERSIONS.join(", ")})`);
   return {
     protocol: PROTOCOL,
     catalogId: catalog.id ?? null,
     catalogVersion: catalog.version ?? null,
     profile,
-    primitivesVersion: portable ? PRIMITIVES_VERSION : null,
-    primitives: portable ? PORTABLE_PRIMITIVES : {},
-    portable: portable ? { defaults: PORTABLE_DEFAULTS, units: PORTABLE_UNITS, styleRules: PORTABLE_STYLE_RULES, svgRules: PORTABLE_SVG_RULES } : null,
+    primitivesVersion: portable ? primitivesVersion : null,
+    primitivesVersions: portable ? PRIMITIVES_VERSIONS : null,
+    primitives: primitives ?? {},
+    portable: defaults ? { defaults, units: PORTABLE_UNITS, styleRules: PORTABLE_STYLE_RULES, svgRules: PORTABLE_SVG_RULES } : null,
     hostDefaults,
     components: catalog.components,
     eventTextLimits: Object.fromEntries(Object.keys(catalog.components).filter((name) => (catalog.components[name]!.controlledProps ?? []).some((prop) => catalog.components[name]!.props[prop]?.kind === "string")).map((name) => [name, eventTextLimit(catalog, "c", name)])),

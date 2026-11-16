@@ -65,6 +65,14 @@ export const BUDGET_MS = 50;
  *  CPU slowdown, which the agent-code budget would cut off (the block then never draws). */
 const STARTUP_BUDGET_MS = 2000;
 
+/** What `SandboxBlock.reports()` holds (the guest's `__reports`). */
+export interface GuestReports {
+  /** In the order they were first made: level, text (at most 300 UTF-16 units), times made. */
+  e: { l: string; m: string; n: number }[];
+  /** Reports that were not stored and not logged: the table was full (32 entries, 8192 bytes of text). */
+  s: number;
+}
+
 /** A top-level statement of a streaming program: its code and the names it declares. */
 export interface ProgramPart {
   code: string;
@@ -199,6 +207,10 @@ export interface SandboxBlock {
   setReferences(on: boolean): void;
   /** JSON of { hits, misses, refs, cellEpoch, refEpoch }: what the cells did so far. */
   cellStats(): string;
+  /** The guest's reports that repeat (a timer callback that throws, the timer cap): each
+   *  went to onLog the first time only; here is every one with its count, and how many
+   *  did not fit the guest's bounds. JSON of GuestReports. For the life of the instance. */
+  reports(): string;
   /** Put the block's saved shared state in (JSON text of an object); returns the new
    *  frame JSON, or "" when it changed nothing or no program is loaded yet. */
   loadShared(json: string): string;
@@ -471,6 +483,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     render: (full = false) => call("__render", full ? 1 : 0),
     setReferences: (on) => void call("__delta", on ? 1 : 0),
     cellStats: () => call("__cellStats"),
+    reports: () => call("__reports"),
     loadShared: (json) => call("__sharedLoad", json),
     setMotion: (reduce) => call("__motion", reduce ? 1 : 0),
     dispatch: (id, argsJson) => call("__dispatch", id, argsJson),

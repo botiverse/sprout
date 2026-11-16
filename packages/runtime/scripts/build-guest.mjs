@@ -34,7 +34,7 @@ async function guestSource() {
 export const ABI_VERSION = 2;
 /** Bindings the script refuses to start without, and entry points a host may leave uncalled. */
 export const REQUIRED_BINDINGS = ["__enter", "__log", "__now"];
-const OPTIONAL_ENTRIES = ["__cellStats", "__delta", "__motion"];
+const OPTIONAL_ENTRIES = ["__cellStats", "__delta", "__motion", "__reports"];
 
 /** What each entry point is for, takes and returns. The NAMES and PARAMETERS come from the
  *  script; an entry without a line here, or a line without an entry, fails the build. */
@@ -51,6 +51,7 @@ const ENTRY_NOTES = {
   __sharedDefaults: ["after a render of a finished program, to propose a create-if-absent initial state", "none", "JSON object: for each useSharedState key the last render read, the initial value the code gives it"],
   __motion: ["when the host's motion policy is known to differ from the default (no reduction), and whenever it changes", "reduce: 1 = reduce motion (frame callbacks are paused, useReducedMotion() is true), 0 = no reduction", "JSON text of a frame when the policy changed and a program is loaded, else \"\""],
   __delta: ["to switch tree references on or off (optional feature)", "on: 1 | 0", "nothing"],
+  __reports: ["to read the reports that repeat (optional): a timer callback that throws and the timer cap go to __log the FIRST time only; later ones are counted here. For the life of the instance", "none", "JSON { e: [{ l: level, m: text, n: times it was made }] in first-made order, s: reports that were not stored and not logged }. At most 32 entries, 300 UTF-16 units of text each, 8192 UTF-8 bytes of text in all"],
   __cellStats: ["diagnostics of the cells / references caches (optional)", "none", "JSON { hits, misses, refs, cellEpoch, refEpoch }"],
 };
 const BINDING_NOTES = {

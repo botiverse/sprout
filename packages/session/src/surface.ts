@@ -13,7 +13,7 @@
  * Every public method is synchronous and returns a FrameResult. None of them throws for
  * something the source, the guest or a receipt did: that is a diagnostic.
  */
-import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PROTOCOL } from "@genui/protocol";
+import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PRIMITIVES_VERSIONS, PROTOCOL, isPrimitivesVersion } from "@genui/protocol";
 import type { JsonValue, ResourceKind, VElement, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
@@ -26,8 +26,25 @@ import { FrameGate } from "./frameGate";
 import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
 import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
-  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, InertReason, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
-  SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
+  CompilerApi,
+  DispatchInput,
+  Effect,
+  FrameResult,
+  GuestRuntimeFactory,
+  InertReason,
+  ReceiptIdentity,
+  RepeatedDiagnostics,
+  ResultReceipt,
+  SessionDiagnostic,
+  SessionDiagnosticPhase,
+  StateOperation,
+  StateReceipt,
+  Surface,
+  SurfaceFrame,
+  SurfaceOptions,
+  SurfaceSchedule,
+  SurfaceStatus,
+  Visibility,
 } from "./types";
 
 /** The longest catch-up a host may choose for a resumed clock (ruling 7). */
@@ -130,6 +147,10 @@ function findNode(tree: readonly VNode[], id: string): VElement | null {
 }
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS);
+
+/** The diagnostic a log line of the guest runtime itself is (phase "timer"), or null. */
+const guestLogDiagnostic = (level: string, message: string): "RUNTIME_ERROR" | "TIMERS_DROPPED" | null =>
+  level === "error" && message.startsWith("timer callback: ") ? "RUNTIME_ERROR" : level === "warn" && message.startsWith("more than ") ? "TIMERS_DROPPED" : null;
 
 export class SurfaceImpl implements Surface {
   private block: SandboxBlock;
@@ -237,6 +258,10 @@ export class SurfaceImpl implements Surface {
     checkLimit("limits.maxCatchUpMs", this.limits.maxCatchUpMs, 0, MAX_CATCH_UP_MS, false);
     if (options.stateSchemaVersion !== undefined) checkLimit("stateSchemaVersion", options.stateSchemaVersion, 1, max);
     if (options.surfaceGeneration !== undefined) checkLimit("surfaceGeneration", options.surfaceGeneration, 0, max);
+    // A primitives version nobody here knows is not drawn as another one.
+    if (options.primitivesVersion !== undefined && !isPrimitivesVersion(options.primitivesVersion)) {
+      throw new ConfigurationError(`primitivesVersion "${String(options.primitivesVersion).slice(0, 60)}" is not known to this session (known: ${PRIMITIVES_VERSIONS.join(", ")})`);
+    }
     // A capability that is asked for and does not exist is said so, not accepted and ignored.
     for (const name of Object.keys(options.capabilities ?? {})) {
       if (options.capabilities![name] === false || options.capabilities![name] === undefined || (Object.hasOwn(SUPPORTED_CAPABILITIES, name) && SUPPORTED_CAPABILITIES[name] === true)) continue;
@@ -268,9 +293,10 @@ export class SurfaceImpl implements Surface {
       Object.keys(this.options.catalog.components),
       {
         onLog: (level, message) => {
-          // The guest runtime logs a timer callback that threw; it is also a diagnostic.
-          if (level === "error" && message.startsWith("timer callback: ")) this.report("RUNTIME_ERROR", "timer", message);
-          if (level === "warn" && message.startsWith("more than ")) this.report("TIMERS_DROPPED", "timer", message);
+          // The guest runtime logs a timer callback that threw, and the timer cap: each is
+          // also a diagnostic. It logs one the first time only (repeatedDiagnostics()).
+          const kind = guestLogDiagnostic(level, message);
+          if (kind) this.report(kind, "timer", message);
           host.log?.(level, message);
         },
         onReply: (text) => void this.cur?.replies.push(text),
@@ -413,7 +439,7 @@ export class SurfaceImpl implements Surface {
    */
   private read(text: string): ValidatedFrame {
     const host = this.options.host;
-    const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
+    const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const), ...(this.options.primitivesVersion === undefined ? {} : { primitivesVersion: this.options.primitivesVersion }) };
     // The host's resource resolver, when it has one: without it every remote resource is blocked.
     const options = {
       ...base,
@@ -1479,6 +1505,26 @@ export class SurfaceImpl implements Surface {
 
   current(): SurfaceFrame | null {
     return this.frame;
+  }
+
+  repeatedDiagnostics(): RepeatedDiagnostics {
+    const none: RepeatedDiagnostics = { entries: [], suppressed: 0 };
+    if (this.disposed) return none;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(this.block.reports());
+    } catch {
+      // A guest without the table (an injected runtime), or one that is gone.
+      return none;
+    }
+    const table = raw as { e?: unknown; s?: unknown } | null;
+    const entries: RepeatedDiagnostics["entries"] = [];
+    for (const item of Array.isArray(table?.e) ? (table.e as { l?: unknown; m?: unknown; n?: unknown }[]) : []) {
+      if (!item || typeof item.l !== "string" || typeof item.m !== "string" || typeof item.n !== "number") continue;
+      const kind = guestLogDiagnostic(item.l, item.m);
+      if (kind) entries.push({ code: kind, phase: "timer", message: item.m.slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS), count: item.n });
+    }
+    return { entries, suppressed: typeof table?.s === "number" ? table.s : 0 };
   }
 
   status(): SurfaceStatus {

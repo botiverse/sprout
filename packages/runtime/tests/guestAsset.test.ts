@@ -68,7 +68,7 @@ describe("dist/guest-runtime.js", () => {
     const bare = new Proxy(store, { get: (target, key) => (typeof key === "string" && (!(key in target) || target[key] === required[key]) && read.add(key), target[key as string]) });
     new Function("globalThis", text)(bare);
     expect(abi.requiredBindings).toEqual(Object.keys(required).sort());
-    expect(abi.entryPoints.filter((e) => !e.required).map((e) => e.name)).toEqual(["__cellStats", "__delta", "__motion"]);
+    expect(abi.entryPoints.filter((e) => !e.required).map((e) => e.name)).toEqual(["__cellStats", "__delta", "__motion", "__reports"]);
     const own = Object.getOwnPropertyNames(store);
     const entries = own.filter((name) => name.startsWith("__") && typeof store[name] === "function" && !Object.getOwnPropertyDescriptor(store, name)!.writable);
     expect(abi.entryPoints.map((e) => e.name)).toEqual(entries.sort());

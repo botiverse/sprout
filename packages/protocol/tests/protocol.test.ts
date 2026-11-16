@@ -1,6 +1,6 @@
 import Ajv2020 from "ajv/dist/2020";
 import { describe, expect, it } from "vitest";
-import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_ARGUMENTS, EVENT_ARGUMENT_KINDS, EVENT_BINDING_KEYS, EVENT_FIELDS, EVENT_KIND_FIELDS, MAX_EVENT_NAME_CHARS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PRIMITIVE_TAGS, PROFILES, PROTOCOL, REFERENCE_KEYS, WEB_OPEN_EVENTS } from "../src/index";
+import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_ARGUMENTS, EVENT_ARGUMENT_KINDS, EVENT_BINDING_KEYS, EVENT_FIELDS, EVENT_KIND_FIELDS, MAX_EVENT_NAME_CHARS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PORTABLE_DEFAULTS, PORTABLE_DEFAULTS_2, PORTABLE_PRIMITIVES, PORTABLE_PRIMITIVES_2, PORTABLE_STYLE_RULES, PORTABLE_SVG_RULES, PORTABLE_UNITS, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PRIMITIVE_TAGS, PROFILES, PROTOCOL, REFERENCE_KEYS, WEB_OPEN_EVENTS, isPrimitivesVersion, portableDefaults, portablePrimitives } from "../src/index";
 import type { Frame, GuestFrame } from "../src/index";
 import catalogSchema from "../schema/genui.catalog.v1.schema.json";
 import limitsJson from "../schema/genui.limits.v1.json";
@@ -12,6 +12,7 @@ import limits from "../vectors/limits.json";
 import open from "../vectors/open.json";
 import portable from "../vectors/portable.json";
 import primitivesJson from "../schema/genui.primitives.v1.json";
+import primitives2Json from "../schema/genui.primitives.v2.json";
 import references from "../vectors/references.json";
 import semantic from "../vectors/semantic.json";
 import valid from "../vectors/valid.json";
@@ -66,6 +67,28 @@ describe("the schema and the TypeScript constants agree", () => {
     expect(isHandlerArguments([{ $event: { value: 1 } }])).toBe(false);
     expect(isHandlerArguments([{ $event: { nested: {} } }])).toBe(false);
     expect(isHandlerArguments([{ node: 1 }])).toBe(false);
+  });
+  it("portable-primitives/2: its own file; /1 and one addition (a span's opacity); a version nobody knows is null", () => {
+    expect(PRIMITIVES_VERSION).toBe("portable-primitives/1");
+    expect(PRIMITIVES_VERSIONS).toEqual(["portable-primitives/1", "portable-primitives/2"]);
+    expect(primitives2Json.version).toBe("portable-primitives/2");
+    expect(primitives2Json.primitives).toEqual(PORTABLE_PRIMITIVES_2);
+    expect(primitives2Json.defaults).toEqual(PORTABLE_DEFAULTS_2);
+    expect(portablePrimitives("portable-primitives/1")).toBe(PORTABLE_PRIMITIVES);
+    expect(portablePrimitives("portable-primitives/2")).toBe(PORTABLE_PRIMITIVES_2);
+    expect(portablePrimitives("portable-primitives/3")).toBe(null);
+    expect(portableDefaults("portable-primitives/3")).toBe(null);
+    expect(isPrimitivesVersion("portable-primitives/2")).toBe(true);
+    expect(isPrimitivesVersion("portable/1")).toBe(false);
+    // /1 as it was: a span takes the seven text styles and nothing else.
+    const span1 = PORTABLE_PRIMITIVES.span!.props.style as { properties: Record<string, unknown> };
+    expect(Object.keys(span1.properties)).toEqual(["color", "fontSize", "fontWeight", "fontStyle", "textDecoration", "lineHeight", "textAlign"]);
+    // /2 differs from /1 in exactly that one property.
+    const span2 = PORTABLE_PRIMITIVES_2.span!.props.style as { properties: Record<string, unknown> };
+    expect(span2.properties).toEqual({ ...span1.properties, opacity: { kind: "number", min: 0, max: 1 } });
+    expect({ ...PORTABLE_PRIMITIVES_2, span: PORTABLE_PRIMITIVES.span }).toEqual(PORTABLE_PRIMITIVES);
+    expect(Object.keys(PORTABLE_PRIMITIVES_2)).toEqual(PRIMITIVE_TAGS);
+    expect(isCatalog({ components: PORTABLE_PRIMITIVES_2 })).toBe(true);
   });
   it("the portable primitives: the JSON file is the TypeScript constant, and each one is a catalog entry", () => {
     expect(primitivesJson.protocol).toBe(PROTOCOL);

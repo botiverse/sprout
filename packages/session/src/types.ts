@@ -2,7 +2,7 @@
  * The public types of @genui/session. Everything here is plain data or a small host
  * interface; nothing refers to React, the DOM, a socket or a message id.
  */
-import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, ResourceKind, VNode } from "@genui/protocol";
+import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, PrimitivesVersion, Profile, ResourceKind, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
 import type { ResourcePolicy, TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
@@ -13,6 +13,12 @@ import type { SchedulingPolicy } from "./scheduling";
 /** A diagnostic of @genui/protocol: the session's codes (SOURCE_*, STALE_*, STATE_*, ...) are in its list. */
 export type SessionDiagnostic = Diagnostic;
 export type SessionDiagnosticPhase = DiagnosticPhase;
+/** Surface.repeatedDiagnostics(). Not a field of a Diagnostic: the protocol's shape is as it was. */
+export interface RepeatedDiagnostics {
+  /** In the order they were first reported. `count`: how many times so far (1 = only the reported one). */
+  entries: { code: SessionDiagnostic["code"]; phase: SessionDiagnosticPhase; message: string; count: number }[];
+  suppressed: number;
+}
 
 // ---- frames ---------------------------------------------------------------------------
 
@@ -266,6 +272,12 @@ export interface SurfaceOptions {
    *  "web-open/1" (lower-case tags are HTML / SVG elements under the catalog's open
    *  policy, or the protocol's default floor when the catalog has none). */
   profile?: Profile;
+  /** "portable/1" only: the version of the portable primitives this surface draws, fixed
+   *  here for its whole life. Default "portable-primitives/1"; "portable-primitives/2"
+   *  adds a span's group opacity. The host names a version its renderer draws (and, for
+   *  a tree that leaves this host, one the other end lists too). A version this session
+   *  does not know is a ConfigurationError at createSurface, never another version. */
+  primitivesVersion?: PrimitivesVersion;
   /** Named capabilities. `false` switches an implemented one off (sharedState, reply,
    *  openLink): the program's request is then EFFECT_SUPPRESSED. A name this session
    *  does not implement (useAction, actionResults, modules, reducedMotion, anything
@@ -381,6 +393,16 @@ export interface Surface {
    *  and not switched off. */
   capabilities(): Record<string, boolean>;
   schedule(): SurfaceSchedule;
+  /**
+   * The diagnostics that repeat, merged: a timer callback that throws and the timer cap
+   * are a diagnostic of a FrameResult the first time only (per guest instance, which is
+   * per source revision: a new revision, and the instance a finish makes, start empty);
+   * every later one only raises `count` here. The guest runtime keeps the table and
+   * bounds it (32 entries, 300 UTF-16 units of text each, 8192 UTF-8 bytes in all):
+   * `suppressed` counts the reports that did not fit and were neither stored nor
+   * reported. Read it when the counts are shown; it runs nothing of the program.
+   */
+  repeatedDiagnostics(): RepeatedDiagnostics;
   /** Unconfirmed operations, oldest first: the one that is out (`sent`) and the ones that
    *  wait behind it, shown locally. */
   pendingOperations(): { operationId: string; baseRevision: number; operations: StateOperation[]; sent: boolean }[];

@@ -61,13 +61,25 @@
  *   A tick runs every due callback, then, if any of them changed state, renders once and
  *   returns the tree. So an animation is a timer that sets state, exactly as in React.
  *   Rules: a delay under 4 ms is 4 ms; at most 64 pending callbacks per block (the oldest
- *   are dropped, one log line per tick/render); an interval that fell behind (block off
+ *   are dropped, one report per tick/render); an interval that fell behind (block off
  *   screen, tab hidden, paused for being too busy) is called once, not once per missed
- *   period; a callback that throws is logged and the others still run; one that was
- *   interrupted by the time budget is removed. Timers started while the module body
- *   runs are cleared by the next `__load` (while streaming, the body runs again per
- *   chunk); timers started in effects live until their cleanup, as in React.
- *   `performance.now()` is the host's clock; `Date` is QuickJS's own.
+ *   period; a callback that throws is reported and the others still run; one that was
+ *   interrupted by the time budget is removed. A callback that throws is NOT removed: an
+ *   interval goes on (the next call may work: the data it waited for is there), what the
+ *   callback did before it threw stays (state it set, timers it started). Timers started
+ *   while the module body runs are cleared by the next `__load` (while streaming, the
+ *   body runs again per chunk); timers started in effects live until their cleanup, as
+ *   in React. `performance.now()` is the host's clock; `Date` is QuickJS's own.
+ * - Reports that repeat. A timer that throws on every tick, or a program over the timer
+ *   cap on every tick, would be one log line per tick for as long as the block lives.
+ *   The runtime keeps a table of these reports for the life of the instance (one
+ *   instance runs one source revision): the FIRST time a report is made it goes to the
+ *   host's log as before, every later time only its count goes up (`__reports` reads the
+ *   table: { e: [{ l: level, m: text, n: count }], s: suppressed }). Reports are the same
+ *   when their level and text (as stored) are the same; the timer cap is one report
+ *   whatever its number says. Bounds: at most 32 different reports, 300 UTF-16 units of
+ *   text each, 8192 UTF-8 bytes of text in all; a report that does not fit is not stored
+ *   and not logged, only counted in `s`. Nothing here changes what the program does.
  * - Cells (only with code the stream compiler emitted with cells, stream/emit.ts). A
  *   closed JSX element arrives as __c(id, [values it reads], () => h(...)). The cell is
  *   kept in the component instance that evaluates it (like a hook, but by its place in
@@ -126,8 +138,9 @@ export const SANDBOX_RUNTIME: string = String.raw`
     mapForEach(m, function (v, k) { if (!found) { found = true; first = k; } });
     return first;
   }
-  var sSlice = StringC.prototype.slice;
+  var sSlice = StringC.prototype.slice, sCharCodeAt = StringC.prototype.charCodeAt;
   function strSlice(s, a, b) { return rApply(sSlice, s, [a, b]); }
+  function charCode(s, at) { return rApply(sCharCodeAt, s, [at]); }
 
   var FRAGMENT = { $frag: true };
   // Host functions are taken out of the global object: agent code cannot call them.
@@ -143,6 +156,37 @@ export const SANDBOX_RUNTIME: string = String.raw`
   // script refuses to start instead of running unguarded.
   if (typeof hostLog !== "function" || typeof hostNow !== "function" || typeof hostEnter !== "function") {
     throw new ErrorC("guest runtime: the host bindings __log, __now and __enter are required");
+  }
+
+  // ---- reports that repeat: said once, counted after (see the head of this file) ------
+  var REPORT_ENTRIES = 32, REPORT_TEXT = 300, REPORT_BYTES = 8192;
+  var reports = new MapC(); // key -> { l: level, m: text, n: count }
+  var reportBytes = 0, reportSuppressed = 0;
+  function utf8Bytes(s) {
+    var bytes = 0;
+    for (var at = 0; at < s.length; at++) {
+      var c = charCode(s, at);
+      // A surrogate pair is one character of four bytes: three here, one for its other half.
+      bytes += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xdc00 && c <= 0xdfff ? 1 : 3;
+    }
+    return bytes;
+  }
+  // key: what makes two reports the same one; without it, the level and the stored text.
+  function reportOnce(level, message, key) {
+    var text = StringC(message);
+    if (text.length > REPORT_TEXT) {
+      // Not half a character at the cut.
+      var last = charCode(text, REPORT_TEXT - 1);
+      text = strSlice(text, 0, last >= 0xd800 && last <= 0xdbff ? REPORT_TEXT - 1 : REPORT_TEXT);
+    }
+    var id = key === undefined ? level + ":" + text : key;
+    var known = mapGet(reports, id);
+    if (known) { known.n++; return; }
+    var bytes = utf8Bytes(text);
+    if (mapSize(reports) >= REPORT_ENTRIES || reportBytes + bytes > REPORT_BYTES) { reportSuppressed++; return; }
+    mapSet(reports, id, { l: level, m: text, n: 1 });
+    reportBytes += bytes;
+    hostLog(level, text);
   }
 
   // ---- origins: what agent code is running, for what it may ask of the host ----------
@@ -625,7 +669,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
   function clearTimer(id) { mapDelete(timers, id); }
   function reportDropped() {
     if (!droppedTimers) return;
-    hostLog("warn", "more than " + MAX_TIMERS + " pending timers: dropped the " + droppedTimers + " oldest");
+    reportOnce("warn", "more than " + MAX_TIMERS + " pending timers: dropped the " + droppedTimers + " oldest", "timers-dropped");
     droppedTimers = 0;
   }
   G.setTimeout = function (fn, ms) { return addTimer(fn, ms, false, false); };
@@ -644,6 +688,12 @@ export const SANDBOX_RUNTIME: string = String.raw`
     return { r: raf, n: next, c: mapSize(timers) };
   }
   entry("__schedule", function () { reportDropped(); return jsonStringify(schedule()); });
+  // The reports that repeat, in the order they were first made, and how many did not fit.
+  entry("__reports", function () {
+    var list = [];
+    mapForEach(reports, function (r) { list[list.length] = { l: r.l, m: r.m, n: r.n }; });
+    return jsonStringify({ e: list, s: reportSuppressed });
+  });
 
   // Runs what is due at nowMs. Returns { t: frame or null, r, n, c }: the frame only when a
   // callback changed state (one render for the whole tick).
@@ -661,7 +711,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
       runningTimer = t.every ? id : 0;
       origin = "timer";
       try { t.fn(t.raf ? nowMs : undefined); }
-      catch (e) { hostLog("error", "timer callback: " + (e && e.message ? e.message : StringC(e))); }
+      catch (e) { reportOnce("error", "timer callback: " + (e && e.message ? e.message : StringC(e))); }
       origin = "none";
       runningTimer = 0;
     }

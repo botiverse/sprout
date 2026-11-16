@@ -9,8 +9,8 @@
  * shared state on the host, and what `raft.reply` does there. `options` carries those
  * sentences; the defaults are the prototype's (Raft's).
  */
-import { PORTABLE_PRIMITIVES } from "@genui/protocol";
-import type { Catalog, ComponentSpec, Profile, PropSchema } from "@genui/protocol";
+import { PRIMITIVES_VERSION, portablePrimitives } from "@genui/protocol";
+import type { Catalog, ComponentSpec, PrimitivesVersion, Profile, PropSchema } from "@genui/protocol";
 
 function propText(name: string, schema: PropSchema): string {
   switch (schema.kind) {
@@ -82,9 +82,12 @@ export function componentReference(catalog: Catalog): string {
 
 /** The same for what a lower-case tag may be under "portable/1": the protocol's
  *  primitives, then the catalog's own lower-case entries (more SVG elements). */
-export function elementReference(catalog: Catalog): string {
-  const extras = Object.entries(catalog.components).filter(([name]) => /^[a-z]/.test(name) && !Object.hasOwn(PORTABLE_PRIMITIVES, name));
-  return [...Object.entries(PORTABLE_PRIMITIVES), ...extras].map(([name, entry]) => entryLine(name, entry)).join("\n");
+export function elementReference(catalog: Catalog, primitivesVersion: string = PRIMITIVES_VERSION): string {
+  const primitives = portablePrimitives(primitivesVersion);
+  // A guide must not describe elements of a version nobody here can say anything about.
+  if (primitives === null) throw new Error(`the primitives version "${primitivesVersion.slice(0, 60)}" is not known here`);
+  const extras = Object.entries(catalog.components).filter(([name]) => /^[a-z]/.test(name) && !Object.hasOwn(primitives, name));
+  return [...Object.entries(primitives), ...extras].map(([name, entry]) => entryLine(name, entry)).join("\n");
 }
 
 export const REFERENCE_START = "<!-- reference:start (generated from the catalog) -->";
@@ -95,6 +98,10 @@ export const ELEMENTS_END = "<!-- elements:end -->";
 export interface AgentGuideOptions {
   /** Default "portable/1". */
   profile?: Profile;
+  /** "portable/1" only: the primitives version of the surfaces the answer is drawn in
+   *  (the SAME value the host gives its surfaces). Default "portable-primitives/1"; the
+   *  guide lists a span's `opacity` only under "portable-primitives/2". */
+  primitivesVersion?: PrimitivesVersion;
   /** How a block is written into an answer. Default: the prototype's fenced `genui` block. */
   blockSyntax?: string;
   /** What the host does with useSharedState values, in a sentence. */
@@ -199,7 +206,7 @@ properties. SVG elements exist only inside \`<svg>\`.
   breaks one of these is ignored as a whole.
 - Text directly in a \`div\` is one line of text; put differently styled words in
   \`<span>\`s next to each other, or in one \`<span>\` that holds text and \`<span>\`s. A
-  \`span\` holds only text and \`span\`s and takes only the text styles.
+  \`span\` holds only text and \`span\`s and takes only the text styles${options.primitivesVersion === "portable-primitives/2" ? " and \`opacity\` (0..1: it fades the\n  span as a whole, it does not hide it and does not change the layout)" : ""}.
 - \`svg\` holds \`g\`, shapes, \`text\` and \`linearGradient\` (directly: no \`defs\` needed);
   \`linearGradient\` holds \`stop\`s with offsets that do not decrease; \`fill="url(#id)"\`
   must name a gradient of the same \`svg\`. Without \`width\` / \`height\` an \`svg\` is
@@ -207,7 +214,7 @@ properties. SVG elements exist only inside \`<svg>\`.
   filled with the text colour unless you say otherwise. Name a drawing with \`ariaLabel\`.
 
 ${ELEMENTS_START}
-${elementReference(catalog)}
+${elementReference(catalog, options.primitivesVersion)}
 ${ELEMENTS_END}
 `;
   return `# Answering with a generated interface (\`genui\`)

@@ -21,13 +21,14 @@ import { cleanDirs, tempDir } from "./helpers";
 // The generated interface: a stub that keeps the props the block gave it (see the header).
 interface StubProps {
   surfaceId: string;
+  primitivesVersion?: string;
   source?: string;
   host: { proposeState(effect: unknown, reply: (receipt: unknown) => void): void };
   onResult(result: unknown, kind: string): void;
 }
 const surfaces = new Map<string, StubProps>();
 vi.mock("../../packages/renderer-react/dist/index.js", async () => {
-  const actual = await vi.importActual<Record<string, unknown>>("../../packages/renderer-react/src/sourceStream");
+  const actual = { ...(await vi.importActual<Record<string, unknown>>("../../packages/renderer-react/src/sourceStream")), RENDERER_PRIMITIVES_VERSIONS: (await vi.importActual<{ RENDERER_PRIMITIVES_VERSIONS: readonly string[] }>("../../packages/renderer-react/src/portable")).RENDERER_PRIMITIVES_VERSIONS };
   const { createRequire: req } = await import("node:module");
   const { resolve: join } = await import("node:path");
   const R = req(join(import.meta.dirname, "../../demo/src/chat/ChatBlock.tsx"))("react") as { createElement(type: string, props: Record<string, unknown>, ...children: unknown[]): unknown; useEffect(run: () => void, deps: unknown[]): void };
@@ -387,6 +388,8 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     expect(region.dataset.shown).toBeUndefined();
 
     // What a guest's Submit handler does: two keys in one write. Refused by the page, whole.
+    // The page mounts every surface with the host's one choice of primitives (wire.ts).
+    expect(surfaces.get("ui-1")!.primitivesVersion).toBe("portable-primitives/2");
     const host = surfaces.get("ui-1")!.host;
     const write = (operationId: string, operations: [string, unknown][]) => {
       const receipts: { type: string; code?: string }[] = [];

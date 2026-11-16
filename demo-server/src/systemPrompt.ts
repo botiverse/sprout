@@ -2,8 +2,9 @@
  * The system prompt of the demo's agent: the catalog's generated guide, then this
  * host's rules for fences, shared state, actions and the two tools.
  */
-import type { Catalog, Profile } from "@genui/protocol";
+import type { Catalog, PrimitivesVersion, Profile } from "@genui/protocol";
 import { agentGuide } from "../../packages/catalog-raft-ui/src/agentGuide";
+import { HOST_PRIMITIVES_VERSION } from "./wire";
 
 export const HOST_RULES = `## This host's rules
 
@@ -50,9 +51,13 @@ export const HOST_RULES = `## This host's rules
 - After an action, answer briefly in plain text; change state with \`patch_state\` when the
   action asks for it; send a new block only when the interface itself should change.`;
 
-export function systemPrompt(catalog: Catalog, profile: Profile = "portable/1"): string {
+/** `primitivesVersion`: what the page draws (wire.ts, HOST_PRIMITIVES_VERSION). The guide
+ *  lists exactly that version's elements and styles, so the model is not told of a style
+ *  the page would drop, nor kept from one it would draw. */
+export function systemPrompt(catalog: Catalog, profile: Profile = "portable/1", primitivesVersion: PrimitivesVersion = HOST_PRIMITIVES_VERSION): string {
   const guide = agentGuide(catalog, {
     profile,
+    primitivesVersion,
     blockSyntax: "one fenced code block whose info string is\n`genui id=<surface id>` containing a React component",
     sharedStateNote: "saved on the server with the message: every reader sees the same value, it survives a reload, and\n  you can read and change it with your tools",
     replyNote: "sends `text` to you as an action, with the surface's saved state (use it\n  for a form's submit or a \"confirm\" button)",

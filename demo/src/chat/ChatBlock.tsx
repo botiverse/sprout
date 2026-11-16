@@ -13,6 +13,7 @@ import type { ProblemState, SproutCallKind, SproutHostAdapters, SproutTiming } f
 import type { FrameResult, Prepared } from "@genui/session";
 import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { createPaneHost } from "../hostAdapter";
+import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
 import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
@@ -233,6 +234,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
           catalog={RAFT_UI_CATALOG}
           components={RAFT_UI_RENDERERS}
           profile="portable/1"
+          primitivesVersion={PRIMITIVES}
           compiler={COMPILER}
           source={input.kind === "source" ? input.source : undefined}
           stream={input.kind === "stream" ? input.stream : undefined}
@@ -285,6 +287,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
           </p>
           <dl>
             <div><dt>surface</dt><dd>{identity.scopeId} / {identity.surfaceId} · generation {identity.surfaceGeneration}</dd></div>
+            <div><dt>drawn as</dt><dd data-testid="block-primitives">portable/1 · {PRIMITIVES}</dd></div>
             <div><dt>status</dt><dd>{info.current.status} · {info.current.nodes} nodes · runtime epoch {info.current.epoch}</dd></div>
             <div><dt>frames</dt><dd><b data-testid="source-frames">{sourceFrames}</b> while the source arrived · {info.current.frames} in all</dd></div>
             <div><dt>source</dt><dd>revision {message.sourceRevision || "none yet"} · answered by {message.provider}</dd></div>

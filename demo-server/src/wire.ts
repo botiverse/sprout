@@ -6,6 +6,7 @@
  * ProposeStateOutcome, EmitActionInput, EmitActionOutcome, SurfaceIdentity); this file
  * adds the envelopes around them and the events of the server's SSE stream.
  */
+import type { PrimitivesVersion } from "@genui/protocol";
 import type { EmitActionInput, EmitActionOutcome, JsonObject, ProposeStateInput, ProposeStateOutcome, SurfaceIdentity } from "@sprout-ui/state-action";
 
 export const MAX_ID_CHARS = 200;
@@ -329,6 +330,15 @@ export function sameIdentity(a: SurfaceIdentity, b: SurfaceIdentity): boolean {
 }
 
 /** An injective text of (scopeId, surfaceId): a JSON array, never a joined string. */
+/**
+ * The version of the portable primitives this host draws every surface with, and the one
+ * its agent is told about: ONE choice for both sides. The page mounts each SproutSurface
+ * with it (demo/src/primitives.ts, which also checks that the renderer draws it) and the
+ * system prompt's guide is generated for it (systemPrompt.ts), so the model is told exactly
+ * what the page will draw. /2 adds `opacity` on a span to /1.
+ */
+export const HOST_PRIMITIVES_VERSION = "portable-primitives/2" as const satisfies PrimitivesVersion;
+
 export function surfaceKey(scopeId: string, surfaceId: string): string {
   return JSON.stringify([scopeId, surfaceId]);
 }

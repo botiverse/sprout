@@ -8,6 +8,7 @@ import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "@genui/catalog-raft-ui";
 import type { Diagnostic, Profile } from "@genui/protocol";
 import { SproutSurface } from "@genui/renderer-react";
 import type { SourceStream, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
+import { PRIMITIVES } from "./primitives";
 import type { FrameResult, Prepared } from "@genui/session";
 import type { SurfaceIdentity } from "@sprout-ui/state-action";
 import { createPaneHost } from "./hostAdapter";
@@ -144,6 +145,7 @@ export function Block({ engine, surfaceId, label, source, stream, options, host,
         catalog={RAFT_UI_CATALOG}
         components={RAFT_UI_RENDERERS}
         profile={options.profile}
+        primitivesVersion={PRIMITIVES}
         compiler={compiler}
         scheduling={options.coalesce ? "coalescePerFrame" : "immediate"}
         source={stream ? undefined : source}

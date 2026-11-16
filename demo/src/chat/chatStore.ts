@@ -138,6 +138,13 @@ export interface PendingSend {
   clientMessageId: string;
   user: ChatUserMessage;
   agent: ChatAgentMessage;
+  /**
+   * The send was answered 503 RESULT_UNCONFIRMED. The message may or may not be saved; the
+   * echo STAYS (it is neither failed nor "not sent") and is settled against the log that
+   * is read again once a server is confirmed ready (`sendStates`). `readyCount`: how many
+   * such confirmations there had been when it went unconfirmed.
+   */
+  unconfirmed?: { readyCount: number };
 }
 export function pendingSend(clientMessageId: string, text: string, viewerId: string, delivery: ChatDelivery, targetId: string | null, at: number = Date.now()): PendingSend {
   const user: ChatUserMessage = { kind: "user", id: `pending-u-${clientMessageId}`, seq: Number.MAX_SAFE_INTEGER - 1, version: 0, at, actorId: `viewer:${viewerId}`, clientMessageId, text };
@@ -170,7 +177,7 @@ export interface TimelineRow {
  * the row of the answer is still the echo's. (Giving both up at the first event left a
  * moment, 6 to 30 ms in a browser, with no agent row at all: a flash and a remount.)
  */
-export function timeline(state: Pick<ChatState, "messages" | "epoch">, pending: readonly PendingSend[]): TimelineRow[] {
+export function timeline(state: Pick<ChatState, "messages" | "epoch">, pending: readonly PendingSend[], notKept?: ReadonlySet<string>): TimelineRow[] {
   const byId = new Map(state.messages.map((m) => [m.id, m]));
   const pair = (kind: "u" | "a", actorId: string, clientMessageId: string) => `${state.epoch}:${kind}:${actorId}:${clientMessageId}`;
   const rows: TimelineRow[] = state.messages.map((message) => {
@@ -182,7 +189,37 @@ export function timeline(state: Pick<ChatState, "messages" | "epoch">, pending: 
     const sent = state.messages.find((m): m is ChatUserMessage => m.kind === "user" && m.clientMessageId === echo.clientMessageId && m.actorId === echo.user.actorId);
     if (!sent) rows.push({ key: pair("u", echo.user.actorId, echo.clientMessageId), message: echo.user, echo: true });
     const answered = sent !== undefined && state.messages.some((m) => m.kind === "agent" && m.cause.kind === "generate" && m.cause.userMessageId === sent.id);
-    if (!answered) rows.push({ key: pair("a", echo.user.actorId, echo.clientMessageId), message: echo.agent, echo: true });
+    // A message the server came back without has no answer on its way: only its own row stays, to be sent again.
+    if (!answered && !notKept?.has(echo.clientMessageId)) rows.push({ key: pair("a", echo.user.actorId, echo.clientMessageId), message: echo.agent, echo: true });
   }
   return rows;
+}
+
+/** What a person's message of this viewer is, beyond being in the timeline. */
+export type SendState =
+  /** Its send was answered "unconfirmed" and no server has been confirmed ready since. */
+  | "unconfirmed"
+  /** A ready server's log, read again, does not have it. It can be sent again (the same message: same id). */
+  | "not-kept";
+
+/**
+ * The state of every send that went unconfirmed, by clientMessageId.
+ *
+ * While the server takes no changes (`holding`), or no server has been confirmed ready
+ * since the send (`readyCount` has not grown), it is "unconfirmed": whatever a log read
+ * meanwhile shows, for a halted server's memory may hold the very messages it could not
+ * confirm. After a confirmation the log that was read again decides: the message is in it
+ * (then it is an ordinary message and has NO state here: `settled` names it, to let go of
+ * its echo), or it is not ("not-kept").
+ */
+export function sendStates(messages: readonly ChatMessage[], pending: readonly PendingSend[], readyCount: number, holding: boolean): { states: Map<string, SendState>; settled: string[] } {
+  const states = new Map<string, SendState>();
+  const settled: string[] = [];
+  for (const echo of pending) {
+    if (!echo.unconfirmed) continue;
+    if (holding || readyCount <= echo.unconfirmed.readyCount) states.set(echo.clientMessageId, "unconfirmed");
+    else if (messages.some((m) => m.kind === "user" && m.clientMessageId === echo.clientMessageId && m.actorId === echo.user.actorId)) settled.push(echo.clientMessageId);
+    else states.set(echo.clientMessageId, "not-kept");
+  }
+  return { states, settled };
 }

@@ -39,6 +39,7 @@ import {
 } from "@botiverse/raft-ui";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
+import { holdWords } from "../durability";
 import { CHANNEL_NAME, ChannelView } from "./ChannelView";
 import type { ServerInfo } from "./ChannelView";
 import { readStreaming, writeStreaming } from "./composer";
@@ -87,6 +88,8 @@ const storage = (): Storage | null => {
 
 function statusLine(server: ServerInfo | null): { presence: "online" | "busy" | "error" | "offline"; text: string } {
   if (!server || !server.hasToken) return { presence: "offline", text: "no access token" };
+  // Up, and taking no changes: said before "connected" and instead of "not reachable".
+  if (server.hold) return { presence: "error", text: holdWords(server.hold).status };
   if (server.link === "live") return { presence: "online", text: `connected · ${server.provider === "scripted" ? "scripted" : (server.model ?? server.provider ?? "…")}` };
   if (server.link === "connecting") return { presence: "busy", text: "connecting…" };
   return { presence: "error", text: "server not reachable" };

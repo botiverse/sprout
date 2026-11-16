@@ -7,14 +7,21 @@
 // (no engine, no guest, nothing drawn in the frame) that hands this file the host adapters
 // the block gave it, so a test can do what a guest's handler would do (a write of two keys).
 // And jsdom lays nothing out: no sizes, no scrolling, no styles. Those are a browser's to show.
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelViewProps } from "../../demo/src/chat/ChannelView";
 import { ChannelView } from "../../demo/src/chat/ChannelView";
+import { ANSWER_PAUSED, ANSWER_WAITS, SEND_NOT_KEPT, SEND_UNCONFIRMED } from "../../demo/src/durability";
+import type { ServerInfo } from "../../demo/src/chat/ChannelView";
+import { ServerConnection } from "../../demo/src/serverClient";
 import { ScriptedProvider } from "../src/provider";
+import type { ModelProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
-import type { DemoServer } from "../src/server";
+import type { DemoServer, ServerOptions } from "../src/server";
+import { faultFs, fileError } from "./faultFs";
+import type { Faults } from "./faultFs";
 import type { ChatAgentMessage, ChatMessage } from "../src/wire";
 import { cleanDirs, tempDir } from "./helpers";
 
@@ -27,6 +34,8 @@ interface StubProps {
   onResult(result: unknown, kind: string): void;
 }
 const surfaces = new Map<string, StubProps>();
+/** The surfaces whose finished frame the block has been told of (from then on its coordinator takes writes). */
+const finished = new Set<string>();
 vi.mock("../../packages/renderer-react/dist/index.js", async () => {
   const actual = { ...(await vi.importActual<Record<string, unknown>>("../../packages/renderer-react/src/sourceStream")), RENDERER_PRIMITIVES_VERSIONS: (await vi.importActual<{ RENDERER_PRIMITIVES_VERSIONS: readonly string[] }>("../../packages/renderer-react/src/portable")).RENDERER_PRIMITIVES_VERSIONS };
   const { createRequire: req } = await import("node:module");
@@ -35,6 +44,7 @@ vi.mock("../../packages/renderer-react/dist/index.js", async () => {
   const SproutSurface = (props: StubProps) => {
     surfaces.set(props.surfaceId, props);
     // As a surface that finished its source: the coordinator's frame.
+    R.useEffect(() => void finished.add(props.surfaceId), []);
     R.useEffect(() => props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 }, stats: { nodes: 1 } } }, "finish"), []);
     return R.createElement("div", { "data-testid": "stub-surface", "data-surface": props.surfaceId, "data-source-length": props.source?.length ?? 0 });
   };
@@ -69,6 +79,8 @@ const sends = {
   release: null as (() => void) | null,
 };
 let base = "";
+/** Each ChannelView's connection and the handler it gave it (to say something on a connection's behalf). */
+const views: { connection: ServerConnection; onEvent: (event: unknown, generation: number) => void }[] = [];
 
 beforeEach(() => {
   sends.bodies = [];
@@ -76,6 +88,13 @@ beforeEach(() => {
   sends.hold = false;
   sends.release = null;
   surfaces.clear();
+  finished.clear();
+  views.length = 0;
+  const connect = ServerConnection.prototype.connect;
+  vi.spyOn(ServerConnection.prototype, "connect").mockImplementation(function (this: ServerConnection, scopeId, viewerId, onEvent, onStatus) {
+    views.push({ connection: this, onEvent: onEvent as never });
+    return connect.call(this, scopeId, viewerId, onEvent, onStatus);
+  });
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const realFetch = globalThis.fetch;
   // The page asks its own origin ("/api/..."); node's fetch needs the whole address.
@@ -106,12 +125,13 @@ afterEach(async () => {
   sends.release?.();
   for (const server of servers.splice(0)) await server.kill();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
   cleanDirs();
 });
 
-async function serverOn(dataDir: string, port = 0, accessToken?: string) {
-  const server = createDemoServer({ dataDir, provider: new ScriptedProvider({ chunkSize: 40, delayMs: 2 }), ...(accessToken ? { accessToken } : {}) });
+async function serverOn(dataDir: string, port = 0, accessToken?: string, more: Partial<ServerOptions> = {}) {
+  const server = createDemoServer({ dataDir, provider: new ScriptedProvider({ chunkSize: 40, delayMs: 2 }), ...(accessToken ? { accessToken } : {}), ...more });
   servers.push(server);
   const address = await server.listen(port);
   return { server, ...address };
@@ -135,14 +155,17 @@ async function directoryWith(prompt: string): Promise<string> {
 }
 
 /** The page's viewer, in a document at the server's address with its access link. */
+/** What the view last told the page's shell about the server (the sidebar's status line is drawn from it). */
+const told: { server: ServerInfo | null } = { server: null };
 function mount(url: string, token: string) {
   base = url;
+  told.server = null;
   (globalThis as unknown as { jsdom: { reconfigure(options: { url: string }): void } }).jsdom.reconfigure({ url: `${url}/#token=${token}` });
   const container = document.createElement("div");
   document.body.append(container);
   const Page = () => {
     const [streaming, setStreaming] = React.useState(true);
-    const props: ChannelViewProps = { role: "you", engine: {} as never, split: false, streaming, onStreaming: setStreaming };
+    const props: ChannelViewProps = { role: "you", engine: {} as never, split: false, streaming, onStreaming: setStreaming, onServer: (info) => void (told.server = info) };
     return React.createElement(raft.ThemeProvider, { defaultMode: "light" }, React.createElement(raft.TooltipProvider, null, React.createElement(raft.ToastProvider, null, React.createElement(ChannelView, props))));
   };
   const root = createRoot(container);
@@ -379,7 +402,7 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     await page.ready();
     await page.say("a to-do list");
     await page.answered("a_1");
-    await until(() => surfaces.has("ui-1") && page.one('[data-testid="block-notice"]') !== null, "the block");
+    await until(() => finished.has("ui-1") && page.one('[data-testid="block-notice"]') !== null, "the block");
     const region = page.one('[data-testid="block-notice"]')!;
     // Always in the document (a live region must be there before its text is), and empty.
     expect(region.getAttribute("role")).toBe("status");
@@ -424,5 +447,237 @@ describe("a refused interaction is a line on the block (the real ChatBlock; the 
     await until(() => region.dataset.shown === undefined, "the line to go with the saved write");
     expect(region.textContent).toBe("");
     expect(a.server.app.read("viewer:test", agentOf(a.server, "a_1").surface!)).toMatchObject({ state: { note: "kept" } });
+  });
+});
+
+// ---- a server that is up and takes no changes ------------------------------------------------
+
+const FILE = "sprout-demo.json";
+const HALTED_TITLE = "The server stopped taking changes";
+const HALTED_TEXT = "It could not confirm that the last one was saved. Nothing new is accepted until it is restarted. What you see may include a change that is not confirmed.";
+const HALTED_COMPOSER = "The server is not taking changes until it is restarted. You can write again when it is back.";
+/** After the rename: the change is in the file, and it cannot be confirmed that the disk keeps it. */
+const directorySyncFails = (_path: string, directory: boolean) => {
+  if (directory) throw fileError("EIO");
+};
+const logIdOf = (dir: string) => (JSON.parse(readFileSync(join(dir, FILE), "utf8")) as { host: { logId: string } }).host.logId;
+
+describe("a send whose result is unconfirmed, and the server that halted on it (the real ChannelView, real servers with a file fault)", () => {
+  /** A channel with one confirmed exchange, then a send that the server answers RESULT_UNCONFIRMED. */
+  async function unconfirmedSend() {
+    const dir = tempDir();
+    const faults: Faults = {};
+    const a = await serverOn(dir, 0, undefined, { fs: faultFs(faults) });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("hello there");
+    await page.answered("a_1");
+    // (Its words are all out: what the rows are from here on is what they stay.)
+    await until(() => page.all("[data-revealing]").length === 0 && page.one('[data-testid="message-actions"]') !== null, "the answer to be revealed");
+    const confirmed = page.all('[data-testid="message"]');
+    const confirmedHtml = confirmed.map((row) => row.outerHTML);
+    const before = readFileSync(join(dir, FILE));
+
+    faults.fsync = directorySyncFails;
+    await page.say("a to-do list");
+    await until(() => page.one('[data-testid="send-unconfirmed"]') !== null, "the unconfirmed marker");
+    faults.fsync = undefined;
+    return { dir, a, page, confirmed, confirmedHtml, before };
+  }
+  /** The same data directory, address and token: as an operator starting the server again. */
+  const restart = async (old: Awaited<ReturnType<typeof serverOn>>, dir: string) => {
+    servers.splice(servers.indexOf(old.server), 1);
+    await old.server.close();
+    return serverOn(dir, old.port, old.server.accessToken, { fs: faultFs({}) });
+  };
+
+  it("the message's rows stay, marked unconfirmed (not failed, not 'not sent'); the banner says the server stopped; the composer waits; nothing confirmed is touched; nothing is sent again", async () => {
+    const { a, page, confirmed, confirmedHtml } = await unconfirmedSend();
+    expect(a.server.notReady).toMatchObject({ code: "DURABILITY_UNCONFIRMED" });
+    // The request's own marker, on its two rows.
+    const rows = page.all('[data-testid="message"]');
+    expect(rows.map((row) => `${row.dataset.kind}:${row.dataset.sendState ?? ""}`)).toEqual(["user:", "agent:", "user:unconfirmed", "agent:unconfirmed"]);
+    expect(page.one('[data-testid="send-unconfirmed"]')!.textContent).toBe(SEND_UNCONFIRMED);
+    expect(page.one('[data-testid="send-unconfirmed"]')!.getAttribute("role")).toBe("status");
+    expect(page.one('[data-testid="answer-waits"]')!.textContent).toBe(ANSWER_WAITS);
+    expect(rows[3]!.querySelector('[data-testid="message-status"]')!.textContent).toBe("Unconfirmed");
+    expect(page.all('[data-testid="typing"]')).toEqual([]);
+    expect(page.all('[data-testid="message-notice"]')).toEqual([]);
+    // Not "not sent": the words are not back in the box, and no failure is shown for the send.
+    expect(page.box().value).toBe("");
+    expect(page.one('[data-testid="banner-notice"]')).toBeNull();
+
+    // The server's own state, apart from that marker: the banner, the composer, the status line.
+    await until(() => page.one('[data-testid="banner-hold"]') !== null, "the banner");
+    const banner = page.one('[data-testid="banner-hold"]')!;
+    expect(banner.dataset.hold).toBe("halted");
+    expect(banner.textContent).toBe(HALTED_TITLE + HALTED_TEXT);
+    expect(page.one('[data-testid="banner-unreachable"]')).toBeNull();
+    expect(page.box().disabled).toBe(true);
+    expect(page.one('[data-testid="composer-reason"]')!.textContent).toBe(HALTED_COMPOSER);
+    expect(page.one('[data-testid="stop-button"]')).toBeNull();
+    await until(() => told.server?.hold?.kind === "halted", "the status line's word");
+    expect(told.server).toMatchObject({ link: "live", hold: { kind: "halted", code: "DURABILITY_UNCONFIRMED" } });
+
+    // `halted` changed nothing that was confirmed: the same two rows, as they were.
+    expect(page.all('[data-testid="message"]').slice(0, 2)).toEqual(confirmed);
+    expect(confirmed.map((row) => row.outerHTML)).toEqual(confirmedHtml);
+    expect(confirmed[1]!.dataset.status).toBe("done");
+    // And the page sent that message once.
+    await sleep(700);
+    expect(sends.bodies.filter((body) => body.text === "a to-do list")).toHaveLength(1);
+    expect(page.one('[data-testid="send-again"]')).toBeNull();
+  });
+
+  it("the disk KEPT it: after a restart (the same logId) and a ready answer the banner goes, the log is read again and the rows are what it holds; a late `halted` of the old connection does not stop the composer", async () => {
+    const { dir, a, page, confirmed } = await unconfirmedSend();
+    await until(() => page.one('[data-testid="banner-hold"]') !== null, "the banner");
+    const logId = logIdOf(dir);
+    // The connection attempt the halted server was reached on.
+    const view = views.at(-1)!;
+    const generationThen = view.connection.connectionGeneration;
+
+    const b = await restart(a, dir);
+    expect(logIdOf(dir)).toBe(logId);
+    expect(b.server.notReady).toBeNull();
+    await until(() => page.one('[data-testid="banner-hold"]') === null && !page.box().disabled, "the banner to go and the composer to be usable", 15_000);
+    // The log, read again, has the message: an ordinary row now (its answer was ended by the server's restart rule).
+    await until(() => page.rows().join(" | ") === "user:u_1 | agent:a_1:done | user:u_2 | agent:a_2:failed", "the rows of the re-read log");
+    expect(page.all("[data-send-state]")).toEqual([]);
+    expect(page.one('[data-testid="send-unconfirmed"]')).toBeNull();
+    expect(page.one('[data-testid="send-again"]')).toBeNull();
+    expect(page.all('[data-testid="message"]').slice(0, 2)).toEqual(confirmed);
+    expect(told.server).toMatchObject({ link: "live", hold: null });
+    expect(page.one('[data-testid="composer-reason"]')!.textContent).not.toBe(HALTED_COMPOSER);
+    // Nothing was sent again by the page.
+    expect(sends.bodies.filter((body) => body.text === "a to-do list")).toHaveLength(1);
+
+    // A `halted` that arrives now from the connection attempt the old server was on: late, not this server's word.
+    expect(view.connection.connectionGeneration).toBeGreaterThan(generationThen);
+    view.onEvent({ type: "halted", scopeId: "channel-generative-ui", code: "DURABILITY_UNCONFIRMED", message: "said by the server that is gone" }, generationThen);
+    await sleep(150);
+    expect(page.one('[data-testid="banner-hold"]')).toBeNull();
+    expect(page.box().disabled).toBe(false);
+    expect(told.server).toMatchObject({ hold: null });
+    // The control: the same event on the PRESENT connection attempt is taken.
+    view.onEvent({ type: "halted", scopeId: "channel-generative-ui", code: "DURABILITY_UNCONFIRMED", message: "said by this server" }, view.connection.connectionGeneration);
+    await until(() => page.one('[data-testid="banner-hold"]') !== null && page.box().disabled, "the present connection's halt");
+  });
+
+  it("the disk did NOT keep it: the row says so and offers 'Send again', which sends the SAME message (id, delivery) and is then answered", async () => {
+    const { dir, a, page, before } = await unconfirmedSend();
+    await until(() => page.one('[data-testid="banner-hold"]') !== null, "the banner");
+    servers.splice(servers.indexOf(a.server), 1);
+    await a.server.close();
+    // What a disk that lost the rename shows: the file of before.
+    writeFileSync(join(dir, FILE), before);
+    await serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
+    await until(() => page.one('[data-testid="send-not-kept"]') !== null, "the row that says it was not kept", 15_000);
+    expect(page.one('[data-testid="banner-hold"]')).toBeNull();
+    expect(page.one('[data-testid="send-not-kept"]')!.textContent).toBe(`${SEND_NOT_KEPT}Send again`);
+    // Its own row only: no answer is on its way, nobody is "thinking".
+    expect(page.all('[data-testid="message"]').map((row) => `${row.dataset.kind}:${row.dataset.sendState ?? ""}`)).toEqual(["user:", "agent:", "user:not-kept"]);
+    expect(page.all('[data-testid="typing"]')).toEqual([]);
+    expect(page.box().value).toBe("");
+    expect(page.box().disabled).toBe(false);
+    expect(sends.bodies).toHaveLength(2);
+
+    const again = page.one('[data-testid="send-again"]') as HTMLButtonElement;
+    await until(() => !(page.one('[data-testid="send-again"]') as HTMLButtonElement).disabled, "Send again to be possible");
+    expect(again.tagName).toBe("BUTTON");
+    again.click();
+    await until(() => sends.bodies.length === 3, "the message, sent again");
+    // The same message in every field: the id, the words, the delivery it was first sent with.
+    expect(sends.bodies[2]).toEqual(sends.bodies[1]);
+    expect(sends.bodies[2]).toMatchObject({ text: "a to-do list", delivery: "stream" });
+    await page.answered("a_2");
+    expect(page.rows()).toEqual(["user:u_1", "agent:a_1:done", "user:u_2", "agent:a_2:done"]);
+    expect(page.all("[data-send-state]")).toEqual([]);
+    expect(page.one('[data-testid="send-not-kept"]')).toBeNull();
+  });
+
+  it("an answer whose end goes unconfirmed is not shown as failed: it is paused while the server is halted, and after the restart it is what the file kept", async () => {
+    const dir = tempDir();
+    const faults: Faults = {};
+    const scripted = new ScriptedProvider({ chunkSize: 40, delayMs: 2 });
+    // The answer runs whole; the commit of its END is the one that cannot be confirmed.
+    const provider: ModelProvider = { name: "scripted", model: null, runTurn: async (turn, io) => {
+      await scripted.runTurn(turn, io);
+      faults.fsync = directorySyncFails;
+    } };
+    const a = await serverOn(dir, 0, undefined, { fs: faultFs(faults), provider });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("hello there");
+    await until(() => page.one('[data-testid="banner-hold"]') !== null, "the banner");
+    faults.fsync = undefined;
+    // The row of the answer: still the running one (no event said it ended), said as paused; no failure, no "thinking".
+    const row = page.one('[data-testid="message"][data-kind="agent"]')!;
+    expect(row.dataset.status).toBe("running");
+    expect(row.dataset.sendState).toBeUndefined();
+    expect(row.querySelector('[data-testid="message-status"]')!.textContent).toBe("Paused");
+    expect(row.querySelector('[data-testid="answer-paused"]')!.textContent).toBe(ANSWER_PAUSED);
+    expect(page.all('[data-testid="message-notice"]')).toEqual([]);
+    expect(page.all('[data-testid="typing"]')).toEqual([]);
+    expect(page.one('[data-testid="stop-button"]')).toBeNull();
+    // The person's own message was confirmed (its send was answered): no marker on it.
+    expect(page.all("[data-send-state]")).toEqual([]);
+
+    servers.splice(servers.indexOf(a.server), 1);
+    await a.server.close();
+    await serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
+    await until(() => page.one('[data-testid="banner-hold"]') === null, "the banner to go", 15_000);
+    await until(() => page.rows().join(" | ") === "user:u_1 | agent:a_1:done", "the answer the file kept");
+    expect(page.one('[data-testid="answer-paused"]')).toBeNull();
+  });
+
+  it("a server that is up but not ready from its start (its data file is refused): the banner gives the server's reason, not 'can't reach', and the composer is disabled", async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, FILE), "this is not a data file");
+    const a = await serverOn(dir);
+    expect(a.server.notReady).not.toBeNull();
+    const page = mount(a.url, a.server.accessToken);
+    await until(() => page.one('[data-testid="banner-hold"]') !== null, "the banner", 15_000);
+    const banner = page.one('[data-testid="banner-hold"]')!;
+    expect(banner.dataset.hold).toBe("not-ready");
+    expect(banner.dataset.code).toBe(a.server.notReady!.code);
+    expect(banner.textContent).toContain("The server is running, but it is not ready");
+    expect(banner.textContent).toContain("It could not load its saved data, so nothing can be sent or changed until that is fixed and the server is started again.");
+    expect(page.one('[data-testid="banner-hold-reason"]')!.textContent).toBe(a.server.notReady!.reason);
+    expect(page.one('[data-testid="banner-unreachable"]')).toBeNull();
+    expect(page.box().disabled).toBe(true);
+    expect(page.one('[data-testid="composer-reason"]')!.textContent).toBe("The server is not ready: nothing can be sent until it is fixed and started again.");
+    expect(told.server).toMatchObject({ hold: { kind: "not-ready", code: a.server.notReady!.code } });
+  });
+
+  it("an interface's write whose result is unconfirmed: the block says 'unconfirmed' (not 'refused'), and it is settled when the server is back", async () => {
+    const dir = tempDir();
+    const faults: Faults = {};
+    const a = await serverOn(dir, 0, undefined, { fs: faultFs(faults) });
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("a to-do list");
+    await page.answered("a_1");
+    await until(() => finished.has("ui-1") && page.one('[data-testid="block-notice"]') !== null, "the block");
+    const host = surfaces.get("ui-1")!.host;
+    const receipts: { type: string }[] = [];
+    faults.fsync = directorySyncFails;
+    host.proposeState({ type: "proposeState", surfaceId: "ui-1", surfaceGeneration: 1, sourceRevision: 1, operationId: "w.1", baseRevision: 0, operations: [{ op: "set", key: "note", value: "kept or not" }] }, (receipt) => receipts.push(receipt as { type: string }));
+    await until(() => page.one('[data-testid="block-hold"]') !== null || receipts.length > 0, "the block's line or an answer");
+    expect({ receipts, banner: page.one('[data-testid="banner-hold"]')?.dataset.hold ?? null, halted: a.server.notReady?.code ?? null }).toEqual({ receipts: [], banner: "halted", halted: "DURABILITY_UNCONFIRMED" });
+    faults.fsync = undefined;
+    expect(page.one('[data-testid="block-hold"]')!.textContent).toBe("Unconfirmed: the server stopped before it confirmed your last change here. It may or may not be saved. It is settled when the server is back.");
+    // Not a refusal, and nothing was answered to the interface: it shows the change as the person made it.
+    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+    expect(receipts).toEqual([]);
+    expect(page.one('[data-testid="banner-hold"]')).not.toBeNull();
+
+    servers.splice(servers.indexOf(a.server), 1);
+    await a.server.close();
+    const b = await serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
+    // The same request (its id) is answered by the server that is back: the line goes with its receipt.
+    await until(() => receipts.length === 1 && page.one('[data-testid="block-hold"]') === null, "the write to be settled", 20_000);
+    expect(receipts[0]).toMatchObject({ type: "accepted" });
+    expect(b.server.app.read("viewer:test", agentOf(b.server, "a_1").surface!)).toMatchObject({ state: { note: "kept or not" } });
   });
 });

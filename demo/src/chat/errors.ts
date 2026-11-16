@@ -18,6 +18,10 @@ export function sendFailure(error: { status?: number; code?: string; message?: s
   if (error.code === "LOG_REPLACED") return { place: "toast", tone: "warning", title: "Not sent: the server was restarted", description: "It came back with another message log while your message was on its way. Your message is still in the box; send it again." };
   // The message was sent about an interface (target.ts) that the server does not have in this channel.
   if (error.status === 404 && error.code === "NOT_FOUND") return { place: "toast", tone: "warning", title: "Not sent: that interface is not there any more", description: "The message it was in is gone from this channel, so there is nothing to change. Your words are still in the box; send them as a new message." };
+  // The server is up and takes no changes (durability.ts). The banner says why; this is the receipt of one send.
+  if (error.status === 503 && error.code === "NOT_READY") return { place: "toast", tone: "warning", title: "Not sent: the server is not taking changes", description: "It has to be started again first. Your message is still in the box." };
+  // Never shown as a failure by the channel (the message's row says "unconfirmed"); here for completeness.
+  if (error.status === 503 && error.code === "RESULT_UNCONFIRMED") return { place: "toast", tone: "warning", title: "Unconfirmed", description: "The server could not confirm that it saved your message. It may be there after the server is started again; do not write it a second time yet." };
   switch (error.status) {
     case 0:
       return { place: "banner", tone: "warning", title: "Can't reach the demo server", description: "Your message was not sent. It is still in the box; send it again when the server is back." };

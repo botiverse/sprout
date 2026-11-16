@@ -230,7 +230,7 @@ type Watched = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
  * (after the surface has it). The create-if-absent initialisation is not something the
  * person did and is passed through untouched.
  */
-export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook, tell: (outcome: Outcome) => void): T {
+export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook, tell: (outcome: Outcome) => void, waiting?: { started(request: string): void; answered(request: string): void }): T {
   const out: T = { ...adapters };
   const propose = adapters.proposeState;
   if (propose) {
@@ -239,7 +239,10 @@ export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook,
       // Whose request this is, is settled NOW, when its handling starts: a reply may come
       // back synchronously and re-enter the surface, and the book may be written meanwhile.
       const gesture = book.of("write", effect.operationId);
+      // From here until its receipt the write is unanswered (`waiting`: for a server that takes no changes, durability.ts).
+      waiting?.started(`w:${effect.operationId}`);
       propose(effect, (receipt) => {
+        if (outcomeOfWrite(receipt)) waiting?.answered(`w:${effect.operationId}`);
         reply(receipt);
         const outcome = outcomeOfWrite(receipt);
         if (outcome) tell({ ...outcome, gesture });
@@ -250,7 +253,9 @@ export function watchAdapters<T extends Watched>(adapters: T, book: GestureBook,
   if (emit) {
     out.emitAction = (effect, reply) => {
       const gesture = book.of("action", effect.requestId);
+      waiting?.started(`a:${effect.requestId}`);
       emit(effect, (receipt) => {
+        waiting?.answered(`a:${effect.requestId}`);
         reply(receipt);
         const outcome = outcomeOfAction(receipt);
         if (outcome) tell({ ...outcome, gesture });

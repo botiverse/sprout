@@ -203,6 +203,19 @@ export class ServerConnection {
   get logEpoch(): number {
     return this.generation;
   }
+  /** Counts the attempts of `connect` (each socket, each streamed connect, each run of
+   *  long polls is one). */
+  private attempts = 0;
+  /**
+   * The connection attempt that is current: 1, 2, 3... Every event `connect` hands on
+   * comes with the number of the attempt that brought it, so a reader can tell what an
+   * OLD connection said from what the present one says. This is not the log's identity
+   * (`logEpoch`): a server restarted on the same data keeps its log, and is still another
+   * connection, with its own word on whether it is ready (durability.ts).
+   */
+  get connectionGeneration(): number {
+    return this.attempts;
+  }
   private sawLog(logId: string): void {
     if (this.logId !== null && this.logId !== logId) {
       this.generation++;
@@ -467,7 +480,7 @@ export class ServerConnection {
   }
 
   /** The scope's events (stream or long poll), reconnecting with a growing pause. Returns how to stop. */
-  connect(scopeId: string, viewerId: string, onEvent: (event: ServerEvent) => void, onStatus: (status: ConnectionStatus, detail?: string) => void): () => void {
+  connect(scopeId: string, viewerId: string, onEvent: (event: ServerEvent, generation: number) => void, onStatus: (status: ConnectionStatus, detail?: string) => void): () => void {
     if (!this.token) {
       onStatus("no-token");
       return () => undefined;
@@ -482,8 +495,8 @@ export class ServerConnection {
       last = next;
       onStatus(next, detail);
     };
-    /** One event, whichever transport brought it. */
-    const take = (event: ServerEvent) => {
+    /** One event, whichever transport brought it. `generation`: the attempt that did (see `connectionGeneration`). */
+    const take = (event: ServerEvent, generation: number) => {
       if (trace && event.type === "message-text") trace({ k: "recv", t: performance.timeOrigin + performance.now(), transport: this.mode, messageId: event.messageId, offset: event.offset, chars: event.text.length, at: event.at ?? null });
       // Before anything else of this event: what was held of another log goes (logEpoch).
       if ((event.type === "hello" || event.type === "messages") && event.logId !== undefined) this.sawLog(event.logId);
@@ -497,7 +510,7 @@ export class ServerConnection {
         if (!known || known.identity.surfaceGeneration !== event.identity.surfaceGeneration || event.revision > known.revision) this.latest.set(key, event);
         for (const listener of [...(this.pushListeners.get(key) ?? [])]) listener(event);
       }
-      onEvent(event);
+      onEvent(event, generation);
     };
     /** false: asking again cannot help. */
     const refused = async (response: Response): Promise<boolean> => {
@@ -519,6 +532,7 @@ export class ServerConnection {
         } catch {
           return resolve("no-hello");
         }
+        const generation = ++this.attempts;
         let greeted = false;
         let over = false;
         let idle: ReturnType<typeof setTimeout> | undefined;
@@ -561,7 +575,7 @@ export class ServerConnection {
             this.chooser.greeted();
             cursor = frame.next;
             // A fresh connect or a resync brings the greeting (its `hello` says "live"); a resume brings nothing.
-            for (const event of frame.events) take(event);
+            for (const event of frame.events) take(event, generation);
             pause = 500;
             status("live");
             this.setSocket(socket);
@@ -569,7 +583,7 @@ export class ServerConnection {
             // Again is a no-op: the log's numbers only grow.
             if (cursor !== null && frame.seq <= cursor) return;
             cursor = frame.seq;
-            take(frame.event);
+            take(frame.event, generation);
           } else if (frame.type === "beat") say({ type: "pong" });
           else if (frame.type === "generate" || frame.type === "generate-resync" || frame.type === "generate-error") this.wsStreams.get(frame.id)?.(frame);
           else if (frame.type === "error" && frame.code === "UNAUTHORIZED") {
@@ -583,6 +597,7 @@ export class ServerConnection {
     const streamOnce = async (): Promise<"again" | "stop" | "poll"> => {
       // A streamed connect has no numbers: what follows it starts as a fresh connect.
       cursor = null;
+      const generation = ++this.attempts;
       const attempt = new AbortController();
       const abort = () => attempt.abort();
       controller.signal.addEventListener("abort", abort, { once: true });
@@ -602,7 +617,7 @@ export class ServerConnection {
             greeted = true;
             this.chooser.greeted();
           }
-          take(event);
+          take(event, generation);
         });
         if (late) return "poll";
         if (!controller.signal.aborted) status("unreachable", "the event stream ended");
@@ -619,6 +634,7 @@ export class ServerConnection {
 
     /** Long polls until one fails. The cursor outlives a failure: the next poll resumes after it. */
     const pollOn = async (): Promise<"again" | "stop"> => {
+      const generation = ++this.attempts;
       try {
         while (!controller.signal.aborted) {
           const response: Response = await fetch(`${this.base}${query}&poll=1${cursor === null ? "" : `&after=${cursor}`}`, { headers: this.headers(), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]) });
@@ -630,7 +646,7 @@ export class ServerConnection {
             cursor = null;
             continue;
           }
-          for (const event of answer.events) take(event);
+          for (const event of answer.events) take(event, generation);
           cursor = answer.next;
           pause = 500;
           this.chooser.greeted();

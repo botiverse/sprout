@@ -12,6 +12,8 @@ import { SproutSurface } from "@genui/renderer-react";
 import type { ProblemState, SproutCallKind, SproutHostAdapters, SproutTiming } from "@genui/renderer-react";
 import type { FrameResult, Prepared } from "@genui/session";
 import type { ChatAgentMessage } from "../../../demo-server/src/wire";
+import { blockHoldWords } from "../durability";
+import type { ServerHold } from "../durability";
 import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
@@ -68,6 +70,8 @@ export interface ChatBlockProps {
   autoLive: boolean;
   /** "Change this interface": the next message is to be about this one. Absent: not offered. */
   onChange?: ((messageId: string) => void) | undefined;
+  /** The server is up but takes no changes (durability.ts): the block says that its writes wait. */
+  hold?: ServerHold | null | undefined;
 }
 
 interface Info {
@@ -123,7 +127,7 @@ function Placeholder({ children }: { children: ReactNode }) {
   );
 }
 
-export const ChatBlock = memo(function ChatBlock({ engine, message, input, connection, viewerId, host, autoLive, onChange }: ChatBlockProps) {
+export const ChatBlock = memo(function ChatBlock({ engine, message, input, connection, viewerId, host, autoLive, onChange, hold }: ChatBlockProps) {
   const identity = message.surface!;
   const [opened, setOpened] = useState(false);
   const live = autoLive || opened;
@@ -137,10 +141,10 @@ export const ChatBlock = memo(function ChatBlock({ engine, message, input, conne
       </div>
     );
   }
-  return <LiveBlock key={`${identity.surfaceId}:${identity.surfaceGeneration}`} engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} onChange={onChange} />;
+  return <LiveBlock key={`${identity.surfaceId}:${identity.surfaceGeneration}`} engine={engine} message={message} input={input} connection={connection} viewerId={viewerId} host={host} onChange={onChange} hold={hold} />;
 });
 
-function LiveBlock({ engine, message, input, connection, viewerId, host, onChange }: Omit<ChatBlockProps, "autoLive" | "engine"> & { engine: Prepared }) {
+function LiveBlock({ engine, message, input, connection, viewerId, host, onChange, hold }: Omit<ChatBlockProps, "autoLive" | "engine"> & { engine: Prepared }) {
   const identity = message.surface!;
   const lines = useRef<string[]>([]);
   const dirty = useRef(false);
@@ -167,7 +171,26 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // requests are one gesture is read from the surface's results (onResult below). Nothing of
   // this depends on which state bridge the pane is.
   const [book] = useState(() => new GestureBook());
-  const fullHost = useMemo(() => (pane ? { ...host, ...watchAdapters(pane.adapters, book, (outcome) => noticed(reduceNotice(noticeState.current, outcome))) } : host), [host, pane, book, noticed]);
+  // The requests of this block that have no receipt yet, and whether each was made before or
+  // while the page knew that the server takes no changes. Drawn only while there is a hold
+  // (or when one of them is answered after one), so ordinary writes add no renders.
+  const holdRef = useRef<ServerHold | null>(hold ?? null);
+  holdRef.current = hold ?? null;
+  const unanswered = useRef(new Map<string, "before" | "during">());
+  const heldOnce = useRef(false);
+  if (hold) heldOnce.current = true;
+  const [, setWaited] = useState(0);
+  const [waiting] = useState(() => ({
+    started(request: string) {
+      // A request that comes again under its id (a retry) is the request it was.
+      if (!unanswered.current.has(request)) unanswered.current.set(request, holdRef.current ? "during" : "before");
+      if (holdRef.current) setWaited((n) => n + 1);
+    },
+    answered(request: string) {
+      if (unanswered.current.delete(request) && heldOnce.current) setWaited((n) => n + 1);
+    },
+  }));
+  const fullHost = useMemo(() => (pane ? { ...host, ...watchAdapters(pane.adapters, book, (outcome) => noticed(reduceNotice(noticeState.current, outcome)), waiting) } : host), [host, pane, book, noticed, waiting]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
   // refs and drawn on a timer, so the readout adds no renders to the path it measures.
@@ -216,6 +239,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // The tag beside "Details" is for what a reader should know about; an unfinished source's
   // own complaints while it streams are listed inside, not flagged.
   const codes = [...new Set(diagnostics.current.filter((entry) => !entry.expected).map((entry) => entry.diagnostic.code))];
+  const kinds = [...unanswered.current.values()];
+  const holdLine = blockHoldWords(hold ?? null, { before: kinds.filter((kind) => kind === "before").length, during: kinds.filter((kind) => kind === "during").length });
   const label = (
     <span className="chat-frame-label">
       <span>Interface generated by Sprout agent</span>
@@ -249,16 +274,18 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
         />
       </GrowBox>
       {/* Always there, so that a reader's screen reader is told when a line appears in it. */}
-      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice || earlier ? "" : undefined}>
-        {notice || earlier ? (
+      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice || earlier || holdLine ? "" : undefined}>
+        {notice || earlier || holdLine ? (
           <>
             <AlertIcon width={14} height={14} />
             <span className="chat-block-notice-lines">
+              {/* The server takes no changes: what that means for this interface. Not a refusal, and not dismissible: it goes with the hold. */}
+              {holdLine ? <span data-testid="block-hold">{holdLine}</span> : null}
               {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
               {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
               {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
             </span>
-            <Button type="button" variant="ghost" size="icon-md" className="chat-block-notice-dismiss" aria-label="Dismiss this notice" title="Dismiss" data-testid="block-notice-dismiss" onClick={() => noticed(dismissNotice(noticeState.current))}><CloseIcon width={13} height={13} /></Button>
+            {notice || earlier ? <Button type="button" variant="ghost" size="icon-md" className="chat-block-notice-dismiss" aria-label="Dismiss this notice" title="Dismiss" data-testid="block-notice-dismiss" onClick={() => noticed(dismissNotice(noticeState.current))}><CloseIcon width={13} height={13} /></Button> : null}
           </>
         ) : null}
       </div>

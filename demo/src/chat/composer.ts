@@ -34,6 +34,8 @@ export interface ComposerInput {
   /** This composer's own send has no answer yet. */
   sending: boolean;
   text: string;
+  /** The server is up but takes no changes (durability.ts): the sentence for it. */
+  hold?: string | null | undefined;
 }
 export interface ComposerStatus {
   /** The text field cannot be typed in. */
@@ -46,6 +48,8 @@ export interface ComposerStatus {
 export function composerStatus(input: ComposerInput): ComposerStatus {
   const blocked = (reason: string, disabled = true): ComposerStatus => ({ disabled, canSend: false, reason });
   if (!input.hasToken) return blocked("You need the demo's access link to write here: open the page with the #token=… address the server printed when it started.");
+  // Said before "can't be reached": a server that answers, and says why it takes nothing, is not unreachable.
+  if (input.hold) return blocked(input.hold);
   if (input.link === "connecting") return blocked("Connecting to the demo server…");
   if (input.link === "unreachable" || input.link === "no-token") return blocked("The demo server can't be reached right now. You can write again when it is back.");
   if (input.sending) return blocked("Sending…");

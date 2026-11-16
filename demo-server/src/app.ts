@@ -98,6 +98,8 @@ interface HostState {
    *  clientMessageId must stay the old message); at `maxMessages` new sends are refused. */
   messages: Record<string, ChatMessage[]>;
   messageSeq: number;
+  /** The identity of this log (wire.ts, `hello`): random, made with the file. */
+  logId: string;
 }
 interface FileShape {
   format: 1;
@@ -140,7 +142,7 @@ const authorizer: HostAuthorizer = {
 const ENGINE_OPTIONS = { allowedActions: new Set(Object.keys(DECLARED_ACTIONS)) };
 
 function emptyHost(): HostState {
-  return { surfaces: [], deliveries: {}, turns: {}, generateSeq: 0, known: [], messages: {}, messageSeq: 0 };
+  return { surfaces: [], deliveries: {}, turns: {}, generateSeq: 0, known: [], messages: {}, messageSeq: 0, logId: newSecret().slice(0, 24) };
 }
 
 function parseFile(text: string): FileShape {
@@ -193,6 +195,8 @@ export class DemoApp {
   private readonly bridges = new Map<string, AgentTools>();
   private dead = false;
   private knownSet = new Set<string>();
+  /** For a file written before logs had an identity: one per process, until a write keeps it. */
+  private readonly fallbackLogId = newSecret().slice(0, 24);
   readonly system: string;
 
   constructor(private readonly options: AppOptions) {
@@ -273,6 +277,7 @@ export class DemoApp {
     this.host.known ??= [];
     this.host.messages ??= {};
     this.host.messageSeq ??= 0;
+    this.host.logId ??= this.fallbackLogId;
     this.knownSet = new Set(this.host.known);
     // What the file says is delivered IS durably recorded.
     for (const [actionId, delivery] of Object.entries(this.host.deliveries)) if (delivery.status === "done" || delivery.status === "failed") this.settled.add(actionId);
@@ -404,8 +409,8 @@ export class DemoApp {
     const events: ServerEvent[] = [];
     // The message log first (wire.ts): a `hello` that no `messages` came before says "none".
     const messages = this.host.messages[scopeId];
-    if (messages?.length) events.push({ type: "messages", scopeId, messages: messages.map(copyMessage) });
-    events.push({ type: "hello", scopeId, provider: this.provider.name });
+    if (messages?.length) events.push({ type: "messages", scopeId, messages: messages.map(copyMessage), logId: this.host.logId });
+    events.push({ type: "hello", scopeId, provider: this.provider.name, logId: this.host.logId });
     for (const identity of this.host.surfaces) {
       if (identity.scopeId !== scopeId) continue;
       const snapshot = this.read(AGENT_ACTOR, identity);

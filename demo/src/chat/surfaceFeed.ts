@@ -52,6 +52,12 @@ export class SurfaceFeed {
     return next;
   }
 
+  /** The message is gone: a run that was not ended is cancelled, nothing more is appended. */
+  dispose(): void {
+    if (this.run && !this.ended) this.run.cancel("the message is no longer in the channel");
+    this.ended = true;
+  }
+
   /** What the message's surface is given now. The same object as last time when nothing changed. */
   sync(message: ChatAgentMessage): FeedInput {
     if (!message.surface) return this.keep(NONE);
@@ -101,14 +107,34 @@ export class SurfaceFeed {
   }
 }
 
-/** The feeds of one viewer's messages, by message id. */
+/**
+ * The feeds of one viewer's messages, by message id. A feed lives exactly as long as its
+ * message is in the authoritative log: a message that is no longer there loses its feed
+ * (its unfinished run is cancelled), and when the log itself was replaced (`epoch`, see
+ * chatStore) every feed goes, so an id that comes again (`a_1` after a server was started
+ * on an empty data directory) starts from nothing.
+ */
 export class FeedRegistry {
   private readonly feeds = new Map<string, SurfaceFeed>();
   private readonly inputs = new Map<string, FeedInput>();
+  private epoch = 0;
   constructor(private readonly makeStream: () => SourceStream) {}
 
+  private drop(id: string): void {
+    this.feeds.get(id)?.dispose();
+    this.feeds.delete(id);
+    this.inputs.delete(id);
+  }
+
   /** Call with the log after every change, outside React's render. */
-  sync(messages: readonly { kind: string; id: string }[]): void {
+  sync(messages: readonly { kind: string; id: string }[], epoch = this.epoch): void {
+    if (epoch !== this.epoch) {
+      this.epoch = epoch;
+      for (const id of [...this.feeds.keys()]) this.drop(id);
+    } else if (this.feeds.size > 0) {
+      const present = new Set(messages.map((m) => m.id));
+      for (const id of [...this.feeds.keys()]) if (!present.has(id)) this.drop(id);
+    }
     for (const message of messages) {
       if (message.kind !== "agent") continue;
       const agent = message as ChatAgentMessage;

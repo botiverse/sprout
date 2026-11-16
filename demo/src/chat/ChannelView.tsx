@@ -102,7 +102,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const put = useCallback((next: ChatState) => {
     if (next === chatRef.current) return;
     chatRef.current = next;
-    registry.sync(next.messages);
+    registry.sync(next.messages, next.epoch);
     setChat(next);
   }, [registry]);
 
@@ -308,7 +308,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
             ) : null}
             {chat.messages.map((message) => (
               <MessageRow
-                key={message.id}
+                // The log's epoch is in the key: a message id that comes again from ANOTHER log
+                // (chatStore) is another row, so the old one's surface, guest instance and
+                // coordinator are disposed and nothing of it is reused.
+                key={`${chat.epoch}:${message.id}`}
                 message={message}
                 replies={replies.get(message.id) ?? NO_REPLIES}
                 origin={message.kind === "agent" && message.cause.kind === "action" ? ((byId.get(message.cause.messageId) as ChatAgentMessage | undefined) ?? null) : null}

@@ -97,7 +97,7 @@ describe("GET /api/events?poll=1", () => {
     const a = await events("a");
     const b = await events("b");
     // The first answer is what a streaming connect sends first, and it ends at once.
-    expect(a.events).toEqual([{ type: "hello", scopeId: "msg-1", provider: "scripted", seq: a.next }]);
+    expect(a.events).toEqual([{ type: "hello", scopeId: "msg-1", provider: "scripted", logId: expect.any(String), seq: a.next }]);
     expect(b.events.map((e) => e.type)).toEqual(["hello"]);
 
     // Both viewers are waiting when the write happens: both are answered by it.

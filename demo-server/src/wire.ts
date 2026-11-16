@@ -157,7 +157,11 @@ export interface TurnEntry {
 
 /** The events of GET /api/events (SSE `event:` is the `type`). */
 export type ServerEvent =
-  | { type: "hello"; scopeId: string; provider: string }
+  /** `logId`: the identity of the server's durable log (made with its data file, kept
+   *  across restarts of the same data directory). Message ids and surface ids are only
+   *  unique INSIDE one log: a server started on an empty directory gives out `a_1` /
+   *  `ui-1` again. A reader that sees another `logId` drops everything it held. */
+  | { type: "hello"; scopeId: string; provider: string; logId?: string }
   | ({ type: "snapshot" } & StatePush)
   | { type: "turn-start"; scopeId: string; turnId: string; cause: TurnCause }
   | { type: "turn-text"; scopeId: string; turnId: string; text: string }
@@ -165,7 +169,7 @@ export type ServerEvent =
   | { type: "turn-end"; scopeId: string; turnId: string; status: "done" | "failed"; error?: string }
   /** The channel's whole message log, oldest first. Sent on connect BEFORE `hello`, and
    *  only when the channel has messages: a `hello` without it means "no messages". */
-  | { type: "messages"; scopeId: string; messages: ChatMessage[] }
+  | { type: "messages"; scopeId: string; messages: ChatMessage[]; logId?: string }
   /** One message, whole: new, or changed (its `version` grew). */
   | { type: "message"; scopeId: string; message: ChatMessage }
   /** More text of a running agent message ("stream" delivery only): `text` starts at the

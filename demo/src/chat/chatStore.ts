@@ -12,7 +12,12 @@
  *   - `message-text` appends at its offset. Text that is already there is not added again;
  *     text that would leave a hole is not taken (the whole message follows when the turn
  *     ends, and on every reconnect);
- *   - an object that did not change is the same object afterwards (rows are memoised on it).
+ *   - an object that did not change is the same object afterwards (rows are memoised on it);
+ *   - message ids are unique only inside ONE server log. `messages` and `hello` carry the
+ *     log's identity (`logId`); when it is not the one held, or when the log is emptied (a
+ *     `hello` with no `messages` before it), nothing held is kept or reused and `epoch`
+ *     grows: the view keys its rows and its feeds by it, so a new `a_1` of another log is
+ *     never drawn with what an old `a_1` left behind.
  */
 import type { ChatAgentMessage, ChatMessage, ChatSendResponse, ServerEvent } from "../../../demo-server/src/wire";
 
@@ -23,9 +28,13 @@ export interface ChatState {
   fresh: boolean;
   /** Oldest first, by `seq`. */
   messages: readonly ChatMessage[];
+  /** The server log these messages are of (null: not said yet, or a server that says none). */
+  logId: string | null;
+  /** Grows whenever what is held was dropped as a whole (another log, or the log emptied). */
+  epoch: number;
 }
 
-export const EMPTY_CHAT: ChatState = { loaded: false, fresh: false, messages: [] };
+export const EMPTY_CHAT: ChatState = { loaded: false, fresh: false, messages: [], logId: null, epoch: 0 };
 
 const textOf = (message: ChatMessage): string => message.text;
 
@@ -49,7 +58,10 @@ function upsert(messages: readonly ChatMessage[], next: ChatMessage): readonly C
 
 export function reduceChat(state: ChatState, event: ServerEvent): ChatState {
   if (event.type === "messages") {
-    const held = new Map(state.messages.map((m) => [m.id, m]));
+    const logId = event.logId ?? state.logId;
+    // Another log: its ids mean other messages. Nothing held is compared or kept.
+    const other = state.logId !== null && logId !== state.logId;
+    const held = new Map(other ? [] : state.messages.map((m) => [m.id, m]));
     // The server's log as it is now. A copy held here that says exactly the same stays the same object.
     const messages = [...event.messages]
       .sort((a, b) => a.seq - b.seq)
@@ -57,11 +69,15 @@ export function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         const old = held.get(m.id);
         return old && old.version === m.version && textOf(old) === textOf(m) ? old : m;
       });
-    return { loaded: state.loaded, fresh: true, messages };
+    return { loaded: state.loaded, fresh: true, messages, logId, epoch: other ? state.epoch + 1 : state.epoch };
   }
   if (event.type === "hello") {
-    if (state.loaded && state.fresh) return { ...state, fresh: false };
-    return { loaded: true, fresh: false, messages: state.fresh ? state.messages : [] };
+    const logId = event.logId ?? state.logId;
+    // `messages` of this connect already took the log (and its identity) over.
+    if (state.fresh) return { ...state, loaded: true, fresh: false, logId };
+    // No log came before this hello: the channel is empty. What was held is of the past.
+    const dropped = state.messages.length > 0 || (state.logId !== null && logId !== state.logId);
+    return { loaded: true, fresh: false, messages: dropped ? [] : state.messages, logId, epoch: dropped ? state.epoch + 1 : state.epoch };
   }
   if (event.type === "message") {
     const messages = upsert(state.messages, event.message);

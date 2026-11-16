@@ -13,6 +13,7 @@ import { parseInline, parseProse, splitMessage } from "../../demo/src/chat/prose
 import { StickToEnd, atEnd } from "../../demo/src/chat/scrollStick";
 import { FeedRegistry, SurfaceFeed } from "../../demo/src/chat/surfaceFeed";
 import type { ChatAgentMessage, ChatMessage, ChatUserMessage, ServerEvent } from "../src/wire";
+import { cleanDirs, makeApp, tempDir } from "./helpers";
 
 const SCOPE = "channel";
 const user = (seq: number, text = "hi"): ChatUserMessage => ({ kind: "user", id: `u_${seq}`, seq, version: 1, at: 1000 + seq, actorId: "viewer:you-abc", clientMessageId: `client-${seq}`, text });
@@ -25,7 +26,7 @@ const delta = (messageId: string, offset: number, text: string): ServerEvent => 
 describe("the message log reducer", () => {
   it("is not loaded until hello; a hello without a log before it is an empty channel", () => {
     expect(EMPTY_CHAT.loaded).toBe(false);
-    expect(run([hello])).toEqual({ loaded: true, fresh: false, messages: [] });
+    expect(run([hello])).toEqual({ loaded: true, fresh: false, messages: [], logId: null, epoch: 0 });
   });
 
   it("the log sent before hello is the channel, oldest first", () => {
@@ -231,6 +232,122 @@ describe("how a message's interface gets its source", () => {
     registry.sync([user(1), agent(2, { text: TEXT, status: "done", source: SOURCE, sourceRevision: 1, version: 2 }), reply]);
     expect(registry.input("a_2")).toBe(first);
     expect(registry.input("unknown")).toEqual({ kind: "none" });
+  });
+
+  // The reducer and the registry together, as ChannelView's `put` uses them.
+  const page = () => {
+    const made: { stream: ReturnType<typeof createSourceStream>; events: SourceStreamEvent[] }[] = [];
+    const registry = new FeedRegistry(() => {
+      const stream = createSourceStream();
+      const events: SourceStreamEvent[] = [];
+      stream.subscribe((event) => void events.push(event));
+      made.push({ stream, events });
+      return stream;
+    });
+    let state = EMPTY_CHAT;
+    const take = (...events: ServerEvent[]) => {
+      for (const event of events) {
+        state = reduceChat(state, event);
+        registry.sync(state.messages, state.epoch);
+      }
+      return state;
+    };
+    return { registry, made, take, state: () => state };
+  };
+  const OTHER = "export default function B() {\n  return <Button>other</Button>;\n}\n";
+  const OTHER_TEXT = `Another.\n\n\`\`\`genui id=ui-2\n${OTHER}\`\`\`\n`;
+
+  it("the log emptied (a server started on an empty directory), then the SAME message id with another source: a new feed, nothing of the old one", () => {
+    const p = page();
+    p.take(hello, whole(user(1)), whole(agent(2)), delta("a_2", 0, TEXT), whole(agent(2, { text: TEXT, status: "done", version: 2, source: SOURCE, sourceRevision: 1 })));
+    const old = p.registry.input("a_2");
+    expect(old.kind === "stream" && [old.stream.text, old.stream.state]).toEqual([SOURCE, "finished"]);
+    const epoch = p.state().epoch;
+
+    // The reconnect: hello with no log before it.
+    p.take(hello);
+    expect(p.state().messages).toEqual([]);
+    expect(p.state().epoch).toBe(epoch + 1);
+    expect(p.registry.input("a_2")).toEqual({ kind: "none" });
+
+    // The new server's first answer has the old one's ids.
+    p.take(whole(user(1, "again")), whole(agent(2)), delta("a_2", 0, OTHER_TEXT.slice(0, 40)));
+    const fresh = p.registry.input("a_2");
+    expect(fresh.kind).toBe("stream");
+    expect(fresh).not.toBe(old);
+    expect(fresh.kind === "stream" && old.kind === "stream" && fresh.stream !== old.stream).toBe(true);
+    expect(p.made).toHaveLength(2);
+    p.take(delta("a_2", 40, OTHER_TEXT.slice(40)));
+    expect(fresh.kind === "stream" && [fresh.stream.text, fresh.stream.state]).toEqual([OTHER, "open"]);
+    p.take(whole(agent(2, { text: OTHER_TEXT, status: "done", version: 2, source: OTHER, sourceRevision: 1 })));
+    expect(p.registry.input("a_2")).toBe(fresh);
+    expect(fresh.kind === "stream" && [fresh.stream.text, fresh.stream.state]).toEqual([OTHER, "finished"]);
+    expect(p.made[1]!.events.filter((e) => e.type === "finish")).toEqual([{ type: "finish", length: OTHER.length }]);
+    // The old handle got nothing after its own end.
+    expect(p.made[0]!.stream.text).toBe(SOURCE);
+    expect(p.made[0]!.events.filter((e) => e.type === "finish")).toHaveLength(1);
+  });
+
+  it("another log identity with messages in it (no empty hello in between): the held log and every feed are dropped; the same identity keeps them", () => {
+    const hi = (logId: string): ServerEvent => ({ type: "hello", scopeId: SCOPE, provider: "scripted", logId });
+    const log = (logId: string, messages: ChatMessage[]): ServerEvent => ({ type: "messages", scopeId: SCOPE, messages, logId });
+    const p = page();
+    // Watched while it was written, still running when the connection is lost.
+    p.take(hi("log-A"), whole(user(1)), whole(agent(2)), delta("a_2", 0, TEXT.slice(0, 50)));
+    const old = p.registry.input("a_2");
+    expect(old.kind).toBe("stream");
+    const row = p.state().messages[1];
+
+    // A reconnect to the SAME log: same objects, same feed, same epoch.
+    p.take(log("log-A", [user(1), agent(2, { text: TEXT.slice(0, 50) })]), hi("log-A"));
+    expect(p.state().epoch).toBe(0);
+    expect(p.state().messages[1]).toBe(row);
+    expect(p.registry.input("a_2")).toBe(old);
+
+    // Another log whose a_2 is running too, with the same version and another text.
+    p.take(log("log-B", [user(1, "other"), agent(2, { text: OTHER_TEXT.slice(0, 50) })]), hi("log-B"));
+    expect(p.state()).toMatchObject({ logId: "log-B", epoch: 1, loaded: true });
+    expect(p.state().messages[1]).not.toBe(row);
+    expect(p.state().messages[1]!.text).toBe(OTHER_TEXT.slice(0, 50));
+    const fresh = p.registry.input("a_2");
+    expect(fresh.kind === "stream" && old.kind === "stream" && fresh.stream !== old.stream).toBe(true);
+    // The old run was ended (cancelled), never finished, and takes nothing more.
+    expect(old.kind === "stream" && old.stream.state).toBe("cancelled");
+    p.take(delta("a_2", 50, OTHER_TEXT.slice(50)), whole(agent(2, { text: OTHER_TEXT, status: "done", version: 2, source: OTHER, sourceRevision: 1 })));
+    expect(fresh.kind === "stream" && [fresh.stream.text, fresh.stream.state]).toEqual([OTHER, "finished"]);
+    expect(old.kind === "stream" && old.stream.text).toBe(TEXT.slice(0, 50).split("\n").slice(3).join("\n"));
+  });
+
+  it("a message that is no longer in the log loses its feed", () => {
+    const registry = new FeedRegistry(createSourceStream);
+    registry.sync([user(1), agent(2, { text: TEXT }), user(3), agent(4, { text: TEXT })]);
+    const kept = registry.input("a_4");
+    const gone = registry.input("a_2");
+    registry.sync([user(3), agent(4, { text: TEXT })]);
+    expect(registry.input("a_2")).toEqual({ kind: "none" });
+    expect(gone.kind === "stream" && gone.stream.state).toBe("cancelled");
+    expect(registry.input("a_4")).toBe(kept);
+  });
+
+  it("the server says its log's identity: the same after a restart on the same directory, another on an empty one", () => {
+    const idOf = (dir: string): string => {
+      const app = makeApp(dir);
+      const events: ServerEvent[] = [];
+      app.subscribe(SCOPE, (event) => void events.push(event));
+      // Something durable, so the file (and the identity in it) exists.
+      void app.generate("viewer:a", { viewerId: "a", prompt: "a to-do list" }, () => undefined, new AbortController().signal, { scopeId: SCOPE, clientMessageId: "c1", delivery: "stream" });
+      app.kill();
+      const said = events.filter((e) => e.type === "hello" || e.type === "messages").map((e) => (e.type === "hello" || e.type === "messages" ? e.logId : undefined));
+      // The log (when there is one) and the hello say the same identity.
+      expect(new Set(said).size).toBe(1);
+      return said[0] ?? "";
+    };
+    const dir = tempDir();
+    const a = idOf(dir);
+    expect(a).toMatch(/^[0-9a-f]{24}$/);
+    expect(idOf(dir)).toBe(a);
+    expect(idOf(tempDir())).not.toBe(a);
+    cleanDirs();
   });
 });
 

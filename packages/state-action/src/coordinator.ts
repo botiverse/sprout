@@ -261,6 +261,7 @@ export function sha256HexSync(text: string): string {
 
 const ISSUED_TOKENS = new WeakSet<UserActivationToken>();
 const CONSUMED_TOKENS = new WeakSet<UserActivationToken>();
+const TOKEN_BINDING_GENERATION = new WeakMap<UserActivationToken, number>();
 
 function isExactSafeNonNegativeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -897,7 +898,7 @@ export class ClientStateSession {
   private readonly diagnostics: SurfaceDiagnostic[] = [];
   private readonly coordinatorListeners = new Set<(change: CoordinatorChange) => void>();
   private readonly outboundListeners = new Set<(proposal: ProposeStateInput) => void>();
-  private readonly activeMintedTokens = new Set<UserActivationToken>();
+  private bindingGeneration = 1;
 
   constructor(options: ClientStateSessionOptions) {
     this.identity = options.identity ? cloneIdentity(options.identity) : null;
@@ -980,11 +981,7 @@ export class ClientStateSession {
       allowedAction: params?.allowedAction,
       nowMs: params?.nowMs,
     });
-    if (this.activeMintedTokens.size >= 64) {
-      const oldest = this.activeMintedTokens.values().next().value;
-      if (oldest) this.activeMintedTokens.delete(oldest);
-    }
-    this.activeMintedTokens.add(token);
+    TOKEN_BINDING_GENERATION.set(token, this.bindingGeneration);
     return token;
   }
 
@@ -1579,10 +1576,7 @@ export class ClientStateSession {
   }
 
   private invalidateMintedTokens(): void {
-    for (const tok of this.activeMintedTokens) {
-      CONSUMED_TOKENS.add(tok);
-    }
-    this.activeMintedTokens.clear();
+    this.bindingGeneration += 1;
   }
 
   private handleSourceSwitchIfNeeded(nextSourceRevision: number): void {
@@ -2425,9 +2419,6 @@ export class ClientStateSession {
 
     if (outcome.kind === "conflict") {
       if (this.inFlight?.operationId !== outcome.operationId) {
-        if (isExactSafeNonNegativeInt(outcome.revision) && outcome.revision > this.confirmedRevision && isSafePlainObject(outcome.state)) {
-          return { applied: false, state: this.applyAuthoritativePush(outcome.revision, outcome.state, outcome.identity) };
-        }
         this.diagnostics.push(
           makeDiagnostic("STALE_RECEIPT", "state", `Ignored stale conflict receipt "${outcome.operationId}"`, surfaceId),
         );
@@ -2473,31 +2464,22 @@ export class ClientStateSession {
       return { applied: true, state: this.effectiveState() };
     }
 
-    // Denied: drop the denied operation and every subsequent operation/action that depended on it
-    let deniedDropped: PendingOverlayEntry[] = [];
-    if (this.inFlight?.operationId === outcome.operationId) {
-      deniedDropped = this.visiblePendingEntries();
-      if (deniedDropped.length === 0) {
-        deniedDropped = [this.inFlight];
-      }
-      this.discardedDrafts = deniedDropped;
-      this.clearInFlight();
-      this.queued = [];
-      this.cancelDeferredAction("not_sent", `Action not sent: preceding state write was denied (${outcome.code})`);
-    } else {
-      const idx = this.queued.findIndex((p) => p.operationId === outcome.operationId);
-      if (idx >= 0) {
-        deniedDropped = this.queued.slice(idx);
-        this.discardedDrafts = deniedDropped;
-        this.queued = this.queued.slice(0, idx);
-        this.cancelDeferredAction("not_sent", `Action not sent: queued state write was denied (${outcome.code})`);
-      } else {
-        this.diagnostics.push(
-          makeDiagnostic("STALE_RECEIPT", "state", `Ignored unmatched denial for "${outcome.operationId}"`, surfaceId),
-        );
-        return { applied: false, state: this.effectiveState() };
-      }
+    // Denied: only an active in-flight write can legitimately receive a server denial;
+    // unsent `queued` drafts have never left the client, so a denial naming a queued ID is rejected as stale/unmatched (`R4a`).
+    if (this.inFlight?.operationId !== outcome.operationId) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "state", `Ignored unmatched denial for "${outcome.operationId}"`, surfaceId),
+      );
+      return { applied: false, state: this.effectiveState() };
     }
+    let deniedDropped: PendingOverlayEntry[] = this.visiblePendingEntries();
+    if (deniedDropped.length === 0) {
+      deniedDropped = [this.inFlight];
+    }
+    this.discardedDrafts = deniedDropped;
+    this.clearInFlight();
+    this.queued = [];
+    this.cancelDeferredAction("not_sent", `Action not sent: preceding state write was denied (${outcome.code})`);
     this.diagnostics.push(makeDiagnostic(outcome.code, "state", outcome.message, surfaceId));
     if (deniedDropped.length > 0) {
       this.emitCoordinatorChange({
@@ -2706,6 +2688,22 @@ export class ClientStateSession {
       const diagnostic = makeDiagnostic("UNKNOWN_ACTION", "action", "Invalid action name", surfaceId);
       this.diagnostics.push(diagnostic);
       return { ok: false, diagnostic };
+    }
+
+    // Check unforgeable binding generation BEFORE `verifyUserActivationToken` so a token from an
+    // unbound/prior incarnation NEVER passes even when >64 tokens were minted on a colliding numeric tuple!
+    if (params.activationToken && typeof params.activationToken === "object") {
+      const tokGen = TOKEN_BINDING_GENERATION.get(params.activationToken as UserActivationToken);
+      if (tokGen !== undefined && tokGen !== this.bindingGeneration) {
+        const diagnostic = makeDiagnostic(
+          "STALE_ACTIVATION_TOKEN",
+          "action",
+          "UserActivationToken belongs to a retired or prior source binding generation",
+          surfaceId,
+        );
+        this.diagnostics.push(diagnostic);
+        return { ok: false, diagnostic };
+      }
     }
 
     const gesture = verifyUserActivationToken(params.activationToken, {
@@ -2937,9 +2935,13 @@ export class ClientStateSession {
     }
 
     const tracked = this.trackedActions.get(outcome.requestId);
-    if (!tracked || tracked.origin !== "submitted") {
+    if (
+      !tracked ||
+      tracked.origin !== "submitted" ||
+      (tracked.submissionStatus !== "submitting" && tracked.submissionStatus !== "uncertain")
+    ) {
       this.diagnostics.push(
-        makeDiagnostic("STALE_RECEIPT", "action", `Ignored untracked action outcome "${outcome.requestId}"`, surfaceId),
+        makeDiagnostic("STALE_RECEIPT", "action", `Ignored untracked or already-settled action outcome "${outcome.requestId}"`, surfaceId),
       );
       return { applied: false, state: this.effectiveState() };
     }

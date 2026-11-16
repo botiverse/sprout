@@ -209,8 +209,8 @@ export interface SurfaceHostAdapters {
 export interface BridgeResultInfo {
   readonly revisionSpace?: "authority" | "local" | "preview" | string;
   readonly sourceRevision?: number | null;
-  /** Optional `Surface` instance / mount incarnation handle so retired incarnations cannot re-bind or advance frames. */
-  readonly surface?: unknown;
+  /** Optional `Surface` object incarnation handle (weakly retained) so retired incarnations cannot re-bind or advance frames. */
+  readonly surface?: object | null;
 }
 
 export interface SurfaceHostBridge {
@@ -219,7 +219,7 @@ export interface SurfaceHostBridge {
   readonly adapters: SurfaceHostAdapters;
   onResult(result: BridgeFrameResultLike, kind: string, info?: BridgeResultInfo): void;
   /**
-   * Explicitly binds (or re-binds after `unbindSource`) the active `Surface` incarnation and real
+   * Explicitly binds (or re-binds after `unbindSource`) the active `Surface` object incarnation and real
    * host `sourceRevision` (`source-unbind-api.md`), invalidating any old gesture tokens even when
    * numeric frame tuples coincide.
    */
@@ -228,7 +228,7 @@ export interface SurfaceHostBridge {
     readonly runtimeEpoch?: number;
     readonly frameRevision?: number;
     readonly finished: boolean;
-    readonly surface?: unknown;
+    readonly surface?: object | null;
   }): boolean;
   /**
    * Retires the bridge's active source binding synchronously and idempotently without fabricating a
@@ -283,6 +283,7 @@ interface InFlightStateTrack {
   reply: (receipt: BridgeStateReceipt) => void;
   timerId: unknown | null;
   sendGeneration: number;
+  handedToTransport: boolean;
 }
 
 interface InFlightActionTrack {
@@ -296,6 +297,7 @@ interface InFlightActionTrack {
   readonly retryResultListeners: Array<(receipt: BridgeResultReceipt) => void>;
   timerId: unknown | null;
   sendGeneration: number;
+  handedToTransport: boolean;
   uncertain: boolean;
 }
 
@@ -358,51 +360,23 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
   let dispatchSeq = 0;
   let latestSourceRevision: number | null = null;
   let committedFrame: { sourceRevision: number; runtimeEpoch: number; frameRevision: number } | null = null;
-  let currentIncarnation: unknown = undefined;
+  let currentIncarnation: object | null | undefined = undefined;
   let pendingToken: UserActivationToken | null = null;
   let pendingTokenClearTimer: unknown | null = null;
 
+  // WeakSet of retired `Surface` object incarnations (`R5`): zero capacity eviction and zero GC retention!
   const retiredObjectIncarnations = new WeakSet<object>();
-  const retiredPrimitiveIncarnations = new Set<string | symbol | number>();
-  const handedToTransportOpIds = new Set<string>();
-  const handedToTransportActIds = new Set<string>();
 
   const isRetiredIncarnation = (inc: unknown): boolean => {
     if (inc === undefined || inc === null) return false;
-    if (typeof inc === "object") return retiredObjectIncarnations.has(inc);
-    if (typeof inc === "string" || typeof inc === "symbol" || typeof inc === "number") {
-      return retiredPrimitiveIncarnations.has(inc);
-    }
-    return false;
+    if (typeof inc !== "object") return true;
+    return retiredObjectIncarnations.has(inc);
   };
 
   const retireIncarnation = (inc: unknown): void => {
-    if (inc === undefined || inc === null) return;
-    if (typeof inc === "object") {
+    if (inc !== undefined && inc !== null && typeof inc === "object") {
       retiredObjectIncarnations.add(inc);
-    } else if (typeof inc === "string" || typeof inc === "symbol" || typeof inc === "number") {
-      if (retiredPrimitiveIncarnations.size >= 256 && !retiredPrimitiveIncarnations.has(inc)) {
-        const oldest = retiredPrimitiveIncarnations.values().next().value;
-        if (oldest !== undefined) retiredPrimitiveIncarnations.delete(oldest);
-      }
-      retiredPrimitiveIncarnations.add(inc);
     }
-  };
-
-  const rememberHandedOpId = (opId: string): void => {
-    if (handedToTransportOpIds.size >= 256 && !handedToTransportOpIds.has(opId)) {
-      const oldest = handedToTransportOpIds.values().next().value;
-      if (oldest !== undefined) handedToTransportOpIds.delete(oldest);
-    }
-    handedToTransportOpIds.add(opId);
-  };
-
-  const rememberHandedActId = (reqId: string): void => {
-    if (handedToTransportActIds.size >= 256 && !handedToTransportActIds.has(reqId)) {
-      const oldest = handedToTransportActIds.values().next().value;
-      if (oldest !== undefined) handedToTransportActIds.delete(oldest);
-    }
-    handedToTransportActIds.add(reqId);
   };
 
   const stateListeners = new Set<(receipt: BridgeStateReceipt) => void>();
@@ -553,11 +527,9 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       uncertain: true,
       reason,
     };
-    if (actionTrack.initialReply !== null) {
-      const r = actionTrack.initialReply;
-      actionTrack.initialReply = null;
-      r(uncertainReceipt);
-    }
+    // Keep `initialReply` alive across intermediate `uncertain` notifications (`R2a`) so the original
+    // `emitAction` caller still receives the definitive terminal receipt once settled (with or without retry).
+    actionTrack.initialReply?.(uncertainReceipt);
     if (actionTrack.retryResultListeners.length > 0) {
       const listeners = actionTrack.retryResultListeners.splice(0, actionTrack.retryResultListeners.length);
       for (const listener of listeners) {
@@ -618,20 +590,55 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     startOutboundWrite(outbound, queued.reply, false, queued.dispatchSeq);
   };
 
+  const reportBridgeCorrelationMismatch = (
+    phase: "state" | "action",
+    code: "STALE_RECEIPT" | "GENERATION_MISMATCH",
+    message: string,
+  ): void => {
+    const diagnostic: SurfaceDiagnostic = {
+      code,
+      phase,
+      origin: "host",
+      message,
+      surfaceId: identity.surfaceId,
+    };
+    options.onDiagnostic?.(diagnostic);
+    emitLog("error", `${code}: ${message}`, code);
+  };
+
   const handleStateOutcome = (expectedOperationId: string, outcome: ProposeStateOutcome): void => {
     if (disposed) return;
     const track = inFlightStates.get(expectedOperationId);
     if (!track) return;
 
     if (!outcome || typeof outcome !== "object" || typeof outcome.operationId !== "string") {
-      emitLog("error", `STALE_RECEIPT: Ignored malformed state outcome for "${expectedOperationId}"`, "STALE_RECEIPT");
+      reportBridgeCorrelationMismatch(
+        "state",
+        "STALE_RECEIPT",
+        `Ignored malformed state outcome for "${expectedOperationId}"`,
+      );
       return;
     }
 
     const withIdentity: ProposeStateOutcome = outcome.identity !== undefined ? outcome : { ...outcome, identity };
+    if (!sameSurfaceIdentity(withIdentity.identity!, identity)) {
+      const mismatchCode =
+        withIdentity.identity && withIdentity.identity.surfaceGeneration !== identity.surfaceGeneration
+          ? "GENERATION_MISMATCH"
+          : "STALE_RECEIPT";
+      reportBridgeCorrelationMismatch(
+        "state",
+        mismatchCode,
+        `Ignored state outcome with mismatched SurfaceIdentity for "${expectedOperationId}"`,
+      );
+      return;
+    }
     if (withIdentity.operationId !== expectedOperationId) {
-      session.applyServerOutcomeWithStatus(withIdentity);
-      drainDiagnostics();
+      reportBridgeCorrelationMismatch(
+        "state",
+        "STALE_RECEIPT",
+        `Ignored state outcome with mismatched operationId "${withIdentity.operationId}" (expected "${expectedOperationId}")`,
+      );
       return;
     }
 
@@ -708,7 +715,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
   const transmitWriteAttempt = async (proposal: ProposeStateInput, track: InFlightStateTrack, expectedGen: number): Promise<void> => {
     rememberSentOperationId(proposal.operationId);
-    rememberHandedOpId(proposal.operationId);
+    track.handedToTransport = true;
     session.markInFlightHandedToTransport(proposal.operationId);
     armUncertainTimer(track);
     try {
@@ -753,6 +760,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       reply,
       timerId: null,
       sendGeneration: 1,
+      handedToTransport: false,
     };
     inFlightStates.set(proposal.operationId, track);
     void transmitWriteAttempt(proposal, track, track.sendGeneration);
@@ -763,14 +771,33 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     const saveOpId = actionTrack.frozenRequest.saveOperations?.operationId;
 
     if (!outcome || typeof outcome !== "object" || typeof outcome.requestId !== "string") {
-      emitLog("error", `STALE_RECEIPT: Ignored malformed action outcome for "${actionTrack.requestId}"`, "STALE_RECEIPT");
+      reportBridgeCorrelationMismatch(
+        "action",
+        "STALE_RECEIPT",
+        `Ignored malformed action outcome for "${actionTrack.requestId}"`,
+      );
       return;
     }
 
     const withIdentity: EmitActionOutcome = outcome.identity !== undefined ? outcome : { ...outcome, identity };
+    if (!sameSurfaceIdentity(withIdentity.identity!, identity)) {
+      const mismatchCode =
+        withIdentity.identity && withIdentity.identity.surfaceGeneration !== identity.surfaceGeneration
+          ? "GENERATION_MISMATCH"
+          : "STALE_RECEIPT";
+      reportBridgeCorrelationMismatch(
+        "action",
+        mismatchCode,
+        `Ignored action outcome with mismatched SurfaceIdentity for "${actionTrack.requestId}"`,
+      );
+      return;
+    }
     if (withIdentity.requestId !== actionTrack.requestId) {
-      session.applyActionOutcomeWithStatus(withIdentity, saveOpId);
-      drainDiagnostics();
+      reportBridgeCorrelationMismatch(
+        "action",
+        "STALE_RECEIPT",
+        `Ignored action outcome with mismatched requestId "${withIdentity.requestId}" (expected "${actionTrack.requestId}")`,
+      );
       return;
     }
 
@@ -913,9 +940,8 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     const saveOpId = actionTrack.frozenRequest.saveOperations?.operationId;
     if (saveOpId) {
       rememberSentOperationId(saveOpId);
-      rememberHandedOpId(saveOpId);
     }
-    rememberHandedActId(actionTrack.requestId);
+    actionTrack.handedToTransport = true;
     session.markActionHandedToTransport(actionTrack.requestId);
     armActionUncertainTimer(actionTrack);
 
@@ -967,6 +993,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       retryResultListeners: [],
       timerId: null,
       sendGeneration: 1,
+      handedToTransport: false,
       uncertain: false,
     };
     inFlightAction = actionTrack;
@@ -1801,11 +1828,18 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       committedFrame = null;
 
       const activeOutbound = session.currentOutboundProposal();
-      const inFlightHanded = activeOutbound ? handedToTransportOpIds.has(activeOutbound.operationId) : true;
+      const activeStateTrack = activeOutbound ? inFlightStates.get(activeOutbound.operationId) : undefined;
+      const inFlightHanded = activeOutbound
+        ? Boolean(
+            (activeStateTrack && activeStateTrack.handedToTransport) ||
+              (inFlightAction &&
+                inFlightAction.handedToTransport &&
+                inFlightAction.frozenRequest.saveOperations?.operationId === activeOutbound.operationId),
+          )
+        : true;
       const hasPlannedNeverExternalAction = Array.from(plannedActions.values()).some((p) => p.kind === "ready");
       const actionHanded =
-        !hasPlannedNeverExternalAction &&
-        (inFlightAction === null || handedToTransportActIds.has(inFlightAction.requestId));
+        !hasPlannedNeverExternalAction && (inFlightAction === null || inFlightAction.handedToTransport);
 
       const unbindDiag: SurfaceDiagnostic = {
         code: "SOURCE_UNBOUND",
@@ -1831,7 +1865,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       }
 
       for (const [opId, track] of Array.from(inFlightStates.entries())) {
-        if (!handedToTransportOpIds.has(opId)) {
+        if (!track.handedToTransport) {
           clearUncertainTimer(track);
           inFlightStates.delete(opId);
           if (!track.isInit) {

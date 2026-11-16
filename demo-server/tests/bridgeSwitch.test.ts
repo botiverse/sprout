@@ -279,7 +279,7 @@ describe("the bridge when the surface leaves its program while a write is out", 
     expect(api.read()).toMatchObject({ revision: 1, state: { first: "sent" } });
     expect(api.outcomes.some((o) => o.request === "w:w.5" && (o.result === "denied" || o.result === "conflict"))).toBe(false);
     // The block says it, by the same sentence as the session's withdrawal for that reason.
-    expect(api.line()).toBe("That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.");
+    expect(api.line()).toBe("That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.");
     // The person does it again on the state as it is: sent and saved.
     await until(() => api.surface.stateRevision === 1, "the saved state at the surface");
     api.click(api.write("w.6", "fifth", "of the new binding"));

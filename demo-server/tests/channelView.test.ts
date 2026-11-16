@@ -1023,7 +1023,7 @@ describe("an interface and the source the server holds for it (the real ChannelV
     tell([{ operationId: "op-held-5", reason: "source-switched" }]);
     await until(() => text()?.startsWith("This interface was replaced") === true, "the 'replaced' line");
     tell([{ operationId: "op-held-6", reason: "concurrent-state" }]);
-    await until(() => text()?.includes("someone else changed this first") === true, "the 'someone else' line");
+    await until(() => text() === "That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.", "the 'saved state was updated' line");
 
     // A mixed list: one write that IS out (handed to the bridge, its answer held), and two that never left.
     page.one('[data-testid="block-notice-dismiss"]')!.click();

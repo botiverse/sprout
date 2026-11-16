@@ -176,7 +176,7 @@ describe("a refused interaction is said on the block (real server, the page's br
     expect(slow.receipts[0]).toMatchObject({ type: "conflict", state: { note: "theirs" } });
     await tick();
     expect(new Set(slow.outcomes.map((o) => o.gesture))).toEqual(new Set([1]));
-    expect(slow.line()).toBe("That click was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.");
+    expect(slow.line()).toBe("That click was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.");
     expect(fast.line()).toBeNull();
     expect(read()).toMatchObject({ revision: 1, state: { note: "theirs" } });
     slow.dismiss();
@@ -367,7 +367,7 @@ describe("answers that arrive out of order", () => {
     // A's answer arrives after B's: a conflict. B's line stands, A's is beside it as an earlier one.
     await until(() => b.outcomes.length === 2, "the slow write's answer");
     expect(b.outcomes.map((o) => `${o.gesture}:${o.result}`)).toEqual(["2:not-sent", "1:conflict"]);
-    expect([b.line(), b.earlier()]).toEqual([REFUSED, "An earlier change was not saved: someone else changed this first, and the interface now shows what they saved."]);
+    expect([b.line(), b.earlier()]).toEqual([REFUSED, "An earlier change was not saved: the saved state was updated first, and the interface now shows what is saved."]);
 
     // C: another slow write, which will be saved. D, made after it, is refused at once.
     b.dispatch({ write: [["later", "kept"]] });
@@ -563,7 +563,7 @@ describe("a change the session withdrew before it was sent, by the session's rea
   const withdrawn = (reason: string | undefined, gesture = 1): Outcome => ({ gesture, kind: "write", result: "withdrawn", reason });
   const said = (reason: string | undefined) => noticeText(reduceNotice(NO_NOTICE, withdrawn(reason)).notice!);
   const REPLACED = "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.";
-  const CONFLICT = "That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.";
+  const CONFLICT = "That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.";
 
   it("each of the session's four reasons has its sentence, and the page knows every reason the session has", () => {
     const sentences: Record<string, string> = {
@@ -578,6 +578,24 @@ describe("a change the session withdrew before it was sent, by the session's rea
       expect(said(reason)).not.toMatch(CODE);
       expect(said(reason)).not.toBe(WITHDRAWN_NEUTRAL);
     }
+  });
+
+  it("no sentence of the block says WHO changed the saved state first: not for a withdrawal, not for a server conflict, not in the earlier line, not for an action", () => {
+    const outcomes: Outcome[] = [
+      withdrawn("concurrent-state"), withdrawn("conflict"),
+      { gesture: 1, kind: "write", result: "conflict" },
+      { gesture: 1, kind: "action", result: "conflict" },
+    ];
+    for (const outcome of outcomes) {
+      const now = noticeText(reduceNotice(NO_NOTICE, outcome).notice!);
+      const late = earlierText([{ gesture: 2, kind: "write", result: "saved" } as Outcome, outcome].reduce(reduceNotice, NO_NOTICE).earlier!);
+      for (const text of [now, late]) expect(text).not.toMatch(/someone|somebody|another (person|viewer|user)|they |their /i);
+    }
+    expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "write", result: "conflict" }).notice!)).toBe(CONFLICT);
+    expect(earlierText([{ gesture: 2, kind: "write", result: "saved" } as Outcome, withdrawn("concurrent-state", 1)].reduce(reduceNotice, NO_NOTICE).earlier!)).toBe("An earlier change was not saved: the saved state was updated first, and the interface now shows what is saved.");
+    expect(noticeText(reduceNotice(NO_NOTICE, { gesture: 1, kind: "action", result: "conflict" }).notice!)).toBe("Nothing was sent to the agent: what it was based on changed first. Look at the interface as it is now and try again. What is saved in this interface was not changed.");
+    // The click whose change lost and whose action went through: still no actor.
+    expect(noticeText([{ gesture: 1, kind: "write", result: "conflict" } as Outcome, { gesture: 1, kind: "action", result: "sent" } as Outcome].reduce(reduceNotice, NO_NOTICE).notice!)).toBe("That click was not saved: the saved state was updated first, and the interface now shows what is saved. The agent was still told about the click.");
   });
 
   it("a missing or unknown reason is said neutrally, and never as a replacement", () => {

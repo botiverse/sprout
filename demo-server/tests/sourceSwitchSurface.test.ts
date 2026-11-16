@@ -303,8 +303,8 @@ describe("authority 1 -> authority 2 through the real surface, with a write out 
 });
 
 describe("a change the session withdrew before it was ever sent is said by the session's own reason (real surface, session, bridge, server)", () => {
-  const CONFLICT = "That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.";
-  const EARLIER_CONFLICT = "An earlier change was not saved: someone else changed this first, and the interface now shows what they saved.";
+  const CONFLICT = "That change was not saved: the saved state was updated first, and the interface now shows what is saved. Nothing was sent to the agent.";
+  const EARLIER_CONFLICT = "An earlier change was not saved: the saved state was updated first, and the interface now shows what is saved.";
   /** At revision 1: the first tick's REQUEST is held before the server sees it; a second tick is made behind it (the session holds it). */
   const twoTicks = async (a: Awaited<ReturnType<typeof server>>, block: Block) => {
     await until(() => block.revision() === "1" && block.boxes().length === 4, "the interface at revision 1", block.container);

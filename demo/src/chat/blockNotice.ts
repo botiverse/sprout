@@ -47,7 +47,7 @@ import type { SproutHostAdapters } from "@genui/renderer-react";
 
 /** How one request of the person ended. `code` is for "Details", never for a sentence. */
 export type OutcomeResult =
-  /** write: "saved" | "denied" | "conflict" (someone else's write came first; this one's change is taken back). */
+  /** write: "saved" | "denied" | "conflict" (the saved state moved on first; this one's change is taken back). */
   | { kind: "write"; result: "saved" | "denied" | "conflict"; code?: string }
   /**
    * A local change that was never sent was WITHDRAWN, by the session (it held it behind
@@ -191,7 +191,11 @@ export function reduceNotice(state: NoticeState, outcome: Outcome): NoticeState 
 export const dismissNotice = (state: NoticeState): NoticeState => (state.notice === null && state.earlier === null ? state : { ...state, notice: null, earlier: null });
 
 const WRITE: Record<WriteWhy, string> = {
-  conflict: "someone else changed this first, and the interface now shows what they saved",
+  // WHO updated it is not known here and is not said: a conflict receipt, and a withdrawal for
+  // "concurrent-state", prove only that the saved state moved on before this change. It may
+  // have been another person, the agent, or this person's own earlier change answered late.
+  // (No receipt or event of the bridge carries the actor of that update.)
+  conflict: "the saved state was updated first, and the interface now shows what is saved",
   limit: "the server is at a limit and takes no more changes for now",
   refused: "the server refused it",
   // These two are whole sentences of their own (WRITE_WHOLE below); here for the "earlier" line.

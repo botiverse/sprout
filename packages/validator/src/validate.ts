@@ -15,8 +15,8 @@ import {
   MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
 } from "@genui/protocol";
 import type { Catalog, ComponentSpec, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
-import { WEB_OPEN_POLICY, checkBinding, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
-import type { OpenContext } from "./openMode";
+import { IMAGE_ELEMENTS, WEB_OPEN_POLICY, checkBinding, cssLoadsResources, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
+import type { OpenContext, ResolveResource } from "./openMode";
 import { brokenStyleRule, checkSvgRoot } from "./portable";
 import { checkProp } from "./propSchema";
 import type { CheckContext } from "./propSchema";
@@ -39,6 +39,13 @@ export interface ValidateOptions {
    * looked at to choose it.
    */
   profile?: Profile;
+  /**
+   * The host's resource resolver. Every URL the page would LOAD (an image, a poster, a
+   * media source) is denied unless this returns a URL for it, and the URL it returns is
+   * the one in the tree. Absent: every remote resource is blocked (RESOURCE_BLOCKED).
+   * It is trusted host code and is called synchronously, once per URL and frame.
+   */
+  resolveResource?: ResolveResource;
 }
 
 export interface TreeStats extends PartStats {
@@ -194,8 +201,8 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     }
   }
 
-  const context: CheckContext = { idPrefix };
-  const openContext: OpenContext = { idPrefix, animated: [] };
+  const context: CheckContext = options.resolveResource ? { idPrefix, resolveResource: options.resolveResource } : { idPrefix };
+  const openContext: OpenContext = options.resolveResource ? { idPrefix, animated: [], resolveResource: options.resolveResource } : { idPrefix, animated: [] };
   const keyframes: string[] = [];
   let over: VNode | null = null;
 
@@ -269,11 +276,20 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         refuse(name, false, key, inSvg, out);
         return;
       }
-      stats.droppedProps += allowed.dropped.length;
+      stats.droppedProps += allowed.dropped.length + allowed.blocked.length;
       for (const prop of allowed.dropped) report("PROP_DROPPED", `<${name}>: attribute "${cutCodePoints(prop, MAX_NAME_CHARS)}" was dropped`, key);
+      for (const prop of allowed.blocked) report("RESOURCE_BLOCKED", `<${name}>: "${cutCodePoints(prop, MAX_NAME_CHARS)}" would load a resource the host did not allow`, key);
+      if (IMAGE_ELEMENTS.includes(name) && allowed.blocked.some((prop) => !prop.startsWith("style."))) {
+        // A picture that may not be loaded is not drawn as a broken image: its text
+        // fallback stands in its place (nothing inside a drawing: a notice is not SVG).
+        const alt = typeof rawProps.alt === "string" && rawProps.alt.trim() !== "" ? cutCodePoints(rawProps.alt.trim(), MAX_TITLE_CHARS) : "Image not shown";
+        if (!inSvg) out.push(notice(key, "RESOURCE_BLOCKED", alt, { name }));
+        return;
+      }
       if (name === "style") {
         // Scoped to the block: selectors under its scope class, keyframes renamed.
         const text = Array.isArray(node.c) ? node.c.filter((c) => typeof c === "string").join("") : "";
+        if (cssLoadsResources(text)) report("RESOURCE_BLOCKED", "<style>: url(), @import and @font-face that would load a resource were dropped", key);
         const scoped = scopeCss(text, `${idPrefix}scope`, idPrefix);
         keyframes.push(...scoped.keyframes);
         out.push({ i: key, g: "h", t: "style", p: {}, e: {}, c: [scoped.css] });
@@ -320,7 +336,8 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       const v = schema ? checkProp(schema, rawProps[prop], context) : undefined;
       if (v === undefined) {
         stats.droppedProps++;
-        report("PROP_DROPPED", `<${name}>: prop "${cutCodePoints(prop, MAX_NAME_CHARS)}" was dropped`, key);
+        if (schema?.kind === "resource" && typeof rawProps[prop] === "string") report("RESOURCE_BLOCKED", `<${name}>: "${cutCodePoints(prop, MAX_NAME_CHARS)}" would load a resource the host did not allow`, key);
+        else report("PROP_DROPPED", `<${name}>: prop "${cutCodePoints(prop, MAX_NAME_CHARS)}" was dropped`, key);
       } else p[prop] = v;
     }
     const events: Record<string, EventBinding> = {};

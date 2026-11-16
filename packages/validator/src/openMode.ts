@@ -20,10 +20,28 @@
  *  - a style value with a `url(` that is not `data:image/` (or `#id`), or `expression(`,
  *    is dropped; <style> text is scoped to the block (scopeCss.ts).
  * Ids are prefixed per block, and every reference to one is rewritten the same way.
+ *
+ * RESOURCES (step 5). A URL the page would FETCH never reaches the DOM by itself: that
+ * request would go out with the reader's address and cookies without the host seeing
+ * it. A URL attribute is a LINK only as `href` / `xlink:href` of `a` / `area`, and
+ * `cite`; in every other place (img / video / audio / source / track / input `src`,
+ * `srcSet`, `poster`, SVG image `href`, `background`, `data`, `manifest`) it is a resource
+ * and is DENIED BY DEFAULT:
+ *  - `#id` on a fragment-reference element stays (nothing is fetched);
+ *  - a `data:image/` URL of at most MAX_DATA_IMAGE_CHARS characters stays (the
+ *    prototype allowed inline images; nothing is fetched);
+ *  - an absolute http(s) URL is handed to the host's `resolveResource(url, kind)`: what
+ *    it returns (a string; never a script URL) is the URL that is emitted. No resolver,
+ *    or null: RESOURCE_BLOCKED;
+ *  - anything else (relative, blob:, another scheme): RESOURCE_BLOCKED.
+ * An image element (img, SVG image) with a blocked URL is replaced by its text fallback
+ * (`alt`); for another element the attribute is dropped. CSS never loads anything: a
+ * `url()` that is not `#id` or `data:image/`, `@import` and `@font-face` are dropped
+ * whatever the resolver says, and reported as RESOURCE_BLOCKED.
  */
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
-import { RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
-import type { EventBinding, OpenPolicy, StyleValue } from "@genui/protocol";
+import { MAX_DATA_IMAGE_CHARS, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
+import type { EventBinding, OpenPolicy, ResourceKind, StyleValue } from "@genui/protocol";
 
 export const NEVER_ELEMENTS: readonly string[] = ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"];
 export const NEVER_ATTRIBUTES: readonly string[] = ["dangerouslySetInnerHTML", "srcDoc", "srcdoc", "ref", "key", "innerHTML", "outerHTML", "autoFocus", "autofocus", "is", "nonce", "formAction", "formaction", "action", "ping", "download"];
@@ -54,10 +72,53 @@ const ID = /^[A-Za-z_][\w-]{0,80}$/;
 export type OpenStyle = StyleValue;
 export type OpenPropValue = string | number | boolean | OpenStyle;
 
+/** The host's decision about a URL the page would load: the URL to emit instead (its
+ *  own proxy, the same URL when it allows it), or null / undefined to refuse. */
+export type ResolveResource = (url: string, kind: ResourceKind) => string | null | undefined;
+
 export interface OpenContext {
   idPrefix: string;
   /** Inline styles with an animation, to be renamed once the block's keyframes are known. */
   animated: OpenStyle[];
+  resolveResource?: ResolveResource;
+}
+
+const IMAGE_TAGS: readonly string[] = ["img", "image", "input", "feImage"];
+const MEDIA_TAGS: readonly string[] = ["video", "audio", "source", "track"];
+/** Elements that are a picture: with a blocked URL they are replaced by their text fallback. */
+export const IMAGE_ELEMENTS: readonly string[] = ["img", "image"];
+export const resourceKindOf = (tag: string): ResourceKind => (IMAGE_TAGS.includes(tag) ? "image" : MEDIA_TAGS.includes(tag) ? "media" : "other");
+/** A URL attribute that links (the host is asked on activation) rather than loads. */
+const isLink = (tag: string, name: string): boolean => name === "cite" || ((name === "href" || name === "xlinkHref" || name === "xlink:href") && (tag === "a" || tag === "area"));
+
+/** Whether a remote url() value was the reason a CSS value fails (for the diagnostic's code). */
+export function cssLoadsResources(text: string): boolean {
+  const flatText = text.replace(/\\[0-9a-f]{1,6}\s?|\\./gi, "x").toLowerCase();
+  if (/@import|@font-face/.test(flatText)) return true;
+  for (const match of flatText.matchAll(/url\(\s*['"]?\s*([^)'"]*)/g)) {
+    const target = match[1]!.trim();
+    if (!target.startsWith("#") && !target.startsWith("data:image/")) return true;
+  }
+  return false;
+}
+
+/**
+ * One URL the page would load -> the URL to emit, or undefined (blocked). See RESOURCES
+ * at the top of this file. Shared by the open-mode attributes and the catalog prop kind
+ * "resource".
+ */
+export function resolveResourceUrl(value: string, kind: ResourceKind, resolve: ResolveResource | undefined): string | undefined {
+  const text = value.trim();
+  if (text === "" || text.length > MAX_ATTRIBUTE_TEXT || hasScriptUrl(text)) return undefined;
+  if (flat(text).startsWith("data:")) return kind === "image" && flat(text).startsWith("data:image/") && text.length <= MAX_DATA_IMAGE_CHARS ? text : undefined;
+  if (!resolve || openUrl(text) === undefined) return undefined;
+  let answer: unknown;
+  try {
+    answer = resolve(text, kind);
+  } catch {
+    return undefined;
+  }
+  return typeof answer === "string" && answer !== "" && answer.length <= MAX_ATTRIBUTE_TEXT && !hasScriptUrl(answer) ? answer : undefined;
 }
 
 /** Whether a lower-case tag may be drawn in open mode. */
@@ -88,17 +149,31 @@ export function openUrl(value: string): string | undefined {
   }
 }
 
-function openUrlAttribute(tag: string, name: string, value: string, ctx: OpenContext, policy: OpenPolicy): string | undefined {
+/** The answer for an attribute that would load something and may not. */
+const BLOCKED = Symbol("blocked");
+
+function openUrlAttribute(tag: string, name: string, value: string, ctx: OpenContext, policy: OpenPolicy): string | undefined | typeof BLOCKED {
   const text = value.trim();
   if (text.startsWith("#")) {
     return policy.fragmentRefElements.includes(tag) && ID.test(text.slice(1)) ? `#${ctx.idPrefix}${text.slice(1)}` : undefined;
   }
   if (tag === "use") return undefined; // a drawing is not loaded from elsewhere
+  // A link: the host is asked when it is activated; nothing is fetched for it.
+  if (isLink(tag, name)) return openUrl(text);
+  if (text.length > MAX_ATTRIBUTE_TEXT) return BLOCKED;
+  // Everything else is a resource: denied unless it is inline or the host's resolver returns a URL.
+  const kind = resourceKindOf(tag);
   if (name === "srcSet" || name === "srcset") {
-    const candidates = text.split(",").map((c) => c.trim()).filter(Boolean);
-    return candidates.length && candidates.every((c) => /^https?:\/\//i.test(c) && openUrl(c.split(/\s+/)[0]!)) ? text : undefined;
+    const out: string[] = [];
+    for (const candidate of text.split(",").map((c) => c.trim()).filter(Boolean)) {
+      const [url, ...descriptors] = candidate.split(/\s+/);
+      const resolved = /^https?:\/\//i.test(url!) ? resolveResourceUrl(url!, kind, ctx.resolveResource) : undefined;
+      if (resolved === undefined || /[\s,]/.test(resolved)) return BLOCKED;
+      out.push([resolved, ...descriptors].join(" "));
+    }
+    return out.length ? out.join(", ") : BLOCKED;
   }
-  return openUrl(text);
+  return resolveResourceUrl(text, kind, ctx.resolveResource) ?? BLOCKED;
 }
 
 /** `url(#id)` references (fill, clip-path, mask, filter, marker) get the block's prefix;
@@ -119,7 +194,7 @@ function rewriteUrlReferences(value: string, ctx: OpenContext): string | undefin
   return unsafe || rewritten !== expected ? undefined : out;
 }
 
-function openStyle(value: unknown, ctx: OpenContext): OpenStyle | undefined {
+function openStyle(value: unknown, ctx: OpenContext, blocked: string[]): OpenStyle | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: OpenStyle = {};
   let count = 0;
@@ -131,7 +206,11 @@ function openStyle(value: unknown, ctx: OpenContext): OpenStyle | undefined {
     }
     if (typeof raw !== "string" || raw.length > 2000 || hasScriptUrl(raw)) continue;
     const rewritten = rewriteUrlReferences(raw, ctx);
-    if (rewritten === undefined || hasUnsafeCssValue(rewritten.replace(/url\(#[^)]*\)/gi, ""))) continue;
+    if (rewritten === undefined || hasUnsafeCssValue(rewritten.replace(/url\(#[^)]*\)/gi, ""))) {
+      // A url() that would load something: CSS never does, whatever the resolver says.
+      if (cssLoadsResources(raw)) blocked.push(`style.${property}`);
+      continue;
+    }
     out[property] = rewritten;
   }
   if ("animation" in out || "animationName" in out) ctx.animated.push(out);
@@ -152,6 +231,9 @@ export interface OpenProps {
   props: Record<string, OpenPropValue>;
   /** Names of the attributes that were not passed. */
   dropped: string[];
+  /** Of what was not passed: the attributes (and `style.<property>` values) that would
+   *  have loaded a resource (RESOURCE_BLOCKED; they are not in `dropped`). */
+  blocked: string[];
 }
 
 /** A well-formed event binding, as a new object; undefined otherwise. */
@@ -175,34 +257,41 @@ export function openProps(tag: string, raw: Record<string, unknown>, ctx: OpenCo
   if (smil && smilTargetsFloor(raw)) return null;
   const props: Record<string, OpenPropValue> = {};
   const dropped: string[] = [];
+  const blocked: string[] = [];
   for (const name of Object.keys(raw)) {
     const value = raw[name];
-    const keep = ((): OpenPropValue | undefined => {
+    const keep = ((): OpenPropValue | undefined | typeof BLOCKED => {
       if (!ATTRIBUTE.test(name) || RESERVED_KEYS.includes(name) || policy.neverAttributes.includes(name)) return undefined;
       // A handler is never an attribute: the guest sends functions in `e`. What is left
       // under an `on*` name is a string handler.
       if (/^on/i.test(name)) return undefined;
-      if (name === "style") return openStyle(value, ctx);
+      if (name === "style") return openStyle(value, ctx, blocked);
       if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
       if (typeof value === "boolean") return value;
-      if (typeof value !== "string" || value.length > MAX_ATTRIBUTE_TEXT || hasScriptUrl(value)) return undefined;
+      if (typeof value !== "string") return undefined;
+      // A URL attribute is decided as a URL first: one that would load something is
+      // BLOCKED (not merely dropped) also when it is too long or holds a script URL.
       if (policy.urlAttributes.includes(name)) return openUrlAttribute(tag, name, value, ctx, policy);
+      if (value.length > MAX_ATTRIBUTE_TEXT || hasScriptUrl(value)) return undefined;
       if (name === "id") return ID.test(value) ? ctx.idPrefix + value : undefined;
       if (policy.idListAttributes.includes(name)) {
         const ids = value.split(/\s+/).filter(Boolean);
         return ids.length && ids.every((i) => ID.test(i)) ? ids.map((i) => ctx.idPrefix + i).join(" ") : undefined;
       }
       if (smil && (name === "begin" || name === "end")) return rewriteSmilTiming(value, ctx);
-      return rewriteUrlReferences(value, ctx);
+      const rewritten = rewriteUrlReferences(value, ctx);
+      // A presentation attribute with a url() that would load something (fill, filter, mask ...).
+      return rewritten === undefined && cssLoadsResources(value) ? BLOCKED : rewritten;
     })();
-    if (keep === undefined) dropped.push(name);
+    if (keep === BLOCKED) blocked.push(name);
+    else if (keep === undefined) dropped.push(name);
     else props[name] = keep;
   }
   if (tag === "a") {
     props.target = "_blank";
     props.rel = "noopener noreferrer";
   }
-  return { props, dropped };
+  return { props, dropped, blocked };
 }
 
 /** Once the block's <style> elements are scoped: the same names in inline styles. */

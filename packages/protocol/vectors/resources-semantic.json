@@ -1,0 +1,901 @@
+{
+ "format": "genui.semantic-vectors/1",
+ "protocol": "genui.tree/1",
+ "handDerived": true,
+ "description": "HAND-DERIVED vectors for the resource ruling: a URL the page would fetch never reaches the tree by itself. Every expectation was written from the rule (packages/protocol/README.md, \"Resources\"), not produced by an implementation. A case has a profile and a `resolver`: null (the host gave none) or a map from a URL to what the host's resolveResource returns for it (a URL that is not in the map is answered null). catalog.basic.json, id prefix t-. codes are compared as a multiset; tree exactly when given.",
+ "catalog": "catalog.basic.json",
+ "cases": [
+  {
+   "name": "no resolver: a remote image is not loaded; its alt text stands in its place",
+   "description": "Denied by default. The img is replaced by a notice (kind c, type $notice, code RESOURCE_BLOCKED, name img) whose only child is the alt text.",
+   "profile": "web-open/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://example.com/a.png",
+         "alt": "A cat"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "A cat"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "no resolver, no alt: a fixed fallback text",
+   "description": "An empty or missing alt gives the text \"Image not shown\".",
+   "profile": "web-open/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://example.com/a.png"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://example.com/b.png",
+         "alt": "  "
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "Image not shown"
+        ]
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "Image not shown"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a resolver: only the URL it returns is emitted",
+   "description": "The resolver maps the CDN URL to the host's proxy: the tree holds the proxy URL, never the one the program wrote. The other attributes stay.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "alt": "A cat",
+         "width": 40
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://proxy.example/r/1",
+         "alt": "A cat",
+         "width": 40
+        },
+        "e": {},
+        "c": []
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a resolver that does not know the URL, or answers with a script URL: blocked",
+   "description": "null for the first; \"javascript:alert(1)\" for the second, which is never emitted whatever a resolver says.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://other.example/x.png",
+         "alt": "x"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/evil.png",
+         "alt": "y"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "x"
+        ]
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "y"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "an inline image needs no resolver, up to 8000 characters",
+   "description": "data:image/ fetches nothing (the prototype's open mode allowed it): kept as written. A data:image/ URL of 8001 characters is blocked; so is data: of another type (it was never allowed).",
+   "profile": "web-open/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,AAAA",
+         "alt": "dot"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+         "alt": "big"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:text/plain,hi",
+         "alt": "text"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "data:image/png;base64,AAAA",
+         "alt": "dot"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "big"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "text"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a relative URL, blob: and another scheme are blocked too, with or without a resolver",
+   "description": "Only an absolute http(s) URL is ever shown to the resolver.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "/relative.png",
+         "alt": "r"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "blob:https://example.com/1",
+         "alt": "b"
+        }
+       },
+       {
+        "i": "/2",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "ftp://example.com/a.png",
+         "alt": "f"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "r"
+        ]
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "b"
+        ]
+       },
+       {
+        "i": "/2",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "f"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "srcSet: every candidate must resolve; one that does not blocks the image",
+   "description": "The first img's two candidates both resolve: each URL is replaced, the descriptors stay. The second has a candidate the resolver does not know: the image is replaced by its fallback, although its src resolved.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "srcSet": "https://cdn.example/ok.png 1x, https://cdn.example/ok@2x.png 2x",
+         "alt": "a"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "srcSet": "https://cdn.example/ok.png 1x, https://other.example/x.png 2x",
+         "alt": "b"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://proxy.example/r/1",
+         "srcSet": "https://proxy.example/r/1 1x, https://proxy.example/r/2 2x",
+         "alt": "a"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "$notice",
+        "p": {
+         "code": "RESOURCE_BLOCKED",
+         "name": "img"
+        },
+        "e": {},
+        "c": [
+         "b"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "media: a blocked poster or source loses the attribute, the element stays",
+   "description": "video and source are not pictures: there is no text fallback, the attribute is dropped (RESOURCE_BLOCKED each). With the resolver the source's URL is the proxy's.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "video",
+        "p": {
+         "poster": "https://example.com/p.jpg",
+         "controls": true
+        },
+        "c": [
+         {
+          "i": "/0/0",
+          "g": "h",
+          "t": "source",
+          "p": {
+           "src": "https://other.example/c.mp4",
+           "type": "video/mp4"
+          }
+         },
+         {
+          "i": "/0/1",
+          "g": "h",
+          "t": "source",
+          "p": {
+           "src": "https://cdn.example/clip.mp4"
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "video",
+        "p": {
+         "controls": true
+        },
+        "e": {},
+        "c": [
+         {
+          "i": "/0/0",
+          "g": "h",
+          "t": "source",
+          "p": {
+           "type": "video/mp4"
+          },
+          "e": {},
+          "c": []
+         },
+         {
+          "i": "/0/1",
+          "g": "h",
+          "t": "source",
+          "p": {
+           "src": "https://proxy.example/r/3"
+          },
+          "e": {},
+          "c": []
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a link is not a resource",
+   "description": "href of an <a> is a navigation the host is asked about when it is activated: nothing is fetched for it and no resolver is needed. (The validator adds target and rel.)",
+   "profile": "web-open/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "a",
+        "p": {
+         "href": "https://example.com/docs"
+        },
+        "c": [
+         "docs"
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "a",
+        "p": {
+         "href": "https://example.com/docs",
+         "target": "_blank",
+         "rel": "noopener noreferrer"
+        },
+        "e": {},
+        "c": [
+         "docs"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "CSS never loads anything, whatever the resolver says",
+   "description": "An inline style's remote url() drops that property; a <style> element's @import, @font-face and remote url() are dropped. One RESOURCE_BLOCKED for the property, one for the style element. An inline data:image/ url and a local #id stay. Only the codes and the div's style are stated.",
+   "profile": "web-open/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "div",
+        "p": {
+         "style": {
+          "backgroundImage": "url(https://cdn.example/ok.png)",
+          "color": "red"
+         }
+        }
+       },
+       {
+        "i": "/1",
+        "g": "h",
+        "t": "style",
+        "c": [
+         "@import url(\"https://example.com/x.css\"); @font-face { font-family: X; src: url(https://example.com/x.woff2) } .a { background: url(https://example.com/t.gif) }"
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED",
+       "RESOURCE_BLOCKED"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "an SVG image is dropped from the drawing",
+   "description": "Inside <svg> there is no notice node (it would not be SVG): the image is left out and reported.",
+   "profile": "web-open/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "svg",
+        "c": [
+         {
+          "i": "/0/0",
+          "g": "h",
+          "t": "image",
+          "p": {
+           "href": "https://example.com/a.png"
+          }
+         },
+         {
+          "i": "/0/1",
+          "g": "h",
+          "t": "circle",
+          "p": {
+           "r": 3
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "svg",
+        "p": {},
+        "e": {},
+        "c": [
+         {
+          "i": "/0/1",
+          "g": "h",
+          "t": "circle",
+          "p": {
+           "r": 3
+          },
+          "e": {},
+          "c": []
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "portable/1 has no element that loads anything",
+   "description": "img is not a portable primitive: it is refused as a tag (UNSUPPORTED_CAPABILITY) before any URL is looked at, with or without a resolver.",
+   "profile": "portable/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "h",
+        "t": "img",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "alt": "A cat"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "UNSUPPORTED_CAPABILITY"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a catalog component's resource prop goes through the same resolver",
+   "description": "Picture (catalog.basic.json) declares src as { kind: resource, resource: image }. Without a resolver the prop is dropped with RESOURCE_BLOCKED and the component still gets its alt (what it draws then is the component's); an inline image passes.",
+   "profile": "portable/1",
+   "resolver": null,
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "alt": "A cat"
+        }
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "src": "data:image/png;base64,AAAA",
+         "alt": "dot"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [
+       "RESOURCE_BLOCKED"
+      ],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "alt": "A cat"
+        },
+        "e": {},
+        "c": []
+       },
+       {
+        "i": "/1",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "src": "data:image/png;base64,AAAA",
+         "alt": "dot"
+        },
+        "e": {},
+        "c": []
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "a catalog component's resource prop, resolved",
+   "description": "With the resolver the prop is the URL the host returned.",
+   "profile": "portable/1",
+   "resolver": {
+    "https://cdn.example/ok.png": "https://proxy.example/r/1",
+    "https://cdn.example/ok@2x.png": "https://proxy.example/r/2",
+    "https://cdn.example/clip.mp4": "https://proxy.example/r/3",
+    "https://cdn.example/evil.png": "javascript:alert(1)"
+   },
+   "steps": [
+    {
+     "frame": {
+      "protocol": "genui.tree/1",
+      "runtimeEpoch": 1,
+      "frameRevision": 1,
+      "root": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "src": "https://cdn.example/ok.png",
+         "alt": "A cat"
+        }
+       }
+      ]
+     },
+     "expect": {
+      "codes": [],
+      "tree": [
+       {
+        "i": "/0",
+        "g": "c",
+        "t": "Picture",
+        "p": {
+         "src": "https://proxy.example/r/1",
+         "alt": "A cat"
+        },
+        "e": {},
+        "c": []
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

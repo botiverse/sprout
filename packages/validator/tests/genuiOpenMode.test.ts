@@ -93,18 +93,29 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     const root = first(tree);
     expect(root.p).toEqual({});
     const c = root.c as El[];
-    expect(c[0]!.p).toEqual({ alt: "relative src" });
-    expect(c[1]!.p).toEqual({ src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" });
+    // Step 5 (resources are denied by default): an image whose URL may not be loaded is
+    // replaced by its alt text; only the inline image is drawn. vectors/resources-semantic.json
+    // has the hand-derived cases.
+    const blocked = (alt: string) => ({ t: NOTICE_TYPE, p: { code: "RESOURCE_BLOCKED", name: "img" }, c: [alt] });
+    expect(c[0]).toMatchObject(blocked("relative src"));
+    expect(c[1]).toMatchObject(blocked("ok"));
     expect(c[2]!.p).toEqual({ src: "data:image/png;base64,AAAA" });
-    expect(c[3]!.p).toEqual({});
-    expect(c[4]!.p).toEqual({});
+    expect(c[3]).toMatchObject(blocked("Image not shown"));
+    expect(c[4]).toMatchObject(blocked("Image not shown"));
     for (const i of [5, 6, 7, 8]) expect(c[i]!.p).toEqual({ target: "_blank", rel: "noopener noreferrer" });
     expect(c[9]!.p).toEqual({ href: "https://example.com/docs", target: "_blank", rel: "noopener noreferrer" });
     expect(c[10]!.p).toEqual({});
     expect(c[10]!.e).toEqual({ submit: binding });
     expect((c[10]!.c[0] as El).p).toEqual({ type: "submit" });
-    expect(c[11]!.p).toEqual({ src: "https://example.com/v.mp4", controls: true });
+    expect(c[11]!.p).toEqual({ controls: true });
     expect(c[12]!.p).toEqual({});
+    expect(codes(tree).filter((code) => code === "RESOURCE_BLOCKED")).toHaveLength(7);
+    // With the host's resolver: what it returns is what is in the tree (here: the same URL, allowed).
+    const allowed = validateFrame(frame([node("img", { src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" }), node("video", { src: "https://example.com/v.mp4", poster: "vbscript:x", controls: true })]), PROTOTYPE_OPEN_CATALOG, {
+      resolveResource: (url) => (url.startsWith("https://example.com/") ? url : null),
+    });
+    expect((allowed.tree[0] as El).p).toEqual({ src: "https://example.com/a.png", srcSet: "https://example.com/a.png 1x, https://example.com/b.png 2x", alt: "ok" });
+    expect((allowed.tree[1] as El).p).toEqual({ src: "https://example.com/v.mp4", controls: true });
   });
 
   it("style values: no url() but an inline image or a local id, no expression()", () => {
@@ -120,13 +131,15 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
       node("use", { href: "https://example.com/sprite.svg#icon" }),
       node("image", { href: "https://example.com/a.png", width: 4 }),
     ])]);
-    const [a, circle, useLocal, useRemote, image] = first(tree).c as El[];
+    // Step 5: the remote <image> is not loaded and is left out of the drawing (RESOURCE_BLOCKED).
+    expect(first(tree).c).toHaveLength(4);
+    expect(codes(tree)).toContain("RESOURCE_BLOCKED");
+    const [a, circle, useLocal, useRemote] = first(tree).c as El[];
     expect(a!.c).toEqual([]);
     expect((circle!.c[0] as El).p).toMatchObject({ attributeName: "r", begin: "b1-go.click; 2s" });
     expect(((circle!.c[1] as El).c[0] as El).p).toEqual({ href: "#b1-track" });
     expect(useLocal!.p).toEqual({ href: "#b1-shape", x: 3 });
     expect(useRemote!.p).toEqual({});
-    expect(image!.p).toEqual({ href: "https://example.com/a.png", width: 4 });
   });
 
   it("prefixes ids and every reference to one, so two blocks cannot collide", () => {

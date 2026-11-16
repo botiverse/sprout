@@ -420,11 +420,16 @@
                   },
                   {
                     "i": "/0/3",
-                    "g": "h",
-                    "t": "img",
-                    "p": {},
+                    "g": "c",
+                    "t": "$notice",
+                    "p": {
+                      "code": "RESOURCE_BLOCKED",
+                      "name": "img"
+                    },
                     "e": {},
-                    "c": []
+                    "c": [
+                      "Image not shown"
+                    ]
                   }
                 ]
               }
@@ -437,7 +442,7 @@
               "PROP_DROPPED",
               "PROP_DROPPED",
               "PROP_DROPPED",
-              "PROP_DROPPED"
+              "RESOURCE_BLOCKED"
             ],
             "stats": {
               "nodes": 5,
@@ -572,10 +577,12 @@
                 "c": []
               }
             ],
-            "codes": [],
+            "codes": [
+              "RESOURCE_BLOCKED"
+            ],
             "stats": {
               "nodes": 1,
-              "droppedProps": 0,
+              "droppedProps": 1,
               "droppedEvents": 0,
               "unknownComponents": 0
             }
@@ -749,7 +756,9 @@
                 ]
               }
             ],
-            "codes": [],
+            "codes": [
+              "RESOURCE_BLOCKED"
+            ],
             "stats": {
               "nodes": 2,
               "droppedProps": 0,

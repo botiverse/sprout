@@ -24,6 +24,8 @@ function propText(name: string, schema: PropSchema): string {
       return `${name}: boolean`;
     case "url":
       return `${name}: http(s) URL`;
+    case "resource":
+      return `${name}: ${schema.resource} URL (shown only if the reader's app allows it; give a text alternative)`;
     case "length":
       return `${name}: number or length`;
     case "paint":
@@ -178,7 +180,7 @@ export function agentGuide(catalog: Catalog, options: AgentGuideOptions = {}): s
     ? "- No `script`, `iframe`, `object`, `embed`, `link`, `meta`: they are not drawn."
     : "- No `script`, `iframe`, `img`, `a`, form elements or any tag that is not listed: they are\n  not drawn. Use the components for controls, links and tables.";
   const images = open
-    ? "- Images and links: `https:` or `data:image/...` URLs only. For pictures prefer inline\n  SVG or emoji: you cannot check that a remote image exists."
+    ? "- Remote images, video and CSS `url()` are **not loaded** unless the reader's app allows\n  that address (most do not): an `<img>` is then replaced by its `alt` text, so always\n  write one. Draw pictures with inline SVG, emoji or a small `data:image/...` URL.\n  Links are `https:` URLs; the app shows where one goes before opening it."
     : "- No remote images. Draw with SVG or use emoji. A `Link` takes an `http(s)` URL; the\n  reader's app shows where it goes before opening it.";
   const elementSection = open
     ? ""

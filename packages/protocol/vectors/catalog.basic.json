@@ -9,7 +9,8 @@
     "svg": { "svg": "root", "props": { "width": { "kind": "length" }, "height": { "kind": "length" }, "viewBox": { "kind": "pattern", "chars": "^[\\d\\s,.\\-+eE%]*$", "max": 100 } }, "events": ["click"] },
     "circle": { "svg": "child", "props": { "cx": { "kind": "length" }, "cy": { "kind": "length" }, "r": { "kind": "length" }, "fill": { "kind": "paint" }, "id": { "kind": "id" }, "clipPath": { "kind": "idRef" }, "transform": { "kind": "transform", "target": "svg" } }, "events": ["click"] },
     "ellipse": { "svg": "child", "props": { "cx": { "kind": "length" }, "cy": { "kind": "length" }, "rx": { "kind": "length" }, "ry": { "kind": "length" }, "fill": { "kind": "paint" } } },
-    "title": { "svg": "child", "props": {} }
+    "title": { "svg": "child", "props": {} },
+    "Picture": { "props": { "src": { "kind": "resource", "resource": "image" }, "alt": { "kind": "string", "max": 200 } }, "children": false }
   },
   "open": {
     "neverElements": ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"],

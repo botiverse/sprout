@@ -14,7 +14,7 @@
  * something the source, the guest or a receipt did: that is a diagnostic.
  */
 import { MAX_DIAGNOSTIC_MESSAGE_CHARS, PROTOCOL } from "@genui/protocol";
-import type { JsonValue, VElement, VNode } from "@genui/protocol";
+import type { JsonValue, ResourceKind, VElement, VNode } from "@genui/protocol";
 import type { CellDefinition, CompiledStatement, StreamCompiler } from "@genui/compiler";
 import { FinishedStatementError, TickBudget } from "@genui/runtime";
 import type { SandboxBlock } from "@genui/runtime";
@@ -352,7 +352,10 @@ export class SurfaceImpl implements Surface {
    * At most two extra renders, and no exception for anything the frame holds.
    */
   private read(text: string): ValidatedFrame {
-    const options = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
+    const host = this.options.host;
+    const base = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
+    // The host's resource resolver, when it has one: without it every remote resource is blocked.
+    const options = host.resolveResource ? { ...base, resolveResource: (url: string, kind: ResourceKind) => host.resolveResource!(url, kind) } : base;
     const catalog = this.options.catalog;
     // The frame crosses into the host here: inside the byte quota, then parsed, then validated.
     const validate = (json: string, refs?: TreeRefs): ValidatedFrame => {

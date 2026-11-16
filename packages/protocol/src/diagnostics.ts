@@ -52,6 +52,10 @@ export const DIAGNOSTIC_CODES = [
   "STATE_DENIED",
   "STATE_QUEUE_FULL",
   "LINK_BLOCKED",
+  /** A URL the page would fetch (an image, a poster, a media source, a CSS url(), a font)
+   *  was not let through: remote resources are denied unless the host's resolver returns
+   *  a URL for them. */
+  "RESOURCE_BLOCKED",
   "NOT_VISIBLE",
   // modules (ESM loader)
   "MODULE_NOT_READY",

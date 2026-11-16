@@ -26,7 +26,7 @@ import { Component, useCallback, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { ReactNode, SyntheticEvent } from "react";
 // The reason is in the header: frames that arrive outside React's render are committed at once.
 import { flushSync } from "react-dom";
-import type { Catalog, Diagnostic, JsonValue, Profile } from "@genui/protocol";
+import type { Catalog, Diagnostic, JsonValue, Profile, ResourceKind } from "@genui/protocol";
 import { applyOperations, coalescePerFrame } from "@genui/session";
 import type { CompilerFeatures, Effect, FrameResult, InertReason, Prepared, ResultReceipt, StateReceipt, Surface, SurfaceFrame, SurfaceLimits, SurfaceStatus } from "@genui/session";
 import { isSafeUrl } from "@genui/validator";
@@ -65,6 +65,17 @@ export interface SproutHostAdapters {
    * will: the host shows the real target and opens it, or does not. Default: nothing.
    */
   openLink?(url: string, info: { surfaceId: string; from: "link" | "guest" }): void;
+  /**
+   * Remote resources are DENIED BY DEFAULT. A URL the page would fetch (img src / srcSet,
+   * an SVG image, a video poster, a media source) reaches the DOM only when this returns
+   * a URL for it, and the returned URL is the one in the DOM: the host's own proxy, or
+   * the same URL when the host allows it. Return null to refuse: the image is replaced
+   * by its alt text and the block reports RESOURCE_BLOCKED. Synchronous. CSS url(),
+   * @import and @font-face are never loaded, whatever this says. Default: none (every
+   * remote resource is blocked). It is read when a frame is validated: a change of
+   * policy shows with the block's next frame.
+   */
+  resolveResource?(url: string, kind: ResourceKind, info: { surfaceId: string }): string | null | undefined;
 }
 
 export type SproutCallKind = "source" | "append" | "finish" | "dispatch" | "tick" | "state" | "result" | "deferred";
@@ -327,6 +338,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
         host: {
           now: () => environment.now(),
           log: (level, message) => latest.current.onLog?.(level, message),
+          resolveResource: (url, kind) => latest.current.host?.resolveResource?.(url, kind, { surfaceId: latest.current.surfaceId }) ?? null,
           // A coalesced source update: its frame comes here, from a frame callback.
           onFrame: (result) => apply(result, "deferred", 0, created),
         },

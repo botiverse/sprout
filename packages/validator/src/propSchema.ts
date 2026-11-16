@@ -12,6 +12,8 @@
  */
 import type { ComponentSpec, PropSchema } from "@genui/protocol";
 import { parseTransform } from "./motion";
+import { resolveResourceUrl } from "./openMode";
+import type { ResolveResource } from "./openMode";
 import { canonicalColor, canonicalCoordinate, canonicalFontWeight, canonicalFraction, canonicalPathData, canonicalSvgPaint, canonicalViewBox, parseSvgTransform } from "./portable";
 import { codePoints } from "./text";
 
@@ -21,6 +23,8 @@ export type CheckedProp = string | number | boolean;
 export interface CheckContext {
   /** Put in front of every id and id reference, so two blocks never share or reach an id. */
   idPrefix: string;
+  /** The host's decision about a URL the page would load (openMode.ts, RESOURCES). */
+  resolveResource?: ResolveResource;
 }
 
 export const en = <T extends string>(...values: T[]): PropSchema => ({ kind: "enum", values });
@@ -107,6 +111,8 @@ export function checkProp(schema: PropSchema, v: unknown, ctx: CheckContext): Ch
       return typeof v === "boolean" ? v : undefined;
     case "url":
       return isSafeUrl(v) ? (v as string) : undefined;
+    case "resource":
+      return typeof v === "string" ? resolveResourceUrl(v, schema.resource, ctx.resolveResource) : undefined;
     case "length":
       if (typeof v === "number") return Number.isFinite(v) && Math.abs(v) <= MAX_COORDINATE ? v : undefined;
       return typeof v === "string" && v.length <= 20 && LENGTH.test(v.trim()) ? v.trim() : undefined;

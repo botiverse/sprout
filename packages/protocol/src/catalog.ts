@@ -5,6 +5,10 @@
 
 import type { EventArgumentsKind } from "./events";
 
+/** What a URL would be loaded as: the second argument of a host's resource resolver. */
+export const RESOURCE_KINDS = ["image", "media", "other"] as const;
+export type ResourceKind = (typeof RESOURCE_KINDS)[number];
+
 /** What a prop may be. A value that does not fit is dropped, never repaired into another. */
 export type PropSchema =
   | { kind: "enum"; values: readonly string[] }
@@ -14,8 +18,12 @@ export type PropSchema =
   /** A finite JSON number in [min, max]. A number outside is dropped: it is never clamped. */
   | { kind: "number"; min: number; max: number }
   | { kind: "boolean" }
-  /** An absolute http(s) URL. */
+  /** An absolute http(s) URL the element LINKS to (a navigation the host is asked about). Never one it loads. */
   | { kind: "url" }
+  /** A URL the element LOADS (an image, media). Denied by default: a `data:image/` URL of
+   *  at most MAX_DATA_IMAGE_CHARS passes for "image"; any other value passes only as the
+   *  URL the host's resolver returns for it (RESOURCE_BLOCKED otherwise). */
+  | { kind: "resource"; resource: ResourceKind }
   /** An SVG length or coordinate: a number, or a number with px / % / em. */
   | { kind: "length" }
   /** fill / stroke / stop-color: currentColor, none, a hex or function colour, a named colour, url(#id). */

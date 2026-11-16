@@ -99,10 +99,10 @@ describe("the agent guide", () => {
 
   it("states the rules of its profile, and stays short enough to hand to an agent", () => {
     const open = agentGuide(RAFT_UI_CATALOG, { profile: "web-open/1" });
-    for (const rule of ["Any HTML and SVG element", "style={{ ... }}", "<style>", "requestAnimationFrame", "setInterval", "No `script`, `iframe`", "`https:` or `data:image/...`", "Prefer them for controls", 'useSharedState("todos", initial)']) {
+    for (const rule of ["Any HTML and SVG element", "style={{ ... }}", "<style>", "requestAnimationFrame", "setInterval", "No `script`, `iframe`", "replaced by its `alt` text", "`data:image/...`", "Prefer them for controls", 'useSharedState("todos", initial)']) {
       expect(open, rule).toContain(rule);
     }
-    expect(open.split("\n").length).toBeLessThanOrEqual(140);
+    expect(open.split("\n").length).toBeLessThanOrEqual(142);
     const portable = agentGuide(RAFT_UI_CATALOG);
     expect(portable).toContain("A fixed set of plain elements");
     expect(portable).not.toContain("Any HTML and SVG element");

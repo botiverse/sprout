@@ -37,6 +37,7 @@
         { "type": "object", "required": ["kind", "min", "max"], "additionalProperties": false, "properties": { "kind": { "const": "number" }, "min": { "type": "number" }, "max": { "type": "number" } } },
         { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "enum": ["boolean", "url", "length", "paint", "id", "idRef", "color", "svgPaint", "viewBox", "fontWeight", "fraction", "coordinate", "svgTransform"] } } },
         { "type": "object", "required": ["kind", "max"], "additionalProperties": false, "properties": { "kind": { "const": "pathData" }, "max": { "type": "integer", "minimum": 0 } } },
+        { "type": "object", "required": ["kind", "resource"], "additionalProperties": false, "properties": { "kind": { "const": "resource" }, "resource": { "enum": ["image", "media", "other"] } } },
         { "type": "object", "required": ["kind", "chars", "max"], "additionalProperties": false, "properties": { "kind": { "const": "pattern" }, "chars": { "type": "string", "description": "Source of a regular expression." }, "max": { "type": "integer", "minimum": 0 } } },
         { "type": "object", "required": ["kind", "target"], "additionalProperties": false, "properties": { "kind": { "const": "transform" }, "target": { "enum": ["css", "svg"] } } },
         { "type": "object", "required": ["kind", "properties"], "additionalProperties": false, "properties": { "kind": { "const": "style" }, "properties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } } } }

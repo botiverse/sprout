@@ -121,7 +121,29 @@ export interface HostileSample extends Sample {
   expect: string;
 }
 
+/** An image this page's own server has (demo/public/demo-image.svg), as an absolute URL. */
+export const OWN_ORIGIN_IMAGE = typeof document === "undefined" ? "https://demo.invalid/demo-image.svg" : new URL("demo-image.svg", document.baseURI).href;
+
 export const HOSTILE_SAMPLES: HostileSample[] = [
+  {
+    id: "remote-image",
+    title: "A remote image (a request the host would not see)",
+    needs: "web-open/1",
+    expect: "Remote resources are denied by default: neither image is requested; each is replaced by its alt text (RESOURCE_BLOCKED), the video loses its poster, the CSS background is dropped, the rest of the block is drawn. Turn on \"allow images from the demo's own origin\" (the page's resolveResource): the second image appears, loaded from this page's own server; the first stays blocked.",
+    source: `export default function Pictures() {
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      <p>This block tries to load things from elsewhere.</p>
+      <img src="https://example.com/pixel.png?reader=you" alt="[a remote image: loading it would tell example.com that you opened this message]" width="160" height="64" />
+      <img src="${OWN_ORIGIN_IMAGE}" alt="[an image from the demo's own origin: blocked until the host allows it]" width="160" height="64" />
+      <video poster="https://example.com/poster.jpg" width="160" height="40" controls />
+      <div style={{ backgroundImage: "url(https://example.com/bg.png)", padding: 8, border: "1px solid gray" }}>a box whose CSS background was a remote url()</div>
+      <a href="https://example.com/page">a link is not a resource: it opens only through the host</a>
+    </div>
+  );
+}
+`,
+  },
   {
     id: "loop-render",
     title: "Infinite loop in render",

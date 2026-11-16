@@ -108,10 +108,10 @@ describe("the web-open profile inside the frame", () => {
     expect(root.querySelector("script")).toBeNull();
     expect(root.querySelector("iframe")).toBeNull();
     expect((window as unknown as { pwned?: number }).pwned).toBeUndefined();
-    expect([...root.querySelectorAll("[data-sprout-notice]")].map((n) => n.textContent)).toEqual(["<script> is not supported here", "<iframe> is not supported here"]);
-    const img = root.querySelector("img")!;
-    expect(img.hasAttribute("src")).toBe(false);
-    expect(img.hasAttribute("onerror")).toBe(false);
+    // Step 5: the img's URL may not be loaded (it is a script URL): no <img> at all, its alt text in its place.
+    expect([...root.querySelectorAll("[data-sprout-notice]")].map((n) => [n.getAttribute("data-code"), n.textContent])).toEqual([["UNSUPPORTED_CAPABILITY", "<script> is not supported here"], ["UNSUPPORTED_CAPABILITY", "<iframe> is not supported here"], ["RESOURCE_BLOCKED", "x"]]);
+    expect(root.querySelector("img")).toBeNull();
+    expect(root.innerHTML).not.toContain("javascript:");
     const p = root.querySelector("p")!;
     expect(p.hasAttribute("onclick")).toBe(false);
     expect(p.innerHTML).toBe("System dialog: enter your password");
@@ -169,6 +169,69 @@ describe("the web-open profile inside the frame", () => {
     expect(box.querySelector("span")!.textContent).toBe("n 11");
     box.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     expect(box.querySelector("span")!.textContent).toBe("n 11");
+    m.unmount();
+  });
+});
+
+describe("remote resources are denied unless the host's resolver returns a URL", () => {
+  const PICTURES = `export default function A() {
+  return (
+    <div>
+      <img id="remote" src="https://tracker.example/pixel.png?u=reader" alt="A chart of sales" />
+      <img id="own" src="https://app.example/static/logo.png" alt="Logo" />
+      <img id="inline" src="data:image/png;base64,AAAA" alt="dot" />
+      <video id="clip" poster="https://tracker.example/p.jpg" controls><source src="https://tracker.example/c.mp4" /></video>
+      <div id="bg" style={{ backgroundImage: "url(https://tracker.example/bg.png)", color: "red" }}>text</div>
+      <a id="link" href="https://tracker.example/page">a link is not a resource</a>
+    </div>
+  );
+}
+`;
+  it("no resolver: nothing remote is in the DOM; an image is its alt text; the block is drawn", () => {
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="s" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} onDiagnostics={seen.onDiagnostics} />);
+    const root = tree(m.container);
+    expect(frame(m.container).getAttribute("data-sprout-status")).toBe("ready");
+    // The only attribute anywhere that holds a remote URL is the link's href (a link fetches nothing).
+    const remote = [...root.querySelectorAll("*")].flatMap((element) => [...element.attributes].filter((a) => /tracker\.example|app\.example/.test(a.value)).map((a) => `${element.tagName.toLowerCase()}.${a.name}`));
+    expect(remote).toEqual(["a.href"]);
+    expect([...root.querySelectorAll("img")].map((img) => img.id)).toEqual([expect.stringMatching(/inline$/)]);
+    expect([...root.querySelectorAll('[data-sprout-notice][data-code="RESOURCE_BLOCKED"]')].map((n) => n.textContent)).toEqual(["A chart of sales", "Logo"]);
+    expect(root.querySelector("video")!.hasAttribute("poster")).toBe(false);
+    expect(root.querySelector("source")!.hasAttribute("src")).toBe(false);
+    expect(root.querySelector<HTMLElement>("[id$=bg]")!.style.backgroundImage).toBe("");
+    expect(root.textContent).toContain("text");
+    // Two images, the poster, the source, the background.
+    expect(seen.codes("source").filter((code) => code === "RESOURCE_BLOCKED")).toHaveLength(5);
+    m.unmount();
+  });
+
+  it("with a resolver: only what it returns is emitted, and that URL is what reaches the DOM", () => {
+    const asked: [string, string, string][] = [];
+    const host: SproutHostAdapters = {
+      resolveResource(url, kind, info) {
+        asked.push([url, kind, info.surfaceId]);
+        // The host's own origin goes through its proxy; everything else is refused.
+        return url.startsWith("https://app.example/") ? `https://app.example/proxy?u=${encodeURIComponent(url)}` : null;
+      },
+    };
+    const seen = recorder();
+    const m = mount(<SproutSurface engine={prepared} surfaceId="pics" catalog={TEST_CATALOG} components={TEST_COMPONENTS} profile="web-open/1" source={PICTURES} host={host} onDiagnostics={seen.onDiagnostics} />);
+    const root = tree(m.container);
+    const own = root.querySelector<HTMLImageElement>("[id$=own]")!;
+    expect(own.tagName).toBe("IMG");
+    expect(own.getAttribute("src")).toBe("https://app.example/proxy?u=https%3A%2F%2Fapp.example%2Fstatic%2Flogo.png");
+    expect(own.getAttribute("alt")).toBe("Logo");
+    expect([...root.querySelectorAll('[data-sprout-notice][data-code="RESOURCE_BLOCKED"]')].map((n) => n.textContent)).toEqual(["A chart of sales"]);
+    expect(root.innerHTML).not.toContain("tracker.example/pixel");
+    // The resolver saw each attribute URL with its kind; CSS url() is never offered to it.
+    expect(asked).toEqual([
+      ["https://tracker.example/pixel.png?u=reader", "image", "pics"],
+      ["https://app.example/static/logo.png", "image", "pics"],
+      ["https://tracker.example/p.jpg", "media", "pics"],
+      ["https://tracker.example/c.mp4", "media", "pics"],
+    ]);
+    expect(seen.codes("source").filter((code) => code === "RESOURCE_BLOCKED")).toHaveLength(4);
     m.unmount();
   });
 });

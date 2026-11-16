@@ -2,7 +2,7 @@
  * The public types of @genui/session. Everything here is plain data or a small host
  * interface; nothing refers to React, the DOM, a socket or a message id.
  */
-import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, VNode } from "@genui/protocol";
+import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, ResourceKind, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
 import type { TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
@@ -168,6 +168,14 @@ export interface SurfaceHost {
   /** A result that did not come back from a call of the host: a self-armed tick, or the
    *  deferred run of a coalescing policy. */
   onFrame?(result: FrameResult): void;
+  /**
+   * Remote resources are denied by default: a URL the page would load (an image, a
+   * poster, a media source) is in a tree only when this returns a URL for it, and then
+   * the URL it returns is the one in the tree (the host's proxy, or the same URL when it
+   * allows it). null / undefined: RESOURCE_BLOCKED, and an image is replaced by its alt
+   * text. Synchronous; called while a frame is validated. CSS never loads anything.
+   */
+  resolveResource?(url: string, kind: ResourceKind): string | null | undefined;
   /** The digest of a source, in the form the host passes to finishSource (synchronous). */
   digest?(source: string): string;
   /** Ids for operations and requests: unique across mounts and reloads (a random id, or

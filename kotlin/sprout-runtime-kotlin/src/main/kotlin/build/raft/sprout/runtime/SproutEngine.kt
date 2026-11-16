@@ -156,12 +156,12 @@ data class PendingStateOperation(
     val operationId: String,
     val operations: List<SharedStateOp>,
     val expectedOverlayAfter: JsonObject,
-    val sourceRevision: Int = 0,
+    val sourceRevision: Long = 0L,
 )
 
 data class UncertainStateOperation(
     val operationId: String,
-    val baseRevision: Int,
+    val baseRevision: Long,
     val operations: List<SharedStateOp>,
     val attempts: Int,
     val withdrawn: Boolean,
@@ -169,44 +169,44 @@ data class UncertainStateOperation(
 
 sealed class StateReceipt {
     abstract val surfaceId: String?
-    abstract val surfaceGeneration: Int?
+    abstract val surfaceGeneration: Long?
 
     data class Accepted(
         val operationId: String,
-        val revision: Int,
+        val revision: Long,
         val state: JsonObject,
         override val surfaceId: String? = null,
-        override val surfaceGeneration: Int? = null,
+        override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 
     data class Conflict(
         val operationId: String,
-        val revision: Int,
+        val revision: Long,
         val state: JsonObject,
         override val surfaceId: String? = null,
-        override val surfaceGeneration: Int? = null,
+        override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 
     data class Denied(
         val operationId: String,
         val code: String,
         override val surfaceId: String? = null,
-        override val surfaceGeneration: Int? = null,
+        override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 
     data class Uncertain(
         val operationId: String,
         val reason: String? = null,
         override val surfaceId: String? = null,
-        override val surfaceGeneration: Int? = null,
+        override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 
     data class Snapshot(
-        val revision: Int,
+        val revision: Long,
         val state: JsonObject,
         val operationId: String? = null,
         override val surfaceId: String? = null,
-        override val surfaceGeneration: Int? = null,
+        override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 }
 
@@ -214,9 +214,9 @@ sealed class OutboundEffect {
     data class InitState(
         val operationId: String,
         val surfaceId: String,
-        val surfaceGeneration: Int? = null,
-        val sourceRevision: Int = 0,
-        val expectedRevision: Int = 0,
+        val surfaceGeneration: Long? = null,
+        val sourceRevision: Long = 0L,
+        val expectedRevision: Long = 0L,
         val defaults: JsonObject,
         val schemaVersion: Int = 1,
     ) : OutboundEffect()
@@ -224,9 +224,9 @@ sealed class OutboundEffect {
     data class ProposeState(
         val operationId: String,
         val surfaceId: String,
-        val surfaceGeneration: Int? = null,
-        val sourceRevision: Int = 0,
-        val baseRevision: Int,
+        val surfaceGeneration: Long? = null,
+        val sourceRevision: Long = 0L,
+        val baseRevision: Long,
         val operations: List<SharedStateOp>,
     ) : OutboundEffect()
 
@@ -240,9 +240,9 @@ sealed class OutboundEffect {
         val payload: JsonElement,
         val requestId: String = "",
         val surfaceId: String = "",
-        val surfaceGeneration: Int? = null,
-        val sourceRevision: Int = 0,
-        val expectedStateRevision: Int = 0,
+        val surfaceGeneration: Long? = null,
+        val sourceRevision: Long = 0L,
+        val expectedStateRevision: Long = 0L,
     ) : OutboundEffect()
 }
 
@@ -653,13 +653,13 @@ class SproutEngine private constructor(
         catalog: Catalog,
         profile: ValidationProfile = ValidationProfile.PORTABLE_V1,
         portableSpecMode: PortableSpecMode = PortableSpecMode.V6_STRICT,
-        surfaceGeneration: Int? = 1,
+        surfaceGeneration: Long? = 1L,
         initialState: JsonObject = JsonObject(emptyMap()),
-        initialStateRevision: Int = 0,
+        initialStateRevision: Long = 0L,
         moduleManifest: ModuleManifest = defaultModuleManifest,
         limits: RuntimeLimits = defaultLimits,
         maxFrameBytes: Int = ProtocolLimits.MAX_FRAME_BYTES,
-        initialRuntimeEpoch: Int = 1,
+        initialRuntimeEpoch: Long = 1L,
         useCells: Boolean = false,
         incrementalPreview: Boolean = true,
         maxCatchUpMs: Long = 0L,
@@ -670,11 +670,14 @@ class SproutEngine private constructor(
         if (maxCatchUpMs !in 0L..1_000L) {
             throw IllegalArgumentException("Invalid maxCatchUpMs=$maxCatchUpMs: must be finite and within 0..1000")
         }
-        if (initialStateRevision < 0) {
-            throw IllegalArgumentException("Invalid initialStateRevision=$initialStateRevision: must be >= 0")
+        if (initialStateRevision !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            throw IllegalArgumentException("Invalid initialStateRevision=$initialStateRevision: must be within 0..MAX_SAFE_INTEGER")
         }
-        if (surfaceGeneration != null && surfaceGeneration < 0) {
-            throw IllegalArgumentException("Invalid surfaceGeneration=$surfaceGeneration: must be >= 0 when specified")
+        if (surfaceGeneration != null && surfaceGeneration !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            throw IllegalArgumentException("Invalid surfaceGeneration=$surfaceGeneration: must be within 0..MAX_SAFE_INTEGER when specified")
+        }
+        if (initialRuntimeEpoch !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            throw IllegalArgumentException("Invalid initialRuntimeEpoch=$initialRuntimeEpoch: must be within 0..MAX_SAFE_INTEGER")
         }
         if (moduleManifest.modules.isNotEmpty()) {
             for (mod in moduleManifest.modules) {
@@ -734,7 +737,7 @@ class SproutEngine private constructor(
  */
 internal class GuestVmHandle(
     val vm: QuickJs,
-    val epoch: Int,
+    val epoch: Long,
     val guestRuntimeVersion: String,
     val guestAbiVersion: Int,
     private val limits: RuntimeLimits,
@@ -1052,15 +1055,15 @@ internal class GuestVmHandle(
 class SproutSurface internal constructor(
     private val engine: SproutEngine,
     val surfaceId: String,
-    val surfaceGeneration: Int?,
+    val surfaceGeneration: Long?,
     val catalog: Catalog,
     val profile: ValidationProfile,
     val portableSpecMode: PortableSpecMode,
     initialState: JsonObject,
-    initialStateRevision: Int,
+    initialStateRevision: Long,
     private val limits: RuntimeLimits,
     private val maxFrameBytes: Int,
-    initialRuntimeEpoch: Int,
+    initialRuntimeEpoch: Long,
     private val useCells: Boolean,
     private val incrementalPreview: Boolean,
     val maxCatchUpMs: Long = 0L,
@@ -1076,10 +1079,10 @@ class SproutSurface internal constructor(
     private var logicalClockOffsetMs: Long = 0L
     private var pausedAtWallMs: Long? = null
 
-    private var sourceRevision = 0
-    var runtimeEpoch: Int = initialRuntimeEpoch
+    private var sourceRevision: Long = 0L
+    var runtimeEpoch: Long = initialRuntimeEpoch
         private set
-    private var confirmedStateRevision = initialStateRevision
+    private var confirmedStateRevision: Long = initialStateRevision
     private var confirmedSharedState: JsonObject = canonicalizeJsonObject(initialState)
     private var sourceFinished = false
     private var abandonedState: String? = null
@@ -1098,14 +1101,14 @@ class SproutSurface internal constructor(
     private var ranTolerantOrIncrementalLoad = false
     private var touchedInCurrentVm = false
     private var loadedStrictJs: String? = null
-    private var initStateProposedForRevision: Int = -1
+    private var initStateProposedForRevision: Long = -1L
 
     private class ActiveOutRequest(
         val operationId: String,
         val surfaceId: String,
-        val surfaceGeneration: Int?,
-        val sourceRevision: Int,
-        val baseRevision: Int,
+        val surfaceGeneration: Long?,
+        val sourceRevision: Long,
+        val baseRevision: Long,
         val operations: List<SharedStateOp>,
         var withdrawn: Boolean = false,
         var uncertain: Boolean = false,
@@ -1135,7 +1138,7 @@ class SproutSurface internal constructor(
 
     private val pendingBatches = ArrayDeque<PendingStateOperation>()
     private var activeOut: ActiveOutRequest? = null
-    private val fencedOps = LinkedHashMap<String, Int>()
+    private val fencedOps = LinkedHashMap<String, Long>()
     private var pendingInitOpId: String? = null
 
     fun uncertainOperation(): UncertainStateOperation? = activeOut?.toUncertainSnapshot()
@@ -1179,20 +1182,20 @@ class SproutSurface internal constructor(
             protocol = GENUI_TREE_PROTOCOL_V1,
             surfaceId = surfaceId,
             surfaceGeneration = surfaceGeneration,
-            sourceRevision = 0,
+            sourceRevision = 0L,
             stateRevision = confirmedStateRevision,
             catalogId = catalog.catalogId,
             catalogVersion = catalog.catalogVersion,
             profile = profileWireString(),
             runtimeEpoch = runtimeEpoch,
-            frameRevision = 0,
+            frameRevision = 0L,
             root = emptyList(),
         )
         guest = createInitializedGuestVm(runtimeEpoch, currentSharedView())
     }
 
     internal fun createInitializedGuestVm(
-        epoch: Int,
+        epoch: Long,
         stateSnapshot: JsonObject,
         omitRequiredBindingsForTest: Set<String> = emptySet(),
     ): GuestVmHandle {
@@ -1290,9 +1293,9 @@ class SproutSurface internal constructor(
 
     private fun resolveLogicalNowMs(wallNowMs: Long): Long = (wallNowMs - logicalClockOffsetMs).coerceAtLeast(0L)
 
-    private fun replaceGuestVmForSourceSwitch(newSourceRevision: Int): List<PendingStateOperation> {
+    private fun replaceGuestVmForSourceSwitch(newSourceRevision: Long): List<PendingStateOperation> {
         val droppedOnSwitch = ArrayList<PendingStateOperation>()
-        if (sourceRevision != 0 && newSourceRevision != sourceRevision) {
+        if (sourceRevision != 0L && newSourceRevision != sourceRevision) {
             compiler.dropSession(compilerSessionKey())
             val oldRev = sourceRevision
             if (pendingBatches.isNotEmpty() || (activeOut != null && !activeOut!!.withdrawn)) {
@@ -1349,6 +1352,14 @@ class SproutSurface internal constructor(
      */
     fun setSource(
         revision: Int,
+        source: String,
+        nowMs: Long = 0L,
+        precompiledJs: String? = null,
+        finished: Boolean = false,
+    ): FrameCommit = setSource(revision.toLong(), source, nowMs, precompiledJs, finished)
+
+    fun setSource(
+        revision: Long,
         source: String,
         nowMs: Long = 0L,
         precompiledJs: String? = null,
@@ -1469,7 +1480,10 @@ class SproutSurface internal constructor(
      * - Keeps the SAME `runtimeEpoch` across all streaming chunks of `revision` so kept-subtree handlers stay live during preview;
      * - Marks `ranTolerantOrIncrementalLoad = true` so `finishSource` always rebuilds in a fresh guest VM (`runtimeEpoch + 1`).
      */
-    fun appendSource(revision: Int, offset: Int, text: String, nowMs: Long = 0L): FrameCommit {
+    fun appendSource(revision: Int, offset: Int, text: String, nowMs: Long = 0L): FrameCommit =
+        appendSource(revision.toLong(), offset, text, nowMs)
+
+    fun appendSource(revision: Long, offset: Int, text: String, nowMs: Long = 0L): FrameCommit {
         checkNotDisposed()
         if (revision < sourceRevision) {
             return diagnosticOnLastValid(
@@ -1546,14 +1560,17 @@ class SproutSurface internal constructor(
      * - Reuses the active VM ONLY if it ran a single clean whole-program strict load and was never touched by events or ticks.
      * - Otherwise builds and validates the strict program in a brand-new QuickJS VM (`runtimeEpoch + 1`) before swapping!
      */
-    fun abandonSource(revision: Int, state: String, message: String? = null): FrameCommit {
+    fun abandonSource(revision: Int, state: String, message: String? = null): FrameCommit =
+        abandonSource(revision.toLong(), state, message)
+
+    fun abandonSource(revision: Long, state: String, message: String? = null): FrameCommit {
         checkNotDisposed()
         if (state != "cancelled" && state != "error") {
             return diagnosticOnLastValid(
                 ProtocolDiagnostic("SOURCE_CONFLICT", "source", "abandonSource state must be 'cancelled' or 'error'", origin = DiagnosticOrigin.HOST),
             )
         }
-        if (sourceRevision == 0 || revision != sourceRevision || sourceFinished) {
+        if (sourceRevision == 0L || revision != sourceRevision || sourceFinished) {
             return diagnosticOnLastValid(
                 ProtocolDiagnostic("SOURCE_STALE", "source", "Cannot abandon revision $revision (active=$sourceRevision, finished=$sourceFinished)", origin = DiagnosticOrigin.HOST),
             )
@@ -1578,9 +1595,12 @@ class SproutSurface internal constructor(
         )
     }
 
-    fun finishSource(revision: Int, expectedSha256Hex: String? = null, nowMs: Long = 0L): FrameCommit {
+    fun finishSource(revision: Int, expectedSha256Hex: String? = null, nowMs: Long = 0L): FrameCommit =
+        finishSource(revision.toLong(), expectedSha256Hex, nowMs)
+
+    fun finishSource(revision: Long, expectedSha256Hex: String? = null, nowMs: Long = 0L): FrameCommit {
         checkNotDisposed()
-        if (sourceRevision == 0 || revision != sourceRevision) {
+        if (sourceRevision == 0L || revision != sourceRevision) {
             return diagnosticOnLastValid(
                 ProtocolDiagnostic("SOURCE_STALE", "source", "finishSource revision $revision != active $sourceRevision", origin = DiagnosticOrigin.HOST),
             )
@@ -1846,12 +1866,12 @@ class SproutSurface internal constructor(
     fun dispatch(
         nodeId: String,
         eventName: String,
-        targetFrameRevision: Int,
-        targetRuntimeEpoch: Int = runtimeEpoch,
+        targetFrameRevision: Long,
+        targetRuntimeEpoch: Long = runtimeEpoch,
         arguments: JsonArray = JsonArray(emptyList()),
         nowMs: Long = 0L,
         targetSurfaceId: String = surfaceId,
-        targetSurfaceGeneration: Int? = surfaceGeneration,
+        targetSurfaceGeneration: Long? = surfaceGeneration,
         targetHandler: Int? = null,
     ): FrameCommit {
         checkNotDisposed()
@@ -2167,11 +2187,11 @@ class SproutSurface internal constructor(
     }
 
     /** Synchronously applies a confirmed snapshot (`applyState`, shorthand for `StateReceipt.Snapshot`). */
-    fun applyState(confirmedRevision: Int, confirmedState: JsonObject): FrameCommit =
+    fun applyState(confirmedRevision: Long, confirmedState: JsonObject): FrameCommit =
         applyStateReceipt(StateReceipt.Snapshot(revision = confirmedRevision, state = confirmedState))
 
     private fun applyConcurrentAuthoritativeState(
-        revision: Int,
+        revision: Long,
         rawState: JsonObject,
         diagnostics: MutableList<ProtocolDiagnostic>,
         droppedOut: MutableList<PendingStateOperation>,
@@ -2263,6 +2283,22 @@ class SproutSurface internal constructor(
                     code = "STALE_RECEIPT",
                     phase = "state",
                     message = "Receipt surfaceGeneration ${receipt.surfaceGeneration} != $surfaceGeneration",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        val receiptRevision = when (receipt) {
+            is StateReceipt.Accepted -> receipt.revision
+            is StateReceipt.Conflict -> receipt.revision
+            is StateReceipt.Snapshot -> receipt.revision
+            is StateReceipt.Denied, is StateReceipt.Uncertain -> null
+        }
+        if (receiptRevision != null && receiptRevision !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "STALE_RECEIPT",
+                    phase = "state",
+                    message = "Receipt revision $receiptRevision outside 0..MAX_SAFE_INTEGER",
                     origin = DiagnosticOrigin.HOST,
                 ),
             )
@@ -2623,7 +2659,7 @@ class SproutSurface internal constructor(
     private fun promoteNextPendingIfIdle(outboundEffects: MutableList<OutboundEffect>) {
         if (activeOut == null && pendingBatches.isNotEmpty()) {
             val nextHead = pendingBatches.first()
-            val frozenSourceRev = if (nextHead.sourceRevision > 0) nextHead.sourceRevision else sourceRevision
+            val frozenSourceRev = if (nextHead.sourceRevision > 0L) nextHead.sourceRevision else sourceRevision
             val out = ActiveOutRequest(
                 operationId = nextHead.operationId,
                 surfaceId = surfaceId,
@@ -2640,7 +2676,7 @@ class SproutSurface internal constructor(
     private fun maybeAttachInitStateEffect(commit: FrameCommit): FrameCommit {
         if (!sourceFinished ||
             status != SurfaceStatus.READY ||
-            confirmedStateRevision != 0 ||
+            confirmedStateRevision != 0L ||
             pendingBatches.isNotEmpty() ||
             initStateProposedForRevision == sourceRevision ||
             lastSuggestedInitialState.isEmpty()
@@ -2655,7 +2691,7 @@ class SproutSurface internal constructor(
             surfaceId = surfaceId,
             surfaceGeneration = surfaceGeneration,
             sourceRevision = sourceRevision,
-            expectedRevision = 0,
+            expectedRevision = 0L,
             defaults = lastSuggestedInitialState,
             schemaVersion = 1,
         )

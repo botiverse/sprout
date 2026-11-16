@@ -51,9 +51,9 @@ enum class PortableSpecMode {
 
 data class HostEnvelopeOverride(
     val surfaceId: String,
-    val surfaceGeneration: Int? = null,
-    val sourceRevision: Int,
-    val stateRevision: Int,
+    val surfaceGeneration: Long? = null,
+    val sourceRevision: Long,
+    val stateRevision: Long,
     val catalogId: String? = null,
     val catalogVersion: String? = null,
     val profile: String? = null,
@@ -96,27 +96,27 @@ data class ValidatedPart(
 class TreeRefs(
     val surfaceScopeKey: String = "default",
 ) {
-    var epoch: Int = -1
+    var epoch: Long = -1L
         private set
 
-    var lastCommittedFrameRevision: Int = 0
+    var lastCommittedFrameRevision: Long = 0L
         private set
 
     var unsafeCssAnimationSeen: Boolean = false
         internal set
 
-    private val committedParts = LinkedHashMap<Int, ValidatedPart>()
+    private val committedParts = LinkedHashMap<Long, ValidatedPart>()
     private val definedByPrimaryNode = HashMap<TreeNode, ValidatedPart>()
 
-    fun getCommittedPart(partId: Int): ValidatedPart? = committedParts[partId]
+    fun getCommittedPart(partId: Long): ValidatedPart? = committedParts[partId]
 
-    internal fun snapshotPartsForEpoch(targetEpoch: Int): LinkedHashMap<Int, ValidatedPart> =
+    internal fun snapshotPartsForEpoch(targetEpoch: Long): LinkedHashMap<Long, ValidatedPart> =
         if (epoch == targetEpoch) LinkedHashMap(committedParts) else LinkedHashMap()
 
     internal fun commitTransaction(
-        newEpoch: Int,
-        frameRevision: Int,
-        nextParts: Map<Int, ValidatedPart>,
+        newEpoch: Long,
+        frameRevision: Long,
+        nextParts: Map<Long, ValidatedPart>,
         newlyDefined: List<ValidatedPart>,
     ) {
         epoch = newEpoch
@@ -132,8 +132,8 @@ class TreeRefs(
     }
 
     fun reset() {
-        epoch = -1
-        lastCommittedFrameRevision = 0
+        epoch = -1L
+        lastCommittedFrameRevision = 0L
         unsafeCssAnimationSeen = false
         committedParts.clear()
         definedByPrimaryNode.clear()
@@ -232,10 +232,10 @@ object SproutFrameValidator {
             return rejectEnvelope("UNSUPPORTED_PROTOCOL", "Unsupported protocol '${protoEl.content}'")
         }
 
-        val runtimeEpoch = exactSafeNonNegativeIntOrNull(obj["runtimeEpoch"])
+        val runtimeEpoch = exactSafeNonNegativeLongOrNull(obj["runtimeEpoch"])
             ?: return rejectEnvelope("INVALID_FRAME", "Missing or non-integer 'runtimeEpoch'")
-        val frameRevision = exactSafeNonNegativeIntOrNull(obj["frameRevision"])
-            ?.takeIf { it >= 1 }
+        val frameRevision = exactSafeNonNegativeLongOrNull(obj["frameRevision"])
+            ?.takeIf { it >= 1L }
             ?: return rejectEnvelope("INVALID_FRAME", "Missing or invalid 'frameRevision' (must be integer >= 1)")
 
         val rootArray = obj["root"] as? JsonArray
@@ -251,19 +251,19 @@ object SproutFrameValidator {
         }
         // `semantic.json` `envelopes` case 6: `surfaceGeneration` is an exact integer in `0..MAX_SAFE_INTEGER` (absent != 0)
         val wireSurfaceGeneration = if ("surfaceGeneration" in obj) {
-            exactSafeNonNegativeIntOrNull(obj["surfaceGeneration"])
+            exactSafeNonNegativeLongOrNull(obj["surfaceGeneration"])
                 ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'surfaceGeneration'")
         } else {
             null
         }
         val wireSourceRevision = if ("sourceRevision" in obj) {
-            exactSafeNonNegativeIntOrNull(obj["sourceRevision"])
+            exactSafeNonNegativeLongOrNull(obj["sourceRevision"])
                 ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'sourceRevision'")
         } else {
             null
         }
         val wireStateRevision = if ("stateRevision" in obj) {
-            exactSafeNonNegativeIntOrNull(obj["stateRevision"])
+            exactSafeNonNegativeLongOrNull(obj["stateRevision"])
                 ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'stateRevision'")
         } else {
             null
@@ -288,11 +288,15 @@ object SproutFrameValidator {
             if (refObj.keys.any { it in RESERVED_PROTOTYPE_KEYS }) {
                 return rejectEnvelope("INVALID_FRAME", "Reserved key in 'references'")
             }
-            val refEpoch = exactSafeNonNegativeIntOrNull(refObj["epoch"])
+            val refEpoch = exactSafeNonNegativeLongOrNull(refObj["epoch"])
                 ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'references.epoch'")
             val baseRev = if ("baseFrameRevision" in refObj) {
-                exactSafeNonNegativeIntOrNull(refObj["baseFrameRevision"])
+                val parsedBase = exactSafeNonNegativeLongOrNull(refObj["baseFrameRevision"])
                     ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'references.baseFrameRevision'")
+                if (!isStep2Compat && parsedBase >= frameRevision) {
+                    return rejectEnvelope("INVALID_FRAME", "references.baseFrameRevision must be an earlier frame")
+                }
+                parsedBase
             } else {
                 if (!isStep2Compat) return rejectEnvelope("INVALID_FRAME", "Missing 'references.baseFrameRevision'")
                 null
@@ -304,9 +308,9 @@ object SproutFrameValidator {
 
         // Verify reference mode preconditions atomically BEFORE mutating `options.refs`!
         val refs = options.refs
-        val stagedParts: LinkedHashMap<Int, ValidatedPart>? = if (referencesEnv != null) {
+        val stagedParts: LinkedHashMap<Long, ValidatedPart>? = if (referencesEnv != null) {
             if (refs == null) {
-                if (!isStep2Compat && (referencesEnv.baseFrameRevision ?: 0) > 0) {
+                if (!isStep2Compat && (referencesEnv.baseFrameRevision ?: 0L) > 0L) {
                     return FrameValidationOutcome(
                         frame = null,
                         tree = emptyList(),
@@ -327,7 +331,7 @@ object SproutFrameValidator {
             } else {
                 if (!isStep2Compat && referencesEnv.baseFrameRevision != null) {
                     val baseRev = referencesEnv.baseFrameRevision
-                    if (baseRev > 0 && (refs.epoch != referencesEnv.epoch || refs.lastCommittedFrameRevision != baseRev)) {
+                    if (baseRev > 0L && (refs.epoch != referencesEnv.epoch || refs.lastCommittedFrameRevision != baseRev)) {
                         return FrameValidationOutcome(
                             frame = null,
                             tree = emptyList(),
@@ -344,7 +348,7 @@ object SproutFrameValidator {
                             needsFullSnapshot = true,
                         )
                     }
-                    if (baseRev == 0) {
+                    if (baseRev == 0L) {
                         LinkedHashMap()
                     } else {
                         refs.snapshotPartsForEpoch(referencesEnv.epoch)
@@ -356,7 +360,7 @@ object SproutFrameValidator {
         } else {
             null
         }
-        val committedLookupParts: Map<Int, ValidatedPart>? = if (referencesEnv?.baseFrameRevision == 0) {
+        val committedLookupParts: Map<Long, ValidatedPart>? = if (referencesEnv?.baseFrameRevision == 0L) {
             emptyMap()
         } else {
             stagedParts?.toMap()
@@ -381,7 +385,7 @@ object SproutFrameValidator {
                 val msg = (dObj["message"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
                 if (phase !in KNOWN_DIAGNOSTIC_PHASES) continue
                 if (isStep2Compat && code !in KNOWN_DIAGNOSTIC_CODES) continue
-                val line = if ("line" in dObj) exactSafeNonNegativeIntOrNull(dObj["line"])?.takeIf { it >= 1 } else null
+                val line = if ("line" in dObj) exactSafeNonNegativeLongOrNull(dObj["line"])?.takeIf { it >= 1L } else null
                 val nodeId = (dObj["nodeId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     ?.takeUnicodeCodePoints(ProtocolLimits.MAX_NODE_ID_CHARS)
                 if (acceptedGuest < ProtocolLimits.MAX_GUEST_DIAGNOSTICS && diagnostics.size < ProtocolLimits.MAX_DIAGNOSTICS) {
@@ -501,7 +505,7 @@ object SproutFrameValidator {
                 }
                 val bObj = bindingEl as? JsonObject
                 val h = if (bObj != null && bObj.keys.none { it in RESERVED_PROTOTYPE_KEYS }) exactSignedInt32OrNull(bObj["h"]) else null
-                val e = if (bObj != null) exactSafeNonNegativeIntOrNull(bObj["e"]) else null
+                val e = if (bObj != null) exactSafeNonNegativeLongOrNull(bObj["e"]) else null
                 if (!allowedName || h == null || e == null) {
                     droppedEventsCount += 1
                     addHostDiagnostic("EVENT_DROPPED", "Dropped event '$eventName'", nodeId = nodeId)
@@ -603,7 +607,7 @@ object SproutFrameValidator {
 
                 // Reference item `{ "r": partId }`
                 if ("r" in item && "t" !in item && "i" !in item) {
-                    val partId = exactSafeNonNegativeIntOrNull(item["r"])?.takeIf { it >= 1 }
+                    val partId = exactSafeNonNegativeLongOrNull(item["r"])?.takeIf { it >= 1L }
                         ?: throw FrameAbortException("INVALID_FRAME", "Malformed reference item")
                     if (referencesEnv == null || committedLookupParts == null) {
                         throw FrameAbortException("MISSING_REFERENCE", "Reference $partId in frame without reference table", needsFullSnapshot = true)
@@ -659,14 +663,14 @@ object SproutFrameValidator {
                 }
 
                 // Regular Element node
-                val definesPartId: Int? = if ("d" in item) {
+                val definesPartId: Long? = if ("d" in item) {
                     if (referencesEnv == null) {
                         if (!isStep2Compat) {
                             throw FrameAbortException("INVALID_FRAME", "Node carries 'd' without references envelope")
                         }
                         null
                     } else {
-                        exactSafeNonNegativeIntOrNull(item["d"])?.takeIf { it >= 1 }
+                        exactSafeNonNegativeLongOrNull(item["d"])?.takeIf { it >= 1L }
                             ?: throw FrameAbortException("INVALID_FRAME", "Invalid 'd' part id")
                     }
                 } else {

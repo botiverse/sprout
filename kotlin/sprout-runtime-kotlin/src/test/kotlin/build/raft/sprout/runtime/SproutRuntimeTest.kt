@@ -396,11 +396,11 @@ class SproutRuntimeTest {
                 val options = sc["options"]?.jsonObject
 
                 val optInitialStateObj = options?.get("initialState")?.jsonObject
-                val initRev = optInitialStateObj?.get("revision")?.jsonPrimitive?.intOrNull ?: 0
+                val initRev = optInitialStateObj?.get("revision")?.jsonPrimitive?.longOrNull ?: 0L
                 val initState = optInitialStateObj?.get("state")?.jsonObject ?: JsonObject(emptyMap())
                 val hasExplicitGeneration = options != null && "surfaceGeneration" in options
-                val optGeneration: Int? = if (hasExplicitGeneration) {
-                    options["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                val optGeneration: Long? = if (hasExplicitGeneration) {
+                    options["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                 } else {
                     null
                 }
@@ -444,13 +444,13 @@ class SproutRuntimeTest {
 
                         val commit: FrameCommit? = when (action) {
                             "setSource" -> {
-                                val rev = step["revision"]!!.jsonPrimitive.int
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
                                 val src = stepSource(step)
                                 val finished = step["finished"]?.jsonPrimitive?.booleanOrNull == true
                                 surface.setSource(revision = rev, source = src, nowMs = clockMs, finished = finished)
                             }
                             "feed" -> {
-                                val rev = step["revision"]!!.jsonPrimitive.int
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
                                 val chunk = step["chunk"]!!.jsonPrimitive.int
                                 val src = stepSource(step)
                                 var offset = 0
@@ -465,19 +465,19 @@ class SproutRuntimeTest {
                                 lastChunkCommit
                             }
                             "append" -> {
-                                val rev = step["revision"]!!.jsonPrimitive.int
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
                                 val offset = step["offset"]!!.jsonPrimitive.int
                                 val text = step["text"]!!.jsonPrimitive.content
                                 surface.appendSource(revision = rev, offset = offset, text = text, nowMs = clockMs)
                             }
                             "abandon" -> {
-                                val rev = step["revision"]!!.jsonPrimitive.int
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
                                 val st = step["state"]!!.jsonPrimitive.content
                                 val msg = step["message"]?.jsonPrimitive?.content
                                 surface.abandonSource(revision = rev, state = st, message = msg)
                             }
                             "finish" -> {
-                                val rev = step["revision"]!!.jsonPrimitive.int
+                                val rev = step["revision"]!!.jsonPrimitive.longOrNull!!
                                 surface.finishSource(revision = rev, nowMs = clockMs)
                             }
                             "click", "dispatch" -> {
@@ -489,12 +489,12 @@ class SproutRuntimeTest {
                                     ?: error("Could not find element with label/text '$label' in '$scenarioName' step $stepIdx")
                                 val targetSurfId = stale?.get("surfaceId")?.jsonPrimitive?.content ?: surface.surfaceId
                                 val targetGen = if (stale != null && "surfaceGeneration" in stale) {
-                                    stale["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                                    stale["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                                 } else {
                                     surface.surfaceGeneration
                                 }
-                                val targetEpoch = stale?.get("epoch")?.jsonPrimitive?.intOrNull ?: surface.runtimeEpoch
-                                val targetFrameRev = stale?.get("frameRevision")?.jsonPrimitive?.intOrNull
+                                val targetEpoch = stale?.get("epoch")?.jsonPrimitive?.longOrNull ?: surface.runtimeEpoch
+                                val targetFrameRev = stale?.get("frameRevision")?.jsonPrimitive?.longOrNull
                                     ?: surface.currentCommittedFrame.frameRevision
                                 val targetHandler = stale?.get("handler")?.jsonPrimitive?.intOrNull
                                 surface.dispatch(
@@ -532,18 +532,18 @@ class SproutRuntimeTest {
                                     return raw
                                 }
                                 val recSurfId = recObj["surfaceId"]?.jsonPrimitive?.content
-                                val recGen = recObj["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                                val recGen = recObj["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                                 val receipt: StateReceipt = when (val t = recObj["type"]!!.jsonPrimitive.content) {
                                     "accepted" -> StateReceipt.Accepted(
                                         operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
-                                        revision = recObj["revision"]!!.jsonPrimitive.int,
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
                                         state = recObj["state"]!!.jsonObject,
                                         surfaceId = recSurfId,
                                         surfaceGeneration = recGen,
                                     )
                                     "conflict" -> StateReceipt.Conflict(
                                         operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
-                                        revision = recObj["revision"]!!.jsonPrimitive.int,
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
                                         state = recObj["state"]!!.jsonObject,
                                         surfaceId = recSurfId,
                                         surfaceGeneration = recGen,
@@ -561,7 +561,7 @@ class SproutRuntimeTest {
                                         surfaceGeneration = recGen,
                                     )
                                     "snapshot" -> StateReceipt.Snapshot(
-                                        revision = recObj["revision"]!!.jsonPrimitive.int,
+                                        revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
                                         state = recObj["state"]!!.jsonObject,
                                         operationId = recObj["operationId"]?.jsonPrimitive?.content?.let(::resolveOpRef),
                                         surfaceId = recSurfId,
@@ -642,11 +642,11 @@ class SproutRuntimeTest {
                         expect["emptyTree"]?.jsonPrimitive?.booleanOrNull?.let { expEmpty ->
                             assertEquals(expEmpty, surface.currentOrNull()?.root?.isEmpty() == true, "$ctx emptyTree")
                         }
-                        expect["epoch"]?.jsonPrimitive?.intOrNull?.let { expEpoch ->
+                        expect["epoch"]?.jsonPrimitive?.longOrNull?.let { expEpoch ->
                             assertEquals(expEpoch, surface.currentCommittedFrame.runtimeEpoch, "$ctx epoch")
                         }
                         if ("generation" in expect) {
-                            val expGen = expect["generation"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                            val expGen = expect["generation"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                             assertEquals(expGen, surface.currentCommittedFrame.surfaceGeneration, "$ctx generation")
                         }
                         expect["pending"]?.jsonPrimitive?.intOrNull?.let { expPending ->
@@ -688,7 +688,7 @@ class SproutRuntimeTest {
                 appendLine("  </Card>);")
                 appendLine("}")
             }
-            engine.createSurface("bench", catalog = catalog, initialStateRevision = 1, useCells = true).use { s ->
+            engine.createSurface("bench", catalog = catalog, initialStateRevision = 1L, useCells = true).use { s ->
                 val compileTimes = DoubleArray(20)
                 val execTimes = DoubleArray(20)
                 val valTimes = DoubleArray(20)
@@ -724,7 +724,7 @@ class SproutRuntimeTest {
                         lastFrame = s.applyStateReceipt(
                             StateReceipt.Accepted(
                                 operationId = prop.operationId,
-                                revision = i + 2,
+                                revision = (i + 2).toLong(),
                                 state = buildJsonObject { put("sel", JsonPrimitive(nextTarget)) },
                             ),
                         ).frame
@@ -776,10 +776,10 @@ class SproutRuntimeTest {
             "initState" -> {
                 assertTrue(actual is OutboundEffect.InitState, "$ctx expected InitState, got $actual")
                 assertTrue(actual.operationId.isNotBlank(), "$ctx InitState must carry non-empty operationId")
-                expected["expectedRevision"]?.jsonPrimitive?.intOrNull?.let {
+                expected["expectedRevision"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.expectedRevision, "$ctx expectedRevision")
                 }
-                expected["sourceRevision"]?.jsonPrimitive?.intOrNull?.let {
+                expected["sourceRevision"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.sourceRevision, "$ctx sourceRevision")
                 }
                 expected["defaults"]?.jsonObject?.let {
@@ -802,13 +802,13 @@ class SproutRuntimeTest {
                     }
                     assertEquals(resolvedExp, actual.operationId, "$ctx operationId")
                 }
-                expected["baseRevision"]?.jsonPrimitive?.intOrNull?.let {
+                expected["baseRevision"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.baseRevision, "$ctx baseRevision")
                 }
-                expected["sourceRevision"]?.jsonPrimitive?.intOrNull?.let {
+                expected["sourceRevision"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.sourceRevision, "$ctx sourceRevision")
                 }
-                expected["surfaceGeneration"]?.jsonPrimitive?.intOrNull?.let {
+                expected["surfaceGeneration"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.surfaceGeneration, "$ctx surfaceGeneration")
                 }
                 expected["operations"]?.jsonArray?.let { expOps ->
@@ -835,7 +835,7 @@ class SproutRuntimeTest {
                 expected["action"]?.jsonPrimitive?.content?.let {
                     assertEquals(it, actual.action, "$ctx action")
                 }
-                expected["expectedStateRevision"]?.jsonPrimitive?.intOrNull?.let {
+                expected["expectedStateRevision"]?.jsonPrimitive?.longOrNull?.let {
                     assertEquals(it, actual.expectedStateRevision, "$ctx expectedStateRevision")
                 }
             }

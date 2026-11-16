@@ -1113,9 +1113,10 @@ export class ClientStateSession {
     if (options?.send) {
       this.outboundListeners.add(options.send);
     }
+    const self = this;
     return {
       get revisionFence(): boolean {
-        return options?.revisionFence ?? false;
+        return self.revisionFence;
       },
       proposeOperations: (intent: StateIntent) => {
         const res = this.proposeOperations({
@@ -1706,14 +1707,23 @@ export class ClientStateSession {
 
     if (this.inFlight === null && !optDeferOutbound && this.canAdvanceOutbound()) {
       const promoted = this.promoteQueueHeadToInFlight();
-      if (promoted && promoted.operationId === opId) {
+      if (promoted) {
         this.emitCoordinatorChange({ type: "view" });
         this.emitOutboundProposal(promoted);
+        if (promoted.operationId === opId) {
+          return {
+            ok: true,
+            status: "outbound",
+            operationId: opId,
+            outboundProposal: promoted,
+            optimisticState: candidate.next,
+          };
+        }
         return {
           ok: true,
-          status: "outbound",
+          status: "queued",
           operationId: opId,
-          outboundProposal: promoted,
+          outboundProposal: null,
           optimisticState: candidate.next,
         };
       }
@@ -2525,7 +2535,10 @@ export class ClientStateSession {
    */
   applyActionExecutionResult(input: ActionExecutionResult): { accepted: boolean; matchesCurrentSource: boolean } {
     const surfaceId = this.identity?.surfaceId ?? "";
+    const validStatus =
+      input.status === "running" || input.status === "succeeded" || input.status === "failed";
     if (
+      !validStatus ||
       !this.matchesExactIdentity(input.identity) ||
       typeof input.requestId !== "string" ||
       !input.requestId ||
@@ -2533,7 +2546,14 @@ export class ClientStateSession {
       !isExactSafeNonNegativeInt(input.resultRevision) ||
       input.resultRevision < 1
     ) {
-      this.diagnostics.push(makeDiagnostic("STALE_RECEIPT", "action", "Invalid or mismatched ActionExecutionResult", surfaceId));
+      this.diagnostics.push(
+        makeDiagnostic(
+          validStatus ? "STALE_RECEIPT" : "INVALID_JSON_VALUE",
+          "action",
+          "Invalid or mismatched ActionExecutionResult",
+          surfaceId,
+        ),
+      );
       return { accepted: false, matchesCurrentSource: false };
     }
     let cleanResult: JsonValue | undefined;
@@ -2556,6 +2576,17 @@ export class ClientStateSession {
             "STALE_RECEIPT",
             "action",
             `Rejected ActionExecutionResult for "${input.requestId}": sourceRevision ${input.sourceRevision} !== submitted ${tracked.sourceRevision}`,
+            surfaceId,
+          ),
+        );
+        return { accepted: false, matchesCurrentSource: false };
+      }
+      if (tracked.executionStatus === "succeeded" || tracked.executionStatus === "failed") {
+        this.diagnostics.push(
+          makeDiagnostic(
+            "STALE_RECEIPT",
+            "action",
+            `Ignored execution result "${input.status}" at resultRevision ${input.resultRevision} after terminal "${tracked.executionStatus}" for "${input.requestId}"`,
             surfaceId,
           ),
         );

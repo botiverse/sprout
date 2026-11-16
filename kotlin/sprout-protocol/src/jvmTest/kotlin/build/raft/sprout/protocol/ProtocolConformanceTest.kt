@@ -15,6 +15,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
 import kotlin.math.abs
@@ -191,9 +192,9 @@ class ProtocolConformanceTest {
             val hostOverride = hostObj?.let {
                 HostEnvelopeOverride(
                     surfaceId = it["surfaceId"]!!.jsonPrimitive.content,
-                    surfaceGeneration = it["surfaceGeneration"]?.jsonPrimitive?.intOrNull,
-                    sourceRevision = it["sourceRevision"]!!.jsonPrimitive.int,
-                    stateRevision = it["stateRevision"]!!.jsonPrimitive.int,
+                    surfaceGeneration = it["surfaceGeneration"]?.jsonPrimitive?.longOrNull,
+                    sourceRevision = it["sourceRevision"]!!.jsonPrimitive.longOrNull!!,
+                    stateRevision = it["stateRevision"]!!.jsonPrimitive.longOrNull!!,
                     catalogId = it["catalogId"]?.jsonPrimitive?.content,
                     catalogVersion = it["catalogVersion"]?.jsonPrimitive?.content,
                     profile = it["profile"]?.jsonPrimitive?.content,
@@ -272,14 +273,14 @@ class ProtocolConformanceTest {
             val ev = evCase["event"]!!.jsonObject
             val staleReason = SproutEventValidator.staleEventReason(
                 committedSurfaceId = stateObj["surfaceId"]!!.jsonPrimitive.content,
-                committedRuntimeEpoch = stateObj["runtimeEpoch"]!!.jsonPrimitive.int,
+                committedRuntimeEpoch = stateObj["runtimeEpoch"]!!.jsonPrimitive.longOrNull!!,
                 tableIsCurrent = stateObj["tableIsCurrent"]!!.jsonPrimitive.booleanOrNull!!,
-                committedFrameRuntimeEpoch = frameObj["runtimeEpoch"]!!.jsonPrimitive.int,
-                committedFrameRevision = frameObj["frameRevision"]!!.jsonPrimitive.int,
+                committedFrameRuntimeEpoch = frameObj["runtimeEpoch"]!!.jsonPrimitive.longOrNull!!,
+                committedFrameRevision = frameObj["frameRevision"]!!.jsonPrimitive.longOrNull!!,
                 committedTree = tree,
                 eventSurfaceId = ev["surfaceId"]!!.jsonPrimitive.content,
-                eventEpoch = ev["epoch"]!!.jsonPrimitive.int,
-                eventFrameRevision = ev["frameRevision"]!!.jsonPrimitive.int,
+                eventEpoch = ev["epoch"]!!.jsonPrimitive.longOrNull!!,
+                eventFrameRevision = ev["frameRevision"]!!.jsonPrimitive.longOrNull!!,
                 nodeId = ev["nodeId"]!!.jsonPrimitive.content,
                 eventName = ev["name"]!!.jsonPrimitive.content,
                 handler = ev["handler"]!!.jsonPrimitive.int,
@@ -792,5 +793,120 @@ class ProtocolConformanceTest {
                 "Escaped remote CSS URL must emit RESOURCE_BLOCKED in <style>: $attempt (got ${sheetOut.diagnostics})",
             )
         }
+    }
+
+    @Test
+    fun jsSafeIntegerCounterBoundsAccept2Pow31AndMaxSafeIntReject2Pow53AndKeepSigned32BitHandler() {
+        val cat = Catalog(
+            catalogId = "bounds",
+            components = mapOf("Button" to ComponentSpec(events = setOf("click"))),
+        )
+        val twoPow31 = 2_147_483_648L
+        val maxSafe = MAX_JS_SAFE_INTEGER // 9_007_199_254_740_991L (2^53 - 1)
+
+        // 1. 2^31 and 2^53 - 1 ACCEPTED across runtimeEpoch, frameRevision, surfaceGeneration, sourceRevision, stateRevision, EventBinding.epoch, and ReferencesEnvelope
+        for (counter in listOf(twoPow31, maxSafe)) {
+            val refs = TreeRefs("bounds-$counter")
+            val raw1 = """
+                {
+                  "protocol": "genui.tree/1",
+                  "surfaceId": "s-large",
+                  "surfaceGeneration": $counter,
+                  "sourceRevision": $counter,
+                  "stateRevision": $counter,
+                  "runtimeEpoch": $counter,
+                  "frameRevision": ${counter - 1L},
+                  "references": { "epoch": $counter, "baseFrameRevision": 0 },
+                  "root": [
+                    {
+                      "i": "/btn",
+                      "g": "c",
+                      "t": "Button",
+                      "d": $counter,
+                      "p": {},
+                      "e": { "click": { "h": 2147483647, "e": $counter } },
+                      "c": ["ok"]
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val out1 = SproutFrameValidator.validateJsonString(raw1, cat, ValidateFrameOptions(refs = refs))
+            assertTrue(out1.isAccepted, "Counter $counter must be accepted: ${out1.diagnostics}")
+            val f1 = assertNotNull(out1.frame)
+            assertEquals(counter, f1.runtimeEpoch)
+            assertEquals(counter - 1L, f1.frameRevision)
+            assertEquals(counter, f1.surfaceGeneration)
+            assertEquals(counter, f1.sourceRevision)
+            assertEquals(counter, f1.stateRevision)
+            val btn = f1.root.single() as TreeNode.Element
+            assertEquals(counter, btn.events["click"]?.epoch)
+            assertEquals(Int.MAX_VALUE, btn.events["click"]?.handler)
+
+            // Reference frame at `frameRevision = counter` reusing `d = counter` from `baseFrameRevision = counter - 1`
+            val raw2 = """
+                {
+                  "protocol": "genui.tree/1",
+                  "runtimeEpoch": $counter,
+                  "frameRevision": $counter,
+                  "references": { "epoch": $counter, "baseFrameRevision": ${counter - 1L} },
+                  "root": [{ "r": $counter }]
+                }
+            """.trimIndent()
+            val out2 = SproutFrameValidator.validateJsonString(raw2, cat, ValidateFrameOptions(refs = refs))
+            assertTrue(out2.isAccepted, "Reference frame at $counter must be accepted: ${out2.diagnostics}")
+            assertEquals(counter, out2.frame?.frameRevision)
+
+            val stale = SproutEventValidator.staleEventReason(
+                committedSurfaceId = "s-large",
+                committedSurfaceGeneration = counter,
+                committedRuntimeEpoch = counter,
+                tableIsCurrent = true,
+                committedFrameRuntimeEpoch = counter,
+                committedFrameRevision = counter,
+                committedTree = out2.tree,
+                eventSurfaceId = "s-large",
+                eventSurfaceGeneration = counter,
+                eventEpoch = counter,
+                eventFrameRevision = counter,
+                nodeId = "/btn",
+                eventName = "click",
+                handler = Int.MAX_VALUE,
+            )
+            assertNull(stale, "Event at $counter must be live")
+        }
+
+        // 2. 2^53 (9007199254740992) REJECTED with INVALID_FRAME on every envelope counter
+        val twoPow53Str = "9007199254740992"
+        for (field in listOf("runtimeEpoch", "frameRevision", "surfaceGeneration", "sourceRevision", "stateRevision")) {
+            val baseEpoch = if (field == "runtimeEpoch") twoPow53Str else "1"
+            val baseFrame = if (field == "frameRevision") twoPow53Str else "1"
+            val extra = if (field != "runtimeEpoch" && field != "frameRevision") """, "$field": $twoPow53Str""" else ""
+            val badJson = """{"protocol":"genui.tree/1","runtimeEpoch":$baseEpoch,"frameRevision":$baseFrame$extra,"root":[]}"""
+            val rejected = SproutFrameValidator.validateJsonString(badJson, cat)
+            assertFalse(rejected.isAccepted, "2^53 on '$field' must be rejected")
+            assertEquals("INVALID_FRAME", rejected.errorCode, "2^53 on '$field' must emit INVALID_FRAME")
+        }
+
+        // 3. Handler `h = 2^31` (2147483648) is outside signed 32-bit Int and MUST be dropped as EVENT_DROPPED
+        val badHandlerJson = """
+            {
+              "protocol": "genui.tree/1",
+              "runtimeEpoch": 2147483648,
+              "frameRevision": 1,
+              "root": [
+                {
+                  "i": "/b",
+                  "g": "c",
+                  "t": "Button",
+                  "p": {},
+                  "e": { "click": { "h": 2147483648, "e": 2147483648 } },
+                  "c": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val badHandlerOut = SproutFrameValidator.validateJsonString(badHandlerJson, cat)
+        assertTrue(badHandlerOut.isAccepted)
+        assertEquals(listOf("EVENT_DROPPED"), badHandlerOut.diagnostics.map { it.code })
     }
 }

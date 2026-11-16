@@ -1767,4 +1767,201 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
     });
     expect(sent).toHaveLength(3);
   });
+
+  it("delivers send(A) once when adapter.proposeOperations(B) promotes an earlier deferOutbound request A, preserves session.revisionFence on asStateCoordinator(), and prevents terminal executionStatus regression (Cody 9289786c & ff40f69d)", () => {
+    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const sent: ProposeStateInput[] = [];
+    const defaultFenceSession = new ClientStateSession({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-def-fence-off",
+    });
+    expect(defaultFenceSession.asStateCoordinator().revisionFence).toBe(false);
+    expect(defaultFenceSession.asStateCoordinator({ revisionFence: true }).revisionFence).toBe(true);
+
+    const session = new ClientStateSession({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-def-a-b",
+      revisionFence: true,
+    });
+    session.markSourceFinished(1);
+    const coordinator = session.asStateCoordinator({
+      send: (proposal) => sent.push(proposal),
+    });
+    // `asStateCoordinator()` without an explicit override MUST reflect `session.revisionFence` (`true`), and explicit false override flips it!
+    expect(coordinator.revisionFence).toBe(true);
+    const overriddenOff = new ClientStateSession({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-def-fence-override",
+      revisionFence: true,
+    });
+    expect(overriddenOff.asStateCoordinator({ revisionFence: false }).revisionFence).toBe(false);
+
+    // 1. Enqueue `op-A` with `deferOutbound: true` -> nothing sent yet, `A` sits at queue head
+    const resA = session.proposeOperations([{ op: "set", key: "step", value: "A" }], {
+      operationId: "op-A",
+      deferOutbound: true,
+    });
+    expect(resA).toMatchObject({ ok: true, status: "queued", outboundProposal: null });
+    expect(sent).toHaveLength(0);
+    expect(coordinator.view().requests).toEqual([
+      {
+        operationId: "op-A",
+        state: "queued",
+        expectedRevision: null,
+        operations: [{ op: "set", key: "step", value: "A" }],
+        attempts: 0,
+      },
+    ]);
+
+    // 2. Submit `op-B` via `asStateCoordinator({ send })` -> `B` returns `{ status: "queued" }`,
+    //    AND `op-A` transitions to `sent` and MUST invoke `send(A)` exactly once!
+    const resB = coordinator.proposeOperations({
+      operationId: "op-B",
+      sourceRevision: 1,
+      operations: [{ op: "set", key: "step", value: "B" }],
+    });
+    expect(resB).toEqual({ status: "queued" });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      operationId: "op-A",
+      sourceRevision: 1,
+      expectedRevision: 0,
+      operations: [{ op: "set", key: "step", value: "A" }],
+    });
+    expect(coordinator.view().shown).toEqual({ step: "B" });
+    expect(coordinator.view().requests.map((r) => [r.operationId, r.state])).toEqual([
+      ["op-A", "sent"],
+      ["op-B", "queued"],
+    ]);
+
+    // 3. Settling `op-A` promotes and sends `op-B` on revision 1, converging cleanly to `{ step: "B" }`
+    const outA = engine.proposeState("viewer:alice", sent[0]!);
+    expect(outA.kind).toBe("accepted");
+    session.applyServerOutcome(outA);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({
+      operationId: "op-B",
+      sourceRevision: 1,
+      expectedRevision: 1,
+      operations: [{ op: "set", key: "step", value: "B" }],
+    });
+
+    const outB = engine.proposeState("viewer:alice", sent[1]!);
+    expect(outB.kind).toBe("accepted");
+    session.applyServerOutcome(outB);
+    expect(coordinator.view()).toEqual({
+      confirmedRevision: 2,
+      confirmed: { step: "B" },
+      shown: { step: "B" },
+      requests: [],
+    });
+
+    // 4. Execution result state machine: reject invalid status strings and NEVER regress terminal `succeeded` / `failed` back to `running` even at higher `resultRevision`!
+    const tok = session.mintActivationToken({ allowedAction: "reply", nowMs: 100 });
+    const enq = session.enqueueActionWithGesture({
+      action: "reply",
+      payload: { text: "ok" },
+      requestId: "req-term-1",
+      activationToken: tok,
+      nowMs: 100,
+    });
+    expect(enq.ok && enq.status === "ready").toBe(true);
+
+    const invalidEnum = session.applyActionExecutionResult({
+      identity: IDENTITY,
+      requestId: "req-term-1",
+      sourceRevision: 1,
+      resultRevision: 1,
+      status: "queued" as unknown as "running",
+    });
+    expect(invalidEnum).toEqual({ accepted: false, matchesCurrentSource: false });
+
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-1",
+        sourceRevision: 1,
+        resultRevision: 1,
+        status: "running",
+      }),
+    ).toEqual({ accepted: true, matchesCurrentSource: true });
+
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-1",
+        sourceRevision: 1,
+        resultRevision: 2,
+        status: "succeeded",
+        result: { done: true },
+      }),
+    ).toEqual({ accepted: true, matchesCurrentSource: true });
+
+    // Late/buggy `running` (or `failed`) at higher `resultRevision` MUST be rejected and preserve terminal `succeeded`!
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-1",
+        sourceRevision: 1,
+        resultRevision: 3,
+        status: "running",
+      }),
+    ).toEqual({ accepted: false, matchesCurrentSource: false });
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-1",
+        sourceRevision: 1,
+        resultRevision: 4,
+        status: "failed",
+        error: "late fail",
+      }),
+    ).toEqual({ accepted: false, matchesCurrentSource: false });
+    expect(session.getActionStatus("req-term-1")).toMatchObject({
+      status: "succeeded",
+      executionStatus: "succeeded",
+      resultRevision: 2,
+      result: { done: true },
+    });
+
+    // Terminal `failed` -> `running` at higher `resultRevision` MUST also be rejected!
+    const tok2 = session.mintActivationToken({ allowedAction: "reply", nowMs: 200 });
+    expect(
+      session.enqueueActionWithGesture({
+        action: "reply",
+        payload: { text: "fail-case" },
+        requestId: "req-term-2",
+        activationToken: tok2,
+        nowMs: 200,
+      }),
+    ).toMatchObject({ ok: true, status: "ready" });
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-2",
+        sourceRevision: 1,
+        resultRevision: 1,
+        status: "failed",
+        error: "boom",
+      }),
+    ).toEqual({ accepted: true, matchesCurrentSource: true });
+    expect(
+      session.applyActionExecutionResult({
+        identity: IDENTITY,
+        requestId: "req-term-2",
+        sourceRevision: 1,
+        resultRevision: 2,
+        status: "running",
+      }),
+    ).toEqual({ accepted: false, matchesCurrentSource: false });
+    expect(session.getActionStatus("req-term-2")).toMatchObject({
+      status: "failed",
+      executionStatus: "failed",
+      resultRevision: 1,
+      error: "boom",
+    });
+  });
 });

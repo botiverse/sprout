@@ -167,8 +167,10 @@ enum class NodeKind(val wireCode: String) {
 @Serializable
 data class EventBinding(
     @SerialName("h") val handler: Int,
-    @SerialName("e") val epoch: Int,
-)
+    @SerialName("e") val epoch: Long,
+) {
+    constructor(handler: Int, epoch: Int) : this(handler, epoch.toLong())
+}
 
 @Serializable(with = TreeNodeSerializer::class)
 sealed class TreeNode {
@@ -213,7 +215,7 @@ object TreeNodeSerializer : KSerializer<TreeNode> {
         for ((evName, bEl) in rawEvents) {
             val bObj = bEl as? JsonObject ?: throw SerializationException("Invalid event binding '$evName'")
             val h = exactSignedInt32OrNull(bObj["h"]) ?: throw SerializationException("Invalid handler int")
-            val e = exactSafeNonNegativeIntOrNull(bObj["e"]) ?: throw SerializationException("Invalid epoch int")
+            val e = exactSafeNonNegativeLongOrNull(bObj["e"]) ?: throw SerializationException("Invalid epoch integer")
             events[evName] = EventBinding(h, e)
         }
         val children = (obj["c"]?.jsonArray ?: JsonArray(emptyList())).map { decodeNode(it) }
@@ -254,9 +256,9 @@ object TreeNodeSerializer : KSerializer<TreeNode> {
 
 @Serializable
 data class ReferencesEnvelope(
-    val epoch: Int,
+    val epoch: Long,
     /** v5 §14 Decision 13: previous committed frameRevision that built the reference table (0 = fresh full snapshot). */
-    val baseFrameRevision: Int? = null,
+    val baseFrameRevision: Long? = null,
 )
 
 @Serializable
@@ -299,7 +301,7 @@ data class ProtocolDiagnostic(
     val code: String,
     val phase: String = "validate",
     val message: String,
-    val line: Int? = null,
+    val line: Long? = null,
     val nodeId: String? = null,
     val field: String? = null,
     val incomplete: Boolean? = null,
@@ -310,14 +312,14 @@ data class ProtocolDiagnostic(
 data class SurfaceFrame(
     val protocol: String = GENUI_TREE_PROTOCOL_V1,
     val surfaceId: String? = null,
-    val surfaceGeneration: Int? = null,
-    val sourceRevision: Int? = null,
-    val stateRevision: Int? = null,
+    val surfaceGeneration: Long? = null,
+    val sourceRevision: Long? = null,
+    val stateRevision: Long? = null,
     val catalogId: String? = null,
     val catalogVersion: String? = null,
     val profile: String? = null,
-    val runtimeEpoch: Int,
-    val frameRevision: Int,
+    val runtimeEpoch: Long,
+    val frameRevision: Long,
     val references: ReferencesEnvelope? = null,
     val root: List<TreeNode> = emptyList(),
 ) {

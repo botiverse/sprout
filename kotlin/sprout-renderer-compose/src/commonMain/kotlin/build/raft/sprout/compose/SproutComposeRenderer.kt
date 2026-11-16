@@ -88,16 +88,16 @@ import kotlin.math.min
  */
 class SproutGestureToken internal constructor(
     val surfaceId: String?,
-    val runtimeEpoch: Int,
-    val frameRevision: Int,
+    val runtimeEpoch: Long,
+    val frameRevision: Long,
     val nodeId: String,
     val eventName: String,
 )
 
 data class SproutDispatchedEvent(
     val surfaceId: String?,
-    val runtimeEpoch: Int,
-    val frameRevision: Int,
+    val runtimeEpoch: Long,
+    val frameRevision: Long,
     val nodeId: String,
     val eventName: String,
     val arguments: JsonArray,

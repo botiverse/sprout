@@ -121,6 +121,9 @@ export class ServerError extends Error {
   }
 }
 
+/** ServerError.code of a request whose log was replaced while it was out (ServerConnection.logEpoch). */
+export const LOG_REPLACED = "LOG_REPLACED";
+
 export type ConnectionStatus = "no-token" | "connecting" | "live" | "unreachable";
 
 export class ServerConnection {
@@ -179,8 +182,34 @@ export class ServerConnection {
   }
   private readonly transportListeners = new Set<(transport: Transport) => void>();
   private readonly pushListeners = new Map<string, Set<(push: StatePush) => void>>();
-  /** The newest snapshot seen per surface, for a pane that subscribes later. */
+  /** The newest snapshot seen per surface, for a pane that subscribes later. Of ONE log
+   *  (`logId`): emptied when the server's log turns out to be another one. */
   private readonly latest = new Map<string, StatePush>();
+  /** The identity of the server's durable log, as its `hello` / `messages` last said. */
+  private logId: string | null = null;
+  /** Grows each time the log was replaced by another one. */
+  private generation = 0;
+
+  /**
+   * How many times this connection saw the server's log replaced by another one (a server
+   * started on another, e.g. empty, data directory: its ids start again, so `ui-1` there
+   * is not the `ui-1` held here). At that moment, before the event that said so is handed
+   * on: the snapshots kept for late subscribers are dropped (an old revision 5 is neither
+   * given to a new pane nor allowed to outrank the new log's revision 1), and every
+   * `request` that was out is answered with ServerError 409 LOG_REPLACED instead of its
+   * result, whichever server produced it. A pane reads this when it is made and stops for
+   * good once it differs (hostAdapter).
+   */
+  get logEpoch(): number {
+    return this.generation;
+  }
+  private sawLog(logId: string): void {
+    if (this.logId !== null && this.logId !== logId) {
+      this.generation++;
+      this.latest.clear();
+    }
+    this.logId = logId;
+  }
 
   /** The transport in use (or being tried) now. */
   get transport(): Transport {
@@ -208,14 +237,30 @@ export class ServerConnection {
 
   /** A JSON request. `okStatuses`: statuses whose body is an answer, not an error. */
   async request<T>(method: "GET" | "POST", path: string, body?: unknown, okStatuses: readonly number[] = [200]): Promise<T> {
+    // A request belongs to the log it was started under: when that log was replaced while
+    // it was out, its result (an answer, a refusal, no answer) is not handed on. See logEpoch.
+    const generation = this.generation;
+    const current = () => {
+      if (generation !== this.generation) throw new ServerError(409, LOG_REPLACED, "the server was started again with another log while this request was out; its answer was not used");
+    };
     let response: Response;
     try {
       response = await fetch(this.base + path, { method, headers: this.headers(), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     } catch {
+      current();
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
-    if (!okStatuses.includes(response.status)) return this.fail(response);
-    return (await response.json()) as T;
+    current();
+    if (!okStatuses.includes(response.status)) {
+      try {
+        return await this.fail(response);
+      } finally {
+        current();
+      }
+    }
+    const answer = (await response.json()) as T;
+    current();
+    return answer;
   }
 
   /** A streamed POST (SSE). Resolves when the response ended; throws ServerError before any event. */
@@ -440,6 +485,8 @@ export class ServerConnection {
     /** One event, whichever transport brought it. */
     const take = (event: ServerEvent) => {
       if (trace && event.type === "message-text") trace({ k: "recv", t: performance.timeOrigin + performance.now(), transport: this.mode, messageId: event.messageId, offset: event.offset, chars: event.text.length, at: event.at ?? null });
+      // Before anything else of this event: what was held of another log goes (logEpoch).
+      if ((event.type === "hello" || event.type === "messages") && event.logId !== undefined) this.sawLog(event.logId);
       if (event.type === "hello") {
         pause = 500;
         status("live");

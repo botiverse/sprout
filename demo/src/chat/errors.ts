@@ -14,6 +14,8 @@ export function sendFailure(error: { status?: number; code?: string; message?: s
   const said = (error.message ?? "").trim();
   const sentence = said ? (/[.!?…]$/.test(said) ? said : `${said}.`) : "";
   const upper = sentence ? sentence[0]!.toUpperCase() + sentence.slice(1) : "";
+  // The request was out while the server came back with another log (ServerConnection.logEpoch).
+  if (error.code === "LOG_REPLACED") return { place: "toast", tone: "warning", title: "Not sent: the server was restarted", description: "It came back with another message log while your message was on its way. Your message is still in the box; send it again." };
   switch (error.status) {
     case 0:
       return { place: "banner", tone: "warning", title: "Can't reach the demo server", description: "Your message was not sent. It is still in the box; send it again when the server is back." };

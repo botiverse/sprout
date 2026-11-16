@@ -15,7 +15,9 @@ import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { createPaneHost } from "../hostAdapter";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { ChevronIcon, EditIcon } from "./icons";
+import { NO_NOTICE, dismissNotice, noticeText, reduceNotice } from "./blockNotice";
+import type { NoticeState } from "./blockNotice";
+import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
 import { canChange } from "./target";
 
@@ -142,11 +144,21 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const lines = useRef<string[]>([]);
   const dirty = useRef(false);
   // One coordinator per mounted surface (hostAdapter.ts); read once, at mount.
+  // What the person is told on the block when something they did in it was refused
+  // (blockNotice.ts). Held in a ref and drawn only when the notice itself changes: the
+  // interactions arrive inside the surface's own calls, and almost all of them are successes.
+  const noticeState = useRef<NoticeState>(NO_NOTICE);
+  const [notice, setNotice] = useState(NO_NOTICE.notice);
+  const noticed = useCallback((next: NoticeState) => {
+    const changed = next.notice !== noticeState.current.notice;
+    noticeState.current = next;
+    if (changed) setNotice(next.notice);
+  }, []);
   const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
     lines.current.push(entry.what);
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
-  } }) : null));
+  }, onInteraction: (interaction) => noticed(reduceNotice(noticeState.current, interaction, performance.now())) }) : null));
   useEffect(() => () => pane?.dispose(), [pane]);
   const fullHost = useMemo(() => (pane ? { ...host, ...pane.adapters } : host), [host, pane]);
 
@@ -226,6 +238,16 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
           renderProblems={problemsText}
         />
       </GrowBox>
+      {/* Always there, so that a reader's screen reader is told when a line appears in it. */}
+      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice ? "" : undefined}>
+        {notice ? (
+          <>
+            <AlertIcon width={14} height={14} />
+            <span data-testid="block-notice-text">{noticeText(notice)}</span>
+            <Button type="button" variant="ghost" size="icon-md" className="chat-block-notice-dismiss" aria-label="Dismiss this notice" title="Dismiss" data-testid="block-notice-dismiss" onClick={() => noticed(dismissNotice(noticeState.current))}><CloseIcon width={13} height={13} /></Button>
+          </>
+        ) : null}
+      </div>
       <div className="chat-block-foot">
       {/* Offered for a finished interface only (the server's rule for a target). Floated to the
           end of the "Details" line; before it in the document, so it is reached first. */}

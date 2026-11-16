@@ -11,8 +11,8 @@ import type { ChatState } from "../../demo/src/chat/chatStore";
 import { sendFailure } from "../../demo/src/chat/errors";
 import { splitMessage } from "../../demo/src/chat/prose";
 import { FeedRegistry } from "../../demo/src/chat/surfaceFeed";
-import { aboutIndex, blockDraw, canChange, chatSendBody, escapeClearsTarget, resolveTarget, sameAttempt, targetAfterSend, targetGone, targetOf } from "../../demo/src/chat/target";
-import type { BlockDraw } from "../../demo/src/chat/target";
+import { aboutIndex, attemptAfterSend, blockDraw, canChange, chatSendBody, escapeClearsTarget, resolveTarget, sameAttempt, sendAttempt, targetAfterSend, targetGone, targetOf } from "../../demo/src/chat/target";
+import type { BlockDraw, SendAttempt } from "../../demo/src/chat/target";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection, ServerError } from "../../demo/src/serverClient";
 import { TODO_SOURCE, TODO_SOURCE_REVISED } from "../src/cannedSources";
@@ -191,10 +191,19 @@ async function viewer() {
   servers.push(server);
   const { url } = await server.listen(0);
   const bodies: Record<string, unknown>[] = [];
+  /** How many of the next sends reach the server and are answered, but whose answer never reaches the page. */
+  const lose = { answers: 0 };
   const realFetch = globalThis.fetch;
-  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-    if (String(input).endsWith("/api/chat/send")) bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-    return realFetch(input, init);
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (!String(input).endsWith("/api/chat/send")) return realFetch(input, init);
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const answer = await realFetch(input, init);
+    if (lose.answers > 0) {
+      lose.answers--;
+      await answer.arrayBuffer();
+      throw new TypeError("the connection broke before the answer arrived");
+    }
+    return answer;
   });
 
   const connection = new ServerConnection(url, server.accessToken);
@@ -225,7 +234,7 @@ async function viewer() {
     await server.app.idle();
     return { user: sent.userMessage, answer: agentOf(sent.agentMessage.id) };
   };
-  return { server, connection, registry, bodies, held, send, agentOf, chat: () => chat, streams: () => streams };
+  return { server, connection, registry, bodies, lose, held, send, agentOf, put: (sent: ChatSendResponse) => put(applySent(chat, sent)), chat: () => chat, streams: () => streams };
 }
 
 describe("a message sent about an interface, as the page sees it (real server, connection, log, feeds, host adapter)", () => {
@@ -316,5 +325,76 @@ describe("a message sent about an interface, as the page sees it (real server, c
     }
     await sleep(50);
     expect(v.chat().messages.length).toBe(count);
+  });
+});
+
+describe("a send that is tried again (real server; the bodies as they left the page)", () => {
+  it("accepted, the answer lost, the Streaming switch turned, sent again: the same id and the first delivery, answered as a duplicate, never 409; the switch counts for the next new message", async () => {
+    const v = await viewer();
+    let ids = 0;
+    const newId = () => `m-test-attempt-${++ids}`;
+    /** As ChannelView's send: the attempt from what is held, its body, and what is held afterwards. */
+    let held: SendAttempt | null = null;
+    const send = async (text: string, targetId: string | null, switchIs: "stream" | "oneshot") => {
+      const attempt = sendAttempt(held, text, targetId, switchIs, newId);
+      held = attempt;
+      const result = await v.connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId: "you-abc", scopeId: SCOPE, clientMessageId: attempt.id, text: attempt.text, delivery: attempt.delivery, targetId: attempt.targetId })).then((sent) => ({ sent, error: null }), (error: ServerError) => ({ sent: null, error }));
+      held = attemptAfterSend(attempt, result.sent ? { ok: true } : { ok: false, status: result.error.status, code: result.error.code });
+      if (result.sent) v.put(result.sent);
+      return { attempt, ...result };
+    };
+
+    // The server takes the message and starts its turn; the page never hears of it.
+    v.lose.answers = 1;
+    const first = await send("a to-do list", null, "stream");
+    expect(first.error).toMatchObject({ status: 0, code: "UNREACHABLE" });
+    expect(held).toBe(first.attempt);
+    // The person turns "Streaming" off and sends the same words again.
+    const again = await send("a to-do list", null, "oneshot");
+    expect(again.error).toBeNull();
+    expect(again.attempt).toBe(first.attempt);
+    expect(again.sent).toMatchObject({ duplicate: true, userMessage: { text: "a to-do list", clientMessageId: "m-test-attempt-1" }, agentMessage: { delivery: "stream" } });
+    expect(held).toBeNull();
+    // The two bodies as they left the page: the same message in every field.
+    expect(v.bodies).toHaveLength(2);
+    expect(v.bodies[0]).toEqual({ viewerId: "you-abc", scopeId: SCOPE, clientMessageId: "m-test-attempt-1", text: "a to-do list", delivery: "stream" });
+    expect(v.bodies[1]).toEqual(v.bodies[0]);
+    // One message and one answer, one turn.
+    await until(() => v.agentOf(again.sent!.agentMessage.id)?.status === "done", "the answer");
+    await v.server.app.idle();
+    expect(v.chat().messages.map((m) => m.kind)).toEqual(["user", "agent"]);
+
+    // The next NEW message is sent as the switch says now, under a new id.
+    const next = await send("a checklist", null, "oneshot");
+    expect(next.error).toBeNull();
+    expect(v.bodies[2]).toMatchObject({ clientMessageId: "m-test-attempt-2", text: "a checklist", delivery: "oneshot" });
+    expect(next.sent).toMatchObject({ duplicate: false, agentMessage: { delivery: "oneshot" } });
+    await until(() => v.agentOf(next.sent!.agentMessage.id)?.status === "done", "the second answer");
+    await v.server.app.idle();
+
+    // What the rule prevents: the same id with the other delivery is refused by the server.
+    const refused = await v.connection.request("POST", "/api/chat/send", chatSendBody({ viewerId: "you-abc", scopeId: SCOPE, clientMessageId: "m-test-attempt-1", text: "a to-do list", delivery: "oneshot", targetId: null })).then(() => null, (e: ServerError) => e);
+    expect(refused).toMatchObject({ status: 409, code: "ID_REUSED" });
+    // Were it ever to happen, the attempt is given up, so the words go out as a new message.
+    expect(attemptAfterSend(first.attempt, { ok: false, status: 409, code: "ID_REUSED" })).toBeNull();
+    expect(v.chat().messages).toHaveLength(4);
+  });
+
+  it("the attempt's rule: same words about the same interface are a retry with the frozen delivery; other words, another interface or a known end are a new message", () => {
+    let n = 0;
+    const newId = () => `m-${++n}`;
+    const first = sendAttempt(null, "make it blue", "a_2", "stream", newId);
+    expect(first).toEqual({ id: "m-1", text: "make it blue", targetId: "a_2", delivery: "stream" });
+    expect(sendAttempt(first, "make it blue", "a_2", "oneshot", newId)).toBe(first);
+    expect(sendAttempt(first, "make it red", "a_2", "oneshot", newId)).toEqual({ id: "m-2", text: "make it red", targetId: "a_2", delivery: "oneshot" });
+    expect(sendAttempt(first, "make it blue", null, "oneshot", newId)).toEqual({ id: "m-3", text: "make it blue", targetId: null, delivery: "oneshot" });
+    // No answer, or a limit: its end is not known or not final, the next send of it is a retry.
+    expect(attemptAfterSend(first, { ok: false, status: 0, code: "UNREACHABLE" })).toBe(first);
+    expect(attemptAfterSend(first, { ok: false, status: 429, code: "LIMIT_EXCEEDED" })).toBe(first);
+    expect(attemptAfterSend(first, { ok: false })).toBe(first);
+    // Sent, or refused for good under this id: over.
+    expect(attemptAfterSend(first, { ok: true })).toBeNull();
+    expect(attemptAfterSend(first, { ok: false, status: 404, code: "NOT_FOUND" })).toBeNull();
+    expect(attemptAfterSend(first, { ok: false, status: 409, code: "ID_REUSED" })).toBeNull();
   });
 });

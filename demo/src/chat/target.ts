@@ -45,6 +45,37 @@ export function sameAttempt(held: { text: string; targetId: string | null } | nu
   return held !== null && held.text === text && held.targetId === targetId;
 }
 
+/**
+ * One message as it was FIRST sent. For the server a clientMessageId stands for that whole
+ * first intent: the text, the interface it was about (or none) and the delivery; the same
+ * id with any of them different is refused (409 ID_REUSED), and the same id with all of
+ * them the same is answered with the messages it made the first time (no second turn).
+ */
+export interface SendAttempt {
+  id: string;
+  text: string;
+  targetId: string | null;
+  delivery: ChatDelivery;
+}
+/**
+ * The attempt a send goes out as. While an earlier send has no known end (it failed, or
+ * its answer was lost: the server may have taken it), the same words about the same
+ * interface are a RETRY of it: the same id and the delivery it was first sent with, even
+ * if the "Streaming" switch was turned since. The switch is a choice for new messages; a
+ * retry that followed it would be another intent under an id the server may already hold.
+ * Other words, or another interface (or none): a new message, a new id, the switch as it is now.
+ */
+export function sendAttempt(held: SendAttempt | null, text: string, targetId: string | null, delivery: ChatDelivery, newId: () => string): SendAttempt {
+  return held !== null && sameAttempt(held, text, targetId) ? held : { id: newId(), text, targetId, delivery };
+}
+/** The held attempt after its send ended. Sent: over. Refused for good under this id (the
+ *  target is gone, or the id stands for another intent): over too, so the words can go out
+ *  as a new message. Anything else (no answer, a limit): kept, the next send of it is a retry. */
+export function attemptAfterSend(attempt: SendAttempt, outcome: SendOutcome): SendAttempt | null {
+  if (outcome.ok) return null;
+  return targetGone(attempt.targetId, outcome) || (outcome.status === 409 && outcome.code === "ID_REUSED") ? null : attempt;
+}
+
 export type SendOutcome = { ok: true } | { ok: false; status?: number | undefined; code?: string | undefined };
 /** The server said the chosen message is not one with an interface in this channel (any more). */
 export const targetGone = (sentTargetId: string | null, outcome: SendOutcome): boolean => sentTargetId !== null && !outcome.ok && outcome.status === 404 && outcome.code === "NOT_FOUND";

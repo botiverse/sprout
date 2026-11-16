@@ -28,7 +28,7 @@ export function sendFailure(error: { status?: number; code?: string; message?: s
     case 429:
       return { place: "toast", tone: "warning", title: "Not sent: the server is at a limit", description: upper || "Try again in a moment." };
     case 409:
-      return { place: "toast", tone: "warning", title: "Not sent", description: "The server already has another message under this one's id. Send it again." };
+      return { place: "toast", tone: "warning", title: "Not sent", description: "The server already has another message under this one's id. Send it again: it goes out as a new message." };
     case 413:
       return { place: "toast", tone: "warning", title: "Not sent: the message is too long", description: upper || "Shorten it and send again." };
     case 503:

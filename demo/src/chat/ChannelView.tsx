@@ -50,8 +50,8 @@ import { AlertIcon, ArrowDownIcon, CloseIcon, ReplyIcon, SendIcon, SproutIcon, S
 import { MessageRow, timeOf } from "./MessageRow";
 import { StickToEnd } from "./scrollStick";
 import { FeedRegistry } from "./surfaceFeed";
-import { aboutIndex, chatSendBody, escapeClearsTarget, resolveTarget, sameAttempt, targetAfterSend, targetGone } from "./target";
-import type { SendOutcome } from "./target";
+import { aboutIndex, attemptAfterSend, chatSendBody, escapeClearsTarget, resolveTarget, sendAttempt, targetAfterSend } from "./target";
+import type { SendAttempt, SendOutcome } from "./target";
 
 /** The demo's one channel. Every message's interface is its own surface inside this scope. */
 export const CHANNEL_SCOPE = "channel-generative-ui";
@@ -119,7 +119,7 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
-  const lastAttempt = useRef<{ text: string; targetId: string | null; id: string } | null>(null);
+  const lastAttempt = useRef<SendAttempt | null>(null);
   /** "Change this interface": the message the next one is about (target.ts). An id that is
    *  not a finished interface of this log (any more) is no target: `target` below. */
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -252,13 +252,14 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     inputRef.current?.focus();
   }, []);
   const send = useCallback(async (text: string, about: string | null = null) => {
-    // The same text again after a failure is the same message: the server keeps the id.
-    const attempt = sameAttempt(lastAttempt.current, text, about) ? lastAttempt.current! : { text, targetId: about, id: newClientMessageId() };
+    // The same words about the same interface again after a failure are the same message: its
+    // id AND the delivery it was first sent with, whatever the switch says now (target.ts, sendAttempt).
+    const attempt = sendAttempt(lastAttempt.current, text, about, deliveryOf(streaming), newClientMessageId);
     lastAttempt.current = attempt;
     setSending(true);
     setNotice(null);
     // At once, before the server is asked: the message and the agent's "thinking" row.
-    const delivery = deliveryOf(streaming);
+    const delivery = attempt.delivery;
     if (trace) trace({ k: "send", t: traceNow(), clientMessageId: attempt.id });
     setPending((held) => [...held.filter((p) => p.clientMessageId !== attempt.id), pendingSend(attempt.id, text, viewerId, delivery, about)]);
     setDraft((held) => (held.trim() === text ? "" : held));
@@ -266,18 +267,16 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
     let outcome: SendOutcome = { ok: true };
     try {
       const sent = await connection.request<ChatSendResponse>("POST", "/api/chat/send", chatSendBody({ viewerId, scopeId: CHANNEL_SCOPE, clientMessageId: attempt.id, text, delivery, targetId: about }));
-      lastAttempt.current = null;
       put(applySent(chatRef.current, sent));
     } catch (error) {
       outcome = error instanceof ServerError ? { ok: false, status: error.status, code: error.code } : { ok: false };
-      // The interface it was about is gone: the same words are another message next time.
-      if (targetGone(about, outcome)) lastAttempt.current = null;
       // Not sent: the echo goes, the words come back to the composer.
       setDraft((held) => (held === "" ? text : held));
       const failure = sendFailure(error instanceof ServerError ? error : {});
       if (failure.place === "banner") setNotice(failure);
       else (failure.tone === "error" ? toast.error : toast.warning)(failure.title, { description: failure.description });
     } finally {
+      if (lastAttempt.current === attempt) lastAttempt.current = attemptAfterSend(attempt, outcome);
       // Sent: the target is let go. Not sent: it stays with the words, unless it is gone (target.ts).
       setTargetId((held) => targetAfterSend(held, about, outcome));
       setPending((held) => held.filter((p) => p.clientMessageId !== attempt.id));

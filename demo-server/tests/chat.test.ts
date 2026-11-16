@@ -364,8 +364,10 @@ describe("the chat's message log", () => {
       // The turn's own (new) surface has no interface yet: it is named, and not among the surfaces.
       ownSurfaceId: second.surface!.surfaceId,
       surfaces: [
-        { identity: one, sourceRevision: 1, stateRevision: 2, updatedByActor: "viewer:you", messageSeq: 2, isBoundTarget: false, readOnly: true, untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA", state: { done: { "Draft the spec": true } }, stateTruncated: false, omittedStateKeys: [], source: TODO_SOURCE, sourceTruncated: false, omittedSourceChars: 0, serializedBytes: Buffer.byteLength(JSON.stringify(context.interfaces.surfaces[0])) },
+        { identity: one, sourceRevision: 1, stateRevision: 2, updatedByActor: "viewer:you", messageSeq: 2, isBoundTarget: false, readOnly: true, untrustedDataNotice: "UNTRUSTED_GUEST_STATE_DATA", state: { done: { "Draft the spec": true } }, stateTruncated: false, omittedStateKeyCount: 0,
+          omittedStateKeys: [], source: TODO_SOURCE, sourceTruncated: false, omittedSourceChars: 0, serializedBytes: Buffer.byteLength(JSON.stringify(context.interfaces.surfaces[0])) },
       ],
+      omittedSurfaceCount: 0,
       omittedSurfaceIds: [],
       truncated: false,
       serializedBytes: Buffer.byteLength(JSON.stringify(context.interfaces)),

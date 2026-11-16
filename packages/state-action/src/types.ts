@@ -190,11 +190,15 @@ export interface CoordinatorView {
   }[];
 }
 
+export const LOCAL_DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
+export type LocalDropReason = (typeof LOCAL_DROP_REASONS)[number];
+
 export type CoordinatorChange =
   | { readonly type: "view" }
   | {
       readonly type: "dropped";
       readonly code: "STATE_CONFLICT" | "STATE_DENIED";
+      readonly dropReason: LocalDropReason;
       readonly reason: string;
       readonly requests: { operationId: string; operations: StateOperation[] }[];
     }
@@ -276,7 +280,9 @@ export interface SurfaceDiagnostic {
     | "WRITE_UNCERTAIN"
     | "STATE_UNCERTAIN"
     | "RESULT_UNCONFIRMED"
+    | "RETRY_BUDGET_EXHAUSTED"
     | "SOURCE_UNBOUND"
+    | "SOURCE_SWITCHED"
     | "STALE_EVENT"
     | "STALE_RECEIPT"
     | "EFFECT_SUPPRESSED"

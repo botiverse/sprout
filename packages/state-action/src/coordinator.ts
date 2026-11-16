@@ -1,3 +1,4 @@
+import { isActionDenialCode, isStateDenialCode } from "./types";
 import type {
   ActionExecutionResult,
   AgentStateReadResult,
@@ -13,6 +14,7 @@ import type {
   HostAuthorizer,
   JsonObject,
   JsonValue,
+  LocalDropReason,
   OutboxActionRecord,
   OversizedAgentKeyRef,
   ProposeStateInput,
@@ -938,6 +940,7 @@ export class ClientStateSession {
   readonly sessionInstanceId: string;
   private readonly hasValidIdSource: boolean;
   private readonly idGenerator: ((kind: "init" | "op" | "req", seq: number) => string) | null;
+  private readonly configuredPersistentHostAvailable: boolean;
   private persistentHostAvailable: boolean;
   private externalCapabilitiesSuspended = false;
   private hasBoundSource = false;
@@ -994,7 +997,8 @@ export class ClientStateSession {
         : generateSecureSessionInstanceId(options.cryptoSource);
     this.sessionInstanceId = explicitSessionId ?? "";
     this.hasValidIdSource = Boolean(this.idGenerator || this.sessionInstanceId.length > 0);
-    this.persistentHostAvailable = options.persistentHostAvailable ?? true;
+    this.configuredPersistentHostAvailable = options.persistentHostAvailable ?? true;
+    this.persistentHostAvailable = this.configuredPersistentHostAvailable;
 
     if (!this.identity || !this.identity.surfaceId) {
       this.diagnostics.push(
@@ -1071,6 +1075,10 @@ export class ClientStateSession {
 
   get isSourceUnbound(): boolean {
     return this.explicitlyUnbound;
+  }
+
+  get isExternalCapabilitiesSuspended(): boolean {
+    return this.externalCapabilitiesSuspended;
   }
 
   get canUseExternalCapabilities(): boolean {
@@ -1191,25 +1199,64 @@ export class ClientStateSession {
 
   /**
    * Retries an `"uncertain"` in-flight request with the EXACT frozen envelope (`operationId`, `sourceRevision`,
-   * `expectedRevision`, `operations` — never mutating `sourceRevision` after a source switch).
+   * `expectedRevision`, `operations` — never mutating `sourceRevision` after a source switch), enforcing
+   * `retryBudget` (`maxAttempts` & `maxElapsedMs`) unless `options.resetBudget === true` explicitly starts a
+   * fresh manual/operator recovery window (`P5-2`).
    */
-  retryUncertainWrite(operationId: string): boolean {
-    if (
-      !this.inFlight ||
-      this.inFlight.operationId !== operationId ||
-      !this.inFlightUncertain ||
-      !this.persistentHostAvailable ||
-      this.externalCapabilitiesSuspended ||
-      !this.identity ||
-      this.duplicateId
-    ) {
-      return false;
+  retryUncertainWriteWithStatus(
+    operationId: string,
+    nowMs?: number,
+    options?: { readonly resetBudget?: boolean },
+  ):
+    | { readonly ok: true; readonly proposal: ProposeStateInput; readonly attempts: number }
+    | { readonly ok: false; readonly code: "STALE_RECEIPT" | "FORBIDDEN" | "LIMIT_EXCEEDED"; readonly message: string } {
+    const surfaceId = this.identity?.surfaceId ?? "";
+    if (!this.inFlight || this.inFlight.operationId !== operationId || !this.inFlightUncertain) {
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: `State write "${operationId}" is not awaiting uncertain recovery`,
+      };
     }
-    this.inFlight.retryAttempts += 1;
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      const msg = `Uncertain write "${operationId}" retry blocked because external capabilities are suspended`;
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", msg, surfaceId));
+      return { ok: false, code: "FORBIDDEN", message: msg };
+    }
+    if (options?.resetBudget === true) {
+      this.inFlight.retryAttempts = 0;
+      if (nowMs !== undefined) {
+        this.inFlight.uncertainSinceMs = nowMs;
+      }
+    }
+    const elapsed =
+      nowMs !== undefined && this.inFlight.uncertainSinceMs !== null
+        ? Math.max(0, nowMs - this.inFlight.uncertainSinceMs)
+        : 0;
+    const elapsedExceeded = nowMs !== undefined && elapsed > this.retryBudget.maxElapsedMs;
+    const nextAttempt = this.inFlight.retryAttempts + 1;
+    if (nextAttempt > this.retryBudget.maxAttempts || elapsedExceeded) {
+      const msg = `Uncertain write "${operationId}" exhausted retry budget (${this.inFlight.retryAttempts + 1} attempts, ${elapsed}ms)`;
+      this.diagnostics.push(makeDiagnostic("RETRY_BUDGET_EXHAUSTED", "state", msg, surfaceId));
+      return { ok: false, code: "LIMIT_EXCEEDED", message: msg };
+    }
+    this.inFlight.retryAttempts = nextAttempt;
     const frozen = this.inFlight.frozenProposal;
     this.emitCoordinatorChange({ type: "view" });
     this.emitOutboundProposal(frozen);
-    return true;
+    return {
+      ok: true,
+      proposal: frozen,
+      attempts: nextAttempt + 1,
+    };
+  }
+
+  retryUncertainWrite(
+    operationId: string,
+    nowMs?: number,
+    options?: { readonly resetBudget?: boolean },
+  ): boolean {
+    return this.retryUncertainWriteWithStatus(operationId, nowMs, options).ok;
   }
 
   /**
@@ -1262,9 +1309,11 @@ export class ClientStateSession {
     nowMs = Date.now(),
   ): ProposeStateInput | null {
     if (!this.inFlight) return null;
+    if (this.inFlight.uncertainSinceMs === null) {
+      this.inFlight.uncertainSinceMs = nowMs;
+    }
     if (!this.inFlightUncertain) {
       this.inFlightUncertain = true;
-      this.inFlight.uncertainSinceMs = nowMs;
       this.diagnostics.push(
         makeDiagnostic("WRITE_UNCERTAIN", "state", reason, this.identity?.surfaceId ?? ""),
       );
@@ -1340,8 +1389,35 @@ export class ClientStateSession {
   suspendExternalCapabilities(reason = "Surface external permissions revoked (401/403)"): void {
     this.externalCapabilitiesSuspended = true;
     this.persistentHostAvailable = false;
-    this.cancelDeferredAction("not_sent", reason);
+    this.cancelDeferredAction("not_sent", reason, "FORBIDDEN");
     this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", reason, this.identity?.surfaceId ?? ""));
+  }
+
+  /**
+   * Restores external capability eligibility after host credentials/access recover (`P5-1`):
+   * - Preserves any `uncertain` in-flight write or action untouched as `uncertain` with its frozen ID and body
+   *   so the host or user can reconcile that exact original request;
+   * - When no write or uncertain action is blocking, promotes any halted valid queued write under its original envelope.
+   */
+  resumeExternalCapabilities(): ProposeStateInput | null {
+    this.externalCapabilitiesSuspended = false;
+    this.persistentHostAvailable = this.configuredPersistentHostAvailable;
+    if (!this.canAdvanceOutbound() || this.inFlight !== null || this.uncertainActionId !== null) {
+      return null;
+    }
+    if (this.queued.length > 0) {
+      const nextHead = this.queued[0]!;
+      if (nextHead.sourceRevision === this.sourceRevision && nextHead.baseRevision === this.confirmedRevision) {
+        const promoted = this.promoteQueueHeadToInFlight();
+        if (promoted) {
+          this.emitCoordinatorChange({ type: "view" });
+          this.emitOutboundProposal(promoted);
+        }
+        return promoted;
+      }
+    }
+    this.promoteDeferredActionIfReady();
+    return null;
   }
 
   /**
@@ -1488,6 +1564,7 @@ export class ClientStateSession {
   retryUncertainAction(
     requestId: string,
     nowMs = Date.now(),
+    options?: { readonly resetBudget?: boolean },
   ):
     | { readonly ok: true; readonly request: EmitActionInput; readonly attempts: number }
     | { readonly ok: false; readonly code: "STALE_RECEIPT" | "FORBIDDEN" | "LIMIT_EXCEEDED"; readonly message: string } {
@@ -1504,6 +1581,14 @@ export class ClientStateSession {
       const msg = `Uncertain action "${requestId}" retry blocked because external capabilities are suspended`;
       this.diagnostics.push(makeDiagnostic("FORBIDDEN", "action", msg, surfaceId));
       return { ok: false, code: "FORBIDDEN", message: msg };
+    }
+    if (options?.resetBudget === true) {
+      tracked.retryAttempts = 0;
+      tracked.uncertainSinceMs = nowMs;
+      if (tracked.saveOperationId && this.inFlight?.operationId === tracked.saveOperationId) {
+        this.inFlight.retryAttempts = 0;
+        this.inFlight.uncertainSinceMs = nowMs;
+      }
     }
     const startMs = tracked.uncertainSinceMs ?? nowMs;
     const elapsed = Math.max(0, nowMs - startMs);
@@ -1527,6 +1612,40 @@ export class ClientStateSession {
       request: tracked.frozenRequest,
       attempts: nextAttempt + 1,
     };
+  }
+
+  /**
+   * Explicitly re-opens a bounded recovery window for any currently `uncertain` write or action (`P5-2`)
+   * after an extended server outage (> `maxElapsedMs`) or exhausted retry count, keeping the EXACT same
+   * frozen `operationId` / `requestId`, `sourceRevision`, `expectedRevision`, and body without minting new IDs.
+   */
+  rearmUncertainRecovery(
+    nowMs = Date.now(),
+  ):
+    | { readonly ok: true; readonly operationId: string | null; readonly requestId: string | null }
+    | { readonly ok: false; readonly code: "FORBIDDEN"; readonly message: string } {
+    const surfaceId = this.identity?.surfaceId ?? "";
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      const msg = "Cannot re-arm uncertain recovery while external capabilities are suspended";
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", msg, surfaceId));
+      return { ok: false, code: "FORBIDDEN", message: msg };
+    }
+    let operationId: string | null = null;
+    if (this.inFlight && this.inFlightUncertain) {
+      this.inFlight.retryAttempts = 0;
+      this.inFlight.uncertainSinceMs = nowMs;
+      operationId = this.inFlight.operationId;
+    }
+    let requestId: string | null = null;
+    if (this.uncertainActionId) {
+      const tracked = this.trackedActions.get(this.uncertainActionId);
+      if (tracked && tracked.origin === "submitted" && tracked.submissionStatus === "uncertain") {
+        tracked.retryAttempts = 0;
+        tracked.uncertainSinceMs = nowMs;
+        requestId = tracked.requestId;
+      }
+    }
+    return { ok: true, operationId, requestId };
   }
 
   drainDiagnostics(): SurfaceDiagnostic[] {
@@ -1575,11 +1694,16 @@ export class ClientStateSession {
   private promoteDeferredActionIfReady(): void {
     if (!this.deferredAction || this.inFlight !== null || !this.identity) return;
     if (!this.canAdvanceOutbound()) {
-      this.cancelDeferredAction("not_sent", "Action not sent: external capabilities were suspended before action could submit");
+      const code = this.explicitlyUnbound ? "SOURCE_UNBOUND" : this.externalCapabilitiesSuspended ? "FORBIDDEN" : "EFFECT_SUPPRESSED";
+      this.cancelDeferredAction("not_sent", "Action not sent: external capabilities were suspended before action could submit", code);
       return;
     }
     if (this.deferredAction.sourceRevision !== this.sourceRevision) {
-      this.cancelDeferredAction("not_sent", "Action not sent: surface sourceRevision changed while waiting for state write");
+      this.cancelDeferredAction(
+        "not_sent",
+        "Action not sent: surface sourceRevision changed while waiting for state write",
+        "SOURCE_SWITCHED",
+      );
       return;
     }
     const deferred = this.deferredAction;
@@ -1690,7 +1814,11 @@ export class ClientStateSession {
       withdrawn.push(...this.queued);
       this.queued = [];
     }
-    this.cancelDeferredAction("not_sent", "Action not sent: sourceRevision changed before preceding state write confirmed");
+    this.cancelDeferredAction(
+      "not_sent",
+      "Action not sent: sourceRevision changed before preceding state write confirmed",
+      "SOURCE_SWITCHED",
+    );
     this.sourceRevision = nextSourceRevision;
     if (withdrawn.length > 0) {
       this.discardedDrafts = withdrawn;
@@ -1707,6 +1835,7 @@ export class ClientStateSession {
       this.emitCoordinatorChange({
         type: "dropped",
         code: "STATE_CONFLICT",
+        dropReason: "source-switched",
         reason,
         requests: this.mapDroppedRequests(withdrawn),
       });
@@ -1960,6 +2089,7 @@ export class ClientStateSession {
       this.emitCoordinatorChange({
         type: "dropped",
         code: "STATE_DENIED",
+        dropReason: "source-switched",
         reason: customReason,
         requests: this.mapDroppedRequests(withdrawn),
       });
@@ -2077,6 +2207,16 @@ export class ClientStateSession {
     const optExpectedRevision = isIntentObj ? undefined : options?.expectedRevision;
 
     const surfaceId = this.identity?.surfaceId ?? "";
+    if (this.externalCapabilitiesSuspended) {
+      const diagnostic = makeDiagnostic(
+        "FORBIDDEN",
+        "state",
+        "External capabilities are suspended (401/403); shared state writes are blocked until resumed",
+        surfaceId,
+      );
+      this.diagnostics.push(diagnostic);
+      return { ok: false, diagnostic };
+    }
     if (!this.persistentHostAvailable) {
       const diagnostic = makeDiagnostic(
         "UNSUPPORTED_CAPABILITY",
@@ -2313,6 +2453,20 @@ export class ClientStateSession {
   applyServerOutcomeWithStatus(outcome: ProposeStateOutcome): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
 
+    if (
+      !outcome ||
+      typeof outcome !== "object" ||
+      typeof outcome.operationId !== "string" ||
+      outcome.operationId.length === 0 ||
+      (outcome.kind !== "accepted" && outcome.kind !== "conflict" && outcome.kind !== "denied") ||
+      (outcome.kind === "denied" && (!isStateDenialCode(outcome.code) || typeof outcome.message !== "string"))
+    ) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "state", "Ignored malformed or unknown-kind state outcome", surfaceId),
+      );
+      return { applied: false, state: this.effectiveState() };
+    }
+
     if (!this.matchesExactIdentity(outcome.identity)) {
       this.diagnostics.push(
         makeDiagnostic(
@@ -2374,7 +2528,6 @@ export class ClientStateSession {
         );
         return { applied: false, state: this.effectiveState() };
       }
-      const answeredFromOldSource = !this.hasBoundSource || this.inFlight.sourceRevision !== this.sourceRevision;
       if (outcome.kind === "accepted") {
         this.recordBoundedMapEntry(this.acceptedLocalCommits, outcome.operationId, outcome.revision);
       }
@@ -2386,10 +2539,11 @@ export class ClientStateSession {
         isExactSafeNonNegativeInt(outcome.revision) &&
         outcome.revision > this.confirmedRevision
       ) {
+        const hadQueuedDrafts = this.queued.length > 0;
         this.confirmedRevision = outcome.revision;
         this.confirmedState = cloneJsonObject(outcome.state);
         this.hasFetchedSnapshot = true;
-        if (this.queued.length > 0) {
+        if (hadQueuedDrafts) {
           const dropped = [...this.queued];
           this.discardedDrafts = dropped;
           this.queued = [];
@@ -2398,32 +2552,66 @@ export class ClientStateSession {
           this.emitCoordinatorChange({
             type: "dropped",
             code: "STATE_CONFLICT",
+            dropReason: "concurrent-state",
             reason,
             requests: this.mapDroppedRequests(dropped),
           });
         }
-        this.cancelDeferredAction("not_sent", "Action not sent: preceding state write was withdrawn before settling");
-      } else if (!answeredFromOldSource && this.queued.length > 0) {
-        if (!this.canAdvanceOutbound()) {
-          // C5: Leave unsent queued drafts halted while capabilities are suspended
-          this.cancelDeferredAction("not_sent", "Action not sent: external capabilities are suspended");
-        } else {
-          const nextHead = this.queued[0]!;
-          if (nextHead.sourceRevision === this.sourceRevision && nextHead.baseRevision === this.confirmedRevision) {
-            promotedAfterWithdrawn = this.promoteQueueHeadToInFlight();
-          } else {
+        this.cancelDeferredAction(
+          "not_sent",
+          "Action not sent: preceding state write was withdrawn before settling",
+          hadQueuedDrafts ? "EFFECT_SUPPRESSED" : "STATE_CONFLICT",
+        );
+      } else if (!this.canAdvanceOutbound()) {
+        if (this.explicitlyUnbound) {
+          if (this.queued.length > 0) {
             const dropped = [...this.queued];
             this.discardedDrafts = dropped;
             this.queued = [];
-            const reason = "Withdrawn write did not match queued baseRevision; discarded queued drafts";
+            const reason = "Withdrawn write settled while surface remained unbound; discarded queued drafts";
+            this.diagnostics.push(makeDiagnostic("SOURCE_UNBOUND", "state", reason, surfaceId));
             this.emitCoordinatorChange({
               type: "dropped",
               code: "STATE_CONFLICT",
+              dropReason: "source-switched",
               reason,
               requests: this.mapDroppedRequests(dropped),
             });
           }
+          this.cancelDeferredAction("not_sent", "Action not sent: surface source is unbound", "SOURCE_UNBOUND");
+        } else if (this.externalCapabilitiesSuspended) {
+          // C5: Leave unsent queued drafts halted while capabilities are suspended
+          this.cancelDeferredAction("not_sent", "Action not sent: external capabilities are suspended", "FORBIDDEN");
+        } else {
+          this.cancelDeferredAction("not_sent", "Action not sent: surface is not ready for outbound submission");
         }
+      } else if (this.queued.length > 0) {
+        const nextHead = this.queued[0]!;
+        if (nextHead.sourceRevision === this.sourceRevision && nextHead.baseRevision === this.confirmedRevision) {
+          promotedAfterWithdrawn = this.promoteQueueHeadToInFlight();
+        } else {
+          const dropReason: LocalDropReason =
+            nextHead.sourceRevision !== this.sourceRevision ? "source-switched" : "concurrent-state";
+          const dropped = [...this.queued];
+          this.discardedDrafts = dropped;
+          this.queued = [];
+          const reason = "Withdrawn write did not match queued sourceRevision/baseRevision; discarded queued drafts";
+          this.diagnostics.push(makeDiagnostic("STATE_CONFLICT", "state", reason, surfaceId));
+          this.emitCoordinatorChange({
+            type: "dropped",
+            code: "STATE_CONFLICT",
+            dropReason,
+            reason,
+            requests: this.mapDroppedRequests(dropped),
+          });
+          this.cancelDeferredAction(
+            "not_sent",
+            "Action not sent: queued state write was withdrawn",
+            dropReason === "source-switched" ? "SOURCE_SWITCHED" : "EFFECT_SUPPRESSED",
+          );
+        }
+      } else {
+        this.promoteDeferredActionIfReady();
       }
       this.emitCoordinatorChange({ type: "view" });
       if (promotedAfterWithdrawn) {
@@ -2474,10 +2662,12 @@ export class ClientStateSession {
           }
         } else {
           // C5: External capabilities suspended while `head` was in flight — settle `head`, hold unsent `queued` drafts without promoting!
-          this.cancelDeferredAction("not_sent", "Action not sent: external capabilities are suspended");
+          const code = this.explicitlyUnbound ? "SOURCE_UNBOUND" : this.externalCapabilitiesSuspended ? "FORBIDDEN" : "EFFECT_SUPPRESSED";
+          this.cancelDeferredAction("not_sent", "Action not sent: external capabilities are suspended", code);
         }
       } else {
-        if (this.queued.length > 0) {
+        const hadQueuedDrafts = this.queued.length > 0;
+        if (hadQueuedDrafts) {
           const dropped = [...this.queued];
           this.discardedDrafts = dropped;
           this.queued = [];
@@ -2486,11 +2676,16 @@ export class ClientStateSession {
           this.emitCoordinatorChange({
             type: "dropped",
             code: "STATE_CONFLICT",
+            dropReason: "concurrent-state",
             reason,
             requests: this.mapDroppedRequests(dropped),
           });
         }
-        this.cancelDeferredAction("not_sent", "Action not sent: state changed concurrently before queued action could submit");
+        this.cancelDeferredAction(
+          "not_sent",
+          "Action not sent: state changed concurrently before queued action could submit",
+          hadQueuedDrafts ? "EFFECT_SUPPRESSED" : "STATE_CONFLICT",
+        );
       }
       this.emitCoordinatorChange({ type: "view" });
       if (promotedNext) {
@@ -2538,6 +2733,7 @@ export class ClientStateSession {
         this.emitCoordinatorChange({
           type: "dropped",
           code: "STATE_CONFLICT",
+          dropReason: "conflict",
           reason,
           requests: this.mapDroppedRequests(allVisible),
         });
@@ -2567,6 +2763,7 @@ export class ClientStateSession {
       this.emitCoordinatorChange({
         type: "dropped",
         code: "STATE_DENIED",
+        dropReason: "denied",
         reason: `${outcome.code}: ${outcome.message}`,
         requests: this.mapDroppedRequests(deniedDropped),
       });
@@ -2684,6 +2881,7 @@ export class ClientStateSession {
         this.inFlight.operations[0]?.op === "init" &&
         this.queued.length === 0;
 
+      const hadQueuedBefore = this.queued.length > 0;
       if (visibleBefore.length > 0 && !wasPureCreateIfAbsentInit) {
         this.discardedDrafts = visibleBefore;
         droppedForCoordinator = visibleBefore;
@@ -2692,7 +2890,11 @@ export class ClientStateSession {
       }
       this.queued = [];
       if (!wasPureCreateIfAbsentInit) {
-        this.cancelDeferredAction("not_sent", `Action not sent: external state update (rev ${revision}) superseded pending state`);
+        this.cancelDeferredAction(
+          "not_sent",
+          `Action not sent: external state update (rev ${revision}) superseded pending state`,
+          hadQueuedBefore ? "EFFECT_SUPPRESSED" : "STATE_CONFLICT",
+        );
       }
 
       if (this.inFlight) {
@@ -2712,6 +2914,7 @@ export class ClientStateSession {
       this.emitCoordinatorChange({
         type: "dropped",
         code: "STATE_CONFLICT",
+        dropReason: "concurrent-state",
         reason: droppedReason,
         requests: this.mapDroppedRequests(droppedForCoordinator),
       });
@@ -2731,6 +2934,16 @@ export class ClientStateSession {
     | { ok: true; requestId: string; payload: JsonValue }
     | { ok: false; diagnostic: SurfaceDiagnostic } {
     const surfaceId = this.identity?.surfaceId ?? "";
+    if (this.externalCapabilitiesSuspended) {
+      const diagnostic = makeDiagnostic(
+        "FORBIDDEN",
+        "action",
+        "External capabilities are suspended (401/403); actions are blocked until resumed",
+        surfaceId,
+      );
+      this.diagnostics.push(diagnostic);
+      return { ok: false, diagnostic };
+    }
     if (!this.persistentHostAvailable) {
       const diagnostic = makeDiagnostic("UNSUPPORTED_CAPABILITY", "action", "Actions require an active persistent host", surfaceId);
       this.diagnostics.push(diagnostic);
@@ -2988,6 +3201,23 @@ export class ClientStateSession {
     saveOperationId?: string,
   ): { readonly applied: boolean; readonly state: JsonObject } {
     const surfaceId = this.identity?.surfaceId ?? "";
+    if (
+      !outcome ||
+      typeof outcome !== "object" ||
+      typeof outcome.requestId !== "string" ||
+      outcome.requestId.length === 0 ||
+      (outcome.kind !== "receipt" && outcome.kind !== "conflict" && outcome.kind !== "denied") ||
+      (outcome.kind === "receipt" &&
+        (typeof outcome.actionId !== "string" ||
+          outcome.actionId.length === 0 ||
+          (outcome.status !== "queued" && outcome.status !== "duplicate"))) ||
+      (outcome.kind === "denied" && (!isActionDenialCode(outcome.code) || typeof outcome.message !== "string"))
+    ) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "action", "Ignored malformed or unknown-kind action outcome", surfaceId),
+      );
+      return { applied: false, state: this.effectiveState() };
+    }
     const resolvedIdentity =
       outcome.identity ?? (outcome.kind === "denied" && this.identity ? cloneIdentity(this.identity) : undefined);
     if (!this.matchesExactIdentity(resolvedIdentity)) {

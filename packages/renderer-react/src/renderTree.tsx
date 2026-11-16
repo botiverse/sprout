@@ -13,7 +13,7 @@
  */
 import { createElement } from "react";
 import type { ComponentType, KeyboardEvent, ReactNode, SyntheticEvent } from "react";
-import { NOTICE_TYPE, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES } from "@genui/protocol";
+import { NOTICE_TYPE, PORTABLE_DEFAULTS, PORTABLE_PRIMITIVES, portableItems } from "@genui/protocol";
 import type { Catalog, DiagnosticCode, Profile, VElement, VNode } from "@genui/protocol";
 import { VOID_ELEMENTS, eventArgumentsKind } from "@genui/validator";
 import { eventArgument, handlerProp, kindOfEvent, toHandlerArgs } from "./events";
@@ -124,37 +124,27 @@ function activation(node: VElement, context: RenderContext): Record<string, unkn
   };
 }
 
-const isRun = (node: VNode): boolean => typeof node !== "string" && node.g === "p" && node.t === "span";
-
 /**
- * The items of a portable div: neighbouring strings are ONE text item, neighbouring
- * spans are ONE text item (a block holding inline runs); a div or an svg is its own
- * item; anything else (a catalog component, a notice) is wrapped in an item box so that
- * it neither grows nor shrinks either.
+ * The items of a portable div (@genui/protocol portableItems): a run of neighbouring
+ * strings and spans, in any mix, is ONE text item: a block holding the inline flow, the
+ * spans inline in it (never flex items, no gap between the runs); a div or an svg is its
+ * own item; anything else (a catalog component, a notice) is wrapped in an item box so
+ * that it neither grows nor shrinks either.
  */
 function boxItems(node: VElement, context: RenderContext): ReactNode[] {
-  const items: ReactNode[] = [];
   const list = node.c;
-  for (let i = 0; i < list.length; ) {
-    const child = list[i]!;
-    if (typeof child === "string" || isRun(child)) {
-      const strings = typeof child === "string";
-      let end = i + 1;
-      while (end < list.length && (strings ? typeof list[end] === "string" : isRun(list[end]!))) end++;
-      const run = list.slice(i, end);
-      items.push(
-        <div key={`text:${i}`} data-sprout-text="" style={TEXT_ITEM_STYLE}>
-          {strings ? run.join("") : run.map((part) => renderNode(part, context))}
-        </div>,
+  return portableItems(list).map((item) => {
+    if (item.kind === "text") {
+      return (
+        <div key={`text:${item.from}`} data-sprout-text="" style={TEXT_ITEM_STYLE}>
+          {list.slice(item.from, item.to).map((part) => (typeof part === "string" ? part : renderNode(part, context)))}
+        </div>
       );
-      i = end;
-      continue;
     }
-    i++;
-    if (child.g === "p" && child.t.charCodeAt(0) !== 36) items.push(renderNode(child, context));
-    else items.push(<div key={child.i} data-sprout-item="" style={ITEM_STYLE}>{renderNode(child, context)}</div>);
-  }
-  return items;
+    const child = list[item.index] as VElement;
+    if (child.g === "p" && child.t.charCodeAt(0) !== 36) return renderNode(child, context);
+    return <div key={child.i} data-sprout-item="" style={ITEM_STYLE}>{renderNode(child, context)}</div>;
+  });
 }
 
 /** A portable primitive: only what the primitive schema lists, mapped as portable.ts says. */

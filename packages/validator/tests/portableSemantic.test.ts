@@ -3,6 +3,8 @@ import type { Catalog } from "@genui/protocol";
 import { canonicalColor, canonicalFontWeight, canonicalFraction, canonicalViewBox, isPathData, parseSvgTransform, validateFrame } from "../src/index";
 import catalog from "../../protocol/vectors/catalog.basic.json";
 import vectors from "../../protocol/vectors/portable-semantic.json";
+import { portableItems } from "@genui/protocol";
+import type { VNode } from "@genui/protocol";
 
 // vectors/portable-semantic.json is hand-derived from the ruling (SPEC section 15, item
 // 9): nothing in it was produced by this validator. Only what the file states is compared.
@@ -35,6 +37,22 @@ describe("portable-semantic.json: frames (hand-derived)", () => {
       expect(r.rejected).toBe(false);
       expect(r.diagnostics.map((d) => d.code).sort()).toEqual([...step.expect.codes].sort());
       if (step.expect.tree !== undefined) expect(r.tree).toEqual(step.expect.tree);
+    }
+  });
+});
+
+// DECISIONS-step5 item 3: which children of a div are one text item.
+describe("portable-semantic.json: text items (hand-derived)", () => {
+  const cases = (vectors as unknown as { textItems: { cases: { name: string; children: VNode[]; expect: [string, number, number?][] }[] } }).textItems.cases;
+  it.each(cases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
+    expect(portableItems(c.children).map((item) => (item.kind === "text" ? ["text", item.from, item.to] : ["node", item.index]))).toEqual(c.expect);
+  });
+  it("covers every child exactly once, in order, and no two text items touch", () => {
+    for (const c of cases) {
+      const items = portableItems(c.children);
+      const covered = items.flatMap((item) => (item.kind === "text" ? Array.from({ length: item.to - item.from }, (_, k) => item.from + k) : [item.index]));
+      expect(covered, c.name).toEqual(c.children.map((_, index) => index));
+      for (let i = 1; i < items.length; i++) expect(items[i - 1]!.kind === "text" && items[i]!.kind === "text", c.name).toBe(false);
     }
   });
 });

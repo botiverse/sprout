@@ -32,9 +32,12 @@
  * free space (never negative) between items, and is `start` for one item. A side's padding
  * (paddingTop ...) wins over `padding`. `hidden: true` is `style.display: "none"`: no
  * layout, no paint, no events.
- * TEXT. A string child of a div is a text item; neighbouring strings are ONE text item;
- * neighbouring spans are ONE text item (a line of runs with their own styles). A span is
- * a run of text: it holds strings and spans only. Text styles (color, fontSize,
+ * TEXT. In a div, a run of neighbouring strings and spans, in any mix, is ONE text item: a
+ * single flow of inline text that ends only at a child that is not text (a div, an svg, a
+ * component, a notice). `text <span>x</span> text` is one item, not three: the span is a
+ * run inside the flow (its style, its click area and its accessible role stay its own),
+ * never a flex item, and the div's gap is not put between the runs. `portableItems`
+ * below is that rule. A span is a run of text: it holds strings and spans only. Text styles (color, fontSize,
  * fontWeight, fontStyle, textDecoration, lineHeight, textAlign) are inherited from a div
  * by the text under it; a span takes only those.
  * UNITS. Every box length (gap, sizes, padding, border) is a JSON number, finite, in
@@ -56,6 +59,7 @@
  */
 
 import type { ComponentSpec, PropSchema } from "./catalog";
+import type { VNode } from "./frame";
 import { MAX_ARIA_LABEL_CHARS, MAX_BOX_LENGTH, MAX_PATH_CHARS } from "./limits";
 
 export const PROFILES = ["portable/1", "web-open/1"] as const;
@@ -205,3 +209,30 @@ export const WEB_OPEN_EVENTS: readonly string[] = [
   "animationStart", "animationEnd", "animationIteration", "transitionEnd",
   "load", "error", "play", "pause", "ended", "timeUpdate",
 ];
+
+/** An item of a portable div's layout: a text flow over the children `from` .. `to`
+ *  (`to` not included), or the one child at `index`. */
+export type PortableItem = { kind: "text"; from: number; to: number } | { kind: "node"; index: number };
+
+/**
+ * The layout items of a portable div (see TEXT above), in order. Every renderer groups
+ * a div's children with this rule (the web renderer calls it; another platform ports it
+ * and checks itself against vectors/portable-semantic.json, `textItems`): a string or a
+ * portable span starts or continues a text item, anything else is an item of its own
+ * and ends the text item before it. A hidden span is still part of its flow.
+ */
+export function portableItems(children: readonly VNode[]): PortableItem[] {
+  const items: PortableItem[] = [];
+  let open: { kind: "text"; from: number; to: number } | null = null;
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index]!;
+    if (typeof child === "string" || (child.g === "p" && child.t === "span")) {
+      if (open) open.to = index + 1;
+      else items.push((open = { kind: "text", from: index, to: index + 1 }));
+    } else {
+      open = null;
+      items.push({ kind: "node", index });
+    }
+  }
+  return items;
+}

@@ -88,19 +88,23 @@ describe("portable primitives in the DOM", () => {
     expect(box.style.width).toBe("");
     expect(box.style.marginTop).toBe("0px");
     expect(seen.codes("source").filter((c) => c === "PROP_DROPPED")).toHaveLength(2);
-    // Items, in order: one text item for the two neighbouring strings ("count ", "0"), one
-    // for the two neighbouring spans, one for "tail", the hidden div, the wrapped component, the svg.
+    // Items, in order (DECISIONS-step5 item 3): ONE text item for the whole run of strings
+    // and spans ("count ", "0", two spans, "tail"), then the hidden div, the wrapped
+    // component, the svg. The spans are inline runs inside the flow, not items of the row.
     const items = [...box.children] as HTMLElement[];
-    expect(items.map((item) => (item.hasAttribute("data-sprout-text") ? "text" : item.hasAttribute("data-sprout-item") ? "item" : item.tagName.toLowerCase()))).toEqual(["text", "text", "text", "div", "item", "svg"]);
-    expect(items[0]!.textContent).toBe("count 0");
+    expect(items.map((item) => (item.hasAttribute("data-sprout-text") ? "text" : item.hasAttribute("data-sprout-item") ? "item" : item.tagName.toLowerCase()))).toEqual(["text", "div", "item", "svg"]);
+    expect(items[0]!.textContent).toBe("count 0bolditalictail");
     expect(items[0]!.style.display).toBe("block");
-    expect([...items[1]!.children].map((span) => [span.tagName, (span as HTMLElement).style.display, span.textContent])).toEqual([["SPAN", "inline", "bold"], ["SPAN", "inline", "italic"]]);
-    expect((items[1]!.children[0] as HTMLElement).style.fontWeight).toBe("700");
-    expect(items[2]!.textContent).toBe("tail");
-    expect(items[3]!.style.display).toBe("none");
-    expect([items[4]!.style.flexGrow, items[4]!.style.flexShrink]).toEqual(["0", "0"]);
+    expect([items[0]!.style.flexGrow, items[0]!.style.flexShrink]).toEqual(["0", "0"]);
+    // The flow's own children: text nodes and the two spans, in source order; no box between them.
+    expect([...items[0]!.childNodes].map((part) => (part.nodeType === 3 ? `#${part.textContent}` : (part as HTMLElement).tagName))).toEqual(["#count ", "#0", "SPAN", "SPAN", "#tail"]);
+    expect([...items[0]!.children].map((span) => [span.tagName, (span as HTMLElement).style.display, span.textContent])).toEqual([["SPAN", "inline", "bold"], ["SPAN", "inline", "italic"]]);
+    expect((items[0]!.children[0] as HTMLElement).style.fontWeight).toBe("700");
+    expect(box.querySelectorAll("[data-sprout-text] [data-sprout-text], [data-sprout-text] [data-sprout-item]")).toHaveLength(0);
+    expect(items[1]!.style.display).toBe("none");
+    expect([items[2]!.style.flexGrow, items[2]!.style.flexShrink]).toEqual(["0", "0"]);
     // The drawing: 120 wide, so 60 high by the viewBox's ratio; the text colour fills by default.
-    const svg = items[5]!;
+    const svg = items[3]!;
     expect([svg.getAttribute("width"), svg.getAttribute("height"), svg.getAttribute("viewBox"), svg.getAttribute("role"), svg.getAttribute("aria-label"), svg.getAttribute("fill")]).toEqual(["120", "60", "0 0 24 12", "img", "A mark", "currentColor"]);
     const gradient = svg.querySelector("linearGradient")!;
     expect(svg.querySelector("rect")!.getAttribute("fill")).toBe(`url(#${gradient.id})`);
@@ -108,14 +112,14 @@ describe("portable primitives in the DOM", () => {
     // A click has a keyboard way in: role, tab stop, Enter and Space.
     expect([box.getAttribute("role"), box.getAttribute("tabindex")]).toEqual(["button", "0"]);
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 1");
+    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 1bolditalictail");
     (tree(m.container).firstElementChild as HTMLElement).dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
-    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 2");
+    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 2bolditalictail");
     const circle = tree(m.container).querySelector("circle")!;
     expect([circle.getAttribute("role"), circle.getAttribute("tabindex")]).toEqual(["button", "0"]);
     // Enter on the circle activates the circle only (the key does not also activate the box): +10.
     circle.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 12");
+    expect(tree(m.container).firstElementChild!.children[0]!.textContent).toBe("count 12bolditalictail");
     m.unmount();
   });
 });

@@ -2516,5 +2516,336 @@
     }
    ]
   }
- ]
+ ],
+ "textItems": {
+  "description": "DECISIONS-step5 item 3 (hand-derived): the layout items of a portable div. A run of neighbouring strings and portable spans, in any mix, is ONE text item (an inline flow; a span is a run inside it, never a flex item, and no gap is put between runs); it ends only at a child that is not text. `expect` lists the items in order: [\"text\", from, to] over the children from..to (to not included), or [\"node\", index].",
+  "cases": [
+   {
+    "name": "text, a span, text: one item, not three",
+    "children": [
+     "text ",
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     "  text"
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      3
+     ]
+    ]
+   },
+   {
+    "name": "neighbouring strings",
+    "children": [
+     "a",
+     "b"
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      2
+     ]
+    ]
+   },
+   {
+    "name": "neighbouring spans",
+    "children": [
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "a"
+      ]
+     },
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "b"
+      ]
+     }
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      2
+     ]
+    ]
+   },
+   {
+    "name": "a span first, a span last, strings between",
+    "children": [
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     "a",
+     "b",
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     }
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      5
+     ]
+    ]
+   },
+   {
+    "name": "a div ends the flow; the text after it is another item",
+    "children": [
+     "a",
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     {
+      "i": "/d",
+      "g": "p",
+      "t": "div"
+     },
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     "b"
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      2
+     ],
+     [
+      "node",
+      2
+     ],
+     [
+      "text",
+      3,
+      5
+     ]
+    ]
+   },
+   {
+    "name": "an svg, a component and a notice each end the flow",
+    "children": [
+     "a",
+     {
+      "i": "/v",
+      "g": "p",
+      "t": "svg"
+     },
+     "b",
+     {
+      "i": "/c",
+      "g": "c",
+      "t": "Text",
+      "c": [
+       "c"
+      ]
+     },
+     "c",
+     {
+      "i": "/n",
+      "g": "c",
+      "t": "$notice"
+     },
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     }
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      1
+     ],
+     [
+      "node",
+      1
+     ],
+     [
+      "text",
+      2,
+      3
+     ],
+     [
+      "node",
+      3
+     ],
+     [
+      "text",
+      4,
+      5
+     ],
+     [
+      "node",
+      5
+     ],
+     [
+      "text",
+      6,
+      7
+     ]
+    ]
+   },
+   {
+    "name": "a catalog's own element called span is a component, not a run",
+    "children": [
+     "a",
+     {
+      "i": "/cs",
+      "g": "c",
+      "t": "span"
+     },
+     "b"
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      1
+     ],
+     [
+      "node",
+      1
+     ],
+     [
+      "text",
+      2,
+      3
+     ]
+    ]
+   },
+   {
+    "name": "a hidden span stays in its flow",
+    "children": [
+     "a",
+     {
+      "i": "/h",
+      "g": "p",
+      "t": "span",
+      "p": {
+       "hidden": true
+      },
+      "c": [
+       "x"
+      ]
+     },
+     "b"
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      3
+     ]
+    ]
+   },
+   {
+    "name": "an empty string is still a string",
+    "children": [
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     },
+     "",
+     {
+      "i": "/s",
+      "g": "p",
+      "t": "span",
+      "c": [
+       "x"
+      ]
+     }
+    ],
+    "expect": [
+     [
+      "text",
+      0,
+      3
+     ]
+    ]
+   },
+   {
+    "name": "no text at all",
+    "children": [
+     {
+      "i": "/d",
+      "g": "p",
+      "t": "div"
+     },
+     {
+      "i": "/v",
+      "g": "p",
+      "t": "svg"
+     }
+    ],
+    "expect": [
+     [
+      "node",
+      0
+     ],
+     [
+      "node",
+      1
+     ]
+    ]
+   },
+   {
+    "name": "no children",
+    "children": [],
+    "expect": []
+   }
+  ]
+ }
 }

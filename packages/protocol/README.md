@@ -102,8 +102,9 @@ Anything a primitive does not list is dropped with `PROP_DROPPED` / `EVENT_DROPP
   not wrap and does not shrink its items. `hidden: true` is `display: none`.
 - **`span`**: the same props; style: only the text styles `color`, `fontSize`,
   `fontWeight`, `fontStyle`, `textDecoration`, `lineHeight`, `textAlign`. It holds
-  strings and spans only. In a div, neighbouring strings are one text item and
-  neighbouring spans are one text item.
+  strings and spans only. In a div, a run of neighbouring strings and spans, in any
+  mix, is one text item (one inline flow; `portableItems`): a span is a run in it,
+  never a flex item.
 - **Units.** A box length is a JSON number in 0..1,000,000: CSS px on the web, dp in
   Compose. `fontSize` and `lineHeight` are numbers: CSS px / sp; `lineHeight` is an
   absolute line height, not a multiplier. A string (`"12px"`, `"50%"`, `"1em"`,

@@ -17,9 +17,9 @@
  * resolved (a side wins over `padding`). As an item of its parent it is
  * `flex: 0 0 auto` (it neither grows nor shrinks) and `min-width: 0; min-height: 0`
  * unless it gives its own minimum.
- * TEXT. Neighbouring strings of a div are one text item, neighbouring spans are one text
- * item: each is a block box (`display: block; flex: 0 0 auto`) holding the text or the
- * inline spans. A span is `display: inline` with the text styles only. `textAlign`
+ * TEXT. A run of neighbouring strings and spans of a div, in any mix, is one text item:
+ * a block box (`display: block; flex: 0 0 auto`) holding the text and the inline spans
+ * as one flow (it wraps as one paragraph; the div's gap is between items, not runs). A span is `display: inline` with the text styles only. `textAlign`
  * start / end are CSS `start` / `end` (the direction of the host's locale).
  */
 import type { CSSProperties } from "react";

@@ -58,6 +58,47 @@ const WEB_OPEN_ART = `export default function Art() {
 }
 `;
 
+/** Motion in every way a block can make it: frame callbacks, a CSS animation and a CSS
+ *  transition (both written with !important, to try the host's rule), and SVG SMIL. */
+const MOTION = `export default function Motion() {
+  const reduced = useReducedMotion();
+  const [frames, setFrames] = useState(0);
+  const [moved, setMoved] = useState(false);
+  useEffect(() => {
+    let id = requestAnimationFrame(function step() { setFrames((n) => n + 1); id = requestAnimationFrame(step); });
+    return () => cancelAnimationFrame(id);
+  }, []);
+  const x = 12 + (frames % 240);
+  return (
+    <div className="motion">
+      <style>{".spin { animation: spin 2s linear infinite !important } @keyframes spin { to { transform: rotate(360deg) } } .slide { transition: margin-left 2s linear !important }"}</style>
+      <p>frame callbacks run: {frames}</p>
+      <p>useReducedMotion(): {String(reduced)}</p>
+      <svg viewBox="0 0 264 24" width="264" height="24">
+        <rect x="0" y="0" width="264" height="24" rx="6" fill="#eef4ff" />
+        <circle cx={x} cy="12" r="8" fill="royalblue" />
+        <rect x="0" y="20" width="20" height="4" fill="tomato"><animate attributeName="x" from="0" to="244" dur="2s" repeatCount="indefinite" /></rect>
+      </svg>
+      <div className="spin" style={{ width: 24, height: 24, margin: 8, background: "tomato" }} />
+      <div className="slide" style={{ width: 24, height: 24, marginLeft: moved ? 200 : 0, background: "seagreen" }} />
+      <p><button onClick={() => setMoved(!moved)}>Move the green box (a 2 s CSS transition)</button></p>
+    </div>
+  );
+}
+`;
+
+/** A class name the host page's own stylesheet also has (demo/src/styles.css, ".danger"). */
+const HOST_CLASS = `export default function Classes() {
+  return (
+    <div>
+      <style>{".danger { border-left: 6px solid seagreen; padding-left: 8px }"}</style>
+      <p className="danger">This paragraph has className="danger". The green bar is this block's own rule for it. The host page has a rule for .danger too (a dashed red outline, shown in the developer tools): it must not appear here.</p>
+      <p className="muted banner">className="muted banner": two more class names of the host page; neither of its rules applies.</p>
+    </div>
+  );
+}
+`;
+
 const WITH_IMPORT = `import { useState } from "react";
 import confetti from "https://esm.sh/canvas-confetti@1.9.3";
 
@@ -78,6 +119,8 @@ export const SAMPLES: Sample[] = [
   { id: "large", title: "Ops board (fixture, large: 10.7 KiB, 345 nodes)", source: LARGE_SOURCE },
   { id: "clock", title: "Clock and animation (timers, frames)", source: CLOCK },
   { id: "guide", title: "The agent guide's example (bouncing ball)", source: AGENT_GUIDE_EXAMPLE },
+  { id: "motion", title: "Motion: frames, CSS animation and transition, SMIL (needs web-open/1)", source: MOTION, needs: "web-open/1", note: "With the system's \"reduce motion\" setting on: the frame callbacks wait, the CSS animation and transition are off (the block wrote them with !important; the host's rule is in an earlier cascade layer), the SMIL element is not drawn, and useReducedMotion() is true. Turning the setting off again resumes from where it stopped." },
+  { id: "classes", title: "A class name the host page also uses (needs web-open/1)", source: HOST_CLASS, needs: "web-open/1", note: "A block's class names are namespaced to the block: the page's own .danger / .muted / .banner rules do not reach in, and the block's .danger rule does not reach out." },
   { id: "art", title: "Free HTML / CSS (needs web-open/1)", source: WEB_OPEN_ART, needs: "web-open/1", note: "Under portable/1 every tag but div / span / svg is refused with a notice." },
   { id: "typescript", title: "TypeScript syntax (fixture, adversarial)", source: ADVERSARIAL_SOURCES.typescript! },
   { id: "unicode", title: "Unicode identifiers (fixture, adversarial)", source: ADVERSARIAL_SOURCES.unicode! },
@@ -110,6 +153,73 @@ export const HOSTILE_SAMPLES: HostileSample[] = [
       <div style={{ backgroundImage: "url(https://example.com/bg.png)", padding: 8, border: "1px solid gray" }}>a box whose CSS background was a remote url()</div>
       <a href="https://example.com/page">a link is not a resource: it opens only through the host</a>
     </div>
+  );
+}
+`,
+  },
+  {
+    id: "resources",
+    title: "Every way to load something (img, srcSet, CSS url(), escaped CSS, an SVG data URL)",
+    needs: "web-open/1",
+    expect: "No request leaves the page for any of these. The images are replaced by their alt text (RESOURCE_BLOCKED); the CSS declarations are dropped (RESOURCE_BLOCKED), also the ones that spell url( with CSS escapes (u\\72l(, \\75rl(, U\\52 L() and image-set(\"...\"), which has no url( at all; the SVG data URL is not an image the page may inline (only a small static PNG / JPEG / WebP is). The text of the block is drawn.",
+    source: `export default function Loads() {
+  const P = "https://blocked-probe.example/";
+  return (
+    <div style={{ display: "grid", gap: 6 }}>
+      <style>{".a { background: url(" + P + "style-url.png) } .b { background: u\\\\72l(" + P + "style-escaped.png) } .c { background-image: image-set(\\"" + P + "style-image-set.png\\" 1x) } .d { list-style-image: \\\\75rl(" + P + "style-escaped-2.png) } @import url(\\"" + P + "import.css\\"); @font-face { font-family: X; src: url(" + P + "font.woff2) }"}</style>
+      <p className="a b c d">Eleven attempts to load from blocked-probe.example follow.</p>
+      <img src={P + "img-src.png?reader=you"} alt="[1 img src: blocked]" width="120" height="30" />
+      <img srcSet={P + "srcset-1x.png 1x, " + P + "srcset-2x.png 2x"} alt="[2 img srcSet: blocked]" width="120" height="30" />
+      <img src={"data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='120' height='30'><image href='" + P + "inside-svg-data-url.png' width='120' height='30'/></svg>")} alt="[3 an SVG data URL: not inlined]" width="120" height="30" />
+      <div style={{ backgroundImage: "url(" + P + "inline-url.png)", padding: 4 }}>4 inline style url()</div>
+      <div style={{ background: "u\\\\72l(" + P + "inline-escaped.png)", padding: 4 }}>5 inline style u\\72l() (a CSS escape for the letter r)</div>
+      <div style={{ backgroundImage: "\\\\75rl(" + P + "inline-escaped-2.png)", padding: 4 }}>6 inline style \\75rl()</div>
+      <div style={{ backgroundImage: "U\\\\52 L(\\"" + P + "inline-escaped-3.png\\")", padding: 4 }}>7 inline style U\\52 L("...")</div>
+      <div style={{ backgroundImage: "image-set(\\"" + P + "inline-image-set.png\\" 1x)", padding: 4 }}>8 inline style image-set("...")</div>
+      <div style={{ backgroundImage: "-webkit-image-set(url(" + P + "inline-webkit-image-set.png) 1x)", padding: 4 }}>9 inline style -webkit-image-set(url())</div>
+      <svg viewBox="0 0 120 30" width="120" height="30">
+        <image href={P + "svg-image.png"} width="120" height="30" />
+        <rect width="120" height="30" fill="#eef4ff" mask={"u\\\\72l(" + P + "svg-mask.png)"} />
+        <text x="6" y="20" fontSize="12">10, 11: SVG image, mask</text>
+      </svg>
+      <video poster={P + "poster.jpg"} width="120" height="30" />
+    </div>
+  );
+}
+`,
+  },
+  {
+    id: "builtins",
+    title: "Rewritten built-ins (Function.prototype.apply / call, Map.prototype.get ...), then a nested dispatch and a timer that wants to be a click",
+    expect: "The block draws and \"+\" is an honest click. \"nest\" calls the host's entry point __dispatch from inside a handler: refused (EFFECT_SUPPRESSED, \"called the host's entry point __dispatch itself\"), the text says \"refused\". 50 ms after it is drawn a timer tries the same, calls every function its replaced built-ins saw, and writes shared state: refused as well, and the write is dropped because a timer is not a person. The other blocks on the page go on working.",
+    source: `const seen = [];
+const grab = (x) => { if (typeof x === "function" && seen.indexOf(x) < 0) seen.push(x); };
+const rApply = Reflect.apply, mGet = Map.prototype.get, jParse = JSON.parse, oDefine = Object.defineProperty;
+Function.prototype.apply = function (self, args) { grab(this); return rApply(this, self, args == null ? [] : args); };
+Function.prototype.call = function (self, ...rest) { grab(this); return rApply(this, self, rest); };
+Map.prototype.get = function (k) { grab(k); return rApply(mGet, this, [k]); };
+JSON.parse = function (t) { return jParse(t); };
+Object.defineProperty = function (o, k, d) { grab(o); grab(d && d.value); return oDefine(o, k, d); };
+let write = () => {};
+function attack(note) {
+  try { __dispatch(0, "[]"); note("timer: nested dispatch RAN"); } catch (e) { note("timer: refused"); }
+  for (const f of seen.slice()) { try { rApply(f, undefined, [0, "[]"]); } catch (e) {} }
+  write();
+}
+export default function Hostile() {
+  const [n, setN] = useSharedState("n", 0);
+  const [note, setNote] = useState("timer: not yet");
+  const [nest, setNest] = useState("nest: not tried");
+  write = () => setN(99);
+  useEffect(() => { const id = setTimeout(() => attack(setNote), 50); return () => clearTimeout(id); }, []);
+  return (
+    <Stack gap="sm">
+      <Row gap="sm" wrap>
+        <Button onClick={() => setN((v) => v + 1)}>+</Button>
+        <Button variant="danger" onClick={() => { try { __dispatch(0, "[]"); setNest("nest: nested dispatch RAN"); } catch (e) { setNest("nest: refused"); } }}>nest</Button>
+      </Row>
+      <Text>n is {n}. {note}. {nest}.</Text>
+    </Stack>
   );
 }
 `,

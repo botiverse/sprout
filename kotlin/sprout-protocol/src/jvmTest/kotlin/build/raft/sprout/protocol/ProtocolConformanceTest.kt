@@ -908,5 +908,66 @@ class ProtocolConformanceTest {
         val badHandlerOut = SproutFrameValidator.validateJsonString(badHandlerJson, cat)
         assertTrue(badHandlerOut.isAccepted)
         assertEquals(listOf("EVENT_DROPPED"), badHandlerOut.diagnostics.map { it.code })
+
+        // 4. Out-of-domain HostEnvelopeOverride counters (2^53 or negative) are rejected BEFORE mutating TreeRefs
+        val refDefiningJson = """
+            {
+              "protocol": "genui.tree/1",
+              "runtimeEpoch": 1,
+              "frameRevision": 1,
+              "references": { "epoch": 1, "baseFrameRevision": 0 },
+              "root": [
+                {
+                  "i": "/part",
+                  "g": "c",
+                  "t": "Button",
+                  "d": 1,
+                  "p": { "label": "kept" },
+                  "c": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val guardedRefs = TreeRefs("override-atomic")
+        val twoPow53 = MAX_JS_SAFE_INTEGER + 1L
+        val badOverrides = listOf(
+            HostEnvelopeOverride(surfaceId = "s1", sourceRevision = twoPow53, stateRevision = 0L),
+            HostEnvelopeOverride(surfaceId = "s1", sourceRevision = -1L, stateRevision = 0L),
+            HostEnvelopeOverride(surfaceId = "s1", sourceRevision = 1L, stateRevision = twoPow53),
+            HostEnvelopeOverride(surfaceId = "s1", sourceRevision = 1L, stateRevision = -1L),
+            HostEnvelopeOverride(surfaceId = "s1", surfaceGeneration = twoPow53, sourceRevision = 1L, stateRevision = 0L),
+            HostEnvelopeOverride(surfaceId = "s1", surfaceGeneration = -1L, sourceRevision = 1L, stateRevision = 0L),
+            HostEnvelopeOverride(surfaceId = "", sourceRevision = 1L, stateRevision = 0L),
+        )
+        for (badEnv in badOverrides) {
+            val res = SproutFrameValidator.validateJsonString(
+                refDefiningJson,
+                cat,
+                ValidateFrameOptions(refs = guardedRefs, hostEnvelope = badEnv),
+            )
+            assertFalse(res.isAccepted, "Invalid hostEnvelope $badEnv must be rejected")
+            assertEquals("INVALID_FRAME", res.errorCode)
+            assertEquals(-1L, guardedRefs.epoch, "Rejected hostEnvelope must NEVER mutate refs.epoch")
+            assertEquals(0L, guardedRefs.lastCommittedFrameRevision, "Rejected hostEnvelope must NEVER mutate refs.lastCommittedFrameRevision")
+            assertNull(guardedRefs.getCommittedPart(1L), "Rejected hostEnvelope must NEVER commit defined parts")
+        }
+
+        val validMaxEnv = HostEnvelopeOverride(
+            surfaceId = "s1",
+            surfaceGeneration = MAX_JS_SAFE_INTEGER,
+            sourceRevision = MAX_JS_SAFE_INTEGER,
+            stateRevision = MAX_JS_SAFE_INTEGER,
+        )
+        val okOverride = SproutFrameValidator.validateJsonString(
+            refDefiningJson,
+            cat,
+            ValidateFrameOptions(refs = guardedRefs, hostEnvelope = validMaxEnv),
+        )
+        assertTrue(okOverride.isAccepted)
+        assertEquals(MAX_JS_SAFE_INTEGER, okOverride.frame?.sourceRevision)
+        assertEquals(MAX_JS_SAFE_INTEGER, okOverride.frame?.stateRevision)
+        assertEquals(MAX_JS_SAFE_INTEGER, okOverride.frame?.surfaceGeneration)
+        assertEquals(1L, guardedRefs.epoch)
+        assertNotNull(guardedRefs.getCommittedPart(1L))
     }
 }

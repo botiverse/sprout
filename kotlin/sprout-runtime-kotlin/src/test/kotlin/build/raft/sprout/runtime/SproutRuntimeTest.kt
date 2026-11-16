@@ -890,4 +890,182 @@ class SproutRuntimeTest {
             }
         }
     }
+
+    @Test
+    fun sourceRevisionSafeIntegerBoundsPreserveActiveSurfaceQueueAndFrame() {
+        val twoPow53 = build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER + 1L
+        val srcV1 = """
+            export default function App() {
+              const [n, setN] = useSharedState("n", 0);
+              return (
+                <Stack>
+                  <Text>v1:{n}</Text>
+                  <Button label="inc" onClick={() => setN((x) => x + 1)} />
+                </Stack>
+              );
+            }
+        """.trimIndent()
+        val srcV2 = """
+            export default function App() {
+              const [n] = useSharedState("n", 0);
+              return <Text>v2:{n}</Text>;
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface("bounds-surface", catalog = catalog).use { s ->
+                // 1. Fresh surface rejects 2^53 and negative source revisions before any mutation
+                for (badRev in listOf(twoPow53, -1L, Long.MAX_VALUE, Long.MIN_VALUE)) {
+                    val badSet = s.setSource(badRev, srcV1, finished = true)
+                    assertFalse(badSet.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), badSet.diagnostics.map { it.code })
+                    assertNull(s.currentOrNull(), "Fresh surface must stay uncommitted after invalid setSource($badRev)")
+                    assertEquals(1L, s.runtimeEpoch)
+
+                    val badAppend = s.appendSource(badRev, 0, srcV1)
+                    assertFalse(badAppend.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), badAppend.diagnostics.map { it.code })
+                    assertNull(s.currentOrNull(), "Fresh surface must stay uncommitted after invalid appendSource($badRev)")
+                    assertEquals(1L, s.runtimeEpoch)
+                }
+
+                // 2. Valid revision 1 commits cleanly and enqueues 2 pending state operations (1 activeOut + 1 queued)
+                val ready1 = s.setSource(1L, srcV1, finished = true)
+                assertTrue(ready1.changed)
+                assertEquals(1L, ready1.frame.sourceRevision)
+                assertEquals(1L, ready1.frame.runtimeEpoch)
+
+                val incBtn1 = assertNotNull(findElementByLabelOrText(ready1.frame.root, "inc"))
+                val d1 = s.dispatch(incBtn1.id, "click", targetFrameRevision = ready1.frame.frameRevision)
+                val firstProp = d1.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                val incBtn2 = assertNotNull(findElementByLabelOrText(d1.frame.root, "inc"))
+                val d2 = s.dispatch(incBtn2.id, "click", targetFrameRevision = d1.frame.frameRevision)
+                assertTrue(d2.effects.isEmpty(), "Second operation queues behind in-flight first operation")
+                assertEquals(2, d2.pendingStateOperations)
+                assertEquals("v1:2", collectTreeText(d2.frame.root))
+
+                // 3. Invalid setSource / appendSource (2^53, negative, negative offset) preserve original source, VM, frame, and queue
+                val invalidCalls = listOf(
+                    s.setSource(twoPow53, srcV2, finished = true),
+                    s.setSource(-1L, srcV2, finished = true),
+                    s.appendSource(twoPow53, 0, srcV2),
+                    s.appendSource(-1L, 0, srcV2),
+                    s.appendSource(1L, -1, "// bad"),
+                )
+                for (res in invalidCalls) {
+                    assertFalse(res.changed)
+                    assertEquals(listOf("SOURCE_CONFLICT"), res.diagnostics.map { it.code })
+                    assertTrue(res.droppedOperations.isEmpty(), "Invalid call must NEVER drop pending operations")
+                    assertTrue(res.effects.isEmpty())
+                    assertEquals(2, res.pendingStateOperations, "Pending queue must remain intact")
+                    assertEquals(1L, res.frame.sourceRevision, "Committed frame sourceRevision must remain 1")
+                    assertEquals(1L, s.runtimeEpoch, "runtimeEpoch must remain 1")
+                    assertTrue(s.interactionEnabled, "Original frame must remain interactive")
+                    assertEquals("v1:2", collectTreeText(res.frame.root))
+                }
+
+                // 4. Surviving queue still reconciles cleanly, and a subsequent valid revision 2 (and MAX_SAFE_INTEGER) succeeds
+                val r1 = s.applyStateReceipt(
+                    StateReceipt.Accepted(
+                        operationId = firstProp.operationId,
+                        revision = 1L,
+                        state = buildJsonObject { put("n", 1) },
+                    ),
+                )
+                val secondProp = r1.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                assertEquals(1L, secondProp.sourceRevision)
+                val r2 = s.applyStateReceipt(
+                    StateReceipt.Accepted(
+                        operationId = secondProp.operationId,
+                        revision = 2L,
+                        state = buildJsonObject { put("n", 2) },
+                    ),
+                )
+                assertEquals(0, r2.pendingStateOperations)
+                assertEquals(2L, r2.frame.stateRevision)
+
+                val ready2 = s.setSource(2L, srcV2, finished = true)
+                assertTrue(ready2.changed)
+                assertEquals(2L, ready2.frame.sourceRevision)
+                assertEquals(2L, ready2.frame.runtimeEpoch)
+                assertEquals("v2:2", collectTreeText(ready2.frame.root))
+
+                val readyMax = s.setSource(build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER, srcV2, finished = true)
+                assertTrue(readyMax.changed)
+                assertEquals(build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER, readyMax.frame.sourceRevision)
+            }
+        }
+    }
+
+    @Test
+    fun runtimeEpochExhaustionAtMaxSafeIntegerRefusesOutOfRangeVmAllocation() {
+        val maxSafe = build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER
+        val srcA = """
+            export default function App() {
+              const [n, setN] = useSharedState("n", 0);
+              return <Button label="save" onClick={() => setN(n + 1)} />;
+            }
+        """.trimIndent()
+        val srcB = """
+            export default function App() {
+              return <Text>next</Text>;
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            // 1. Fresh whole-program load at MAX_JS_SAFE_INTEGER succeeds; subsequent source switch is refused without mutating state/queue
+            engine.createSurface(
+                surfaceId = "max-epoch-switch",
+                catalog = catalog,
+                initialRuntimeEpoch = maxSafe,
+            ).use { s ->
+                val ready = s.setSource(1L, srcA, finished = true)
+                assertTrue(ready.changed)
+                assertEquals(maxSafe, ready.frame.runtimeEpoch)
+                assertEquals(maxSafe, s.runtimeEpoch)
+
+                val btn = assertNotNull(findElementByLabelOrText(ready.frame.root, "save"))
+                val clicked = s.dispatch(btn.id, "click", targetFrameRevision = ready.frame.frameRevision)
+                assertEquals(1, clicked.pendingStateOperations)
+
+                val switchSet = s.setSource(2L, srcB, finished = true)
+                assertFalse(switchSet.changed)
+                assertEquals(listOf("LIMIT_EXCEEDED"), switchSet.diagnostics.map { it.code })
+                assertEquals("engine", switchSet.diagnostics.single().phase)
+                assertTrue(switchSet.droppedOperations.isEmpty())
+                assertEquals(1, switchSet.pendingStateOperations)
+                assertEquals(maxSafe, s.runtimeEpoch)
+                assertEquals(1L, switchSet.frame.sourceRevision)
+                assertTrue(s.interactionEnabled)
+
+                val switchAppend = s.appendSource(2L, 0, srcB)
+                assertFalse(switchAppend.changed)
+                assertEquals(listOf("LIMIT_EXCEEDED"), switchAppend.diagnostics.map { it.code })
+                assertTrue(switchAppend.droppedOperations.isEmpty())
+                assertEquals(1, switchAppend.pendingStateOperations)
+                assertEquals(maxSafe, s.runtimeEpoch)
+            }
+
+            // 2. Streaming preview at MAX_JS_SAFE_INTEGER works, and finishSource refuses installing an out-of-range candidate VM
+            engine.createSurface(
+                surfaceId = "max-epoch-finish",
+                catalog = catalog,
+                initialRuntimeEpoch = maxSafe,
+            ).use { s ->
+                val preview = s.appendSource(1L, 0, srcB)
+                assertTrue(preview.changed)
+                assertEquals(maxSafe, preview.frame.runtimeEpoch)
+
+                val finished = s.finishSource(1L)
+                assertFalse(finished.changed)
+                assertEquals(SurfaceStatus.FINAL_INVALID, finished.status)
+                assertEquals(InertReason.FINAL_INVALID, finished.inertReason)
+                assertFalse(finished.interactionEnabled)
+                assertEquals(listOf("LIMIT_EXCEEDED"), finished.diagnostics.map { it.code })
+                assertEquals("engine", finished.diagnostics.single().phase)
+                assertEquals(maxSafe, s.runtimeEpoch, "runtimeEpoch must NOT advance past MAX_SAFE_INTEGER")
+                assertEquals(maxSafe, finished.frame.runtimeEpoch)
+            }
+        }
+    }
 }

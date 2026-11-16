@@ -281,6 +281,32 @@ object SproutFrameValidator {
                 ?: return rejectEnvelope("INVALID_FRAME", "Invalid 'profile'")
         }
 
+        // Validate host override identity & counter bounds BEFORE staging or committing `options.refs`!
+        val hostEnv = options.hostEnvelope
+        if (hostEnv != null) {
+            if (hostEnv.surfaceId.isEmpty()) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'surfaceId'")
+            }
+            if (hostEnv.surfaceGeneration != null && hostEnv.surfaceGeneration !in 0L..MAX_JS_SAFE_INTEGER) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'surfaceGeneration'")
+            }
+            if (hostEnv.sourceRevision !in 0L..MAX_JS_SAFE_INTEGER) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'sourceRevision'")
+            }
+            if (hostEnv.stateRevision !in 0L..MAX_JS_SAFE_INTEGER) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'stateRevision'")
+            }
+            if (hostEnv.catalogId != null && hostEnv.catalogId.isEmpty()) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'catalogId'")
+            }
+            if (hostEnv.catalogVersion != null && hostEnv.catalogVersion.isEmpty()) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'catalogVersion'")
+            }
+            if (hostEnv.profile != null && hostEnv.profile.isEmpty()) {
+                return rejectEnvelope("INVALID_FRAME", "Invalid hostEnvelope 'profile'")
+            }
+        }
+
         // Optional references envelope
         val referencesEnv: ReferencesEnvelope? = if ("references" in obj) {
             val refObj = obj["references"] as? JsonObject

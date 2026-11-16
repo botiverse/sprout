@@ -156,7 +156,7 @@ data class PendingStateOperation(
     val operationId: String,
     val operations: List<SharedStateOp>,
     val expectedOverlayAfter: JsonObject,
-    val sourceRevision: Long = 0L,
+    val sourceRevision: Long = -1L,
 )
 
 data class UncertainStateOperation(
@@ -1079,9 +1079,13 @@ class SproutSurface internal constructor(
     private var logicalClockOffsetMs: Long = 0L
     private var pausedAtWallMs: Long? = null
 
-    private var sourceRevision: Long = 0L
+    private var activeSourceRevision: Long? = null
+    private val sourceRevision: Long get() = activeSourceRevision ?: 0L
     var runtimeEpoch: Long = initialRuntimeEpoch
         private set
+
+    private fun nextRuntimeEpochOrNull(): Long? =
+        if (runtimeEpoch >= build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) null else runtimeEpoch + 1L
     private var confirmedStateRevision: Long = initialStateRevision
     private var confirmedSharedState: JsonObject = canonicalizeJsonObject(initialState)
     private var sourceFinished = false
@@ -1199,6 +1203,13 @@ class SproutSurface internal constructor(
         stateSnapshot: JsonObject,
         omitRequiredBindingsForTest: Set<String> = emptySet(),
     ): GuestVmHandle {
+        if (epoch !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            throw SproutRuntimeException(
+                code = "LIMIT_EXCEEDED",
+                phase = "engine",
+                message = "runtimeEpoch $epoch exceeds 0..MAX_SAFE_INTEGER (${build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER})",
+            )
+        }
         val rawVm = QuickJs.create(Dispatchers.Unconfined).apply {
             memoryLimit = limits.memoryLimitBytes
             maxStackSize = limits.maxStackSizeBytes
@@ -1294,10 +1305,21 @@ class SproutSurface internal constructor(
     private fun resolveLogicalNowMs(wallNowMs: Long): Long = (wallNowMs - logicalClockOffsetMs).coerceAtLeast(0L)
 
     private fun replaceGuestVmForSourceSwitch(newSourceRevision: Long): List<PendingStateOperation> {
+        require(newSourceRevision in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
+            "Invalid sourceRevision $newSourceRevision: must be within 0..MAX_SAFE_INTEGER"
+        }
         val droppedOnSwitch = ArrayList<PendingStateOperation>()
-        if (sourceRevision != 0L && newSourceRevision != sourceRevision) {
+        val currentRev = activeSourceRevision
+        if (currentRev != null && newSourceRevision != currentRev) {
+            val nextEpoch = nextRuntimeEpochOrNull() ?: throw SproutRuntimeException(
+                code = "LIMIT_EXCEEDED",
+                phase = "engine",
+                message = "Cannot switch to sourceRevision $newSourceRevision: runtimeEpoch $runtimeEpoch reached MAX_SAFE_INTEGER",
+            )
+            // Build candidate VM with confirmed state ONLY before mutating queues or closing active VM
+            val freshGuest = createInitializedGuestVm(nextEpoch, confirmedSharedState)
+
             compiler.dropSession(compilerSessionKey())
-            val oldRev = sourceRevision
             if (pendingBatches.isNotEmpty() || (activeOut != null && !activeOut!!.withdrawn)) {
                 val outId = if (activeOut != null && !activeOut!!.withdrawn) activeOut!!.operationId else null
                 activeOut?.withdrawn = true
@@ -1308,7 +1330,7 @@ class SproutSurface internal constructor(
                         ProtocolDiagnostic(
                             code = "STATE_CONFLICT",
                             phase = "state",
-                            message = "the source changed from revision $oldRev to $newSourceRevision: changes of the previous program that are not confirmed are not carried into the new one${if (outId != null) " ($outId was already sent and is still waited for; only its answer is reconciled)" else ""}",
+                            message = "the source changed from revision $currentRev to $newSourceRevision: changes of the previous program that are not confirmed are not carried into the new one${if (outId != null) " ($outId was already sent and is still waited for; only its answer is reconciled)" else ""}",
                             origin = DiagnosticOrigin.HOST,
                         ),
                     )
@@ -1316,14 +1338,12 @@ class SproutSurface internal constructor(
             }
             pendingInitOpId = null
 
-            val nextEpoch = runtimeEpoch + 1
             // Old tree stays on screen until the new VM renders, but its handlers are immediately stale (`source-replaced`, v6 §15 Item 2)
             inertReason = InertReason.SOURCE_REPLACED
             elementBindingsIndex.clear()
             nextTimerDueMs = null
             hasAnimationFrame = false
 
-            val freshGuest = createInitializedGuestVm(nextEpoch, currentSharedView())
             val oldGuest = guest
             guest = freshGuest
             oldGuest.close()
@@ -1335,7 +1355,7 @@ class SproutSurface internal constructor(
             touchedInCurrentVm = false
             loadedStrictJs = null
         }
-        sourceRevision = newSourceRevision
+        activeSourceRevision = newSourceRevision
         sourceFinished = false
         abandonedState = null
         previewStale = false
@@ -1366,17 +1386,57 @@ class SproutSurface internal constructor(
         finished: Boolean = false,
     ): FrameCommit {
         checkNotDisposed()
-        if (revision < sourceRevision) {
+        if (revision !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
             return diagnosticOnLastValid(
-                ProtocolDiagnostic("SOURCE_STALE", "source", "Ignored stale sourceRevision $revision < $sourceRevision", origin = DiagnosticOrigin.HOST),
+                ProtocolDiagnostic(
+                    code = "SOURCE_CONFLICT",
+                    phase = "source",
+                    message = "setSource needs an integer revision in 0..MAX_SAFE_INTEGER (got $revision)",
+                    origin = DiagnosticOrigin.HOST,
+                ),
             )
         }
-        if (abandonedState != null && revision == sourceRevision) {
+        val currentRev = activeSourceRevision
+        if (currentRev != null && revision < currentRev) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic("SOURCE_STALE", "source", "Ignored stale sourceRevision $revision < $currentRev", origin = DiagnosticOrigin.HOST),
+            )
+        }
+        if (abandonedState != null && revision == currentRev) {
             return diagnosticOnLastValid(
                 ProtocolDiagnostic("SOURCE_ABANDONED", "source", "Source revision $revision was already $abandonedState", origin = DiagnosticOrigin.HOST),
             )
         }
-        val dropped = replaceGuestVmForSourceSwitch(revision)
+        if (currentRev != null && revision == currentRev && sourceFinished) {
+            if (source == sourceBuffer.toString()) {
+                return unchangedCommit()
+            }
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "SOURCE_CONFLICT",
+                    phase = "source",
+                    message = "Source revision $revision is already finished with different text",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        if (currentRev != null && revision != currentRev && nextRuntimeEpochOrNull() == null) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "LIMIT_EXCEEDED",
+                    phase = "engine",
+                    message = "Cannot switch to sourceRevision $revision: runtimeEpoch $runtimeEpoch reached MAX_SAFE_INTEGER",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        val dropped = try {
+            replaceGuestVmForSourceSwitch(revision)
+        } catch (err: SproutRuntimeException) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
+            )
+        }
         sourceBuffer.setLength(0)
         sourceBuffer.append(source)
         val logicalNow = resolveLogicalNowMs(nowMs)
@@ -1400,8 +1460,28 @@ class SproutSurface internal constructor(
 
             // If current VM already executed anything, replace with a fresh VM before strict finished load
             if (loadCountInCurrentVm > 0 || touchedInCurrentVm) {
-                val nextEpoch = runtimeEpoch + 1
-                val freshGuest = createInitializedGuestVm(nextEpoch, currentSharedView())
+                val nextEpoch = nextRuntimeEpochOrNull()
+                if (nextEpoch == null) {
+                    markFinalInvalidReadOnly()
+                    return diagnosticOnLastValid(
+                        ProtocolDiagnostic(
+                            code = "LIMIT_EXCEEDED",
+                            phase = "engine",
+                            message = "Cannot finalize sourceRevision $revision in fresh VM: runtimeEpoch $runtimeEpoch reached MAX_SAFE_INTEGER",
+                            origin = DiagnosticOrigin.HOST,
+                        ),
+                        dropped = dropped,
+                    )
+                }
+                val freshGuest = try {
+                    createInitializedGuestVm(nextEpoch, currentSharedView())
+                } catch (err: SproutRuntimeException) {
+                    markFinalInvalidReadOnly()
+                    return diagnosticOnLastValid(
+                        ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
+                        dropped = dropped,
+                    )
+                }
                 val oldGuest = guest
                 guest = freshGuest
                 oldGuest.close()
@@ -1485,19 +1565,46 @@ class SproutSurface internal constructor(
 
     fun appendSource(revision: Long, offset: Int, text: String, nowMs: Long = 0L): FrameCommit {
         checkNotDisposed()
-        if (revision < sourceRevision) {
+        if (revision !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER || offset < 0) {
             return diagnosticOnLastValid(
-                ProtocolDiagnostic("SOURCE_STALE", "source", "Ignored stale sourceRevision $revision < $sourceRevision", origin = DiagnosticOrigin.HOST),
+                ProtocolDiagnostic(
+                    code = "SOURCE_CONFLICT",
+                    phase = "source",
+                    message = "appendSource needs an integer revision in 0..MAX_SAFE_INTEGER and an offset >= 0 (got revision=$revision, offset=$offset)",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        val currentRev = activeSourceRevision
+        if (currentRev != null && revision < currentRev) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic("SOURCE_STALE", "source", "Ignored stale sourceRevision $revision < $currentRev", origin = DiagnosticOrigin.HOST),
             )
         }
         var dropped = emptyList<PendingStateOperation>()
-        if (revision != sourceRevision) {
+        if (currentRev == null || revision != currentRev) {
             if (offset != 0) {
                 return diagnosticOnLastValid(
                     ProtocolDiagnostic("SOURCE_GAP", "source", "New sourceRevision $revision must start at offset 0 (got $offset)", origin = DiagnosticOrigin.HOST),
                 )
             }
-            dropped = replaceGuestVmForSourceSwitch(revision)
+            if (currentRev != null && nextRuntimeEpochOrNull() == null) {
+                return diagnosticOnLastValid(
+                    ProtocolDiagnostic(
+                        code = "LIMIT_EXCEEDED",
+                        phase = "engine",
+                        message = "Cannot switch to sourceRevision $revision: runtimeEpoch $runtimeEpoch reached MAX_SAFE_INTEGER",
+                        origin = DiagnosticOrigin.HOST,
+                    ),
+                )
+            }
+            dropped = try {
+                replaceGuestVmForSourceSwitch(revision)
+            } catch (err: SproutRuntimeException) {
+                return diagnosticOnLastValid(
+                    ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
+                )
+            }
             sourceBuffer.setLength(0)
         } else if (abandonedState != null) {
             return diagnosticOnLastValid(
@@ -1570,9 +1677,10 @@ class SproutSurface internal constructor(
                 ProtocolDiagnostic("SOURCE_CONFLICT", "source", "abandonSource state must be 'cancelled' or 'error'", origin = DiagnosticOrigin.HOST),
             )
         }
-        if (sourceRevision == 0L || revision != sourceRevision || sourceFinished) {
+        val currentRev = activeSourceRevision
+        if (currentRev == null || revision != currentRev || sourceFinished) {
             return diagnosticOnLastValid(
-                ProtocolDiagnostic("SOURCE_STALE", "source", "Cannot abandon revision $revision (active=$sourceRevision, finished=$sourceFinished)", origin = DiagnosticOrigin.HOST),
+                ProtocolDiagnostic("SOURCE_STALE", "source", "Cannot abandon revision $revision (active=${currentRev ?: "none"}, finished=$sourceFinished)", origin = DiagnosticOrigin.HOST),
             )
         }
         if (abandonedState == null) {
@@ -1600,9 +1708,10 @@ class SproutSurface internal constructor(
 
     fun finishSource(revision: Long, expectedSha256Hex: String? = null, nowMs: Long = 0L): FrameCommit {
         checkNotDisposed()
-        if (sourceRevision == 0L || revision != sourceRevision) {
+        val currentRev = activeSourceRevision
+        if (currentRev == null || revision != currentRev) {
             return diagnosticOnLastValid(
-                ProtocolDiagnostic("SOURCE_STALE", "source", "finishSource revision $revision != active $sourceRevision", origin = DiagnosticOrigin.HOST),
+                ProtocolDiagnostic("SOURCE_STALE", "source", "finishSource revision $revision != active ${currentRev ?: "none"}", origin = DiagnosticOrigin.HOST),
             )
         }
         if (abandonedState != null) {
@@ -1682,7 +1791,18 @@ class SproutSurface internal constructor(
             return maybeAttachInitStateEffect(reused)
         }
 
-        val candidateEpoch = runtimeEpoch + 1
+        val candidateEpoch = nextRuntimeEpochOrNull()
+        if (candidateEpoch == null) {
+            markFinalInvalidReadOnly()
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "LIMIT_EXCEEDED",
+                    phase = "engine",
+                    message = "Cannot finalize sourceRevision $revision in fresh VM: runtimeEpoch $runtimeEpoch reached MAX_SAFE_INTEGER",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
         val candidateRefs = TreeRefs("$surfaceId:${catalog.catalogId}:${catalog.catalogVersion}:$profile:${engine.guestRuntimeVersion}")
         val candidateGuest = try {
             createInitializedGuestVm(candidateEpoch, currentSharedView())
@@ -2659,7 +2779,7 @@ class SproutSurface internal constructor(
     private fun promoteNextPendingIfIdle(outboundEffects: MutableList<OutboundEffect>) {
         if (activeOut == null && pendingBatches.isNotEmpty()) {
             val nextHead = pendingBatches.first()
-            val frozenSourceRev = if (nextHead.sourceRevision > 0L) nextHead.sourceRevision else sourceRevision
+            val frozenSourceRev = if (nextHead.sourceRevision >= 0L) nextHead.sourceRevision else sourceRevision
             val out = ActiveOutRequest(
                 operationId = nextHead.operationId,
                 surfaceId = surfaceId,

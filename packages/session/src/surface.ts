@@ -24,7 +24,7 @@ import { collectBindings, staleEventReason } from "./eventValidity";
 import type { LiveBindings } from "./eventValidity";
 import { FrameGate } from "./frameGate";
 import { SharedState, applyOperations, operationsOfWrite, sameJson } from "./sharedOps";
-import type { PendingOperation, SharedObject } from "./sharedOps";
+import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
   CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, InertReason, ReceiptIdentity, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
   SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
@@ -531,8 +531,16 @@ export class SurfaceImpl implements Surface {
 
   /** Send the next waiting operation, when none is out. */
   private sendNext(): void {
-    const next = this.shared.next();
-    if (next && this.cur) this.cur.effects.push({ type: "proposeState", ...this.effectBase(), operationId: next.operationId, baseRevision: next.baseRevision, operations: next.operations });
+    const next = this.shared.next(this.effectBase());
+    // Built from what was frozen, like a retry: the first send and every later one are the same effect.
+    if (next && this.cur) this.cur.effects.push(this.proposal(this.shared.out!));
+  }
+
+  /** The proposeState effect of the request that is out, exactly as it first went out:
+   *  its envelope (surface identity, the source revision of the program that wrote it),
+   *  its id, its expected revision, its body. Nothing is read from the surface's present. */
+  private proposal(out: OutRequest): Extract<Effect, { type: "proposeState" }> {
+    return { type: "proposeState", ...out.envelope, operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })) };
   }
 
   private effectBase() {
@@ -659,7 +667,21 @@ export class SurfaceImpl implements Surface {
     this.gate?.cancel();
     // Another source: the closures of the old program are not this program's. A new
     // guest instance, under a new runtime epoch.
-    if (this.guestUsed) this.resetGuest();
+    // The old program's unconfirmed writes are not the new program's. What was NOT sent
+    // is withdrawn and handed back (droppedOperations): it is never sent under the new
+    // source. The one request that IS out keeps its id, envelope and body and still has
+    // to be answered (or released by the fence); its overlay goes too, so its late
+    // receipt only reconciles the confirmed state: no old value is drawn over the new
+    // program, and nothing of the old queue comes back.
+    if (this.revision !== null && revision !== this.revision && (this.shared.pending.length > 0 || (this.shared.out && !this.shared.out.withdrawn))) {
+      const from = this.revision;
+      const sent = this.shared.out && !this.shared.out.withdrawn ? this.shared.out.operationId : null;
+      const withdrawn = this.shared.withdrawAll();
+      if (withdrawn.length) this.drop(withdrawn, "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
+    }
+    // After the withdrawal: the new instance is loaded with the confirmed state alone.
+    const hadOverlay = this.cur !== null && this.cur.dropped.length > 0;
+    if (this.guestUsed || hadOverlay) this.resetGuest();
     this.revision = revision;
     this.text = text;
     this.finished = false;
@@ -1190,7 +1212,9 @@ export class SurfaceImpl implements Surface {
       // The same request: its id, its expected revision, its body. Nothing is recomputed.
       out.uncertain = false;
       out.attempts++;
-      call.effects.push({ type: "proposeState", ...this.effectBase(), operationId: out.operationId, baseRevision: out.baseRevision, operations: out.operations.map((o) => ({ ...o })) });
+      // Also not the envelope: after a source switch the retry still says the source
+      // revision of the program that made the write.
+      call.effects.push(this.proposal(out));
     }
     return this.close(call);
   }

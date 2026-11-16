@@ -96,9 +96,20 @@ export function applyOperations(state: SharedObject, operations: readonly StateO
   return next;
 }
 
+/** A proposeState effect's envelope: everything of it but the request's id, base and body. */
+export interface RequestEnvelope {
+  surfaceId: string;
+  surfaceGeneration?: number;
+  /** The source revision of the program that made the write. */
+  sourceRevision: number;
+}
+
 /** The one request that is out with the host. */
 export interface OutRequest {
   operationId: string;
+  /** The envelope it FIRST went out with, kept as it was: a retry sends this, whatever
+   *  program the surface runs by then ("same id, same body" is the whole effect). */
+  envelope: RequestEnvelope;
   /** Its overlay was taken back (a newer snapshot came first); it still has to be answered. */
   withdrawn: boolean;
   /** The confirmed revision it was sent on: its expectedRevision. */
@@ -142,15 +153,16 @@ export class SharedState {
     return this.pending.length >= this.maxPending;
   }
 
-  /** The operation to send now, marked sent on the confirmed revision; null when one is out or none waits. */
-  next(): PendingOperation | null {
+  /** The operation to send now, marked sent on the confirmed revision; null when one is out or none waits.
+   *  `envelope`: the effect's envelope at this first send, frozen with the request. */
+  next(envelope: RequestEnvelope): PendingOperation | null {
     const head = this.pending[0];
     if (this.out || !head) return null;
     head.sent = true;
     head.baseRevision = this.revision;
     // The request as it went out: its id and canonical body are kept until it is
     // answered, also when its overlay is withdrawn (a retry sends exactly this again).
-    this.out = { operationId: head.operationId, withdrawn: false, baseRevision: head.baseRevision, operations: head.operations.map((o) => ({ ...o })), uncertain: false, attempts: 1 };
+    this.out = { operationId: head.operationId, envelope: { ...envelope }, withdrawn: false, baseRevision: head.baseRevision, operations: head.operations.map((o) => ({ ...o })), uncertain: false, attempts: 1 };
     return head;
   }
 

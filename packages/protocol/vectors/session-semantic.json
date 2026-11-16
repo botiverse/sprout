@@ -2678,6 +2678,604 @@
      }
     }
    ]
+  },
+  {
+   "name": "a retry after a source switch is the request as it first went out: the old source revision, not the new one",
+   "ruling": "5 (same id, same body: the whole envelope); architect's review of 51fd54e",
+   "description": "A write of the program of source revision 1 is out (expected state revision 2) and has no answer. The source is replaced by revision 2. The request cannot be assumed cancelled: it stays the one that is out, with the envelope it was sent with. Its overlay does not belong to the new program: it is taken back and handed to the host as a dropped draft (STATE_CONFLICT, 1 dropped), and the new program shows the confirmed value 0. retry emits the request EXACTLY as first sent: the same operation id, sourceRevision 1 (not 2), base revision 2, the same operation.",
+   "options": {
+    "initialState": {
+     "revision": 2,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "sources": {
+    "one": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Text> v {v}</Text></Stack>;\n}\n",
+    "two": "export default function B() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 10)}>t</Button><Text> two {v}</Text></Stack>;\n}\n"
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "sourceName": "one",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v v 1"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "uncertain",
+      "operationId": "$op:0"
+     },
+     "expect": {
+      "codes": [
+       "STATE_UNCERTAIN"
+      ],
+      "effects": [],
+      "uncertain": true,
+      "pending": 1
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "sourceName": "two",
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "messagesInclude": [
+       "the source changed from revision 1 to 2"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "text": "t two 0",
+      "status": "ready",
+      "uncertain": true
+     }
+    },
+    {
+     "do": "retry",
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "operationId": "$op:0",
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "uncertain": false,
+      "pending": 0,
+      "text": "t two 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [],
+      "pending": 1,
+      "text": "t two 10"
+     }
+    }
+   ]
+  },
+  {
+   "name": "after a source switch the old request's accepted receipt only moves the confirmed state forward",
+   "ruling": "5 / 6 across a source switch; architect's review of 51fd54e",
+   "description": "The write of source revision 1 is out when revision 2 replaces the source; the new program's own write (v = 10, computed on revision 2) is shown and waits behind it. The old request is then answered accepted as revision 3 with v = 1. That is confirmed state and is shown (the server did save it); it is not an overlay coming back. The new program's waiting write was computed on older data: STATE_CONFLICT, 1 dropped, not sent (ruling 6). Nothing of the old program's queue returns. The next click goes out at once on revision 3 from the new program: v = 11, sourceRevision 2.",
+   "options": {
+    "initialState": {
+     "revision": 2,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "sources": {
+    "one": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Text> v {v}</Text></Stack>;\n}\n",
+    "two": "export default function B() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 10)}>t</Button><Text> two {v}</Text></Stack>;\n}\n"
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "sourceName": "one",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v v 1"
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "sourceName": "two",
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "messagesInclude": [
+       "the source changed from revision 1 to 2"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "text": "t two 0",
+      "status": "ready"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [],
+      "pending": 1,
+      "text": "t two 10"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 3,
+      "state": {
+       "v": 1
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "uncertain": false,
+      "text": "t two 1"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "sourceRevision": 2,
+        "baseRevision": 3,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 11
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "t two 11"
+     }
+    }
+   ]
+  },
+  {
+   "name": "after a source switch the old request's conflict receipt shows the newer state and revives nothing",
+   "ruling": "5 / 6 across a source switch; architect's review of 51fd54e",
+   "description": "As before, answered conflict with revision 3, v = 40 (someone else's). The state is shown as it is; the new program's waiting write is dropped (computed on older data); the old write is not re-applied and not sent again. The next click: v = 50 on revision 3, sourceRevision 2.",
+   "options": {
+    "initialState": {
+     "revision": 2,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "sources": {
+    "one": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Text> v {v}</Text></Stack>;\n}\n",
+    "two": "export default function B() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 10)}>t</Button><Text> two {v}</Text></Stack>;\n}\n"
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "sourceName": "one",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v v 1"
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "sourceName": "two",
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "messagesInclude": [
+       "the source changed from revision 1 to 2"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "text": "t two 0",
+      "status": "ready"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [],
+      "pending": 1,
+      "text": "t two 10"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "conflict",
+      "operationId": "$op:0",
+      "revision": 3,
+      "state": {
+       "v": 40
+      }
+     },
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "text": "t two 40"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "sourceRevision": 2,
+        "baseRevision": 3,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 50
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "t two 50"
+     }
+    }
+   ]
+  },
+  {
+   "name": "after a source switch the old request's denial changes no state and lets the new program's write go out",
+   "ruling": "5 / 6 across a source switch; architect's review of 51fd54e",
+   "description": "As before, answered denied. No state came with it: nothing moves, nothing is rolled back, no diagnostic (the old write was already handed back at the switch). The queue is free: the new program's waiting write goes out now, as its own request: a new id, sourceRevision 2, base revision 2, v = 10.",
+   "options": {
+    "initialState": {
+     "revision": 2,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "sources": {
+    "one": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Text> v {v}</Text></Stack>;\n}\n",
+    "two": "export default function B() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 10)}>t</Button><Text> two {v}</Text></Stack>;\n}\n"
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "sourceName": "one",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v v 1"
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "sourceName": "two",
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "messagesInclude": [
+       "the source changed from revision 1 to 2"
+      ],
+      "effects": [],
+      "droppedCount": 1,
+      "pending": 0,
+      "text": "t two 0",
+      "status": "ready"
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [],
+      "pending": 1,
+      "text": "t two 10"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "denied",
+      "operationId": "$op:0",
+      "code": "FORBIDDEN"
+     },
+     "expect": {
+      "codes": [],
+      "effects": [
+       {
+        "type": "proposeState",
+        "sourceRevision": 2,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 10
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "t two 10",
+      "allIdsDistinct": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "writes of the old program that were not sent are withdrawn at a source switch and never sent",
+   "ruling": "5 / 6 across a source switch; architect's review of 51fd54e",
+   "description": "Two clicks under source revision 1: the first write is out, the second (v = 2) waits. Revision 2 replaces the source: both overlays go and are handed back (STATE_CONFLICT, 2 dropped); the waiting one will never be sent. The first is then accepted as revision 3 with v = 1: the state moves forward and NOTHING goes out (before the fix the waiting write of the old program was sent now, under sourceRevision 2).",
+   "options": {
+    "initialState": {
+     "revision": 2,
+     "state": {
+      "v": 0
+     }
+    }
+   },
+   "sources": {
+    "one": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>v</Button><Text> v {v}</Text></Stack>;\n}\n",
+    "two": "export default function B() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 10)}>t</Button><Text> two {v}</Text></Stack>;\n}\n"
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "sourceName": "one",
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "text": "v v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "surfaceId": "s1",
+        "sourceRevision": 1,
+        "baseRevision": 2,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "v v 1"
+     }
+    },
+    {
+     "do": "click",
+     "label": "v",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "v v 2"
+     }
+    },
+    {
+     "do": "setSource",
+     "revision": 2,
+     "finished": true,
+     "sourceName": "two",
+     "expect": {
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "messagesInclude": [
+       "the source changed from revision 1 to 2"
+      ],
+      "effects": [],
+      "droppedCount": 2,
+      "pending": 0,
+      "text": "t two 0",
+      "status": "ready"
+     }
+    },
+    {
+     "do": "state",
+     "receipt": {
+      "type": "accepted",
+      "operationId": "$op:0",
+      "revision": 3,
+      "state": {
+       "v": 1
+      }
+     },
+     "expect": {
+      "codes": [],
+      "effects": [],
+      "pending": 0,
+      "text": "t two 1",
+      "allIdsDistinct": 1
+     }
+    },
+    {
+     "do": "click",
+     "label": "t",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "sourceRevision": 2,
+        "baseRevision": 3,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 11
+         }
+        ]
+       }
+      ],
+      "pending": 1
+     }
+    }
+   ]
   }
  ],
  "eventArguments": {

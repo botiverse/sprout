@@ -392,6 +392,11 @@ export interface Surface {
    * operationId, the same baseRevision, the same operations (a proposeState effect in
    * the result). Never a new id, never a recomputed body. The host's store answers a
    * repeated id from its record. Nothing happens when no request is uncertain.
+   * The whole effect is the one of the first send, also its envelope: after a source
+   * switch the retry still carries the sourceRevision of the program that wrote it.
+   * (At a source switch the old program's unconfirmed writes lose their overlay and are
+   * handed back as droppedOperations with STATE_CONFLICT; what was not sent is never
+   * sent; the one request that is out is still waited for and only reconciled.)
    */
   retryState(): FrameResult;
   /** QuickJS's account of the surface's runtime: bytes in use, and its limit. */

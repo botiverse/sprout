@@ -7,9 +7,11 @@ import {
   sanitizeAndCanonicalizeJson,
   sha256HexSync,
   SnapshotValidationError,
+  type AuthoritativeEngineOptions,
   type CoordinatorChange,
   type HostAuthorizer,
   type ProposeStateInput,
+  type SourceAuthority,
   type SurfaceIdentity,
   type SurfaceStateChangeEvent,
 } from "../src/index";
@@ -21,6 +23,28 @@ const IDENTITY: SurfaceIdentity = {
   stateSchemaVersion: 1,
 };
 
+const SOURCE_V1: SourceAuthority = {
+  current: () => 1,
+};
+
+function makeEngine(authorizer: HostAuthorizer, options?: AuthoritativeEngineOptions): AuthoritativeStateEngine {
+  return new AuthoritativeStateEngine(authorizer, {
+    sourceAuthority: SOURCE_V1,
+    ...options,
+  });
+}
+
+function restoreEngine(
+  authorizer: HostAuthorizer,
+  snapshotJson: string,
+  options?: AuthoritativeEngineOptions,
+): AuthoritativeStateEngine {
+  return AuthoritativeStateEngine.fromSnapshot(authorizer, snapshotJson, {
+    sourceAuthority: SOURCE_V1,
+    ...options,
+  });
+}
+
 function makeOpenAuthorizer(revokedActors = new Set<string>()): HostAuthorizer {
   return {
     canRead: (actor) => !revokedActors.has(actor),
@@ -31,7 +55,7 @@ function makeOpenAuthorizer(revokedActors = new Set<string>()): HostAuthorizer {
 
 describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   it("blocks external state writes and actions during streaming preview, and enables create-if-absent after finishSource", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const alice = new ClientStateSession({ identity: IDENTITY });
     const bob = new ClientStateSession({ identity: IDENTITY });
 
@@ -69,7 +93,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("pipelines rapid optimistic edits without flicker and revokes dependent pending edits on server conflict", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const alice = new ClientStateSession({ identity: IDENTITY });
     const bob = new ClientStateSession({ identity: IDENTITY });
     alice.markSourceFinished(1);
@@ -104,7 +128,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("distinguishes page reload (runtimeEpoch) from explicit surface deletion/reuse (surfaceGeneration)", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const tab1 = new ClientStateSession({ identity: IDENTITY });
     tab1.markSourceFinished(1);
     tab1.advanceFrame({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 });
@@ -134,7 +158,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
 
   it("gates actions on authentic host user gesture, commits atomic save-and-submit, deduplicates requestId, and supports agent read/patch", () => {
     const revoked = new Set<string>();
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer(revoked));
+    const engine = makeEngine(makeOpenAuthorizer(revoked));
     const session = new ClientStateSession({ identity: IDENTITY });
     session.markSourceFinished(1);
     session.advanceFrame({ sourceRevision: 1, runtimeEpoch: 3, frameRevision: 7 });
@@ -205,7 +229,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("enforces v5 §14 boundaries: rejects reserved prototype keys, non-safe integers, UTF-8 byte overflows, and stamps state/action phases", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer(), { maxStateBytes: 64 });
+    const engine = makeEngine(makeOpenAuthorizer(), { maxStateBytes: 64 });
     const session = new ClientStateSession({ identity: IDENTITY, maxStateBytes: 64 });
     session.markSourceFinished(1);
 
@@ -249,7 +273,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("enforces v6 §15 Item 5: non-colliding IDs across remounts and REQUEST_ID_CONFLICT when retrying with different payload", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const mount1 = new ClientStateSession({ identity: IDENTITY });
     const mount2 = new ClientStateSession({ identity: IDENTITY });
     mount1.markSourceFinished(1);
@@ -299,7 +323,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("enforces v6 §15 Item 6: single outbound write, same-chain continuation, no stale overlay re-application on concurrent snapshot, and safe late receipt convergence", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const alice = new ClientStateSession({ identity: IDENTITY });
     alice.markSourceFinished(1);
 
@@ -350,7 +374,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes all 3 Cody (0bfc12c0) adversarial counterexamples: delimiter key collision, stale/unmatched accepted receipt regression, and older-frame / cross-identity / replay gesture tokens", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
 
     // 1. Delimiter collision: ("org::a", "card") vs ("org", "a::card") MUST remain isolated!
     const idA: SurfaceIdentity = { scopeId: "org::a", surfaceId: "card", surfaceGeneration: 1, stateSchemaVersion: 1 };
@@ -466,7 +490,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("enforces v7 §16 R3 & R7: actor-scoped idempotency, distinct save-and-submit IDs, schema mismatch on pure action, payload/op quotas, init-at-0 only, unknown op rejection, deep/cyclic guard, and snapshot restart recovery", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer(), {
+    const engine = makeEngine(makeOpenAuthorizer(), {
       maxActionPayloadBytes: 128,
       maxOperationsPerCall: 4,
     });
@@ -603,7 +627,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
 
     // R7: Snapshot persistence across host restart preserves idempotency and prevents duplicate outbox delivery!
     const snapshotJson = engine.exportSnapshot();
-    const restarted = AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), snapshotJson);
+    const restarted = restoreEngine(makeOpenAuthorizer(), snapshotJson);
     const retryAfterRestart = restarted.emitAction("user:alice", actPrep.request);
     expect(retryAfterRestart.kind).toBe("receipt");
     if (retryAfterRestart.kind === "receipt") expect(retryAfterRestart.status).toBe("duplicate");
@@ -613,7 +637,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Cody (9189fc1f) & Spec v8 §17 Item 5 counterexamples: rev=0 push keeps expectedRevision=0 inFlight, with/without monotonicCasGuaranteed fence, and prepareAction never sends parallel write alongside inFlight", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const alice = new ClientStateSession({ identity: IDENTITY });
     alice.markSourceFinished(1);
     alice.advanceFrame({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 });
@@ -679,7 +703,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v9 §18 B1: both orderings of rev=0 snapshot vs create-if-absent init, plus out-of-order subscribe vs init receipt", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
 
     // Ordering A: Authoritative snapshot (0, {}) arrives BEFORE buildCreateIfAbsentProposal -> MUST still allow one expectedRevision=0 init!
     const tabA = new ClientStateSession({ identity: IDENTITY });
@@ -726,7 +750,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v9 §18 B2: queued proposeSet exposes no sendable proposal, and submit waits for ordinary in-flight set before emitting action on confirmed revision", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const client = new ClientStateSession({ identity: IDENTITY });
     client.markSourceFinished(1);
     client.advanceFrame({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 });
@@ -793,7 +817,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v9 §18 B3: freezes outbound envelope across sourceRevision switch for safe idempotent retry and withdraws unsent queued drafts without restarting them", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const client = new ClientStateSession({ identity: IDENTITY });
     client.markSourceFinished(1);
 
@@ -833,7 +857,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v9 §18 B4 & R3: guards cycles/deep trees BEFORE fingerprinting, canonicalizes key order, and fails closed without CSPRNG", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
 
     // 1. B4: Cyclic objects & 500-deep nesting in proposeState.operations, emitAction.payload, and emitAction.saveOperations
     //    NEVER throw uncaught TypeError/RangeError during fingerprinting — all return structured `denied: INVALID_JSON_VALUE`!
@@ -928,7 +952,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v10 §19 A & B (K5 & K2): atomic batch proposeOperations, queue byte cap, and provenance-verified self-write echoes in both orders", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const events: SurfaceStateChangeEvent[] = [];
     engine.subscribe((e) => events.push(e));
 
@@ -1026,7 +1050,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v10 §19 C (K3): enqueueActionWithGesture waits on in-flight write with single gesture consumption, cancels on write conflict, and separates outbox queued from ActionExecutionResult", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const client = new ClientStateSession({ identity: IDENTITY, actorId: "user:alice" });
     client.markSourceFinished(1);
     client.advanceFrame({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1 });
@@ -1135,7 +1159,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
     expect(sanitizeAndCanonicalizeJson([1, undefined]).ok).toBe(false);
 
     const revoked = new Set<string>();
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer(revoked), {
+    const engine = makeEngine(makeOpenAuthorizer(revoked), {
       maxIdempotencyRecordsPerSurface: 25,
       maxOutboxEntries: 2,
     });
@@ -1301,10 +1325,10 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
 
     // K7: `fromSnapshot` rejects truncated JSON, missing `snapshotFormat`, and orphaned outbox entries with `SnapshotValidationError`
     const validSnap = engine.exportSnapshot();
-    expect(() => AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), validSnap.slice(0, 50))).toThrow(
+    expect(() => restoreEngine(makeOpenAuthorizer(), validSnap.slice(0, 50))).toThrow(
       SnapshotValidationError,
     );
-    expect(() => AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), '{"foo":"bar"}')).toThrow(
+    expect(() => restoreEngine(makeOpenAuthorizer(), '{"foo":"bar"}')).toThrow(
       SnapshotValidationError,
     );
     const parsedSnap = JSON.parse(validSnap) as Record<string, unknown>;
@@ -1321,7 +1345,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
         stateSnapshot: {},
       },
     ];
-    expect(() => AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), JSON.stringify(parsedSnap))).toThrow(
+    expect(() => restoreEngine(makeOpenAuthorizer(), JSON.stringify(parsedSnap))).toThrow(
       SnapshotValidationError,
     );
   });
@@ -1411,7 +1435,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v12 §20 C2: save-and-submit notifies subscribers ONLY after outbox+receipt commit, isolates throwing listeners, and supports deferChangeNotifications", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     let snapshotInsideListener = "";
     let secondListenerCalled = false;
 
@@ -1440,7 +1464,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
     expect(engine.getOutbox()).toHaveLength(1);
 
     // Snapshot captured synchronously inside the first listener MUST already contain save + opReceipt + actionReceipt + outbox (restores cleanly!)
-    const restoredFromListener = AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), snapshotInsideListener);
+    const restoredFromListener = restoreEngine(makeOpenAuthorizer(), snapshotInsideListener);
     expect(restoredFromListener.getOutbox()).toHaveLength(1);
     expect(restoredFromListener.getOutbox()[0]?.requestId).toBe("req-atomic-1");
     expect(restoredFromListener.readSnapshot("user:alice", IDENTITY)).toMatchObject({
@@ -1449,7 +1473,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
     });
 
     // Durable host mode (`deferChangeNotifications: true`): events are held until `publishChangeEvents()` after fsync!
-    const durableEngine = new AuthoritativeStateEngine(makeOpenAuthorizer(), { deferChangeNotifications: true });
+    const durableEngine = makeEngine(makeOpenAuthorizer(), { deferChangeNotifications: true });
     const publishedRevisions: number[] = [];
     durableEngine.subscribe((ev) => publishedRevisions.push(ev.revision));
     durableEngine.proposeState("user:alice", {
@@ -1465,7 +1489,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v12 §20 C3: action -> retireSurface -> exportSnapshot -> fromSnapshot restores cleanly without resurrecting retired action or bypassing idempotency quota", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer(), {
+    const engine = makeEngine(makeOpenAuthorizer(), {
       maxIdempotencyRecordsPerSurface: 2,
     });
 
@@ -1490,7 +1514,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
 
     // Snapshot exported after `retireSurface` MUST restore cleanly via `fromSnapshot`!
     const snap = engine.exportSnapshot();
-    const restored = AuthoritativeStateEngine.fromSnapshot(makeOpenAuthorizer(), snap, {
+    const restored = restoreEngine(makeOpenAuthorizer(), snap, {
       maxIdempotencyRecordsPerSurface: 2,
     });
     expect(restored.getOutbox()).toEqual([]);
@@ -1532,7 +1556,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("closes Spec v12 §20 C4: deferOutbound batch A followed by immediate batch B preserves strict FIFO order A -> B and converges to x=2", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const client = new ClientStateSession({
       identity: IDENTITY,
       actorId: "user:alice",
@@ -1632,7 +1656,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("implements @genui/session StateCoordinator delegation contract: sent | queued | refused, view(), ordered subscribe with dropped bodies, frozen retry across source switch, own-echo, and revisionFence off by default", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const sent: ProposeStateInput[] = [];
     const changes: CoordinatorChange[] = [];
 
@@ -1769,7 +1793,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
   });
 
   it("delivers send(A) once when adapter.proposeOperations(B) promotes an earlier deferOutbound request A, preserves session.revisionFence on asStateCoordinator(), and prevents terminal executionStatus regression (Cody 9289786c & ff40f69d)", () => {
-    const engine = new AuthoritativeStateEngine(makeOpenAuthorizer());
+    const engine = makeEngine(makeOpenAuthorizer());
     const sent: ProposeStateInput[] = [];
     const defaultFenceSession = new ClientStateSession({
       identity: IDENTITY,

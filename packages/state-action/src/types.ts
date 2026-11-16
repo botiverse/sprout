@@ -53,20 +53,29 @@ export interface ProposeStateInput {
   readonly clientSessionId?: string;
 }
 
-export type StateDenialCode =
-  | "FORBIDDEN"
-  | "SURFACE_NOT_FOUND"
-  | "GENERATION_MISMATCH"
-  | "SCHEMA_MISMATCH"
-  | "MISSING_SURFACE_ID"
-  | "DUPLICATE_SURFACE_ID"
-  | "PREVIEW_NOT_FINISHED"
-  | "PAYLOAD_TOO_LARGE"
-  | "LIMIT_EXCEEDED"
-  | "PENDING_QUEUE_FULL"
-  | "INVALID_JSON_VALUE"
-  | "REQUEST_ID_CONFLICT"
-  | "MISSING_ID_GENERATOR";
+export const STATE_DENIAL_CODES = [
+  "FORBIDDEN",
+  "SURFACE_NOT_FOUND",
+  "GENERATION_MISMATCH",
+  "SCHEMA_MISMATCH",
+  "MISSING_SURFACE_ID",
+  "DUPLICATE_SURFACE_ID",
+  "PREVIEW_NOT_FINISHED",
+  "PAYLOAD_TOO_LARGE",
+  "LIMIT_EXCEEDED",
+  "PENDING_QUEUE_FULL",
+  "INVALID_JSON_VALUE",
+  "REQUEST_ID_CONFLICT",
+  "MISSING_ID_GENERATOR",
+  "STALE_EVENT",
+  "UNSUPPORTED_CAPABILITY",
+] as const;
+
+export type StateDenialCode = (typeof STATE_DENIAL_CODES)[number];
+
+export function isStateDenialCode(value: unknown): value is StateDenialCode {
+  return typeof value === "string" && (STATE_DENIAL_CODES as readonly string[]).includes(value);
+}
 
 export type ProposeStateOutcome =
   | {
@@ -112,13 +121,20 @@ export interface EmitActionInput {
   };
 }
 
-export type ActionDenialCode =
-  | StateDenialCode
-  | "USER_ACTIVATION_REQUIRED"
-  | "STALE_ACTIVATION_TOKEN"
-  | "HOST_CONFIRMATION_DECLINED"
-  | "IN_FLIGHT_WRITE_PENDING"
-  | "UNKNOWN_ACTION";
+export const ACTION_DENIAL_CODES = [
+  ...STATE_DENIAL_CODES,
+  "USER_ACTIVATION_REQUIRED",
+  "STALE_ACTIVATION_TOKEN",
+  "HOST_CONFIRMATION_DECLINED",
+  "IN_FLIGHT_WRITE_PENDING",
+  "UNKNOWN_ACTION",
+] as const;
+
+export type ActionDenialCode = (typeof ACTION_DENIAL_CODES)[number];
+
+export function isActionDenialCode(value: unknown): value is ActionDenialCode {
+  return typeof value === "string" && (ACTION_DENIAL_CODES as readonly string[]).includes(value);
+}
 
 export type EmitActionOutcome =
   | {
@@ -207,6 +223,7 @@ export interface ActionExecutionResult {
   readonly resultRevision: number;
   readonly status: "running" | "succeeded" | "failed";
   readonly result?: JsonValue;
+  readonly code?: string;
   readonly error?: string;
 }
 
@@ -215,6 +232,7 @@ export type ClientActionLifecycleStatus =
   | "ready"
   | "not_sent"
   | "submitting"
+  | "uncertain"
   | "queued"
   | "running"
   | "succeeded"
@@ -227,6 +245,7 @@ export type ClientActionSubmissionStatus =
   | "ready"
   | "not_sent"
   | "submitting"
+  | "uncertain"
   | "queued"
   | "conflict"
   | "denied";
@@ -241,7 +260,9 @@ export interface ClientActionStatusRecord {
   readonly executionStatus?: "running" | "succeeded" | "failed";
   readonly committedStateRevision?: number;
   readonly resultRevision?: number;
+  readonly attempts?: number;
   readonly result?: JsonValue;
+  readonly code?: string;
   readonly error?: string;
 }
 
@@ -253,6 +274,9 @@ export interface SurfaceDiagnostic {
     | ActionDenialCode
     | "STATE_CONFLICT"
     | "WRITE_UNCERTAIN"
+    | "STATE_UNCERTAIN"
+    | "RESULT_UNCONFIRMED"
+    | "SOURCE_UNBOUND"
     | "STALE_EVENT"
     | "STALE_RECEIPT"
     | "EFFECT_SUPPRESSED"
@@ -267,6 +291,7 @@ export interface SurfaceDiagnostic {
   readonly origin: "host";
   readonly message: string;
   readonly surfaceId: string;
+  readonly withdrawnOperationIds?: readonly string[];
 }
 
 /** Server-verified commit provenance attached to authoritative state pushes & commits (v10 §19 B / K2). */
@@ -369,6 +394,18 @@ export interface HostAuthorizer {
   canRead(actorId: string, identity: SurfaceIdentity): boolean;
   canWrite(actorId: string, identity: SurfaceIdentity): boolean;
   canEmitAction(actorId: string, identity: SurfaceIdentity, action: string): boolean;
+}
+
+/**
+ * Synchronous host-provided authority for the active `sourceRevision` of a persistent surface (`v27 §35`):
+ * - Returns an exact safe non-negative integer (`0..Number.MAX_SAFE_INTEGER`) when the surface has a
+ *   trusted, active source revision in the current transaction/log.
+ * - Returns `null` or `undefined` when no active source revision is registered or recoverable for
+ *   `identity` (new writes and actions are then denied with `UNSUPPORTED_CAPABILITY`, while ordinary
+ *   reads and idempotent replays of already-accepted requests remain available).
+ */
+export interface SourceAuthority {
+  current(identity: SurfaceIdentity): number | null | undefined;
 }
 
 export interface OutboxActionRecord {

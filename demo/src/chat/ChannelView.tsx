@@ -208,6 +208,12 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
   // The log's rows and what is left of the local echoes, under keys that do not change
   // when the server's message takes an echo's place (chatStore, timeline).
   const hold = holding.hold;
+  // The server does not accept this page's access token (said by its answers: ServerConnection.accessRefused).
+  const [accessRefused, setAccessRefused] = useState(connection.accessRefused);
+  useEffect(() => {
+    setAccessRefused(connection.accessRefused);
+    return connection.onAccess(setAccessRefused);
+  }, [connection]);
   // The sends that went unconfirmed: unconfirmed until a server is confirmed ready, then what the re-read log says.
   const sends = useMemo(() => sendStates(chat.messages, pending, holding.readyCount, hold !== null), [chat.messages, pending, holding.readyCount, hold]);
   const notKept = useMemo(() => new Set([...sends.states].filter(([, state]) => state === "not-kept").map(([id]) => id)), [sends]);
@@ -304,10 +310,10 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
 
   // ---- sending ----------------------------------------------------------------------------
   const activity = agentActivity(chat);
-  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft, hold: hold ? holdWords(hold).composer : null });
+  const status = composerStatus({ hasToken: connection.token !== null, link: link.status, agentBusy: activity.busy || echoing, sending: sending && !echoing, text: draft, hold: hold ? holdWords(hold).composer : null, accessRefused });
   const target = useMemo(() => resolveChoice(chat, choice), [chat, choice]);
   /** A message the server came back without can be sent again when a message could be sent at all. */
-  const canResend = !hold && link.status === "live" && !activity.busy && !echoing && !sending;
+  const canResend = !hold && !accessRefused && link.status === "live" && !activity.busy && !echoing && !sending;
   const onChange = useCallback((messageId: string) => {
     // A choice of the log as it is now.
     setChoice({ messageId, epoch: chatRef.current.epoch });
@@ -445,12 +451,13 @@ export function ChannelView({ role, engine, split, streaming, onStreaming, onSer
         <BannerDescription>You can look around, but nothing can be sent or saved. Open the address the server printed when it started (it ends in <code>#token=…</code>).</BannerDescription>
       </Banner>
     );
-  } else if (link.status === "unreachable") {
-    const auth = /token/i.test(link.detail ?? "");
+  } else if (accessRefused || link.status === "unreachable") {
+    // By the server's answer (a 401 or 403), not by the words of its message.
+    const auth = accessRefused;
     banner = (
-      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable">
+      <Banner status="warning" size="sm" className="chat-banner" data-testid="banner-unreachable" data-access={auth ? "refused" : undefined}>
         <BannerTitle>{auth ? "This link's access token was not accepted" : "Can't reach the demo server"}</BannerTitle>
-        <BannerDescription>{auth ? "The server may have been restarted with a new token. Open the page again with the address it printed." : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
+        <BannerDescription>{auth ? "The server may have been restarted with a new token. Open the page again with the address it printed. Nothing is sent from this page until then; what you did before is not refused by this." : "Trying again by itself. What you see is the last known state; nothing new is saved until it is back."}</BannerDescription>
       </Banner>
     );
   } else if (notice) {

@@ -243,6 +243,49 @@ export class ServerConnection {
     return { "content-type": "application/json", "x-sprout-token": this.token ?? "" };
   }
 
+  // ---- access ---------------------------------------------------------------------------------
+  private refused = false;
+  private readonly accessListeners = new Set<(refused: boolean) => void>();
+  /** The event loops of `connect` that stopped because access was refused: how to start each again. */
+  private readonly stalled = new Set<() => void>();
+  /**
+   * The server refuses this page's access token (a 401 or 403 on a request, on the event
+   * stream or on the socket's first frame): for example a server started again with
+   * another token. That is a fact about THIS PAGE'S ACCESS, not about any request made
+   * before: what was sent earlier and not answered is not thereby refused, failed or lost.
+   * It ends only by the server's own word: an answer to a request of this page that is not
+   * an error (`probeAccess`, or any request), or its greeting on the event stream. The
+   * event loop, which stops when access is refused, is then started again.
+   */
+  get accessRefused(): boolean {
+    return this.refused;
+  }
+  onAccess(listener: (refused: boolean) => void): () => void {
+    this.accessListeners.add(listener);
+    return () => void this.accessListeners.delete(listener);
+  }
+  private setAccess(refused: boolean): void {
+    if (this.refused === refused) return;
+    this.refused = refused;
+    for (const listener of [...this.accessListeners]) listener(refused);
+    if (refused) return;
+    const again = [...this.stalled];
+    this.stalled.clear();
+    for (const start of again) start();
+  }
+  /** Asks the server whether it accepts this page (GET /api/health). true: it answered, and not with a refusal of access. */
+  async probeAccess(): Promise<boolean> {
+    try {
+      // 503 with `notReady` is this server's own answer too (it accepts the page and takes no changes).
+      const answer = await this.request<{ ok?: boolean; notReady?: unknown }>("GET", "/api/health", undefined, [200, 503]);
+      if (answer?.ok !== true && !answer?.notReady) return false;
+      this.setAccess(false);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async fail(response: Response): Promise<never> {
     const body = (await response.json().catch(() => null)) as ErrorBody | null;
     throw new ServerError(response.status, body?.error?.code ?? "HTTP", body?.error?.message ?? `the server answered ${response.status}`);
@@ -264,6 +307,9 @@ export class ServerConnection {
       throw new ServerError(0, "UNREACHABLE", "the demo server could not be reached");
     }
     current();
+    // Whether the server accepts this page at all (see accessRefused): said by every answer.
+    if (response.status === 401 || response.status === 403) this.setAccess(true);
+    else if (response.status < 500 && okStatuses.includes(response.status)) this.setAccess(false);
     if (!okStatuses.includes(response.status)) {
       try {
         return await this.fail(response);
@@ -501,6 +547,7 @@ export class ServerConnection {
       // Before anything else of this event: what was held of another log goes (logEpoch).
       if ((event.type === "hello" || event.type === "messages") && event.logId !== undefined) this.sawLog(event.logId);
       if (event.type === "hello") {
+        this.setAccess(false);
         pause = 500;
         status("live");
       } else if (event.type === "snapshot") {
@@ -516,6 +563,7 @@ export class ServerConnection {
     const refused = async (response: Response): Promise<boolean> => {
       const body = (await response.json().catch(() => null)) as ErrorBody | null;
       status("unreachable", body?.error?.message ?? `the server answered ${response.status}`);
+      if (response.status === 401 || response.status === 403) this.setAccess(true);
       return response.status !== 401 && response.status !== 403;
     };
 
@@ -587,6 +635,7 @@ export class ServerConnection {
           } else if (frame.type === "beat") say({ type: "pong" });
           else if (frame.type === "generate" || frame.type === "generate-resync" || frame.type === "generate-error") this.wsStreams.get(frame.id)?.(frame);
           else if (frame.type === "error" && frame.code === "UNAUTHORIZED") {
+            this.setAccess(true);
             status("unreachable", frame.message);
             finish("stop");
           }
@@ -659,12 +708,17 @@ export class ServerConnection {
       }
     };
 
+    const start = () => void run();
     const run = async () => {
       while (!controller.signal.aborted) {
         // Said once: a page that lost its server stays "unreachable" until it is live again.
         if (last === null) status("connecting");
         const result = this.mode === "ws" ? await wsOnce() : this.mode === "stream" ? await streamOnce() : await pollOn();
-        if (result === "stop") return;
+        if (result === "stop") {
+          // Stopped for want of access (not by the caller): started again when access is back (setAccess).
+          if (!controller.signal.aborted && this.refused) this.stalled.add(start);
+          return;
+        }
         const next = this.chooser.failed(result === "again" ? "lost" : "no-hello");
         this.use(this.chooser.current);
         if (!next.pause) continue;
@@ -676,6 +730,7 @@ export class ServerConnection {
     void run();
     return () => {
       this.connecting = false;
+      this.stalled.delete(start);
       controller.abort();
     };
   }

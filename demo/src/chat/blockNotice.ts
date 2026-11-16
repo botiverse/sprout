@@ -300,31 +300,75 @@ export function outcomeOfEvent(event: BridgeOutcomeEvent, book: GestureBook): Ou
   return null;
 }
 
+// ---- "Check again" ---------------------------------------------------------------------------
+
+/**
+ * What came of asking again for a request that has no answer (the same request, under its
+ * id; nothing else is ever sent for it):
+ *   - "checking": it is being asked;
+ *   - "still": it was asked and there is still no answer;
+ *   - "no-access": it could not be asked, because the server does not accept this page now;
+ *   - "cannot": this page may not ask for it any more (the bridge declined: its bounds for
+ *     asking again are used up, or it no longer holds the request as open).
+ * In none of them is the request refused, failed or lost: it is still not known.
+ */
+export type CheckResult = "checking" | "still" | "no-access" | "cannot";
+export const CHECKING = "Checking with the server…";
+export const CHECK_STILL = "Checked again: still unconfirmed. The server gave no answer for it.";
+export const CHECK_NO_ACCESS = "Still unconfirmed. It cannot be checked right now: the server does not accept this page's access token. Nothing was sent again.";
+export const CHECK_CANNOT_WRITE = "Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept.";
+export const CHECK_CANNOT_ACTION = `${CHECK_CANNOT_WRITE} If the agent received your request, its reply appears in the conversation.`;
+export function checkWords(kind: "write" | "action", result: CheckResult): string {
+  if (result === "checking") return CHECKING;
+  if (result === "still") return CHECK_STILL;
+  if (result === "no-access") return CHECK_NO_ACCESS;
+  return kind === "write" ? CHECK_CANNOT_WRITE : CHECK_CANNOT_ACTION;
+}
+/** The line under an interface while the server does not accept this page's access token. */
+export const BLOCK_NO_ACCESS = "Paused: the server does not accept this page's access token, so nothing you do here is sent or saved for now. What you did before is not refused by that.";
+
 type Tracked = Pick<SproutHostAdapters, "proposeState" | "emitAction">;
+export interface Waiting {
+  started(request: string): void;
+  answered(request: string): void;
+  /**
+   * A request is (still) without an answer. `atOnce`: the bridge said so inside the call
+   * that handed it the request. For a request that was already open (the surface's retry)
+   * that means the bridge did not ask the server again: asking takes a round trip, which
+   * never ends inside the call. The receipt has no code for it, and no text is read.
+   */
+  unsure?(request: string, atOnce: boolean): void;
+}
 /**
  * The same adapters, with a note of which requests of the person are unanswered: from the
  * call until a receipt that ends the request ("uncertain" does not: it is still open). The
  * create-if-absent initialisation is not something the person did and is passed through.
  */
-export function trackAdapters<T extends Tracked>(adapters: T, waiting: { started(request: string): void; answered(request: string): void }): T {
+export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting): T {
   const out: T = { ...adapters };
   const propose = adapters.proposeState;
   if (propose) {
     out.proposeState = (effect, reply) => {
       if (effect.type !== "proposeState") return propose(effect, reply);
-      waiting.started(`w:${effect.operationId}`);
+      const request = `w:${effect.operationId}`;
+      waiting.started(request);
+      let inside = true;
       propose(effect, (receipt) => {
-        if (receipt.type === "accepted" || receipt.type === "conflict" || receipt.type === "denied") waiting.answered(`w:${effect.operationId}`);
+        if (receipt.type === "accepted" || receipt.type === "conflict" || receipt.type === "denied") waiting.answered(request);
+        else if (receipt.type === "uncertain") waiting.unsure?.(request, inside);
         reply(receipt);
       });
+      inside = false;
     };
   }
   const emit = adapters.emitAction;
   if (emit) {
     out.emitAction = (effect, reply) => {
-      waiting.started(`a:${effect.requestId}`);
+      const request = `a:${effect.requestId}`;
+      waiting.started(request);
       emit(effect, (receipt) => {
-        if ((receipt as { uncertain?: boolean }).uncertain !== true) waiting.answered(`a:${effect.requestId}`);
+        if ((receipt as { uncertain?: boolean }).uncertain !== true) waiting.answered(request);
+        else waiting.unsure?.(request, false);
         reply(receipt);
       });
     };

@@ -18,12 +18,20 @@
  *     `input.saveOperations` when the bridge merged a dispatch's writes into it: the server
  *     commits both or neither);
  *   - `subscribeStatePush`: the connection's snapshots of this surface;
- *   - the rules of THIS page's transport: a 4xx is the server's answer to that body (a
- *     denial); anything else that is not an outcome (no answer, 5xx: also 503
- *     RESULT_UNCONFIRMED and NOT_READY of a halted server) is "not known" and is thrown,
- *     which the bridge turns into an uncertain request; a pane belongs to the server log it
- *     was made under (ServerConnection.logEpoch) and, once that log was replaced, neither
- *     sends nor hands on an answer or a snapshot, and is disposed;
+ *   - the rules of THIS page's transport. An ANSWER TO A REQUEST is only: the engine's
+ *     outcome that names that request's id, or the server's refusal of that request's body
+ *     (`refusesBody` below). Everything else says nothing about the request and is thrown,
+ *     which the bridge turns into an uncertain request that keeps its id: no answer, a 5xx
+ *     (also 503 RESULT_UNCONFIRMED and NOT_READY of a halted server), a 401/403 (the server
+ *     does not accept THIS PAGE now: the request may well have been committed before, its
+ *     answer lost), a 404/409/429 without an outcome, an error that is not this server's
+ *     JSON, an outcome of another id. While the server refuses the page's access
+ *     (ServerConnection.accessRefused) nothing is sent from the pane: an attempt first asks
+ *     the server whether it accepts the page again, and sends only if it does;
+ *   - a pane belongs to the server log it was made under (ServerConnection.logEpoch) and,
+ *     once that log was replaced, neither sends nor hands on an answer or a snapshot, and
+ *     is disposed;
+ *   - how often an unanswered request may be asked again (`PAGE_RETRY_BUDGET`);
  *   - the simulated latency (tests, the old page): a wait INSIDE the transport, before the
  *     request. For the bridge the write is out from the moment it calls the transport.
  */
@@ -69,6 +77,43 @@ export interface PaneHostOptions {
   onOutcome?(event: BridgeInteractionOutcomeEvent): void;
   /** A request with no answer after this long is "uncertain". Default 10 s. */
   uncertainAfterMs?: number;
+  /** How often and for how long an unanswered request may be asked again. Default: PAGE_RETRY_BUDGET. */
+  retryBudget?: { maxAttempts?: number; maxElapsedMs?: number };
+}
+
+/**
+ * The library's default is 5 attempts within 30 s of the first "no answer"
+ * (@sprout-ui/state-action coordinator.ts, DEFAULT_RETRY_MAX_ATTEMPTS / _MAX_ELAPSED_MS):
+ * the bounds of an AUTOMATIC retry loop. This page has none. An unanswered request is asked
+ * again only when the person presses "Check again", or once when a server that had stopped
+ * is confirmed ready again, and always as the same envelope under the same id, which the
+ * server answers from its record of that id (demo-server keeps every such record for the
+ * life of its log, app.ts "NOTHING IS EVICTED"; a replaced log ends the pane). A server may
+ * be down for longer than 30 s, and a person may check more than five times: neither makes
+ * asking again unsafe, so this host sets no bound of its own. (The library measures the
+ * window from the first "no answer", not per attempt, and has no way to open it again:
+ * a bounded host must tell the person so. ChatBlock does, for any budget.)
+ */
+export const PAGE_RETRY_BUDGET = { maxAttempts: Number.MAX_SAFE_INTEGER, maxElapsedMs: Number.MAX_SAFE_INTEGER } as const;
+
+/**
+ * The server's refusal of THIS request's body. demo-server answers so only after it has
+ * accepted the page's token (server.ts: the token is checked before any /api route), only
+ * in its own JSON error body, and on these two routes only from reading and validating the
+ * body of the request it is answering (readJson, parsePropose / parseAction / parseGesture
+ * / parseViewer in validate.ts): the engine was never asked. The same body is refused the
+ * same way every time. A 400 or 413 without that code (a proxy's, not JSON) proves nothing.
+ */
+const refusesBody = (error: unknown): error is ServerError =>
+  error instanceof ServerError && ((error.status === 400 && error.code === "INVALID_REQUEST") || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE"));
+
+/** ServerError.code of an answer that carries no outcome of the request it was given for. */
+const NO_OUTCOME = "NO_OUTCOME";
+/** The outcome of an answer, when it is an outcome of THAT request (its id); otherwise the answer says nothing about it. */
+function outcomeOf<T>(answer: { outcome?: unknown } | null | undefined, field: "operationId" | "requestId", id: string): T {
+  const outcome = answer?.outcome as Record<string, unknown> | null | undefined;
+  if (typeof outcome !== "object" || outcome === null || typeof outcome.kind !== "string" || outcome[field] !== id) throw new ServerError(0, NO_OUTCOME, "the server's answer is not an outcome of this request");
+  return outcome as T;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -94,20 +139,29 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     queueMicrotask(dispose);
     return true;
   };
-  /** What a failed request means: the server's refusal of that body (a 4xx), or not known. */
+  /** What a request's end means: an outcome, the server's refusal of that body, or not known (thrown). */
   async function asked<T>(run: () => Promise<T>, refused: (error: ServerError) => T): Promise<T> {
     if (disposed || replaced()) return never();
     const latency = options.latency();
     if (latency > 0) await sleep(latency);
+    if (disposed || replaced()) return never();
+    // The server does not accept this page: nothing is sent. Whether it does again is asked
+    // first (a read of its health); only then is the request made.
+    if (connection.accessRefused && !(await connection.probeAccess())) {
+      if (disposed || replaced()) return never();
+      throw new ServerError(401, "UNAUTHORIZED", "not sent: the server does not accept this page's access token");
+    }
     if (disposed || replaced()) return never();
     try {
       const outcome = await run();
       return replaced() ? never() : outcome;
     } catch (error) {
       if (replaced()) return never();
-      // A 4xx is the server's answer to this body: repeating it cannot change it.
-      if (error instanceof ServerError && error.status >= 400 && error.status < 500) return refused(error);
-      // No answer, or a 5xx: whether it was applied is not known. The bridge keeps the request as uncertain.
+      // The server read this body and refused it: repeating it cannot change that.
+      if (refusesBody(error)) return refused(error);
+      // Anything else (no answer, a 5xx, a refusal of the page's access, an answer that is not
+      // about this request): whether it was applied is not known. The bridge keeps the request,
+      // under its id, as uncertain.
       throw error;
     }
   }
@@ -116,13 +170,13 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     sendStateProposal: (input) =>
       asked<ProposeStateOutcome>(
         // 507: the server's record quota, with a denied outcome in the body.
-        async () => (await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507])).outcome,
+        async () => outcomeOf<ProposeStateOutcome>(await connection.request<ProposeResponse>("POST", "/api/state/propose", { viewerId, input }, [200, 507]), "operationId", input.operationId),
         (error) => ({ kind: "denied", identity, code: "INVALID_JSON_VALUE", message: error.message, operationId: input.operationId }),
       ),
     sendAction: (input, gesture) =>
       asked<EmitActionOutcome>(
         // 429: over the quota, with a denied outcome in the body.
-        async () => (await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507])).outcome,
+        async () => outcomeOf<EmitActionOutcome>(await connection.request<ActionResponse>("POST", "/api/action", { viewerId, input, gesture: { sessionInstanceId: gesture.sessionInstanceId, runtimeEpoch: gesture.runtimeEpoch, frameRevision: gesture.frameRevision } }, [200, 429, 507]), "requestId", input.requestId),
         (error) => ({ kind: "denied", requestId: input.requestId, code: "INVALID_JSON_VALUE", message: error.message }),
       ),
     // demo-server commits an action's saveOperations with the action, or neither.
@@ -143,7 +197,7 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     // demo-server's request validators take exactly the fields of its wire and refuse any
     // other (validate.ts, parsePropose / parseAction): the envelopes go out without the
     // library's optional `clientSessionId`, as its option for such a wire provides.
-    sessionOptions: { includeClientSessionId: false },
+    sessionOptions: { includeClientSessionId: false, retryBudget: { ...PAGE_RETRY_BUDGET, ...options.retryBudget } },
     onLog: (entry) => options.log({ at: entry.at, client: viewerId, what: entry.message }),
     ...(options.onOutcome ? { onInteractionOutcome: options.onOutcome } : {}),
   });

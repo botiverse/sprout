@@ -1,0 +1,351 @@
+// @vitest-environment jsdom
+// "Check again" on a block, with nothing stubbed between the click and the server: the real
+// ChatBlock, SproutSurface, session and QuickJS guest, the page's bridge and connection,
+// real servers on one data directory and one address (stopped and started again as an
+// operator does: with another access token, or after a file fault halted them). This file
+// only loses an HTTP answer where it says so, counts what leaves the page, and (for the
+// bounded host) gives the pane a small window for asking again.
+// (paneAnswers.test.ts has the same rules at the transport, without a surface. The harness
+// is the one of sourceSwitchSurface.test.ts: built packages, and "trusted" clicks.)
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ChatBlock } from "../../demo/src/chat/ChatBlock";
+import type { ChatBlockProps } from "../../demo/src/chat/ChatBlock";
+import { ACTION_UNCONFIRMED, BLOCK_NO_ACCESS, CHECK_CANNOT_ACTION, CHECK_CANNOT_WRITE, CHECK_NO_ACCESS } from "../../demo/src/chat/blockNotice";
+import { FeedRegistry } from "../../demo/src/chat/surfaceFeed";
+import type { ServerHold } from "../../demo/src/durability";
+import { ServerConnection } from "../../demo/src/serverClient";
+import { createSourceStream } from "../../packages/renderer-react/src/sourceStream";
+import { ScriptedProvider } from "../src/provider";
+import type { ModelProvider } from "../src/provider";
+import { createDemoServer } from "../src/server";
+import type { DemoServer, ServerOptions } from "../src/server";
+import type { ChatAgentMessage } from "../src/wire";
+import { faultFs, fileError } from "./faultFs";
+import type { Faults } from "./faultFs";
+import { cleanDirs, tempDir } from "./helpers";
+
+/** The bounds the pane is given for asking again; undefined: the page's own (hostAdapter.ts, PAGE_RETRY_BUDGET). */
+const budget = vi.hoisted(() => ({ current: undefined as { maxAttempts?: number; maxElapsedMs?: number } | undefined }));
+vi.mock("../../demo/src/hostAdapter", async (original) => {
+  const real = await original<typeof import("../../demo/src/hostAdapter")>();
+  return { ...real, createPaneHost: (options: Parameters<typeof real.createPaneHost>[0]) => real.createPaneHost({ ...options, ...(budget.current ? { retryBudget: budget.current } : {}) }) };
+});
+
+const SCOPE = "channel-generative-ui";
+const fromDemo = createRequire(resolve(import.meta.dirname, "../../demo/src/chat/ChatBlock.tsx"));
+const React = fromDemo("react") as { createElement(type: unknown, props: unknown, ...children: unknown[]): unknown };
+const { createRoot } = fromDemo("react-dom/client") as { createRoot(container: Element): { render(node: unknown): void; unmount(): void } };
+interface Engine {
+  prepare(): Promise<unknown>;
+}
+const built = (name: string) => import(/* @vite-ignore */ resolve(import.meta.dirname, `../../packages/${name}/dist/index.js`));
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+const TRUSTED = new Set(["click", "input", "change", "keydown", "pointerup"]);
+
+interface Sent {
+  path: string;
+  id: string;
+  what: "init" | "set" | "action";
+  /** The access token it left with is the one the server of that moment accepts. */
+  status: number | "lost";
+}
+/** Every write and action that left the page, in order. */
+let sent: Sent[] = [];
+/** The server gets the next action and answers; the answer does not reach the page. */
+const lose = { action: false };
+const servers: DemoServer[] = [];
+const unmounts: (() => void)[] = [];
+let engine: unknown;
+beforeAll(async () => {
+  engine = await ((await built("session")) as Engine).prepare();
+});
+beforeEach(() => {
+  sent = [];
+  lose.action = false;
+  budget.current = undefined;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
+    const body = (JSON.parse(String(init?.body)) as { input: { operationId?: string; requestId?: string; operations?: { op: string }[] } }).input;
+    const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
+    const entry: Sent = { path, id: body.operationId ?? body.requestId ?? "", what, status: "lost" };
+    sent.push(entry);
+    const answer = await realFetch(input as string, init);
+    if (what === "action" && lose.action) {
+      lose.action = false;
+      throw new TypeError("the answer was lost (test)");
+    }
+    entry.status = answer.status;
+    return answer;
+  });
+  vi.stubGlobal("requestAnimationFrame", (callback: (at: number) => void) => setTimeout(() => callback(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+  window.matchMedia = ((query: string) => ({ matches: false, media: query, addEventListener: () => undefined, removeEventListener: () => undefined, addListener: () => undefined, removeListener: () => undefined })) as unknown as typeof window.matchMedia;
+  const add = EventTarget.prototype.addEventListener;
+  vi.spyOn(EventTarget.prototype, "addEventListener").mockImplementation(function (this: EventTarget, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
+    if (options === true && TRUSTED.has(type) && typeof listener === "function") {
+      const inner = listener;
+      return add.call(this, type, (event: Event) => inner(new Proxy(event, { get: (target, key) => (key === "isTrusted" ? true : Reflect.get(target, key, target)) })), options);
+    }
+    return add.call(this, type, listener, options);
+  });
+});
+afterEach(async () => {
+  for (const unmount of unmounts.splice(0)) unmount();
+  for (const server of servers.splice(0)) await server.kill();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.innerHTML = "";
+  cleanDirs();
+});
+const until = async (test: () => boolean, what: string, container?: HTMLElement) => {
+  const deadline = Date.now() + 10_000;
+  while (!test()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}\n${container?.innerHTML.slice(0, 2500) ?? ""}`);
+    await sleep(10);
+  }
+};
+
+/** One click that saves a text and asks the agent, in one handler. */
+const FORM_SOURCE = `export default function Form() {
+  const [savedNote, setSavedNote] = useSharedState("savedNote", "");
+  const [ticked, setTicked] = useSharedState("ticked", false);
+  return (
+    <Stack gap="sm">
+      <Text>{savedNote ? "Submitted: " + savedNote : "Not submitted yet."}</Text>
+      <Text>{ticked ? "Ticked." : "Not ticked."}</Text>
+      <Button onClick={() => setTicked(true)}>Tick</Button>
+      <Button variant="primary" onClick={() => { setSavedNote("my text"); raft.reply("summarize"); }}>Submit</Button>
+    </Stack>
+  );
+}
+`;
+const provider = (): ModelProvider => {
+  const scripted = new ScriptedProvider({ chunkSize: 60, delayMs: 1 });
+  return { name: "scripted", model: null, runTurn: async (turn, io) => {
+    if (turn.kind === "generate") return void io.text(`A form.\n\n\`\`\`genui id=${turn.surfaceId}\n${FORM_SOURCE}\`\`\`\n`);
+    return scripted.runTurn(turn, io);
+  } };
+};
+/** A server on this data directory (and, started again, on the same address). */
+async function serverOn(dataDir: string, port = 0, accessToken?: string, more: Partial<ServerOptions> = {}) {
+  const server = createDemoServer({ dataDir, provider: provider(), ...(accessToken ? { accessToken } : {}), ...more });
+  servers.push(server);
+  const address = await server.listen(port);
+  const owner = () => server.app.messages(SCOPE).find((m): m is ChatAgentMessage => m.kind === "agent" && m.id === "a_1")!;
+  return {
+    server, ...address, owner,
+    read: () => server.app.read("viewer:test", owner().surface!),
+    /** The requests to the agent this server holds (each has one answer row in the conversation). */
+    actions: () => server.app.messages(SCOPE).filter((m) => m.kind === "agent" && m.cause.kind === "action").length,
+  };
+}
+type Running = Awaited<ReturnType<typeof serverOn>>;
+async function stop(running: Running) {
+  servers.splice(servers.indexOf(running.server), 1);
+  await running.server.close();
+}
+/** A first server whose log has the form as its first message's interface, at source revision 1. */
+async function withForm(more: Partial<ServerOptions> = {}) {
+  const dir = tempDir();
+  const a = await serverOn(dir, 0, undefined, more);
+  const response = await fetch(`${a.url}/api/chat/send`, { method: "POST", headers: { "content-type": "application/json", "x-sprout-token": a.server.accessToken }, body: JSON.stringify({ viewerId: "mate-other", scopeId: SCOPE, clientMessageId: "m-other-message-0001", text: "a form" }) });
+  expect(response.status).toBe(200);
+  await until(() => a.server.app.messages(SCOPE).some((m) => m.id === "a_1" && m.kind === "agent" && m.status === "done"), "the form's message");
+  await a.server.app.idle();
+  expect(a.owner().sourceRevision).toBe(1);
+  return { dir, a };
+}
+
+/** The real ChatBlock of a message, on its own page (connection). `hold`: what the channel would tell it about the server. */
+function mountBlock(url: string, token: string, message: ChatAgentMessage) {
+  const connection = new ServerConnection(url, token);
+  const stopEvents = connection.connect(SCOPE, "you-test", () => undefined, () => undefined);
+  const registry = new FeedRegistry(createSourceStream as never);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = (next: ChatAgentMessage, hold: ServerHold | null = null) => {
+    registry.sync([next]);
+    const props: ChatBlockProps = { engine: engine as never, message: next, input: registry.input(next.id), connection, viewerId: "you-test", host: { resolveResource: () => null, openLink: () => undefined }, autoLive: true, hold };
+    root.render(React.createElement(ChatBlock, props));
+  };
+  render(message);
+  unmounts.push(() => (root.unmount(), stopEvents()));
+  const data = (testid: string) => container.querySelector<HTMLElement>(`[data-testid="${testid}"]`);
+  return {
+    container, render, connection, data,
+    button: (label: string) => [...container.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent === label),
+    revision: () => data("block-revision-space")?.dataset.revision ?? null,
+    line: () => data("block-notice-text")?.textContent ?? null,
+    earlier: () => data("block-notice-earlier")?.textContent ?? null,
+    holdLine: () => data("block-hold")?.textContent ?? null,
+    actionCheck: () => data("block-action-check")?.textContent ?? null,
+    writeCheck: () => data("block-uncertain-check")?.textContent ?? null,
+    text: () => container.textContent ?? "",
+  };
+}
+const people = () => sent.filter((request) => request.what !== "init");
+const HALTED: ServerHold = { kind: "halted", code: "DURABILITY_UNCONFIRMED", reason: "the change could not be confirmed saved" };
+/** After the rename: the change is in the file, and it cannot be confirmed that the disk keeps it. */
+const directorySyncFails = (_path: string, directory: boolean) => {
+  if (directory) throw fileError("EIO");
+};
+/** Nothing on the block says that something was refused, failed or not sent. */
+const saysNoRefusal = (text: string) => expect(text).not.toMatch(/was refused|not sent to the agent|was not saved|could not be saved|failed/i);
+
+describe("an action that was committed, its answer lost, and a server that then does not accept the page", () => {
+  it("started again with ANOTHER token: still unconfirmed, nothing is shown as refused, nothing more is sent; with the right token again, 'Check again' confirms it, and the server has ONE action", async () => {
+    const { dir, a } = await withForm();
+    const token = a.server.accessToken;
+    const block = mountBlock(a.url, token, a.owner());
+    await until(() => block.revision() === "1" && block.button("Submit") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+
+    // The click is committed by the server; its answer does not reach the page.
+    lose.action = true;
+    block.button("Submit")!.click();
+    await until(() => block.line() !== null, "the block's line", block.container);
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    await a.server.app.idle();
+    expect(a.actions()).toBe(1);
+    expect(a.read()).toMatchObject({ state: { savedNote: "my text" } });
+    const id = people()[0]!.id;
+    expect(people()).toEqual([{ path: "/api/action", id, what: "action", status: "lost" }]);
+
+    // The operator starts the server again: the same data, the same address, another token.
+    await stop(a);
+    const b = await serverOn(dir, a.port, "f".repeat(64));
+    expect(b.actions()).toBe(1);
+    // The page's event stream comes back to a server that refuses it.
+    await until(() => block.connection.accessRefused, "the refusal of the page's access");
+    await until(() => block.holdLine() !== null, "the block's line about access", block.container);
+    expect(block.holdLine()).toBe(BLOCK_NO_ACCESS);
+    // The request is what it was: unconfirmed. Not refused, not failed.
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(block.earlier()).toBeNull();
+
+    // "Check again": the server is asked whether it accepts the page (it does not); the request is NOT sent.
+    block.data("block-action-retry")!.click();
+    await until(() => block.actionCheck() === CHECK_NO_ACCESS, "the check's result", block.container);
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(block.data("block-action-retry")).not.toBeNull();
+    saysNoRefusal(`${block.line()} ${block.earlier() ?? ""} ${block.actionCheck()}`);
+    // Another press of the form's button while the page is not accepted: nothing leaves either.
+    block.button("Tick")!.click();
+    block.data("block-action-retry")!.click();
+    await sleep(400);
+    expect(people()).toEqual([{ path: "/api/action", id, what: "action", status: "lost" }]);
+    expect(b.actions()).toBe(1);
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+
+    // Started again with the token of the page's link.
+    await stop(b);
+    const c = await serverOn(dir, a.port, token);
+    await until(() => block.data("block-action-retry") !== null && !(block.data("block-action-retry") as HTMLButtonElement).disabled, "the button", block.container);
+    block.data("block-action-retry")!.click();
+    // Confirmed: the same request, answered from the server's record of it. The line goes.
+    await until(() => block.line() === null && block.actionCheck() === null, "the confirmation", block.container);
+    await until(() => block.holdLine() === null, "the access line to go", block.container);
+    await c.server.app.idle();
+    const actions = people().filter((request) => request.what === "action");
+    expect(actions.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(actions.map((request) => request.id))).toEqual(new Set([id]));
+    expect(actions.at(-1)!.status).toBe(200);
+    // One action, one answer of the agent: the check made no second one.
+    expect(c.actions()).toBe(1);
+    await until(() => block.text().includes("Submitted: my text"), "the saved text in the interface", block.container);
+    // The press that waited behind it while the page was not accepted goes out now, once, as its own request.
+    await until(() => c.read()?.state.ticked === true, "the tick that waited", block.container);
+    await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
+    expect(people().map((request) => `${request.what}:${request.id === id ? "same" : "other"}`)).toEqual(["action:same", "action:same", "set:other"]);
+    expect(block.connection.accessRefused).toBe(false);
+  });
+});
+
+describe("a server that stopped taking changes for longer than a bounded host may ask again", () => {
+  /** The form on a server whose next commit cannot be confirmed (it halts on it), and a pane with a small window. */
+  async function halting() {
+    budget.current = { maxElapsedMs: 200 };
+    const faults: Faults = {};
+    const { dir, a } = await withForm({ fs: faultFs(faults) });
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => block.revision() === "1" && block.button("Submit") !== undefined, "the form", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    faults.fsync = directorySyncFails;
+    return { dir, a, block };
+  }
+  /** The same data directory, address and token, without the fault: as an operator starting the server again. */
+  const restart = async (a: Running, dir: string) => {
+    await stop(a);
+    return serverOn(dir, a.port, a.server.accessToken, { fs: faultFs({}) });
+  };
+
+  it("a click that saves AND asks the agent: after the window the block says, for the change and for the request, that this page can no longer check; nothing is sent again; a reload shows what the server kept", async () => {
+    const { dir, a, block } = await halting();
+    block.button("Submit")!.click();
+    await until(() => block.line() !== null, "the block's line", block.container);
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(a.server.notReady).toMatchObject({ code: "DURABILITY_UNCONFIRMED" });
+    const id = people()[0]!.id;
+    expect(people()).toEqual([{ path: "/api/action", id, what: "action", status: 503 }]);
+    // The channel tells the block that the server takes no changes: nothing is asked while that lasts.
+    block.render(a.owner(), HALTED);
+    await until(() => block.holdLine() !== null, "the hold line", block.container);
+    expect((block.data("block-action-retry") as HTMLButtonElement).disabled).toBe(true);
+    await sleep(350);
+
+    // Started again and ready, after the window.
+    const b = await restart(a, dir);
+    block.render(b.owner(), null);
+    await until(() => block.actionCheck() !== null, "the result of asking again", block.container);
+    expect(block.actionCheck()).toBe(CHECK_CANNOT_ACTION);
+    expect(block.actionCheck()).toBe("Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept. If the agent received your request, its reply appears in the conversation.");
+    // Still the unconfirmed request, and no button that would do nothing.
+    expect(block.line()).toBe(ACTION_UNCONFIRMED);
+    expect(block.data("block-action-retry")).toBeNull();
+    // The change that went with it has the same result, where the surface says it.
+    expect(block.data("block-uncertain")).not.toBeNull();
+    expect(block.writeCheck()).toBe(CHECK_CANNOT_WRITE);
+    expect(block.data("block-uncertain-retry")).toBeNull();
+    saysNoRefusal(`${block.line()} ${block.earlier() ?? ""} ${block.actionCheck()} ${block.writeCheck() ?? ""}`);
+    await sleep(300);
+    // Nothing was sent again: not that request, and no other in its place.
+    expect(people()).toEqual([{ path: "/api/action", id, what: "action", status: 503 }]);
+
+    // The recovery the block names: the page, loaded again, shows what the server kept.
+    await b.server.app.idle();
+    expect(b.actions()).toBe(1);
+    const reloaded = mountBlock(b.url, b.server.accessToken, b.owner());
+    await until(() => reloaded.text().includes("Submitted: my text"), "the kept text after a reload", reloaded.container);
+    expect(reloaded.line()).toBeNull();
+    expect(reloaded.data("block-uncertain")).toBeNull();
+    expect(b.server.app.messages(SCOPE).filter((m) => m.kind === "agent" && m.cause.kind === "action").map((m) => m.kind === "agent" && m.status)).toEqual(["done"]);
+    expect(people().filter((request) => request.what === "action")).toHaveLength(1);
+  });
+
+  it("a plain change: the surface says it is unconfirmed; after the window and the restart it is asked again by itself as the SAME request, and is confirmed", async () => {
+    const { dir, a, block } = await halting();
+    block.button("Tick")!.click();
+    await until(() => block.data("block-uncertain") !== null, "the unconfirmed change", block.container);
+    const id = people()[0]!.id;
+    expect(people()).toEqual([{ path: "/api/state/propose", id, what: "set", status: 503 }]);
+    block.render(a.owner(), HALTED);
+    await until(() => block.holdLine() !== null, "the hold line", block.container);
+    expect((block.data("block-uncertain-retry") as HTMLButtonElement).disabled).toBe(true);
+    await sleep(350);
+
+    const b = await restart(a, dir);
+    block.render(b.owner(), null);
+    await until(() => block.data("block-uncertain") === null, "the change to be settled", block.container);
+    expect(people().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:503", "same:200"]);
+    expect(b.read()).toMatchObject({ state: { ticked: true } });
+    await until(() => block.text().includes("Ticked."), "the tick in the interface", block.container);
+    expect(block.writeCheck()).toBeNull();
+    expect(block.line()).toBeNull();
+  });
+});

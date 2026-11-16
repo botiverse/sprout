@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelViewProps } from "../../demo/src/chat/ChannelView";
 import { ChannelView } from "../../demo/src/chat/ChannelView";
+import { ACCESS_REFUSED } from "../../demo/src/chat/composer";
 import { ANSWER_PAUSED, ANSWER_WAITS, SEND_NOT_KEPT, SEND_UNCONFIRMED } from "../../demo/src/durability";
 import type { ServerInfo } from "../../demo/src/chat/ChannelView";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -1096,5 +1097,30 @@ describe("an interface and the source the server holds for it (the real ChannelV
     expect(tick).toMatchObject({ type: "accepted", revision: 2, state: { ticked: { one: true, two: true } } });
     expect(sentAs("w.2")).toBe(2);
     expect(b.server.app.read("viewer:test", agentOf(b.server, "a_1").surface!)).toMatchObject({ revision: 2, state: { ticked: { one: true, two: true } } });
+  });
+});
+
+describe("a server that answers and does not accept the page's access token (the real ChannelView, real servers)", () => {
+  it("started again with another token: the banner and the composer say that the token was not accepted (not 'can't be reached'), nothing can be sent, and the rows are what they were", async () => {
+    const dir = tempDir();
+    const a = await serverOn(dir);
+    const page = mount(a.url, a.server.accessToken);
+    await page.ready();
+    await page.say("hello there");
+    await page.answered("a_1");
+    await until(() => page.all("[data-revealing]").length === 0, "the answer to be revealed");
+    const rows = page.all('[data-testid="message"]').map((row) => `${row.dataset.kind}:${row.dataset.sendState ?? ""}:${row.dataset.status ?? ""}`);
+
+    // The operator starts it again on the same data and address, with another token.
+    await kill(a.server);
+    await serverOn(dir, a.port, "e".repeat(64));
+    await until(() => page.one('[data-testid="banner-unreachable"]')?.dataset.access === "refused", "the banner about the token");
+    expect(page.one('[data-testid="banner-unreachable"]')!.textContent).toBe("This link's access token was not accepted" + "The server may have been restarted with a new token. Open the page again with the address it printed. Nothing is sent from this page until then; what you did before is not refused by this.");
+    expect(page.box().disabled).toBe(true);
+    expect(page.one('[data-testid="composer-reason"]')!.textContent).toBe(ACCESS_REFUSED);
+    expect(page.one('[data-testid="banner-hold"]')).toBeNull();
+    // Nothing that was confirmed is touched by it.
+    expect(page.all('[data-testid="message"]').map((row) => `${row.dataset.kind}:${row.dataset.sendState ?? ""}:${row.dataset.status ?? ""}`)).toEqual(rows);
+    expect(page.all('[data-testid="message-notice"]')).toEqual([]);
   });
 });

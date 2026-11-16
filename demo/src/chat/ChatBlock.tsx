@@ -18,8 +18,8 @@ import { createPaneHost } from "../hostAdapter";
 import { PRIMITIVES } from "../primitives";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
-import type { NoticeState, Outcome } from "./blockNotice";
+import { BLOCK_NO_ACCESS, GestureBook, NO_NOTICE, checkWords, dismissNotice, earlierText, noticeText, outcomeOfEvent, reduceNotice, trackAdapters } from "./blockNotice";
+import type { CheckResult, NoticeState, Waiting } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
 import { canChange } from "./target";
@@ -177,8 +177,41 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const heldOnce = useRef(false);
   if (hold) heldOnce.current = true;
   const [, setWaited] = useState(0);
-  const [waiting] = useState(() => ({
+  // "Check again": what came of asking again for a request without an answer (blockNotice.ts,
+  // CheckResult). One check is out at a time for the block: a change that was saved WITH a
+  // request to the agent is one request of the bridge, and either button asks for it.
+  const [check, setCheck] = useState<{ write: CheckResult | null; action: CheckResult | null }>({ write: null, action: null });
+  const checking = useRef(false);
+  /** The requests the block holds as "no answer": the changes, and the requests to the agent. */
+  const unsure = useRef({ write: new Set<string>(), action: new Set<string>() });
+  /** Once, after the check that is out: the next thing to ask again (a server that is back). */
+  const afterCheck = useRef<(() => void) | null>(null);
+  /** The surface handed a request to the bridge (read around its own retry: did it ask at all?). */
+  const handed = useRef(false);
+  const checked = useCallback((kind: "write" | "action", result: CheckResult | null) => {
+    if (result !== "checking") checking.current = false;
+    setCheck((held) => (held[kind] === result ? held : { ...held, [kind]: result }));
+    if (result === "checking") return;
+    const next = afterCheck.current;
+    afterCheck.current = null;
+    next?.();
+  }, []);
+  /** A check that was out came back without an answer: asked and nothing, or not asked for want of access. */
+  const without = useCallback((): CheckResult => (connection.accessRefused ? "no-access" : "still"), [connection]);
+  const [waiting] = useState((): Waiting => ({
+    unsure(request: string, atOnce: boolean) {
+      if (!request.startsWith("w:")) return;
+      const first = !unsure.current.write.has(request);
+      unsure.current.write.add(request);
+      // The first "no answer" of a request is not the result of a check.
+      if (first) return;
+      // Said inside the call that handed the open request over again: the bridge did not ask
+      // the server (asking takes a round trip). This page may not ask for it any more.
+      if (atOnce) checked("write", "cannot");
+      else if (checking.current) checked("write", without());
+    },
     started(request: string) {
+      handed.current = true;
       if (!madeAt.current.has(request)) madeAt.current.set(request, messageRef.current.sourceRevision);
       // A request that comes again under its id (a retry) is the request it was.
       if (!unanswered.current.has(request)) unanswered.current.set(request, holdRef.current ? "during" : "before");
@@ -186,6 +219,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     },
     answered(request: string) {
       if (unanswered.current.delete(request) && heldOnce.current) setWaited((n) => n + 1);
+      if (unsure.current.write.delete(request)) checked("write", null);
     },
   }));
   // One bridge per mounted surface (hostAdapter.ts: the library's shared bridge over this page's connection); made once, at mount.
@@ -198,6 +232,11 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // Taken after the surface has had the receipt (the bridge says it just before it hands the
     // receipt on): what the session withdraws BECAUSE of that receipt is of later clicks and
     // is said first, the answered request then stands beside it as the earlier one.
+    if (event.kind === "action") {
+      // Which requests to the agent are without an answer (for "Check again"): by the bridge's result, nothing else.
+      if (event.result === "uncertain") unsure.current.action.add(event.requestId);
+      else if (unsure.current.action.delete(event.requestId)) checked("action", null);
+    }
     const outcome = outcomeOfEvent(event, book);
     if (!outcome) return;
     const made = outcome.request === undefined ? undefined : madeAt.current.get(outcome.request);
@@ -213,16 +252,75 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   const fullHost = useMemo(() => (pane ? { ...host, ...trackAdapters(pane.adapters, waiting) } : host), [host, pane, waiting]);
   // An unconfirmed write is asked again by the surface itself (its own retry); kept to do so when the server is back.
   const retryWrite = useRef<(() => void) | null>(null);
+  /**
+   * "Check again" for the change without an answer: the surface hands the SAME request to the
+   * bridge again. What comes of it is told (waiting.unsure / answered): it was asked and is
+   * still unanswered, it could not be asked, or the bridge declined to ask at all.
+   */
+  const checkWrite = useCallback((): boolean => {
+    if (checking.current || unsure.current.write.size === 0 || !retryWrite.current) return false;
+    checking.current = true;
+    checked("write", "checking");
+    handed.current = false;
+    retryWrite.current();
+    if (!handed.current) {
+      // The surface holds no change without an answer any more (it was answered or withdrawn meanwhile): nothing was asked.
+      unsure.current.write.clear();
+      checked("write", null);
+      return false;
+    }
+    return true;
+  }, [checked]);
+  /**
+   * "Check again" for the request to the agent without an answer: the SAME request (id, body,
+   * gesture). The bridge says whether it asked (`retryAction`): when it did not, this page
+   * may not ask for that request any more, and the person is told that, and what they can
+   * look at instead. Never is another request made in its place.
+   */
+  const checkAction = useCallback((): boolean => {
+    if (!pane || checking.current || unsure.current.action.size === 0) return false;
+    checking.current = true;
+    checked("action", "checking");
+    const asked = pane.retryAction(undefined, (receipt) => {
+      // Answered: the bridge's outcome (above) clears it. Still none: say so.
+      if (receipt.uncertain === true) checked("action", without());
+      else checking.current = false;
+    });
+    if (!asked) checked("action", "cannot");
+    return asked;
+  }, [pane, checked, without]);
+  /** What was left without an answer is asked again, each as the SAME request: the change first, then the request to the agent. */
+  const checkAll = useCallback(() => {
+    // A check is out (the person's own): this one follows it.
+    if (checking.current) return void (afterCheck.current = () => again.current());
+    let went = false;
+    afterCheck.current = () => {
+      went = true;
+      checkAction();
+    };
+    if (checkWrite() || went) return;
+    afterCheck.current = null;
+    checkAction();
+  }, [checkWrite, checkAction]);
+  const again = useRef(checkAll);
+  again.current = checkAll;
+  // The server does not accept this page's access token (ServerConnection.accessRefused): the pane sends nothing.
+  const [noAccess, setNoAccess] = useState(connection.accessRefused);
+  useEffect(() => {
+    setNoAccess(connection.accessRefused);
+    return connection.onAccess(setNoAccess);
+  }, [connection]);
   const wasHeld = useRef(false);
   useEffect(() => {
-    // The server is back (durability.ts: confirmed ready after a hello): what was left without
-    // an answer is asked again, each as the SAME request. Nothing is asked while it holds.
-    if (hold) return void (wasHeld.current = true);
+    // The server is back (durability.ts: confirmed ready after a hello; or it accepts the
+    // page again): what was left without an answer is asked again, each as the SAME request.
+    // Nothing is asked by itself while it holds.
+    if (hold || noAccess) return void (wasHeld.current = true);
     if (!wasHeld.current) return;
     wasHeld.current = false;
-    retryWrite.current?.();
-    pane?.retryAction();
-  }, [hold, pane]);
+    // After this commit: the surface draws what comes of it.
+    queueMicrotask(() => again.current());
+  }, [hold, noAccess]);
 
   // Diagnostics and timings arrive inside the surface's synchronous calls: collected in
   // refs and drawn on a timer, so the readout adds no renders to the path it measures.
@@ -289,7 +387,9 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // own complaints while it streams are listed inside, not flagged.
   const codes = [...new Set(diagnostics.current.filter((entry) => !entry.expected).map((entry) => entry.diagnostic.code))];
   const kinds = [...unanswered.current.values()];
-  const holdLine = blockHoldWords(hold ?? null, { before: kinds.filter((kind) => kind === "before").length, during: kinds.filter((kind) => kind === "during").length });
+  // A server that takes no changes says more than "it does not accept this page" when both are so.
+  const holdLine = blockHoldWords(hold ?? null, { before: kinds.filter((kind) => kind === "before").length, during: kinds.filter((kind) => kind === "during").length }) ?? (noAccess ? BLOCK_NO_ACCESS : null);
+  const actionUnconfirmed = notice?.action === "unconfirmed" || earlier?.action === "unconfirmed";
   const label = (
     <span className="chat-frame-label">
       <span>Interface generated by Sprout agent</span>
@@ -329,9 +429,11 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
             // A write with no answer: not failed, not saved for sure. The surface keeps the change on show and offers to ask again (the same request).
             retryWrite.current = retry;
             return (
-              <span className="chat-uncertain" data-testid="block-uncertain">
+              <span className="chat-uncertain" data-testid="block-uncertain" data-check={check.write ?? undefined}>
                 <span>Unconfirmed: the server has not confirmed your last change here. It may or may not be saved.</span>
-                <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold} onClick={retry}>Check again</Button>
+                {/* What came of "Check again", when it did not settle it. */}
+                {check.write ? <span data-testid="block-uncertain-check" role="status">{checkWords("write", check.write)}</span> : null}
+                {check.write === "cannot" ? null : <Button type="button" variant="outline" size="md" data-testid="block-uncertain-retry" disabled={!!hold || check.write === "checking" || check.action === "checking"} onClick={() => void checkWrite()}>Check again</Button>}
               </span>
             );
           }}
@@ -345,9 +447,11 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
             <AlertIcon width={14} height={14} />
             <span className="chat-block-notice-lines">
               {/* The server takes no changes: what that means for this interface. Not a refusal, and not dismissible: it goes with the hold. */}
-              {holdLine ? <span data-testid="block-hold">{holdLine}</span> : null}
+              {holdLine ? <span data-testid="block-hold" data-hold={hold ? hold.kind : "no-access"}>{holdLine}</span> : null}
               {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
-              {notice?.action === "unconfirmed" || earlier?.action === "unconfirmed" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold} onClick={() => pane?.retryAction()}>Check again</Button> : null}
+              {/* What came of "Check again", when it did not settle it. */}
+              {actionUnconfirmed && check.action ? <span data-testid="block-action-check" data-check={check.action}>{checkWords("action", check.action)}</span> : null}
+              {actionUnconfirmed && check.action !== "cannot" ? <Button type="button" variant="outline" size="md" className="chat-block-notice-retry" data-testid="block-action-retry" disabled={!!hold || check.action === "checking" || check.write === "checking"} onClick={() => void checkAction()}>Check again</Button> : null}
               {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
               {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
             </span>

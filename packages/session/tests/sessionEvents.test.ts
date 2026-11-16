@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import type { VNode } from "@genui/protocol";
 import { collectBindings, staleEventReason } from "../src/index";
 import type { Prepared } from "../src/index";
-import { allText, button, click, codes, prepareCounting, surfaceOf } from "./helpers";
+import { allText, button, click, codes, eventOf, prepareCounting, surfaceOf } from "./helpers";
 import type { Counters } from "./helpers";
 
 let prepared: Prepared;
@@ -13,27 +13,43 @@ beforeAll(async () => {
 
 describe("staleEventReason: the one rule for whether an event may reach the guest", () => {
   const tree: VNode[] = [
-    { i: "a", g: "c", t: "Stack", p: {}, e: {}, c: ["text", { i: "b", g: "c", t: "Button", p: {}, e: { click: { h: 0, e: 7 } }, c: [] }, { i: "c", g: "c", t: "Button", p: {}, e: { click: { h: -3, e: 2 } }, c: [] }] },
+    { i: "a", g: "c", t: "Stack", p: {}, e: {}, c: ["text", { i: "b", g: "c", t: "Button", p: {}, e: { click: { h: 0, e: 7 } }, c: [] }, { i: "c", g: "c", t: "Button", p: {}, e: { click: { h: -3, e: 7 }, focus: { h: 1, e: 7 } }, c: [] }] },
   ];
   const bindings = collectBindings(tree);
-  const base = { disposed: false, currentFrameRevision: 12, tableIsCurrent: true, bindings };
+  const base = { disposed: false, surfaceId: "s1", runtimeEpoch: 7, frame: { runtimeEpoch: 7, frameRevision: 12 }, tableIsCurrent: true, bindings };
+  const live = { surfaceId: "s1", epoch: 7, frameRevision: 12, nodeId: "b", name: "click", handler: 0 };
 
-  it("collects every binding of the tree, whatever its epoch", () => {
-    expect([...bindings]).toEqual([[0, 7], [-3, 2]]);
+  it("collects the events of every node that has any, by node id", () => {
+    expect([...bindings.keys()]).toEqual(["b", "c"]);
   });
-  it("live: the binding is in the current tree and names the current frame", () => {
-    expect(staleEventReason({ ...base, event: { frameRevision: 12, handler: 0, epoch: 7 } })).toBeNull();
-    // A part kept from an earlier load carries an older epoch and is live all the same.
-    expect(staleEventReason({ ...base, event: { frameRevision: 12, handler: -3, epoch: 2 } })).toBeNull();
+  it("live: the committed tree binds this handler to this event of this node, under the current epoch and frame", () => {
+    expect(staleEventReason({ ...base, event: live })).toBeNull();
+    // The sign of a handler id means nothing here.
+    expect(staleEventReason({ ...base, event: { ...live, nodeId: "c", handler: -3 } })).toBeNull();
+    expect(staleEventReason({ ...base, event: { ...live, nodeId: "c", name: "focus", handler: 1 } })).toBeNull();
+    // The surface id is checked when it is given.
+    expect(staleEventReason({ ...base, event: { ...live, surfaceId: undefined } })).toBeNull();
   });
-  it("stale: another frame, an unknown handler, another epoch, a replaced table, no frame, disposed", () => {
-    expect(staleEventReason({ ...base, event: { frameRevision: 11, handler: 0, epoch: 7 } })).toMatch(/not the current frame/);
-    expect(staleEventReason({ ...base, event: { frameRevision: 12, handler: 1, epoch: 7 } })).toMatch(/not in the current frame/);
-    expect(staleEventReason({ ...base, event: { frameRevision: 12, handler: 0.5, epoch: 7 } })).toMatch(/not in the current frame/);
-    expect(staleEventReason({ ...base, event: { frameRevision: 12, handler: 0, epoch: 6 } })).toMatch(/epoch/);
-    expect(staleEventReason({ ...base, tableIsCurrent: false, event: { frameRevision: 12, handler: 0, epoch: 7 } })).toMatch(/replaced/);
-    expect(staleEventReason({ ...base, currentFrameRevision: null, bindings: null, event: { frameRevision: 12, handler: 0, epoch: 7 } })).toMatch(/no frame/);
-    expect(staleEventReason({ ...base, disposed: true, event: { frameRevision: 12, handler: 0, epoch: 7 } })).toMatch(/disposed/);
+  it("stale: any one of surface, epoch, frame, node, event name or handler is not the committed one", () => {
+    expect(staleEventReason({ ...base, event: { ...live, surfaceId: "other" } })).toMatch(/for surface other/);
+    expect(staleEventReason({ ...base, event: { ...live, epoch: 6 } })).toMatch(/epoch 6 is not the current epoch 7/);
+    expect(staleEventReason({ ...base, event: { ...live, frameRevision: 11 } })).toMatch(/not the current frame/);
+    expect(staleEventReason({ ...base, event: { ...live, nodeId: "a" } })).toMatch(/no such event/);
+    expect(staleEventReason({ ...base, event: { ...live, nodeId: "zz" } })).toMatch(/no such event/);
+    expect(staleEventReason({ ...base, event: { ...live, name: "focus" } })).toMatch(/no such event/);
+    expect(staleEventReason({ ...base, event: { ...live, name: "constructor" } })).toMatch(/no such event/);
+    // A handler id that exists, on another node: an integer alone never reaches the guest.
+    expect(staleEventReason({ ...base, event: { ...live, handler: -3 } })).toMatch(/not the one/);
+    expect(staleEventReason({ ...base, event: { ...live, handler: 0.5 } })).toMatch(/not the one/);
+  });
+  it("stale: the guest was replaced or its table is not the tree's, there is no frame, the surface is disposed", () => {
+    // The tree on screen is of epoch 7, the guest instance is 8 now: its handlers are gone,
+    // whatever epoch the event claims.
+    expect(staleEventReason({ ...base, runtimeEpoch: 8, event: live })).toMatch(/handlers of the frame on screen are gone/);
+    expect(staleEventReason({ ...base, runtimeEpoch: 8, event: { ...live, epoch: 8 } })).toMatch(/handlers of the frame on screen are gone/);
+    expect(staleEventReason({ ...base, tableIsCurrent: false, event: live })).toMatch(/handlers of the frame on screen are gone/);
+    expect(staleEventReason({ ...base, frame: null, bindings: null, event: live })).toMatch(/no frame/);
+    expect(staleEventReason({ ...base, disposed: true, event: live })).toMatch(/disposed/);
   });
 });
 
@@ -69,10 +85,10 @@ describe("dispatch", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({ revision: 1, source: HEAD + TAIL, finished: true });
     const old = surface.current()!;
-    const binding = button(old.tree, "first").e.click!;
+    const event = eventOf(old, button(old.tree, "first"));
     click(surface, "second");
     const before = counters.dispatch;
-    const stale = surface.dispatch({ frameRevision: old.envelope.frameRevision, handler: binding.h, epoch: binding.e });
+    const stale = surface.dispatch(event);
     expect(stale).toMatchObject({ changed: false, frame: null, effects: [] });
     expect(codes(stale)).toEqual(["STALE_EVENT"]);
     expect(counters.dispatch).toBe(before);
@@ -80,51 +96,61 @@ describe("dispatch", () => {
     surface.dispose();
   });
 
-  it("refuses a handler that is not in the current frame, and a wrong epoch", () => {
+  it("refuses an event whose handler, node, name, epoch, frame or surface is not the current frame's", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({ revision: 1, source: HEAD + TAIL, finished: true });
     const frame = surface.current()!;
-    const binding = button(frame.tree, "first").e.click!;
+    const good = eventOf(frame, button(frame.tree, "first"));
+    const other = eventOf(frame, button(frame.tree, "second"));
     const before = counters.dispatch;
     for (const event of [
-      { frameRevision: frame.envelope.frameRevision, handler: 99, epoch: binding.e },
-      { frameRevision: frame.envelope.frameRevision, handler: -1, epoch: binding.e },
-      { frameRevision: frame.envelope.frameRevision, handler: binding.h, epoch: binding.e + 1 },
-      { frameRevision: frame.envelope.frameRevision + 1, handler: binding.h, epoch: binding.e },
+      { ...good, handler: 99 },
+      { ...good, handler: -1 },
+      // The second button's handler id, sent for the first button.
+      { ...good, handler: other.handler },
+      { ...good, nodeId: `${good.nodeId}x` },
+      { ...good, name: "change" },
+      { ...good, epoch: good.epoch + 1 },
+      { ...good, frameRevision: good.frameRevision + 1 },
+      { ...good, surfaceId: "another" },
     ]) expect(codes(surface.dispatch(event))).toEqual(["STALE_EVENT"]);
     expect(counters.dispatch).toBe(before);
     surface.dispose();
   });
 
-  it("refuses the handlers of a tree that was replaced: a reload (new revision), and a part that was removed", () => {
+  it("refuses the handlers of a replaced tree: a new source revision is a new guest under a new epoch", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({ revision: 1, source: HEAD + TAIL, finished: true });
     const old = surface.current()!;
-    const second = button(old.tree, "second").e.click!;
+    const first = eventOf(old, button(old.tree, "first"));
+    const second = eventOf(old, button(old.tree, "second"));
     // Revision 2 has no second card.
     surface.setSource({ revision: 2, source: `${HEAD}    </Stack>\n  );\n}\n`, finished: true });
-    expect(allText(surface.current()!.tree)).toBe("n 0first");
-    const before = counters.dispatch;
-    expect(codes(surface.dispatch({ frameRevision: old.envelope.frameRevision, handler: second.h, epoch: second.e }))).toEqual(["STALE_EVENT"]);
-    // Even with the new frame's number, the removed button's binding is not in the tree.
     const now = surface.current()!;
-    const first = button(now.tree, "first").e.click!;
-    if (second.h !== first.h || second.e !== first.e) {
-      expect(codes(surface.dispatch({ frameRevision: now.envelope.frameRevision, handler: second.h, epoch: second.e }))).toEqual(["STALE_EVENT"]);
-    }
+    expect(allText(now.tree)).toBe("n 0first");
+    expect(now.envelope.runtimeEpoch).toBe(old.envelope.runtimeEpoch + 1);
+    const before = counters.dispatch;
+    // The old epoch is refused, for the button that is still there and for the one that is gone.
+    expect(codes(surface.dispatch(first))).toEqual(["STALE_EVENT"]);
+    expect(codes(surface.dispatch(second))).toEqual(["STALE_EVENT"]);
+    // Relabelled with the new epoch and frame, the removed button is still not in the tree.
+    expect(codes(surface.dispatch({ ...second, epoch: now.envelope.runtimeEpoch, frameRevision: now.envelope.frameRevision }))).toEqual(["STALE_EVENT"]);
     expect(counters.dispatch).toBe(before);
     expect(click(surface, "first").changed).toBe(true);
     surface.dispose();
   });
 
-  it("refuses the handlers on screen after the guest was replaced at finish, until the new frame is used", () => {
+  it("streaming does not change the epoch; a finished source that starts in a new guest does, and the preview's handlers are refused", () => {
     const surface = surfaceOf(prepared);
-    surface.appendSource({ revision: 1, offset: 0, text: HEAD + TAIL });
+    surface.appendSource({ revision: 1, offset: 0, text: HEAD });
+    const epoch = surface.current()!.envelope.runtimeEpoch;
+    surface.appendSource({ revision: 1, offset: HEAD.length, text: TAIL });
     const preview = surface.current()!;
-    const binding = button(preview.tree, "first").e.click!;
+    expect(preview.envelope.runtimeEpoch).toBe(epoch);
+    const event = eventOf(preview, button(preview.tree, "first"));
     expect(surface.finishSource({ revision: 1 }).changed).toBe(true);
-    expect(surface.current()!.envelope.frameRevision).toBeGreaterThan(preview.envelope.frameRevision);
-    expect(codes(surface.dispatch({ frameRevision: preview.envelope.frameRevision, handler: binding.h, epoch: binding.e }))).toEqual(["STALE_EVENT"]);
+    expect(surface.current()!.envelope).toMatchObject({ runtimeEpoch: epoch + 1, frameRevision: 1 });
+    expect(codes(surface.dispatch(event))).toEqual(["STALE_EVENT"]);
     expect(click(surface, "first").changed).toBe(true);
     surface.dispose();
   });
@@ -138,10 +164,8 @@ describe("dispatch", () => {
     });
     const input = () => surface.current()!.tree.flatMap((n) => (typeof n === "string" ? [] : n.c)).find((n) => typeof n !== "string" && n.t === "Input") as Exclude<VNode, string>;
     const toggle = () => surface.current()!.tree.flatMap((n) => (typeof n === "string" ? [] : n.c)).find((n) => typeof n !== "string" && n.t === "Switch") as Exclude<VNode, string>;
-    let binding = input().e.change!;
-    surface.dispatch({ frameRevision: surface.current()!.envelope.frameRevision, handler: binding.h, epoch: binding.e, event: { value: "héllo", node: { no: 1 } } });
-    binding = toggle().e.checkedChange!;
-    surface.dispatch({ frameRevision: surface.current()!.envelope.frameRevision, handler: binding.h, epoch: binding.e, args: [true, { not: "passed" }] });
+    surface.dispatch({ ...eventOf(surface.current()!, input(), "change"), event: { value: "héllo", node: { no: 1 } } });
+    surface.dispatch({ ...eventOf(surface.current()!, toggle(), "checkedChange"), args: [true, { not: "passed" }] });
     expect(allText(surface.current()!.tree)).toBe("héllo:true");
     surface.dispose();
   });
@@ -170,7 +194,7 @@ describe("dispose", () => {
     const surface = surfaceOf(prepared);
     surface.setSource({ revision: 1, source: HEAD + TAIL, finished: true });
     const frame = surface.current()!;
-    const binding = button(frame.tree, "first").e.click!;
+    const live = eventOf(frame, button(frame.tree, "first"));
     const disposedBefore = counters.disposed;
     surface.dispose();
     surface.dispose();
@@ -189,7 +213,7 @@ describe("dispose", () => {
       expect(result).toMatchObject({ changed: false, frame: null, effects: [], status: "disposed" });
       expect(codes(result)).toEqual(["SURFACE_DISPOSED"]);
     }
-    const event = surface.dispatch({ frameRevision: frame.envelope.frameRevision, handler: binding.h, epoch: binding.e });
+    const event = surface.dispatch(live);
     expect(event.status).toBe("disposed");
     expect(codes(event)).toEqual(["SURFACE_DISPOSED", "STALE_EVENT"]);
     expect(counters).toEqual(before);

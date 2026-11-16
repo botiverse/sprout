@@ -26,7 +26,7 @@ import { FrameGate } from "./frameGate";
 import { SharedState, operationsOfWrite } from "./sharedOps";
 import type { SharedObject } from "./sharedOps";
 import type {
-  CompilerApi, Effect, FrameResult, GuestRuntimeFactory, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
+  CompilerApi, DispatchInput, Effect, FrameResult, GuestRuntimeFactory, ResultReceipt, SessionDiagnostic, SessionDiagnosticPhase, StateOperation, StateReceipt, Surface,
   SurfaceFrame, SurfaceOptions, SurfaceSchedule, SurfaceStatus, Visibility,
 } from "./types";
 
@@ -100,8 +100,10 @@ export class SurfaceImpl implements Surface {
   private guestUsed = false;
   /** A person's event reached the guest since this revision started. */
   private interacted = false;
-  /** Frame revisions used up by earlier guest instances of this surface. */
-  private frameBase = 0;
+  /** The epoch of the guest instance: assigned here, when an instance is created. */
+  private runtimeEpoch = 0;
+  /** The last frame revision accepted from the current guest instance. */
+  private lastGuestFrame = 0;
   private readonly gate: FrameGate<null> | null;
 
   // ---- frame ----
@@ -170,8 +172,9 @@ export class SurfaceImpl implements Surface {
         onOpenLink: (url) => void this.cur?.links.push(url),
         onSharedWrite: (json) => void this.cur?.writes.push(json),
       },
-      { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs },
+      { now: () => this.guestNow(), memoryLimit: this.limits.memoryBytes, maxStackSize: this.limits.stackBytes, budgetMs: this.limits.callBudgetMs, epoch: ++this.runtimeEpoch },
     );
+    this.lastGuestFrame = 0;
     // The saved shared state, if there is one: the first render uses it.
     const view = this.shared.view();
     if (this.shared.revision !== 0 || Object.keys(view).length) block.loadShared(JSON.stringify(view));
@@ -180,13 +183,13 @@ export class SurfaceImpl implements Surface {
   }
 
   /**
-   * Throw the guest instance away and start a new one: no hook state, timer, effect or
-   * global of the old one survives. Handlers of the tree on screen stop being live (the
-   * tree itself stays until the new instance renders).
+   * Throw the guest instance away and start a new one, under a new runtime epoch: no
+   * hook state, timer, effect or global of the old one survives. Handlers of the tree
+   * on screen stop being live (the tree itself stays until the new instance renders a
+   * whole one).
    */
   private resetGuest(): void {
     this.block.dispose();
-    this.frameBase = this.frame?.envelope.frameRevision ?? this.frameBase;
     this.refs = null;
     this.stream = null;
     this.loadedWhole = null;
@@ -279,6 +282,13 @@ export class SurfaceImpl implements Surface {
       return false;
     }
     for (const diagnostic of valid.diagnostics) this.cur?.diagnostics.push(diagnostic);
+    // Only frames of the current guest instance, in order.
+    if (!valid.envelope || valid.envelope.runtimeEpoch !== this.runtimeEpoch || valid.envelope.frameRevision <= this.lastGuestFrame) {
+      if (valid.envelope) this.report("INVALID_FRAME", phase, `frame ${valid.envelope.frameRevision} of epoch ${valid.envelope.runtimeEpoch} is not a later frame of epoch ${this.runtimeEpoch}`);
+      this.tableIsCurrent = false;
+      return false;
+    }
+    this.lastGuestFrame = valid.envelope.frameRevision;
     // A prefix whose root returns nothing yet must not blank a UI that is already there.
     if (preview && valid.tree.length === 0) {
       this.report("EMPTY_TREE", "render", "Nothing to render yet");
@@ -291,8 +301,8 @@ export class SurfaceImpl implements Surface {
       surfaceId: this.options.surfaceId,
       sourceRevision: this.programRevision,
       stateRevision: this.shared.revision,
-      runtimeEpoch: valid.envelope?.runtimeEpoch ?? this.frame?.envelope.runtimeEpoch ?? 0,
-      frameRevision: valid.envelope ? this.frameBase + valid.envelope.frameRevision : (this.frame?.envelope.frameRevision ?? 0) + 1,
+      runtimeEpoch: valid.envelope.runtimeEpoch,
+      frameRevision: valid.envelope.frameRevision,
     };
     if (this.options.surfaceGeneration !== undefined) envelope.surfaceGeneration = this.options.surfaceGeneration;
     this.frame = { envelope, tree, stats: valid.stats };
@@ -400,6 +410,9 @@ export class SurfaceImpl implements Surface {
 
   private startRevision(revision: number, text: string): void {
     this.gate?.cancel();
+    // Another source: the closures of the old program are not this program's. A new
+    // guest instance, under a new runtime epoch.
+    if (this.guestUsed) this.resetGuest();
     this.revision = revision;
     this.text = text;
     this.finished = false;
@@ -429,8 +442,8 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const { revision, source } = input;
-    if (!Number.isSafeInteger(revision) || typeof source !== "string") {
-      this.report("SOURCE_CONFLICT", "source", "setSource needs an integer revision and a string source");
+    if (!Number.isSafeInteger(revision) || revision < 0 || typeof source !== "string") {
+      this.report("SOURCE_CONFLICT", "source", "setSource needs an integer revision in 0..MAX_SAFE_INTEGER and a string source");
     } else if (this.revision !== null && revision < this.revision) {
       this.report("SOURCE_STALE", "source", `revision ${revision} is older than ${this.revision}`);
     } else if (this.tooLarge(source.length)) {
@@ -457,8 +470,8 @@ export class SurfaceImpl implements Surface {
     if (this.disposed) return this.rejected();
     const call = this.open();
     const { revision, offset, text } = input;
-    if (!Number.isSafeInteger(revision) || !Number.isSafeInteger(offset) || offset < 0 || typeof text !== "string") {
-      this.report("SOURCE_CONFLICT", "source", "appendSource needs an integer revision, an offset >= 0 and a string text");
+    if (!Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(offset) || offset < 0 || typeof text !== "string") {
+      this.report("SOURCE_CONFLICT", "source", "appendSource needs an integer revision in 0..MAX_SAFE_INTEGER, an offset >= 0 and a string text");
     } else if (this.revision !== null && revision < this.revision) {
       this.report("SOURCE_STALE", "source", `revision ${revision} is older than ${this.revision}`);
     } else if (this.revision === null || revision > this.revision) {
@@ -680,21 +693,24 @@ export class SurfaceImpl implements Surface {
 
   // ---- events ------------------------------------------------------------------------------
 
-  dispatch(input: { frameRevision: number; handler: number; epoch: number; event?: unknown; args?: readonly unknown[] }): FrameResult {
-    if (this.disposed) {
-      const result = this.rejected();
-      result.diagnostics.push({ code: "STALE_EVENT", phase: "event", message: staleEventReason({ disposed: true, currentFrameRevision: null, tableIsCurrent: false, bindings: null, event: input })! });
-      return result;
-    }
-    const call = this.open();
-    if (this.frame && !this.bindings) this.bindings = collectBindings(this.frame.tree);
-    const stale = staleEventReason({
-      disposed: false,
-      currentFrameRevision: this.frame?.envelope.frameRevision ?? null,
+  dispatch(input: DispatchInput): FrameResult {
+    const validity = {
+      disposed: this.disposed,
+      surfaceId: this.options.surfaceId,
+      runtimeEpoch: this.runtimeEpoch,
+      frame: this.frame?.envelope ?? null,
       tableIsCurrent: this.tableIsCurrent,
       bindings: this.bindings,
       event: input,
-    });
+    };
+    if (this.disposed) {
+      const result = this.rejected();
+      result.diagnostics.push({ code: "STALE_EVENT", phase: "event", message: staleEventReason(validity)! });
+      return result;
+    }
+    const call = this.open();
+    if (this.frame && !this.bindings) validity.bindings = this.bindings = collectBindings(this.frame.tree);
+    const stale = staleEventReason(validity);
     if (stale !== null) {
       this.report("STALE_EVENT", "event", stale);
       return this.close(call);

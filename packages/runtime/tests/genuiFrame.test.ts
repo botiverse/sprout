@@ -15,7 +15,7 @@ beforeAll(async () => {
 });
 
 describe("the frame the guest emits", () => {
-  it("has the protocol, the runtime epoch (program loads) and the frame revision (frames that came out)", () => {
+  it("has the protocol, the runtime epoch its host gave the guest (a load does not change it) and the frame revision (frames that came out)", () => {
     const b = mount();
     const source = (label: string) => `export default function A() { const [n, setN] = useState(0); return <Button onClick={() => setN(n + 1)}>${label}{n}</Button>; }`;
     b.load(compile(source("a")));
@@ -26,10 +26,17 @@ describe("the frame the guest emits", () => {
     expect(second).toMatchObject({ runtimeEpoch: 1, frameRevision: 2 });
     b.load(compile(source("b")));
     const third = frame(b.render());
-    expect(third).toMatchObject({ runtimeEpoch: 2, frameRevision: 3 });
-    // A binding names the runtime epoch that issued its handler id.
-    expect(el(third.root[0]).e).toEqual({ click: { h: 0, e: 2 } });
+    expect(third).toMatchObject({ runtimeEpoch: 1, frameRevision: 3 });
+    // A binding names the runtime epoch of the guest instance.
+    expect(el(third.root[0]).e).toEqual({ click: { h: 0, e: 1 } });
     b.dispose();
+    // The epoch is whatever the creator of the instance says.
+    const later = createBlock(["Button"], { onLog() {}, onReply() {}, onOpenLink() {} }, { epoch: 7 });
+    later.load(compile(source("c")));
+    const frame7 = frame(later.render());
+    expect(frame7).toMatchObject({ runtimeEpoch: 7, frameRevision: 1 });
+    expect(el(frame7.root[0]).e).toEqual({ click: { h: 0, e: 7 } });
+    later.dispose();
   });
 
   it("a render that fails takes no frame revision", () => {
@@ -39,7 +46,7 @@ describe("the frame the guest emits", () => {
     b.load(compile(`export default function A() { throw new Error("no"); }`));
     expect(() => b.render()).toThrow();
     b.load(compile(`export default function A() { return <Text>again</Text>; }`));
-    expect(frame(b.render())).toMatchObject({ runtimeEpoch: 3, frameRevision: 2 });
+    expect(frame(b.render())).toMatchObject({ runtimeEpoch: 1, frameRevision: 2 });
     b.dispose();
   });
 

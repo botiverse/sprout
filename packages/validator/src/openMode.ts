@@ -158,7 +158,8 @@ export interface OpenProps {
 export function checkBinding(value: unknown): EventBinding | undefined {
   if (!value || typeof value !== "object") return undefined;
   const { h, e } = value as { h?: unknown; e?: unknown };
-  return typeof h === "number" && Number.isSafeInteger(h) && typeof e === "number" && Number.isSafeInteger(e) && e >= 0 ? { h, e } : undefined;
+  // h: an opaque signed 32-bit id. e: a runtime epoch, an exact integer in 0..MAX_SAFE_INTEGER.
+  return typeof h === "number" && Number.isInteger(h) && h >= -2147483648 && h <= 2147483647 && typeof e === "number" && Number.isSafeInteger(e) && e >= 0 ? { h, e } : undefined;
 }
 
 /** Whether an open-mode element may have an event of this name. */

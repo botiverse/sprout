@@ -2,7 +2,7 @@ import type { VNode } from "@genui/protocol";
 import type { SandboxBlock } from "@genui/runtime";
 import { HOST_COMPONENT_NAMES, PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG } from "../../../test-fixtures/prototypeCatalog";
 import { prepare, quickjsRuntime } from "../src/index";
-import type { FrameResult, HostScheduler, Prepared, Surface, SurfaceOptions } from "../src/index";
+import type { FrameResult, HostScheduler, Prepared, Surface, SurfaceEvent, SurfaceFrame, SurfaceOptions } from "../src/index";
 
 export { HOST_COMPONENT_NAMES, PROTOTYPE_CATALOG, PROTOTYPE_OPEN_CATALOG };
 
@@ -117,9 +117,14 @@ export function feed(surface: Surface, source: string, size: number, revision = 
   return results;
 }
 
+/** The event `name` of `node` in `frame`, as the renderer would send it. */
+export function eventOf(frame: SurfaceFrame, node: ElementNode, name = "click"): SurfaceEvent {
+  const binding = node.e[name]!;
+  return { surfaceId: frame.envelope.surfaceId, epoch: frame.envelope.runtimeEpoch, frameRevision: frame.envelope.frameRevision, nodeId: node.i, name, handler: binding.h };
+}
+
 /** Click the button with this label in the surface's current frame. */
 export function click(surface: Surface, label: string): FrameResult {
   const frame = surface.current()!;
-  const binding = button(frame.tree, label).e.click!;
-  return surface.dispatch({ frameRevision: frame.envelope.frameRevision, handler: binding.h, epoch: binding.e });
+  return surface.dispatch(eventOf(frame, button(frame.tree, label)));
 }

@@ -205,6 +205,9 @@ export interface BlockOptions {
   maxStackSize?: number;
   /** Budget of one call (load / render / dispatch / tick) in ms. Default BUDGET_MS. */
   budgetMs?: number;
+  /** The runtime epoch of this guest instance: `runtimeEpoch` of its frames and `e` of
+   *  their event bindings. Whoever creates the instance assigns it. Default 1. */
+  epoch?: number;
 }
 
 export function createBlock(hostNames: string[], cb: BlockCallbacks, options: BlockOptions = {}): SandboxBlock {
@@ -289,6 +292,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   try {
     run("runtime", () => ctx.evalCode(SANDBOX_RUNTIME, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
     callWithin(STARTUP_BUDGET_MS, "__defineHosts", JSON.stringify(hostNames));
+    if (options.epoch !== undefined) callWithin(STARTUP_BUDGET_MS, "__epoch", options.epoch);
   } catch (e) {
     alive = false;
     ctx.dispose();

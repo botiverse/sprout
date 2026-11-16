@@ -1,57 +1,81 @@
 /**
  * The one place that decides whether an event may reach the guest.
  *
- * A handler id means something only in the handler table the guest holds now, and that
- * table is replaced by every render. So an event is live exactly when
- *  1. the surface is not disposed,
- *  2. the guest's handler table is the one of the tree the surface holds (it is not
- *     after a render whose tree the session did not keep),
- *  3. it names the frame the surface holds now (ids are positions: the same number in
- *     an older frame may be another function), and
- *  4. the tree the surface holds has an event binding with this handler id and this
- *     epoch.
- * Rule 4 does not interpret the epoch: a binding is live because the current tree
- * carries it, whatever its number is. A part the guest kept across a load (reference
- * mode) carries the epoch it was issued under and stays live; a part that was replaced
- * or removed is not in the tree any more. How the guest numbers epochs can change
- * without touching this function.
+ * A handler id is an opaque number that means something only in the handler table the
+ * guest holds now; that table is replaced by every render. It is never enough to call
+ * the guest. An event is live exactly when all of these hold:
+ *  1. the surface is not disposed, and the event names this surface (when it names one);
+ *  2. the guest's handler table is the one of the committed tree (it is not after a
+ *     render whose tree the session did not commit);
+ *  3. the event's runtime epoch is the epoch of the current guest instance, which is
+ *     the epoch of the committed frame (a replaced or reset guest has another);
+ *  4. the event names the committed frame (ids are positions: the same number in an
+ *     older frame may be another function);
+ *  5. the committed tree has, on the node with this id, an event of this name whose
+ *     binding is this handler id and this epoch.
+ * Node ids are opaque here: they are compared, never parsed.
+ *
+ * A part the guest kept across a streamed append is in the committed tree with a binding
+ * of the same epoch (an append does not change the epoch), so its handler stays live. A
+ * part that was replaced or removed is not in the tree any more, and after the guest
+ * instance was replaced no earlier binding matches rule 3.
  */
-import type { VNode } from "@genui/protocol";
+import type { EventBinding, VNode } from "@genui/protocol";
 
-/** handler id -> the epoch of its binding, for every binding of one tree. */
-export type LiveBindings = Map<number, number>;
+/** node id -> its events, for every node of one tree that has any. */
+export type LiveBindings = Map<string, Record<string, EventBinding>>;
 
 export function collectBindings(tree: readonly VNode[], into: LiveBindings = new Map()): LiveBindings {
   for (const node of tree) {
     if (typeof node === "string") continue;
-    for (const name in node.e) {
-      const binding = node.e[name]!;
-      into.set(binding.h, binding.e);
+    for (const _name in node.e) {
+      into.set(node.i, node.e);
+      break;
     }
     collectBindings(node.c, into);
   }
   return into;
 }
 
+export interface SurfaceEvent {
+  /** When given it must be the surface's id. */
+  surfaceId?: string;
+  /** `runtimeEpoch` of the frame the event comes from (the binding's `e`). */
+  epoch: number;
+  frameRevision: number;
+  nodeId: string;
+  /** The event's name as in the node's `e` ("click"). */
+  name: string;
+  /** The binding's `h`. */
+  handler: number;
+}
+
 export interface EventValidityInput {
   disposed: boolean;
-  /** The frame the surface holds, null when it has none. */
-  currentFrameRevision: number | null;
+  surfaceId: string;
+  /** The epoch of the guest instance the surface runs now. */
+  runtimeEpoch: number;
+  /** The committed frame, null when the surface has none. */
+  frame: { runtimeEpoch: number; frameRevision: number } | null;
   /** The guest's handler table belongs to that frame. */
   tableIsCurrent: boolean;
-  /** The bindings of the tree the surface holds. */
+  /** The bindings of the committed tree. */
   bindings: LiveBindings | null;
-  event: { frameRevision: number; handler: number; epoch: number };
+  event: SurfaceEvent;
 }
 
 /** null: the event is live. Otherwise why it is not (the text of the STALE_EVENT diagnostic). */
 export function staleEventReason(input: EventValidityInput): string | null {
-  const { event } = input;
+  const { event, frame } = input;
   if (input.disposed) return "the surface is disposed";
-  if (input.currentFrameRevision === null || !input.bindings) return "the surface has no frame";
-  if (!input.tableIsCurrent) return "the handlers of the frame on screen were replaced by a render that was not shown";
-  if (event.frameRevision !== input.currentFrameRevision) return `frame ${event.frameRevision} is not the current frame ${input.currentFrameRevision}`;
-  if (!Number.isSafeInteger(event.handler) || !input.bindings.has(event.handler)) return `handler ${event.handler} is not in the current frame`;
-  if (input.bindings.get(event.handler) !== event.epoch) return `handler ${event.handler} was issued under epoch ${input.bindings.get(event.handler)}, not ${event.epoch}`;
+  if (event.surfaceId !== undefined && event.surfaceId !== input.surfaceId) return `the event is for surface ${String(event.surfaceId).slice(0, 60)}`;
+  if (!frame || !input.bindings) return "the surface has no frame";
+  if (frame.runtimeEpoch !== input.runtimeEpoch || !input.tableIsCurrent) return "the handlers of the frame on screen are gone (the guest was replaced, or rendered a tree that was not shown)";
+  if (event.epoch !== input.runtimeEpoch) return `runtime epoch ${event.epoch} is not the current epoch ${input.runtimeEpoch}`;
+  if (event.frameRevision !== frame.frameRevision) return `frame ${event.frameRevision} is not the current frame ${frame.frameRevision}`;
+  const events = typeof event.nodeId === "string" ? input.bindings.get(event.nodeId) : undefined;
+  const binding = events && typeof event.name === "string" && Object.hasOwn(events, event.name) ? events[event.name] : undefined;
+  if (!binding) return "the current frame has no such event on such a node";
+  if (binding.h !== event.handler || binding.e !== event.epoch) return "the handler is not the one the current frame binds to this event";
   return null;
 }

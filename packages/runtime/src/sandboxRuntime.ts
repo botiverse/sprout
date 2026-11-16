@@ -24,7 +24,8 @@
  *   an item being a string (text), a node { i, g, t, p, e?, c } (id, kind, type, props,
  *   events, children) or, with references on, { r: part }. `i` is the node's path from
  *   the root, `g` is "c" for a host component and "p" / "h" for a lower-case tag (a
- *   claim: the host's validator sets it). runtimeEpoch is the number of program loads,
+ *   claim: the host's validator sets it). runtimeEpoch is the number the host gave this
+ *   guest instance (__epoch; it does not change with a load),
  *   frameRevision counts the frames that came out. surfaceId, sourceRevision and
  *   stateRevision are the host's to add.
  * - Function props never leave the sandbox. A function under an event prop name
@@ -114,7 +115,8 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var gen = 0;               // render generation, for sweeping unmounted instances
   var pendingEffects = [];
   var nodeCount = 0;
-  var codeVersion = 0;       // bumped by every __load; the frame's runtimeEpoch
+  var codeVersion = 0;       // bumped by every __load: internal (which hooks re-read their initial value)
+  var runtimeEpoch = 1;      // the frame's runtimeEpoch and every binding's e: given by the host (__epoch), never counted here
   var frameSeq = 0;          // frames that came out; the frame's frameRevision
   var PROTOCOL = "genui.tree/1";
   var PRIMITIVES = { div: 1, span: 1, svg: 1, path: 1, circle: 1, rect: 1, g: 1, text: 1, linearGradient: 1, stop: 1 }; // @genui/protocol PRIMITIVE_TAGS
@@ -393,7 +395,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
         if (owner > 0) { stable.set(--stableSeq, { f: v, e: refEpoch }); fnId = stableSeq; }
         else { building.push(v); fnId = building.length - 1; }
         if (events === null) events = {};
-        events[name] = { h: fnId, e: codeVersion };
+        events[name] = { h: fnId, e: runtimeEpoch };
       }
       else if (v && v.$evt === true) p[k] = String(v);
       else if (t === "string" || t === "number" || t === "boolean") p[k] = v;
@@ -489,6 +491,9 @@ export const SANDBOX_RUNTIME: string = String.raw`
   }
 
   // ---- entry points for the host -------------------------------------------
+  // The runtime epoch of this guest instance: the session assigns it when it creates the
+  // instance. A load does not change it.
+  G.__epoch = function (n) { runtimeEpoch = n; };
   G.__defineHosts = function (json) {
     var names = JSON.parse(json);
     // Capitalized names become globals; lower-case ones (svg elements) are plain JSX
@@ -715,7 +720,7 @@ export const SANDBOX_RUNTIME: string = String.raw`
       stableSwept = epoch;
       stable.forEach(function (h, id) { if (h.e !== epoch) stable.delete(id); });
     }
-    var frame = { protocol: PROTOCOL, runtimeEpoch: codeVersion, frameRevision: ++frameSeq };
+    var frame = { protocol: PROTOCOL, runtimeEpoch: runtimeEpoch, frameRevision: ++frameSeq };
     if (delta) frame.references = { epoch: epoch };
     if (notes.length) frame.diagnostics = notes;
     frame.root = out;

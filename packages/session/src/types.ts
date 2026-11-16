@@ -5,6 +5,7 @@
 import type { Catalog, Diagnostic, DiagnosticCode, DiagnosticPhase, JsonValue, PROTOCOL, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
 import type { TreeStats } from "@genui/validator";
+import type { SurfaceEvent } from "./eventValidity";
 import type { SchedulingPolicy } from "./scheduling";
 
 // ---- diagnostics ---------------------------------------------------------------------
@@ -61,10 +62,12 @@ export interface SurfaceEnvelope {
   sourceRevision: number;
   /** The revision of the confirmed shared state the surface held when it rendered. */
   stateRevision: number;
-  /** The guest's value, unchanged (see NOTES.md: where the epoch is produced and consumed). */
+  /** The epoch of the guest instance that rendered the frame. The session assigns it:
+   *  1 for the surface's first instance, one more whenever the instance is replaced (a
+   *  new source revision, a finished source that starts clean). Streaming does not change it. */
   runtimeEpoch: number;
-  /** The guest's frame counter: grows with every frame of this surface, with gaps (a
-   *  frame the session did not keep takes a number too). */
+  /** The guest's frame counter: from 1 for each runtime epoch, growing with every frame,
+   *  with gaps (a frame the session did not commit takes a number too). */
   frameRevision: number;
 }
 
@@ -222,11 +225,19 @@ export interface SurfaceSchedule {
   frozen: boolean;
 }
 
+/** An event of the committed frame: which node, which event, and the binding it had there. */
+export interface DispatchInput extends SurfaceEvent {
+  /** The fields of an input / pointer / key event (`value`, `checked`, `key`, ...). */
+  event?: unknown;
+  /** Instead of `event`: the plain arguments of a component event (`onCheckedChange(true)`). */
+  args?: readonly unknown[];
+}
+
 export interface Surface {
   setSource(input: { revision: number; source: string; finished?: boolean }): FrameResult;
   appendSource(input: { revision: number; offset: number; text: string }): FrameResult;
   finishSource(input: { revision: number; digest?: string; length?: number }): FrameResult;
-  dispatch(input: { frameRevision: number; handler: number; epoch: number; event?: unknown; args?: readonly unknown[] }): FrameResult;
+  dispatch(input: DispatchInput): FrameResult;
   tick(nowMs?: number): FrameResult;
   setVisibility(visibility: Partial<Visibility>): FrameResult;
   applyState(receipt: StateReceipt): FrameResult;

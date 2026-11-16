@@ -76,6 +76,16 @@ export interface PaneHost {
    */
   rearm(): { ok: true } | { ok: false; cause: AccessCause | null };
   /**
+   * Ask again for the INITIALISATION of the surface's saved state (its create-if-absent
+   * request) when it has no answer: the bridge sends the SAME frozen request again (the id
+   * the first one left with, its body, its revisions; a later initialisation of the surface
+   * only waits on that one, it never becomes a second request). The answer goes to the
+   * surface as the answer of its initialisation. Not asked: the bridge's code, and for
+   * FORBIDDEN the cause it is suspended for, both on this answer.
+   * `byPerson`: the person asked; the bounds for asking by itself are opened again first.
+   */
+  retryInit(options?: { byPerson?: boolean }): UncertainRetryResult;
+  /**
    * Why the BRIDGE is suspended at this moment (its own `suspensionCause`; null: it is
    * not). For a decision the bridge reports without its cause (a change's retry that it
    * declines says only FORBIDDEN on the receipt): read it inside that same call, where it
@@ -305,6 +315,11 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
       return opened.ok ? { ok: true } : { ok: false, cause: opened.suspensionCause ?? null };
     },
     suspensionCause: () => (disposed ? null : made.session.suspensionCause ?? null),
+    retryInit: (retry) =>
+      disposed || replaced()
+        ? { ok: false, code: "STALE_RECEIPT", message: "this pane is over" }
+        // No id given: the bridge takes the request that is out, which is the first (canonical) initialisation.
+        : made.retryUncertainWriteWithStatus(undefined, undefined, retry?.byPerson ? { resetBudget: true } : undefined),
     wasSent: (kind, id) => wired.has(`${kind === "write" ? "w" : "a"}:${id}`),
     bridge: made,
     dispose,

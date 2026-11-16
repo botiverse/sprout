@@ -423,13 +423,30 @@ export const CHECK_STOPPED = "Still unconfirmed. This page has stopped checking 
 export const CHECK_CANNOT_WRITE = "Still unconfirmed. This page can no longer check this request; reload the page to see what the server kept.";
 export const CHECK_CANNOT_ACTION = `${CHECK_CANNOT_WRITE} If the agent received your request, its reply appears in the conversation.`;
 /** `cause`: for "no-access", why the server did not accept the page when the check was declined (none known: neutral). */
-export function checkWords(kind: "write" | "action", result: CheckResult, cause?: AccessCause | null): string {
+export function checkWords(kind: "write" | "action" | "init", result: CheckResult, cause?: AccessCause | null): string {
   if (result === "checking") return CHECKING;
   if (result === "still") return CHECK_STILL;
   if (result === "no-access") return accessWords(cause).check;
   if (result === "stopped") return CHECK_STOPPED;
-  return kind === "write" ? CHECK_CANNOT_WRITE : CHECK_CANNOT_ACTION;
+  return kind === "action" ? CHECK_CANNOT_ACTION : CHECK_CANNOT_WRITE;
 }
+/**
+ * The interface's INITIALISATION (the request that creates its saved state if there is
+ * none, made by the interface itself when it starts) has no answer. Not the person's
+ * doing, and not a failure: it is not known whether the server has the starting state.
+ * Until it is, the bridge holds every change made in the interface back (none is sent on
+ * a state that is not confirmed), so the line says that too: nothing waits in silence.
+ * It claims nothing as saved.
+ */
+/**
+ * ...and then the server REFUSED that request (for instance: the interface got a newer
+ * version meanwhile, and the request was of the old one). Said because the line above
+ * just went: it must not look as if the starting state had been confirmed. What follows
+ * from it is only what is known: nothing was saved by that request, and the bridge no
+ * longer holds changes back for it.
+ */
+export const INIT_REFUSED = "The server refused the request for this interface's starting state, so nothing was saved by it. What you change here is no longer held back.";
+export const INIT_UNCONFIRMED = "Unconfirmed: the server has not confirmed this interface's starting state. What you change here is not sent or saved until it has. Check again to ask the server for it.";
 /** The bridge's code on an "uncertain" receipt, event or declined retry, as a check's result. Unknown or none: asked, still no answer. */
 export function checkResultOf(code: string | undefined): Exclude<CheckResult, "checking"> {
   return code === "FORBIDDEN" ? "no-access" : code === "RETRY_BUDGET_EXHAUSTED" ? "stopped" : code === "STALE_RECEIPT" ? "cannot" : "still";
@@ -443,17 +460,31 @@ export interface Waiting {
   answered(request: string): void;
   /** A request is (still) without an answer. `code`: the bridge's, when its receipt has one (FORBIDDEN, RETRY_BUDGET_EXHAUSTED: it did not ask). */
   unsure?(request: string, code: string | undefined): void;
+  /**
+   * The interface's own initialisation (`initState`, its operation id): it has no answer
+   * (`unsure`; `code` as above), or it was answered (`settled`: a receipt that ends it;
+   * `refused`: that receipt is a denial, with its code).
+   * It is not a request of the person and is in none of the lists above.
+   */
+  init?(operationId: string, how: "unsure" | "settled" | "refused", code?: string): void;
 }
 /**
  * The same adapters, with a note of which requests of the person are unanswered: from the
  * call until a receipt that ends the request ("uncertain" does not: it is still open). The
- * create-if-absent initialisation is not something the person did and is passed through.
+ * create-if-absent initialisation is not something the person did: it is told apart (`init`).
  */
 export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting): T {
   const out: T = { ...adapters };
   const propose = adapters.proposeState;
   if (propose) {
     out.proposeState = (effect, reply) => {
+      if (effect.type === "initState") {
+        return propose(effect, (receipt) => {
+          const told = receipt as { type: string; code?: unknown };
+          waiting.init?.(effect.operationId, told.type === "uncertain" ? "unsure" : told.type === "denied" ? "refused" : "settled", typeof told.code === "string" ? told.code : undefined);
+          reply(receipt);
+        });
+      }
       if (effect.type !== "proposeState") return propose(effect, reply);
       const request = `w:${effect.operationId}`;
       waiting.started(request);

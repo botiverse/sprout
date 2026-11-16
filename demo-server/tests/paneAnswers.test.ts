@@ -523,7 +523,7 @@ describe("who checks an outcome's shape: the bridge, at its entry (the transport
       onInteractionOutcome: (event) => events.push(`${event.kind}:${event.result}${"code" in event && event.code ? `:${event.code}` : ""}`),
     });
     stops.push(() => bridge.dispose());
-    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => ({ ok: false, cause: null }), suspensionCause: () => null, wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
+    const surface = driveSurface({ adapters: bridge.adapters as never, onResult: (result, kind, info) => bridge.onResult(result as never, kind, info), attach: () => undefined, retryAction: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), rearm: () => ({ ok: false, cause: null }), suspensionCause: () => null, retryInit: () => ({ ok: false, code: "STALE_RECEIPT", message: "" }), wasSent: () => true, bridge, dispose: () => bridge.dispose() }, identity);
     surface.source(1);
     const receipts: StateReceipt[] = [];
     surface.dispatch({ write: [["x", 1]], id: "w.1", reply: (r) => receipts.push(r) });

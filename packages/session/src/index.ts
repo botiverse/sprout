@@ -3,7 +3,7 @@
  * lifecycle, versions, scheduling and effects. No React, no DOM, no sockets.
  */
 export { prepare, quickjsRuntime } from "./prepare";
-export { BudgetError, DEFAULT_LIMITS, MAX_CATCH_UP_MS, SUPPORTED_CAPABILITIES } from "./surface";
+export { BudgetError, ConfigurationError, DEFAULT_LIMITS, MAX_CATCH_UP_MS, SUPPORTED_CAPABILITIES } from "./surface";
 export { FrameGate } from "./frameGate";
 export type { FrameClock } from "./frameGate";
 export { FRAME_FALLBACK_MS, coalescePerFrame, immediate } from "./scheduling";

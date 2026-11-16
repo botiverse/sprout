@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import { ConfigurationError, prepare } from "../src/index";
 import type { FrameResult, Prepared } from "../src/index";
 import { allText, click, codes, fakeHost, prepareCounting, surfaceOf } from "./helpers";
 import type { Counters } from "./helpers";
@@ -121,15 +122,32 @@ describe("setVisibility", () => {
 
   it("a host may choose a catch-up of at most 1000 ms; an overdue interval then runs once", () => {
     const host = fakeHost();
-    const surface = surfaceOf(prepared, { host: { now: host.now }, limits: { maxCatchUpMs: 60_000 } });
+    const surface = surfaceOf(prepared, { host: { now: host.now }, limits: { maxCatchUpMs: 1000 } });
     surface.setSource({ revision: 1, source: CLOCK, finished: true });
     surface.setVisibility({ visible: false });
     host.advance(60_000);
     surface.setVisibility({ visible: true });
-    // 60 000 is brought to the bound: the clock jumped by 1000, not by the minute, and the
-    // interval (100 ms) ran once, not ten times.
+    // The clock jumped by the chosen 1000, not by the minute, and the interval (100 ms)
+    // ran once, not ten times.
     expect(allText(surface.tick().frame!.tree)).toBe("n 1 t 2000");
     surface.dispose();
+  });
+
+  it("an invalid host configuration refuses the surface or prepare(); nothing is brought into range (DECISIONS-step5 item 12)", async () => {
+    const make = (limits: Record<string, unknown>) => () => surfaceOf(prepared, { limits: limits as never });
+    for (const maxCatchUpMs of [60_000, 1000.5 + 1, -1, Number.NaN, Number.POSITIVE_INFINITY, "500", null]) {
+      expect(make({ maxCatchUpMs }), String(maxCatchUpMs)).toThrow(ConfigurationError);
+    }
+    expect(make({ maxCatchUpMs: 60_000 })).toThrow(/limits\.maxCatchUpMs must be a finite number in 0\.\.1000; got 60000/);
+    for (const limits of [{ callBudgetMs: 0 }, { callBudgetMs: Number.NaN }, { memoryBytes: -1 }, { memoryBytes: 1.5 }, { maxSourceChars: Number.POSITIVE_INFINITY }, { maxPendingOperations: 0 }, { maxPendingRequests: -3 }, { maxFrameBytes: "1048576" }, { stackBytes: 0 }]) {
+      expect(make(limits), JSON.stringify(limits)).toThrow(ConfigurationError);
+    }
+    expect(() => surfaceOf(prepared, { stateSchemaVersion: 0 })).toThrow(ConfigurationError);
+    expect(() => surfaceOf(prepared, { surfaceGeneration: -1 })).toThrow(ConfigurationError);
+    await expect(prepare({ budget: { maxGuests: 0 } })).rejects.toThrow(ConfigurationError);
+    await expect(prepare({ budget: { maxGuestMemoryBytes: Number.NaN } })).rejects.toThrow(ConfigurationError);
+    // Valid edges, and a limit left undefined, are accepted.
+    for (const limits of [{ maxCatchUpMs: 0 }, { maxCatchUpMs: 999.5 }, { callBudgetMs: 1.5 }, { maxCatchUpMs: undefined }]) surfaceOf(prepared, { limits }).dispose();
   });
 
   it("background (not foreground) freezes too; with a chosen catch-up a short absence is caught up exactly", () => {

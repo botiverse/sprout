@@ -5,7 +5,7 @@
  */
 import { StreamCompiler, compileStrict } from "@genui/compiler";
 import { createBlock, initEngine } from "@genui/runtime";
-import { BudgetError, SurfaceImpl } from "./surface";
+import { BudgetError, SurfaceImpl, checkLimit } from "./surface";
 import type { GuestRuntimeFactory, PrepareOptions, Prepared } from "./types";
 
 /** @genui/runtime's QuickJS, one runtime per surface. */
@@ -40,6 +40,9 @@ export async function prepare(options: PrepareOptions = {}): Promise<Prepared> {
   // The page's budget: every live guest instance counts, with the memory limit it was
   // given (a reservation, not its use). A candidate instance of a finish counts too.
   const budget = options.budget;
+  // An invalid budget is refused here, not read as "no budget" or as zero.
+  if (budget?.maxGuests !== undefined) checkLimit("budget.maxGuests", budget.maxGuests, 1, Number.MAX_SAFE_INTEGER);
+  if (budget?.maxGuestMemoryBytes !== undefined) checkLimit("budget.maxGuestMemoryBytes", budget.maxGuestMemoryBytes, 1, Number.MAX_SAFE_INTEGER);
   let guests = 0;
   let reserved = 0;
   const factory: GuestRuntimeFactory = !budget

@@ -47,6 +47,18 @@ export const SUPPORTED_CAPABILITIES: Readonly<Record<string, boolean>> = { share
 
 /** The page's budget for guest instances has no room (prepare({ budget })). */
 export class BudgetError extends Error {}
+/** The host's configuration is not valid (a limit, a budget). Thrown by prepare() and
+ *  createSurface(), where the host's own code is: a value is never brought into range
+ *  silently, so a host cannot believe a policy is in force that is not. It is not a
+ *  diagnostic of a frame: a guest cannot cause it. */
+export class ConfigurationError extends Error {}
+
+/** A limit's value as the host gave it: finite, an integer where asked, within its range. */
+export function checkLimit(name: string, value: unknown, min: number, max: number, integer = true): void {
+  if (typeof value !== "number" || !Number.isFinite(value) || (integer && !Number.isInteger(value)) || value < min || value > max) {
+    throw new ConfigurationError(`${name} must be ${integer ? "an integer" : "a finite number"} in ${min}..${max}; got ${typeof value === "number" ? String(value) : typeof value}`);
+  }
+}
 
 const MAX_ID_LENGTH = 200;
 const MAX_REMEMBERED_IDS = 256;
@@ -202,9 +214,23 @@ export class SurfaceImpl implements Surface {
     /** The default id generator of the prepare() this surface belongs to. */
     private readonly ids: { next(): string | null } = { next: () => null },
   ) {
-    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    const given: Record<string, unknown> = {};
+    // A limit left out or undefined is the default; anything else must be a valid value.
+    for (const [name, value] of Object.entries(options.limits ?? {})) if (value !== undefined) given[name] = value;
+    this.limits = { ...DEFAULT_LIMITS, ...given };
+    // DECISIONS-step5 item 12: an invalid limit refuses the surface. Nothing is clamped.
+    const max = Number.MAX_SAFE_INTEGER;
+    checkLimit("limits.memoryBytes", this.limits.memoryBytes, 1, max);
+    checkLimit("limits.stackBytes", this.limits.stackBytes, 1, max);
+    checkLimit("limits.callBudgetMs", this.limits.callBudgetMs, 1, max, false);
+    checkLimit("limits.maxSourceChars", this.limits.maxSourceChars, 1, max);
+    checkLimit("limits.maxPendingOperations", this.limits.maxPendingOperations, 1, max);
+    checkLimit("limits.maxPendingRequests", this.limits.maxPendingRequests, 1, max);
+    checkLimit("limits.maxFrameBytes", this.limits.maxFrameBytes, 1, max);
     // Ruling 7: the default is no catch-up; a host may choose a bounded one, 0..1000 ms.
-    this.limits.maxCatchUpMs = Math.min(MAX_CATCH_UP_MS, Math.max(0, Number.isFinite(this.limits.maxCatchUpMs) ? this.limits.maxCatchUpMs : 0));
+    checkLimit("limits.maxCatchUpMs", this.limits.maxCatchUpMs, 0, MAX_CATCH_UP_MS, false);
+    if (options.stateSchemaVersion !== undefined) checkLimit("stateSchemaVersion", options.stateSchemaVersion, 1, max);
+    if (options.surfaceGeneration !== undefined) checkLimit("surfaceGeneration", options.surfaceGeneration, 0, max);
     // A capability that is asked for and does not exist is said so, not accepted and ignored.
     for (const name of Object.keys(options.capabilities ?? {})) {
       if (options.capabilities![name] === false || options.capabilities![name] === undefined || (Object.hasOwn(SUPPORTED_CAPABILITIES, name) && SUPPORTED_CAPABILITIES[name] === true)) continue;

@@ -78,7 +78,7 @@
 .chat-block [data-sprout-frame-status] { background: var(--fill-subtle); color: var(--foreground-muted); }
 /* A preview that is still being written grows without the page jumping: room is kept. */
 .chat-block [data-sprout-frame][data-sprout-status="preview"] [data-sprout-content], .chat-block [data-sprout-frame][data-sprout-status="empty"] [data-sprout-content] { min-height: 96px; }
-.chat-block [data-sprout-frame][data-sprout-status="empty"] [data-sprout-content]:not(:has([data-sprout-tree] > *))::before { content: "Drawing the interface…"; display: block; padding: 8px 0; font-size: 13px; color: var(--foreground-muted); }
+.chat-block [data-sprout-frame]:is([data-sprout-status="empty"], [data-sprout-status="preview"]) [data-sprout-content]:not(:has([data-sprout-tree] > *))::before { content: "Drawing the interface…"; display: block; padding: 8px 0; font-size: 13px; color: var(--foreground-muted); }
 .chat-problems { display: flex; flex-direction: column; gap: 2px; color: var(--warning-strong, var(--foreground)); }
 .chat-frame-label { display: inline-flex; gap: 8px; align-items: baseline; }
 .chat-frame-label > span + span { padding: 0 6px; border-radius: 999px; border: 1px solid var(--line-strong); font-size: 11px; }

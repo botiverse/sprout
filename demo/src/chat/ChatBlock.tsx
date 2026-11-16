@@ -22,6 +22,9 @@ const COMPILER = { incremental: true, cells: false } as const;
 const SOURCE_KINDS: readonly SproutCallKind[] = ["source", "append", "deferred", "finish"];
 const ORDER: readonly SproutCallKind[] = ["source", "append", "deferred", "finish", "dispatch", "tick", "state", "result"];
 const MAX_LINES = 40;
+/** The tallest an interface may be in a message, px. What is beyond is cut by the frame
+ *  (it has no scroller of its own), so this is generous: a long list must stay usable. */
+const MAX_BLOCK_HEIGHT = 2400;
 const ms = (value: number): string => value.toFixed(value < 10 ? 2 : 1);
 
 /** Diagnostics that are part of an unfinished or stopped source, not news about the interface. */
@@ -173,7 +176,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host }: Omit<
           stream={input.kind === "stream" ? input.stream : undefined}
           host={fullHost}
           label={label}
-          maxHeight={720}
+          maxHeight={MAX_BLOCK_HEIGHT}
           onDiagnostics={onDiagnostics}
           onTiming={onTiming}
           onResult={onResult}

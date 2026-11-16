@@ -134,6 +134,7 @@
 .chat-block-notice[data-shown] { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 6px 4px 6px 10px; border: 1px solid var(--line-hairline); border-radius: var(--radius-control, 8px); font-size: 13px; line-height: 18px; color: var(--warning-strong, var(--foreground)); }
 .chat-block-notice > svg { flex: none; margin-top: 2px; }
 .chat-block-notice > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.chat-block-notice-lines { display: flex; flex-direction: column; gap: 2px; }
 .chat-block-notice-dismiss { flex: none; width: 22px; height: 22px; min-height: 0; padding: 0; color: var(--foreground-muted); }
 .chat-problems { display: flex; flex-direction: column; gap: 2px; color: var(--warning-strong, var(--foreground)); }
 .chat-frame-label { display: inline-flex; gap: 8px; align-items: baseline; }

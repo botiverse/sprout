@@ -15,7 +15,7 @@ import type { ChatAgentMessage } from "../../../demo-server/src/wire";
 import { createPaneHost } from "../hostAdapter";
 import type { ServerConnection } from "../serverClient";
 import { TimingStats } from "../timing";
-import { GestureBook, NO_NOTICE, dismissNotice, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
+import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, reduceNotice, watchAdapters } from "./blockNotice";
 import type { NoticeState } from "./blockNotice";
 import { AlertIcon, ChevronIcon, CloseIcon, EditIcon } from "./icons";
 import type { FeedInput } from "./surfaceFeed";
@@ -149,10 +149,12 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   // outcomes arrive inside the surface's own calls, and almost all of them are successes.
   const noticeState = useRef<NoticeState>(NO_NOTICE);
   const [notice, setNotice] = useState(NO_NOTICE.notice);
+  const [earlier, setEarlier] = useState(NO_NOTICE.earlier);
   const noticed = useCallback((next: NoticeState) => {
-    const changed = next.notice !== noticeState.current.notice;
+    const held = noticeState.current;
     noticeState.current = next;
-    if (changed) setNotice(next.notice);
+    if (next.notice !== held.notice) setNotice(next.notice);
+    if (next.earlier !== held.earlier) setEarlier(next.earlier);
   }, []);
   const [pane] = useState(() => (connection.token ? createPaneHost({ connection, identity, viewerId, latency: () => 0, log: (entry) => {
     lines.current.push(entry.what);
@@ -245,11 +247,15 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
         />
       </GrowBox>
       {/* Always there, so that a reader's screen reader is told when a line appears in it. */}
-      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice ? "" : undefined}>
-        {notice ? (
+      <div className="chat-block-notice" data-testid="block-notice" role="status" aria-live="polite" data-shown={notice || earlier ? "" : undefined}>
+        {notice || earlier ? (
           <>
             <AlertIcon width={14} height={14} />
-            <span data-testid="block-notice-text">{noticeText(notice)}</span>
+            <span className="chat-block-notice-lines">
+              {notice ? <span data-testid="block-notice-text">{noticeText(notice)}</span> : null}
+              {/* A late answer to an earlier click: said as that, never as the result of the last one. */}
+              {earlier ? <span data-testid="block-notice-earlier">{earlierText(earlier)}</span> : null}
+            </span>
             <Button type="button" variant="ghost" size="icon-md" className="chat-block-notice-dismiss" aria-label="Dismiss this notice" title="Dismiss" data-testid="block-notice-dismiss" onClick={() => noticed(dismissNotice(noticeState.current))}><CloseIcon width={13} height={13} /></Button>
           </>
         ) : null}

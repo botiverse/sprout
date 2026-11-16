@@ -1,5 +1,9 @@
 /**
- * Host side of the sandbox. One shared QuickJS runtime, one context per rendered block.
+ * Host side of the sandbox. By default (the prototype's behaviour) one shared QuickJS
+ * runtime and one context per rendered block. With `BlockOptions.isolated` a block gets
+ * a QuickJS runtime of its own (its own heap accounting and memory limit, stack limit,
+ * interrupt deadline and garbage collector); all runtimes still live in the one
+ * WebAssembly module instance, so they share its linear memory (see NOTES.md).
  * The only things a context can reach on the host are: raft.reply(text),
  * raft.openLink(url), the log callback behind console.*, the block's clock and the
  * save of its shared state (useSharedState, onSharedWrite). No fetch,
@@ -9,11 +13,10 @@
  * What render / dispatch / tick / loadShared return is the guest's frame of the protocol
  * "genui.tree/1" as JSON text (GuestFrame in @genui/protocol), exactly as the guest
  * wrote it: it is not parsed here.
- * TODO(session step): the guest does not know surfaceId, sourceRevision and
- * stateRevision. The session that owns a surface adds them (validateFrame of
- * @genui/validator takes them as `options.envelope` and returns the complete envelope).
- * The session is also where an event of an old frame or runtime epoch is refused:
- * dispatch() here still takes a bare handler id and does not check the binding's epoch.
+ * The guest does not know surfaceId, sourceRevision and stateRevision: @genui/session,
+ * which owns a surface, adds them. The session is also where an event of an old frame
+ * or runtime epoch is refused: dispatch() here takes a bare handler id and does not
+ * check the binding's epoch.
  *
  * Engine start is async (wasm instantiation) and happens once; after that every call
  * (load / render / dispatch) is a plain synchronous function call into the interpreter.
@@ -76,11 +79,33 @@ export class SandboxError extends Error {
 
 export class FinishedStatementError extends SandboxError {}
 
+/** The interrupt state of one runtime: when the running call must stop, and whether it was stopped. */
+interface Deadline {
+  at: number;
+  hit: boolean;
+}
+
+let quickjs: QuickJSWASMModule | null = null;
 let runtime: QuickJSRuntime | null = null;
 let engine: EngineInfo | null = null;
 let enginePromise: Promise<EngineInfo> | null = null;
-let deadline = 0;
-let interrupted = false;
+const sharedDeadline: Deadline = { at: 0, hit: false };
+
+function newLimitedRuntime(mod: QuickJSWASMModule, state: Deadline, memoryLimit: number, maxStack: number): QuickJSRuntime {
+  const rt = mod.newRuntime();
+  rt.setMemoryLimit(memoryLimit);
+  rt.setMaxStackSize(maxStack);
+  // Called by the interpreter every few thousand opcodes; returning true aborts the
+  // running eval with an uncatchable exception. This is what stops `while(true){}`.
+  rt.setInterruptHandler(() => {
+    if (performance.now() > state.at) {
+      state.hit = true;
+      return true;
+    }
+    return false;
+  });
+  return rt;
+}
 
 async function loadModule(opts: EngineOptions): Promise<{ mod: QuickJSWASMModule; kind: EngineKind; reason?: string }> {
   let reason: string | undefined;
@@ -103,19 +128,8 @@ export function initEngine(opts: EngineOptions = {}): Promise<EngineInfo> {
   enginePromise ??= (async () => {
     const t0 = performance.now();
     const { mod, kind, reason } = await loadModule(opts);
-    const rt = mod.newRuntime();
-    rt.setMemoryLimit(MEMORY_LIMIT);
-    rt.setMaxStackSize(MAX_STACK);
-    // Called by the interpreter every few thousand opcodes; returning true aborts the
-    // running eval with an uncatchable exception. This is what stops `while(true){}`.
-    rt.setInterruptHandler(() => {
-      if (performance.now() > deadline) {
-        interrupted = true;
-        return true;
-      }
-      return false;
-    });
-    runtime = rt;
+    quickjs = mod;
+    runtime = newLimitedRuntime(mod, sharedDeadline, MEMORY_LIMIT, MAX_STACK);
     engine = { kind, initMs: performance.now() - t0, fallbackReason: reason };
     return engine;
   })();
@@ -163,6 +177,12 @@ export interface SandboxBlock {
   /** JSON of { r, n, c }: a frame callback is pending, the next timer deadline (ms on the
    *  block's clock, or null), the number of pending callbacks. */
   schedule(): string;
+  /** JSON of an object: for every useSharedState key the last render read, the initial
+   *  value the code gives it (what the host may create the saved state from). */
+  sharedDefaults(): string;
+  /** QuickJS's own account of the block's runtime, in bytes (`JS_ComputeMemoryUsage`:
+   *  memory_used_size and malloc_size). Of the shared runtime when the block is not isolated. */
+  memory(): { used: number; malloc: number };
   dispose(): void;
 }
 
@@ -178,11 +198,22 @@ export interface BlockOptions {
   /** The block's clock, in ms (`performance.now()` in the sandbox, timer deadlines).
    *  The host passes the one its scheduler ticks with; tests pass a fake one. */
   now?: () => number;
+  /** A QuickJS runtime of its own for this block instead of the shared one. */
+  isolated?: boolean;
+  /** Isolated only: the runtime's memory limit in bytes (default 32 MB) and stack size (default 256 KB). */
+  memoryLimit?: number;
+  maxStackSize?: number;
+  /** Budget of one call (load / render / dispatch / tick) in ms. Default BUDGET_MS. */
+  budgetMs?: number;
 }
 
 export function createBlock(hostNames: string[], cb: BlockCallbacks, options: BlockOptions = {}): SandboxBlock {
-  if (!runtime) throw new Error("Sandbox engine is not initialized");
-  const ctx = runtime.newContext();
+  if (!runtime || !quickjs) throw new Error("Sandbox engine is not initialized");
+  const state: Deadline = options.isolated ? { at: 0, hit: false } : sharedDeadline;
+  const ownRuntime = options.isolated ? newLimitedRuntime(quickjs, state, options.memoryLimit ?? MEMORY_LIMIT, options.maxStackSize ?? MAX_STACK) : null;
+  const blockRuntime = ownRuntime ?? runtime;
+  const callBudget = options.budgetMs ?? BUDGET_MS;
+  const ctx = blockRuntime.newContext();
   let alive = true;
 
   // Host capabilities, as QuickJS function handles. Arguments are copied out as strings;
@@ -223,21 +254,21 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   openLink.dispose();
   raft.dispose();
 
-  const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = BUDGET_MS): T => {
+  const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = callBudget): T => {
     if (!alive) throw new SandboxError("Sandbox context is disposed", false);
-    interrupted = false;
-    deadline = performance.now() + budget;
+    state.hit = false;
+    state.at = performance.now() + budget;
     const res = body();
     if (res.error) {
       const msg = describeError(ctx, res.error);
-      if (interrupted) throw new SandboxError(`${what} interrupted after ${budget} ms budget`, true);
+      if (state.hit) throw new SandboxError(`${what} interrupted after ${budget} ms budget`, true);
       throw new SandboxError(msg, false);
     }
     const out = read(res.value!);
     res.value!.dispose();
     return out;
   };
-  const call = (name: string, ...args: (string | number)[]): string => callWithin(BUDGET_MS, name, ...args);
+  const call = (name: string, ...args: (string | number)[]): string => callWithin(callBudget, name, ...args);
   const callWithin = (budget: number, name: string, ...args: (string | number)[]): string =>
     run(
       name,
@@ -261,6 +292,7 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
   } catch (e) {
     alive = false;
     ctx.dispose();
+    ownRuntime?.dispose();
     throw e;
   }
 
@@ -282,10 +314,19 @@ export function createBlock(hostNames: string[], cb: BlockCallbacks, options: Bl
     dispatch: (id, argsJson) => call("__dispatch", id, argsJson),
     tick: (nowMs) => call("__tick", nowMs),
     schedule: () => call("__schedule"),
+    sharedDefaults: () => call("__sharedDefaults"),
+    memory() {
+      if (!alive) return { used: 0, malloc: 0 };
+      const handle = blockRuntime.computeMemoryUsage();
+      const usage = ctx.dump(handle) as { memory_used_size?: number; malloc_size?: number };
+      handle.dispose();
+      return { used: usage.memory_used_size ?? 0, malloc: usage.malloc_size ?? 0 };
+    },
     dispose() {
       if (!alive) return;
       alive = false;
       ctx.dispose();
+      ownRuntime?.dispose();
     },
   };
 }

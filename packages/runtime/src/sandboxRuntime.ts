@@ -275,6 +275,19 @@ export const SANDBOX_RUNTIME: string = String.raw`
   var SHARED_MAX = 65536;
   var shared = {};           // key -> value: the block's saved object
   function hasShared(key) { return Object.prototype.hasOwnProperty.call(shared, key); }
+  // key -> the initial value the loaded code gives it, for the hooks the renders since the
+  // last load read. The host reads it (__sharedDefaults) to create a saved state that
+  // does not exist yet; nothing in here changes what a hook returns.
+  var sharedDefaults = {}, sharedDefaultsVer = -1;
+  G.__sharedDefaults = function () {
+    var out = {};
+    for (var k in sharedDefaults) {
+      var json;
+      try { json = JSON.stringify(sharedDefaults[k] === undefined ? null : sharedDefaults[k]); } catch (e) { json = undefined; }
+      if (typeof json === "string") out[k] = JSON.parse(json);
+    }
+    return JSON.stringify(out);
+  };
   function useSharedState(key, init) {
     if (typeof key !== "string" || key === "") throw new Error("useSharedState(key, initial): key must be a non-empty string");
     var s = slot("shared", function () {
@@ -299,7 +312,11 @@ export const SANDBOX_RUNTIME: string = String.raw`
     });
     s.key = key;
     // The initial value is the code's until someone saved one; a new load re-reads it.
-    if (s.ver !== codeVersion) { s.ver = codeVersion; s.initV = typeof init === "function" ? init() : init; }
+    if (s.ver !== codeVersion) {
+      s.ver = codeVersion; s.initV = typeof init === "function" ? init() : init;
+      if (sharedDefaultsVer !== codeVersion) { sharedDefaultsVer = codeVersion; sharedDefaults = {}; }
+      sharedDefaults[key] = s.initV;
+    }
     return [hasShared(key) ? shared[key] : s.initV, s.set];
   }
   // The host's saved object (JSON text). Returns the new tree, or "" when nothing changed

@@ -38,6 +38,8 @@ import type {
   ProposeStateOutcome,
   SourceAuthority,
   SurfaceHostGestureMeta,
+  SurfaceHostPush,
+  SurfaceHostTransport,
   SurfaceIdentity,
 } from "../src";
 
@@ -5750,6 +5752,547 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
       expect(disposedInObserver).toBe(true);
       expect(res).toMatchObject({ ok: false, code: "STALE_RECEIPT" });
       expect(sentActions).toHaveLength(1);
+    }
+  });
+
+  it("R6-8: preserves transport method `this` receiver across initial dispatch and uncertain retry for both bare and atomic save+action class/object transports", async () => {
+    class ClassMethodTransport implements SurfaceHostTransport {
+      readonly endpointBase = "https://raft.example/surfaces";
+      readonly stateCalls: Array<{ url: string; input: ProposeStateInput }> = [];
+      readonly actionCalls: Array<{ url: string; input: EmitActionInput; gesture: SurfaceHostGestureMeta }> = [];
+      failStateOnce = true;
+      failActionOnce = true;
+      private pushListener: ((push: SurfaceHostPush) => void) | null = null;
+
+      async sendStateProposal(input: ProposeStateInput): Promise<ProposeStateOutcome> {
+        expect(this).toBeInstanceOf(ClassMethodTransport);
+        const url = `${this.endpointBase}/${input.identity.surfaceId}/state`;
+        this.stateCalls.push({ url, input });
+        if (this.failStateOnce) {
+          this.failStateOnce = false;
+          throw new Error("502 state outage");
+        }
+        return {
+          kind: "accepted",
+          identity: input.identity,
+          revision: input.expectedRevision + 1,
+          state: { savedVia: this.endpointBase },
+          operationId: input.operationId,
+        };
+      }
+
+      async sendAction(input: EmitActionInput, gesture: SurfaceHostGestureMeta): Promise<EmitActionOutcome> {
+        expect(this).toBeInstanceOf(ClassMethodTransport);
+        const url = `${this.endpointBase}/${input.identity.surfaceId}/actions`;
+        this.actionCalls.push({ url, input, gesture });
+        if (this.failActionOnce) {
+          this.failActionOnce = false;
+          throw new Error("502 action outage");
+        }
+        return {
+          kind: "receipt",
+          identity: input.identity,
+          actionId: `act_from_${this.actionCalls.length}`,
+          requestId: input.requestId,
+          committedStateRevision: input.saveOperations ? input.expectedStateRevision + 1 : input.expectedStateRevision,
+          state: { savedVia: this.endpointBase, acted: input.requestId },
+          status: "queued",
+        };
+      }
+
+      subscribeStatePush(listener: (push: SurfaceHostPush) => void): () => void {
+        expect(this).toBeInstanceOf(ClassMethodTransport);
+        this.pushListener = listener;
+        return () => {
+          if (this.pushListener === listener) {
+            this.pushListener = null;
+          }
+        };
+      }
+    }
+
+    const transport = new ClassMethodTransport();
+    const bridge = createSurfaceHostBridge({
+      identity: IDENTITY,
+      actorId: "viewer:alice",
+      sessionInstanceId: "sess-r6-8-receiver",
+      transport,
+    });
+    bridge.bindSource({ sourceRevision: 1, runtimeEpoch: 1, frameRevision: 1, finished: true });
+
+    // 1. Standalone write: initial attempt + retry both preserve `this === transport`
+    const wEff: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "r6-8-w-1",
+      baseRevision: 0,
+      operations: [{ op: "set", key: "savedVia", value: transport.endpointBase }],
+    };
+    const wReceipts: BridgeStateReceipt[] = [];
+    bridge.onResult(makeFrameResult("ready", 2, [wEff], { sourceRevision: 1 }), "dispatch");
+    bridge.adapters.proposeState(wEff, (r) => wReceipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(wReceipts.at(-1)).toMatchObject({ type: "uncertain", operationId: "r6-8-w-1" });
+
+    expect(bridge.retryUncertainWriteWithStatus("r6-8-w-1")).toEqual({
+      ok: true,
+      id: "r6-8-w-1",
+      attempts: 2,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(wReceipts.at(-1)).toMatchObject({ type: "accepted", operationId: "r6-8-w-1", revision: 1 });
+    expect(transport.stateCalls.map((c) => c.url)).toEqual([
+      "https://raft.example/surfaces/ui-weekly/state",
+      "https://raft.example/surfaces/ui-weekly/state",
+    ]);
+
+    // 2. Bare action: initial `sendAction` + `retryUncertainActionWithStatus` both preserve `this === transport`
+    bridge.notifyTrustedGesture();
+    const bareAct: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "r6-8-bare-act-1",
+      expectedStateRevision: 1,
+      payload: { text: "bare" },
+    };
+    const bareActReceipts: BridgeResultReceipt[] = [];
+    bridge.onResult(makeFrameResult("ready", 3, [bareAct], { sourceRevision: 1, stateRevision: 1 }), "dispatch");
+    bridge.adapters.emitAction!(bareAct, (r) => bareActReceipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bareActReceipts.at(-1)).toMatchObject({
+      requestId: "r6-8-bare-act-1",
+      uncertain: true,
+      reason: "502 action outage",
+    });
+
+    const retryBare = bridge.retryUncertainActionWithStatus("r6-8-bare-act-1", (r) => bareActReceipts.push(r));
+    expect(retryBare).toEqual({ ok: true, id: "r6-8-bare-act-1", attempts: 2 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bareActReceipts.at(-1)).toMatchObject({
+      requestId: "r6-8-bare-act-1",
+      status: "queued for the agent",
+      committedStateRevision: 1,
+    });
+    expect(transport.actionCalls.map((c) => c.url)).toEqual([
+      "https://raft.example/surfaces/ui-weekly/actions",
+      "https://raft.example/surfaces/ui-weekly/actions",
+    ]);
+    expect(transport.actionCalls[1]!.input).toBe(transport.actionCalls[0]!.input);
+
+    // 3. Atomic save+action: initial `sendAction` + `retryUncertainActionWithStatus` both preserve `this === transport`
+    transport.failActionOnce = true;
+    bridge.notifyTrustedGesture();
+    const coalWrite: BridgeStateEffect = {
+      type: "proposeState",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      operationId: "r6-8-coal-w-1",
+      baseRevision: 1,
+      operations: [{ op: "set", key: "acted", value: "r6-8-coal-act-1" }],
+    };
+    const coalAct: BridgeActionEffect = {
+      type: "emitAction",
+      surfaceId: IDENTITY.surfaceId,
+      surfaceGeneration: 1,
+      sourceRevision: 1,
+      action: "reply",
+      requestId: "r6-8-coal-act-1",
+      expectedStateRevision: 1,
+      payload: { text: "atomic" },
+    };
+    const coalStateReceipts: BridgeStateReceipt[] = [];
+    const coalActReceipts: BridgeResultReceipt[] = [];
+    bridge.onResult(makeFrameResult("ready", 4, [coalWrite, coalAct], { sourceRevision: 1, stateRevision: 1 }), "dispatch");
+    bridge.adapters.proposeState(coalWrite, (r) => coalStateReceipts.push(r));
+    bridge.adapters.emitAction!(coalAct, (r) => coalActReceipts.push(r));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coalActReceipts.at(-1)).toMatchObject({
+      requestId: "r6-8-coal-act-1",
+      uncertain: true,
+      reason: "502 action outage",
+    });
+
+    const retryCoal = bridge.retryUncertainActionWithStatus("r6-8-coal-act-1", (r) => coalActReceipts.push(r));
+    expect(retryCoal).toEqual({ ok: true, id: "r6-8-coal-act-1", attempts: 2 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coalStateReceipts.at(-1)).toMatchObject({
+      type: "accepted",
+      operationId: "r6-8-coal-w-1",
+      revision: 2,
+    });
+    expect(coalActReceipts.at(-1)).toMatchObject({
+      requestId: "r6-8-coal-act-1",
+      status: "queued for the agent",
+      committedStateRevision: 2,
+    });
+    expect(transport.actionCalls).toHaveLength(4);
+    expect(transport.actionCalls[3]!.input).toBe(transport.actionCalls[2]!.input);
+
+    bridge.dispose();
+  });
+
+  it("R6-9 (msg=054816b4): stages newer sourceRevision initState behind external uncertain old init, reconciling both never-reached-server (creating full v2 defaults before queued v2 edits) and committed-lost-answer (delivering v1 snapshot without second init)", async () => {
+    const engineRuntime = await prepare();
+    const guestSourceV1 = `
+      export default function AppV1() {
+        const [sharedNote] = useSharedState("sharedNote", "v1-default");
+        const [ticked, setTicked] = useSharedState("ticked", false);
+        return (
+          <Stack>
+            <Text>{"v1:" + sharedNote + ":" + String(ticked)}</Text>
+            <Button onClick={() => setTicked(true)}>Tick</Button>
+          </Stack>
+        );
+      }
+    `;
+    const guestSourceV2 = `
+      export default function AppV2() {
+        const [sharedNote] = useSharedState("sharedNote", "v2-default");
+        const [savedNote] = useSharedState("savedNote", "v2-extra-default");
+        const [ticked, setTicked] = useSharedState("ticked", false);
+        return (
+          <Stack>
+            <Text>{"v2:" + sharedNote + ":" + savedNote + ":" + String(ticked)}</Text>
+            <Button onClick={() => setTicked(true)}>Tick</Button>
+          </Stack>
+        );
+      }
+    `;
+
+    type ButtonTreeNode = { i: string; e: { click: { h: number; e: number } } };
+    const findButtonNode = (nodes: readonly unknown[]): ButtonTreeNode | null => {
+      for (const n of nodes) {
+        if (typeof n === "object" && n !== null) {
+          const rec = n as Record<string, unknown>;
+          if (rec.g === "c" && rec.t === "Button") {
+            return rec as unknown as ButtonTreeNode;
+          }
+          if (Array.isArray(rec.c)) {
+            const found = findButtonNode(rec.c);
+            if (found) return found;
+          }
+        }
+      }
+      return null;
+    };
+    const findButtonInTree = (nodes: readonly Record<string, unknown>[]): ButtonTreeNode => {
+      const found = findButtonNode(nodes);
+      if (!found) throw new Error("Button not found in guest tree");
+      return found;
+    };
+
+    const driveSurfaceResult = (
+      bridge: ReturnType<typeof createSurfaceHostBridge>,
+      surface: ReturnType<typeof engineRuntime.createSurface>,
+      result: ReturnType<typeof surface.setSource>,
+      kind: "source" | "dispatch",
+      initStatusLog: Array<{ id: string; receipt: BridgeStateReceipt }>,
+    ): void => {
+      bridge.onResult(
+        result as unknown as BridgeFrameResultLike,
+        kind,
+        result.frame
+          ? { revisionSpace: "authority", sourceRevision: result.frame.envelope.sourceRevision, surface }
+          : { surface },
+      );
+      for (const eff of result.effects) {
+        if (eff.type === "initState" || eff.type === "proposeState") {
+          bridge.adapters.proposeState(eff as BridgeStateEffect, (receipt) => {
+            if (eff.type === "initState") {
+              initStatusLog.push({ id: eff.operationId, receipt });
+            }
+            const applied = surface.applyState(receipt as Parameters<typeof surface.applyState>[0]);
+            driveSurfaceResult(bridge, surface, applied, "source", initStatusLog);
+          });
+        }
+      }
+    };
+
+    // ---- Order 1 ("request"): v1 `init` NEVER reached server -> source switches to v2 -> user also clicks `Tick` on v2 while
+    //      init is still unconfirmed -> retry reconciles v1 (`STALE_EVENT`), immediately sends v2 `create-if-absent` with full
+    //      v2 defaults (`revision: 1`), and ONLY THEN promotes the held v2 `Tick` edit (`revision: 2`)! ----
+    {
+      let serverSourceRev = 1;
+      const dynamicAuthority: SourceAuthority = {
+        current: () => serverSourceRev,
+      };
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: dynamicAuthority });
+      const sentWireProposals: ProposeStateInput[] = [];
+      const outcomes: BridgeInteractionOutcomeEvent[] = [];
+      let failInitCount = 2; // Fail v1 initial attempt AND v1 auto-retry on v2 mount so we also test user clicking `Tick` while v2 init is waiting!
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r6-9-request-order",
+        onInteractionOutcome: (ev) => outcomes.push(ev),
+        transport: {
+          async sendStateProposal(input) {
+            sentWireProposals.push(input);
+            if (input.operations[0]?.op === "init" && failInitCount > 0) {
+              failInitCount -= 1;
+              throw new Error("connection broke before server");
+            }
+            return authEngine.proposeState("viewer:alice", input);
+          },
+        },
+      });
+      const unsubEnginePush1 = authEngine.subscribe((ev) => {
+        bridge.applyPush({
+          identity: ev.identity,
+          revision: ev.revision,
+          state: ev.state,
+          cause: ev.cause,
+        });
+      });
+      const initReceipts: Array<{ id: string; receipt: BridgeStateReceipt }> = [];
+      const s = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: false, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const unsubState = bridge.adapters.subscribeState(IDENTITY.surfaceId, (receipt) => {
+        const applied = s.applyState(receipt as Parameters<typeof s.applyState>[0]);
+        driveSurfaceResult(bridge, s, applied, "source", initReceipts);
+      });
+
+      // 1. Mount v1 -> `init1` fails before reaching server (`revision` on server is still 0)
+      const r1 = s.setSource({ revision: 1, source: guestSourceV1, finished: true });
+      const init1Id = r1.effects.find((e) => e.type === "initState")!.operationId;
+      driveSurfaceResult(bridge, s, r1, "source", initReceipts);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "probe")).toMatchObject({
+        kind: "status",
+        currentRevision: 0,
+        currentState: {},
+      });
+      expect(initReceipts.at(-1)?.receipt).toMatchObject({ type: "uncertain", operationId: init1Id });
+
+      // 2. Server publishes v2 (`serverSourceRev = 2`); `s` updates to v2 -> `init2` stages behind `init1` (and Attempt 2 of `init1` also fails)
+      serverSourceRev = 2;
+      const r2 = s.setSource({ revision: 2, source: guestSourceV2, finished: true });
+      const init2Id = r2.effects.find((e) => e.type === "initState")!.operationId;
+      expect(init2Id).not.toBe(init1Id);
+      driveSurfaceResult(bridge, s, r2, "source", initReceipts);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sentWireProposals.map((p) => `${p.operationId}@${p.sourceRevision}`)).toEqual([
+        `${init1Id}@1`,
+        `${init1Id}@1`,
+      ]);
+      expect(initReceipts.some((entry) => entry.receipt.type === "denied")).toBe(false);
+      expect(initReceipts.at(-1)?.receipt).toMatchObject({ type: "uncertain", operationId: init2Id });
+
+      // 3. User clicks `Tick` on v2 WHILE initialization is STILL unconfirmed: MUST stay held in queue (not sent at rev 0!)
+      const frameBeforeClick = s.current()!;
+      const btn = findButtonInTree(frameBeforeClick.tree as unknown as readonly Record<string, unknown>[]);
+      const clickRes = s.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: frameBeforeClick.envelope.runtimeEpoch,
+        frameRevision: frameBeforeClick.envelope.frameRevision,
+        nodeId: btn.i,
+        name: "click",
+        handler: btn.e.click.h,
+        args: [],
+      });
+      const editV2Id = clickRes.effects.find((e) => e.type === "proposeState")!.operationId;
+      driveSurfaceResult(bridge, s, clickRes, "dispatch", initReceipts);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sentWireProposals).toHaveLength(2);
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "probe")).toMatchObject({
+        kind: "status",
+        currentRevision: 0,
+        currentState: {},
+      });
+
+      // 4. Network recovers -> `retryUncertainWriteWithStatus()` reconciles `init1` (`STALE_EVENT`), immediately sends `init2`
+      //    (`sourceRevision: 2`, full v2 defaults -> `revision: 1`), and ONLY THEN sends `editV2Id` (`expectedRevision: 1` -> `revision: 2`)!
+      const manualRetry = bridge.retryUncertainWriteWithStatus(undefined, undefined, { resetBudget: true });
+      expect(manualRetry).toEqual({ ok: true, id: init1Id, attempts: 2 });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(sentWireProposals.map((p) => `${p.operationId}@src${p.sourceRevision}:exp${p.expectedRevision}:${p.operations[0]!.op}`)).toEqual([
+        `${init1Id}@src1:exp0:init`,
+        `${init1Id}@src1:exp0:init`,
+        `${init1Id}@src1:exp0:init`,
+        `${init2Id}@src2:exp0:init`,
+        `${editV2Id}@src2:exp1:set`,
+      ]);
+      // Zero premature `denied` receipt on `initState`: settled cleanly with `snapshot`!
+      expect(initReceipts.some((entry) => entry.receipt.type === "denied")).toBe(false);
+      expect(initReceipts.some((entry) => entry.id === init2Id && entry.receipt.type === "snapshot")).toBe(true);
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "probe")).toMatchObject({
+        kind: "status",
+        currentRevision: 2,
+        currentState: {
+          sharedNote: "v2-default",
+          savedNote: "v2-extra-default",
+          ticked: true,
+        },
+      });
+      expect(s.current()?.envelope.stateRevision).toBe(2);
+      expect(JSON.stringify(s.current()?.tree)).toContain("v2:v2-default:v2-extra-default:true");
+      expect(outcomes.find((o) => o.kind === "write" && o.operationId === editV2Id)).toMatchObject({
+        result: "saved",
+      });
+
+      unsubEnginePush1();
+      unsubState();
+      s.dispose();
+      bridge.dispose();
+    }
+
+    // ---- Order 2 ("answer"): v1 `init` COMMITTED on server at `revision: 1`, HTTP answer lost -> source switches to v2
+    //      (+ tentative user click on v2 before reconciliation) -> v1 `init` retry reconciles via server idempotency (`revision: 1`),
+    //      delivers `snapshot` to v2 `init` WITHOUT sending a second `init`, locally withdraws tentative edit (`concurrent-state`),
+    //      and subsequent v2 click saves cleanly at `revision: 2`! ----
+    {
+      let serverSourceRev = 1;
+      const dynamicAuthority: SourceAuthority = {
+        current: () => serverSourceRev,
+      };
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: dynamicAuthority });
+      const sentWireProposals: ProposeStateInput[] = [];
+      const outcomes: BridgeInteractionOutcomeEvent[] = [];
+      let loseCommittedAnswerCount = 1;
+      let failBeforeServerCount = 1;
+      let suppressPush = false;
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-r6-9-answer-order",
+        onInteractionOutcome: (ev) => outcomes.push(ev),
+        transport: {
+          async sendStateProposal(input) {
+            sentWireProposals.push(input);
+            if (input.operations[0]?.op === "init" && loseCommittedAnswerCount > 0) {
+              loseCommittedAnswerCount -= 1;
+              suppressPush = true;
+              try {
+                const committed = authEngine.proposeState("viewer:alice", input);
+                expect(committed.kind).toBe("accepted");
+              } finally {
+                suppressPush = false;
+              }
+              throw new Error("response lost after server commit");
+            }
+            if (input.operations[0]?.op === "init" && failBeforeServerCount > 0) {
+              failBeforeServerCount -= 1;
+              throw new Error("still offline on v2 mount");
+            }
+            return authEngine.proposeState("viewer:alice", input);
+          },
+        },
+      });
+      const unsubEnginePush2 = authEngine.subscribe((ev) => {
+        if (suppressPush) return;
+        bridge.applyPush({
+          identity: ev.identity,
+          revision: ev.revision,
+          state: ev.state,
+          cause: ev.cause,
+        });
+      });
+      const initReceipts: Array<{ id: string; receipt: BridgeStateReceipt }> = [];
+      const s = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: false, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const unsubState = bridge.adapters.subscribeState(IDENTITY.surfaceId, (receipt) => {
+        const applied = s.applyState(receipt as Parameters<typeof s.applyState>[0]);
+        driveSurfaceResult(bridge, s, applied, "source", initReceipts);
+      });
+
+      // 1. v1 `init` commits `{ sharedNote: "v1-default", ticked: false }` at `revision: 1`, answer lost -> `uncertain`
+      const r1 = s.setSource({ revision: 1, source: guestSourceV1, finished: true });
+      const init1Id = r1.effects.find((e) => e.type === "initState")!.operationId;
+      driveSurfaceResult(bridge, s, r1, "source", initReceipts);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "probe")).toMatchObject({
+        kind: "status",
+        currentRevision: 1,
+        currentState: { sharedNote: "v1-default", ticked: false },
+      });
+      expect(s.current()?.envelope.stateRevision).toBe(0);
+
+      // 2. Server publishes v2 (`serverSourceRev = 2`); `s` switches to v2 while still offline -> `init2` stages behind `init1`
+      serverSourceRev = 2;
+      const r2 = s.setSource({ revision: 2, source: guestSourceV2, finished: true });
+      const init2Id = r2.effects.find((e) => e.type === "initState")!.operationId;
+      driveSurfaceResult(bridge, s, r2, "source", initReceipts);
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Tentative click on v2 before `init1`'s committed state is known:
+      const f2 = s.current()!;
+      const btnTentative = findButtonInTree(f2.tree as unknown as readonly Record<string, unknown>[]);
+      const tentativeClick = s.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: f2.envelope.runtimeEpoch,
+        frameRevision: f2.envelope.frameRevision,
+        nodeId: btnTentative.i,
+        name: "click",
+        handler: btnTentative.e.click.h,
+        args: [],
+      });
+      const tentativeEditId = tentativeClick.effects.find((e) => e.type === "proposeState")!.operationId;
+      driveSurfaceResult(bridge, s, tentativeClick, "dispatch", initReceipts);
+
+      // 3. Reconcile -> `init1` replays its frozen ID, hits server idempotency (`accepted` rev 1), fans out `snapshot` to `init2`,
+      //    NEVER sends `init2` on wire, and withdraws `tentativeEditId` as `concurrent-state`!
+      const retryRes = bridge.retryUncertainWriteWithStatus(undefined, undefined, { resetBudget: true });
+      expect(retryRes).toEqual({ ok: true, id: init1Id, attempts: 2 });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(sentWireProposals.map((p) => p.operationId)).toEqual([init1Id, init1Id, init1Id]);
+      expect(initReceipts.some((entry) => entry.id === init2Id && entry.receipt.type === "snapshot")).toBe(true);
+      expect(outcomes.find((o) => o.kind === "write" && o.operationId === tentativeEditId)).toMatchObject({
+        result: "withdrawn",
+        reason: "concurrent-state",
+      });
+      expect(s.current()?.envelope.stateRevision).toBe(1);
+      // Confirmed `sharedNote` from v1 ("v1-default") + v2's default fallback ("v2-extra-default") + `ticked: false`!
+      expect(JSON.stringify(s.current()?.tree)).toContain("v2:v1-default:v2-extra-default:false");
+
+      // 4. Subsequent click on v2 now stands on confirmed `revision: 1` and saves cleanly at `revision: 2`!
+      const fConfirmed = s.current()!;
+      const btnConfirmed = findButtonInTree(fConfirmed.tree as unknown as readonly Record<string, unknown>[]);
+      const postClick = s.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: fConfirmed.envelope.runtimeEpoch,
+        frameRevision: fConfirmed.envelope.frameRevision,
+        nodeId: btnConfirmed.i,
+        name: "click",
+        handler: btnConfirmed.e.click.h,
+        args: [],
+      });
+      driveSurfaceResult(bridge, s, postClick, "dispatch", initReceipts);
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(authEngine.getRequestStatus("viewer:alice", IDENTITY, "probe")).toMatchObject({
+        kind: "status",
+        currentRevision: 2,
+        currentState: { sharedNote: "v1-default", ticked: true },
+      });
+      expect(JSON.stringify(s.current()?.tree)).toContain("v2:v1-default:v2-extra-default:true");
+
+      unsubEnginePush2();
+      unsubState();
+      s.dispose();
+      bridge.dispose();
     }
   });
 });

@@ -87,6 +87,7 @@ export type BridgeStateReceipt = {
       readonly operationId: string;
       readonly code?: "STATE_UNCERTAIN" | "FORBIDDEN" | "RETRY_BUDGET_EXHAUSTED";
       readonly reason?: string;
+      readonly suspensionCause?: SuspensionCause;
     }
   | {
       readonly type: "withdrawn";
@@ -405,6 +406,7 @@ interface InitReplyWaiter {
 
 interface InFlightStateTrack {
   readonly operationId: string;
+  readonly sourceRevision: number;
   readonly isInit: boolean;
   readonly dispatchSeq: number;
   readonly draftOperations: readonly StateOperation[];
@@ -414,6 +416,13 @@ interface InFlightStateTrack {
   timerId: unknown | null;
   sendGeneration: number;
   handedToTransport: boolean;
+}
+
+interface QueuedInitTrack {
+  readonly sourceRevision: number;
+  readonly primaryOperationId: string;
+  readonly primaryReply: (receipt: BridgeStateReceipt) => void;
+  readonly waiters: InitReplyWaiter[];
 }
 
 interface InFlightActionTrack {
@@ -478,7 +487,7 @@ function asReceiptState(state: JsonObject): Record<string, JsonValue> {
  */
 export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): SurfaceHostBridge {
   const { identity, transport } = options;
-  const now = options.now ?? (() => Date.now());
+  const now = () => (options.now ? options.now() : Date.now());
   const scheduler = options.scheduler ?? defaultScheduler();
   const actorId = typeof options.actorId === "string" && options.actorId.length > 0 ? options.actorId : undefined;
   const where = {
@@ -523,6 +532,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
   >();
   const inFlightStates = new Map<string, InFlightStateTrack>();
   const sentLocalOperationIds = new Set<string>();
+  let queuedInitTrack: QueuedInitTrack | null = null;
   let inFlightAction: InFlightActionTrack | null = null;
   let waitingAction: WaitingActionTrack | null = null;
 
@@ -719,6 +729,16 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           reason,
         });
       }
+      if (queuedInitTrack) {
+        for (const waiter of queuedInitTrack.waiters) {
+          invokeReplySafely(waiter.reply, {
+            ...where,
+            type: "uncertain",
+            operationId: waiter.operationId,
+            reason,
+          });
+        }
+      }
       if (track.retryResultListeners.length > 0) {
         const listeners = track.retryResultListeners.splice(0, track.retryResultListeners.length);
         for (const listener of listeners) {
@@ -742,6 +762,16 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         operationId: waiter.operationId,
         reason,
       });
+    }
+    if (queuedInitTrack) {
+      for (const waiter of queuedInitTrack.waiters) {
+        invokeReplySafely(waiter.reply, {
+          ...where,
+          type: "uncertain",
+          operationId: waiter.operationId,
+          reason,
+        });
+      }
     }
     if (track.retryResultListeners.length > 0) {
       const listeners = track.retryResultListeners.splice(0, track.retryResultListeners.length);
@@ -868,10 +898,62 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     }
   };
 
+  const settleQueuedInitSnapshotIfConfirmed = (): void => {
+    if (!queuedInitTrack || session.currentStateRevision <= 0) return;
+    const settled = queuedInitTrack;
+    queuedInitTrack = null;
+    const snapRev = session.currentStateRevision;
+    const snapState = session.view().confirmed;
+    for (const waiter of settled.waiters) {
+      invokeReplySafely(waiter.reply, {
+        ...where,
+        type: "snapshot",
+        operationId: waiter.operationId,
+        revision: snapRev,
+        state: snapState,
+      });
+    }
+  };
+
+  const retireSupersededQueuedInitForSource = (nextSourceRev: number): void => {
+    if (!queuedInitTrack || queuedInitTrack.sourceRevision === nextSourceRev) return;
+    const superseded = queuedInitTrack;
+    queuedInitTrack = null;
+    const activeExternalTrack = Array.from(inFlightStates.values())[0];
+    if (activeExternalTrack) {
+      for (const w of superseded.waiters) {
+        if (!activeExternalTrack.initWaiters.some((existing) => existing.operationId === w.operationId)) {
+          activeExternalTrack.initWaiters.push(w);
+        }
+      }
+      return;
+    }
+    for (const waiter of superseded.waiters) {
+      invokeReplySafely(waiter.reply, {
+        ...where,
+        type: "denied",
+        operationId: waiter.operationId,
+        code: "STALE_EVENT",
+      });
+    }
+  };
+
   const promoteNextQueuedWriteIfOutbound = (): void => {
-    if (disposed || inFlightAction !== null || session.isExternalCapabilitiesSuspended) return;
+    if (disposed) return;
+    settleQueuedInitSnapshotIfConfirmed();
+    if (inFlightAction !== null || session.isExternalCapabilitiesSuspended) return;
+    if (!session.currentOutboundProposal() && queuedInitTrack !== null && session.currentStateRevision === 0) {
+      session.promoteStagedInitIfIdle();
+      drainDiagnostics();
+    }
     const outbound = session.currentOutboundProposal();
     if (!outbound || inFlightStates.has(outbound.operationId)) return;
+    if (queuedInitTrack && queuedInitTrack.primaryOperationId === outbound.operationId) {
+      const staged = queuedInitTrack;
+      queuedInitTrack = null;
+      startOutboundWrite(outbound, staged.primaryReply, true, 0, outbound.operations, staged.waiters);
+      return;
+    }
     const queued = queuedStateReplies.get(outbound.operationId);
     if (!queued) return;
     queuedStateReplies.delete(outbound.operationId);
@@ -967,6 +1049,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             state: snapState,
           });
         }
+        settleQueuedInitSnapshotIfConfirmed();
         flushWriteRetryListeners({
           ...where,
           type: "snapshot",
@@ -976,13 +1059,38 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         });
       } else {
         const deniedOutcome = withIdentity as Extract<ProposeStateOutcome, { kind: "denied" }>;
-        for (const waiter of track.initWaiters) {
-          invokeReplySafely(waiter.reply, {
-            ...where,
-            type: "denied",
-            operationId: waiter.operationId,
-            code: deniedOutcome.code,
-          });
+        const nextInitTakingOver =
+          queuedInitTrack !== null &&
+          queuedInitTrack.sourceRevision === latestSourceRevision &&
+          session.currentStateRevision === 0;
+        if (nextInitTakingOver && queuedInitTrack) {
+          for (const waiter of track.initWaiters) {
+            if (!queuedInitTrack.waiters.some((w) => w.operationId === waiter.operationId)) {
+              queuedInitTrack.waiters.push(waiter);
+            }
+          }
+          if (session.isExternalCapabilitiesSuspended) {
+            const frozenCause = session.suspensionCause ?? "unknown";
+            for (const waiter of queuedInitTrack.waiters) {
+              invokeReplySafely(waiter.reply, {
+                ...where,
+                type: "uncertain",
+                operationId: waiter.operationId,
+                code: "FORBIDDEN",
+                reason: "External capabilities are suspended",
+                suspensionCause: frozenCause,
+              });
+            }
+          }
+        } else {
+          for (const waiter of track.initWaiters) {
+            invokeReplySafely(waiter.reply, {
+              ...where,
+              type: "denied",
+              operationId: waiter.operationId,
+              code: deniedOutcome.code,
+            });
+          }
         }
         flushWriteRetryListeners({
           ...where,
@@ -1071,8 +1179,12 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         code: withIdentity.code,
       };
       invokeReplySafely(track.reply, deniedReceipt);
-      for (const waiter of track.initWaiters) {
-        if (session.currentStateRevision > 0) {
+      const nextInitTakingOver =
+        queuedInitTrack !== null &&
+        queuedInitTrack.sourceRevision === latestSourceRevision &&
+        session.currentStateRevision === 0;
+      if (session.currentStateRevision > 0) {
+        for (const waiter of track.initWaiters) {
           invokeReplySafely(waiter.reply, {
             ...where,
             type: "snapshot",
@@ -1080,7 +1192,16 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             revision: session.currentStateRevision,
             state: session.view().confirmed,
           });
-        } else {
+        }
+        settleQueuedInitSnapshotIfConfirmed();
+      } else if (nextInitTakingOver && queuedInitTrack) {
+        for (const waiter of track.initWaiters) {
+          if (!queuedInitTrack.waiters.some((w) => w.operationId === waiter.operationId)) {
+            queuedInitTrack.waiters.push(waiter);
+          }
+        }
+      } else {
+        for (const waiter of track.initWaiters) {
           invokeReplySafely(waiter.reply, {
             ...where,
             type: "denied",
@@ -1143,7 +1264,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     isInit: boolean,
     seq: number,
     draftOperations: readonly StateOperation[] = proposal.operations,
+    initialWaiters?: readonly InitReplyWaiter[],
   ): void => {
+    const resolvedInitWaiters: InitReplyWaiter[] = isInit
+      ? initialWaiters
+        ? [...initialWaiters]
+        : [{ operationId: proposal.operationId, reply }]
+      : [];
     // R6-1: Live suspension gate immediately before first transport handoff!
     if (session.isExternalCapabilitiesSuspended) {
       const frozenCause: SuspensionCause = session.suspensionCause ?? "unknown";
@@ -1163,24 +1290,34 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           local: true,
           suspensionCause: frozenCause,
         });
+        invokeReplySafely(reply, {
+          ...where,
+          type: "denied",
+          operationId: proposal.operationId,
+          code: "FORBIDDEN",
+        });
+      } else {
+        for (const waiter of resolvedInitWaiters) {
+          invokeReplySafely(waiter.reply, {
+            ...where,
+            type: "denied",
+            operationId: waiter.operationId,
+            code: "FORBIDDEN",
+          });
+        }
       }
-      invokeReplySafely(reply, {
-        ...where,
-        type: "denied",
-        operationId: proposal.operationId,
-        code: "FORBIDDEN",
-      });
       settleWaitingActionIfResolved();
       return;
     }
 
     const track: InFlightStateTrack = {
       operationId: proposal.operationId,
+      sourceRevision: proposal.sourceRevision,
       isInit,
       dispatchSeq: seq,
       draftOperations,
       reply,
-      initWaiters: isInit ? [{ operationId: proposal.operationId, reply }] : [],
+      initWaiters: resolvedInitWaiters,
       retryResultListeners: [],
       timerId: null,
       sendGeneration: 1,
@@ -1478,10 +1615,9 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     actionTrack.handedToTransport = true;
     session.markActionHandedToTransport(actionTrack.requestId);
 
-    const sendFn = transport.sendAction!;
     let attemptPromise: Promise<EmitActionOutcome>;
     try {
-      attemptPromise = Promise.resolve(sendFn(actionTrack.frozenRequest, actionTrack.frozenGesture));
+      attemptPromise = Promise.resolve(transport.sendAction!(actionTrack.frozenRequest, actionTrack.frozenGesture));
     } catch (syncErr) {
       attemptPromise = Promise.reject(syncErr);
     }
@@ -1728,6 +1864,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       ...(push.origin ? { origin: push.origin } : {}),
     });
     drainDiagnostics();
+    settleQueuedInitSnapshotIfConfirmed();
     settleWaitingActionIfResolved();
 
     const receipt: BridgeStateReceipt = {
@@ -1794,6 +1931,20 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             draftOperations: track.draftOperations,
           });
         }
+      }
+    }
+    if (queuedInitTrack) {
+      const carriedInit = queuedInitTrack;
+      queuedInitTrack = null;
+      const remainingExternalTrack = Array.from(inFlightStates.values())[0];
+      if (remainingExternalTrack) {
+        for (const w of carriedInit.waiters) {
+          if (!remainingExternalTrack.initWaiters.some((existing) => existing.operationId === w.operationId)) {
+            remainingExternalTrack.initWaiters.push(w);
+          }
+        }
+      } else {
+        deferredInitDenials.push(...carriedInit.waiters);
       }
     }
 
@@ -1989,19 +2140,80 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         // active track and deliver the outcome under this caller's own `effect.operationId` without sending a
         // second `initState` write, and without treating `revision 0` or defaults as initialized (`msg=47cee363` & `R6-6`).
         const activeInitOrZeroTrack = Array.from(inFlightStates.values())[0];
-        if (activeInitOrZeroTrack) {
-          const existingIdx = activeInitOrZeroTrack.initWaiters.findIndex((w) => w.operationId === effect.operationId);
-          if (existingIdx >= 0) {
-            activeInitOrZeroTrack.initWaiters[existingIdx] = { operationId: effect.operationId, reply };
-          } else {
-            activeInitOrZeroTrack.initWaiters.push({ operationId: effect.operationId, reply });
+        if (activeInitOrZeroTrack || inFlightAction !== null) {
+          if (activeInitOrZeroTrack && activeInitOrZeroTrack.sourceRevision === effect.sourceRevision) {
+            const existingIdx = activeInitOrZeroTrack.initWaiters.findIndex((w) => w.operationId === effect.operationId);
+            if (existingIdx >= 0) {
+              activeInitOrZeroTrack.initWaiters[existingIdx] = { operationId: effect.operationId, reply };
+            } else {
+              activeInitOrZeroTrack.initWaiters.push({ operationId: effect.operationId, reply });
+            }
+            if (session.inFlightStatus === "uncertain") {
+              if (activeInitOrZeroTrack.isInit) {
+                // R6-6: Genuine `initState` retry/new-waiter arrival at the SAME `sourceRevision` while canonical
+                // `init` is `uncertain` re-transmits the EXACT frozen canonical `init` proposal and fans out the
+                // terminal snapshot/denial to all waiters under their own `operationId`s!
+                const retried = retryWriteTrack(activeInitOrZeroTrack);
+                if (!retried.ok && !disposed && (retried.code === "FORBIDDEN" || retried.code === "RETRY_BUDGET_EXHAUSTED")) {
+                  invokeReplySafely(reply, {
+                    ...where,
+                    type: "uncertain",
+                    operationId: effect.operationId,
+                    code: retried.code,
+                    reason: retried.message,
+                    ...(retried.suspensionCause !== undefined ? { suspensionCause: retried.suspensionCause } : {}),
+                  });
+                }
+              } else {
+                invokeReplySafely(reply, {
+                  ...where,
+                  type: "uncertain",
+                  operationId: effect.operationId,
+                  reason: "Initial state request is awaiting uncertain recovery",
+                });
+              }
+            }
+            return;
           }
-          if (session.inFlightStatus === "uncertain") {
+
+          // R6-9: Authoritative `sourceRevision` advanced while an older external revision-0 request is still out!
+          // Distinguish waiters by authoritative `sourceRevision`: keep the external request's frozen ID/envelope
+          // intact for reconciliation, and stage the newer version's own `create-if-absent` (`operationId`,
+          // `sourceRevision`, `defaults`) behind it so `STALE_EVENT` on the older request immediately launches
+          // the newer version's `create-if-absent` ahead of any queued new-version user edits!
+          if (queuedInitTrack && queuedInitTrack.sourceRevision === effect.sourceRevision) {
+            const existingIdx = queuedInitTrack.waiters.findIndex((w) => w.operationId === effect.operationId);
+            if (existingIdx >= 0) {
+              queuedInitTrack.waiters[existingIdx] = { operationId: effect.operationId, reply };
+            } else {
+              queuedInitTrack.waiters.push({ operationId: effect.operationId, reply });
+            }
+          } else {
+            const staged = session.stageCreateIfAbsentProposal(effect.defaults as JsonObject, effect.operationId);
+            drainDiagnostics();
+            if (!staged) {
+              const code = session.isExternalCapabilitiesSuspended || !session.canUseExternalCapabilities
+                ? "FORBIDDEN"
+                : "INVALID_STATE_PAYLOAD";
+              invokeReplySafely(reply, {
+                ...where,
+                type: "denied",
+                operationId: effect.operationId,
+                code,
+              });
+              return;
+            }
+            const carriedWaiters = queuedInitTrack ? [...queuedInitTrack.waiters] : [];
+            queuedInitTrack = {
+              sourceRevision: effect.sourceRevision,
+              primaryOperationId: staged.operationId,
+              primaryReply: reply,
+              waiters: [{ operationId: effect.operationId, reply }, ...carriedWaiters],
+            };
+          }
+
+          if (activeInitOrZeroTrack && session.inFlightStatus === "uncertain") {
             if (activeInitOrZeroTrack.isInit) {
-              // R6-6: Genuine `initState` retry/new-waiter arrival while the canonical `init` is `uncertain`
-              // re-transmits the EXACT frozen canonical `init` proposal (keeping `activeInitOrZeroTrack.operationId`,
-              // never creating a second `init` write with the waiter's ID) and fans out the terminal snapshot/denial
-              // to all waiters under their own `operationId`s!
               const retried = retryWriteTrack(activeInitOrZeroTrack);
               if (!retried.ok && !disposed && (retried.code === "FORBIDDEN" || retried.code === "RETRY_BUDGET_EXHAUSTED")) {
                 invokeReplySafely(reply, {
@@ -2010,6 +2222,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                   operationId: effect.operationId,
                   code: retried.code,
                   reason: retried.message,
+                  ...(retried.suspensionCause !== undefined ? { suspensionCause: retried.suspensionCause } : {}),
                 });
               }
             } else {
@@ -2020,6 +2233,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                 reason: "Initial state request is awaiting uncertain recovery",
               });
             }
+          } else if (inFlightAction && inFlightAction.uncertain) {
+            invokeReplySafely(reply, {
+              ...where,
+              type: "uncertain",
+              operationId: effect.operationId,
+              reason: "Initial state request is awaiting uncertain action recovery",
+            });
           }
           return;
         }
@@ -2066,6 +2286,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               operationId: effect.operationId,
               code: retried.code,
               reason: retried.message,
+              ...(retried.suspensionCause !== undefined ? { suspensionCause: retried.suspensionCause } : {}),
             });
           }
         }
@@ -2083,6 +2304,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             operationId: effect.operationId,
             code: retried.code,
             reason: retried.message,
+            ...(retried.suspensionCause !== undefined ? { suspensionCause: retried.suspensionCause } : {}),
           });
         }
         return;
@@ -2585,6 +2807,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           if (env) {
             const authRev =
               info?.sourceRevision !== undefined && info.sourceRevision !== null ? info.sourceRevision : env.sourceRevision;
+            retireSupersededQueuedInitForSource(authRev);
             latestSourceRevision = authRev;
             committedFrame = {
               sourceRevision: authRev,
@@ -2855,6 +3078,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       }
       const runtimeEpoch = params.runtimeEpoch ?? 1;
       const frameRevision = params.frameRevision ?? 0;
+      retireSupersededQueuedInitForSource(params.sourceRevision);
       session.bindSource({
         sourceRevision: params.sourceRevision,
         runtimeEpoch,
@@ -3060,6 +3284,11 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           }
         }
       }
+      if (queuedInitTrack && inFlightStates.size === 0 && (inFlightAction === null || !inFlightAction.handedToTransport)) {
+        const unhandedQueuedInit = queuedInitTrack;
+        queuedInitTrack = null;
+        deferredInitDenials.push(...unhandedQueuedInit.waiters);
+      }
 
       let deferredCancelledAction: InFlightActionTrack | null = null;
       if (inFlightAction && !inFlightAction.handedToTransport) {
@@ -3172,6 +3401,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       plannedActions.clear();
       coalescedStateReplies.clear();
       queuedStateReplies.clear();
+      queuedInitTrack = null;
       waitingAction = null;
       stateListeners.clear();
     },

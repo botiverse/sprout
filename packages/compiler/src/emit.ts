@@ -1,0 +1,723 @@
+/**
+ * Tokens -> the JavaScript the sandbox runs, one top-level statement at a time.
+ *
+ * The parser (the sucrase fork next door) gives a flat token list with positions into
+ * the source; there is no syntax tree. Emitting is one walk over the tokens of a
+ * statement: plain code is copied as it stands, and only three things are rewritten:
+ *   - JSX becomes `h(Tag, props, ...children)` (the sandbox runtime's h / Fragment),
+ *   - TypeScript-only tokens are left out (the parser marks them `isType`),
+ *   - `export default` becomes `exports.default = ...`, other `export`s lose the
+ *     keyword, and an `import` becomes `require("name")`, which the sandbox rejects with
+ *     its own message.
+ * Not rewritten, unlike sucrase's transform: optional chaining, `??`, class fields
+ * (QuickJS runs them as they are) and TypeScript that needs code of its own (enum,
+ * namespace, parameter properties). Source maps are not produced.
+ */
+import { formatJSXStringValueLiteral, formatJSXTextLiteral } from "./sucrase/jsxText";
+import { IdentifierRole } from "./sucrase/parser/tokenizer/index";
+import type { Token } from "./sucrase/parser/tokenizer/index";
+import type { Scope } from "./sucrase/parser/tokenizer/state";
+import { ContextualKeyword } from "./sucrase/parser/tokenizer/keywords";
+import { TokenType as tt } from "./sucrase/parser/tokenizer/types";
+
+export interface CompiledStatement {
+  code: string;
+  /** Names the statement declares at the top level, in source order. */
+  names: string[];
+  /** The statement only declares (const / let / var / function / class / export /
+   *  import). Anything else at the top level (a call, a loop, an `if`) acts on what is
+   *  already there, so it must not be run again and again while the block streams. */
+  declaration: boolean;
+  /** The statement is the program's `export default`. */
+  exportsDefault?: boolean;
+  /** With cells: every name the statement reads (see StreamCompiler, late names). */
+  accessed?: string[];
+}
+
+// One emit at a time (the parser it follows is a module-level singleton too).
+let src = "";
+let toks: Token[] = [];
+let i = 0;
+/** End of the source text that has been copied or deliberately left out. */
+let last = 0;
+let out: string[] = [];
+
+const PLAIN_KEY = /^[A-Za-z_$][\w$]*$/;
+
+// ---------------------------------------------------------------------------
+// Cells: a closed JSX element is evaluated once.
+//
+// A stream only appends, so an element whose closing tag has been read never changes.
+// With a CellContext the emitter writes, in place of such an element,
+//     __c("start-end", [free names])
+// and hands its code over on its own, as a function of those names (CellDefinition):
+// the sandbox compiles it once, however often the statement around it is loaded again,
+// and `__c` returns the element object of the previous run when the values of the names
+// are the same: the h() calls inside are not made again. (Without `hoisted` the code
+// stays in place: __c("start-end", [free names], () => h(...)).)
+// What makes that sound is decided here, per element:
+//   - the dependency list is every name the element reads that is declared somewhere
+//     the element can see (a local, a parameter, a top-level name of the program); names
+//     that are declared nowhere are the sandbox's globals (hooks, host components) and
+//     are not compared;
+//   - no cell when a name it reads is declared after it, may not be initialized yet, or
+//     is assigned to after the element (a closure made inside would see the later
+//     value); none around `await` / `yield`, a clock or a random number, and none
+//     around `this` / `arguments` when the code moves into a function of its own.
+// Functions written in a component body (`function vote(i) {...}`,
+// `const submit = () => {...}`, the argument of useCallback) are new objects on every
+// run, which would make every cell that mentions them miss. They are tagged with what
+// they close over: __f("start-end", [captured names], fn). Two functions of the same
+// place whose captured values are the same are the same function to a cell.
+// ---------------------------------------------------------------------------
+
+export interface CellContext {
+  /** End of the real text in the parser's input: tokens after it were written by the parser. */
+  realLength: number;
+  /** The parser's scopes (every statement's, ordered by their end). */
+  scopes: readonly Scope[];
+  /** Top-level names declared by the statements before the one being emitted. */
+  topLevel: ReadonlySet<string>;
+  /** An element gets a cell when it holds at least this many elements (itself included). */
+  minElements: number;
+  /** Also inside functions nested in a component (`.map((row) => <Row ... />)`). */
+  callbacks: boolean;
+  /** Emitted code of closed elements and tagged functions, by their start in the source. */
+  memo: Map<number, CellMemo>;
+  /** Report the names the statement reads (for statements that will not be emitted again). */
+  collectAccessed: boolean;
+  /** The code of the cells goes here instead of staying in the statement. */
+  hoisted: CellDefinition[] | null;
+}
+
+/** The code of a cell: `function (params) { return code; }`, compiled once by the sandbox. */
+export interface CellDefinition {
+  id: string;
+  params: string[];
+  code: string;
+}
+
+export interface CellMemo {
+  tokens: number;
+  srcEnd: number;
+  code: string;
+  elements: number;
+  /** What the names it reads looked like when it was analyzed (see signature()). */
+  sig: string;
+  free: string[];
+}
+
+interface Declaration {
+  index: number;
+  /** Tokens [start, end) in which the name is visible. */
+  start: number;
+  end: number;
+}
+
+interface StatementInfo {
+  from: number;
+  to: number;
+  /** How many times each name is declared in the statement. */
+  declCount: Map<string, number>;
+  /** The last token that assigns to each name. */
+  lastAssign: Map<string, number>;
+  hasLoop: boolean;
+  /** `=` of declarators and their end: [eqIndex, rhsEndIndex] pairs. */
+  initializers: number[];
+  /** Scopes of this statement, ordered by end. */
+  scopes: Scope[];
+  declarations: Map<string, Declaration[]> | null;
+}
+
+let cells: CellContext | null = null;
+let info: StatementInfo | null = null;
+let insertBefore: Map<number, string> | null = null;
+let insertAfter: Map<number, string> | null = null;
+let elementCount = 0;
+
+const IMPURE_GLOBALS = new Set(["Date", "performance", "crypto"]);
+
+const isDeclarationRole = (role: IdentifierRole | null): boolean =>
+  role === IdentifierRole.TopLevelDeclaration || role === IdentifierRole.FunctionScopedDeclaration || role === IdentifierRole.BlockScopedDeclaration ||
+  role === IdentifierRole.ObjectShorthandTopLevelDeclaration || role === IdentifierRole.ObjectShorthandFunctionScopedDeclaration ||
+  role === IdentifierRole.ObjectShorthandBlockScopedDeclaration || role === IdentifierRole.ImportDeclaration;
+const isAccessRole = (role: IdentifierRole | null): boolean =>
+  role === IdentifierRole.Access || role === IdentifierRole.ObjectShorthand || role === IdentifierRole.ExportAccess;
+const text = (t: Token): string => src.slice(t.start, t.end);
+
+function startCells(context: CellContext, from: number, to: number): void {
+  cells = context;
+  const declCount = new Map<string, number>();
+  const lastAssign = new Map<string, number>();
+  const initializers: number[] = [];
+  let hasLoop = false;
+  const assign = (k: number) => {
+    const t = toks[k];
+    if (t && !t.isType && isAccessRole(t.identifierRole)) lastAssign.set(text(t), k);
+  };
+  for (let k = from; k < to; k++) {
+    const t = toks[k]!;
+    if (t.isType) continue;
+    const type = t.type;
+    if (type === tt.name || type === tt.jsxName) {
+      if (isDeclarationRole(t.identifierRole)) {
+        const name = text(t);
+        declCount.set(name, (declCount.get(name) ?? 0) + 1);
+      }
+    } else if (type === tt.eq || type === tt.assign) {
+      if (t.rhsEndIndex !== null && type === tt.eq && !isAccessRole(toks[k - 1]?.identifierRole ?? null)) initializers.push(k, t.rhsEndIndex);
+      const before = toks[k - 1];
+      if (before && (before.type === tt.bracketR || before.type === tt.braceR)) {
+        // A destructuring assignment: every name read inside the pattern is written.
+        let depth = 0;
+        for (let j = k - 1; j >= from; j--) {
+          const p = toks[j]!.type;
+          if (p === tt.bracketR || p === tt.braceR) depth++;
+          else if (p === tt.bracketL || p === tt.braceL || p === tt.dollarBraceL) depth--;
+          else assign(j);
+          if (depth === 0) break;
+        }
+      } else assign(k - 1);
+    } else if (type === tt.postIncDec) assign(k - 1);
+    else if (type === tt.preIncDec) assign(k + 1);
+    else if (type === tt._for || type === tt._while || type === tt._do) hasLoop = true;
+  }
+  // The scopes of this statement: they end inside it, and the list is ordered by end.
+  const all = context.scopes;
+  let lo = 0;
+  let hi = all.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (all[mid]!.endTokenIndex <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  const scopes: Scope[] = [];
+  for (let k = lo; k < all.length && all[k]!.endTokenIndex <= to; k++) if (all[k]!.startTokenIndex >= from) scopes.push(all[k]!);
+  info = { from, to, declCount, lastAssign, hasLoop, initializers, scopes, declarations: null };
+  tagFunctions(context);
+}
+
+/** Where each name of the statement is declared and visible. Built when first needed. */
+function declarations(): Map<string, Declaration[]> {
+  const st = info!;
+  if (st.declarations) return st.declarations;
+  const map = new Map<string, Declaration[]>();
+  for (let k = st.from; k < st.to; k++) {
+    const t = toks[k]!;
+    if (t.isType || !isDeclarationRole(t.identifierRole)) continue;
+    const role = t.identifierRole;
+    const functionScoped = role === IdentifierRole.FunctionScopedDeclaration || role === IdentifierRole.ObjectShorthandFunctionScopedDeclaration;
+    let start = st.from;
+    let end = st.to;
+    if (role !== IdentifierRole.TopLevelDeclaration && role !== IdentifierRole.ObjectShorthandTopLevelDeclaration && role !== IdentifierRole.ImportDeclaration) {
+      // The innermost scope around the token (ordered by end, the first that contains it).
+      for (const scope of st.scopes) {
+        if (scope.endTokenIndex > k && scope.startTokenIndex <= k && (!functionScoped || scope.isFunctionScope)) {
+          start = scope.startTokenIndex;
+          end = scope.endTokenIndex;
+          break;
+        }
+      }
+    }
+    const name = text(t);
+    const list = map.get(name);
+    if (list) list.push({ index: k, start, end });
+    else map.set(name, [{ index: k, start, end }]);
+  }
+  st.declarations = map;
+  return map;
+}
+
+/** Whether token `a` is inside a function that is itself inside a function. */
+function inNestedFunction(a: number): boolean {
+  // A function has a scope for its parameters and one for its body; both end at the same token.
+  let end = -1;
+  for (const scope of info!.scopes) {
+    if (!scope.isFunctionScope || scope.startTokenIndex > a || scope.endTokenIndex <= a || scope.endTokenIndex === end) continue;
+    if (end !== -1) return true;
+    end = scope.endTokenIndex;
+  }
+  return false;
+}
+
+interface RangeAnalysis {
+  /** The values can be compared and the range evaluated later or not at all. */
+  ok: boolean;
+  /** Reads `this`, `arguments`, `super` or `new.target`: it must stay in its function. */
+  lexical: boolean;
+  deps: string[];
+  /** Every name the range reads from outside itself. */
+  free: string[];
+}
+
+/**
+ * The names tokens [a, b) read from outside, and whether their values at `a` decide what
+ * the range evaluates to.
+ */
+function analyzeRange(a: number, b: number): RangeAnalysis {
+  const st = info!;
+  const decls = declarations();
+  const free: string[] = [];
+  const deps: string[] = [];
+  const seen = new Set<string>();
+  let ok = true;
+  let lexical = false;
+  for (let k = a; k < b; k++) {
+    const t = toks[k]!;
+    if (t.isType) continue;
+    if (t.type === tt._this || t.type === tt._super || (t.type === tt._new && toks[k + 1]?.type === tt.dot)) lexical = true;
+    if (t.type === tt._yield || (t.type === tt.name && t.contextualKeyword === ContextualKeyword._await && t.identifierRole === null)) ok = false;
+    if ((t.type !== tt.name && t.type !== tt.jsxName) || !isAccessRole(t.identifierRole)) continue;
+    const name = text(t);
+    const list = decls.get(name);
+    if (list) {
+      let inside = false;
+      for (const d of list) {
+        if (d.index >= a && d.index < b && d.start <= k && k < d.end) {
+          inside = true;
+          break;
+        }
+      }
+      if (inside) continue;
+    }
+    if (name === "Math" && toks[k + 1]?.type === tt.dot && toks[k + 2] !== undefined && text(toks[k + 2]!) === "random") ok = false;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    free.push(name);
+    // Visible at `a`: declared in a scope of this statement around it, or at the top
+    // level of an earlier statement.
+    let visible = false;
+    let ready = false;
+    if (list) {
+      for (const d of list) {
+        if (d.start <= a && a < d.end && !(d.index >= a && d.index < b)) {
+          visible = true;
+          if (d.index < a && initialized(d.index, a)) ready = true;
+        }
+      }
+    }
+    if (!visible && cells!.topLevel.has(name)) {
+      visible = true;
+      ready = true;
+    }
+    if (!visible) {
+      if (IMPURE_GLOBALS.has(name)) ok = false;
+      if (name === "arguments") lexical = true;
+      continue;
+    }
+    if (!ready) ok = false;
+    const assigned = st.lastAssign.get(name);
+    if (assigned !== undefined && (assigned >= a || st.hasLoop)) ok = false;
+    deps.push(name);
+  }
+  return { ok, lexical, deps, free };
+}
+
+/**
+ * A name declared at token `d` has its value at token `a`: `a` is not inside the
+ * initializer of a declarator that may be the name's own (`const x = <A b={x} />`),
+ * unless a function starts in between (it runs later).
+ */
+function initialized(d: number, a: number): boolean {
+  const st = info!;
+  for (let k = 0; k < st.initializers.length; k += 2) {
+    const eq = st.initializers[k]!;
+    const end = st.initializers[k + 1]!;
+    if (d < eq && eq < a && a < end) {
+      let deferred = false;
+      for (const scope of st.scopes) {
+        if (scope.isFunctionScope && scope.startTokenIndex > eq && scope.startTokenIndex <= a && scope.endTokenIndex > a) {
+          deferred = true;
+          break;
+        }
+      }
+      if (!deferred) return false;
+    }
+  }
+  return true;
+}
+
+/** What a memo's validity depends on: how the names it reads are declared and assigned. */
+function signature(free: readonly string[]): string {
+  const st = info!;
+  let sig = st.hasLoop ? "L" : "";
+  for (const name of free) sig += `|${name}:${st.declCount.get(name) ?? 0}:${st.lastAssign.get(name) ?? -1}:${cells!.topLevel.has(name) ? 1 : 0}`;
+  return sig;
+}
+
+function emitCellElement(context: CellContext): void {
+  const a = i;
+  const first = toks[a]!;
+  const memo = context.memo.get(first.start);
+  if (memo !== undefined) {
+    const end = toks[a + memo.tokens - 1];
+    if (end !== undefined && end.end === memo.srcEnd && end.type === tt.jsxTagEnd && memo.sig === signature(memo.free)) {
+      out.push(memo.code);
+      i = a + memo.tokens;
+      last = memo.srcEnd;
+      elementCount += memo.elements;
+      return;
+    }
+  }
+  const mark = out.length;
+  const before = elementCount;
+  emitPlainElement();
+  const b = i;
+  const end = toks[b - 1];
+  const elements = elementCount - before;
+  // Closed: its last token is the `>` of its own closing tag, inside the real text.
+  if (end === undefined || end.type !== tt.jsxTagEnd || end.end > context.realLength || elements < context.minElements) return;
+  const analysis = analyzeRange(a, b);
+  let code = out.slice(mark).join("");
+  if (analysis.ok && (context.callbacks || !inNestedFunction(a)) && !(context.hoisted && analysis.lexical)) {
+    const id = `${first.start}-${end.end}`;
+    const deps = analysis.deps.join(",");
+    if (context.hoisted) {
+      context.hoisted.push({ id, params: analysis.deps, code });
+      code = `__c("${id}",[${deps}])`;
+    } else code = `__c("${id}",[${deps}],()=>${code})`;
+  }
+  out.length = mark;
+  out.push(code);
+  context.memo.set(first.start, { tokens: b - a, srcEnd: end.end, code, elements, sig: signature(analysis.free), free: analysis.free });
+}
+
+/**
+ * Find the functions of the statement that get a tag and note what to write before and
+ * after them. Only functions inside another scope (the top-level ones are made once).
+ */
+function tagFunctions(context: CellContext): void {
+  const st = info!;
+  const named = new Set<number>();
+  for (const scope of st.scopes) if (scope.isFunctionScope) named.add(scope.startTokenIndex * 65536 + (scope.endTokenIndex - scope.startTokenIndex));
+  for (const scope of st.scopes) {
+    if (!scope.isFunctionScope) continue;
+    const s = scope.startTokenIndex;
+    const e = scope.endTokenIndex;
+    const last = toks[e - 1];
+    if (s - 2 < st.from || e > st.to || last === undefined || last.end >= context.realLength) continue;
+    const prev = toks[s - 1]!;
+    let start = s;
+    let declared: string | null = null;
+    let name = "";
+    if (prev.type === tt._function) start = s - 1;
+    else if (prev.type === tt.name && isDeclarationRole(prev.identifierRole) && toks[s - 2]!.type === tt._function) {
+      // `function name(...) {...}`: a declaration, unless the name has a scope of its own (an expression).
+      if (named.has((s - 1) * 65536 + (e - s + 1))) continue;
+      start = s - 2;
+      declared = text(prev);
+    }
+    const head = toks[start - 1];
+    if (head && head.type === tt.name && head.contextualKeyword === ContextualKeyword._async && head.identifierRole === null && start - 1 > st.from) start--;
+    const before = toks[start - 1];
+    if (start - 1 < st.from || !before || before.scopeDepth < 1 || before.isType) continue;
+    if (declared === null) {
+      if (before.type === tt.eq) {
+        const target = toks[start - 2];
+        if (!target || target.type !== tt.name || !isDeclarationRole(target.identifierRole)) continue;
+        name = text(target);
+      } else if (before.type === tt.parenL) {
+        const callee = toks[start - 2];
+        if (!callee || callee.type !== tt.name || text(callee) !== "useCallback") continue;
+      } else continue;
+    }
+    const srcStart = toks[start]!.start;
+    let memo = context.memo.get(-srcStart - 1);
+    if (memo === undefined || memo.srcEnd !== last.end || memo.sig !== signature(memo.free)) {
+      const analysis = analyzeRange(start, e);
+      const ok = analysis.ok && !analysis.deps.includes(name);
+      const code = ok ? `"${srcStart}-${last.end}",[${analysis.deps.join(",")}],` : "";
+      memo = { tokens: e - start, srcEnd: last.end, code, elements: 0, sig: signature(analysis.free), free: analysis.free };
+      context.memo.set(-srcStart - 1, memo);
+    }
+    if (memo.code === "") continue;
+    insertBefore ??= new Map();
+    insertAfter ??= new Map();
+    if (declared !== null) insertAfter.set(e - 1, `;__f(${memo.code}${declared});`);
+    else {
+      insertBefore.set(start, `__f(${memo.code}`);
+      insertAfter.set(e - 1, `${(insertAfter.get(e - 1) ?? "")},${JSON.stringify(name)})`);
+    }
+  }
+}
+
+function accessedNames(from: number, to: number): string[] {
+  const names = new Set<string>();
+  for (let k = from; k < to; k++) {
+    const t = toks[k]!;
+    if (!t.isType && (t.type === tt.name || t.type === tt.jsxName) && isAccessRole(t.identifierRole)) names.add(text(t));
+  }
+  return [...names];
+}
+
+function skipToken(t: Token): void {
+  // Leaving a token out must not join two lines into one statement.
+  if (src.indexOf("\n", last) !== -1 && src.lastIndexOf("\n", t.start) >= last) out.push("\n");
+  last = t.end;
+  i++;
+}
+
+function emitToken(): void {
+  const t = toks[i]!;
+  if (t.isType || t.type === tt.nonNullAssertion) {
+    skipToken(t);
+  } else if (t.type === tt.jsxTagStart) {
+    out.push(src.slice(last, t.start));
+    emitElement();
+  } else {
+    const before = insertBefore === null ? undefined : insertBefore.get(i);
+    if (before !== undefined) {
+      out.push(src.slice(last, t.start), before);
+      last = t.start;
+    }
+    out.push(src.slice(last, t.end));
+    last = t.end;
+    i++;
+  }
+  if (insertAfter !== null) {
+    const after = insertAfter.get(i - 1);
+    if (after !== undefined) out.push(after);
+  }
+}
+
+/** The expression after a `{` (already consumed), through its `}`. */
+function emitBracedExpression(): void {
+  let depth = 0;
+  if (i < toks.length) last = toks[i]!.start;
+  while (i < toks.length) {
+    const t = toks[i]!;
+    if (!t.isType) {
+      if (t.type === tt.braceR) {
+        if (depth === 0) break;
+        depth--;
+      } else if (t.type === tt.braceL || t.type === tt.dollarBraceL) {
+        depth++;
+      }
+    }
+    emitToken();
+  }
+  if (i < toks.length) {
+    last = toks[i]!.end;
+    i++;
+  }
+}
+
+/** A tag or attribute name: `Card`, `Foo.Bar`, `svg:rect`, `aria-label`. Type arguments are left out. */
+function readName(): string {
+  let name = "";
+  let wantName = true;
+  while (i < toks.length) {
+    const t = toks[i]!;
+    if (t.isType) {
+      i++;
+    } else if (t.type === (wantName ? tt.jsxName : tt.dot) || (!wantName && t.type === tt.colon) || (wantName && t.type === tt.name)) {
+      name += src.slice(t.start, t.end);
+      wantName = !wantName;
+      i++;
+    } else {
+      break;
+    }
+  }
+  return name;
+}
+
+/** `toks[i]` is the `<` of an element; consumes through the `>` that ends it. */
+function emitElement(): void {
+  if (cells === null) emitPlainElement();
+  else emitCellElement(cells);
+}
+
+function emitPlainElement(): void {
+  elementCount++;
+  i++;
+  if (toks[i]!.type === tt.jsxTagEnd) {
+    out.push("h(Fragment, null");
+  } else {
+    const name = readName();
+    const first = name.charCodeAt(0);
+    const isComponent = name.includes(".") || !((first >= 97 && first <= 122) || name.includes("-") || name.includes(":"));
+    out.push(isComponent ? `h(${name}` : `h(${JSON.stringify(name)}`);
+    let hasProps = false;
+    while (i < toks.length) {
+      const t = toks[i]!;
+      if (t.type === tt.slash || t.type === tt.jsxTagEnd) break;
+      if (t.isType) {
+        i++;
+        continue;
+      }
+      out.push(hasProps ? ", " : ", {");
+      hasProps = true;
+      if (t.type === tt.braceL) {
+        // {...spread}
+        i += 2;
+        out.push("...");
+        emitBracedExpression();
+        continue;
+      }
+      const key = readName();
+      out.push(PLAIN_KEY.test(key) ? `${key}: ` : `${JSON.stringify(key)}: `);
+      if (toks[i]!.type !== tt.eq) {
+        out.push("true");
+        continue;
+      }
+      i++;
+      const value = toks[i]!;
+      if (value.type === tt.string) {
+        out.push(formatJSXStringValueLiteral(src.slice(value.start + 1, value.end - 1)));
+        i++;
+      } else if (value.type === tt.braceL) {
+        i++;
+        emitBracedExpression();
+      } else if (value.type === tt.jsxTagStart) {
+        emitElement();
+      } else {
+        // Not a value the parser accepts; it has reported the error.
+        out.push("undefined");
+        i++;
+      }
+    }
+    out.push(hasProps ? "}" : ", null");
+    if (i < toks.length && toks[i]!.type === tt.slash) {
+      // Self-closing: `/` and `>`.
+      i += 2;
+      out.push(")");
+      last = toks[i - 1]!.end;
+      return;
+    }
+  }
+  i++;
+  // Children, up to the closing tag.
+  while (i < toks.length) {
+    const t = toks[i]!;
+    if (t.type === tt.jsxTagStart) {
+      if (toks[i + 1]?.type === tt.slash) {
+        while (i < toks.length && toks[i]!.type !== tt.jsxTagEnd) i++;
+        i++;
+        break;
+      }
+      out.push(", ");
+      emitElement();
+    } else if (t.type === tt.jsxText) {
+      const literal = formatJSXTextLiteral(src.slice(t.start, t.end));
+      if (literal !== '""') out.push(`, ${literal}`);
+      i++;
+    } else if (t.type === tt.braceL) {
+      i++;
+      const inner = toks[i]!;
+      if (inner.type === tt.braceR) {
+        // `{}` and `{/* comment */}` are not children.
+        i++;
+      } else {
+        out.push(inner.type === tt.ellipsis ? ", ..." : ", ");
+        if (inner.type === tt.ellipsis) i++;
+        emitBracedExpression();
+      }
+    } else {
+      // jsxEmptyText, and anything unexpected.
+      i++;
+    }
+  }
+  out.push(")");
+  last = toks[Math.min(i, toks.length) - 1]!.end;
+}
+
+function topLevelNames(from: number, to: number): string[] {
+  const names: string[] = [];
+  for (let k = from; k < to; k++) {
+    const t = toks[k]!;
+    if (t.identifierRole === IdentifierRole.TopLevelDeclaration || t.identifierRole === IdentifierRole.ObjectShorthandTopLevelDeclaration) {
+      names.push(src.slice(t.start, t.end));
+    }
+  }
+  return names;
+}
+
+/** The module a statement imports or re-exports from, or null. */
+function moduleSource(from: number, to: number): string | null {
+  for (let k = to - 1; k > from; k--) {
+    const t = toks[k]!;
+    if (t.type === tt.string && !t.isType) {
+      const before = toks[k - 1]!;
+      if (before.type === tt._import || before.contextualKeyword === ContextualKeyword._from) return src.slice(t.start, t.end);
+    }
+  }
+  return null;
+}
+
+/**
+ * Emit the top-level statement whose tokens are [from, to) of `tokens` over `source`.
+ */
+export function emitStatement(source: string, tokens: Token[], from: number, to: number, cellContext: CellContext | null = null): CompiledStatement {
+  src = source;
+  toks = tokens;
+  out = [];
+  i = from;
+  cells = null;
+  insertBefore = null;
+  insertAfter = null;
+  // Tokens the parser pushed at the very end of the input have no text.
+  while (to > from && tokens[to - 1]!.type === tt.eof) to--;
+  if (from >= to) return { code: "", names: [], declaration: true };
+  const names = topLevelNames(from, to);
+  const first = tokens[from]!;
+  last = first.start;
+  let after = "";
+  let exportsDefault = false;
+
+  if (first.type === tt._import && !first.isType) {
+    const next = tokens[from + 1];
+    if (next && next.type !== tt.parenL && next.type !== tt.dot) {
+      // The sandbox has no modules; its require() says so.
+      const module = moduleSource(from, to);
+      return { code: module === null ? "" : `require(${module});`, names: [], declaration: true };
+    }
+  } else if (first.type === tt._export && !first.isType) {
+    const second = tokens[from + 1];
+    if (!second || second.isType) {
+      i++;
+    } else if (second.type === tt._default) {
+      exportsDefault = true;
+      let k = from + 2;
+      if (tokens[k]?.contextualKeyword === ContextualKeyword._async && tokens[k + 1]?.type === tt._function) k++;
+      const head = tokens[k];
+      let name: Token | undefined;
+      if (head?.type === tt._function) name = tokens[k + 1]?.type === tt.star ? tokens[k + 2] : tokens[k + 1];
+      else if (head?.type === tt._class) name = tokens[k + 1];
+      i = from + 2;
+      if (i < to) last = tokens[i]!.start;
+      if (name && name.type === tt.name && name.identifierRole !== null && name.identifierRole !== IdentifierRole.Access) {
+        after = `\nexports.default = ${src.slice(name.start, name.end)};`;
+      } else {
+        out = ["exports.default = "];
+        after = ";";
+      }
+    } else if (second.type === tt.braceL || second.type === tt.star) {
+      // `export { a, b }` exports nothing the sandbox reads; `export ... from` is an import.
+      const module = moduleSource(from, to);
+      return { code: module === null ? "" : `require(${module});`, names: [], declaration: true };
+    } else {
+      // `export const`, `export function`, ...: the declaration without the keyword.
+      i = from + 1;
+      last = second.start;
+    }
+  }
+  if (cellContext !== null) startCells(cellContext, from, to);
+  while (i < to) emitToken();
+  const kind = first.type;
+  const declaration =
+    kind === tt._const || kind === tt._let || kind === tt._var || kind === tt._function || kind === tt._class || kind === tt._export || first.isType ||
+    (first.contextualKeyword === ContextualKeyword._async && tokens[from + 1]?.type === tt._function);
+  const code = out.join("") + after;
+  const accessed = cellContext !== null && cellContext.collectAccessed ? accessedNames(from, to) : undefined;
+  out = [];
+  toks = [];
+  src = "";
+  cells = null;
+  info = null;
+  insertBefore = null;
+  insertAfter = null;
+  const statement: CompiledStatement = { code, names, declaration };
+  if (exportsDefault) statement.exportsDefault = true;
+  if (accessed) statement.accessed = accessed;
+  return statement;
+}

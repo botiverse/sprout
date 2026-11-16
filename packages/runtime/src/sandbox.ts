@@ -1,0 +1,271 @@
+/**
+ * Host side of the sandbox. One shared QuickJS runtime, one context per rendered block.
+ * The only things a context can reach on the host are: raft.reply(text),
+ * raft.openLink(url), the log callback behind console.*, the block's clock and the
+ * save of its shared state (useSharedState, onSharedWrite). No fetch,
+ * no DOM, and no timer of its own: the sandbox keeps a table of callbacks and the host
+ * decides when to run them (`tick`).
+ *
+ * Engine start is async (wasm instantiation) and happens once; after that every call
+ * (load / render / dispatch) is a plain synchronous function call into the interpreter.
+ */
+import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
+import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
+import { SANDBOX_RUNTIME } from "./sandboxRuntime";
+
+export type EngineKind = "wasm" | "asmjs";
+export interface EngineInfo {
+  kind: EngineKind;
+  initMs: number;
+  /** Why wasm was not used, when kind is "asmjs". */
+  fallbackReason?: string;
+}
+export interface EngineOptions {
+  /** Skip WebAssembly and load the asm.js build. */
+  force?: EngineKind;
+  /** URL of the .wasm file (bundler asset). Omit in Node, the variant finds it itself. */
+  wasmUrl?: string;
+}
+
+const MEMORY_LIMIT = 32 * 1024 * 1024;
+const MAX_STACK = 256 * 1024;
+/** Budget for one eval / render / dispatch before the interrupt handler aborts it. */
+export const BUDGET_MS = 50;
+/** Budget for starting a context (our own runtime, no agent code). The first context of
+ *  a page compiles the runtime cold: about 20 ms on a desktop, 80 to 120 ms at a 4x to 6x
+ *  CPU slowdown, which the agent-code budget would cut off (the block then never draws). */
+const STARTUP_BUDGET_MS = 2000;
+
+/** A top-level statement of a streaming program: its code and the names it declares. */
+export interface ProgramPart {
+  code: string;
+  names: string[];
+}
+
+/** The code of a cache cell the parts call by id (stream/emit.ts, CellDefinition). */
+export interface CellCode {
+  id: string;
+  params: string[];
+  code: string;
+}
+
+export class SandboxError extends Error {
+  constructor(message: string, readonly interrupted: boolean) {
+    super(message);
+  }
+}
+
+export class FinishedStatementError extends SandboxError {}
+
+let runtime: QuickJSRuntime | null = null;
+let engine: EngineInfo | null = null;
+let enginePromise: Promise<EngineInfo> | null = null;
+let deadline = 0;
+let interrupted = false;
+
+async function loadModule(opts: EngineOptions): Promise<{ mod: QuickJSWASMModule; kind: EngineKind; reason?: string }> {
+  let reason: string | undefined;
+  if (opts.force !== "asmjs") {
+    try {
+      const { default: base } = await import("@jitl/quickjs-wasmfile-release-sync");
+      const variant = opts.wasmUrl ? newVariant(base, { wasmLocation: opts.wasmUrl }) : base;
+      return { mod: await newQuickJSWASMModuleFromVariant(variant), kind: "wasm" };
+    } catch (e) {
+      // e.g. a CSP without 'wasm-unsafe-eval' in a sandboxed frame.
+      reason = e instanceof Error ? e.message : String(e);
+    }
+  } else reason = "forced";
+  // Lazy chunk: the ~1 MB asm.js interpreter is only fetched when wasm is unavailable.
+  const { default: asm } = await import("@jitl/quickjs-asmjs-mjs-release-sync");
+  return { mod: await newQuickJSWASMModuleFromVariant(asm), kind: "asmjs", reason };
+}
+
+export function initEngine(opts: EngineOptions = {}): Promise<EngineInfo> {
+  enginePromise ??= (async () => {
+    const t0 = performance.now();
+    const { mod, kind, reason } = await loadModule(opts);
+    const rt = mod.newRuntime();
+    rt.setMemoryLimit(MEMORY_LIMIT);
+    rt.setMaxStackSize(MAX_STACK);
+    // Called by the interpreter every few thousand opcodes; returning true aborts the
+    // running eval with an uncatchable exception. This is what stops `while(true){}`.
+    rt.setInterruptHandler(() => {
+      if (performance.now() > deadline) {
+        interrupted = true;
+        return true;
+      }
+      return false;
+    });
+    runtime = rt;
+    engine = { kind, initMs: performance.now() - t0, fallbackReason: reason };
+    return engine;
+  })();
+  return enginePromise;
+}
+
+export function getEngine(): EngineInfo | null {
+  return engine;
+}
+
+export interface BlockCallbacks {
+  onLog(level: string, message: string): void;
+  onReply(text: string): void;
+  onOpenLink(url: string): void;
+  /** useSharedState set a value: the block's whole shared object, as JSON text. */
+  onSharedWrite?(json: string): void;
+}
+
+export interface SandboxBlock {
+  /** Evaluate compiled agent code; defines the root component.
+   *  requireDefault: fail unless the code has a default export (partial code while streaming). */
+  load(compiledCode: string, requireDefault?: boolean): void;
+  /** The same for a program that streams in (see __loadParts in sandboxRuntime): run the
+   *  statements finished since the last call once, and the unfinished tail again.
+   *  Throws FinishedStatementError when a finished statement fails: the caller then
+   *  loads the whole program with load(). */
+  loadParts(reset: boolean, appended: ProgramPart[], tail: ProgramPart[], requireDefault?: boolean, staleCells?: boolean, cells?: CellCode[]): void;
+  /** Render from the root, returns the tree as JSON. full: with references on, send every
+   *  node again (the host lost a part it was referred to). */
+  render(full?: boolean): string;
+  /** References on or off (sandboxRuntime, "References"): with them on, every tree starts
+   *  with { $e: epoch } and may hold { r: id } for a part sent earlier with "i": id. */
+  setReferences(on: boolean): void;
+  /** JSON of { hits, misses, refs, cellEpoch, refEpoch }: what the cells did so far. */
+  cellStats(): string;
+  /** Put the block's saved shared state in (JSON text of an object); returns the new
+   *  tree JSON, or "" when it changed nothing or no program is loaded yet. */
+  loadShared(json: string): string;
+  /** Call a handler; returns the new tree JSON, or "" when no state changed. */
+  dispatch(fnId: number, argsJson: string): string;
+  /** Run the timer and frame callbacks due at nowMs. JSON of { t, r, n, c }: the new tree
+   *  (null when no state changed) and the schedule after the tick. */
+  tick(nowMs: number): string;
+  /** JSON of { r, n, c }: a frame callback is pending, the next timer deadline (ms on the
+   *  block's clock, or null), the number of pending callbacks. */
+  schedule(): string;
+  dispose(): void;
+}
+
+function describeError(ctx: QuickJSContext, handle: QuickJSHandle): string {
+  const e = ctx.dump(handle);
+  handle.dispose();
+  if (e && typeof e === "object") return `${e.name ?? "Error"}: ${e.message ?? JSON.stringify(e)}`;
+  return String(e);
+}
+
+/** Create a context for one block. Synchronous; the engine must be initialized. */
+export interface BlockOptions {
+  /** The block's clock, in ms (`performance.now()` in the sandbox, timer deadlines).
+   *  The host passes the one its scheduler ticks with; tests pass a fake one. */
+  now?: () => number;
+}
+
+export function createBlock(hostNames: string[], cb: BlockCallbacks, options: BlockOptions = {}): SandboxBlock {
+  if (!runtime) throw new Error("Sandbox engine is not initialized");
+  const ctx = runtime.newContext();
+  let alive = true;
+
+  // Host capabilities, as QuickJS function handles. Arguments are copied out as strings;
+  // a throwing callback must not unwind through the interpreter.
+  const hostFn = (name: string, fn: (...args: string[]) => void) =>
+    ctx.newFunction(name, (...handles) => {
+      try {
+        fn(...handles.map((a) => String(ctx.dump(a)).slice(0, 4000)));
+      } catch (e) {
+        console.error(e);
+      }
+    });
+  const log = hostFn("__log", (level, msg) => cb.onLog(level, msg));
+  ctx.setProp(ctx.global, "__log", log);
+  const clock = options.now ?? (() => performance.now());
+  const now = ctx.newFunction("__now", () => ctx.newNumber(clock()));
+  ctx.setProp(ctx.global, "__now", now);
+  now.dispose();
+  // Not through hostFn: the shared object may be up to 64 KB (the runtime caps it).
+  const sharedWrite = ctx.newFunction("__sharedWrite", (handle) => {
+    try {
+      const json = ctx.dump(handle);
+      if (typeof json === "string") cb.onSharedWrite?.(json);
+    } catch (e) {
+      console.error(e);
+    }
+  });
+  ctx.setProp(ctx.global, "__sharedWrite", sharedWrite);
+  sharedWrite.dispose();
+  log.dispose();
+  const raft = ctx.newObject();
+  const reply = hostFn("reply", (text) => cb.onReply(text));
+  const openLink = hostFn("openLink", (url) => cb.onOpenLink(url));
+  ctx.setProp(raft, "reply", reply);
+  ctx.setProp(raft, "openLink", openLink);
+  ctx.setProp(ctx.global, "raft", raft);
+  reply.dispose();
+  openLink.dispose();
+  raft.dispose();
+
+  const run = <T>(what: string, body: () => { error?: QuickJSHandle; value?: QuickJSHandle }, read: (h: QuickJSHandle) => T, budget = BUDGET_MS): T => {
+    if (!alive) throw new SandboxError("Sandbox context is disposed", false);
+    interrupted = false;
+    deadline = performance.now() + budget;
+    const res = body();
+    if (res.error) {
+      const msg = describeError(ctx, res.error);
+      if (interrupted) throw new SandboxError(`${what} interrupted after ${budget} ms budget`, true);
+      throw new SandboxError(msg, false);
+    }
+    const out = read(res.value!);
+    res.value!.dispose();
+    return out;
+  };
+  const call = (name: string, ...args: (string | number)[]): string => callWithin(BUDGET_MS, name, ...args);
+  const callWithin = (budget: number, name: string, ...args: (string | number)[]): string =>
+    run(
+      name,
+      () => {
+        const fn = ctx.getProp(ctx.global, name);
+        const handles = args.map((a) => (typeof a === "number" ? ctx.newNumber(a) : ctx.newString(a)));
+        try {
+          return ctx.callFunction(fn, ctx.undefined, ...handles);
+        } finally {
+          handles.forEach((h) => h.dispose());
+          fn.dispose();
+        }
+      },
+      (h) => (ctx.typeof(h) === "string" ? ctx.getString(h) : ""),
+      budget,
+    );
+
+  try {
+    run("runtime", () => ctx.evalCode(SANDBOX_RUNTIME, "genui-runtime.js"), () => undefined, STARTUP_BUDGET_MS);
+    callWithin(STARTUP_BUDGET_MS, "__defineHosts", JSON.stringify(hostNames));
+  } catch (e) {
+    alive = false;
+    ctx.dispose();
+    throw e;
+  }
+
+  return {
+    load: (code, requireDefault = false) => void call("__load", code, requireDefault ? 1 : 0),
+    loadParts: (reset, appended, tail, requireDefault = false, staleCells = false, cells = []) => {
+      const wire = (parts: ProgramPart[]) => JSON.stringify(parts.map((p) => ({ c: p.code, n: p.names })));
+      try {
+        call("__loadParts", reset ? 1 : 0, wire(appended), wire(tail), requireDefault ? 1 : 0, staleCells ? 1 : 0, cells.length ? JSON.stringify(cells.map((c) => ({ i: c.id, p: c.params, c: c.code }))) : "");
+      } catch (e) {
+        if (e instanceof SandboxError && /^Error: finished statement: /.test(e.message)) throw new FinishedStatementError(e.message, e.interrupted);
+        throw e;
+      }
+    },
+    render: (full = false) => call("__render", full ? 1 : 0),
+    setReferences: (on) => void call("__delta", on ? 1 : 0),
+    cellStats: () => call("__cellStats"),
+    loadShared: (json) => call("__sharedLoad", json),
+    dispatch: (id, argsJson) => call("__dispatch", id, argsJson),
+    tick: (nowMs) => call("__tick", nowMs),
+    schedule: () => call("__schedule"),
+    dispose() {
+      if (!alive) return;
+      alive = false;
+      ctx.dispose();
+    },
+  };
+}

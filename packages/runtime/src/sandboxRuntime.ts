@@ -1,0 +1,721 @@
+/**
+ * The code that runs INSIDE each QuickJS context: a tiny React-compatible runtime.
+ * It is shipped as a string (plain ES2020, no imports) and evaluated once per context.
+ *
+ * Design notes
+ * - No diffing in the sandbox. Every render re-runs the whole component tree from the
+ *   root and returns a plain serializable tree; the host's real React does the diffing
+ *   against the DOM. Trees are small (<= 2000 nodes), so re-running is cheaper and far
+ *   simpler than keeping a fiber tree in the sandbox.
+ * - Hook state is stored in a table keyed by the component instance's PATH
+ *   (parent path + child index or `key`). A path is a pure function of the tree shape,
+ *   so state survives re-renders and, crucially, survives `__load` of NEW code into the
+ *   same context: while a message streams, every chunk re-evaluates a longer program,
+ *   function identities change, but "/0/r/2" is still the same instance.
+ *   Two consequences of re-loading code under live state are handled like a hot reload:
+ *   (1) a state/ref whose INITIAL value expression changed and that nobody has set yet
+ *   is re-initialized (a prefix can stop inside the literal: useState([3, 5 -> [3, 5]
+ *   must not freeze as the poll's votes); once a handler or effect has set it, the value
+ *   is the user's and is kept. (2) useMemo/useCallback are recomputed after every
+ *   __load, because their closures may capture data that grew. Effects are NOT re-run
+ *   by a re-load (only by their deps), so a mount effect does not fire once per chunk.
+ * - Function props never leave the sandbox. They are replaced by { $fn: id } and kept in
+ *   a handler table that is rebuilt on each render; the host calls `__dispatch(id, args)`.
+ * - Handler arguments are plain JSON values, with one exception: the host sends an input
+ *   change as { $event: { value, checked } } and `__dispatch` turns it into a small
+ *   event-like object before calling the handler:
+ *     { target: { value, checked }, currentTarget: (same), value, checked,
+ *       preventDefault(), stopPropagation(), toString() -> value }
+ *   so the three spellings agents use all work: `e => setX(e.target.value)`,
+ *   `e => setX(e.value)` and string coercion (`"" + e`). It is NOT a DOM event: no
+ *   node, no key codes. Passing the handler a state setter directly (`onChange={setX}`)
+ *   stores this object, not the string: it still renders as its value (as a child or a
+ *   string prop), but string methods on it fail, so read `.target.value`.
+ *   Checkbox/Switch `onCheckedChange` get the boolean, Tabs `onValueChange` the string.
+ *   In open mode every `on*` handler of a plain element gets the same object with a few
+ *   more plain fields copied from the DOM event: type, key, code, clientX, clientY,
+ *   offsetX, offsetY, deltaX, deltaY, button, shiftKey, ctrlKey, altKey, metaKey.
+ * - Shared state. useSharedState(key, initial) is useState whose value is saved with
+ *   the message: the block's keys form one JSON object the host keeps for it (on the
+ *   server, the same for every reader, and what an agent reads back). A set stores a
+ *   JSON copy of the value and hands the whole object to the host (__sharedWrite),
+ *   which saves it; the host puts a newer saved object in with __sharedLoad. Values
+ *   must be JSON (no functions, no Map, undefined is saved as null), at most
+ *   SHARED_MAX characters for the whole object. Without a host store (the lab) it is
+ *   useState with the JSON rule.
+ * - Timers and frames. setTimeout / setInterval / requestAnimationFrame only put a
+ *   callback in a table; nothing here has a clock. The HOST owns time: it reads the
+ *   table's schedule (`__schedule`) and calls `__tick(nowMs)` when something is due.
+ *   A tick runs every due callback, then, if any of them changed state, renders once and
+ *   returns the tree. So an animation is a timer that sets state, exactly as in React.
+ *   Rules: a delay under 4 ms is 4 ms; at most 64 pending callbacks per block (the oldest
+ *   are dropped, one log line per tick/render); an interval that fell behind (block off
+ *   screen, tab hidden, paused for being too busy) is called once, not once per missed
+ *   period; a callback that throws is logged and the others still run; one that was
+ *   interrupted by the time budget is removed. Timers started while the module body
+ *   runs are cleared by the next `__load` (while streaming, the body runs again per
+ *   chunk); timers started in effects live until their cleanup, as in React.
+ *   `performance.now()` is the host's clock; `Date` is QuickJS's own.
+ * - Cells (only with code the stream compiler emitted with cells, stream/emit.ts). A
+ *   closed JSX element arrives as __c(id, [values it reads], () => h(...)). The cell is
+ *   kept in the component instance that evaluates it (like a hook, but by its place in
+ *   the source, so loops and callbacks may evaluate it any number of times: one cell per
+ *   time, in order). When the values are the same as last time the cell returns the
+ *   element object of last time and nothing inside is evaluated. Functions tagged by
+ *   __f(id, [values they close over], fn) are the same value when their place and those
+ *   values are the same, and so are two arrays or plain objects with the same members
+ *   (sameDep). A cell only compares what the element reads directly, so
+ *   everything it could not see changing ends its validity ("cellEpoch"): any agent
+ *   code that ran outside a render (a handler, a timer, an effect or its cleanup), a
+ *   second render pass, a whole-program load, and a load after which a finished
+ *   statement sees a new top-level name. So cells only ever skip work between renders
+ *   that were caused by new code arriving, which is what a stream is.
+ * - References (only when the host asked for them, __delta). An element that came out of
+ *   a cell and is rendered again at the same place is not walked again: its components
+ *   are not called, and the tree carries { r: id } where the host already has the nodes
+ *   (they were sent once with "i": id). Handlers inside such a part keep their ids
+ *   (negative numbers, apart from the positional ids of the rest). The ids are valid for
+ *   one "refEpoch", named by the first entry of every tree ({ $e: n }); it ends with the
+ *   cellEpoch, when a render fails, and when too many ids are no longer in use.
+ * - Lower-case JSX tags (`<svg>`, `<circle>`) arrive as strings and leave as node names;
+ *   the host's registry decides which of them exist (a fixed set of SVG elements).
+ *
+ * String.raw so regex backslashes survive; do not use backticks or "${" in the body.
+ */
+export const SANDBOX_RUNTIME: string = String.raw`
+(function (G) {
+  "use strict";
+  var FRAGMENT = { $frag: true };
+  var hostLog = G.__log;
+  delete G.__log;
+  var hostNow = G.__now;
+  delete G.__now;
+
+  var instances = new Map(); // path -> { name, hooks: [], gen }
+  var handlers = [];         // fn id -> function, of the last render that succeeded
+  var building = [];         // handler table of the render in progress
+  var jsxNames = {};         // capitalized names the loaded code uses as JSX tags
+  var root = null;           // root component of the code loaded last
+  var goodRoot = null;       // root of the last render that succeeded
+  var cur = null;            // instance being rendered
+  var hookIdx = 0;
+  var dirty = false;         // a state setter changed something
+  var gen = 0;               // render generation, for sweeping unmounted instances
+  var pendingEffects = [];
+  var nodeCount = 0;
+  var codeVersion = 0;       // bumped by every __load
+  var MAX_NODES = 20000;     // hard stop; the host enforces the real (lower) limit
+  var MAX_DEPTH = 120;
+
+  // ---- cells and references (see the notes above) --------------------------------
+  var cellEpoch = 1, refEpoch = 1;
+  var delta = false;         // the host keeps tree parts by id
+  var refSeq = 0;            // last id given to a tree part
+  var refDefs = 0;           // ids given in this refEpoch
+  var stable = new Map();    // negative handler id -> { f, e: refEpoch }
+  var stableSeq = 0;
+  var stableSwept = 0;       // refEpoch of the last tree that came out
+  var owner = 0;             // > 0 while a part that gets an id is being walked
+  var instLog = [];          // component instances rendered in this pass, in order
+  var madeParts = [];        // elements that got ids in this pass (taken back if it fails)
+  var lastNodes = 0;
+  var cellHits = 0, cellMisses = 0, refsSent = 0;
+  function newRefEpoch() { refEpoch++; refDefs = 0; }
+  // Agent code ran outside a render: values may have changed in place.
+  function agentRan() { cellEpoch++; newRefEpoch(); }
+  // Two values a cell read are the same: the same value; two functions of the same
+  // place in the source that close over the same values (__f); or, for what a cell reads
+  // directly, two arrays or plain objects with the same members (a component body makes
+  // "rows.filter(...)" and "{ gap: 4 }" new on every run). A cell that is kept then
+  // holds the earlier array or function: equal in content, not in identity.
+  var getProto = Object.getPrototypeOf, arrayProto = Array.prototype, objectProto = Object.prototype, ownKeys = Object.keys;
+  var MAX_COMPARED = 64;
+  function sameDep(a, b, depth) {
+    if (Object.is(a, b)) return true;
+    var t = typeof a, i;
+    if (t !== typeof b || a === null || b === null || depth > 2) return false;
+    if (t === "function") {
+      if (a.$i === undefined || a.$i !== b.$i) return false;
+      var x = a.$d, y = b.$d;
+      if (x.length !== y.length) return false;
+      for (i = 0; i < x.length; i++) if (!sameDep(x[i], y[i], depth + 1)) return false;
+      return true;
+    }
+    if (t !== "object") return false;
+    var proto = getProto(a);
+    if (proto !== getProto(b)) return false;
+    if (proto === arrayProto) {
+      if (a.length !== b.length || a.length > MAX_COMPARED) return false;
+      for (i = 0; i < a.length; i++) if (!Object.is(a[i], b[i]) && !(typeof a[i] === "function" && sameDep(a[i], b[i], depth + 1))) return false;
+      return true;
+    }
+    if (proto !== objectProto || a.$el === true) return false;
+    var keys = ownKeys(a);
+    if (keys.length > MAX_COMPARED || keys.length !== ownKeys(b).length) return false;
+    for (i = 0; i < keys.length; i++) {
+      var k = keys[i], u = a[k], v = b[k];
+      if (!Object.is(u, v) && !(typeof u === "function" && sameDep(u, v, depth + 1))) return false;
+      if (v === undefined && !(k in b)) return false;
+    }
+    return true;
+  }
+  var cellFns = {};          // cell id -> function (values it reads) { return h(...) }, compiled once
+  function cellCode(id) {
+    var fn = cellFns[id];
+    if (fn === undefined) throw new Error("Unknown cell " + id);
+    return fn;
+  }
+  function newCell() { return { g: gen, n: 0, d: null, v: undefined, e: 0 }; }
+  function cell(id, deps, thunk) {
+    var inst = cur;
+    if (inst === null) return thunk ? thunk() : cellCode(id).apply(undefined, deps);
+    var cells = inst.cells;
+    if (cells === undefined) cells = inst.cells = {};
+    var c = cells[id];
+    if (c === undefined) c = cells[id] = newCell();
+    else if (c.g === gen) {
+      // Evaluated again in the same render of this instance (a loop, a callback).
+      var k = id + "#" + (++c.n), o = cells[k];
+      if (o === undefined) o = cells[k] = newCell();
+      c = o;
+    } else { c.g = gen; c.n = 0; }
+    if (c.e === cellEpoch) {
+      var d = c.d, n = deps.length, i = 0;
+      if (d.length === n) {
+        for (; i < n; i++) if (!sameDep(d[i], deps[i], 0)) break;
+        if (i === n) { cellHits++; return c.v; }
+      }
+    }
+    var v = thunk ? thunk() : cellCode(id).apply(undefined, deps);
+    c.d = deps; c.v = v; c.e = cellEpoch;
+    if (v !== null && typeof v === "object" && v.$el === true) v.$c = true;
+    cellMisses++;
+    return v;
+  }
+  function tagFunction(id, deps, fn, name) {
+    if (typeof fn !== "function") return fn;
+    fn.$i = id; fn.$d = deps;
+    if (name && fn.name === "") { try { Object.defineProperty(fn, "name", { value: name, configurable: true }); } catch (e) {} }
+    return fn;
+  }
+
+  function h(type, props) {
+    var children = [];
+    for (var i = 2; i < arguments.length; i++) children.push(arguments[i]);
+    var p = props || {};
+    if (children.length === 0 && p.children !== undefined) children = [p.children];
+    return { $el: true, type: type, props: p, key: p.key != null ? String(p.key) : null, children: children };
+  }
+
+  // ---- hooks -------------------------------------------------------------
+  function slot(kind, make) {
+    if (!cur) throw new Error("Hooks can only be called inside a component");
+    var i = hookIdx++;
+    var s = cur.hooks[i];
+    // A different kind at the same index means the code changed shape (streaming): start over.
+    if (!s || s.kind !== kind) { s = make(); s.kind = kind; cur.hooks[i] = s; }
+    return s;
+  }
+  function depsChanged(a, b) {
+    if (!a || !b || a.length !== b.length) return true;
+    for (var i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return true;
+    return false;
+  }
+  // Cheap fingerprint of an initial value, to notice that newly loaded code spells it differently.
+  function signature(v) {
+    if (typeof v === "function") return "fn:" + v.toString();
+    try { return JSON.stringify(v); } catch (e) { return "?"; }
+  }
+  function useReducer(reducer, initArg, init) {
+    var s = slot("state", function () {
+      var st = { v: init ? init(initArg) : initArg, reducer: reducer, sig: signature(initArg), ver: codeVersion, touched: false };
+      st.set = function (action) {
+        var next = st.reducer(st.v, action);
+        st.touched = true;
+        if (!Object.is(next, st.v)) { st.v = next; dirty = true; }
+      };
+      return st;
+    });
+    if (s.ver !== codeVersion) {
+      s.ver = codeVersion;
+      var sig = signature(initArg);
+      if (sig !== s.sig) { s.sig = sig; if (!s.touched) s.v = init ? init(initArg) : initArg; }
+    }
+    s.reducer = reducer;
+    return [s.v, s.set];
+  }
+  function stateReducer(prev, action) { return typeof action === "function" ? action(prev) : action; }
+  function useState(init) {
+    return useReducer(stateReducer, init, function (v) { return typeof v === "function" ? v() : v; });
+  }
+  // ---- shared state (useSharedState) ----------------------------------------
+  var hostShared = G.__sharedWrite;
+  var SHARED_MAX = 65536;
+  var shared = {};           // key -> value: the block's saved object
+  function hasShared(key) { return Object.prototype.hasOwnProperty.call(shared, key); }
+  function useSharedState(key, init) {
+    if (typeof key !== "string" || key === "") throw new Error("useSharedState(key, initial): key must be a non-empty string");
+    var s = slot("shared", function () {
+      var st = { key: key, initV: undefined, ver: -1 };
+      st.set = function (action) {
+        var k = st.key;
+        var prev = hasShared(k) ? shared[k] : st.initV;
+        var next = typeof action === "function" ? action(prev) : action;
+        var json = JSON.stringify(next === undefined ? null : next);
+        if (typeof json !== "string") throw new Error("useSharedState(\"" + k + "\"): the value must be JSON (no functions)");
+        var had = hasShared(k), old = shared[k];
+        shared[k] = JSON.parse(json);
+        var whole = JSON.stringify(shared);
+        if (whole.length > SHARED_MAX) {
+          if (had) shared[k] = old; else delete shared[k];
+          throw new Error("useSharedState: the block's shared state would be " + whole.length + " characters, the limit is " + SHARED_MAX);
+        }
+        dirty = true;
+        hostShared(whole);
+      };
+      return st;
+    });
+    s.key = key;
+    // The initial value is the code's until someone saved one; a new load re-reads it.
+    if (s.ver !== codeVersion) { s.ver = codeVersion; s.initV = typeof init === "function" ? init() : init; }
+    return [hasShared(key) ? shared[key] : s.initV, s.set];
+  }
+  // The host's saved object (JSON text). Returns the new tree, or "" when nothing changed
+  // (or nothing is loaded yet).
+  G.__sharedLoad = function (json) {
+    var next = JSON.parse(json);
+    if (!next || typeof next !== "object" || Array.isArray(next)) return "";
+    if (JSON.stringify(next) === JSON.stringify(shared)) return "";
+    shared = next;
+    agentRan();
+    cur = null; dirty = false;
+    return root ? G.__render() : "";
+  };
+
+  function useMemo(fn, deps) {
+    var s = slot("memo", function () { return { deps: null, v: undefined, ver: -1 }; });
+    if (s.ver !== codeVersion || depsChanged(s.deps, deps)) { s.v = fn(); s.deps = deps || null; s.ver = codeVersion; }
+    return s.v;
+  }
+  function useCallback(fn, deps) { return useMemo(function () { return fn; }, deps); }
+  function useRef(init) {
+    var s = slot("ref", function () { return { ref: { current: init }, init: init, sig: signature(init), ver: codeVersion }; });
+    if (s.ver !== codeVersion) {
+      s.ver = codeVersion;
+      var sig = signature(init);
+      if (sig !== s.sig) { s.sig = sig; if (Object.is(s.ref.current, s.init)) s.ref.current = init; s.init = init; }
+    }
+    return s.ref;
+  }
+  function useEffect(fn, deps) {
+    var s = slot("effect", function () { return { deps: null, cleanup: null, fn: null, ran: false }; });
+    if (!s.ran || depsChanged(s.deps, deps)) { s.fn = fn; s.deps = deps || null; pendingEffects.push(s); }
+  }
+  function runCleanup(s) {
+    var c = s.cleanup; s.cleanup = null;
+    if (typeof c === "function") { agentRan(); c(); }
+  }
+  // Effects run synchronously right after the render that scheduled them.
+  function flushEffects() {
+    var list = pendingEffects; pendingEffects = [];
+    if (list.length) agentRan();
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      runCleanup(s);
+      s.ran = true;
+      s.cleanup = s.fn();
+    }
+  }
+  function unmount(inst) {
+    for (var i = 0; i < inst.hooks.length; i++) if (inst.hooks[i].kind === "effect") runCleanup(inst.hooks[i]);
+  }
+  function sweep() {
+    instances.forEach(function (inst, path) {
+      if (inst.gen !== gen) { unmount(inst); instances.delete(path); }
+    });
+  }
+
+  // ---- render: element tree -> plain { t, k, p, c } tree -------------------
+  function serializeProps(props) {
+    var p = {};
+    for (var k in props) {
+      if (k === "key" || k === "children") continue;
+      var v = props[k], t = typeof v;
+      if (t === "function") {
+        if (owner > 0) { stable.set(--stableSeq, { f: v, e: refEpoch }); p[k] = { $fn: stableSeq }; }
+        else { building.push(v); p[k] = { $fn: building.length - 1 }; }
+      }
+      else if (v && v.$evt === true) p[k] = String(v);
+      else if (t === "string" || t === "number" || t === "boolean") p[k] = v;
+      else if (v && t === "object" && !v.$el) {
+        // Objects (e.g. style={{...}}) are passed as data so the host can count and drop them.
+        try { p[k] = JSON.parse(JSON.stringify(v)); } catch (e) {}
+      }
+    }
+    return p;
+  }
+  // "path" identifies the instance globally (hook state key). "seg" is the same path but
+  // relative to the nearest host element; it becomes the host React key, so a child that
+  // renders null does not shift the keys of its later siblings.
+  function emit(node, path, seg, out, depth, hd) {
+    if (node == null || typeof node === "boolean") return;
+    if (typeof node === "string") { out.push(node); return; }
+    if (typeof node === "number") { out.push(String(node)); return; }
+    if (depth > MAX_DEPTH) throw new Error("UI tree is too deep");
+    if (Array.isArray(node)) {
+      var used = {};
+      for (var i = 0; i < node.length; i++) {
+        var child = node[i];
+        var s = child && child.$el && child.key != null ? "k:" + child.key : String(i);
+        // Duplicate keys (easy to hit mid-stream: key={s.na -> key={s}) would merge two
+        // instances into one path; make the later one unique by position.
+        if (used[s] === true) s += "#" + i;
+        used[s] = true;
+        emit(child, path + "/" + s, seg === "" ? s : seg + "/" + s, out, depth, hd);
+      }
+      return;
+    }
+    if (node.$evt === true) { out.push(String(node)); return; }
+    if (!node.$el) throw new Error("Objects are not valid as a UI child");
+    if (!delta) { emitElement(node, path, seg, out, depth, hd); return; }
+    var s = node.$s, j;
+    if (s !== undefined && s.e === refEpoch && s.seg === seg && s.path === path && s.hd === hd && s.depth === depth) {
+      // The same element at the same place: what it rendered to is with the host.
+      if ((nodeCount += s.n) > MAX_NODES) throw new Error("UI tree is too large");
+      for (j = 0; j < s.items.length; j++) out.push(s.items[j]);
+      for (j = 0; j < s.insts.length; j++) { s.insts[j].gen = gen; instLog.push(s.insts[j]); }
+      s.g = gen;
+      refsSent++;
+      return;
+    }
+    // An element out of a cell is likely to come again: its nodes get ids. (Not when it
+    // already got them at another place in this pass.)
+    if (node.$c !== true || (s !== undefined && s.e === refEpoch && s.g === gen)) { emitElement(node, path, seg, out, depth, hd); return; }
+    var o0 = out.length, n0 = nodeCount, i0 = instLog.length;
+    owner++;
+    emitElement(node, path, seg, out, depth, hd);
+    owner--;
+    var items = [];
+    for (j = o0; j < out.length; j++) {
+      var it = out[j];
+      if (typeof it === "string" || it.r !== undefined) items.push(it);
+      else { if (it.i === undefined) { it.i = ++refSeq; refDefs++; } items.push({ r: it.i }); }
+    }
+    node.$s = { e: refEpoch, g: gen, path: path, seg: seg, hd: hd, depth: depth, n: nodeCount - n0, items: items, insts: instLog.slice(i0) };
+    madeParts.push(node);
+  }
+  function emitElement(node, path, seg, out, depth, hd) {
+    if (++nodeCount > MAX_NODES) throw new Error("UI tree is too large");
+    var type = node.type;
+    if (type === FRAGMENT) { emit(node.children, path, seg, out, depth + 1, hd); return; }
+    if (typeof type === "function") {
+      var name = type.name || "Anonymous";
+      var inst = instances.get(path);
+      if (!inst || inst.name !== name) {
+        if (inst) unmount(inst);
+        inst = { name: name, hooks: [], gen: gen };
+        instances.set(path, inst);
+      }
+      inst.gen = gen;
+      if (delta) instLog.push(inst);
+      var props = {};
+      for (var k in node.props) if (k !== "key") props[k] = node.props[k];
+      if (node.children.length) props.children = node.children.length === 1 ? node.children[0] : node.children;
+      var prevCur = cur, prevIdx = hookIdx, res;
+      cur = inst; hookIdx = 0;
+      try { res = type(props); } finally { cur = prevCur; hookIdx = prevIdx; }
+      emit(res, path + "/r", seg, out, depth + 1, hd);
+      return;
+    }
+    // Host component marker ({ $host: "Button" }) or a lowercase tag; the host decides
+    // whether the name is on its allow-list.
+    var tag = typeof type === "string" ? type : type && typeof type.$host === "string" ? type.$host : "?";
+    var c = [];
+    emit(node.children, path, "", c, depth + 1, hd + 1);
+    out.push({ t: tag, k: seg, p: serializeProps(node.props), c: c });
+  }
+
+  // ---- entry points for the host -------------------------------------------
+  G.__defineHosts = function (json) {
+    var names = JSON.parse(json);
+    // Capitalized names become globals; lower-case ones (svg elements) are plain JSX
+    // strings and need none.
+    for (var i = 0; i < names.length; i++) if (/^[A-Z]/.test(names[i])) G[names[i]] = Object.freeze({ $host: names[i] });
+  };
+
+  // ---- timers and frames: a table of callbacks, run by the host's clock -------------
+  var MIN_DELAY = 4, MAX_TIMERS = 64;
+  var timers = new Map();   // id -> { fn, at, every, raf, load }
+  var nextTimerId = 1;
+  var loading = 0;          // the module body is running (timers started now belong to this load): 1 whole program or a finished statement, 2 the unfinished tail
+  var runningTimer = 0;     // id of the callback being run; still set if the tick was interrupted
+  var droppedTimers = 0;
+  function addTimer(fn, delay, every, raf) {
+    if (typeof fn !== "function") return 0;
+    var ms = Number(delay);
+    if (!(ms >= MIN_DELAY)) ms = MIN_DELAY;
+    var id = nextTimerId++;
+    timers.set(id, { fn: fn, at: raf ? 0 : hostNow() + ms, every: every ? ms : 0, raf: raf, load: loading });
+    while (timers.size > MAX_TIMERS) { timers.delete(timers.keys().next().value); droppedTimers++; }
+    return id;
+  }
+  function clearTimer(id) { timers.delete(id); }
+  function reportDropped() {
+    if (!droppedTimers) return;
+    hostLog("warn", "more than " + MAX_TIMERS + " pending timers: dropped the " + droppedTimers + " oldest");
+    droppedTimers = 0;
+  }
+  G.setTimeout = function (fn, ms) { return addTimer(fn, ms, false, false); };
+  G.setInterval = function (fn, ms) { return addTimer(fn, ms, true, false); };
+  G.requestAnimationFrame = function (fn) { return addTimer(fn, 0, false, true); };
+  G.clearTimeout = G.clearInterval = G.cancelAnimationFrame = clearTimer;
+  G.performance = { now: function () { return hostNow(); } };
+
+  // What the host's scheduler needs: is a frame callback pending, and when is the next timer due.
+  function schedule() {
+    var next = null, raf = false;
+    timers.forEach(function (t) {
+      if (t.raf) raf = true;
+      else if (next === null || t.at < next) next = t.at;
+    });
+    return { r: raf, n: next, c: timers.size };
+  }
+  G.__schedule = function () { reportDropped(); return JSON.stringify(schedule()); };
+
+  // Runs what is due at nowMs. Returns { t: tree or null, r, n, c }: the tree only when a
+  // callback changed state (one render for the whole tick).
+  G.__tick = function (nowMs) {
+    if (runningTimer) { timers.delete(runningTimer); runningTimer = 0; }
+    cur = null; dirty = false;
+    var due = [];
+    timers.forEach(function (t, id) { if (t.raf || t.at <= nowMs) due.push(id); });
+    if (due.length) agentRan();
+    for (var i = 0; i < due.length; i++) {
+      var id = due[i], t = timers.get(id);
+      if (!t) continue; // cleared by an earlier callback of this tick
+      if (t.every) t.at = nowMs + t.every; // one call however many periods were missed
+      else timers.delete(id);
+      runningTimer = t.every ? id : 0;
+      try { t.fn(t.raf ? nowMs : undefined); }
+      catch (e) { hostLog("error", "timer callback: " + (e && e.message ? e.message : String(e))); }
+      runningTimer = 0;
+    }
+    var tree = dirty && root ? renderTree() : null;
+    reportDropped();
+    var s = schedule();
+    s.t = tree;
+    return JSON.stringify(s);
+  };
+
+  // A capitalized name used as a JSX tag that is not defined anywhere (an unknown
+  // <Iframe>) resolves to a host marker too instead of throwing a ReferenceError, so the
+  // host can render an "Unknown component" notice in place and keep the rest of the tree.
+  // Agent code runs inside with(scope); only those tag names are answered by the proxy.
+  var scope = new Proxy({}, {
+    has: function (_, k) { return typeof k === "string" && jsxNames[k] === true && !(k in G); },
+    get: function (_, k) { return typeof k === "string" ? { $host: k } : undefined; }
+  });
+  function requireStub(name) {
+    throw new Error('import is not supported in generated UI code (tried to import "' + name +
+      '"). React hooks and all components are available as globals.');
+  }
+
+  // compiledCode is CommonJS-style output of sucrase: "export default X" became
+  // "exports.default = X" and "import" became require(), which we reject.
+  // requireDefault (streaming): a prefix of the program may only contain helper
+  // components so far; rendering one of them as the root would flash a wrong UI.
+  G.__load = function (code, requireDefault) {
+    var m, tags = {}, tagRe = /\bh\(\s*([A-Z][\w$]*)\s*[,)]/g;
+    while ((m = tagRe.exec(code))) tags[m[1]] = true;
+    jsxNames = tags;
+    var names = [], re = /^[ \t]?(?:async[ \t]+)?(?:function[ \t]+|(?:const|let|var)[ \t]+)([A-Z][\w$]*)/gm;
+    while ((m = re.exec(code))) names.push(m[1]);
+    var tail = "\n;return [" + names.map(function (n) {
+      return "typeof " + n + " === 'function' ? " + n + " : undefined";
+    }).join(",") + "];";
+    var exportsObj = {}, moduleObj = { exports: exportsObj };
+    var fn = new Function("exports", "module", "require", "__scope", "with (__scope) {\n" + code + tail + "\n}");
+    // Timers the previous run of the module body started are this body's to start again.
+    timers.forEach(function (t, id) { if (t.load) timers.delete(id); });
+    var cands;
+    loading = 1;
+    try { cands = fn(exportsObj, moduleObj, requireStub, scope); } finally { loading = 0; }
+    var next = typeof exportsObj.default === "function" ? exportsObj.default : null;
+    // No default export: the LAST top-level capitalized function is the root.
+    if (!next && requireDefault) throw new Error("Waiting for the default export");
+    for (var i = cands.length - 1; !next && i >= 0; i--) if (cands[i]) next = cands[i];
+    if (!next) throw new Error("No root component: export default a function component");
+    root = next;
+    codeVersion++;
+    // Every value of the program is new: nothing a cell holds can be compared.
+    agentRan();
+  };
+
+  // ---- a program that arrives statement by statement ------------------------------
+  // While a block streams, its top-level statements arrive one after the other and only
+  // the last can still change. __loadParts runs each finished statement ONCE and the
+  // unfinished tail on every call. Each part is a function of its own; the names it
+  // declares at the top level are copied into "mod", which every part sees through
+  // with (mod). So a later part (and the tail, run again and again) finds the constants
+  // and components of the earlier ones without their code being evaluated again.
+  // (One difference to a single function body: a name declared in one statement and
+  // reassigned by a closure of the SAME statement is not seen changing by the others.
+  // The finished block is loaded whole by __load, where that cannot happen.)
+  var mod = {}, modExports = {}, modOrder = [], modTags = {}, tailNames = [];
+  var tagRe2 = /\bh\(\s*([A-Z][\w$]*)\s*[,)]/g;
+  function runPart(part, kind, tags) {
+    var m, names = part.n, ret = [];
+    tagRe2.lastIndex = 0;
+    while ((m = tagRe2.exec(part.c))) tags[m[1]] = true;
+    for (var i = 0; i < names.length; i++) ret.push(JSON.stringify(names[i]) + ":typeof " + names[i] + "==='undefined'?undefined:" + names[i]);
+    var fn = new Function("exports", "module", "require", "__scope", "__mod",
+      "with (__scope) { with (__mod) {\n" + part.c + "\n;return {" + ret.join(",") + "};\n} }");
+    var vals;
+    loading = kind;
+    try { vals = fn(modExports, { exports: modExports }, requireStub, scope, mod); } finally { loading = 0; }
+    for (var j = 0; j < names.length; j++) {
+      mod[names[j]] = vals[names[j]];
+      if (modOrder.indexOf(names[j]) < 0) modOrder.push(names[j]);
+    }
+  }
+  // reset: 1 = a new program starts (forget every part). appendedJson / tailJson: arrays
+  // of { c: code, n: [top-level names] }. An error of a finished statement is reported
+  // with the prefix "finished statement: " (the host then goes back to __load).
+  // stale: 1 = a finished statement reads a top-level name that is declared only now
+  // (its cells did not compare it): forget what the cells hold.
+  // cellsJson: array of { i: id, p: [parameter names], c: code } for the cells the parts
+  // call by id. Each becomes a function once; like the parts it sees the names of the
+  // program through with (mod).
+  G.__loadParts = function (reset, appendedJson, tailJson, requireDefault, stale, cellsJson) {
+    var appended = JSON.parse(appendedJson), tail = JSON.parse(tailJson), i;
+    if (reset || stale) agentRan();
+    if (reset) cellFns = {};
+    if (reset) {
+      mod = {}; modExports = {}; modOrder = []; modTags = {}; tailNames = [];
+      timers.forEach(function (t, id) { if (t.load) timers.delete(id); });
+    }
+    // What the previous run of the tail declared and started is this run's to do again.
+    timers.forEach(function (t, id) { if (t.load === 2) timers.delete(id); });
+    for (i = 0; i < tailNames.length; i++) delete mod[tailNames[i]];
+    tailNames = [];
+    var defs = cellsJson ? JSON.parse(cellsJson) : [], m;
+    for (i = 0; i < defs.length; i++) {
+      tagRe2.lastIndex = 0;
+      while ((m = tagRe2.exec(defs[i].c))) modTags[m[1]] = true;
+      cellFns[defs[i].i] = new Function("__scope", "__mod",
+        "with (__scope) { with (__mod) { return function (" + defs[i].p.join(",") + ") { return " + defs[i].c + "\n; }; } }")(scope, mod);
+    }
+    var tags = {};
+    for (var k in modTags) tags[k] = true;
+    jsxNames = tags;
+    for (i = 0; i < appended.length; i++) {
+      try { runPart(appended[i], 1, modTags); }
+      catch (e) { throw new Error("finished statement: " + (e && e.message ? e.message : String(e))); }
+    }
+    for (k in modTags) tags[k] = true;
+    for (i = 0; i < tail.length; i++) {
+      for (var j = 0; j < tail[i].n.length; j++) tailNames.push(tail[i].n[j]);
+      runPart(tail[i], 2, tags);
+    }
+    var next = typeof modExports.default === "function" ? modExports.default : null;
+    if (!next && requireDefault) throw new Error("Waiting for the default export");
+    for (i = modOrder.length - 1; !next && i >= 0; i--) {
+      if (/^[A-Z]/.test(modOrder[i]) && typeof mod[modOrder[i]] === "function") next = mod[modOrder[i]];
+    }
+    if (!next) throw new Error("No root component: export default a function component");
+    root = next;
+    codeVersion++;
+  };
+
+  function renderTree(full) {
+    if (!root) throw new Error("Nothing loaded");
+    var out, loops = 0, epoch = 0, stable0 = stableSeq;
+    // The host lost track (full), or most of the ids it holds are no longer in the tree.
+    if (delta && (full || refDefs > 4 * lastNodes + 512)) newRefEpoch();
+    try {
+      do {
+        // A second pass: state was set while rendering or by an effect.
+        if (loops > 0) agentRan();
+        dirty = false; cur = null; hookIdx = 0; gen++; building = []; pendingEffects = []; nodeCount = 0;
+        owner = 0; instLog = []; madeParts = [];
+        epoch = refEpoch;
+        out = delta ? [{ $e: epoch }] : [];
+        emit([h(root, null)], "", "", out, 0, 0);
+        sweep();
+        flushEffects(); // a setState inside an effect sets dirty -> one more pass (max 10)
+      } while (dirty && ++loops < 10);
+    } catch (e) {
+      // Keep the previous program alive so handlers of the tree still on screen keep working.
+      cur = null; root = goodRoot;
+      // The ids given in this render never reach the host: take them back. What the
+      // host was sent before stays valid (a prefix that fails keeps the tree on screen).
+      for (var j = 0; j < madeParts.length; j++) madeParts[j].$s = undefined;
+      madeParts = [];
+      for (j = stable0 - 1; j >= stableSeq; j--) stable.delete(j);
+      throw e;
+    }
+    goodRoot = root;
+    handlers = building;
+    lastNodes = nodeCount;
+    if (delta && stableSwept !== epoch) {
+      // The tree that goes out holds no handler of an earlier refEpoch.
+      stableSwept = epoch;
+      stable.forEach(function (h, id) { if (h.e !== epoch) stable.delete(id); });
+    }
+    return out;
+  }
+  G.__render = function (full) { return JSON.stringify(renderTree(full === 1)); };
+  // on: 1 = the host keeps the nodes it was sent with an id and takes { r: id } for them.
+  G.__delta = function (on) { delta = on === 1; newRefEpoch(); };
+  G.__cellStats = function () { return JSON.stringify({ hits: cellHits, misses: cellMisses, refs: refsSent, cellEpoch: cellEpoch, refEpoch: refEpoch }); };
+
+  function noop() {}
+  function makeEvent(d) {
+    var value = typeof d.value === "string" ? d.value : undefined;
+    var checked = typeof d.checked === "boolean" ? d.checked : undefined;
+    var target = { value: value, checked: checked };
+    var e = {
+      $evt: true, target: target, currentTarget: target, value: value, checked: checked,
+      preventDefault: noop, stopPropagation: noop,
+      toString: function () { return value === undefined ? String(checked) : value; }
+    };
+    // What the host copied off the DOM event (open mode): type, key, pointer position ...
+    for (var k in d) if (!(k in e)) { var v = d[k]; if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") e[k] = v; }
+    return e;
+  }
+
+  G.__dispatch = function (id, argsJson) {
+    var f = id < 0 ? (stable.get(id) || {}).f : handlers[id];
+    if (typeof f !== "function") return "";
+    cur = null; dirty = false;
+    agentRan();
+    var args = JSON.parse(argsJson);
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] && typeof args[i] === "object" && args[i].$event) args[i] = makeEvent(args[i].$event);
+    }
+    f.apply(undefined, args);
+    return dirty ? G.__render() : "";
+  };
+
+  // ---- globals for agent code ----------------------------------------------
+  function fmt(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i];
+      if (typeof a === "string") parts.push(a);
+      else { try { parts.push(JSON.stringify(a)); } catch (e) { parts.push(String(a)); } }
+    }
+    return parts.join(" ").slice(0, 2000);
+  }
+  function logger(level) { return function () { hostLog(level, fmt(arguments)); }; }
+  G.console = { log: logger("log"), info: logger("log"), warn: logger("warn"), error: logger("error"), debug: logger("log") };
+
+  var hooks = { useState: useState, useSharedState: useSharedState, useReducer: useReducer, useMemo: useMemo, useCallback: useCallback, useRef: useRef, useEffect: useEffect };
+  G.h = h;
+  G.__c = cell;
+  G.__f = tagFunction;
+  G.Fragment = FRAGMENT;
+  G.React = { createElement: h, Fragment: FRAGMENT };
+  for (var name in hooks) { G[name] = hooks[name]; G.React[name] = hooks[name]; }
+})(globalThis);
+`;

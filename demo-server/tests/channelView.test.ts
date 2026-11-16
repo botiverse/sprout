@@ -932,7 +932,7 @@ describe("an interface and the source the server holds for it (the real ChannelV
     expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
   });
 
-  it("a change the session took back at a new version is said from the result's structured `droppedOperations`; a diagnostic whose TEXT names operations says nothing by itself", async () => {
+  it("withdrawn changes are said from the result's `droppedOperations` by their reason: not from a diagnostic's text, not for an entry that is still in flight, neutrally for a reason the page does not know", async () => {
     const a = await serverOn(tempDir(), 0, undefined, { provider: revising() });
     const page = mount(a.url, a.server.accessToken);
     await page.ready();
@@ -940,23 +940,55 @@ describe("an interface and the source the server holds for it (the real ChannelV
     await page.answered("a_1");
     await mounted(page, 1);
     const stub = page.stub("ui-1")!;
+    const text = () => page.one('[data-testid="block-notice-text"]')?.textContent ?? null;
+    const result = (droppedOperations: { operationId: string; reason?: string }[]) => ({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 2 }, stats: { nodes: 1 } }, droppedOperations: droppedOperations.map((entry) => ({ operations: [{ op: "set", key: "note", value: "x" }], ...entry })) });
+    const tell = (droppedOperations: { operationId: string; reason?: string }[]) => stub.props.onResult(result(droppedOperations), "state", { revisionSpace: "authority", sourceRevision: 1 });
+
     // Words that look like the session's own, with operation ids in them, and NO structure beside them: not protocol.
     stub.props.onDiagnostics([{ code: "STATE_CONFLICT", phase: "state", message: "the source changed from revision 1 to 2: changes of the previous program that are not confirmed are not carried into the new one; taken back, not sent again: op-held-1, op-held-2" }], { kind: "source" });
     await sleep(200);
-    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
-    // Dropped operations in a result that changes no revision (the structure does not say why): nothing is claimed.
-    stub.props.onResult({ status: "ready", effects: [], frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision: 2 }, stats: { nodes: 1 } }, droppedOperations: [{ operationId: "op-held-0", operations: [{ op: "set", key: "note", value: "x" }] }] }, "state", { revisionSpace: "authority", sourceRevision: 1 });
-    await sleep(200);
-    expect(page.one('[data-testid="block-notice-text"]')).toBeNull();
+    expect(text()).toBeNull();
 
-    // The real thing: version 2 arrives, and the result of that source names the held change it took back.
-    stubNext.dropped = [{ operationId: "op-held-3", operations: [{ op: "set", key: "note", value: "held, never sent" }] }];
-    await reviseByAnother(a, page);
-    await mounted(page, 2);
-    await until(() => page.one('[data-testid="block-notice-text"]') !== null, "the block's line");
-    expect(page.one('[data-testid="block-notice-text"]')!.textContent).toBe("This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.");
-    // Nothing was sent for it, under any id.
-    expect(writes()).toBe(0);
+    // A reason the page does not know (and one that only reads like "replaced"): neutral.
+    tell([{ operationId: "op-held-3", reason: "replaced-by-something-new" }]);
+    await until(() => text() !== null, "the neutral line");
+    expect(text()).toBe("Your change here was withdrawn; it was not saved.");
+    // No reason at all (an older session): neutral too.
+    tell([{ operationId: "op-held-4" }]);
+    await sleep(100);
+    expect(text()).toBe("Your change here was withdrawn; it was not saved.");
+    // By reason, in a result that changes no revision: said as what the reason says.
+    tell([{ operationId: "op-held-5", reason: "source-switched" }]);
+    await until(() => text()?.startsWith("This interface was replaced") === true, "the 'replaced' line");
+    tell([{ operationId: "op-held-6", reason: "concurrent-state" }]);
+    await until(() => text()?.includes("someone else changed this first") === true, "the 'someone else' line");
+
+    // A mixed list: one write that IS out (handed to the bridge, its answer held), and two that never left.
+    page.one('[data-testid="block-notice-dismiss"]')!.click();
+    await until(() => text() === null, "the line to go");
+    sends.holdWrite = true;
+    const receipts: { type: string }[] = [];
+    stub.props.host.proposeState(set("w.out", "note", "on its way"), (receipt) => receipts.push(receipt as { type: string }));
+    await until(() => sends.releaseWrite !== null, "the write, on its way");
+    tell([{ operationId: "w.out", reason: "concurrent-state" }]);
+    await sleep(150);
+    // Only the in-flight one was named: nothing is said (its own answer will speak).
+    expect(text()).toBeNull();
+    tell([{ operationId: "w.out", reason: "denied" }, { operationId: "op-held-7", reason: "denied" }, { operationId: "op-held-8", reason: "denied" }]);
+    await until(() => text() !== null, "the line for the two that never left");
+    // One line for what was withdrawn together, by its reason; not "the server refused it" (they were never sent).
+    expect(text()).toBe("That change was not saved: the change before it was refused, so this one was never sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    expect(page.one('[data-testid="block-notice-earlier"]')).toBeNull();
+    // The write that was out is answered by its own request: saved. Said nowhere as "not saved".
+    sends.releaseWrite!();
+    sends.releaseWrite = null;
+    await until(() => receipts.length === 1, "its answer");
+    expect(receipts[0]).toMatchObject({ type: "accepted" });
+    await sleep(150);
+    expect(page.one('[data-testid="block-notice-earlier"]')).toBeNull();
+    expect(text()).toContain("the change before it was refused");
+    // Nothing of the withdrawn ones was ever sent.
+    expect(sends.writes.map((input) => input.operationId)).toEqual(["w.out"]);
   });
 
   it("a second viewer mounted after a revision writes, and both viewers see it", async () => {

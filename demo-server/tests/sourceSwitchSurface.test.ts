@@ -134,9 +134,10 @@ async function server() {
 }
 
 /** The real ChatBlock of a message. `links`: what reached the page's link gate. */
-function mountBlock(url: string, token: string | null, message: ChatAgentMessage) {
+function mountBlock(url: string, token: string | null, message: ChatAgentMessage, connect = true) {
   const connection = new ServerConnection(url, token);
-  const stop = token ? connection.connect(SCOPE, "you-test", () => undefined, () => undefined) : () => undefined;
+  // `connect` false: a page whose event stream is behind (it gets no snapshot of others' writes); its requests still work.
+  const stop = token && connect ? connection.connect(SCOPE, "you-test", () => undefined, () => undefined) : () => undefined;
   const registry = new FeedRegistry(createSourceStream as never);
   const links: [string, string][] = [];
   const container = document.createElement("div");
@@ -248,6 +249,80 @@ describe("authority 1 -> authority 2 through the real surface, with a write out 
     await until(() => (a.read()?.revision ?? 0) === 2, "a tick in version 2", block.container);
     expect(a.read()).toMatchObject({ state: { done: { "Run it on a phone": true } } });
     expect(people()).toEqual(["set@1", "set@2"]);
+  });
+});
+
+describe("a change the session withdrew before it was ever sent is said by the session's own reason (real surface, session, bridge, server)", () => {
+  const CONFLICT = "That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.";
+  const EARLIER_CONFLICT = "An earlier change was not saved: someone else changed this first, and the interface now shows what they saved.";
+  /** At revision 1: the first tick's REQUEST is held before the server sees it; a second tick is made behind it (the session holds it). */
+  const twoTicks = async (a: Awaited<ReturnType<typeof server>>, block: Block) => {
+    await until(() => block.revision() === "1" && block.boxes().length === 4, "the interface at revision 1", block.container);
+    await until(() => (a.read()?.revision ?? 0) === 1, "the initialised state");
+    hold.request = true;
+    block.boxes()[0]!.click();
+    await until(() => hold.release !== null, "the first tick, held");
+    block.boxes()[1]!.click();
+    await sleep(100);
+    expect(people()).toEqual(["set@1"]);
+    expect(block.line()).toBeNull();
+  };
+  /** Someone else's write, straight into the server. */
+  const another = (a: Awaited<ReturnType<typeof server>>) =>
+    expect(a.server.app.propose("viewer:mate-other", { identity: a.owner().surface!, sourceRevision: a.owner().sourceRevision, expectedRevision: 1, operationId: "other.1", operations: [{ op: "set", key: "note", value: "from another viewer" }] })).toMatchObject({ kind: "accepted", revision: 2 });
+  const release = async () => {
+    hold.release!();
+    hold.release = null;
+    await sleep(700);
+  };
+
+  it('"concurrent-state": another viewer\'s write arrives while one tick is out and a second waits behind it: the second is said at once (it never leaves); the first is said by its own answer', async () => {
+    const a = await server();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await twoTicks(a, block);
+    another(a);
+    // The snapshot reaches this pane: the held tick is withdrawn. The tick that is out is NOT spoken of yet.
+    await until(() => block.line() !== null, "the block's line", block.container);
+    expect(block.line()).toBe(CONFLICT);
+    expect(block.earlier()).toBeNull();
+    expect(people()).toEqual(["set@1"]);
+    // Its request reaches the server now and is answered: a conflict. Said as the earlier click's.
+    await release();
+    expect(block.line()).toBe(CONFLICT);
+    expect(block.earlier()).toBe(EARLIER_CONFLICT);
+    expect(people()).toEqual(["set@1"]);
+    expect(a.read()).toMatchObject({ revision: 2, state: { done: {}, note: "from another viewer" } });
+    expect(block.boxes().map((box) => box.getAttribute("aria-checked"))).toEqual(["false", "false", "false", "false"]);
+  });
+
+  it('"conflict": the tick that is out is answered with a conflict (this page had not been sent the other write): the tick behind it goes with it, and each is said once', async () => {
+    const a = await server();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner(), false);
+    await twoTicks(a, block);
+    another(a);
+    await sleep(150);
+    // No snapshot came (the page's events are behind): nothing is said yet.
+    expect(block.line()).toBeNull();
+    await release();
+    // The answer: a conflict. The held tick is withdrawn by it (said first, as the later click), the answered one by its receipt.
+    expect(block.line()).toBe(CONFLICT);
+    expect(block.earlier()).toBe(EARLIER_CONFLICT);
+    expect(people()).toEqual(["set@1"]);
+    expect(a.read()).toMatchObject({ revision: 2, state: { done: {}, note: "from another viewer" } });
+  });
+
+  it('"denied": the tick that is out is refused by the server: the tick behind it was never sent and is said as that, the refused one by its own answer', async () => {
+    const a = await server();
+    const block = mountBlock(a.url, a.server.accessToken, a.owner());
+    await twoTicks(a, block);
+    // The server publishes version 2; this block has not been given it (the message has not reached the page yet).
+    await a.say("restyle it", "a_1");
+    await release();
+    expect(block.line()).toBe("That change was not saved: the change before it was refused, so this one was never sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
+    // The refused one: the server called it stale, and no new version has reached this page: not "replaced".
+    expect(block.earlier()).toBe("An earlier change was not saved: this interface could not save changes then.");
+    expect(people()).toEqual(["set@1"]);
+    expect(a.read()).toMatchObject({ revision: 1, state: { done: {} } });
   });
 });
 

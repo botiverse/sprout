@@ -243,20 +243,17 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     // Before the surface executes them: the effects of one result are one gesture.
     book.note(result.effects);
     // The session holds a second write back until the first is answered (one is out per
-    // surface). When the program is replaced meanwhile it takes those held changes back
-    // itself: they never became requests, so no receipt will ever speak of them. The result
-    // of that call names them (`droppedOperations`), and that it was a replacement is read
-    // from the same result: the surface ran at one revision of the host's and this result is
-    // of another. Said on the block like a refused write ("replaced by a newer version ...
-    // not saved"). An operation that WAS handed to the bridge is answered by its own request.
-    // (Operations dropped for another reason, in a result that changes no revision, are not
-    // said here: the structure does not say why they were dropped.)
-    const before = space.current;
-    if (result.droppedOperations?.length && before.revisionSpace === "authority" && before.sourceRevision !== null && resultInfo.revisionSpace === "authority" && resultInfo.sourceRevision !== null && resultInfo.sourceRevision !== before.sourceRevision) {
-      for (const dropped of result.droppedOperations) {
-        if (madeAt.current.has(`w:${dropped.operationId}`)) continue;
-        noticed(reduceNotice(noticeState.current, { kind: "write", result: "denied", code: "STALE_EVENT", gesture: book.of("write", dropped.operationId), request: `w:${dropped.operationId}` }));
-      }
+    // surface), and it may WITHDRAW such a held change: they never became requests, so no
+    // receipt will ever speak of them. The result names them with the session's own reason
+    // (`droppedOperations[].reason`), and the block says them by that reason and by nothing
+    // else (no text is read, nothing is inferred from the call they come back in).
+    // An entry that WAS handed to the bridge is still in flight: whether it was saved is
+    // said only by its own request's answer, so it gets no line here. The others of one
+    // result are one thing that happened: one notice (the first entry's click stands for them).
+    const held = (result.droppedOperations ?? []).filter((dropped) => !madeAt.current.has(`w:${dropped.operationId}`));
+    if (held.length > 0) {
+      const gesture = book.of("write", held[0]!.operationId);
+      for (const dropped of held) noticed(reduceNotice(noticeState.current, { kind: "write", result: "withdrawn", reason: dropped.reason, gesture, request: `w:${dropped.operationId}` }));
     }
     // With whose numbers the result's source revision is (the host's, or none): the bridge sends under the host's only.
     pane?.onResult(result, kind, resultInfo);

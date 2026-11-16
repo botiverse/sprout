@@ -46,6 +46,14 @@ import type { ResultReceipt, StateReceipt } from "@genui/session";
 export type OutcomeResult =
   /** write: "saved" | "unsupported" (refused by the page, whole) | "denied" | "conflict" (someone else's write came first; this one's change is taken back). */
   | { kind: "write"; result: "saved" | "unsupported" | "denied" | "conflict"; code?: string }
+  /**
+   * The session WITHDREW a local change that was never handed to the host (it was held
+   * behind another one): it will not be sent, and no receipt will ever speak of it.
+   * `reason`: the session's own, enumerated word for why (FrameResult.droppedOperations:
+   * "source-switched" | "concurrent-state" | "conflict" | "denied"); anything else, or
+   * none, is said neutrally. It is why the LOCAL change went, not a verdict of the server.
+   */
+  | { kind: "write"; result: "withdrawn"; reason?: string | undefined; code?: undefined }
   /** action: "sent" (accepted for the agent) | "not-sent" (it never left the page) | "conflict" (the state it stood on changed first) | "denied" (the server refused it). */
   | { kind: "action"; result: "sent" | "not-sent" | "conflict" | "denied"; code?: string };
 export type Outcome = OutcomeResult & {
@@ -64,7 +72,9 @@ export type Outcome = OutcomeResult & {
  * STALE_EVENT that no new version explains, code STALE_EVENT_NOT_REPLACED: see ChatBlock).
  * "preview": the interface is still being written; the page did not send the request.
  */
-type WriteWhy = "unsupported" | "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview";
+type WriteWhy = "unsupported" | "conflict" | "limit" | "refused" | "replaced" | "cannot-save" | "preview" | "behind-refused" | "withdrawn";
+/** A withdrawn change, by the session's reason. Unknown or missing: "withdrawn" (neutral; never "replaced"). */
+const WITHDRAWN: Record<string, WriteWhy> = { "source-switched": "replaced", "concurrent-state": "conflict", conflict: "conflict", denied: "behind-refused" };
 type ActionWhy = "gesture" | "write-not-saved" | "conflict" | "limit" | "refused" | "replaced" | "cannot-send" | "preview";
 const CANNOT = new Set(["UNSUPPORTED_CAPABILITY", "STALE_EVENT_NOT_REPLACED"]);
 export interface BlockNotice {
@@ -98,7 +108,8 @@ const NOTHING_WORKED = { write: false, action: false };
 export const NO_NOTICE: NoticeState = { latest: 0, notice: null, worked: NOTHING_WORKED, earlier: null };
 
 const writeWhy = (outcome: Outcome): WriteWhy =>
-  outcome.result === "unsupported" ? "unsupported"
+  outcome.result === "withdrawn" ? (typeof outcome.reason === "string" && Object.hasOwn(WITHDRAWN, outcome.reason) ? WITHDRAWN[outcome.reason]! : "withdrawn")
+    : outcome.result === "unsupported" ? "unsupported"
     : outcome.result === "conflict" ? "conflict"
       : outcome.code === "LIMIT_EXCEEDED" ? "limit"
         : outcome.code === "STALE_EVENT" ? "replaced"
@@ -156,7 +167,11 @@ const WRITE: Record<WriteWhy, string> = {
   replaced: "this interface was replaced by a newer version first",
   "cannot-save": "this interface could not save changes then",
   preview: "this interface is still being written, and nothing is saved or sent until it is finished",
+  "behind-refused": "the change before it was refused, so this one was never sent",
+  withdrawn: "it was withdrawn",
 };
+/** The neutral sentence for a withdrawn change whose reason this page does not know. Whole, with nothing added. */
+export const WITHDRAWN_NEUTRAL = "Your change here was withdrawn; it was not saved.";
 /** Said whole, not as "... was not saved: <why>". */
 const WRITE_WHOLE: Partial<Record<WriteWhy, string>> = {
   replaced: "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version.",
@@ -176,6 +191,7 @@ const ACTION: Record<ActionWhy, string> = {
 /** One or two sentences: what became of what the person did, and whether the agent was told. */
 export function noticeText(notice: BlockNotice): string {
   if (notice.write !== null) {
+    if (notice.write === "withdrawn" && notice.action === null && !notice.told) return WITHDRAWN_NEUTRAL;
     const agent = notice.told ? "The agent was still told about the click." : "Nothing was sent to the agent.";
     const whole = WRITE_WHOLE[notice.write];
     if (whole) return `${whole} ${agent}`;

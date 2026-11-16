@@ -6,7 +6,8 @@
 // interaction a moment later is another gesture.
 import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
-import { GestureBook, NO_NOTICE, dismissNotice, earlierText, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
+import { GestureBook, NO_NOTICE, WITHDRAWN_NEUTRAL, dismissNotice, earlierText, noticeText, outcomeOfAction, outcomeOfWrite, reduceNotice, watchAdapters } from "../../demo/src/chat/blockNotice";
+import { DROP_REASONS } from "../../packages/session/src/types";
 import type { NoticeState, Outcome } from "../../demo/src/chat/blockNotice";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
@@ -481,5 +482,47 @@ describe("the server's source authority, said on the block", () => {
     const told = [{ gesture: 1, ...outcomeOfWrite({ type: "denied", operationId: "op-1", code: "PREVIEW_NOT_FINISHED" })! }, { gesture: 1, ...outcomeOfAction({ requestId: "req-1", status: "not sent: PREVIEW_NOT_FINISHED" })! }] as Outcome[];
     expect(noticeText(told.reduce(reduceNotice, NO_NOTICE).notice!)).toBe("That click was not saved: this interface is still being written, and nothing is saved or sent until it is finished. What you entered was put back to what is saved. Nothing was sent to the agent.");
     expect(one({ kind: "action", result: "not-sent", code: "PREVIEW_NOT_FINISHED" })).toContain("this interface is still being written");
+  });
+});
+
+describe("a change the session withdrew before it was sent, by the session's reason", () => {
+  const withdrawn = (reason: string | undefined, gesture = 1): Outcome => ({ gesture, kind: "write", result: "withdrawn", reason });
+  const said = (reason: string | undefined) => noticeText(reduceNotice(NO_NOTICE, withdrawn(reason)).notice!);
+  const REPLACED = "This interface was replaced by a newer version while you were using it. What you just did was not saved; try again in the new version. Nothing was sent to the agent.";
+  const CONFLICT = "That change was not saved: someone else changed this first, and the interface now shows what they saved. Nothing was sent to the agent.";
+
+  it("each of the session's four reasons has its sentence, and the page knows every reason the session has", () => {
+    const sentences: Record<string, string> = {
+      "source-switched": REPLACED,
+      "concurrent-state": CONFLICT,
+      conflict: CONFLICT,
+      denied: "That change was not saved: the change before it was refused, so this one was never sent. What you entered was put back to what is saved. Nothing was sent to the agent.",
+    };
+    expect(Object.keys(sentences).sort()).toEqual([...DROP_REASONS].sort());
+    for (const reason of DROP_REASONS) {
+      expect(said(reason)).toBe(sentences[reason]);
+      expect(said(reason)).not.toMatch(CODE);
+      expect(said(reason)).not.toBe(WITHDRAWN_NEUTRAL);
+    }
+  });
+
+  it("a missing or unknown reason is said neutrally, and never as a replacement", () => {
+    expect(WITHDRAWN_NEUTRAL).toBe("Your change here was withdrawn; it was not saved.");
+    for (const reason of [undefined, "", "something-the-session-may-say-one-day", "replaced", "toString", "__proto__", "Source-Switched"]) {
+      expect(said(reason)).toBe(WITHDRAWN_NEUTRAL);
+      expect(said(reason)).not.toContain("replaced");
+    }
+    // Said late beside a newer click's result, it is neutral too.
+    const late = [{ gesture: 2, kind: "write", result: "saved" } as Outcome, withdrawn("no-such-reason", 1)].reduce(reduceNotice, NO_NOTICE);
+    expect(earlierText(late.earlier!)).toBe("An earlier change was not saved: it was withdrawn.");
+  });
+
+  it("it is a refusal like any other for the rules: it clears with the next click that works, merges with its own click's action, and does not clear a newer result", () => {
+    const state = reduceNotice(NO_NOTICE, withdrawn("concurrent-state", 3));
+    expect(reduceNotice(state, { gesture: 4, kind: "write", result: "saved" }).notice).toBeNull();
+    expect(reduceNotice(state, { gesture: 2, kind: "write", result: "saved" })).toBe(state);
+    expect(noticeText([withdrawn("source-switched", 1), { gesture: 1, kind: "action", result: "not-sent", code: "STALE_EVENT" } as Outcome].reduce(reduceNotice, NO_NOTICE).notice!)).toBe(REPLACED);
+    // Entries of one result, told under one gesture: one notice, the first reason's.
+    expect(noticeText([withdrawn("concurrent-state", 5), withdrawn("no-such-reason", 5)].reduce(reduceNotice, NO_NOTICE).notice!)).toBe(CONFLICT);
   });
 });

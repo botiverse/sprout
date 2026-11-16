@@ -44,7 +44,7 @@ describe("a request that is out when the source is replaced", () => {
     const switched = surface.setSource({ revision: 2, finished: true, source: TWO });
     expect(codes(switched)).toEqual(["STATE_CONFLICT"]);
     expect(switched.diagnostics[0]!.message).toContain("the source changed from revision 1 to 2");
-    expect(switched.droppedOperations).toEqual([{ operationId: sent.operationId, operations: [{ op: "set", key: "v", value: 1 }] }]);
+    expect(switched.droppedOperations).toEqual([{ operationId: sent.operationId, operations: [{ op: "set", key: "v", value: 1 }], reason: "source-switched" }]);
     expect(switched.effects).toEqual([]);
     // The new program shows the confirmed value, not the old program's unconfirmed one.
     expect(text(surface)).toBe("t two 0");

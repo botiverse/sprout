@@ -125,10 +125,51 @@ export interface FrameResult {
   uncertain?: { operationId: string; attempts: number; withdrawn: boolean };
   /** With a coalescing policy: the source was taken, its frame comes through `host.onFrame`. */
   deferred?: boolean;
-  /** Shared-state operations that lost their place in this call (a concurrent snapshot, a
-   *  conflict, a denial): no longer shown, not sent again. A host may keep them as an
-   *  unsaved draft; the session does not recompute or replay them. */
-  droppedOperations?: { operationId: string; operations: StateOperation[] }[];
+  /** Shared-state operations that lost their place in this call (a source switch, a
+   *  concurrent state, a conflict, a denial): no longer shown, not sent again. A host may
+   *  keep them as an unsaved draft; the session does not recompute or replay them. Each
+   *  says why (DroppedOperation.reason). */
+  droppedOperations?: DroppedOperation[];
+}
+
+/**
+ * Why a local edit was withdrawn. Fixed when the session DECIDES to drop it (never worked
+ * out afterwards from a diagnostic's text or from the call the entry happens to come back
+ * in):
+ *  - "source-switched": another source revision started; the edits of the previous
+ *    program that were not confirmed are not carried into the new one;
+ *  - "concurrent-state": a confirmed state arrived that is not the proven continuation
+ *    of this surface's own edits (a snapshot from elsewhere, an action's committed state,
+ *    a late receipt, or an `accepted` whose state is not this surface's own next state:
+ *    then the LATER edits go, not the accepted one): edits computed on older data are not
+ *    put on top of it;
+ *  - "conflict": the host answered the edit with `conflict`; it and the edits behind it go;
+ *  - "denied": the host answered the edit with `denied`; it and the edits that depended
+ *    on it go.
+ * The list may grow. A consumer that meets a value it does not know, or an entry without
+ * one (a result made by an older session), shows a neutral "your local change was
+ * withdrawn" and nothing more specific: in particular it never guesses "replaced by a new
+ * version".
+ */
+export const DROP_REASONS = ["source-switched", "concurrent-state", "conflict", "denied"] as const;
+export type DropReason = (typeof DROP_REASONS)[number];
+
+/**
+ * One withdrawn local edit: its id, its operations (for the host's unsaved draft) and why
+ * the LOCAL EDIT was withdrawn (its overlay is gone and the session will not send it).
+ * The reason is not the server's verdict on the request. An entry may be an operation
+ * that was already handed to the host as a `proposeState` effect and is still in flight
+ * (a source switch or a concurrent state withdraws it while it is unanswered): whether
+ * THAT request was saved is said only by its own answer (the receipt for its
+ * operationId), which the host still owes and the session still reconciles. "conflict"
+ * and "denied" on the answered operation itself are the two cases where the reason and
+ * the request's outcome coincide. In-memory only: not part of a persisted snapshot or of
+ * the tree protocol.
+ */
+export interface DroppedOperation {
+  operationId: string;
+  operations: StateOperation[];
+  reason: DropReason;
 }
 
 // ---- effects ---------------------------------------------------------------------------

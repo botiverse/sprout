@@ -28,6 +28,8 @@ import type { OutRequest, PendingOperation, SharedObject } from "./sharedOps";
 import type {
   CompilerApi,
   DispatchInput,
+  DropReason,
+  DroppedOperation,
   Effect,
   FrameResult,
   GuestRuntimeFactory,
@@ -122,7 +124,8 @@ interface Call {
   diagnostics: SessionDiagnostic[];
   effects: Effect[];
   /** Operations that lost their overlay in this call. */
-  dropped: PendingOperation[];
+  /** With the reason each was dropped for, fixed in drop(). */
+  dropped: DroppedOperation[];
   frame: SurfaceFrame | null;
   /** The guest was called: its schedule may have changed. */
   guest: boolean;
@@ -384,7 +387,7 @@ export class SurfaceImpl implements Surface {
     const out = this.shared.out;
     if (out?.uncertain && !this.disposed) result.uncertain = { operationId: out.operationId, attempts: out.attempts, withdrawn: out.withdrawn };
     if (call.deferred) result.deferred = true;
-    if (call.dropped.length) result.droppedOperations = call.dropped.map((p) => ({ operationId: p.operationId, operations: p.operations }));
+    if (call.dropped.length) result.droppedOperations = call.dropped;
     return result;
   }
 
@@ -735,7 +738,7 @@ export class SurfaceImpl implements Surface {
       const from = this.revision;
       const sent = this.shared.out && !this.shared.out.withdrawn ? this.shared.out.operationId : null;
       const withdrawn = this.shared.withdrawAll();
-      if (withdrawn.length) this.drop(withdrawn, "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
+      if (withdrawn.length) this.drop(withdrawn, "source-switched", "STATE_CONFLICT", `the source changed from revision ${from} to ${revision}: changes of the previous program that are not confirmed are not carried into the new one${sent ? ` (${sent} was already sent and is still waited for; only its answer is reconciled)` : ""}`);
     }
     // After the withdrawal: the new instance is loaded with the confirmed state alone.
     const hadOverlay = this.cur !== null && this.cur.dropped.length > 0;
@@ -1238,10 +1241,14 @@ export class SurfaceImpl implements Surface {
     return other;
   }
 
-  /** Operations lose their overlay: reported, handed back, never sent again. */
-  private drop(operations: PendingOperation[], code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
+  /**
+   * Operations lose their overlay: reported, handed back, never sent again. `reason` is
+   * the caller's: the decision that is being made here, as data. The diagnostic (`code`,
+   * `why`) is words for a person and a log; nothing reads the reason out of it.
+   */
+  private drop(operations: PendingOperation[], reason: DropReason, code: "STATE_CONFLICT" | "STATE_DENIED", why: string): void {
     if (operations.length === 0) return;
-    this.cur!.dropped.push(...operations);
+    for (const p of operations) this.cur!.dropped.push({ operationId: p.operationId, operations: p.operations, reason });
     this.report(code, "state", `${why}; taken back, not sent again: ${operations.map((p) => p.operationId).join(", ")}`);
   }
 
@@ -1252,7 +1259,7 @@ export class SurfaceImpl implements Surface {
    */
   private concurrent(revision: number, state: SharedObject): void {
     if (!this.shared.advance(revision, state)) return;
-    this.drop(this.shared.withdrawAll(), "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
+    this.drop(this.shared.withdrawAll(), "concurrent-state", "STATE_CONFLICT", `the state changed to revision ${revision} from elsewhere: operations computed on older data are not re-applied`);
     // The revision fence (ruling 5), only with the host's declared guarantee: this
     // confirmed revision is above what the unanswered request expected, so that request
     // can add no write after it. It stops blocking; new interactions start from here.
@@ -1335,12 +1342,12 @@ export class SurfaceImpl implements Surface {
       // operations were computed on: the confirmed state plus this operation.
       const proven = receipt.revision > shared.revision && sameJson(receipt.state, applyOperations(shared.confirmed, head.operations));
       shared.advance(receipt.revision, receipt.state);
-      if (!proven) this.drop(shared.pending.splice(0), "STATE_CONFLICT", `${head.operationId} was accepted as revision ${receipt.revision} with a state that is not this surface's own next state`);
+      if (!proven) this.drop(shared.pending.splice(0), "concurrent-state", "STATE_CONFLICT", `${head.operationId} was accepted as revision ${receipt.revision} with a state that is not this surface's own next state`);
     } else if (receipt.type === "conflict") {
       shared.advance(receipt.revision, receipt.state);
-      this.drop([head, ...shared.pending.splice(0)], "STATE_CONFLICT", `the state changed to revision ${receipt.revision} before ${head.operationId}`);
+      this.drop([head, ...shared.pending.splice(0)], "conflict", "STATE_CONFLICT", `the state changed to revision ${receipt.revision} before ${head.operationId}`);
     } else {
-      this.drop([head, ...shared.pending.splice(0)], "STATE_DENIED", String(receipt.code).slice(0, 80));
+      this.drop([head, ...shared.pending.splice(0)], "denied", "STATE_DENIED", String(receipt.code).slice(0, 80));
     }
     this.sendNext();
     this.rerenderFromState();

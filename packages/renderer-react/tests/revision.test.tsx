@@ -182,6 +182,32 @@ describe("a whole source with the host's revision", () => {
   });
 });
 
+describe("onResult hands on why a local edit was withdrawn", () => {
+  it("an edit in flight when the host's revision changes: droppedOperations says \"source-switched\", with the result of the call that switched", () => {
+    const store = createEphemeralState();
+    const held: ProposeStateEffect[] = [];
+    // The host answers the initialisation and keeps the write unanswered (in flight).
+    const host: SproutHostAdapters = {
+      proposeState(effect, reply) {
+        if (effect.type === "initState") store.proposeState(effect, reply);
+        else held.push(effect);
+      },
+    };
+    const w = watcher();
+    const ui = (revision: number) => <SproutSurface {...base} engine={prepared} source={ONE} sourceRevision={revision} host={host} onResult={w.onResult} />;
+    const m = mount(ui(7));
+    press(m.container, "n ");
+    expect(held).toMatchObject([{ type: "proposeState", sourceRevision: 7 }]);
+    m.render(ui(8));
+    const dropped = w.results.flatMap((r) => (r.result.droppedOperations ?? []).map((d) => ({ ...d, kind: r.kind, at: r.info.sourceRevision })));
+    // The type the host's callback gets is the session's: `reason` is there to read, not to cast for.
+    const reason: "source-switched" | "concurrent-state" | "conflict" | "denied" | undefined = dropped[0]?.reason;
+    expect(reason).toBe("source-switched");
+    expect(dropped).toEqual([{ operationId: held[0]!.operationId, operations: held[0]!.operations, reason: "source-switched", kind: "source", at: 8 }]);
+    m.unmount();
+  });
+});
+
 describe("a stream: each run is bound to its revision when it starts", () => {
   it("the handle: the binding is the run's, the local run count is another number; reset says the binding; publish needs a finished run", () => {
     const stream = createSourceStream({ sourceRevision: 9 });

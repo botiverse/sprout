@@ -1216,6 +1216,35 @@ export class ClientStateSession {
    * `retryBudget` (`maxAttempts` & `maxElapsedMs`) unless `options.resetBudget === true` explicitly starts a
    * fresh manual/operator recovery window (`P5-2`).
    */
+  captureWriteRetrySnapshot(operationId: string): {
+    readonly operationId: string;
+    readonly retryAttempts: number;
+    readonly uncertainSinceMs: number | null;
+    readonly inFlightUncertain: boolean;
+  } | null {
+    if (!this.inFlight || this.inFlight.operationId !== operationId) return null;
+    return {
+      operationId,
+      retryAttempts: this.inFlight.retryAttempts,
+      uncertainSinceMs: this.inFlight.uncertainSinceMs,
+      inFlightUncertain: this.inFlightUncertain,
+    };
+  }
+
+  restoreWriteRetrySnapshot(
+    snapshot: {
+      readonly operationId: string;
+      readonly retryAttempts: number;
+      readonly uncertainSinceMs: number | null;
+      readonly inFlightUncertain: boolean;
+    } | null,
+  ): void {
+    if (!snapshot || !this.inFlight || this.inFlight.operationId !== snapshot.operationId) return;
+    this.inFlight.retryAttempts = snapshot.retryAttempts;
+    this.inFlight.uncertainSinceMs = snapshot.uncertainSinceMs;
+    this.inFlightUncertain = snapshot.inFlightUncertain;
+  }
+
   retryUncertainWriteWithStatus(
     operationId: string,
     nowMs = this.now(),
@@ -1247,6 +1276,7 @@ export class ClientStateSession {
         ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
       };
     }
+    const prevSnapshot = this.captureWriteRetrySnapshot(operationId);
     if (options?.resetBudget === true) {
       this.inFlight.retryAttempts = 0;
       this.inFlight.uncertainSinceMs = nowMs;
@@ -1262,7 +1292,46 @@ export class ClientStateSession {
     this.inFlight.retryAttempts = nextAttempt;
     const frozen = this.inFlight.frozenProposal;
     this.emitCoordinatorChange({ type: "view" });
+    // R6-7: Revalidate after synchronous `view` observers before emitting outbound proposal or returning `ok: true`!
+    if (!this.inFlight || this.inFlight.operationId !== operationId || !this.inFlightUncertain) {
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: `State write "${operationId}" is no longer awaiting uncertain recovery`,
+      };
+    }
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      this.restoreWriteRetrySnapshot(prevSnapshot);
+      const frozenCause = this.externalCapabilitiesSuspended ? (this.externalSuspensionCause ?? "unknown") : undefined;
+      const msg = `Uncertain write "${operationId}" retry blocked because external capabilities were suspended before handoff`;
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", msg, surfaceId, undefined, frozenCause));
+      return {
+        ok: false,
+        code: "FORBIDDEN",
+        message: msg,
+        ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
+      };
+    }
     this.emitOutboundProposal(frozen);
+    if (!this.inFlight || this.inFlight.operationId !== operationId || !this.inFlightUncertain) {
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: `State write "${operationId}" is no longer awaiting uncertain recovery`,
+      };
+    }
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      this.restoreWriteRetrySnapshot(prevSnapshot);
+      const frozenCause = this.externalCapabilitiesSuspended ? (this.externalSuspensionCause ?? "unknown") : undefined;
+      const msg = `Uncertain write "${operationId}" retry blocked because external capabilities were suspended before handoff`;
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "state", msg, surfaceId, undefined, frozenCause));
+      return {
+        ok: false,
+        code: "FORBIDDEN",
+        message: msg,
+        ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
+      };
+    }
     return {
       ok: true,
       proposal: frozen,
@@ -1666,6 +1735,65 @@ export class ClientStateSession {
    * resends the EXACT original `EmitActionInput` (never minting a new `requestId` or `saveOperations.operationId`,
    * and preserving the original `sourceRevision` even after a source replacement).
    */
+  captureActionRetrySnapshot(requestId: string): {
+    readonly requestId: string;
+    readonly retryAttempts: number;
+    readonly uncertainSinceMs: number | null;
+    readonly status: ClientActionStatusRecord["status"];
+    readonly submissionStatus: ClientActionSubmissionStatus | undefined;
+    readonly uncertainActionId: string | null;
+    readonly saveSnapshot: {
+      readonly operationId: string;
+      readonly retryAttempts: number;
+      readonly uncertainSinceMs: number | null;
+      readonly inFlightUncertain: boolean;
+    } | null;
+  } | null {
+    const tracked = this.trackedActions.get(requestId);
+    if (!tracked) return null;
+    return {
+      requestId,
+      retryAttempts: tracked.retryAttempts,
+      uncertainSinceMs: tracked.uncertainSinceMs,
+      status: tracked.status,
+      submissionStatus: tracked.submissionStatus,
+      uncertainActionId: this.uncertainActionId,
+      saveSnapshot: tracked.saveOperationId ? this.captureWriteRetrySnapshot(tracked.saveOperationId) : null,
+    };
+  }
+
+  restoreActionRetrySnapshot(
+    snapshot: {
+      readonly requestId: string;
+      readonly retryAttempts: number;
+      readonly uncertainSinceMs: number | null;
+      readonly status: ClientActionStatusRecord["status"];
+      readonly submissionStatus: ClientActionSubmissionStatus | undefined;
+      readonly uncertainActionId: string | null;
+      readonly saveSnapshot: {
+        readonly operationId: string;
+        readonly retryAttempts: number;
+        readonly uncertainSinceMs: number | null;
+        readonly inFlightUncertain: boolean;
+      } | null;
+    } | null,
+  ): void {
+    if (!snapshot) return;
+    const tracked = this.trackedActions.get(snapshot.requestId);
+    if (tracked && tracked.origin === "submitted" && tracked.submissionStatus === "submitting") {
+      tracked.retryAttempts = snapshot.retryAttempts;
+      tracked.uncertainSinceMs = snapshot.uncertainSinceMs;
+      tracked.submissionStatus = snapshot.submissionStatus;
+      if (!tracked.executionStatus) {
+        tracked.status = snapshot.status;
+      }
+      this.uncertainActionId = snapshot.uncertainActionId;
+    }
+    if (snapshot.saveSnapshot) {
+      this.restoreWriteRetrySnapshot(snapshot.saveSnapshot);
+    }
+  }
+
   retryUncertainAction(
     requestId: string,
     nowMs = this.now(),
@@ -1698,6 +1826,7 @@ export class ClientStateSession {
         ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
       };
     }
+    const prevSnapshot = this.captureActionRetrySnapshot(requestId);
     if (options?.resetBudget === true) {
       tracked.retryAttempts = 0;
       tracked.uncertainSinceMs = nowMs;
@@ -1723,6 +1852,27 @@ export class ClientStateSession {
       this.inFlight.retryAttempts = nextAttempt;
     }
     this.emitCoordinatorChange({ type: "view" });
+    // R6-7: Revalidate after synchronous `view` observers so a mid-retry suspension keeps `tracked` as `uncertain`
+    // with its original frozen envelope and unconsumed retry budget!
+    if (this.trackedActions.get(requestId) !== tracked || !tracked.frozenRequest || tracked.submissionStatus !== "submitting") {
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: `Action "${requestId}" is no longer awaiting uncertain recovery`,
+      };
+    }
+    if (this.externalCapabilitiesSuspended || !this.persistentHostAvailable || !this.identity || this.duplicateId) {
+      this.restoreActionRetrySnapshot(prevSnapshot);
+      const frozenCause = this.externalCapabilitiesSuspended ? (this.externalSuspensionCause ?? "unknown") : undefined;
+      const msg = `Uncertain action "${requestId}" retry blocked because external capabilities were suspended before handoff`;
+      this.diagnostics.push(makeDiagnostic("FORBIDDEN", "action", msg, surfaceId, undefined, frozenCause));
+      return {
+        ok: false,
+        code: "FORBIDDEN",
+        message: msg,
+        ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
+      };
+    }
     return {
       ok: true,
       request: tracked.frozenRequest,

@@ -1096,20 +1096,45 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     settleWaitingActionIfResolved();
   };
 
-  const transmitWriteAttempt = async (proposal: ProposeStateInput, track: InFlightStateTrack, expectedGen: number): Promise<void> => {
+  const canDispatchWriteAttemptNow = (proposal: ProposeStateInput, track: InFlightStateTrack, expectedGen: number): boolean =>
+    !disposed &&
+    track.sendGeneration === expectedGen &&
+    inFlightStates.get(proposal.operationId) === track &&
+    !session.isExternalCapabilitiesSuspended &&
+    session.currentOutboundProposal()?.operationId === proposal.operationId;
+
+  const launchWriteAttempt = (proposal: ProposeStateInput, track: InFlightStateTrack, expectedGen: number): boolean => {
+    // R6-7: Final synchronous handoff gate AFTER all observer-capable checks (`view`, `onDiagnostic`, `onLog`)!
+    if (!canDispatchWriteAttemptNow(proposal, track, expectedGen)) {
+      return false;
+    }
+    armUncertainTimer(track);
+    if (!canDispatchWriteAttemptNow(proposal, track, expectedGen)) {
+      clearUncertainTimer(track);
+      return false;
+    }
     rememberSentOperationId(proposal.operationId);
     track.handedToTransport = true;
     session.markInFlightHandedToTransport(proposal.operationId);
-    armUncertainTimer(track);
+
+    let attemptPromise: Promise<ProposeStateOutcome>;
     try {
-      const outcome = await transport.sendStateProposal(proposal);
-      if (disposed || track.sendGeneration !== expectedGen || !inFlightStates.has(proposal.operationId)) return;
-      handleStateOutcome(proposal.operationId, outcome);
-    } catch (err) {
-      if (disposed || track.sendGeneration !== expectedGen || !inFlightStates.has(proposal.operationId)) return;
-      const reason = err instanceof Error ? err.message : "Transport request failed";
-      transitionWriteToUncertain(track, reason);
+      attemptPromise = Promise.resolve(transport.sendStateProposal(proposal));
+    } catch (syncErr) {
+      attemptPromise = Promise.reject(syncErr);
     }
+    void attemptPromise.then(
+      (outcome) => {
+        if (disposed || track.sendGeneration !== expectedGen || inFlightStates.get(proposal.operationId) !== track) return;
+        handleStateOutcome(proposal.operationId, outcome);
+      },
+      (err) => {
+        if (disposed || track.sendGeneration !== expectedGen || inFlightStates.get(proposal.operationId) !== track) return;
+        const reason = err instanceof Error ? err.message : "Transport request failed";
+        transitionWriteToUncertain(track, reason);
+      },
+    );
+    return true;
   };
 
   const startOutboundWrite = (
@@ -1162,13 +1187,14 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       handedToTransport: false,
     };
     inFlightStates.set(proposal.operationId, track);
-    void transmitWriteAttempt(proposal, track, track.sendGeneration);
+    launchWriteAttempt(proposal, track, track.sendGeneration);
   };
 
   const retryWriteTrack = (
     track: InFlightStateTrack,
     onResult?: (receipt: BridgeStateReceipt) => void,
     retryOptions?: { readonly resetBudget?: boolean },
+    nextPrimaryReply?: (receipt: BridgeStateReceipt) => void,
   ): UncertainRetryResult => {
     if (disposed || inFlightStates.get(track.operationId) !== track) {
       return {
@@ -1177,11 +1203,35 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         message: `State write "${track.operationId}" is not awaiting uncertain recovery`,
       };
     }
+    const preRetrySnapshot = session.captureWriteRetrySnapshot(track.operationId);
     const res = session.retryUncertainWriteWithStatus(track.operationId, now(), retryOptions);
     drainDiagnostics();
-    if (!res.ok) {
-      const failCode = res.code === "LIMIT_EXCEEDED" ? "RETRY_BUDGET_EXHAUSTED" : res.code;
-      const frozenCause = failCode === "FORBIDDEN" ? res.suspensionCause : undefined;
+
+    // R6-7: Revalidate disposal, active track identity, and capability suspension AFTER all observer callbacks!
+    if (disposed || inFlightStates.get(track.operationId) !== track) {
+      session.restoreWriteRetrySnapshot(preRetrySnapshot);
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: disposed ? "Host bridge is disposed" : `State write "${track.operationId}" is not awaiting uncertain recovery`,
+      };
+    }
+    if (!res.ok || session.isExternalCapabilitiesSuspended) {
+      if (res.ok) {
+        session.restoreWriteRetrySnapshot(preRetrySnapshot);
+      }
+      const failCode = !res.ok
+        ? res.code === "LIMIT_EXCEEDED"
+          ? "RETRY_BUDGET_EXHAUSTED"
+          : res.code
+        : "FORBIDDEN";
+      const frozenCause =
+        failCode === "FORBIDDEN"
+          ? (!res.ok && res.suspensionCause ? res.suspensionCause : (session.suspensionCause ?? "unknown"))
+          : undefined;
+      const failMessage = !res.ok
+        ? res.message
+        : `Uncertain write "${track.operationId}" retry blocked because external capabilities were suspended before handoff`;
       if (!track.isInit && (failCode === "FORBIDDEN" || failCode === "RETRY_BUDGET_EXHAUSTED")) {
         emitOutcome({
           dispatchSeq: track.dispatchSeq,
@@ -1195,15 +1245,45 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return {
         ok: false,
         code: failCode,
-        message: res.message,
+        message: failMessage,
         ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
       };
+    }
+
+    const nextGen = track.sendGeneration + 1;
+    track.sendGeneration = nextGen;
+    const launched = launchWriteAttempt(res.proposal, track, nextGen);
+    if (!launched) {
+      track.sendGeneration = nextGen - 1;
+      session.restoreWriteRetrySnapshot(preRetrySnapshot);
+      if (disposed || inFlightStates.get(track.operationId) !== track) {
+        return {
+          ok: false,
+          code: "STALE_RECEIPT",
+          message: disposed ? "Host bridge is disposed" : `State write "${track.operationId}" is not awaiting uncertain recovery`,
+        };
+      }
+      const frozenCause: SuspensionCause = session.suspensionCause ?? "unknown";
+      const msg = `Uncertain write "${track.operationId}" retry blocked because external capabilities were suspended before handoff`;
+      if (!track.isInit) {
+        emitOutcome({
+          dispatchSeq: track.dispatchSeq,
+          kind: "write",
+          operationId: track.operationId,
+          result: "uncertain",
+          code: "FORBIDDEN",
+          suspensionCause: frozenCause,
+        });
+      }
+      return { ok: false, code: "FORBIDDEN", message: msg, suspensionCause: frozenCause };
+    }
+
+    if (nextPrimaryReply) {
+      track.reply = nextPrimaryReply;
     }
     if (onResult) {
       track.retryResultListeners.push(onResult);
     }
-    track.sendGeneration += 1;
-    void transmitWriteAttempt(res.proposal, track, track.sendGeneration);
     return { ok: true, id: track.operationId, attempts: res.attempts };
   };
 
@@ -1373,24 +1453,50 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     settleWaitingActionIfResolved();
   };
 
-  const transmitActionAttempt = async (actionTrack: InFlightActionTrack, expectedGen: number): Promise<void> => {
+  const canDispatchActionAttemptNow = (actionTrack: InFlightActionTrack, expectedGen: number): boolean =>
+    !disposed &&
+    inFlightAction === actionTrack &&
+    actionTrack.sendGeneration === expectedGen &&
+    typeof transport.sendAction === "function" &&
+    !session.isExternalCapabilitiesSuspended &&
+    session.getActionStatus(actionTrack.requestId)?.submissionStatus === "submitting";
+
+  const launchActionAttempt = (actionTrack: InFlightActionTrack, expectedGen: number): boolean => {
+    // R6-7: Final synchronous handoff gate AFTER all observer-capable checks (`view`, `onDiagnostic`, `onLog`)!
+    if (!canDispatchActionAttemptNow(actionTrack, expectedGen)) {
+      return false;
+    }
+    armActionUncertainTimer(actionTrack);
+    if (!canDispatchActionAttemptNow(actionTrack, expectedGen)) {
+      clearUncertainTimer(actionTrack);
+      return false;
+    }
     const saveOpId = actionTrack.frozenRequest.saveOperations?.operationId;
     if (saveOpId) {
       rememberSentOperationId(saveOpId);
     }
     actionTrack.handedToTransport = true;
     session.markActionHandedToTransport(actionTrack.requestId);
-    armActionUncertainTimer(actionTrack);
 
+    const sendFn = transport.sendAction!;
+    let attemptPromise: Promise<EmitActionOutcome>;
     try {
-      const outcome = await transport.sendAction!(actionTrack.frozenRequest, actionTrack.frozenGesture);
-      if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
-      handleActionOutcome(actionTrack, outcome);
-    } catch (err) {
-      if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
-      const reason = err instanceof Error ? err.message : "Action transport failed";
-      transitionActionToUncertain(actionTrack, reason);
+      attemptPromise = Promise.resolve(sendFn(actionTrack.frozenRequest, actionTrack.frozenGesture));
+    } catch (syncErr) {
+      attemptPromise = Promise.reject(syncErr);
     }
+    void attemptPromise.then(
+      (outcome) => {
+        if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
+        handleActionOutcome(actionTrack, outcome);
+      },
+      (err) => {
+        if (disposed || inFlightAction !== actionTrack || actionTrack.sendGeneration !== expectedGen) return;
+        const reason = err instanceof Error ? err.message : "Action transport failed";
+        transitionActionToUncertain(actionTrack, reason);
+      },
+    );
+    return true;
   };
 
   const startOutboundAction = (
@@ -1470,7 +1576,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
     const actionTrack: InFlightActionTrack = {
       requestId: request.requestId,
-      frozenRequest: Object.freeze({ ...request }),
+      frozenRequest: Object.isFrozen(request) ? request : Object.freeze({ ...request }),
       frozenGesture: Object.freeze({
         ...gesture,
         ...(coalescedGuestOpIds.length > 0
@@ -1491,7 +1597,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     for (const opId of coalescedGuestOpIds) {
       coalescedGuestOpToActionTrack.set(opId, actionTrack);
     }
-    void transmitActionAttempt(actionTrack, actionTrack.sendGeneration);
+    launchActionAttempt(actionTrack, actionTrack.sendGeneration);
   };
 
   const retryActionTrack = (
@@ -1506,13 +1612,37 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         message: `Action "${actionTrack.requestId}" is not awaiting uncertain recovery`,
       };
     }
+    const preRetrySnapshot = session.captureActionRetrySnapshot(actionTrack.requestId);
     // R6-5: Use `session.retryUncertainAction` as the single authoritative recovery eligibility check
     // so direct `session.markActionUncertain(...)` and bridge-timed `actionTrack.uncertain` never diverge!
     const res = session.retryUncertainAction(actionTrack.requestId, now(), retryOptions);
     drainDiagnostics();
-    if (!res.ok) {
-      const failCode = res.code === "LIMIT_EXCEEDED" ? "RETRY_BUDGET_EXHAUSTED" : res.code;
-      const frozenCause = failCode === "FORBIDDEN" ? res.suspensionCause : undefined;
+
+    // R6-7: Revalidate disposal, active track identity, and capability suspension AFTER all observer callbacks!
+    if (disposed || inFlightAction !== actionTrack) {
+      session.restoreActionRetrySnapshot(preRetrySnapshot);
+      return {
+        ok: false,
+        code: "STALE_RECEIPT",
+        message: disposed ? "Host bridge is disposed" : `Action "${actionTrack.requestId}" is not awaiting uncertain recovery`,
+      };
+    }
+    if (!res.ok || session.isExternalCapabilitiesSuspended) {
+      if (res.ok) {
+        session.restoreActionRetrySnapshot(preRetrySnapshot);
+      }
+      const failCode = !res.ok
+        ? res.code === "LIMIT_EXCEEDED"
+          ? "RETRY_BUDGET_EXHAUSTED"
+          : res.code
+        : "FORBIDDEN";
+      const frozenCause =
+        failCode === "FORBIDDEN"
+          ? (!res.ok && res.suspensionCause ? res.suspensionCause : (session.suspensionCause ?? "unknown"))
+          : undefined;
+      const failMessage = !res.ok
+        ? res.message
+        : `Uncertain action "${actionTrack.requestId}" retry blocked because external capabilities were suspended before handoff`;
       if (failCode === "FORBIDDEN" || failCode === "RETRY_BUDGET_EXHAUSTED") {
         actionTrack.uncertain = true;
         emitOutcome({
@@ -1527,16 +1657,42 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return {
         ok: false,
         code: failCode,
-        message: res.message,
+        message: failMessage,
         ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
       };
     }
+
+    const nextGen = actionTrack.sendGeneration + 1;
+    actionTrack.uncertain = false;
+    actionTrack.sendGeneration = nextGen;
+    const launched = launchActionAttempt(actionTrack, nextGen);
+    if (!launched) {
+      actionTrack.sendGeneration = nextGen - 1;
+      actionTrack.uncertain = true;
+      session.restoreActionRetrySnapshot(preRetrySnapshot);
+      if (disposed || inFlightAction !== actionTrack) {
+        return {
+          ok: false,
+          code: "STALE_RECEIPT",
+          message: disposed ? "Host bridge is disposed" : `Action "${actionTrack.requestId}" is not awaiting uncertain recovery`,
+        };
+      }
+      const frozenCause: SuspensionCause = session.suspensionCause ?? "unknown";
+      const msg = `Uncertain action "${actionTrack.requestId}" retry blocked because external capabilities were suspended before handoff`;
+      emitOutcome({
+        dispatchSeq: actionTrack.dispatchSeq,
+        kind: "action",
+        requestId: actionTrack.requestId,
+        result: "uncertain",
+        code: "FORBIDDEN",
+        suspensionCause: frozenCause,
+      });
+      return { ok: false, code: "FORBIDDEN", message: msg, suspensionCause: frozenCause };
+    }
+
     if (onResult) {
       actionTrack.retryResultListeners.push(onResult);
     }
-    actionTrack.uncertain = false;
-    actionTrack.sendGeneration += 1;
-    void transmitActionAttempt(actionTrack, actionTrack.sendGeneration);
     return { ok: true, id: actionTrack.requestId, attempts: res.attempts };
   };
 
@@ -1847,13 +2003,12 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               // never creating a second `init` write with the waiter's ID) and fans out the terminal snapshot/denial
               // to all waiters under their own `operationId`s!
               const retried = retryWriteTrack(activeInitOrZeroTrack);
-              if (!retried.ok) {
-                const failCode = retried.code === "FORBIDDEN" ? "FORBIDDEN" : "RETRY_BUDGET_EXHAUSTED";
+              if (!retried.ok && !disposed && (retried.code === "FORBIDDEN" || retried.code === "RETRY_BUDGET_EXHAUSTED")) {
                 invokeReplySafely(reply, {
                   ...where,
                   type: "uncertain",
                   operationId: effect.operationId,
-                  code: failCode,
+                  code: retried.code,
                   reason: retried.message,
                 });
               }
@@ -1895,22 +2050,21 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         coalescedTrack.guestStateReplies.set(effect.operationId, { reply, dispatchSeq: prevSeq });
         if (coalescedTrack.uncertain || session.getActionStatus(coalescedTrack.requestId)?.status === "uncertain") {
           const retried = retryActionTrack(coalescedTrack);
-          if (!retried.ok) {
-            const failCode = retried.code === "FORBIDDEN" ? "FORBIDDEN" : "RETRY_BUDGET_EXHAUSTED";
-            const frozenCause = failCode === "FORBIDDEN" ? retried.suspensionCause : undefined;
+          if (!retried.ok && !disposed && (retried.code === "FORBIDDEN" || retried.code === "RETRY_BUDGET_EXHAUSTED")) {
+            const frozenCause = retried.code === "FORBIDDEN" ? retried.suspensionCause : undefined;
             emitOutcome({
               dispatchSeq: prevSeq,
               kind: "write",
               operationId: effect.operationId,
               result: "uncertain",
-              code: failCode,
+              code: retried.code,
               ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
             });
             invokeReplySafely(reply, {
               ...where,
               type: "uncertain",
               operationId: effect.operationId,
-              code: failCode,
+              code: retried.code,
               reason: retried.message,
             });
           }
@@ -1921,33 +2075,16 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       // 1. Check whether this `proposeState` is `Surface.retryState()` re-sending an active `uncertain` standalone write.
       const existingTrack = inFlightStates.get(effect.operationId);
       if (existingTrack && !plannedStates.has(effect.operationId) && session.inFlightStatus === "uncertain") {
-        const retried = session.retryUncertainWriteWithStatus(effect.operationId, now());
-        drainDiagnostics();
-        if (retried.ok && retried.proposal.operationId === effect.operationId) {
-          existingTrack.reply = reply;
-          existingTrack.sendGeneration += 1;
-          void transmitWriteAttempt(retried.proposal, existingTrack, existingTrack.sendGeneration);
-          return;
-        }
-        const failCode = !retried.ok && retried.code === "FORBIDDEN" ? "FORBIDDEN" : "RETRY_BUDGET_EXHAUSTED";
-        const frozenCause = !retried.ok && failCode === "FORBIDDEN" ? retried.suspensionCause : undefined;
-        if (!existingTrack.isInit) {
-          emitOutcome({
-            dispatchSeq: existingTrack.dispatchSeq,
-            kind: "write",
+        const retried = retryWriteTrack(existingTrack, undefined, undefined, reply);
+        if (!retried.ok && !disposed && (retried.code === "FORBIDDEN" || retried.code === "RETRY_BUDGET_EXHAUSTED")) {
+          invokeReplySafely(reply, {
+            ...where,
+            type: "uncertain",
             operationId: effect.operationId,
-            result: "uncertain",
-            code: failCode,
-            ...(frozenCause !== undefined ? { suspensionCause: frozenCause } : {}),
+            code: retried.code,
+            reason: retried.message,
           });
         }
-        invokeReplySafely(reply, {
-          ...where,
-          type: "uncertain",
-          operationId: effect.operationId,
-          code: failCode,
-          reason: !retried.ok ? retried.message : "Uncertain write retry blocked or budget exhausted",
-        });
         return;
       }
 

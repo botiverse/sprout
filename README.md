@@ -51,7 +51,10 @@ are tested in jsdom; the demo was built with `vite build` and never opened (`dem
 
 | `@genui/renderer-react` (`packages/renderer-react`) | `<SproutSurface>`: one session `Surface` per mounted component, drawn in the host's React tree inside `<SproutFrame>` (a host-drawn frame with a label slot; the content box is `contain: content; isolation: isolate; overflow: clip`). Source as `source` (whole) or `stream` (`createSourceStream()`: `appendSource` / `finishSource` / `reset`). Frames are committed in the call that made them. Elements are made only from the validated tree: catalog components through a supplied map, portable primitives and (profile `web-open/1`) HTML / SVG elements as DOM elements; no `dangerouslySetInnerHTML`. DOM events become bounded `$event` fields and go to `surface.dispatch`; links and form submits are stopped at the tree's root and handed to the host (`host.openLink`); text fields are under the input-method rule (`useTextInputGuard`); timers run through an injected environment (`createTickScheduler`), visibility through `IntersectionObserver` + `document.hidden`. A block that fails shows its own error state and never throws into the host. See "Renderer" below. | `@genui/protocol`, `@genui/validator`, `@genui/session`; peers `react`, `react-dom` ^19 |
 | `@genui/catalog-raft-ui` (`packages/catalog-raft-ui`) | The prototype's registry as a `Catalog` (id `raft-ui`, version `0.102.2+1`: 32 components and the 10 SVG elements that are not portable primitives), the React implementation of each for `renderer-react` (`RAFT_UI_RENDERERS`), and `agentGuide(catalog, options)`: the prototype's AGENT_GUIDE.md generated from the catalog. `@genui/catalog-raft-ui/catalog` is the data alone. The host loads raft-ui's CSS (`packages/catalog-raft-ui/README.md`). | `@botiverse/raft-ui` 0.102.2, `@genui/protocol`, `@genui/renderer-react`; peers `react`, `react-dom` ^19 |
-| `demo` (`demo/`, not a package anyone depends on) | A Vite + React page on the packages above: editor, replayed stream or whole source, three blocks between paragraphs, two panes on an in-memory shared state, toggles, hostile samples, per-call timings and diagnostics. No model API. `demo/README.md` says which acceptance scenarios it covers. | the packages above, `react`, `vite`, `tailwindcss` |
+| `@sprout-ui/state-action` (`packages/state-action`) | Kate's v7 package, unmodified: `ClientStateSession` (the client coordinator: one write in flight, receipts and pushes forward only, gesture tokens, `prepareAction`) and `AuthoritativeStateEngine` (compare-and-set, idempotency bound to actor and body, action outbox, `exportSnapshot` / `fromSnapshot`). Used by `demo-server` and by the demo's adapter. Its open issues are listed in NOTES.md (step 6) | none |
+| `@sprout-ui/esm-loader` (`packages/esm-loader`) | Kate's v7 package, unmodified. Not used by anything here yet | none |
+| `demo-server` (`demo-server/`, not a package anyone depends on) | The demo's host: shared state and actions on `AuthoritativeStateEngine` with one durable file, pushes over SSE, the agent loop (`read_state` / `patch_state`), `POST /api/generate`, three model providers (`scripted`, `claude-cli`, `anthropic`: the last is UNTESTED). node:http on 127.0.0.1 only, behind an access token. See NOTES.md (step 6) for how to start it and what was verified | `@anthropic-ai/sdk` (loaded only for that provider) |
+| `demo` (`demo/`, not a package anyone depends on) | A Vite + React page on the packages above: editor, replayed stream or whole source, three blocks between paragraphs, two panes that share state through `demo-server`, toggles, hostile samples, per-call timings and diagnostics. No model API. `demo/README.md` says which acceptance scenarios it covers. | the packages above, `react`, `vite`, `tailwindcss` |
 
 The names `@genui/*` are placeholders; all packages are `private: true`.
 
@@ -281,6 +284,21 @@ pnpm exec vitest run tests/portable.test.tsx --maxWorkers=1
 cd packages/catalog-raft-ui  # jsdom
 pnpm exec vitest run tests/catalog.test.ts --maxWorkers=1
 pnpm exec vitest run tests/render.test.tsx --maxWorkers=1
+
+cd packages/state-action     # Kate's package, as delivered
+pnpm exec vitest run tests/stateAction.test.ts --maxWorkers=1
+cd packages/esm-loader
+pnpm exec vitest run tests/esmLoader.test.ts --maxWorkers=1
+
+cd packages/runtime          # the canonical guest runtime asset (writes dist/guest-runtime.js)
+pnpm exec vitest run tests/guestAsset.test.ts --maxWorkers=1
+
+cd demo-server               # real HTTP on an ephemeral 127.0.0.1 port; scripted provider
+pnpm exec vitest run tests/store.test.ts --maxWorkers=1
+pnpm exec vitest run tests/actions.test.ts tests/fence.test.ts --maxWorkers=1
+pnpm exec vitest run tests/http.test.ts --maxWorkers=1
+pnpm exec vitest run tests/adapter.test.ts --maxWorkers=1    # the demo page's adapters against a real server
+node scripts/smoke.mjs       # not vitest: the loop against the built server, with a kill and restart
 ```
 
 Measurements (not a test): `cd packages/session && pnpm run bench` writes

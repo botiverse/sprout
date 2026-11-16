@@ -1,10 +1,17 @@
 # Sprout demo (playable page)
 
-A Vite + React page built on the extracted packages only: `@genui/session` (`prepare`),
+A Vite + React page built on the extracted packages: `@genui/session` (`prepare`),
 `@genui/renderer-react` (`SproutSurface`, the stream handle), `@genui/catalog-raft-ui`
-(the catalog, its implementations), `@genui/protocol` (types) and this repository's
-`test-fixtures/`. Nothing of the prototype's web app is imported. Private; no package
-depends on it.
+(the catalog, its implementations), `@genui/protocol` (types), `@sprout-ui/state-action`
+(the client coordinator) and this repository's `test-fixtures/`. Shared state, actions,
+the agent and the model stream are `demo-server`'s (step 6): the page simulates none of
+them. Nothing of the prototype's web app is imported. Private; no package depends on it.
+
+**Step 6:** `src/hostAdapter.ts` and `ServerModelStream` (`src/modelStream.ts`) are tested
+in node against a real server (`demo-server/tests/adapter.test.ts`, 11 tests). The React
+wiring around them, the gesture listeners on a real DOM and the Vite `/api` proxy have
+never run. How to start the server, the environment variables and what was verified with
+which provider: the root `NOTES.md`, "Notes for step 6".
 
 **State of verification: it was BUILT, never opened.** `vite build` succeeds (below) and
 the page typechecks. The author of this step was not allowed to start a dev server or a
@@ -17,8 +24,10 @@ expect to find page-level bugs.
 
 ```sh
 pnpm install
-pnpm --filter demo dev        # http://localhost:5173
-pnpm --filter demo build      # demo/dist
+(cd demo-server && pnpm start)   # http://127.0.0.1:8787 ; prints the access token and the page URL once
+pnpm --filter demo dev           # http://localhost:5173 ; /api is proxied to the server
+#   open http://localhost:5173/#token=<the token the server printed>
+pnpm --filter demo build         # demo/dist
 ```
 
 No `pnpm -r run build` is needed first: `vite.config.ts` aliases the `@genui/*` packages
@@ -37,10 +46,15 @@ to their sources. The QuickJS WebAssembly file is a Vite asset
    session calls by kind (source / append / finish / dispatch / tick / state) with calls,
    frames, p50 / p95 / max of the session call and p95 of the React commit; the
    diagnostics the surface reported.
-4. **Shared state**: block 1 is drawn twice (pane A and a viewer pane) with the same
-   surface id on one in-memory store with compare-and-set. **In-memory demo, not a real
-   server**: gone on reload, no identity, no permissions. A latency switch makes conflicts
-   reproducible; "patch as an agent would" writes from outside the panes.
+4. **Shared state and actions**: block 1 is drawn twice (pane A and a viewer pane) with
+   the same surface id; each pane is a separate viewer of `demo-server` with its own
+   coordinator. A write is accepted only on the revision it was made on; the other pane
+   gets it as a push; a reload and a server restart keep the state. "delay before a write
+   is sent" makes a conflict reproducible. A button of the block that calls `raft.reply`
+   sends an action (it needs a real click inside the pane); the receipt says "queued for
+   the agent", the agent's turn is listed when it runs, and what it writes reaches both
+   panes. Without the `#token=` the page says so and refuses writes and actions: nothing
+   is accepted locally.
 5. **Toggles**: profile `portable/1` / `web-open/1`, cells, `coalescePerFrame`. "References"
    is shown and disabled: off by default, and in this build the session turns them on
    together with cells (there is no separate switch to offer).
@@ -58,11 +72,14 @@ to their sources. The QuickJS WebAssembly file is a Vite asset
 8. A block that is not live says why (a failed finish, a rejected frame, a source being
    replaced), and a streaming block says that it is a preview (step 5).
 
-`src/modelStream.ts` is the adapter interface `ModelStream` with one implementation,
-`ReplayModelStream` (a known text cut into chunks on a timer), and a TODO for a real
-streaming API. **No model API is called anywhere.**
+`src/modelStream.ts`: `ModelStream` with two implementations. "Stream it (server)" is
+`ServerModelStream`: `POST /api/generate`, the agent's answer as numbered segments, the
+block's source cut out of it as it arrives; a source is finished only by the server's
+explicit completion with a matching length, and a stream that ends, fails or is cancelled
+leaves an unfinished preview that the page labels as such. "Replay locally (offline)" is
+`ReplayModelStream` (a known text cut into chunks on a timer; no server, no model).
 
-## Build result (2026-11-16, step 5, vite 8.3.8, `NODE_OPTIONS=--max-old-space-size=2048`, 1.0 s)
+## Build result (step 5; not measured again in step 6, where the build only was checked to succeed) (2026-11-16, step 5, vite 8.3.8, `NODE_OPTIONS=--max-old-space-size=2048`, 1.0 s)
 
 | File | Bytes | gzip | Loaded |
 |---|---|---|---|
@@ -87,10 +104,10 @@ that having been seen in a browser, so the best grade below is "partly".
 
 | Scenario | Grade | What is there | What is missing |
 |---|---|---|---|
-| Real model API stream + whole message | **Partly** | The same source streamed (16 / 64 / 256, four speeds) or sent whole into the same block; half tags / strings / expressions are previews; `final-invalid` is visible ("A source that does not compile") and leaves an inert picture; a duplicate segment and a gap are handled by the stream handle and the session (tests) | **No real model API** (replay only). No reconnect, no network chunk boundaries, no UTF-8 decoding across chunks. The page has no button for "resend a duplicate chunk" or "drop a chunk" |
+| Real model API stream + whole message | **Partly** (step 6: a real model stream exists through the `claude-cli` provider, run twice from the smoke script, never from the page) | The same source streamed (16 / 64 / 256, four speeds) or sent whole into the same block; half tags / strings / expressions are previews; `final-invalid` is visible ("A source that does not compile") and leaves an inert picture; a duplicate segment and a gap are handled by the stream handle and the session (tests) | **No real model API** (replay only). No reconnect, no network chunk boundaries, no UTF-8 decoding across chunks. The page has no button for "resend a duplicate chunk" or "drop a chunk" |
 | Cross-platform todo / form | **Partly (web only)** | Checklist and form samples with raft-ui components; the input-method guard on `Input` and on web-open `<input>` / `<textarea>`; unsupported tags show a notice | **No Kotlin anything.** Focus, keyboard and accessibility were not checked in a browser or with assistive technology |
-| Two people + agent collaboration | **Partly** | Two panes on one compare-and-set store; a conflict is reported (`STATE_CONFLICT`) and the confirmed value is shown; a simulated agent patch reaches both panes and is not overlaid by a pane's unconfirmed write (step 5) | One page, one browser, memory only: nothing survives a reload; no actors, no permissions, no "unauthorised write is refused"; no agent reads the state |
-| Submit and return | **Not covered** | `raft.reply` comes out as an `emitAction` effect with a request id and the confirmed state revision, and is logged | No agent is woken, no idempotent delivery, no outbox, no retry; a result cannot reach the block (the guest has no `useAction`) |
+| Two people + agent collaboration | **Partly** | Two panes as two viewers of demo-server (step 6): compare-and-set, a conflict is reported and the confirmed value shown, state survives a reload and a server restart, the agent reads and patches through the same engine as its own actor (tests over real HTTP) | Never watched in a browser; viewers are claims, not accounts; no permissions beyond "the agent cannot emit actions" |
+| Submit and return | **Partly** | An action from a real click is validated, saved with an outbox entry, wakes the agent (at-least-once, idempotent turn, resumed after a restart); the agent's patch returns to the block as shared state and its reply is listed (step 6, tests over real HTTP) | Never watched in a browser; the guest has no `useAction` (only `raft.reply`), so a result reaches the block only as shared state |
 | Coexistence | **Partly** | Ordinary paragraphs and several blocks in one message; a failing block does not affect its neighbours (also a jsdom test) | No prepare / approval / question cards, no Artifact, no send path, no old-client fallback |
 | Free creation and modules | **Partly** | Catalog components, custom HTML / CSS / SVG under `web-open/1`, animation by timers, frames and CSS | **No esm.sh, no module loading at all**: an `import` compiles to `require(...)` with its bindings and the guest still rejects every module (sample "import") |
 | Hostile / runaway code | **Partly** | Loop (render, handler), memory, timer flood, huge and deep tree, CSS overlay and global CSS, forbidden tags / attributes / URLs, link navigation, a timer that tries to open a link, stale handlers after a new source | No Promise flood sample (the host never runs promise jobs, so `then` callbacks do not run at all); resource exfiltration: the "remote image" sample and the own-origin toggle (step 5), never watched in a browser's network panel; no "unauthorised state / action" (there are no permissions to violate); **no control run with a defence removed** |
@@ -103,6 +120,7 @@ that having been seen in a browser, so the best grade below is "partly".
 | `src/App.tsx` | The page: editor, toggles, the message with its blocks, the host's link bar |
 | `src/Block.tsx` | One block: `SproutSurface` + the readout (timings, diagnostics) |
 | `src/samples.ts` | The samples and the hostile samples |
-| `src/modelStream.ts` | `ModelStream`, `ReplayModelStream`, the TODO for a real API |
-| `src/memoryState.ts` | The in-memory state "server" (compare-and-set, snapshots to the other panes) |
+| `src/modelStream.ts` | `ModelStream`, `ServerModelStream` (demo-server), `ReplayModelStream` (offline) |
+| `src/hostAdapter.ts` | One pane's adapter: `@sprout-ui/state-action`'s coordinator between the surface and demo-server, with the host-side guards NOTES.md lists |
+| `src/serverClient.ts` | The access token, JSON requests, the scope's event stream |
 | `src/timing.ts` | p50 / p95 of what the renderer reports (`SproutTiming`) |

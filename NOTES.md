@@ -1,3 +1,285 @@
+# Notes for step 6 (demo-server, the state/action package, the agent loop; first items of DECISIONS-step5)
+
+Design sources: `HOST-API-REVIEW.txt` (the revised host contract), `DECISIONS-step5.txt`
+(report section 17; it wins over older text), the coordinator's messages during the step.
+**Where the notes of steps 1 to 5 below say something else, this section holds.**
+
+**Not run in a browser.** The page was built (`vite build`) and typechecked; nobody
+opened it. Its adapter and its stream adapter are tested in node against a real server;
+the React wiring around them (Block, App, the gesture listeners on a real DOM, the Vite
+`/api` proxy) has not been exercised at all. No Kotlin.
+
+Commits: `3841fcc` (Kate's packages, unmodified), `cc8799d` (demo-server), `ab4f28e`
+(demo wiring), `b0043ee` (item 6), `0bb9d54` (item 12), `48e163b` (item 13), `82308a0` (item 9),
+`08f43fc` (item 3), `dcfc7c8` (guest runtime asset); this file and the READMEs after them
+(`git log` has the exact list).
+
+## What exists
+
+| Part | Where | State |
+|---|---|---|
+| `@sprout-ui/state-action`, `@sprout-ui/esm-loader` | `packages/state-action`, `packages/esm-loader` | Copied unmodified from Kate's v7 package (tarball sha256 `4477b857ac0f23bbcee5fbf30027991d5d03647bc430c2d1b3a1de6bbb46daf1`). Typecheck with tsrs under this repository's `tsconfig.base.json`; tests with the root vitest: 9 and 4. `esm-loader` is not used by anything yet |
+| State host | `demo-server/src/app.ts` | `AuthoritativeStateEngine` behind HTTP; one durable file; pushes over SSE |
+| Actions | `app.ts`, `validate.ts` | Declared names (`reply`, `summarize`), one payload shape each, quota per surface, the engine's idempotency and revision check |
+| Agent loop | `app.ts`, `provider.ts` | `read_state` / `patch_state` through the same engine as actor `agent:demo`; woken only by an accepted action; answers with text, state patches and / or a new source |
+| Providers | `provider.ts` (scripted), `claudeCliProvider.ts`, `anthropicProvider.ts` | See "What was verified with what" |
+| HTTP | `demo-server/src/server.ts` | node:http, 127.0.0.1 only, access token, origin / host check |
+| Page adapter | `demo/src/hostAdapter.ts` | `ClientStateSession` per mounted pane, with host-side guards (below) |
+| Stream adapter | `demo/src/modelStream.ts` `ServerModelStream` | DECISIONS-step5 item 15(2) |
+| Guest runtime asset | `packages/runtime/scripts/build-guest.mjs` | `dist/guest-runtime.js`, 38,662 bytes, sha256 `2fff75eaa74619b7cbe54bc303472f18078fb9c97eb179fdcb77bd12067d5484`, `guestRuntimeVersion` `0.0.0+2fff75eaa746` |
+
+## Start it
+
+```sh
+pnpm install
+cd demo-server && pnpm start          # builds dist/server.mjs, listens on http://127.0.0.1:8787
+#   prints once:  demo access token: <hex>   and the page URL with #token=<hex>
+pnpm --filter demo dev                # http://localhost:5173 ; /api is proxied to 127.0.0.1:8787
+# open  http://localhost:5173/#token=<hex>
+node demo-server/scripts/smoke.mjs              # the loop over HTTP, scripted provider
+node demo-server/scripts/smoke.mjs claude-cli   # the same with 2 real model turns
+```
+
+| Variable | Default | What |
+|---|---|---|
+| `SPROUT_PROVIDER` | `anthropic` when `ANTHROPIC_API_KEY` is set, else `scripted` | `scripted`, `claude-cli`, `anthropic` |
+| `SPROUT_MODEL` | `claude-opus-5-5` | The model of `claude-cli` and `anthropic` |
+| `SPROUT_PORT` | `8787` | Always on 127.0.0.1 (there is no option for another address). Vite's proxy reads the same variable |
+| `SPROUT_DATA_DIR` | `demo-server/data` (git-ignored) | The durable file `sprout-demo.json` |
+| `SPROUT_CLAUDE_BIN` | `/home/ubuntu/.local/bin/claude` | `claude-cli` |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | none | `anthropic` only. Read in `main.ts`, given to the SDK client, never sent, never logged |
+| `SPROUT_MAX_TURNS_PER_HOUR` | 30 | Model turns of all scopes together; over it: 429 (generate) or a failed turn (action) |
+| `SPROUT_MAX_PROMPT_CHARS` | 4000 | Over it: 413 |
+| `SPROUT_TURN_DEADLINE_MS` | 120000 | A turn past it is cancelled (the claude child is killed) |
+| `SPROUT_SCRIPTED_DELAY_MS` | 15 | Pause between the scripted provider's chunks |
+
+One model turn runs at a time on the whole server: a second `POST /api/generate` gets
+429; an action's turn waits in line.
+
+## What was verified with what
+
+| | scripted provider | claude-cli (real model, this machine's login) | anthropic (SDK) |
+|---|---|---|---|
+| Unit / HTTP tests (44 in demo-server) | all | none | none |
+| `smoke.mjs` (5 steps over HTTP incl. a kill and restart) | passed | **passed once, 2 real turns** (2026-11-16, `claude-opus-5-5`): a generate turn that streamed 144 segments ending in a finished ```` ```genui id=todos ```` block; an action turn in which the model called `read_state` and `patch_state` through the MCP bridge, wrote `summary` on the read revision and replied | not run |
+| The model's source compiles and renders in a surface | n/a (canned sources are fixtures' kin; not rendered in a test either) | **not checked**: the smoke test only looks for a closed block with a default export | not run |
+| Typecheck | yes | yes | yes, against `@anthropic-ai/sdk` 1.8.0 |
+
+**The `anthropic` provider is UNTESTED**: written from the SDK's documented streaming API
+(`client.messages.stream`, `stream.on("text")`, `finalMessage()`, a manual tool loop,
+`stop_reason` handling), never run: no key. Total real model turns used in this step: 2.
+Not verified for `claude-cli`: cancel / deadline actually killing a live child (the code
+path is the abort signal; only the scripted provider's deadline is tested), a refusal, a
+turn with a new source in an action's answer, the hourly cap against real turns.
+
+## Durability and delivery (the transaction boundary)
+
+- One file, `sprout-demo.json`: the engine's `exportSnapshot()` (state, revisions,
+  idempotency records, the action outbox) and the host's own records (per outbox action:
+  delivery status, attempts, the turn's tool journal, the gesture claim; the
+  conversations; the surfaces seen). **Every change is one write of the whole file**:
+  temp file, `fsync`, `rename`, `fsync` of the directory. `exportSnapshot` /
+  `fromSnapshot` are used as the recovery interface only.
+- A request is answered `accepted` / `receipt`, a push is sent and the agent is woken
+  only after that write returned. When the write fails, memory is rebuilt from the last
+  file that was written and the request fails with 503 `DURABILITY_FAILED` (test: "a
+  failed write is not answered from memory").
+- **Delivery to the agent is at-least-once with an idempotent turn**, not exactly-once.
+  After a restart every outbox action whose delivery is not `done` / `failed` is
+  delivered again (at most 3 attempts). The turn's tool calls are journaled in the same
+  file write as their effect, so a turn that runs again gets the recorded result for a
+  call it already made; a call that differs runs under the operation id
+  `agent:demo:<actionId>:patch:<n>`, which the engine refuses to reuse with another
+  body. The conversation entry is keyed by the action id. Tests: "accepted, then the
+  process dies before the agent is woken" (delivered once by the next process; the
+  client's retry is `duplicate` and wakes nobody) and "the process dies in the middle of
+  a turn, after its write" (the state is at revision 2, not 3, after the second run).
+  With a real model the second run of a turn is not deterministic: its text may differ,
+  and a different second patch is refused rather than applied twice.
+- Pushes to viewers are not in the outbox: a viewer that connects is sent the current
+  snapshot of each surface of its scope, so a lost push is repaired by the next connect.
+- The quota window and the hourly turn count are in memory: a restart resets them.
+- The file grows without bound (see issue K4 below) and is rewritten whole per change:
+  fine for a demo, not for a service.
+
+## The page's adapter: what the coordinator does, and the host-side guards around it
+
+`ClientStateSession` supplies: the identity on every request and answer, one write in
+flight, answers and pushes applied only forward by revision, the gesture token (minted in
+a capture-phase listener for trusted `click` / `input` / `change` / `keydown` /
+`pointerup` inside the pane's element; bound to this mount's `sessionInstanceId`, the
+identity, source revision, runtime epoch and the committed frame; single use; cleared at
+the end of the event's task), and `prepareAction`. Guards in `hostAdapter.ts`, **all
+temporary and each listed for the package's author below**:
+
+1. A push of revision 0 is never given to the coordinator (K1). The server does not send
+   one either. The create-if-absent initialisation goes out once per finished source
+   with the session's `operationId` (item 13).
+2. The echo of the pane's own write (a push that arrives before the answer) is skipped;
+   pushes carry `origin { actorId, operationId }` for that (K2).
+3. `prepareAction` is not called while a write is unanswered (K3): the gesture is
+   verified and consumed at once with `verifyUserActivationToken`, the action waits and
+   goes out on the revision the write confirmed, or is **not sent** when the write was
+   not accepted ("not sent: the change it was made with was not saved").
+4. A session effect with several one-key operations under one id is sent as a chain of
+   single-key writes; the session gets one answer (K5). Not atomic: a conflict in the
+   middle leaves the earlier keys saved (the session is told `conflict` with the
+   confirmed state).
+5. A request without an answer (network error, 5xx) is **uncertain**: it is repeated
+   with the same id and body, with a growing pause, for as long as the pane is mounted;
+   nothing else is sent meanwhile; the page's log says `UNCONFIRMED`. There is no
+   deadline and no receipt-query endpoint (item 5's "query the idempotent receipt" is
+   done by repeating the request, which the engine answers from its record). A 4xx is
+   taken as the server's answer.
+6. The token's frame check: the session hands a dispatch's result to `onResult` before
+   its effects, so the adapter binds the coordinator to a dispatch's new frame only
+   after that result's effects are through (a microtask), and to every other frame at
+   once. A token therefore dies with any frame that is not its own event's.
+
+What the server cannot check: the gesture. The token cannot leave the page; the server
+records the page's claim (`sessionInstanceId`, epoch, frame). The trust boundary is the
+page, as in the review (R4: "token only exists in the trusted host").
+
+## Issues in `@sprout-ui/state-action` v7 (for its author; not patched here)
+
+Line numbers are `packages/state-action/src/coordinator.ts` as copied.
+
+- **K1 (architect's B1), 811-843.** `applyAuthoritativePush(0, {})` on a session without
+  a server snapshot passes the guard at 819 (`hasServerSnapshot` is false), sets
+  `hasServerSnapshot`, and at 831-836 orphans the write in flight and clears the queue.
+  Repro: `s.markSourceFinished(1); s.proposeSet("x", 1)` (in flight, expected 0);
+  `s.applyAuthoritativePush(0, {})`; `s.hasInFlightWrite` is false and
+  `s.proposeSet("x", 2).outboundProposal` is a second write on revision 0 while the
+  first may still commit. Also `buildCreateIfAbsentProposal` (514-521) returns null for
+  ever after a revision-0 snapshot, so the defaults are never proposed. Rule wanted:
+  only a confirmed revision strictly greater than the old request's base fences it off;
+  a revision-0 snapshot does not suppress the init.
+- **K2, 811.** `applyAuthoritativePush` has no way to say whose write a snapshot is. The
+  push of the session's own accepted write, arriving before the answer, is treated as
+  someone else's: `STATE_CONFLICT`, the in-flight write orphaned, drafts discarded.
+  Repro: `proposeSet("x",1)` -> outbound; `applyAuthoritativePush(1, {x:1})` before
+  `applyServerOutcome(accepted rev 1)`.
+- **K3 (architect's B2), 902-922.** `prepareAction` copies the write that is already out
+  (and the queued ones) into `saveOperations` under a new id. Repro with the engine:
+  `proposeSet("a",1)` sent; `prepareAction(...)` -> `saveOperations.operations = [set
+  a=1]`, `expectedStateRevision: 0`; `engine.proposeState(op)` -> revision 1;
+  `engine.emitAction(request)` -> `conflict` (currentStateRevision 1) although nobody
+  else wrote; in the other order the plain write conflicts. The session also has no
+  method that takes an action's outcome (no `applyActionOutcome`): after a
+  save-and-submit the pending entries are neither confirmed nor cleared.
+- **K4, 1024-1041 and 1180 / 1348.** `opResults` and `actionReceipts` are never pruned,
+  each accepted write stores a clone of the whole state, and the outbox has no
+  acknowledge / remove (`getOutbox()` only). `exportSnapshot()` therefore grows by up to
+  the state size (64 KiB) per accepted write and never shrinks.
+- **K5, 529.** `proposeSet` takes one key and computes its own `expectedRevision`
+  (602: `confirmedRevision + pendingCount`). The session's `proposeState` effect is
+  `{ operationId, baseRevision, operations[] }`, possibly several keys under one id:
+  there is no entry for it. The coordinator's overlay also duplicates the session's own
+  (`packages/session/src/sharedOps.ts`); the adapter runs both.
+- **K6 (item 5).** No "uncertain" state: nothing marks a request whose answer did not
+  come, there is no retry / query entry, and the fence is "any newer push" (831) rather
+  than "a confirmed revision strictly greater than the request's expectedRevision from
+  a server that guarantees monotone CAS". Equal in effect today (an in-flight write's
+  base is the confirmed revision), except for K1.
+- **K7, 1060-1066.** `fromSnapshot` trusts the JSON: no shape check, a truncated or
+  foreign file throws a TypeError or loads garbage. demo-server checks the outer shape
+  before calling it.
+- **K8, 1146 / 1322.** The fingerprints are `JSON.stringify` of objects as they arrived:
+  the same request with its identity's keys in another order is `REQUEST_ID_CONFLICT`.
+  demo-server rebuilds identity and operations in one order at the parse boundary.
+- **K9, 1388.** A viewer's read is `readStateForAgent` (paged, 2000 bytes by default,
+  named for the agent). demo-server calls it with a large budget for snapshots. There
+  is no change notification: the host pushes after each accepted write itself.
+- **Known open, noted by the architect, not examined here:** B3 (a retry after a source
+  switch changes the body of a request that is in flight), B4 (the fingerprint
+  serialises `operations` before the depth guard).
+- **Not an issue, checked as asked:** the web guest's `require` (`packages/runtime/src/
+  sandboxRuntime.ts` `requireStub`) does not return `globalThis.React`: it throws for
+  every module, `react` included ("import is not supported in generated UI code").
+  `React.default = React` was therefore not added; `import React from "react"` fails
+  like any import until a module table exists. Known limitation to keep in mind when it
+  does: `const D = require(m).default` reads the property once (no live binding for a
+  default import; only the namespace object is live).
+
+## DECISIONS-step5 items: done, and NOT DONE
+
+| Item | Status |
+|---|---|
+| 3 text items | **Done** `08f43fc`: `portableItems` in `@genui/protocol`, the renderer uses it, 11 `textItems` vectors. Not done: a real layout check of wrapping (jsdom has no layout); the agent guide still tells authors to put styled words in neighbouring spans (true, but it no longer has to) |
+| 4 controlledProps, whole frame rejected, Input 4000 | **NOT DONE.** `Input.value` is still `str(2000)` against a 4000 change event; an over-limit `value` is still dropped (the field turns uncontrolled) |
+| 5 single in-flight, uncertain, same-id retry, fence | Session unchanged (strict reading, as ruled). The demo adapter repeats an unanswered request with the same id (above). **Not done:** a visible retry entry / deadline in the session itself; the fence exception as a session rule with vectors for both cases |
+| 6 repeated finish | **Done** `b0043ee`: idempotent at the same revision (no run, no epoch, no initState, no effect, after interaction too); another text / length / digest at a finished revision is `SOURCE_CONFLICT` |
+| 7 stale preview read-only when bindings changed | **NOT DONE** |
+| 9 failed gradient reference | **Done** `82308a0`: `fill` / `stroke` becomes `"none"`; a duplicated id is no gradient for a reference. Not done: colour interpolation contract (stated open in the ruling) |
+| 11, 15(11) resolver result checks, className namespacing | **NOT DONE** |
+| 12 invalid host configuration | **Done** `0bb9d54`: `ConfigurationError` from `createSurface` / `prepare`. Not checked: that `SproutSurface` shows such an error well (it is the host's own bug, thrown in the host's call) |
+| 13 initState operationId | **Done** `48e163b`: the effect carries one; a snapshot receipt may name it. Not done: the session does not *require* the id back, and does not tell a request-bound snapshot from a broadcast one |
+| 15(2) stream handle | **Done in the demo's adapter and server** (stream id, seq, UTF-16 offsets, duplicate = no-op, different = `SOURCE_CONFLICT`, gap fails, only `done` + length finishes, cancel / failure never finish, a late event of an old run is dropped). **Not done:** reconnect / resume, a digest, a bounded source store for late mounts; and in the LIBRARY the `SourceStream` handle has no cancelled / error state: the page shows "cancelled / failed: an unfinished preview" next to the block, the surface itself still says `preview` |
+| 15(8) no host adapter | **Demo only**: without the server's token the page refuses shared writes and actions (`UNSUPPORTED_CAPABILITY` in its log) and says nothing is saved. **NOT DONE in the library:** `SproutSurface` without `proposeState` still accepts writes into a state of that mount |
+| 15(9), 15(12), 15(13), 8, 10, 14, reducedMotion | **NOT DONE** (not started) |
+| One canonical guest JS asset | **Done** `dcfc7c8`. The asset is a build output (`dist/` is not committed); `GUEST_RUNTIME_INFO` (committed, generated) is its identity. Not done: the version / digest is not in the session's `Prepared` or in a frame |
+
+## DECISION NEEDED (step 6)
+
+1. **`viewerId` is a claim.** The demo has no accounts: a pane names itself, the server
+   turns that into the actor `viewer:<id>`. With the access token anyone on this machine
+   can write as any viewer. Real identity is the host's.
+2. **Idempotency is per actor** (the engine's choice): two actors may use the same id
+   text for two requests. The other reading (an id is unique in scope + surface +
+   generation, whoever sends it) would refuse the second.
+3. **An action must stand on the confirmed revision exactly** (the engine): an action
+   made one revision behind is `conflict` and is not delivered; the person presses
+   again. Alternative: accept and record both revisions.
+4. **Actions**: the session only emits `reply { text }`. The server declares `reply` and
+   `summarize` (no payload); the scripted agent treats a reply whose text starts with
+   "summarize" as that command and "restyle" as "send a new source". A real `useAction`
+   with declared names is still missing in the guest.
+5. **A new source in an action's answer is applied whole when the turn ends**, not
+   streamed into the block as it arrives; it replaces the page's editor text too.
+6. **`surfaceGeneration` is fixed at 1** in the page. `retireSurface` exists in the
+   engine; nothing calls it (no "remove and reuse the id" in the demo).
+7. **Refusal fallback** (`fallbacks` with the `server-side-fallback-2026-07-01` beta) is
+   NOT sent by the `anthropic` provider, although Anthropic's current guidance for
+   `claude-opus-5-5` is to opt in by default: the provider is untested, the model id is
+   configurable and `ANTHROPIC_BASE_URL` may be a proxy that rejects the field. A
+   `refusal` stop reason ends the turn with "the model declined this request". Say if it
+   should be on.
+8. **`claude-cli` environment**: the child gets `HOME`, `PATH`, `USER`, `LOGNAME`,
+   `LANG` only, an empty temp directory, `--tools ""`, `--strict-mcp-config`,
+   `--setting-sources ""`, `--permission-prompts none`, `--no-session-persistence`. Its
+   stderr is discarded (not logged), so a CLI failure is reported only as "ended without
+   a result (exit N)".
+9. **The access token is in the URL fragment once** and then only in the page's memory:
+   a reload loses it (the page then says "no server" and saves nothing). Alternative:
+   `sessionStorage`.
+10. **At-least-once + journal** was chosen over exactly-once (which a file and an
+    external model cannot give). With a real model a redelivered turn may answer
+    differently the second time.
+
+## Tests (2026-11-16; one worker, through tools/heavy.sh)
+
+| Command (cwd) | Tests |
+|---|---|
+| `demo-server`: `vitest run tests/store.test.ts --maxWorkers=1` | 11 |
+| `demo-server`: `vitest run tests/actions.test.ts tests/fence.test.ts --maxWorkers=1` | 8 + 5 |
+| `demo-server`: `vitest run tests/http.test.ts --maxWorkers=1` | 9 |
+| `demo-server`: `vitest run tests/adapter.test.ts --maxWorkers=1` | 11 |
+| `packages/state-action`: `vitest run tests/stateAction.test.ts --maxWorkers=1` | 9 |
+| `packages/esm-loader`: `vitest run tests/esmLoader.test.ts --maxWorkers=1` | 4 |
+| `packages/runtime`: `vitest run tests/guestAsset.test.ts --maxWorkers=1` | 5 |
+| `node demo-server/scripts/smoke.mjs` / `... claude-cli` | 5 of 5 steps, each |
+
+Changed by the follow-on items and re-run: session `sessionSource` 18, `sessionTimers` 9,
+`sessionEffects` + `sessionSemantic` 84, `sessionStreaming` + `contract` (with
+`sessionSemantic`) 194; validator `portableSemantic` + `vectors` + `genuiOpenMode` 184
+(then `portableSemantic` 120 with the text item vectors); protocol 16; renderer
+`portable` 6, `surface` + `host` 32, `host` + `input` 20; catalog 21; runtime
+`genuiRuntime` + `genuiFrame` 25. session `sessionCapabilities` + `sessionEvents` + `frameGate` 24, `semantic` + `sessionEffects` 26.
+`pnpm -r run typecheck`: all 12 projects pass. **Not re-run in this step:** the
+compiler's tests and the runtime's other four files (nothing they cover was touched);
+the whole suite was not run as one.
+
+
 # Notes for step 5 (the 13 rulings of SPEC section 15, the ruled portable contract, remote resources)
 
 Design source: `DECISIONS-step3.txt` (= SPEC-latest section 15: 13 rulings on the session
@@ -71,24 +353,24 @@ strings); no expectation in them was computed. Outcomes of the first runs:
 
 ## DECISION NEEDED (step 5; the stricter reading is implemented in each)
 
-1. **A digit string is not a number under portable/1** (`cx="12"`, `width="100"` are
+1. **RULED in DECISIONS-step5: stays as implemented.** **A digit string is not a number under portable/1** (`cx="12"`, `width="100"` are
    dropped). The ruling excludes px / % / em / auto / calc strings for box lengths and
    says "number"; it does not mention plain digit strings, nor strings for SVG
    coordinates. Other reading: `"12"` is 12. Agents write `cx="12"` all the time.
-2. **An invalid combination drops the whole `style` prop.** Other reading of "reject the
+2. **RULED in DECISIONS-step5: stays (a contradictory combination rejects the style; an unknown single property drops only itself). NOT DONE from the ruling: borders in the fixed-size check, min/max against width/height.** **An invalid combination drops the whole `style` prop.** Other reading of "reject the
    corresponding style": drop only the properties involved. Also mine: padding is
    compared with `width` and `maxWidth` (`height`, `maxHeight`); borders are not counted.
-3. **Text items**: a run of strings is one item and a run of spans is one item, so
+3. **RESOLVED in step 6 (ruled: one inline item for any mix; implemented).** **Text items**: a run of strings is one item and a run of spans is one item, so
    `text <span>x</span> text` in a div is three items. Other reading: any run of strings
    and spans is one inline text item.
-4. **No cutting or clamping in ANY catalog**, not only in the primitives (the ruling's
+4. **RULED in DECISIONS-step5 (controlledProps, whole frame rejected, Input 4000): NOT DONE, see step 6.** **No cutting or clamping in ANY catalog**, not only in the primitives (the ruling's
    last bullet of 9b read broadly). Consequence: raft-ui `Input` has `value: str(2000)`
    while a change event carries up to 4000 characters, so a controlled field between
    2001 and 4000 characters loses its `value` prop. Other reading: primitives only.
-5. **One write out per surface includes a request whose overlay was withdrawn**: nothing
+5. **RULED in DECISIONS-step5: stays; the uncertain state and the fence exception are NOT DONE in the session, see step 6.** **One write out per surface includes a request whose overlay was withdrawn**: nothing
    else is sent until it is answered. Other reading: after a concurrent snapshot the next
    write may go at once (two requests in flight).
-6. **No reuse of an instance at finish after an event or a tick** (ruling 1). Other
+6. **RULED in DECISIONS-step5 (the conservative reading stands; a repeated finish is idempotent: implemented in step 6).** **No reuse of an instance at finish after an event or a tick** (ruling 1). Other
    reading (step 4's): keep it when all it ever ran is the strict program.
 7. **An empty tree in a preview is committed only when the source so far is a complete
    program** (it compiles strictly); otherwise the old tree stays (`EMPTY_TREE`). Other
@@ -97,15 +379,15 @@ strings); no expectation in them was computed. Outcomes of the first runs:
 8. **Canonical forms are mine**: `#rrggbbaa`, the transform text, `"x y w h"`, font weight
    as a number, colour names case-sensitive, coordinates within +-1,000,000, a
    `data:image/` limit of 8000 characters, `type` / `key` / `code` at most 64.
-9. **A `url(#id)` that names no gradient drops the prop** (the shape then has the default
+9. **RESOLVED in step 6 (ruled: paint nothing; implemented).** **A `url(#id)` that names no gradient drops the prop** (the shape then has the default
    fill `currentColor`). Alternative: paint nothing.
 10. **`source-replaced` is inert**: the previous picture dims as soon as a new revision
     starts streaming. Alternative: only say so, without the inert styling.
 11. **An image with one blocked candidate (`srcSet`) is replaced whole**; a relative URL is
     never offered to the resolver; a resolver's answer is trusted except for script URLs.
-12. **A host's `maxCatchUpMs` outside 0..1000 is brought into the range** silently (it is
+12. **RESOLVED in step 6 (ruled: refuse; implemented as ConfigurationError).** **A host's `maxCatchUpMs` outside 0..1000 is brought into the range** silently (it is
     host configuration, not guest data). Alternative: refuse to create the surface.
-13. **`initState` carries no operation id** (the answer is a snapshot).
+13. **RESOLVED in step 6 (ruled: it carries one; implemented).** **`initState` carries no operation id** (the answer is a snapshot).
 14. The catalog's `tspan` cannot be used any more: a primitive `text` holds strings only.
 15. Still open from step 4: 1, 2, 6 to 9, 11 to 13 of that list. Its items 3, 4, 5 and 10
     are answered by rulings 1, 9 and the resource ruling.

@@ -1,0 +1,475 @@
+{
+  "format": "genui.vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c).",
+  "catalog": "catalog.basic.json",
+  "cases": [
+    {
+      "name": "a box and a run of text",
+      "description": "Listed style properties that fit are kept; position, a url() and a calc() are dropped one by one, as are className, title and data-x. click is the only event.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "className": "card",
+                  "title": "t",
+                  "data-x": 1,
+                  "id": "box",
+                  "ariaLabel": "Box",
+                  "style": {
+                    "display": "flex",
+                    "flexDirection": "column",
+                    "gap": 8,
+                    "padding": "1em",
+                    "backgroundColor": "#fff",
+                    "position": "fixed",
+                    "backgroundImage": "url(https://example.com/x.png)",
+                    "width": "calc(100% - 1px)"
+                  }
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  },
+                  "mouseOver": {
+                    "h": 1,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "span",
+                    "p": {
+                      "style": {
+                        "fontWeight": "bold",
+                        "color": "red",
+                        "display": "flex"
+                      }
+                    },
+                    "c": [
+                      "a"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {
+                  "id": "t-box",
+                  "ariaLabel": "Box",
+                  "style": {
+                    "display": "flex",
+                    "flexDirection": "column",
+                    "gap": 8,
+                    "padding": "1em",
+                    "backgroundColor": "#fff"
+                  }
+                },
+                "e": {
+                  "click": {
+                    "h": 0,
+                    "e": 1
+                  }
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "p",
+                    "t": "span",
+                    "p": {
+                      "style": {
+                        "fontWeight": "bold",
+                        "color": "red"
+                      }
+                    },
+                    "e": {},
+                    "c": [
+                      "a"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "EVENT_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 2,
+              "droppedProps": 7,
+              "droppedEvents": 1,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a style that is not an object",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "style": "color: red"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "div",
+                "p": {},
+                "e": {},
+                "c": []
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 1,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the catalog cannot replace a primitive, and can add other names as c",
+      "description": "svg and circle are primitives (the catalog's entries for them are not used: stroke is in the primitive's schema and not in the catalog's); ellipse is the catalog's (kind c).",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "svg",
+                "p": {
+                  "viewBox": "0 0 10 10"
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "circle",
+                    "p": {
+                      "r": 3,
+                      "stroke": "red"
+                    }
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "h",
+                    "t": "ellipse",
+                    "p": {
+                      "rx": 2,
+                      "ry": 1,
+                      "stroke": "red"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "svg",
+                "p": {
+                  "viewBox": "0 0 10 10"
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "p",
+                    "t": "circle",
+                    "p": {
+                      "r": 3,
+                      "stroke": "red"
+                    },
+                    "e": {},
+                    "c": []
+                  },
+                  {
+                    "i": "/0/1",
+                    "g": "c",
+                    "t": "ellipse",
+                    "p": {
+                      "rx": 2,
+                      "ry": 1
+                    },
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED"
+            ],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 1,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "tags that are not primitives are refused, whatever the guest claims",
+      "description": "section claims kind p, table kind c: both are UNSUPPORTED_CAPABILITY notices. A capitalised name nobody registered is UNKNOWN_COMPONENT.",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "p",
+                "t": "section"
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "table"
+              },
+              {
+                "i": "/2",
+                "g": "c",
+                "t": "Nope"
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNSUPPORTED_CAPABILITY",
+                  "name": "section"
+                },
+                "e": {},
+                "c": [
+                  "<section> is not supported here"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNSUPPORTED_CAPABILITY",
+                  "name": "table"
+                },
+                "e": {},
+                "c": [
+                  "<table> is not supported here"
+                ]
+              },
+              {
+                "i": "/2",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNKNOWN_COMPONENT",
+                  "name": "Nope"
+                },
+                "e": {},
+                "c": [
+                  "Unknown component <Nope>"
+                ]
+              }
+            ],
+            "codes": [
+              "UNKNOWN_COMPONENT",
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "primitives keep their place",
+      "description": "A circle outside svg and a div inside svg are refused (inside svg without a notice node).",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "circle",
+                "p": {
+                  "r": 1
+                }
+              },
+              {
+                "i": "/1",
+                "g": "h",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/1/0",
+                    "g": "h",
+                    "t": "div"
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "c",
+                "t": "$notice",
+                "p": {
+                  "code": "UNSUPPORTED_CAPABILITY",
+                  "name": "circle"
+                },
+                "e": {},
+                "c": [
+                  "<circle> is not supported here"
+                ]
+              },
+              {
+                "i": "/1",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": []
+              }
+            ],
+            "codes": [
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 3,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 2
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the same frame under web-open/1",
+      "description": "The profile is the case's, not the frame's: here div is HTML (kind h) and position passes the floor.",
+      "profile": "web-open/1",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "position": "fixed"
+                  },
+                  "title": "t"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "style": {
+                    "position": "fixed"
+                  },
+                  "title": "t"
+                },
+                "e": {},
+                "c": []
+              }
+            ],
+            "codes": [],
+            "stats": {
+              "nodes": 1,
+              "droppedProps": 0,
+              "droppedEvents": 0,
+              "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

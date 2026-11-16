@@ -12,10 +12,10 @@
  */
 import {
   DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
-  MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PRIMITIVE_TAGS, PROTOCOL,
+  MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PORTABLE_PRIMITIVES, PROTOCOL,
 } from "@genui/protocol";
-import type { Catalog, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, NodeKind, PropValue, VElement, VNode } from "@genui/protocol";
-import { checkBinding, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
+import type { Catalog, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
+import { WEB_OPEN_POLICY, checkBinding, isOpenElement, isOpenEvent, openProps, renameInlineAnimations } from "./openMode";
 import type { OpenContext } from "./openMode";
 import { checkProp } from "./propSchema";
 import type { CheckContext } from "./propSchema";
@@ -30,6 +30,13 @@ export interface ValidateOptions {
   refs?: TreeRefs;
   /** The host's envelope fields, when the caller has them (they win over the frame's). */
   envelope?: Partial<HostEnvelope>;
+  /**
+   * The surface's profile (@genui/protocol, primitives.ts). The host fixes it when it
+   * creates the surface. Default, for a caller that only has a catalog: "web-open/1"
+   * when the catalog carries an open policy, else "portable/1". Nothing in the frame is
+   * looked at to choose it.
+   */
+  profile?: Profile;
 }
 
 export interface TreeStats extends PartStats {
@@ -100,7 +107,8 @@ const titleOf = (children: VNode[]): string | undefined => {
  */
 export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateOptions = {}): ValidatedFrame {
   const idPrefix = options.idPrefix ?? "gu-";
-  const open = catalog.open;
+  const profile: Profile = options.profile ?? (catalog.open ? "web-open/1" : "portable/1");
+  const open = profile === "web-open/1" ? (catalog.open ?? WEB_OPEN_POLICY) : undefined;
   const components = catalog.components;
   const stats: TreeStats = { nodes: 0, droppedProps: 0, droppedEvents: 0, unknownComponents: 0, diagnosticsOmitted: 0 };
   const diagnostics: Diagnostic[] = [];
@@ -189,7 +197,26 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     report(code, code === "UNKNOWN_COMPONENT" ? `Unknown component <${shown}>` : `<${shown}> is not supported here`, key);
     if (!inSvg) out.push(notice(key, code, code === "UNKNOWN_COMPONENT" ? `Unknown component <${shown}>` : `<${shown}> is not supported here`, { name: shown }));
   };
-  const kindOf = (name: string, viaOpen: boolean): NodeKind => (PRIMITIVE_TAGS.includes(name) ? "p" : viaOpen ? "h" : "c");
+
+  /** A `style` prop: the listed properties that fit; the others are dropped one by one. Undefined when it is not an object. */
+  const checkStyle = (properties: Record<string, PropSchema>, raw: unknown, name: string, key: string): StyleValue | undefined => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      stats.droppedProps++;
+      report("PROP_DROPPED", `<${name}>: prop "style" was dropped`, key);
+      return undefined;
+    }
+    const style: StyleValue = {};
+    for (const property of Object.keys(raw)) {
+      const schema = Object.hasOwn(properties, property) ? properties[property] : undefined;
+      const v = schema && schema.kind !== "style" ? checkProp(schema, (raw as Record<string, unknown>)[property], context) : undefined;
+      if (typeof v === "string" || typeof v === "number") style[property] = v;
+      else {
+        stats.droppedProps++;
+        report("PROP_DROPPED", `<${name}>: style property "${property.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
+      }
+    }
+    return style;
+  };
 
   /** One node that is not a reference: what it becomes goes on `out` (nothing, for some unknown names). */
   const place = (node: { p?: unknown; e?: unknown; c?: unknown }, name: string, key: string, depth: number, inSvg: boolean, out: VNode[]): void => {
@@ -209,22 +236,24 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
         const text = Array.isArray(node.c) ? node.c.filter((c) => typeof c === "string").join("") : "";
         const scoped = scopeCss(text, `${idPrefix}scope`, idPrefix);
         keyframes.push(...scoped.keyframes);
-        out.push({ i: key, g: kindOf(name, true), t: "style", p: {}, e: {}, c: [scoped.css] });
+        out.push({ i: key, g: "h", t: "style", p: {}, e: {}, c: [scoped.css] });
         return;
       }
       const events: Record<string, EventBinding> = {};
       for (const event of Object.keys(rawEvents)) {
-        const binding = isOpenEvent(event) ? checkBinding(rawEvents[event]) : undefined;
+        const binding = isOpenEvent(event, open) ? checkBinding(rawEvents[event]) : undefined;
         if (binding) events[event] = binding;
         else {
           stats.droppedEvents++;
           report("EVENT_DROPPED", `<${name}>: event "${event.slice(0, MAX_NAME_CHARS)}" was dropped`, key);
         }
       }
-      out.push({ i: key, g: kindOf(name, true), t: name, p: allowed.props, e: events, c: walk(node.c, depth + 1, name === "foreignObject" ? false : inSvg || name === "svg") });
+      out.push({ i: key, g: "h", t: name, p: allowed.props, e: events, c: walk(node.c, depth + 1, name === "foreignObject" ? false : inSvg || name === "svg") });
       return;
     }
-    const entry = Object.hasOwn(components, name) ? components[name] : undefined;
+    // portable/1: a portable primitive has its own schema, which a catalog does not replace.
+    const primitive = !open && Object.hasOwn(PORTABLE_PRIMITIVES, name) ? PORTABLE_PRIMITIVES[name] : undefined;
+    const entry = primitive ?? (Object.hasOwn(components, name) ? components[name] : undefined);
     // An SVG element exists only inside <svg>, and inside <svg> only SVG elements do.
     if (!entry || (entry.svg === "child" && !inSvg) || (!open && inSvg && !entry.svg)) {
       refuse(name, entry !== undefined, key, inSvg, out);
@@ -233,6 +262,11 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
     const p: Record<string, PropValue> = {};
     for (const prop of Object.keys(rawProps)) {
       const schema = Object.hasOwn(entry.props, prop) ? entry.props[prop] : undefined;
+      if (schema?.kind === "style") {
+        const style = checkStyle(schema.properties, rawProps[prop], name, key);
+        if (style) p[prop] = style;
+        continue;
+      }
       const v = schema ? checkProp(schema, rawProps[prop], context) : undefined;
       if (v === undefined) {
         stats.droppedProps++;
@@ -253,7 +287,7 @@ export function validateFrame(raw: unknown, catalog: Catalog, options: ValidateO
       const label = titleOf(children);
       if (label) p.ariaLabel = label;
     }
-    out.push({ i: key, g: kindOf(name, false), t: name, p, e: events, c: children });
+    out.push({ i: key, g: primitive ? "p" : "c", t: name, p, e: events, c: children });
   };
 
   // Every node id of the frame, references expanded, in the order they were met. An id is

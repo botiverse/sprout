@@ -239,15 +239,12 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "c",
-                "t": "$notice",
-                "p": {
-                  "code": "UNSUPPORTED_CAPABILITY",
-                  "name": "div"
-                },
+                "g": "p",
+                "t": "div",
+                "p": {},
                 "e": {},
                 "c": [
-                  "<div> is not supported here"
+                  "a"
                 ]
               },
               {
@@ -262,13 +259,13 @@
               }
             ],
             "codes": [
-              "UNSUPPORTED_CAPABILITY"
+              "PROP_DROPPED"
             ],
             "stats": {
               "nodes": 2,
-              "droppedProps": 0,
+              "droppedProps": 1,
               "droppedEvents": 0,
-              "unknownComponents": 1
+              "unknownComponents": 0
             }
           }
         }

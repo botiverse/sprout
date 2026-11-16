@@ -25,7 +25,10 @@ export type PropSchema =
   /** An element id; the block's prefix is put in front. */
   | { kind: "id" }
   /** `url(#id)` of an element of the same block. */
-  | { kind: "idRef" };
+  | { kind: "idRef" }
+  /** An object of named style properties, each with its own schema (not nested further).
+   *  A property that is not listed or does not fit is dropped with a diagnostic. */
+  | { kind: "style"; properties: Record<string, PropSchema> };
 
 export interface ComponentSpec {
   props: Record<string, PropSchema>;
@@ -51,10 +54,14 @@ export interface OpenPolicy {
   smilElements: readonly string[];
   /** Attributes whose value is one or more ids of the same block. */
   idListAttributes: readonly string[];
+  /** The events an element may have (names as in a node's `e`). An event that is not
+   *  listed does nothing. Absent: WEB_OPEN_EVENTS. */
+  events?: readonly string[];
 }
 
 export interface Catalog {
   components: Record<string, ComponentSpec>;
-  /** Absent: strict mode, only `components` exist. */
+  /** The policy of the "web-open/1" profile for lower-case tags. Which profile a surface
+   *  has is the host's choice at its creation (ValidateOptions.profile), not this field's. */
   open?: OpenPolicy;
 }

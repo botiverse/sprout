@@ -1,0 +1,892 @@
+{
+  "$comment": "The portable primitives of genui.tree/1 (profile portable/1) and the default event list of web-open/1. Each primitive is a component entry of genui.catalog.v1.schema.json. Generated from packages/protocol/src/primitives.ts.",
+  "protocol": "genui.tree/1",
+  "version": "portable-primitives/1",
+  "profiles": [
+    "portable/1",
+    "web-open/1"
+  ],
+  "primitives": {
+    "div": {
+      "props": {
+        "style": {
+          "kind": "style",
+          "properties": {
+            "color": {
+              "kind": "paint"
+            },
+            "backgroundColor": {
+              "kind": "paint"
+            },
+            "opacity": {
+              "kind": "number",
+              "min": 0,
+              "max": 1
+            },
+            "fontSize": {
+              "kind": "length"
+            },
+            "fontWeight": {
+              "kind": "pattern",
+              "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
+              "max": 10
+            },
+            "fontStyle": {
+              "kind": "enum",
+              "values": [
+                "normal",
+                "italic"
+              ]
+            },
+            "textDecoration": {
+              "kind": "enum",
+              "values": [
+                "none",
+                "underline",
+                "line-through"
+              ]
+            },
+            "lineHeight": {
+              "kind": "length"
+            },
+            "display": {
+              "kind": "enum",
+              "values": [
+                "block",
+                "flex",
+                "none"
+              ]
+            },
+            "flexDirection": {
+              "kind": "enum",
+              "values": [
+                "row",
+                "column"
+              ]
+            },
+            "flexWrap": {
+              "kind": "enum",
+              "values": [
+                "nowrap",
+                "wrap"
+              ]
+            },
+            "alignItems": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end",
+                "stretch",
+                "baseline"
+              ]
+            },
+            "alignSelf": {
+              "kind": "enum",
+              "values": [
+                "auto",
+                "start",
+                "center",
+                "end",
+                "stretch"
+              ]
+            },
+            "justifyContent": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end",
+                "space-between",
+                "space-around",
+                "space-evenly"
+              ]
+            },
+            "flexGrow": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000
+            },
+            "flexShrink": {
+              "kind": "number",
+              "min": 0,
+              "max": 1000
+            },
+            "flexBasis": {
+              "kind": "length"
+            },
+            "gap": {
+              "kind": "length"
+            },
+            "width": {
+              "kind": "length"
+            },
+            "height": {
+              "kind": "length"
+            },
+            "minWidth": {
+              "kind": "length"
+            },
+            "minHeight": {
+              "kind": "length"
+            },
+            "maxWidth": {
+              "kind": "length"
+            },
+            "maxHeight": {
+              "kind": "length"
+            },
+            "padding": {
+              "kind": "length"
+            },
+            "paddingTop": {
+              "kind": "length"
+            },
+            "paddingRight": {
+              "kind": "length"
+            },
+            "paddingBottom": {
+              "kind": "length"
+            },
+            "paddingLeft": {
+              "kind": "length"
+            },
+            "margin": {
+              "kind": "length"
+            },
+            "marginTop": {
+              "kind": "length"
+            },
+            "marginRight": {
+              "kind": "length"
+            },
+            "marginBottom": {
+              "kind": "length"
+            },
+            "marginLeft": {
+              "kind": "length"
+            },
+            "borderWidth": {
+              "kind": "length"
+            },
+            "borderColor": {
+              "kind": "paint"
+            },
+            "borderRadius": {
+              "kind": "length"
+            },
+            "overflow": {
+              "kind": "enum",
+              "values": [
+                "visible",
+                "hidden"
+              ]
+            },
+            "textAlign": {
+              "kind": "enum",
+              "values": [
+                "start",
+                "center",
+                "end"
+              ]
+            }
+          }
+        },
+        "id": {
+          "kind": "id"
+        },
+        "ariaLabel": {
+          "kind": "string",
+          "max": 200
+        },
+        "hidden": {
+          "kind": "boolean"
+        }
+      },
+      "events": [
+        "click"
+      ]
+    },
+    "span": {
+      "props": {
+        "style": {
+          "kind": "style",
+          "properties": {
+            "color": {
+              "kind": "paint"
+            },
+            "backgroundColor": {
+              "kind": "paint"
+            },
+            "opacity": {
+              "kind": "number",
+              "min": 0,
+              "max": 1
+            },
+            "fontSize": {
+              "kind": "length"
+            },
+            "fontWeight": {
+              "kind": "pattern",
+              "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
+              "max": 10
+            },
+            "fontStyle": {
+              "kind": "enum",
+              "values": [
+                "normal",
+                "italic"
+              ]
+            },
+            "textDecoration": {
+              "kind": "enum",
+              "values": [
+                "none",
+                "underline",
+                "line-through"
+              ]
+            },
+            "lineHeight": {
+              "kind": "length"
+            }
+          }
+        },
+        "id": {
+          "kind": "id"
+        },
+        "ariaLabel": {
+          "kind": "string",
+          "max": 200
+        },
+        "hidden": {
+          "kind": "boolean"
+        }
+      },
+      "events": [
+        "click"
+      ]
+    },
+    "svg": {
+      "svg": "root",
+      "props": {
+        "width": {
+          "kind": "length"
+        },
+        "height": {
+          "kind": "length"
+        },
+        "viewBox": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 100
+        },
+        "preserveAspectRatio": {
+          "kind": "pattern",
+          "chars": "^[A-Za-z ]*$",
+          "max": 40
+        },
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "events": [
+        "click"
+      ]
+    },
+    "path": {
+      "props": {
+        "d": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eEMmLlHhVvCcSsQqTtAaZz]*$",
+          "max": 4000
+        },
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "strokeLinecap": {
+          "kind": "enum",
+          "values": [
+            "butt",
+            "round",
+            "square"
+          ]
+        },
+        "strokeLinejoin": {
+          "kind": "enum",
+          "values": [
+            "miter",
+            "round",
+            "bevel"
+          ]
+        },
+        "strokeDasharray": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 200
+        },
+        "strokeDashoffset": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "strokeOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "clipRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "transform": {
+          "kind": "transform",
+          "target": "svg"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "clipPath": {
+          "kind": "idRef"
+        },
+        "mask": {
+          "kind": "idRef"
+        }
+      },
+      "events": [
+        "click"
+      ],
+      "svg": "child"
+    },
+    "circle": {
+      "props": {
+        "cx": {
+          "kind": "length"
+        },
+        "cy": {
+          "kind": "length"
+        },
+        "r": {
+          "kind": "length"
+        },
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "strokeLinecap": {
+          "kind": "enum",
+          "values": [
+            "butt",
+            "round",
+            "square"
+          ]
+        },
+        "strokeLinejoin": {
+          "kind": "enum",
+          "values": [
+            "miter",
+            "round",
+            "bevel"
+          ]
+        },
+        "strokeDasharray": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 200
+        },
+        "strokeDashoffset": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "strokeOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "clipRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "transform": {
+          "kind": "transform",
+          "target": "svg"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "clipPath": {
+          "kind": "idRef"
+        },
+        "mask": {
+          "kind": "idRef"
+        }
+      },
+      "events": [
+        "click"
+      ],
+      "svg": "child"
+    },
+    "rect": {
+      "props": {
+        "x": {
+          "kind": "length"
+        },
+        "y": {
+          "kind": "length"
+        },
+        "width": {
+          "kind": "length"
+        },
+        "height": {
+          "kind": "length"
+        },
+        "rx": {
+          "kind": "length"
+        },
+        "ry": {
+          "kind": "length"
+        },
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "strokeLinecap": {
+          "kind": "enum",
+          "values": [
+            "butt",
+            "round",
+            "square"
+          ]
+        },
+        "strokeLinejoin": {
+          "kind": "enum",
+          "values": [
+            "miter",
+            "round",
+            "bevel"
+          ]
+        },
+        "strokeDasharray": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 200
+        },
+        "strokeDashoffset": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "strokeOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "clipRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "transform": {
+          "kind": "transform",
+          "target": "svg"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "clipPath": {
+          "kind": "idRef"
+        },
+        "mask": {
+          "kind": "idRef"
+        }
+      },
+      "events": [
+        "click"
+      ],
+      "svg": "child"
+    },
+    "g": {
+      "props": {
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "strokeLinecap": {
+          "kind": "enum",
+          "values": [
+            "butt",
+            "round",
+            "square"
+          ]
+        },
+        "strokeLinejoin": {
+          "kind": "enum",
+          "values": [
+            "miter",
+            "round",
+            "bevel"
+          ]
+        },
+        "strokeDasharray": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 200
+        },
+        "strokeDashoffset": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "strokeOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "clipRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "transform": {
+          "kind": "transform",
+          "target": "svg"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "clipPath": {
+          "kind": "idRef"
+        },
+        "mask": {
+          "kind": "idRef"
+        }
+      },
+      "events": [
+        "click"
+      ],
+      "svg": "child"
+    },
+    "text": {
+      "props": {
+        "x": {
+          "kind": "length"
+        },
+        "y": {
+          "kind": "length"
+        },
+        "fontSize": {
+          "kind": "length"
+        },
+        "fontWeight": {
+          "kind": "pattern",
+          "chars": "^(?:normal|bold|bolder|lighter|[1-9]00)$",
+          "max": 10
+        },
+        "textAnchor": {
+          "kind": "enum",
+          "values": [
+            "start",
+            "middle",
+            "end"
+          ]
+        },
+        "dominantBaseline": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "middle",
+            "central",
+            "hanging",
+            "alphabetic",
+            "ideographic",
+            "mathematical",
+            "text-before-edge",
+            "text-after-edge"
+          ]
+        },
+        "fill": {
+          "kind": "paint"
+        },
+        "stroke": {
+          "kind": "paint"
+        },
+        "strokeWidth": {
+          "kind": "length"
+        },
+        "strokeLinecap": {
+          "kind": "enum",
+          "values": [
+            "butt",
+            "round",
+            "square"
+          ]
+        },
+        "strokeLinejoin": {
+          "kind": "enum",
+          "values": [
+            "miter",
+            "round",
+            "bevel"
+          ]
+        },
+        "strokeDasharray": {
+          "kind": "pattern",
+          "chars": "^[\\d\\s,.\\-+eE%]*$",
+          "max": 200
+        },
+        "strokeDashoffset": {
+          "kind": "length"
+        },
+        "opacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "strokeOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        },
+        "fillRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "clipRule": {
+          "kind": "enum",
+          "values": [
+            "nonzero",
+            "evenodd"
+          ]
+        },
+        "transform": {
+          "kind": "transform",
+          "target": "svg"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "clipPath": {
+          "kind": "idRef"
+        },
+        "mask": {
+          "kind": "idRef"
+        }
+      },
+      "events": [
+        "click"
+      ],
+      "svg": "child"
+    },
+    "linearGradient": {
+      "props": {
+        "x1": {
+          "kind": "length"
+        },
+        "y1": {
+          "kind": "length"
+        },
+        "x2": {
+          "kind": "length"
+        },
+        "y2": {
+          "kind": "length"
+        },
+        "id": {
+          "kind": "id"
+        },
+        "gradientUnits": {
+          "kind": "enum",
+          "values": [
+            "userSpaceOnUse",
+            "objectBoundingBox"
+          ]
+        },
+        "gradientTransform": {
+          "kind": "transform",
+          "target": "svg"
+        }
+      },
+      "svg": "child"
+    },
+    "stop": {
+      "props": {
+        "offset": {
+          "kind": "length"
+        },
+        "stopColor": {
+          "kind": "paint"
+        },
+        "stopOpacity": {
+          "kind": "number",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "svg": "child"
+    }
+  },
+  "webOpenEvents": [
+    "click",
+    "doubleClick",
+    "contextMenu",
+    "mouseDown",
+    "mouseUp",
+    "mouseEnter",
+    "mouseLeave",
+    "mouseMove",
+    "mouseOver",
+    "mouseOut",
+    "pointerDown",
+    "pointerUp",
+    "pointerMove",
+    "pointerEnter",
+    "pointerLeave",
+    "pointerOver",
+    "pointerOut",
+    "pointerCancel",
+    "touchStart",
+    "touchMove",
+    "touchEnd",
+    "touchCancel",
+    "keyDown",
+    "keyUp",
+    "keyPress",
+    "focus",
+    "blur",
+    "change",
+    "input",
+    "submit",
+    "reset",
+    "select",
+    "toggle",
+    "wheel",
+    "scroll",
+    "dragStart",
+    "drag",
+    "dragEnd",
+    "dragEnter",
+    "dragLeave",
+    "dragOver",
+    "drop",
+    "animationStart",
+    "animationEnd",
+    "animationIteration",
+    "transitionEnd",
+    "load",
+    "error",
+    "play",
+    "pause",
+    "ended",
+    "timeUpdate"
+  ]
+}

@@ -29,7 +29,8 @@
         { "type": "object", "required": ["kind", "min", "max"], "additionalProperties": false, "properties": { "kind": { "const": "number" }, "min": { "type": "number" }, "max": { "type": "number" } } },
         { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "enum": ["boolean", "url", "length", "paint", "id", "idRef"] } } },
         { "type": "object", "required": ["kind", "chars", "max"], "additionalProperties": false, "properties": { "kind": { "const": "pattern" }, "chars": { "type": "string", "description": "Source of a regular expression." }, "max": { "type": "integer", "minimum": 0 } } },
-        { "type": "object", "required": ["kind", "target"], "additionalProperties": false, "properties": { "kind": { "const": "transform" }, "target": { "enum": ["css", "svg"] } } }
+        { "type": "object", "required": ["kind", "target"], "additionalProperties": false, "properties": { "kind": { "const": "transform" }, "target": { "enum": ["css", "svg"] } } },
+        { "type": "object", "required": ["kind", "properties"], "additionalProperties": false, "properties": { "kind": { "const": "style" }, "properties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/prop" } } } }
       ]
     },
     "names": { "type": "array", "items": { "type": "string" } },
@@ -43,7 +44,8 @@
         "urlAttributes": { "$ref": "#/$defs/names" },
         "fragmentRefElements": { "$ref": "#/$defs/names" },
         "smilElements": { "$ref": "#/$defs/names" },
-        "idListAttributes": { "$ref": "#/$defs/names" }
+        "idListAttributes": { "$ref": "#/$defs/names" },
+        "events": { "$ref": "#/$defs/names", "description": "The events an element may have. Absent: the protocol's WEB_OPEN_EVENTS." }
       }
     }
   }

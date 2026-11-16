@@ -22,6 +22,7 @@
  * Ids are prefixed per block, and every reference to one is rewritten the same way.
  */
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
+import { WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { EventBinding, OpenPolicy, StyleValue } from "@genui/protocol";
 
 export const NEVER_ELEMENTS: readonly string[] = ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"];
@@ -42,14 +43,13 @@ export const WEB_OPEN_POLICY: OpenPolicy = {
   fragmentRefElements: FRAGMENT_REF_ELEMENTS,
   smilElements: SMIL_ELEMENTS,
   idListAttributes: ID_LIST_ATTRIBUTES,
+  events: WEB_OPEN_EVENTS,
 };
 
 export const MAX_ATTRIBUTE_TEXT = 8000;
 const TAG = /^[a-z][A-Za-z0-9]*$/;
 const ATTRIBUTE = /^[A-Za-z][A-Za-z0-9:_-]{0,60}$/;
 const ID = /^[A-Za-z_][\w-]{0,80}$/;
-/** An event name: the prototype's handler attribute `on[A-Z][A-Za-z]{1,40}` without `on`, first letter lowered. */
-const EVENT = /^[a-z][A-Za-z]{1,40}$/;
 
 export type OpenStyle = StyleValue;
 export type OpenPropValue = string | number | boolean | OpenStyle;
@@ -162,9 +162,11 @@ export function checkBinding(value: unknown): EventBinding | undefined {
   return typeof h === "number" && Number.isInteger(h) && h >= -2147483648 && h <= 2147483647 && typeof e === "number" && Number.isSafeInteger(e) && e >= 0 ? { h, e } : undefined;
 }
 
-/** Whether an open-mode element may have an event of this name. */
-export function isOpenEvent(name: string): boolean {
-  return EVENT.test(name);
+/** Whether an open-mode element may have an event of this name: it is on the policy's
+ *  allow-list (WEB_OPEN_EVENTS when the policy has none). A name that only looks like an
+ *  event is not one. */
+export function isOpenEvent(name: string, policy?: OpenPolicy): boolean {
+  return (policy?.events ?? WEB_OPEN_EVENTS).includes(name);
 }
 
 /** The attributes of one open-mode element, or null when the element itself is refused. */

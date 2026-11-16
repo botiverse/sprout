@@ -158,6 +158,8 @@ const OPEN = {
   fragmentRefElements: ["use", "mpath", "textPath", "linearGradient", "radialGradient", "pattern", "filter", "animate", "animateTransform", "animateMotion", "set"],
   smilElements: ["animate", "animateTransform", "animateMotion", "set"],
   idListAttributes: ["htmlFor", "for", "aria-labelledby", "aria-describedby", "aria-controls", "aria-owns", "aria-activedescendant", "list", "form", "headers"],
+  // Not the prototype's: it took any name of the form on[A-Z][A-Za-z]{1,40}. The protocol's allow-list.
+  events: ["click", "doubleClick", "contextMenu", "mouseDown", "mouseUp", "mouseEnter", "mouseLeave", "mouseMove", "mouseOver", "mouseOut", "pointerDown", "pointerUp", "pointerMove", "pointerEnter", "pointerLeave", "pointerOver", "pointerOut", "pointerCancel", "touchStart", "touchMove", "touchEnd", "touchCancel", "keyDown", "keyUp", "keyPress", "focus", "blur", "change", "input", "submit", "reset", "select", "toggle", "wheel", "scroll", "dragStart", "drag", "dragEnd", "dragEnter", "dragLeave", "dragOver", "drop", "animationStart", "animationEnd", "animationIteration", "transitionEnd", "load", "error", "play", "pause", "ended", "timeUpdate"],
 };
 
 /** Strict mode: only the registry. */

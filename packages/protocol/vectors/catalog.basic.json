@@ -17,6 +17,7 @@
     "urlAttributes": ["href", "src", "xlinkHref", "xlink:href", "poster", "srcSet", "srcset", "background", "cite", "data", "manifest"],
     "fragmentRefElements": ["use", "mpath", "textPath", "linearGradient", "radialGradient", "pattern", "filter", "animate", "animateTransform", "animateMotion", "set"],
     "smilElements": ["animate", "animateTransform", "animateMotion", "set"],
-    "idListAttributes": ["htmlFor", "for", "aria-labelledby", "aria-describedby", "aria-controls", "aria-owns", "aria-activedescendant", "list", "form", "headers"]
+    "idListAttributes": ["htmlFor", "for", "aria-labelledby", "aria-describedby", "aria-controls", "aria-owns", "aria-activedescendant", "list", "form", "headers"],
+    "events": ["click", "change", "input", "keyDown", "keyUp", "focus", "blur", "submit", "pointerDown", "pointerUp", "pointerMove", "wheel"]
   }
 }

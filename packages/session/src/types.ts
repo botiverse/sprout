@@ -2,7 +2,7 @@
  * The public types of @genui/session. Everything here is plain data or a small host
  * interface; nothing refers to React, the DOM, a socket or a message id.
  */
-import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, VNode } from "@genui/protocol";
+import type { Catalog, Diagnostic, DiagnosticPhase, JsonValue, PROTOCOL, Profile, VNode } from "@genui/protocol";
 import type { BlockCallbacks, BlockOptions, EngineOptions, SandboxBlock } from "@genui/runtime";
 import type { TreeStats } from "@genui/validator";
 import type { SurfaceEvent } from "./eventValidity";
@@ -159,6 +159,10 @@ export interface SurfaceOptions {
   surfaceId: string;
   surfaceGeneration?: number;
   catalog: Catalog;
+  /** The surface's profile, fixed here for its whole life: "portable/1" (default) or
+   *  "web-open/1" (lower-case tags are HTML / SVG elements under the catalog's open
+   *  policy, or the protocol's default floor when the catalog has none). */
+  profile?: Profile;
   /** Reserved: named capabilities the host grants. Not read yet (see NOTES.md). */
   capabilities?: Record<string, unknown>;
   /** The confirmed shared state, when the host has it already. Default: revision 0, {}. */

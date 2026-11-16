@@ -1,12 +1,13 @@
 {
   "format": "genui.vectors/1",
   "protocol": "genui.tree/1",
-  "description": "Open mode: the catalog's open policy is used. Lower-case tags are drawn as the element itself, above the floor.",
+  "description": "Profile web-open/1: the catalog's open policy is used. Lower-case tags are drawn as the element itself (kind h), above the floor.",
   "catalog": "catalog.basic.json",
   "cases": [
     {
-      "name": "primitive tags are p, other tags are h, components stay c",
-      "open": true,
+      "name": "every native tag is h, components stay c",
+      "description": "Also div and svg: under web-open/1 they are the HTML / SVG elements, not portable primitives.",
+      "profile": "web-open/1",
       "steps": [
         {
           "schemaValid": true,
@@ -84,7 +85,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {
                   "className": "card",
@@ -104,7 +105,7 @@
                 "c": [
                   {
                     "i": "/0/0",
-                    "g": "p",
+                    "g": "h",
                     "t": "span",
                     "p": {},
                     "e": {},
@@ -133,7 +134,7 @@
                   },
                   {
                     "i": "/0/2",
-                    "g": "p",
+                    "g": "h",
                     "t": "svg",
                     "p": {},
                     "e": {},
@@ -168,7 +169,7 @@
     },
     {
       "name": "the floor: elements never drawn",
-      "open": true,
+      "profile": "web-open/1",
       "steps": [
         {
           "schemaValid": true,
@@ -226,7 +227,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {},
                 "e": {},
@@ -272,7 +273,7 @@
                   },
                   {
                     "i": "/0/3",
-                    "g": "p",
+                    "g": "h",
                     "t": "svg",
                     "p": {},
                     "e": {},
@@ -300,7 +301,7 @@
     {
       "name": "the floor: attributes never passed",
       "description": "String handlers, dangerouslySetInnerHTML, ref, script URLs, a URL attribute that is not http(s) or an inline image, an object value. A link opens in a new tab.",
-      "open": true,
+      "profile": "web-open/1",
       "steps": [
         {
           "schemaValid": true,
@@ -374,7 +375,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {},
                 "e": {},
@@ -450,8 +451,8 @@
     },
     {
       "name": "events of an element",
-      "description": "Any plain event name with a well-formed binding; nothing else.",
-      "open": true,
+      "description": "An event on the policy's list with a well-formed binding; nothing else.",
+      "profile": "web-open/1",
       "steps": [
         {
           "schemaValid": false,
@@ -526,7 +527,7 @@
     },
     {
       "name": "styles: no url() but an inline image or a local id",
-      "open": true,
+      "profile": "web-open/1",
       "idPrefix": "b1-",
       "steps": [
         {
@@ -557,7 +558,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {
                   "style": {
@@ -584,7 +585,7 @@
     },
     {
       "name": "ids and references to them get the block prefix",
-      "open": true,
+      "profile": "web-open/1",
       "idPrefix": "b1-",
       "steps": [
         {
@@ -635,7 +636,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {},
                 "e": {},
@@ -665,7 +666,7 @@
                   },
                   {
                     "i": "/0/2",
-                    "g": "p",
+                    "g": "h",
                     "t": "div",
                     "p": {},
                     "e": {},
@@ -690,7 +691,7 @@
     {
       "name": "a style element is scoped to the block",
       "description": "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.",
-      "open": true,
+      "profile": "web-open/1",
       "idPrefix": "b1-",
       "steps": [
         {
@@ -726,7 +727,7 @@
             "tree": [
               {
                 "i": "/0",
-                "g": "p",
+                "g": "h",
                 "t": "div",
                 "p": {
                   "style": {

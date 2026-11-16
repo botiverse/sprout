@@ -44,7 +44,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     ])]);
     expect(tree.stats).toMatchObject({ droppedProps: 0, unknownComponents: 0 });
     const div = first(tree);
-    expect(div.g).toBe("p"); // div is a primitive tag
+    expect(div.g).toBe("h"); // web-open/1: every native tag is the HTML element itself
     expect((div.c[0] as El).g).toBe("h"); // input is not
     expect(div.p).toMatchObject({ className: "flex gap-2 p-4", "data-kind": "card", "aria-label": "Card", role: "group", tabIndex: 0 });
     expect(div.p.style).toEqual({ background: "linear-gradient(90deg, #f00, #00f)", boxShadow: "0 0 12px gold", animation: "spin 2s linear infinite", zIndex: 5 });
@@ -142,7 +142,7 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     expect((svg!.c[0] as El).p).toEqual({ id: "b1-g", href: "#b1-base" });
     expect((svg!.c[1] as El).p).toEqual({ fill: "url(#b1-g)", clipPath: "url(#b1-clip)", filter: "url(#b1-blur)" });
     expect(bad!.p).toEqual({});
-    expect(validateTree([node("div", { id: "name" })], PROTOTYPE_OPEN_CATALOG, "b2-").nodes).toEqual([{ i: expect.any(String), g: "p", t: "div", p: { id: "b2-name" }, e: {}, c: [] }]);
+    expect(validateTree([node("div", { id: "name" })], PROTOTYPE_OPEN_CATALOG, "b2-").nodes).toEqual([{ i: expect.any(String), g: "h", t: "div", p: { id: "b2-name" }, e: {}, c: [] }]);
   });
 
   it("scopes a <style> element to the block and renames its keyframes, also in inline styles", () => {
@@ -182,12 +182,41 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
 });
 
 describe("strict mode (the switch off): only the registry", () => {
-  it("refuses plain HTML, className and style as before", () => {
+  // Changed from the prototype (decision 2): div and span are portable primitives now,
+  // drawn with their own schema; every other plain tag is still refused.
+  it("refuses plain HTML that is not a portable primitive, and className everywhere", () => {
     const tree = strict([node("div", { className: "x" }, ["a"]), node("Stack", { className: "fixed", style: { position: "fixed" }, gap: "md" }, [node("span", {}, ["b"]), node("img", { src: "https://example.com/a.png" })])]);
-    expect((tree.nodes[0] as El).p).toEqual({ code: "UNSUPPORTED_CAPABILITY", name: "div" });
+    expect(tree.nodes[0]).toMatchObject({ g: "p", t: "div", p: {}, c: ["a"] });
     expect((tree.nodes[1] as El).p).toEqual({ gap: "md" });
-    expect(((tree.nodes[1] as El).c as El[]).map((c) => c.p.code)).toEqual(["UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY"]);
-    expect(tree.stats).toMatchObject({ droppedProps: 2, unknownComponents: 3 });
+    expect(((tree.nodes[1] as El).c as El[]).map((c) => [c.g, c.t, c.p.code])).toEqual([["p", "span", undefined], ["c", NOTICE_TYPE, "UNSUPPORTED_CAPABILITY"]]);
+    expect(tree.stats).toMatchObject({ droppedProps: 3, unknownComponents: 1 });
+  });
+
+  it("a portable primitive takes its own props, style properties and events, and drops the rest one by one", () => {
+    const tree = strict([node("div", {
+      style: { display: "flex", flexDirection: "row", gap: 8, padding: "1em", color: "#123456", position: "fixed", backgroundImage: "url(https://example.com/x.png)", width: "calc(100% - 1px)" },
+      id: "box", ariaLabel: "A box", title: "no", "data-x": 1, onClick: fnRef, onMouseOver: fnRef,
+    }, [node("span", { style: { fontWeight: "bold", display: "flex" } }, ["t"]), node("div", { style: "color: red" })])]);
+    const div = first(tree);
+    expect(div.g).toBe("p");
+    expect(div.p).toEqual({ style: { display: "flex", flexDirection: "row", gap: 8, padding: "1em", color: "#123456" }, id: "b1-box", ariaLabel: "A box" });
+    expect(div.e).toEqual({ click: binding });
+    expect((div.c[0] as El).p).toEqual({ style: { fontWeight: "bold" } });
+    expect((div.c[1] as El).p).toEqual({});
+    // position, backgroundImage, width (style); title, data-x (props); display (span style); style as a string.
+    expect(tree.stats).toMatchObject({ droppedProps: 7, droppedEvents: 1, unknownComponents: 0 });
+    // The same frame under web-open/1 is HTML: kind h, the floor instead of the schema.
+    const html = validateFrame(frame([node("div", { style: { position: "fixed" }, title: "yes" })]), PROTOTYPE_CATALOG, { profile: "web-open/1" });
+    expect(html.tree[0]).toMatchObject({ g: "h", t: "div", p: { style: { position: "fixed" }, title: "yes" } });
+    // And the catalog's own open policy does not turn it on: the profile does.
+    const portable = validateFrame(frame([node("section", {})]), PROTOTYPE_OPEN_CATALOG, { profile: "portable/1" });
+    expect(portable.tree[0]).toMatchObject({ t: NOTICE_TYPE, p: { code: "UNSUPPORTED_CAPABILITY" } });
+  });
+
+  it("web-open/1: an event is one of the policy's list, not anything that looks like one", () => {
+    const tree = open([node("div", { onClick: fnRef, onKeyDown: fnRef, onFoo: fnRef, onBeforeUnload: fnRef })]);
+    expect(Object.keys(first(tree).e)).toEqual(["click", "keyDown"]);
+    expect(tree.stats.droppedEvents).toBe(2);
   });
 
   it("draws the registered SVG elements with allow-listed attributes, and nothing else", () => {

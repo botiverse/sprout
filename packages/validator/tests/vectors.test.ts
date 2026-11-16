@@ -6,6 +6,7 @@ import invalid from "../../protocol/vectors/invalid.json";
 import limits from "../../protocol/vectors/limits.json";
 import open from "../../protocol/vectors/open.json";
 import references from "../../protocol/vectors/references.json";
+import portable from "../../protocol/vectors/portable.json";
 import valid from "../../protocol/vectors/valid.json";
 
 // Runs the protocol's vector files the way packages/protocol/README.md says another
@@ -16,21 +17,20 @@ interface Step {
 }
 interface Case {
   name: string;
-  open?: boolean;
+  profile?: "portable/1" | "web-open/1";
   idPrefix?: string;
   references?: boolean;
   steps: Step[];
 }
-const FILES: Record<string, { cases: Case[] }> = { valid, invalid, references, open, limits } as unknown as Record<string, { cases: Case[] }>;
+const FILES: Record<string, { cases: Case[] }> = { valid, invalid, references, portable, open, limits } as unknown as Record<string, { cases: Case[] }>;
 const full = catalog as unknown as Catalog;
 
 describe.each(Object.entries(FILES))("vectors/%s.json", (_file, { cases }) => {
   it.each(cases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
     const refs = c.references ? new TreeRefs() : undefined;
-    const used: Catalog = c.open ? full : { components: full.components };
     for (const [index, step] of c.steps.entries()) {
       const at = `step ${index + 1}`;
-      const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
+      const r = validateFrame(step.frame, full, { idPrefix: c.idPrefix ?? "t-", refs, profile: c.profile ?? "portable/1" });
       const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
       const result = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats, rejected: r.rejected };
       expect(r.needsFullSnapshot === true, at).toBe(step.expect.needsFullSnapshot === true);

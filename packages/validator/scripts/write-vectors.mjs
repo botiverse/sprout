@@ -123,24 +123,41 @@ const files = {
     ],
   },
   "open.json": {
-    description: "Open mode: the catalog's open policy is used. Lower-case tags are drawn as the element itself, above the floor.",
+    description: "Profile web-open/1: the catalog's open policy is used. Lower-case tags are drawn as the element itself (kind h), above the floor.",
     cases: [
-      { name: "primitive tags are p, other tags are h, components stay c", open: true,
+      { name: "every native tag is h, components stay c", description: "Also div and svg: under web-open/1 they are the HTML / SVG elements, not portable primitives.", profile: "web-open/1",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { className: "card", "data-kind": "x", tabIndex: 0, style: { color: "red", zIndex: 5 } }, e: click, c: [n("/0/0", "span", { c: ["a"] }), n("/0/1", "section", { c: [n("/0/1/0", "Button", { p: { className: "x" }, c: ["b"] })] }), n("/0/2", "svg", { c: [n("/0/2/0", "ellipse", { p: { rx: 2 } })] })] })]) }] },
-      { name: "the floor: elements never drawn", open: true,
+      { name: "the floor: elements never drawn", profile: "web-open/1",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { c: [n("/0/0", "script", { c: ["alert(1)"] }), n("/0/1", "iframe", { p: { src: "https://example.com" } }), n("/0/2", "my-element"), n("/0/3", "svg", { c: [n("/0/3/0", "script", { c: ["alert(1)"] })] })] })]) }] },
-      { name: "the floor: attributes never passed", description: "String handlers, dangerouslySetInnerHTML, ref, script URLs, a URL attribute that is not http(s) or an inline image, an object value. A link opens in a new tab.", open: true,
+      { name: "the floor: attributes never passed", description: "String handlers, dangerouslySetInnerHTML, ref, script URLs, a URL attribute that is not http(s) or an inline image, an object value. A link opens in a new tab.", profile: "web-open/1",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { dangerouslySetInnerHTML: { __html: "<b>x</b>" }, ref: "r", onClick: "alert(1)", onclick: "alert(1)", nested: { a: 1 }, title: "java\tscript:alert(1)" }, c: [n("/0/0", "a", { p: { href: "javascript:alert(1)" }, c: ["x"] }), n("/0/1", "a", { p: { href: "https://example.com/docs", target: "_self" }, c: ["y"] }), n("/0/2", "img", { p: { src: "data:image/png;base64,AAAA", alt: "ok" } }), n("/0/3", "img", { p: { src: "/relative.png" } })] })]) }] },
-      { name: "events of an element", description: "Any plain event name with a well-formed binding; nothing else.", open: true,
+      { name: "events of an element", description: "An event on the policy's list with a well-formed binding; nothing else.", profile: "web-open/1",
         steps: [{ schemaValid: false, frame: frame([n("/0", "input", { p: { value: "v" }, e: { change: { h: 0, e: 1 }, keyDown: { h: 1, e: 1 }, "on-x": { h: 2, e: 1 }, blur: { h: 1.5, e: 1 } } })]) }] },
-      { name: "styles: no url() but an inline image or a local id", open: true, idPrefix: "b1-",
+      { name: "styles: no url() but an inline image or a local id", profile: "web-open/1", idPrefix: "b1-",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { backgroundImage: "url(https://example.com/t.png)", background: "url('data:image/png;base64,AA') no-repeat", fill: "url(#grad)", width: "expression(alert(1))", "--x": "1px", inset: 0 } } })]) }] },
-      { name: "ids and references to them get the block prefix", open: true, idPrefix: "b1-",
+      { name: "ids and references to them get the block prefix", profile: "web-open/1", idPrefix: "b1-",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { c: [n("/0/0", "label", { p: { htmlFor: "name" }, c: ["Name"] }), n("/0/1", "input", { p: { id: "name", "aria-describedby": "hint other" } }), n("/0/2", "div", { p: { id: "bad id" } })] })]) }] },
-      { name: "a style element is scoped to the block", description: "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.", open: true, idPrefix: "b1-",
+      { name: "a style element is scoped to the block", description: "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.", profile: "web-open/1", idPrefix: "b1-",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { animation: "spin 1s infinite" } }, c: [n("/0/0", "style", { c: ["@import url(\"https://example.com/x.css\"); .card { color: red; background: url(https://example.com/t.gif) } @keyframes spin { from { opacity: 0 } to { opacity: 1 } }"] })] })]) }] },
     ],
   },
+};
+
+files["portable.json"] = {
+  description: "Profile portable/1 (the default of a case): a lower-case tag is drawn only when it is a portable primitive (kind p, checked by portable-primitives/1) or a name the catalog registers (kind c).",
+  cases: [
+    { name: "a box and a run of text", description: "Listed style properties that fit are kept; position, a url() and a calc() are dropped one by one, as are className, title and data-x. click is the only event.",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { className: "card", title: "t", "data-x": 1, id: "box", ariaLabel: "Box", style: { display: "flex", flexDirection: "column", gap: 8, padding: "1em", backgroundColor: "#fff", position: "fixed", backgroundImage: "url(https://example.com/x.png)", width: "calc(100% - 1px)" } }, e: { click: { h: 0, e: 1 }, mouseOver: { h: 1, e: 1 } }, c: [n("/0/0", "span", { p: { style: { fontWeight: "bold", color: "red", display: "flex" } }, c: ["a"] })] })]) }] },
+    { name: "a style that is not an object", steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: "color: red" } })]) }] },
+    { name: "the catalog cannot replace a primitive, and can add other names as c", description: "svg and circle are primitives (the catalog's entries for them are not used: stroke is in the primitive's schema and not in the catalog's); ellipse is the catalog's (kind c).",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "svg", { p: { viewBox: "0 0 10 10" }, c: [n("/0/0", "circle", { p: { r: 3, stroke: "red" } }), n("/0/1", "ellipse", { p: { rx: 2, ry: 1, stroke: "red" } })] })]) }] },
+    { name: "tags that are not primitives are refused, whatever the guest claims", description: "section claims kind p, table kind c: both are UNSUPPORTED_CAPABILITY notices. A capitalised name nobody registered is UNKNOWN_COMPONENT.",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "section", {}, "p"), n("/1", "table", {}, "c"), n("/2", "Nope")]) }] },
+    { name: "primitives keep their place", description: "A circle outside svg and a div inside svg are refused (inside svg without a notice node).",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "circle", { p: { r: 1 } }), n("/1", "svg", { c: [n("/1/0", "div")] })]) }] },
+    { name: "the same frame under web-open/1", description: "The profile is the case's, not the frame's: here div is HTML (kind h) and position passes the floor.", profile: "web-open/1",
+      steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { position: "fixed" }, title: "t" } })]) }] },
+  ],
 };
 
 const nest = (depth, leaf, at = 1, id = "/0") => n(id, "Stack", at < depth ? { c: [nest(depth, leaf, at + 1, id + "/0")] } : leaf);
@@ -158,9 +175,8 @@ files["limits.json"] = {
 for (const [name, file] of Object.entries(files)) {
   for (const c of file.cases) {
     const refs = c.references ? new TreeRefs() : undefined;
-    const used = c.open ? catalog : { components: catalog.components };
     for (const step of c.steps) {
-      const r = validateFrame(step.frame, used, { idPrefix: c.idPrefix ?? "t-", refs });
+      const r = validateFrame(step.frame, catalog, { idPrefix: c.idPrefix ?? "t-", refs, profile: c.profile ?? "portable/1" });
       const { diagnosticsOmitted: _omitted, ...stats } = r.stats;
       step.expect = { tree: r.tree, codes: r.diagnostics.map((d) => d.code).sort(), stats };
       if (r.rejected) step.expect.rejected = true;

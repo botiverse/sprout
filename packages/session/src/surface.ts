@@ -258,7 +258,7 @@ export class SurfaceImpl implements Surface {
    * At most two extra renders, and no exception for anything the frame holds.
    */
   private read(raw: unknown): ValidatedFrame {
-    const options = { idPrefix: this.idPrefix };
+    const options = { idPrefix: this.idPrefix, profile: this.options.profile ?? ("portable/1" as const) };
     const catalog = this.options.catalog;
     const refs = this.refs;
     if (!refs) return validateFrame(raw, catalog, options);

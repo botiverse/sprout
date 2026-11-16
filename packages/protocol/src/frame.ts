@@ -26,8 +26,8 @@ export const EVENT_BINDING_KEYS = { h: "handler", e: "epoch" } as const;
 /**
  * Node kinds (`g`). Exactly three:
  *  - "c": a registered catalog component;
- *  - "p": a cross-platform primitive, one of PRIMITIVE_TAGS;
- *  - "h": a web open-mode HTML / CSS extension element.
+ *  - "p": a portable primitive (profile "portable/1"), one of PRIMITIVE_TAGS;
+ *  - "h": an HTML / SVG element of the "web-open/1" profile.
  * The guest's value is a claim. The validator sets `g` from the catalog and the open-mode
  * policy and never copies the claim.
  */
@@ -35,7 +35,9 @@ export type NodeKind = "c" | "p" | "h";
 export const NODE_KINDS: readonly NodeKind[] = ["c", "p", "h"];
 export const KIND_NAMES = { c: "component", p: "primitive", h: "html" } as const;
 
-/** The tags that are kind "p". (Minimal set; see NOTES.md, DECISION NEEDED.) */
+/** The tags that are kind "p" in the "portable/1" profile: portable-primitives/1 (primitives.ts
+ *  has what each may hold). A set that can be declared and validated; not a claim that
+ *  every platform has implemented each of them. */
 export const PRIMITIVE_TAGS: readonly string[] = ["div", "span", "svg", "path", "circle", "rect", "g", "text", "linearGradient", "stop"];
 
 /** Types the host makes itself, never the guest: a notice in place of what cannot be drawn. */

@@ -1,6 +1,6 @@
 import Ajv2020 from "ajv/dist/2020";
 import { describe, expect, it } from "vitest";
-import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_BINDING_KEYS, EVENT_FIELDS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PRIMITIVE_TAGS, PROTOCOL, REFERENCE_KEYS } from "../src/index";
+import { DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, EVENT_BINDING_KEYS, EVENT_FIELDS, KIND_NAMES, LIMITS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_EVENT_FIELDS, MAX_EVENT_STRING_CHARS, MAX_GUEST_DIAGNOSTICS, NODE_KEYS, NODE_KINDS, PORTABLE_PRIMITIVES, PRIMITIVES_VERSION, PRIMITIVE_TAGS, PROFILES, PROTOCOL, REFERENCE_KEYS, WEB_OPEN_EVENTS } from "../src/index";
 import type { Frame, GuestFrame } from "../src/index";
 import catalogSchema from "../schema/genui.catalog.v1.schema.json";
 import limitsJson from "../schema/genui.limits.v1.json";
@@ -10,6 +10,8 @@ import catalog from "../vectors/catalog.basic.json";
 import invalid from "../vectors/invalid.json";
 import limits from "../vectors/limits.json";
 import open from "../vectors/open.json";
+import portable from "../vectors/portable.json";
+import primitivesJson from "../schema/genui.primitives.v1.json";
 import references from "../vectors/references.json";
 import valid from "../vectors/valid.json";
 
@@ -29,7 +31,7 @@ interface Step {
   schemaValid: boolean;
   expect: { tree?: unknown };
 }
-const FILES = { valid, invalid, references, open, limits } as unknown as Record<string, { cases: { name: string; steps: Step[] }[] }>;
+const FILES = { valid, invalid, references, portable, open, limits } as unknown as Record<string, { cases: { name: string; steps: Step[] }[] }>;
 
 describe("the schema and the TypeScript constants agree", () => {
   const defs = treeSchema.$defs;
@@ -57,6 +59,15 @@ describe("the schema and the TypeScript constants agree", () => {
     expect(isHandlerArguments([{ $event: { value: 1 } }])).toBe(false);
     expect(isHandlerArguments([{ $event: { nested: {} } }])).toBe(false);
     expect(isHandlerArguments([{ node: 1 }])).toBe(false);
+  });
+  it("the portable primitives: the JSON file is the TypeScript constant, and each one is a catalog entry", () => {
+    expect(primitivesJson.protocol).toBe(PROTOCOL);
+    expect(primitivesJson.version).toBe(PRIMITIVES_VERSION);
+    expect(primitivesJson.profiles).toEqual(PROFILES);
+    expect(primitivesJson.primitives).toEqual(PORTABLE_PRIMITIVES);
+    expect(primitivesJson.webOpenEvents).toEqual(WEB_OPEN_EVENTS);
+    expect(Object.keys(PORTABLE_PRIMITIVES)).toEqual(PRIMITIVE_TAGS);
+    expect(isCatalog({ components: PORTABLE_PRIMITIVES }), JSON.stringify(isCatalog.errors?.slice(0, 3))).toBe(true);
   });
   it("limits", () => {
     expect(limitsJson.protocol).toBe(PROTOCOL);

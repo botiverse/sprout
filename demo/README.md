@@ -60,7 +60,7 @@ streaming API. **No model API is called anywhere.**
 | `index-*.js` (the page: React, raft-ui, the seven packages, the fixtures) | 731,526 | 214,642 | always |
 | `index-*.css` (Tailwind + raft-ui's stylesheet) | 383,747 | 61,783 | always |
 | `emscripten-module-*.wasm` (QuickJS) | 503,134 | 232,241 | always |
-| `emscripten-module.browser-*.js`, `ffi-*.js` and three small chunks | 16,095 | 5,710 | always |
+| `emscripten-module.browser-*.js`, `ffi-*.js` and three small chunks | 15,995 | 5,710 | always |
 | `dist-*.js` + `index-*.mjs` (the asm.js build of QuickJS) | 979,166 + 1,104,470 | 326,742 + 337,800 | only when WebAssembly is refused |
 | four `.webp` images (raft-ui's stylesheet refers to them; the page does not use them) | 230,112 | - | when a rule that uses them matches (never here) |
 

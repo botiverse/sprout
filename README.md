@@ -11,14 +11,23 @@ a JSON tree; the host renders it. This repository is being extracted from a prot
 **Step 2:** the tree format as a versioned protocol (`@genui/protocol`,
 `genui.tree/1`), the validator (`@genui/validator`), and the guest runtime changed to
 emit that format, which is the first intentional behaviour change.
-**Step 3 (this state):** the session (`@genui/session`): synchronous source / event /
+**Step 3:** the session (`@genui/session`): synchronous source / event /
 state -> frame for one surface, without React; and the architect's 17 protocol decisions
 applied across protocol, validator, runtime and session (profiles, node ids, runtime
-epochs, atomic references, quotas). `packages/compiler/src` is still byte-identical to
-the prototype; everything else that changed is listed in NOTES.md.
+epochs, atomic references, quotas).
+**Step 4 (this state):** the web renderer (`@genui/renderer-react`), the raft-ui catalog
+(`@genui/catalog-raft-ui`) and a playable page (`demo/`); and three changes to existing
+packages: an import keeps its bindings (compiler, which is therefore no longer
+byte-identical to the prototype: `emit.ts`, `streamCompiler.ts` and one parser file
+changed), a `null` item is `INVALID_NODE` (validator), and `finishSource` is a
+transaction into a new guest instance (session). NOTES.md lists what changed and why.
 
-Architecture rule: core packages do not depend on React DOM, raft-ui, the Raft app,
-sockets or message ids.
+Architecture rule: core packages (compiler, protocol, validator, runtime, session) do
+not depend on React DOM, raft-ui, the Raft app, sockets or message ids. React is in
+`renderer-react` and `catalog-raft-ui` only; raft-ui in `catalog-raft-ui` only.
+
+**Nothing in this repository has been run in a browser.** The renderer and the catalog
+are tested in jsdom; the demo was built with `vite build` and never opened (`demo/README.md`).
 
 ## Packages
 
@@ -30,20 +39,33 @@ sockets or message ids.
 | `@genui/runtime` (`packages/runtime`) | The guest runtime (`SANDBOX_RUNTIME`, one ES2020 string evaluated in each QuickJS context: `h`, hooks, frame emit, handler table, timers, cells/references, shared state) and the web host on quickjs-emscripten (`initEngine`, `createBlock` -> `SandboxBlock`: load / loadParts / render / dispatch / tick / schedule / loadShared / sharedDefaults / memory, with the prototype's limits: 32 MB memory, 256 KB stack, 50 ms per call, 2000 ms for context start), plus `TickBudget`. render / dispatch / tick return `genui.tree/1` frames as JSON text. A block shares one QuickJS runtime (the prototype's behaviour, still the default of `createBlock`) or, with `isolated: true`, has a runtime of its own; the session always asks for its own. | `@genui/protocol` (types only), `quickjs-emscripten-core`, `@jitl/quickjs-wasmfile-release-sync`, `@jitl/quickjs-asmjs-mjs-release-sync`, all `0.32.0` (the prototype's versions) |
 | `@genui/session` (`packages/session`) | `prepare(options) -> Prepared` (the one async entry: instantiates the QuickJS WebAssembly module, or takes an injected guest factory) and `prepared.createSurface({ surfaceId, surfaceGeneration?, catalog, profile?, limits?, initialState?, host, scheduling?, compiler? }) -> Surface`. Every `Surface` method is synchronous and returns a `FrameResult { changed, frame, diagnostics, effects, status }`: `setSource` / `appendSource` / `finishSource`, `dispatch`, `tick`, `setVisibility`, `applyState` / `applyResult`, `dispose`. What the guest asks of the host (shared-state writes, `raft.reply`, `raft.openLink`) comes out as `effects` data and is never executed here. The host's clock and timers are injected; the default scheduling is immediate, `coalescePerFrame` (the prototype's `FrameGate`) is an explicit option. No React, no DOM types (it builds with `lib: ["ES2022"]`), no sockets, no message ids. See "Session" below and `packages/session/BENCH.md`. | `@genui/compiler`, `@genui/protocol`, `@genui/runtime`, `@genui/validator` |
 
-The names `@genui/*` are placeholders; all five packages are `private: true`.
+| `@genui/renderer-react` (`packages/renderer-react`) | `<SproutSurface>`: one session `Surface` per mounted component, drawn in the host's React tree inside `<SproutFrame>` (a host-drawn frame with a label slot; the content box is `contain: content; isolation: isolate; overflow: clip`). Source as `source` (whole) or `stream` (`createSourceStream()`: `appendSource` / `finishSource` / `reset`). Frames are committed in the call that made them. Elements are made only from the validated tree: catalog components through a supplied map, portable primitives and (profile `web-open/1`) HTML / SVG elements as DOM elements; no `dangerouslySetInnerHTML`. DOM events become bounded `$event` fields and go to `surface.dispatch`; links and form submits are stopped at the tree's root and handed to the host (`host.openLink`); text fields are under the input-method rule (`useTextInputGuard`); timers run through an injected environment (`createTickScheduler`), visibility through `IntersectionObserver` + `document.hidden`. A block that fails shows its own error state and never throws into the host. See "Renderer" below. | `@genui/protocol`, `@genui/validator`, `@genui/session`; peers `react`, `react-dom` ^19 |
+| `@genui/catalog-raft-ui` (`packages/catalog-raft-ui`) | The prototype's registry as a `Catalog` (id `raft-ui`, version `0.102.2+1`: 32 components and the 10 SVG elements that are not portable primitives), the React implementation of each for `renderer-react` (`RAFT_UI_RENDERERS`), and `agentGuide(catalog, options)`: the prototype's AGENT_GUIDE.md generated from the catalog. `@genui/catalog-raft-ui/catalog` is the data alone. The host loads raft-ui's CSS (`packages/catalog-raft-ui/README.md`). | `@botiverse/raft-ui` 0.102.2, `@genui/protocol`, `@genui/renderer-react`; peers `react`, `react-dom` ^19 |
+| `demo` (`demo/`, not a package anyone depends on) | A Vite + React page on the packages above: editor, replayed stream or whole source, three blocks between paragraphs, two panes on an in-memory shared state, toggles, hostile samples, per-call timings and diagnostics. No model API. `demo/README.md` says which acceptance scenarios it covers. | the packages above, `react`, `vite`, `tailwindcss` |
+
+The names `@genui/*` are placeholders; all packages are `private: true`.
 
 ## Dependency direction
 
 ```
 @genui/protocol   <--  @genui/validator  <--+
-@genui/protocol   <--  @genui/runtime    <--+--  @genui/session
-@genui/compiler   <-------------------------+
-@genui/protocol   <-------------------------+
+@genui/protocol   <--  @genui/runtime    <--+--  @genui/session  <--+
+@genui/compiler   <-------------------------+                      |
+@genui/protocol   <-------------------------+                      |
+                                                                   |
+@genui/protocol, @genui/validator  <-------------------------------+--  @genui/renderer-react  <--+
+                                                                        (react, react-dom)        |
+@genui/protocol, @botiverse/raft-ui  <-------------------------------------  @genui/catalog-raft-ui
+                                                                                                  ^
+                                                             demo  ---------------------------------+
+                                                             (also session, renderer-react, protocol)
 ```
 
-`A <-- B`: B imports A. No cycles; the session is the only package that sees the other
-four, and nothing depends on it yet (a renderer will: it draws `FrameResult.frame.tree`
-and sends events back through `Surface.dispatch`). Tests may reach further: the runtime's
+`A <-- B`: B imports A. No cycles. The session is the only package that sees compiler
+and runtime; the renderer sees the session, the validator (`isSafeUrl`, `VOID_ELEMENTS`)
+and the protocol, and never the compiler or QuickJS; the catalog sees the renderer (the
+`RendererMap` type and the input-method hook), the protocol and raft-ui, and never the
+session. Nothing in a core package imports React. Tests may reach further: the runtime's
 tests use the compiler and the validator (devDependencies). Data flows
 source -> compiler -> runtime (guest) -> validator -> session's `FrameResult` -> (renderer,
 a later step); the only way back is `dispatch`, checked against the committed frame.
@@ -63,11 +85,16 @@ surface.tick(); surface.setVisibility({ visible: false }); surface.dispose();
 
 - **Source.** A duplicate segment is a no-op; a gap is `SOURCE_GAP` and nothing is
   applied; text that differs from what was received is `SOURCE_CONFLICT` (an edit is a
-  new revision). `finishSource` compiles the complete source strictly: a compile error is
-  status `final-invalid` and the last valid tree stays. The loaded program is reused only
-  when it was loaded whole from the same bytes and its render is on screen; otherwise the
-  finished program is loaded once, into a new guest instance unless a person used the
-  preview (see NOTES.md for why).
+  new revision).
+- **Finish.** `finishSource` compiles the complete source strictly and runs it in a NEW
+  guest instance (a new `runtimeEpoch`, the confirmed shared state loaded) whenever the
+  surface's instance executed anything else (a prefix, statements one by one), also when
+  a person clicked in the preview. The instance is kept only if all it ever executed is
+  that same strict output loaded whole. The switch is a transaction: the new instance's
+  first frame is built and validated before the old instance goes. If the finish fails
+  (digest, compile, load, render, frame) the status is `final-invalid`, the old picture
+  stays and `FrameResult.inert` / `surface.inert()` is true: its events are
+  `STALE_EVENT`, its timers do not run, a receipt draws nothing, until a new revision.
 - **Events.** One function (`staleEventReason`, `src/eventValidity.ts`) decides whether an
   event may reach the guest: surface, runtime epoch, frame revision, node id, event name
   and handler id must all be the committed frame's. Anything else is `STALE_EVENT` and
@@ -86,11 +113,46 @@ surface.tick(); surface.setVisibility({ visible: false }); surface.dispose();
   its linear memory: this is not a separate wasm instance per surface (NOTES.md).
 - **Profiles.** `profile: "portable/1"` (default) or `"web-open/1"`, fixed at creation.
 
+## Renderer
+
+```tsx
+const prepared = await prepare({ engine: { wasmUrl } });          // once per page
+const stream = createSourceStream();                             // or pass source={wholeText}
+<SproutSurface
+  engine={prepared} surfaceId="todos" catalog={RAFT_UI_CATALOG} components={RAFT_UI_RENDERERS}
+  profile="portable/1" stream={stream} label="Generated by <agent>"
+  host={{ proposeState, subscribeState, emitAction, openLink }}
+  onDiagnostics={...} onTiming={...} />
+transport.onChunk = (text) => stream.appendSource(text);          // committed before this returns
+transport.onDone = () => stream.finishSource();
+```
+
+- **Synchronous commit, and where `flushSync` is.** The `source` prop (and what a stream
+  handle already holds at mount) is fed from a layout effect: React flushes a state
+  update made there before paint, and `flushSync` is not allowed inside a lifecycle. A
+  pushed chunk, `finishSource`, a DOM event's dispatch, a timer tick, a state receipt and
+  a coalesced frame arrive from outside React's render: `SproutSurface.tsx`, `apply()`,
+  commits their frame inside `flushSync`. That is the one place. A host pushes chunks
+  from a transport callback, a timer or an event handler, not from a render or an effect.
+- **Host adapters** (`host`): `proposeState(effect, reply)` / `subscribeState(surfaceId,
+  listener)` for shared state (default: an in-memory state of the mount, every proposal
+  accepted), `emitAction(effect, reply)` (default: answered "unhandled"),
+  `openLink(url, { surfaceId, from })` (default: nothing happens). `environment`: clock,
+  frames, timers, visibility (default: the browser's).
+- **Not live.** A stale event is dropped and reported through `onDiagnostics`. An inert
+  surface (a failed finish) has `data-sprout-inert` on its frame, the HTML `inert`
+  attribute on its tree, and sends nothing.
+- **Data attributes** on the frame: `data-sprout-surface`, `data-sprout-status`,
+  `data-sprout-profile`, `data-sprout-inert`, `data-sprout-paused`; inside:
+  `data-sprout-frame-label`, `data-sprout-content`, `data-sprout-tree`,
+  `data-sprout-streaming`, `data-sprout-notice` (+ `data-code`), `data-sprout-problems`.
+
 ## Build
 
 ```sh
 pnpm install
-pnpm -r run build        # or: cd packages/<name> && pnpm run build
+pnpm run build           # the packages; or: cd packages/<name> && pnpm run build
+pnpm --filter demo build # the demo page (vite), separately
 ```
 
 - `packages/compiler/dist/index.js` (ESM, one file) and `*.d.ts`.
@@ -100,23 +162,25 @@ pnpm -r run build        # or: cd packages/<name> && pnpm run build
   into QuickJS.
 - `packages/runtime/dist/index.js` (ESM, one file, the quickjs packages stay external) and `*.d.ts`.
 - `packages/protocol/dist/index.js`, `packages/validator/dist/index.js`, `packages/session/dist/index.js` (ESM, one file each, the other `@genui` packages external) and `*.d.ts`.
+- `packages/renderer-react/dist/index.js`, `packages/catalog-raft-ui/dist/{index,catalog}.js` (ESM; react, raft-ui and the `@genui` packages external) and `*.d.ts`.
 - After a change to `packages/protocol/src/primitives.ts`: build, then `cd packages/protocol && node scripts/write-primitives.mjs`.
 - `packages/protocol/vectors/semantic.json` is written by hand and no script touches it.
   The schemas and vectors are used as they are (`@genui/protocol/schema/*`, `@genui/protocol/vectors/*`).
-- After a change to the validator or to the vector inputs: `pnpm -r run build`, then
+- After a change to the validator or to the vector inputs: `pnpm run build`, then
   `cd packages/validator && node scripts/write-vectors.mjs`, and read the diff of `packages/protocol/vectors`.
 
 Typecheck (sources and tests): `cd packages/<name> && pnpm exec tsrs --noEmit -p tsconfig.json` (`tsrs` is the product repository's checker, a devDependency of the workspace root; `pnpm run typecheck:tsc` runs `tsc` instead). Steps 1 and 2 were checked with `tsc`; their recorded results are not relabelled.
 
 ## Test
 
-Vitest, node environment. **Single-worker rule: run one or a few files at a time, with one
+Vitest; node environment, except `renderer-react` and `catalog-raft-ui` (jsdom, a devDependency of those two only). **Single-worker rule: run one or a few files at a time, with one
 worker. Never a bare full run with the default workers, never watch mode.**
 
 ```sh
 cd packages/compiler
 pnpm exec vitest run tests/genuiStreamCompiler.test.ts --maxWorkers=1
 pnpm exec vitest run tests/genuiCells.test.ts tests/genuiStreamText.test.ts --maxWorkers=1
+pnpm exec vitest run tests/genuiImports.test.ts --maxWorkers=1
 
 cd packages/protocol
 pnpm exec vitest run tests/protocol.test.ts --maxWorkers=1
@@ -138,6 +202,15 @@ pnpm exec vitest run tests/sessionTimers.test.ts --maxWorkers=1
 pnpm exec vitest run tests/frameGate.test.ts --maxWorkers=1
 pnpm exec vitest run tests/semantic.test.ts --maxWorkers=1
 pnpm exec vitest run tests/contract.test.ts --maxWorkers=1
+
+cd packages/renderer-react   # jsdom
+pnpm exec vitest run tests/surface.test.tsx --maxWorkers=1
+pnpm exec vitest run tests/input.test.tsx --maxWorkers=1
+pnpm exec vitest run tests/host.test.tsx --maxWorkers=1
+
+cd packages/catalog-raft-ui  # jsdom
+pnpm exec vitest run tests/catalog.test.ts --maxWorkers=1
+pnpm exec vitest run tests/render.test.tsx --maxWorkers=1
 ```
 
 Measurements (not a test): `cd packages/session && pnpm run bench` writes
@@ -152,9 +225,10 @@ aliases, so no build is needed first. Fixtures shared by both packages are in `t
 Not in this repository yet (see NOTES.md for the files and the tests that wait for them):
 
 - Fence detection helpers (`genuiSource.ts`: which part of a message is a block, is it closed).
-- **Renderers**: the web renderer (React DOM) and the Kotlin one; open mode, CSS scoping, motion.
-- **Catalog**: the component registry (raft-ui wrappers, SVG set) and the agent guide generated from it.
-  (`test-fixtures/prototypeCatalog.ts` holds the prototype registry's names and schemas as data, for tests.)
+- **The Kotlin renderer** (and any run of anything on Kotlin / Android).
+- The block frame's host controls (view source, replay: `GenUIBlock.tsx`) and the lab page's
+  measurement harness (`labRun.ts`): the demo has its own, smaller ones.
+- A real model streaming API (the demo replays a text: `demo/src/modelStream.ts`).
 - **State / actions**: the server-facing side (compare-and-set, the outbox, receipts) is another package
   (`packages/state-action`, not in this checkout). The session only emits `effects` and takes receipts.
 - **ESM loading** (`packages/esm-loader`, not in this checkout): the session has no module table yet.
@@ -191,7 +265,13 @@ Prototype paths are relative to `packages/web/` at `64956a559d`.
 | `src/features/genui/scopeCss.ts`, `motion.ts` | `packages/validator/src/scopeCss.ts`, `motion.ts` (byte-identical) |
 | `src/features/genui/shareTree.ts` | `packages/validator/src/shareTree.ts` |
 | `src/features/genui/GenUI.tsx` (`plainArgument`, `EVENT_FIELDS` only) | `packages/validator/src/eventArgs.ts`, `packages/protocol/src/events.ts` |
-| `src/features/genui/registry.tsx` + `svgRegistry.tsx` (names and schemas only) | `test-fixtures/prototypeCatalog.ts` |
+| `src/features/genui/registry.tsx` + `svgRegistry.tsx` (names and schemas only) | `test-fixtures/prototypeCatalog.ts` (step 2, still what the core packages' tests use); the real catalog: `packages/catalog-raft-ui/src/catalog.ts` |
+| `src/features/genui/registry.tsx` (the 32 React wrappers), `svgRegistry.tsx` (`element`) | `packages/catalog-raft-ui/src/components.tsx` (inline styles instead of Tailwind classes; the SVG root and the primitive tags are drawn by the renderer) |
+| `src/features/genui/AGENT_GUIDE.md`, `agentGuideReference.ts`, `tests/genuiAgentGuide.test.ts` | `packages/catalog-raft-ui/src/agentGuide.ts` (a function of a catalog and a profile), `tests/catalog.test.ts` |
+| `src/features/genui/GenUI.tsx` (the React half: `renderNode`, `renderOpenElement`, `eventArgument`, `Notice`, `TreeBoundary`, flushSync on dispatch, the visibility effect, `arm` / `runTick`) | `packages/renderer-react/src/{renderTree.tsx,events.ts,SproutSurface.tsx,scheduler.ts,environment.ts}` |
+| `src/features/genui/GenUIBlock.tsx`, `GenUIMarkdownBlock.tsx`, `genui.css` (the frame and the wall; not the app's buttons, replay or Markdown glue) | `packages/renderer-react/src/SproutFrame.tsx` (inline styles) |
+| `src/features/genui/lab/GenUILab.tsx`, `labRun.ts` (the idea of a lab page) | `demo/` (written new on the packages) |
+| (new) | `packages/renderer-react/src/{sourceStream.ts,textInput.tsx,context.ts}`, `packages/compiler/README.md`, `packages/compiler/tests/genuiImports.test.ts` |
 | `src/features/genui/lab/cellSources.ts`, `lab/labSources.ts` | `test-fixtures/cellSources.ts`, `test-fixtures/labSources.ts` |
 | (new) | `packages/protocol/**`, `packages/validator/src/index.ts`, `packages/validator/tests/vectors.test.ts`, `packages/runtime/tests/genuiFrame.test.ts` |
 | `tests/genuiStreamText.test.ts` | `packages/compiler/tests/genuiStreamText.test.ts` (the `streamDisplayText` part) |

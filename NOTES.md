@@ -1,3 +1,252 @@
+# Notes for step 4 (web renderer, raft-ui catalog, demo; three changes to existing packages)
+
+Design source: SPEC-latest (v0.5) sections 2, 3, 7, 8, 9, 12, 14, and the architect's ruling
+on finishSource that arrived during this step. Prototype source: slock `64956a559d`,
+`packages/web/src/features/genui` (`GenUI.tsx`, `registry.tsx`, `svgRegistry.tsx`,
+`GenUIBlock.tsx`, `genui.css`, `AGENT_GUIDE.md`, `agentGuideReference.ts`, the lab page).
+**Where the step 3 notes below say something else about finishSource, the status
+"error", or the compiler being byte-identical, this section holds.**
+
+**Not run in a browser.** Renderer and catalog: jsdom tests through the real session,
+validator and QuickJS. Demo: `vite build` once, never opened. No Kotlin. No real model API.
+
+## What exists
+
+| Where | What |
+|---|---|
+| `packages/renderer-react` | `SproutSurface`, `SproutFrame`, `createSourceStream`, `createTickScheduler`, `browserEnvironment`, `useTextInputGuard` / `GuardedTextInput`, `eventFields` / `toHandlerArgs`, `useSproutSurface`, `renderTree`. README.md, section "Renderer". |
+| `packages/catalog-raft-ui` | `RAFT_UI_CATALOG` (data), `RAFT_UI_RENDERERS` / `createRaftUiComponents`, `agentGuide` / `componentReference` / `elementReference`. Its README has the CSS a host loads. |
+| `demo/` | The page; `demo/README.md` has the build sizes and the section 12 table. |
+| `packages/compiler/README.md` | New: what is rewritten, the import forms, `hoist`. |
+
+## Changes in existing packages, and why
+
+1. **Validator: an explicit `null` item is `INVALID_NODE`** (`validate.ts`, `walk`). It
+   was skipped silently; decision 15 says null is never a way to leave something out.
+   `undefined` (not JSON; only a host-built array can hold it) is still skipped. Vector
+   "items that are not nodes" (`invalid.json`) now expects three `INVALID_NODE` for
+   `root: [7, {no type}, "text", null]`; no other vector had a null item (the three
+   other `null`s in the vectors are `p` / `e` / `c: null`, already invalid). The guest
+   never sends one (`sandboxRuntime.ts` leaves null children out before it serializes).
+2. **Compiler: an import keeps its bindings** (`emit.ts` `importStatement`,
+   `completeModule`; `streamCompiler.ts` passes `realLength`). Table in
+   `packages/compiler/README.md`. The statement's `names` are its local bindings, so the
+   guest's statement loader carries them to later statements. An import emits nothing
+   until its module string is closed in the real text. `export ... from` still emits only
+   `require("m");`, now under the same completeness rule. Sources without an import
+   compile to the same bytes as before: checked once by hand against the previous build
+   (every third prefix of the 25 corpus / adversarial / cell fixtures, with no cells, with
+   hoisted cells and with `hoist: false`: `JSON.stringify` of every result equal, and
+   `compileStrict` equal); that comparison is not a kept test. Kept: the existing 57 + 18
+   tests, which pin outputs.
+   **The fork of the parser changed** (`sucrase/parser/plugins/typescript.ts`,
+   `tsParseImportSpecifier` / `tsParseExportSpecifier`, recorded in `VENDORED.txt`): in
+   tolerant mode `import {` at the end of the input threw a TypeError (the function marked
+   tokens by counting back from the end of the list after names that had not arrived). It
+   returns when a name is missing. This was a bug before this step: any stream that
+   contained a named import hit it at that prefix.
+   `dist/compiler.iife.js` 274,487 bytes (was 271,564), 40,419 gzip;
+   `compiler.iife.min.js` 95,141 (was 93,846), 23,867 gzip. Not loaded into QuickJS again
+   after the change.
+   The guest's `require` is still the stub that rejects every name: a program with an
+   import fails at load with the same message as before. Nothing else was done for ESM.
+3. **Session: finishSource is a transaction into a new guest instance** (`surface.ts`
+   `finish`; the ruling). See "Decided" below.
+4. Root `package.json`: `build` runs the packages only (`--filter "./packages/*"`), so
+   that it does not start the demo's `vite build`. `pnpm-workspace.yaml`: `demo` is a
+   workspace project; pnpm itself added `@botiverse/raft-ui@0.102.2` to
+   `minimumReleaseAgeExclude` at install (the release is newer than the default minimum
+   age). pnpm also reports "Agent skills awaiting approval: @botiverse/raft-ui"; they
+   were not approved and are not used.
+
+## Decided in this step (architect's ruling on finishSource)
+
+This replaces step 3's change 1 and its DECISION NEEDED items 1 and 2.
+
+| Ruling | Implemented | Remains |
+|---|---|---|
+| The strict program runs in a new instance whenever the surface's guest executed an incomplete prefix or was loaded statement by statement, also after a click in the preview | `executed`: null / `{ code }` / "mixed", per instance, set before every load (also one that fails). `finish` makes a new instance unless the reuse rule holds. The `interacted` exception is gone | - |
+| Reuse only if the instance executed nothing but that same strict output, and versions / initial state baseline match | Reuse needs: `executed.code === strict code`, loaded whole, its render is the frame on screen, the handler table is current, no reference table, and the shared state the guest holds equals the session's view (JSON) | A person's events on a preview that was loaded whole from exactly the final bytes do not prevent reuse (the handlers that ran are the strict program's). Compiler / runtime / catalog versions cannot differ within a surface, so nothing compares them |
+| Transactional: first frame of the new instance built and validated first, then the old one replaced | The old instance's fields are put aside, the candidate is created (next epoch, shared view loaded), loaded, rendered, validated (`show`); on success the old block is disposed; on failure the candidate is disposed and every field restored, epoch included | Two instances are alive during the switch (about one `createSurface`, 2 ms in BENCH.md, not measured again) |
+| On failure: keep the old picture, `final-invalid` with diagnostics, DISABLE the old tree's interactions, a flag for the renderer | `FrameResult.inert`, `Surface.inert()`; `staleEventReason` refuses every event of an inert surface; `tick` does not reach the guest; `applyState` / `applyResult` update the session's state and draw nothing; nothing is armed. A new source revision ends it | See DECISION NEEDED 3: what "failure" includes, and what the old instance is for |
+| Preview-local state may reset; confirmed shared state re-injected; no heap migration | The new instance starts with `shared.view()` (confirmed state plus pending operations) | - |
+| A new runtimeEpoch on the switch | `createGuest` assigns it; a failed candidate's number is given back (the next instance gets it; no frame of the candidate was ever committed) | - |
+
+`SurfaceStatus` lost `"error"`: a finished program that cannot load or render is
+`final-invalid` (the ruling's wording). Tests changed: `sessionSource` "the finished
+program starts from a new guest, unless a person used the preview" was rewritten to the
+rule; "a finished program that cannot render is status error" became the transaction
+test; three tests added. BENCH.md was not regenerated.
+
+## Renderer: behaviour, and where it differs from the prototype
+
+- One `Surface` per mounted `SproutSurface`, made in a layout effect and disposed in its
+  cleanup (StrictMode: made, disposed, made again). A change of engine, surface id,
+  generation, catalog object, profile, limits (by JSON), compiler options, scheduling or
+  environment makes a new surface.
+- Commit: see README "Renderer". The prototype also used `flushSync` for the source when
+  it came from a frame callback; here that is the `coalescePerFrame` path (`host.onFrame`).
+- Event handlers do not close over a frame: at event time the renderer sends the node's
+  own binding (`h`, `e`) and the revision of the frame it committed last. That is what
+  lets a kept node's React element be reused across frames (an element cache by node
+  object, as in the prototype) without sending an old `frameRevision`.
+- The tick scheduler is the renderer's (`scheduler.ts`), reading `surface.schedule()`
+  after every call; the session is given no `host.scheduler` (it would arm itself too).
+  `host.onFrame` is used only for a coalesced source update.
+- Link interception is at the tree's root in the capture phase (`click`, `auxclick`), for
+  every `<a>` whatever drew it, and `submit` likewise. The prototype handled only
+  open-mode `<a>` / `<form>` and let a catalog `Link` open a new tab itself.
+- The frame's styles are inline (`SproutFrame.tsx`), so the wall does not depend on a
+  stylesheet. `overflow: clip` (as asked) instead of the prototype's `overflow: auto;
+  max-height: 80vh`: content taller than `maxHeight` is cut, not scrolled.
+- Notices and the error state are English text with `renderNotice` / `renderProblems`
+  for a host's own (the prototype used the app's translations).
+- A catalog component with no implementation in the map is a notice
+  (`UNSUPPORTED_CAPABILITY`, reported with kind "renderer"), not a crash.
+- Inert: `data-sprout-inert` on the frame, the HTML `inert` attribute and
+  `aria-disabled` on the tree, reduced opacity; `dispatch` refuses and reports
+  `STALE_EVENT` (kind "renderer") without calling the session.
+
+## Spec points NOT implemented (renderer, catalog, demo)
+
+- **Section 7, resources.** Under `web-open/1` an `<img src="https://...">` (and `srcSet`,
+  `poster`, a CSS `url()` in a `<style>` that the scoper lets through as an image) is
+  loaded by the browser directly: a network request the host does not see, i.e. a way to
+  signal out. There is no resource policy, proxy or allow-list. Fonts and `@import` are
+  refused by the validator; images are not. `portable/1` has no `img`.
+- **Section 7, real gestures.** The renderer does not check `event.isTrusted`: whatever
+  reaches a React handler is dispatched. The guest cannot synthesize a DOM event; other
+  script in the host page can.
+- **Section 7, input methods.** Implemented for `<input>` text types and `<textarea>` under
+  `web-open/1` and for a catalog field that uses `useTextInputGuard` (raft-ui `Input`
+  does). The renderer cannot impose it on a catalog component that does not. Selection
+  is left to the browser (nothing writes the value during a composition); it is not
+  restored after a remote update outside a composition. `contenteditable` is not handled.
+- **Section 7, focus / accessibility.** Keys keep the DOM node (so focus and caret stay);
+  nothing else: no focus restoration when a focused node disappears, no announcement of
+  updates, no check with assistive technology.
+- **Section 3 / 10.** `reducedMotion` is not read from the page and not passed. No work
+  cap across the blocks of a page. "Input to visible" is not measured: `onTiming` gives
+  the session call and the React commit, not the paint.
+- **Section 9.** Only the frame and "a block fails alone". No Markdown / fence glue
+  (`genuiSource.ts` is still not taken), no cards, no Artifact.
+- **Section 8.** No module table, no esm.sh, nothing beyond the compiler's bindings.
+- **Section 12.** `demo/README.md` grades every row; none is fully covered.
+- The prototype's block chrome (view source, replay, replay speed) and its lab harness
+  (`labRun.ts`: side-by-side compiler modes, the stress run) are not ported.
+- No test removes a defence and shows the corresponding case failing.
+
+## DECISION NEEDED (new in step 4)
+
+1. **Default import = `require("m").default`.** A module table must give every module a
+   `default` for `import X from`; `require` is called once per clause (`import X, { a }`
+   calls it twice) and must be idempotent. Alternative: an interop helper in the guest.
+   This is the ESM loader's contract to confirm.
+2. **The stream handle and `finishSource` semantics are provisional.** `reset()` is a new
+   source revision; a stream that simply stops stays "preview" for ever (no timeout, no
+   "abandoned" state); the handle keeps the whole text so late mounts can start. All of
+   it waits for the transport contract (stream ids, reconnect, digest).
+3. **What makes a surface inert, and what the old instance is for.** The ruling lists
+   strict compile error, runtime error and invalid frame; I also made a digest / length
+   mismatch inert (same status). While inert the old instance is kept alive and never
+   called (no tick, no state render): it could be disposed at once instead. Its timers
+   and animations stop where they were.
+4. **Reuse after interaction** (see the table): allowed when the instance only ever ran
+   the final bytes. Confirm, or forbid reuse after any event.
+5. **The portable primitive schema's content is still my proposal** (step 3, item 9), and
+   the web renderer now gives it a meaning that is the browser's: a number in a `length`
+   style property is px, but `lineHeight` as a number is a multiplier in CSS (React does
+   not add px); `alignItems: "start"` is CSS `start`. Nothing says what Kotlin does with
+   the same values. Also: `<title>` is not a primitive and `svg` has no `ariaLabel` in
+   its schema, so under `portable/1` a drawing gets its accessible name only when a
+   catalog registers `title` (catalog-raft-ui does).
+6. **`@genui/catalog-raft-ui` depends on `@genui/renderer-react`** (the `RendererMap`
+   type and `useTextInputGuard`), not only on raft-ui and the protocol as asked.
+   Alternative: move the hook and the type to a small package both use.
+7. **Composition: the guest hears nothing until compositionend** (one change with the
+   final value). Alternative: send intermediate values and only refuse to write the field.
+8. **Defaults when the host gives no adapter:** shared state is accepted into a state of
+   the mount (so a block works alone); an action is answered "unhandled"; a link does
+   nothing. Alternative for state: deny.
+9. **Which diagnostics a person sees.** The frame's status line shows a fixed list of
+   codes (`PROBLEM_CODES` in `SproutSurface.tsx`); the rest only reach `onDiagnostics`.
+   A streaming block hides compile errors of its prefix.
+10. **`web-open/1` and remote images** (above): allow, proxy, or refuse.
+11. **`className` under `web-open/1`** passes (the prototype's rule): generated content
+    can use any class the host page ships, inside the wall.
+12. **`overflow: clip` vs a scrolling block** for content taller than the frame allows.
+13. **Catalog version string** `0.102.2+1` (raft-ui's version `+` the catalog's revision),
+    and that the catalog carries no open policy of its own.
+
+## Depends on a decision that is still open
+
+- `finishSource` on the handle, `reset`, digest: item 2 above and the transport contract.
+- The portable primitives' props and what they mean on each platform: item 5 and step 3's
+  item 9. The renderer's `renderPrimitive` and the guide's "Elements" list follow
+  `PORTABLE_PRIMITIVES` and change with it; the vectors are not frozen.
+- Effect origins (step 3, item 4) decide what the demo's "a timer may not open a link" shows.
+- `dispatch` input and `FrameResult` shapes (step 3, item 10): the renderer is written
+  against them; `inert` was added to `FrameResult` in this step.
+- The isolation level (step 3, item 8): the demo's "memory bomb" claim holds for a
+  runtime per surface in one WebAssembly instance, which is what exists.
+
+## Tests
+
+Each run as `pnpm exec vitest run <file> --maxWorkers=1` in the package directory (node
+v24.22.2, vitest 5.1.0, jsdom 27.4.0, react 19.3.1), after the last source change of
+this step. 541 tests in 28 files, all passing.
+
+| File | Tests passed |
+|---|---|
+| `packages/compiler/tests/genuiCells.test.ts` | 18 / 18 |
+| `packages/compiler/tests/genuiImports.test.ts` | 36 / 36 (new: every import form one-shot, strict and tolerant; at every prefix with no cells, hoisted cells and `hoist: false`; the bindings' values; names; a half-written module is never asked for) |
+| `packages/compiler/tests/genuiStreamCompiler.test.ts` | 57 / 57 (26 s; one expected output changed: the import case) |
+| `packages/compiler/tests/genuiStreamText.test.ts` | 3 / 3 |
+| `packages/protocol/tests/protocol.test.ts` | 15 / 15 |
+| `packages/validator/tests/genuiOpenMode.test.ts` | 20 / 20 |
+| `packages/validator/tests/semantic.test.ts` | 7 / 7 (2 new: null in root, null in `c`) |
+| `packages/validator/tests/shareTree.test.ts` | 3 / 3 |
+| `packages/validator/tests/vectors.test.ts` | 55 / 55 |
+| `packages/runtime/tests/genuiCells.test.ts` | 29 / 29 (34 s) |
+| `packages/runtime/tests/genuiFrame.test.ts` | 9 / 9 |
+| `packages/runtime/tests/genuiRuntime.test.ts` | 12 / 12 |
+| `packages/runtime/tests/genuiSharedState.test.ts` | 3 / 3 |
+| `packages/runtime/tests/genuiStreamCompiler.test.ts` | 13 / 13 (17 s) |
+| `packages/runtime/tests/genuiTimers.test.ts` | 9 / 9 |
+| `packages/session/tests/contract.test.ts` | 60 / 60 |
+| `packages/session/tests/frameGate.test.ts` | 6 / 6 |
+| `packages/session/tests/semantic.test.ts` | 12 / 12 |
+| `packages/session/tests/sessionEffects.test.ts` | 13 / 13 |
+| `packages/session/tests/sessionEvents.test.ts` | 15 / 15 |
+| `packages/session/tests/sessionSource.test.ts` | 17 / 17 (was 14: the finish rule, the transaction, shared state in the new instance, a one-shot failure) |
+| `packages/session/tests/sessionStreaming.test.ts` | 64 / 64 (7 s) |
+| `packages/session/tests/sessionTimers.test.ts` | 7 / 7 |
+| `packages/renderer-react/tests/surface.test.tsx` | 20 / 20: mount and frame, synchronous click, a corpus fixture, new source, StrictMode, the stream handle (every chunk committed in the push, late mount, duplicate / gap, coalescePerFrame), stale event, inert after a failed finish, notices, dropped props, error containment (compile error, a component that throws, a handler that throws, an engine that fails), unmount |
+| `packages/renderer-react/tests/input.test.tsx` | 7 / 7: typing, the input-method rule with compositionstart / compositionend and a remote update in between, unmount mid-composition, web-open fields, the `$event` payload |
+| `packages/renderer-react/tests/host.test.tsx` | 10 / 10: link interception (tree anchor, catalog anchor, auxclick, raft.openLink, blocked URL, form), web-open inside the frame (scoped CSS, refused tags, dropped attributes), portable primitives, shared state (default, two surfaces on one store, a conflict), actions, timers, frames, visibility |
+| `packages/catalog-raft-ui/tests/catalog.test.ts` | 14 / 14: identity, equality with the prototype's registry data, the SVG split, merge and manifest, catalog <-> renderer map, the guide lists exactly the catalog (both profiles, and after a change to the catalog), the guide's example renders and animates, the corpus against the catalog |
+| `packages/catalog-raft-ui/tests/render.test.tsx` | 7 / 7: Button, Input (with the input-method rule), Checkbox / Switch / Tabs, Link, Progress / Table / Badge / Avatar / Card / Separator / Grid / Box / Heading, SVG, the form and dashboard fixtures under both profiles |
+
+What these tests are not: jsdom has no layout, no paint, no `inert`, no real input
+method and no real `IntersectionObserver` (the tests inject visibility). The wall's
+styles are asserted as style values, not as an effect on pixels.
+
+Typecheck: `tsrs --noEmit -p tsconfig.json` passes in the seven packages and in `demo`.
+`pnpm run build` builds the seven packages. Demo: `timeout 600 pnpm exec vite build` with
+`NODE_OPTIONS=--max-old-space-size=2048`, run once, built in 1.1 s, no errors.
+
+## Not done in this step
+
+- Everything under "Spec points NOT implemented".
+- Kotlin, `packages/state-action`, `packages/esm-loader` (a teammate's), server
+  persistence, a real model API: out of scope, not touched.
+- The demo was not opened; no number in its timing readout has been seen by anyone.
+- `packages/session/BENCH.md` is from step 3 (before the finish transaction).
+- `compiler.iife.js` was not loaded into QuickJS after the import change.
+- The protocol's catalog JSON Schema was not run against `RAFT_UI_CATALOG`.
+
+---
+
 # Notes for step 3 (session; the 17 protocol decisions)
 
 Design source: SPEC-latest (v0.4) sections 2, 3, 4, 6, 10 for the session; the architect's
@@ -185,11 +434,11 @@ open-mode attribute and style value length checks (UTF-16 units, which is strict
 
 ## DECISION NEEDED (new)
 
-1. **Finish = a new guest instance** (change 1): correct final product, at about 2 ms and
+1. *(Ruled in step 4, see the top of this file.)* **Finish = a new guest instance** (change 1): correct final product, at about 2 ms and
    a restart of untouched local state. The spec's rule (reuse on identical bytes) is
    implemented only for programs loaded whole. Alternative: reuse statement-loaded programs
    too and accept that a prefix can corrupt state.
-2. **A person's interaction in the preview keeps the instance** across finish (their
+2. *(Ruled in step 4: the exception was removed.)* **A person's interaction in the preview keeps the instance** across finish (their
    state survives, the product may then differ from one-shot). Alternative: always reset.
 3. **A suppressed preview write is taken back at once** (the click visibly does nothing)
    rather than shown locally until finish.

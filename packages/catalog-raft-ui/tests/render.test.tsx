@@ -1,0 +1,230 @@
+import { beforeAll, describe, expect, it } from "vitest";
+import type { ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import type { Diagnostic } from "@genui/protocol";
+import { prepare } from "@genui/session";
+import type { Prepared } from "@genui/session";
+import { SproutSurface } from "@genui/renderer-react";
+import { DASHBOARD_SOURCE, FORM_SOURCE } from "../../../test-fixtures/genuiExamples";
+import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "../src/index";
+
+let prepared: Prepared;
+beforeAll(async () => {
+  prepared = await prepare();
+});
+
+function mount(ui: ReactNode) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  flushSync(() => root.render(ui));
+  return {
+    container,
+    unmount() {
+      flushSync(() => root.unmount());
+      container.remove();
+    },
+  };
+}
+function surface(source: string, more: { profile?: "portable/1" | "web-open/1"; onOpenLink?: (url: string) => void } = {}) {
+  const diagnostics: Diagnostic[] = [];
+  const m = mount(
+    <SproutSurface
+      engine={prepared}
+      surfaceId="s"
+      catalog={RAFT_UI_CATALOG}
+      components={RAFT_UI_RENDERERS}
+      profile={more.profile}
+      source={source}
+      host={{ openLink: (url) => more.onOpenLink?.(url) }}
+      onDiagnostics={(list) => void diagnostics.push(...list)}
+    />,
+  );
+  const tree = m.container.querySelector<HTMLElement>("[data-sprout-tree]")!;
+  return { ...m, tree, diagnostics, status: () => m.container.querySelector("[data-sprout-frame]")!.getAttribute("data-sprout-status") };
+}
+const typeInto = (field: HTMLInputElement, value: string) => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+describe("raft-ui components through the renderer", () => {
+  it("Button: valid props reach raft-ui, invalid ones are dropped, a click is dispatched synchronously", () => {
+    const s = surface(`export default function A() {
+  const [n, setN] = useState(0);
+  return <Stack gap="sm"><Button variant="primary" size="lg" className="evil" style={{ position: "fixed" }} bogus="x" onClick={() => setN(n + 1)}>n {n}</Button><Button variant="nope" disabled>off</Button></Stack>;
+}
+`);
+    expect(s.status()).toBe("ready");
+    const [first, second] = [...s.tree.querySelectorAll("button")];
+    expect(first!.textContent).toBe("n 0");
+    expect(first!.className).not.toContain("evil");
+    expect(first!.style.position).toBe("");
+    expect(first!.hasAttribute("bogus")).toBe(false);
+    expect(second!.disabled).toBe(true);
+    // variant="nope" is not in the enum: dropped, the default variant is drawn.
+    expect(s.diagnostics.filter((d) => d.code === "PROP_DROPPED").map((d) => /prop "(\w+)"/.exec(d.message)![1]).sort()).toEqual(["bogus", "className", "style", "variant"]);
+    first!.click();
+    expect(first!.textContent).toBe("n 1");
+    // The layout primitive is a flex column with the gap of the fixed map, by inline style.
+    const stack = s.tree.firstElementChild as HTMLElement;
+    expect(stack.style.display).toBe("flex");
+    expect(stack.style.flexDirection).toBe("column");
+    expect(stack.style.gap).toBe("8px");
+    s.unmount();
+  });
+
+  it("Input: labelled, controlled by the guest, and under the input-method rule", () => {
+    const s = surface(`export default function A() {
+  const [v, setV] = useState("");
+  return <Stack><Input label="Name" placeholder="you" value={v} onChange={(e) => setV(e.target.value.slice(0, 5))} /><Text>[{v}]</Text></Stack>;
+}
+`);
+    const field = s.tree.querySelector("input")!;
+    const label = s.tree.querySelector("label")!;
+    expect(label.textContent).toBe("Name");
+    expect(label.getAttribute("for")).toBe(field.id);
+    expect(field.placeholder).toBe("you");
+    typeInto(field, "abcdefgh");
+    // The guest cut it to five characters: the field shows the guest's value.
+    expect(field.value).toBe("abcde");
+    expect(s.tree.querySelector("span")!.textContent).toBe("[abcde]");
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    typeInto(field, "abにほ");
+    expect(field.value).toBe("abにほ");
+    expect(s.tree.querySelector("span")!.textContent).toBe("[abcde]");
+    typeInto(field, "ab日本");
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "日本" }));
+    expect(s.tree.querySelector("span")!.textContent).toBe("[ab日本]");
+    expect(field.value).toBe("ab日本");
+    s.unmount();
+  });
+
+  it("Checkbox, Switch and Tabs: their change events carry plain values", () => {
+    const s = surface(`export default function A() {
+  const [done, setDone] = useState(false);
+  const [on, setOn] = useState(false);
+  const [tab, setTab] = useState("a");
+  return (
+    <Stack>
+      <Checkbox label="done" checked={done} onCheckedChange={(c) => setDone(c)} />
+      <Switch label="on" checked={on} onCheckedChange={(c) => setOn(c)} />
+      <Tabs value={tab} onValueChange={(v) => setTab(v)}>
+        <TabsList><TabsTab value="a">A</TabsTab><TabsTab value="b">B</TabsTab></TabsList>
+        <TabsPanel value="a">panel a</TabsPanel>
+        <TabsPanel value="b">panel b</TabsPanel>
+      </Tabs>
+      <Text>{String(done)} {String(on)} {tab}</Text>
+    </Stack>
+  );
+}
+`);
+    expect(s.status()).toBe("ready");
+    const state = () => [...s.tree.querySelectorAll("span")].at(-1)!.textContent;
+    expect(state()).toBe("false false a");
+    s.tree.querySelector<HTMLElement>("[role=checkbox]")!.click();
+    expect(state()).toBe("true false a");
+    s.tree.querySelector<HTMLElement>("[role=switch]")!.click();
+    expect(state()).toBe("true true a");
+    expect(s.tree.querySelectorAll("[role=tab]")).toHaveLength(2);
+    expect(s.tree.textContent).toContain("panel a");
+    s.unmount();
+  });
+
+  it("Link: the URL goes to the host, a URL that is not http(s) never becomes an href", () => {
+    const opened: string[] = [];
+    const s = surface(`export default function A() { return <Stack><Link href="https://example.com/docs">docs</Link><Link href="javascript:alert(1)">bad</Link></Stack>; }`, { onOpenLink: (url) => void opened.push(url) });
+    const [docs] = [...s.tree.querySelectorAll("a")];
+    expect(docs!.getAttribute("href")).toBe("https://example.com/docs");
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    docs!.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(opened).toEqual(["https://example.com/docs"]);
+    expect(s.tree.innerHTML).not.toContain("javascript:");
+    expect(s.diagnostics.map((d) => d.code)).toContain("PROP_DROPPED");
+    s.unmount();
+  });
+
+  it("Progress, Table, Badge, Avatar, Card, Separator render; a child given to a component without children is ignored", () => {
+    const s = surface(`export default function A() {
+  return (
+    <Card>
+      <CardHeader><CardTitle>Title</CardTitle><CardDescription>desc</CardDescription></CardHeader>
+      <CardContent>
+        <Progress value={150} max={100} label="Load" showValue />
+        <Progress value={3} max={10} />
+        <Table><TableHeader><TableRow><TableHead align="right">h</TableHead></TableRow></TableHeader><TableBody><TableRow><TableCell>c</TableCell></TableRow></TableBody></Table>
+        <Row><Badge variant="success">ok</Badge><Avatar name="Ada Lovelace" /><Separator orientation="vertical">ignored</Separator></Row>
+        <Grid columns={3}><Box clip width={99999} opacity={2}>b</Box><Heading level={9}>h</Heading></Grid>
+      </CardContent>
+      <CardFooter><Divider /></CardFooter>
+    </Card>
+  );
+}
+`);
+    expect(s.status()).toBe("ready");
+    const bars = [...s.tree.querySelectorAll<HTMLElement>("[role=progressbar]")];
+    expect(bars).toHaveLength(2);
+    expect(bars[0]!.getAttribute("aria-valuenow")).toBe("100");
+    expect(bars[1]!.getAttribute("aria-label")).toBe("Progress");
+    expect(s.tree.querySelector("table")!.textContent).toBe("hc");
+    expect(s.tree.textContent).toContain("AL");
+    expect(s.tree.textContent).not.toContain("ignored");
+    // Numbers are clamped to the schema's range before they reach the component.
+    const box = [...s.tree.querySelectorAll<HTMLElement>("div")].find((d) => d.textContent === "b" && d.style.overflow === "hidden")!;
+    expect(box.style.width).toBe("1200px");
+    expect(box.style.opacity).toBe("1");
+    expect(s.tree.querySelector("h4")!.textContent).toBe("h");
+    expect(s.tree.querySelector<HTMLElement>("[data-columns]")!.getAttribute("data-columns")).toBe("3");
+    expect(s.tree.querySelector("[data-sprout-notice]")).toBeNull();
+    s.unmount();
+  });
+
+  it("SVG: primitives by the renderer, the other elements by this catalog, ids prefixed, unlisted attributes dropped", () => {
+    const s = surface(`export default function A() {
+  const [n, setN] = useState(0);
+  return (
+    <svg viewBox="0 0 100 100" width={100}>
+      <title>Chart {n}</title>
+      <defs><radialGradient id="g"><stop offset="0" stopColor="red" /></radialGradient><clipPath id="c"><rect width={50} height={50} /></clipPath></defs>
+      <ellipse cx={50} cy={50} rx={20} ry={10} fill="url(#g)" clipPath="url(#c)" onClick={() => setN(n + 1)} href="https://example.com" />
+      <line x1={0} y1={0} x2={10} y2={10} stroke="black" />
+      <polygon points="0,0 10,0 5,8" /><polyline points="0,0 1,1" />
+      <text x={5} y={5}>a<tspan fontWeight="bold">b</tspan></text>
+      <foreignObject><div>html</div></foreignObject>
+      <image href="https://example.com/x.png" />
+    </svg>
+  );
+}
+`);
+    expect(s.status()).toBe("ready");
+    const svg = s.tree.querySelector("svg")!;
+    expect(svg.getAttribute("aria-label")).toBe("Chart 0");
+    expect([...svg.children].map((c) => c.tagName)).toEqual(["title", "defs", "ellipse", "line", "polygon", "polyline", "text"]);
+    const ellipse = svg.querySelector("ellipse")!;
+    const gradient = svg.querySelector("radialGradient")!;
+    expect(gradient.id).toMatch(/^gu.+-g$/);
+    expect(ellipse.getAttribute("fill")).toBe(`url(#${gradient.id})`);
+    expect(ellipse.getAttribute("clip-path")).toBe(`url(#${svg.querySelector("clipPath")!.id})`);
+    expect(ellipse.hasAttribute("href")).toBe(false);
+    ellipse.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(svg.getAttribute("aria-label")).toBe("Chart 1");
+    // Each frame reports them again (the source frame, then the click's).
+    expect([...new Set(s.diagnostics.filter((d) => d.code === "UNSUPPORTED_CAPABILITY").map((d) => d.message))]).toEqual(["<foreignObject> is not supported here", "<image> is not supported here"]);
+    s.unmount();
+  });
+
+  it("the prototype's form and dashboard fixtures are drawn whole, under both profiles", () => {
+    for (const profile of ["portable/1", "web-open/1"] as const) {
+      for (const source of [FORM_SOURCE, DASHBOARD_SOURCE]) {
+        const s = surface(source, { profile });
+        expect(s.status()).toBe("ready");
+        expect(s.tree.querySelector("[data-sprout-notice]")).toBeNull();
+        expect(s.diagnostics.map((d) => d.code)).toEqual([]);
+        expect(s.tree.textContent!.length).toBeGreaterThan(50);
+        s.unmount();
+      }
+    }
+  });
+});

@@ -816,7 +816,9 @@ internal class GuestVmHandle(
     val guestAbiVersion: Int,
     private val limits: RuntimeLimits,
     private val isSourceFinished: () -> Boolean,
+    private val onClosedOnce: () -> Unit = {},
 ) : Closeable {
+    private var closedOnce = false
     var activeLogicalNowMs: Long = 0L
         private set
     var activeHostEntry: String = "none"
@@ -1117,6 +1119,10 @@ internal class GuestVmHandle(
         if (!vm.isClosed) {
             runCatching { vm.close() }
         }
+        if (!closedOnce) {
+            closedOnce = true
+            onClosedOnce()
+        }
     }
 }
 
@@ -1265,6 +1271,8 @@ class SproutSurface internal constructor(
 
     private var refs = TreeRefs("$surfaceId:${catalog.catalogId}:${catalog.catalogVersion}:$profile:${engine.guestRuntimeVersion}")
     private var wholeTreesOnly = false
+    internal var liveGuestVmCountForTest: Int = 0
+        private set
     private val elementBindingsIndex = HashMap<String, Map<String, EventBinding>>()
     private var lastValidFrame: SurfaceFrame
     private var lastSuggestedInitialState: JsonObject = JsonObject(emptyMap())
@@ -1331,6 +1339,7 @@ class SproutSurface internal constructor(
             memoryLimit = limits.memoryLimitBytes
             maxStackSize = limits.maxStackSizeBytes
         }
+        liveGuestVmCountForTest += 1
         val handle = GuestVmHandle(
             vm = rawVm,
             epoch = epoch,
@@ -1338,6 +1347,7 @@ class SproutSurface internal constructor(
             guestAbiVersion = engine.guestAbiVersion,
             limits = limits,
             isSourceFinished = { sourceFinished },
+            onClosedOnce = { liveGuestVmCountForTest = (liveGuestVmCountForTest - 1).coerceAtLeast(0) },
         )
         try {
             handle.installBindings(omitRequiredBindingsForTest = omitRequiredBindingsForTest)
@@ -1944,8 +1954,8 @@ class SproutSurface internal constructor(
         val execMark = TimeSource.Monotonic.markNow()
         val escapedCode = Json.encodeToString(kotlinx.serialization.serializer<String>(), strictJs)
         val renderedFrameJson: String
-        val scheduleJson: String
-        val defaultsJson: String
+        var scheduleJson: String
+        var defaultsJson: String
         try {
             candidateGuest.clearCallScratch()
             candidateGuest.invokeEntry<Any?>(
@@ -2030,20 +2040,69 @@ class SproutSurface internal constructor(
         var extraCandidateDiags: List<ProtocolDiagnostic> = emptyList()
         if (outcome.isAccepted && activeCandidateRefs?.unsafeCssAnimationSeen == true) {
             wholeTreesOnly = true
-            candidateGuest.invokeEntry<Any?>(
-                entryName = "__delta",
-                budgetMs = 50L,
-                phase = "engine",
-                jsCallExpr = "globalThis.__delta(0)",
-                logicalNowMs = logicalNow,
-            )
-            val fullRaw = candidateGuest.invokeEntry<String>(
-                entryName = "__render",
-                budgetMs = limits.sourceUpdateBudgetMs,
-                phase = "render",
-                jsCallExpr = "globalThis.__render(0)",
-                logicalNowMs = logicalNow,
-            )
+            refs.reset()
+            val fullRaw: String
+            try {
+                candidateGuest.invokeEntry<Any?>(
+                    entryName = "__delta",
+                    budgetMs = 50L,
+                    phase = "engine",
+                    jsCallExpr = "globalThis.__delta(0)",
+                    logicalNowMs = logicalNow,
+                )
+                fullRaw = candidateGuest.invokeEntry(
+                    entryName = "__render",
+                    budgetMs = limits.sourceUpdateBudgetMs,
+                    phase = "render",
+                    jsCallExpr = "globalThis.__render(0)",
+                    logicalNowMs = logicalNow,
+                )
+                scheduleJson = candidateGuest.invokeEntry(
+                    entryName = "__schedule",
+                    budgetMs = 50L,
+                    phase = "engine",
+                    jsCallExpr = "globalThis.__schedule()",
+                    logicalNowMs = logicalNow,
+                )
+                defaultsJson = candidateGuest.invokeEntry(
+                    entryName = "__sharedDefaults",
+                    budgetMs = 50L,
+                    phase = "state",
+                    jsCallExpr = "globalThis.__sharedDefaults()",
+                    logicalNowMs = logicalNow,
+                )
+            } catch (err: SproutRuntimeException) {
+                val fallbackDiags = candidateGuest.pendingDiagnostics.toList()
+                candidateGuest.close()
+                markFinalInvalidReadOnly()
+                val errDiag = ProtocolDiagnostic(
+                    code = err.code,
+                    phase = err.phase,
+                    message = err.message.takeUnicodeCodePoints(240),
+                    origin = DiagnosticOrigin.HOST,
+                )
+                val allDiags = scratchDiags + fallbackDiags + errDiag
+                return FrameCommit(
+                    frame = lastValidFrame,
+                    diagnostics = allDiags,
+                    stats = ValidationStats(hostDiagnostics = allDiags.size),
+                    sharedSubtreeNodes = 0,
+                    effects = emptyList(),
+                    suggestedInitialState = lastSuggestedInitialState,
+                    nextTimerDueMs = null,
+                    hasAnimationFrame = false,
+                    interactionEnabled = false,
+                    inertReason = InertReason.FINAL_INVALID,
+                    status = SurfaceStatus.FINAL_INVALID,
+                    changed = false,
+                    pendingStateOperations = pendingBatches.size,
+                    guestRuntimeVersion = engine.guestRuntimeVersion,
+                    guestAbiVersion = engine.guestAbiVersion,
+                    compileMs = compileMs,
+                    executeMs = execMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS),
+                    validateMs = valMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS),
+                )
+            }
             extraCandidateDiags = candidateGuest.pendingDiagnostics.toList()
             candidateGuest.clearCallScratch()
             outcome = SproutFrameValidator.validateJsonString(
@@ -2097,6 +2156,7 @@ class SproutSurface internal constructor(
 
         runtimeEpoch = candidateEpoch
         refs = candidateRefs
+        if (wholeTreesOnly) refs.reset()
         loadCountInCurrentVm = 1
         ranTolerantOrIncrementalLoad = false
         touchedInCurrentVm = false
@@ -2111,7 +2171,7 @@ class SproutSurface internal constructor(
         val shared = TreeSharer.shareTree(
             prev = if (lastValidFrame.frameRevision > 0) lastValidFrame.root else null,
             next = validatedFrame.root,
-            refs = refs,
+            refs = if (wholeTreesOnly) null else refs,
         )
         val committedFrame = validatedFrame.copy(root = shared.nodes)
         lastValidFrame = committedFrame
@@ -3462,16 +3522,73 @@ class SproutSurface internal constructor(
         )
         val valMs = valMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
 
+        fun handleFallbackGuestError(err: SproutRuntimeException): FrameCommit {
+            val fallbackDiags = guest.pendingDiagnostics.toList()
+            guest.clearCallScratch()
+            for (eff in effects) {
+                if (eff is OutboundEffect.ActionRequest) pendingRequestIds.remove(eff.requestId)
+            }
+            if (isStrictFinish) {
+                markFinalInvalidReadOnly()
+            } else {
+                if (inertReason == InertReason.NONE) {
+                    inertReason = InertReason.FRAME_REJECTED
+                }
+                elementBindingsIndex.clear()
+            }
+            val errDiag = ProtocolDiagnostic(
+                code = err.code,
+                phase = err.phase,
+                message = err.message.takeUnicodeCodePoints(240),
+                origin = DiagnosticOrigin.HOST,
+            )
+            val allDiags = extraHostDiagnostics + fallbackDiags + errDiag
+            return FrameCommit(
+                frame = lastValidFrame,
+                diagnostics = allDiags,
+                stats = ValidationStats(hostDiagnostics = allDiags.size),
+                sharedSubtreeNodes = 0,
+                effects = emptyList(),
+                suggestedInitialState = lastSuggestedInitialState,
+                nextTimerDueMs = nextTimerDueMs,
+                hasAnimationFrame = hasAnimationFrame,
+                interactionEnabled = false,
+                inertReason = inertReason,
+                status = status,
+                changed = false,
+                pendingStateOperations = pendingBatches.size,
+                droppedOperations = droppedOperations,
+                guestRuntimeVersion = engine.guestRuntimeVersion,
+                guestAbiVersion = engine.guestAbiVersion,
+                compileMs = compileMs,
+                executeMs = execMs,
+                validateMs = valMs,
+            )
+        }
+
         // Bounded 1-shot recovery on MISSING_REFERENCE / FRAME_BASE_MISMATCH (v5 §14 Decision 13 & v6 §15 Item 13)
         if (!outcome.isAccepted && outcome.needsFullSnapshot && allowSnapshotRetry && activeRefs != null) {
             activeRefs.reset()
-            val retryRaw = guest.invokeEntry<String>(
-                entryName = "__render",
-                budgetMs = limits.sourceUpdateBudgetMs,
-                phase = "render",
-                jsCallExpr = "globalThis.__render(1)",
-                logicalNowMs = logicalNowMs,
-            )
+            val retryRaw: String = try {
+                val r = guest.invokeEntry<String>(
+                    entryName = "__render",
+                    budgetMs = limits.sourceUpdateBudgetMs,
+                    phase = "render",
+                    jsCallExpr = "globalThis.__render(1)",
+                    logicalNowMs = logicalNowMs,
+                )
+                val sched = guest.invokeEntry<String>(
+                    entryName = "__schedule",
+                    budgetMs = 50L,
+                    phase = "engine",
+                    jsCallExpr = "globalThis.__schedule()",
+                    logicalNowMs = logicalNowMs,
+                )
+                applyScheduleJson(sched)
+                r
+            } catch (err: SproutRuntimeException) {
+                return handleFallbackGuestError(err)
+            }
             val retryDiags = guest.pendingDiagnostics.toList()
             guest.clearCallScratch()
             return validateGuestFrameAndCommit(
@@ -3490,20 +3607,34 @@ class SproutSurface internal constructor(
 
         if (outcome.isAccepted && activeRefs?.unsafeCssAnimationSeen == true) {
             wholeTreesOnly = true
-            guest.invokeEntry<Any?>(
-                entryName = "__delta",
-                budgetMs = 50L,
-                phase = "engine",
-                jsCallExpr = "globalThis.__delta(0)",
-                logicalNowMs = logicalNowMs,
-            )
-            val fullRaw = guest.invokeEntry<String>(
-                entryName = "__render",
-                budgetMs = limits.sourceUpdateBudgetMs,
-                phase = "render",
-                jsCallExpr = "globalThis.__render(0)",
-                logicalNowMs = logicalNowMs,
-            )
+            activeRefs.reset()
+            val fullRaw: String = try {
+                guest.invokeEntry<Any?>(
+                    entryName = "__delta",
+                    budgetMs = 50L,
+                    phase = "engine",
+                    jsCallExpr = "globalThis.__delta(0)",
+                    logicalNowMs = logicalNowMs,
+                )
+                val r = guest.invokeEntry<String>(
+                    entryName = "__render",
+                    budgetMs = limits.sourceUpdateBudgetMs,
+                    phase = "render",
+                    jsCallExpr = "globalThis.__render(0)",
+                    logicalNowMs = logicalNowMs,
+                )
+                val sched = guest.invokeEntry<String>(
+                    entryName = "__schedule",
+                    budgetMs = 50L,
+                    phase = "engine",
+                    jsCallExpr = "globalThis.__schedule()",
+                    logicalNowMs = logicalNowMs,
+                )
+                applyScheduleJson(sched)
+                r
+            } catch (err: SproutRuntimeException) {
+                return handleFallbackGuestError(err)
+            }
             val fullDiags = guest.pendingDiagnostics.toList()
             guest.clearCallScratch()
             return validateGuestFrameAndCommit(
@@ -3617,7 +3748,7 @@ class SproutSurface internal constructor(
         val shared = TreeSharer.shareTree(
             prev = if (lastValidFrame.frameRevision > 0) lastValidFrame.root else null,
             next = validatedFrame.root,
-            refs = refs,
+            refs = if (wholeTreesOnly) null else refs,
         )
         val committedFrame = validatedFrame.copy(root = shared.nodes)
         lastValidFrame = committedFrame

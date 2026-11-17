@@ -810,7 +810,7 @@ object PortableV6Spec {
                         } else {
                             0.0
                         }
-                        if (offset < last - 1e-9) {
+                        if (offset < last) {
                             findings.add(
                                 SvgFinding(
                                     code = "INVALID_NODE",

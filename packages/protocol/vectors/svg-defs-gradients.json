@@ -886,6 +886,109 @@
           }
         }
       ]
+    },
+    {
+      "name": "sub-epsilon stop decrease is dropped while equal and sub-epsilon increase are kept",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "lg" },
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#111111" } },
+                          { "i": "/svg/defs/lg/s1", "g": "p", "t": "stop", "p": { "offset": 0.4999999995, "stopColor": "#222222" } },
+                          { "i": "/svg/defs/lg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#333333" } },
+                          { "i": "/svg/defs/lg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#444444" } }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "rg" },
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#555555" } },
+                          { "i": "/svg/defs/rg/s1", "g": "p", "t": "stop", "p": { "offset": 0.4999999995, "stopColor": "#666666" } },
+                          { "i": "/svg/defs/rg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#777777" } },
+                          { "i": "/svg/defs/rg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#888888" } }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#lg)", "stroke": "url(#rg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-lg" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#111111ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/lg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#333333ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/lg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#444444ff" }, "e": {}, "c": [] }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-rg" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#555555ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/rg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#777777ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/rg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#888888ff" }, "e": {}, "c": [] }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#t-lg)", "stroke": "url(#t-rg)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["INVALID_NODE", "INVALID_NODE"],
+            "stats": { "nodes": 13, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
     }
   ]
 }

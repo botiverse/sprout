@@ -12,9 +12,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -1802,6 +1804,23 @@ class SproutComposeRendererTest {
 
                     val stackEl = liveFrame.root.single() as TreeNode.Element
                     val svgId = stackEl.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }.id
+
+                    // 0. Pixel-level proof that <defs><linearGradient> and <defs><radialGradient> actually paint interpolated colors (not white/fallback):
+                    val svgPixels = onNodeWithTag("sprout-svg:$svgId").captureToImage().toPixelMap()
+                    fun sampleRgb(vx: Float, vy: Float): Triple<Int, Int, Int> {
+                        val px = ((vx / 260f) * svgPixels.width).toInt().coerceIn(0, svgPixels.width - 1)
+                        val py = ((vy / 120f) * svgPixels.height).toInt().coerceIn(0, svgPixels.height - 1)
+                        val c = svgPixels[px, py]
+                        return Triple((c.red * 255f).toInt(), (c.green * 255f).toInt(), (c.blue * 255f).toInt())
+                    }
+                    val (holeR, holeG, holeB) = sampleRgb(70f, 60f)
+                    assertTrue(holeR > 245 && holeG > 245 && holeB > 245, "Center hole (70,60) must show white backdrop, got rgb($holeR,$holeG,$holeB)")
+                    val (ringR, ringG, ringB) = sampleRgb(70f, 26f)
+                    assertTrue(ringB > 180 && ringB > ringG, "Ring body (70,26) must paint blue/purple linearGradient (#2563eb -> #7c3aed), got rgb($ringR,$ringG,$ringB)")
+                    val (radCenterR, radCenterG, radCenterB) = sampleRgb(195f, 60f)
+                    val (radEdgeR, radEdgeG, radEdgeB) = sampleRgb(218f, 60f)
+                    assertTrue(radCenterG > radCenterR && radCenterG > 140, "Radial gradient center must paint bright emerald (#10b981), got rgb($radCenterR,$radCenterG,$radCenterB)")
+                    assertTrue(radEdgeG > radEdgeR && radCenterG > radEdgeG, "Radial gradient must interpolate from brighter center (#10b981) to darker edge (#047857), centerG=$radCenterG edgeG=$radEdgeG")
 
                     // 1. Center hole (70, 60) falls through the evenodd hole to backdrop-hole:
                     onNodeWithTag("sprout-svg:$svgId").performTouchInput {

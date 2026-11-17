@@ -1375,4 +1375,208 @@ class SproutRuntimeTest {
             )
         }
     }
+
+    @Test
+    fun p13WholeTreeFallbackContainsGuestThrowAndBudgetExhaustionAcrossSourceDispatchAndCandidateFinish() {
+        val limits = RuntimeLimits(
+            sourceUpdateBudgetMs = 80L,
+            dispatchBudgetMs = 80L,
+            tickBudgetMs = 40L,
+            compilerBudgetMs = 400L,
+        )
+        SproutEngine.prepare(limits = limits).use { engine ->
+            val cat = build.raft.sprout.protocol.RAFT_UI_CATALOG
+
+            fun findButtonId(commit: FrameCommit): String {
+                fun walk(nodes: List<build.raft.sprout.protocol.TreeNode>): String? {
+                    for (n in nodes) {
+                        if (n is build.raft.sprout.protocol.TreeNode.Element) {
+                            if (n.type == "Button") return n.id
+                            walk(n.children)?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                return checkNotNull(walk(commit.frame.root)) { "Expected Button in frame ${commit.frame}" }
+            }
+
+            // 1. Positive control: wholeTreesOnly fallback succeeds when post-SVG check mutates unresolved fill="url(#missing)" under useCells = true
+            engine.createSurface("p13-control", catalog = cat, useCells = true).use { surface ->
+                assertEquals(1, surface.liveGuestVmCountForTest)
+                val okSrc = """
+                    export default function ControlApp() {
+                      const [n, setN] = useState(0);
+                      return (
+                        <Stack gap="sm">
+                          <svg width={40} height={40}><rect width={10} height={10} fill="url(#missing)" /></svg>
+                          <Button onClick={() => setN(n + 1)}>{"clicks:" + String(n)}</Button>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+                val c1 = surface.setSource(1, okSrc, finished = true)
+                assertTrue(c1.interactionEnabled, "Fallback whole-tree render must commit interactive frame")
+                assertEquals(SurfaceStatus.READY, c1.status)
+                assertTrue(c1.diagnostics.any { it.code == "PROP_DROPPED" })
+                val btnId = findButtonId(c1)
+                val c2 = surface.dispatch(btnId, "click", c1.frame.frameRevision, c1.frame.runtimeEpoch)
+                assertTrue(c2.interactionEnabled)
+                assertTrue(c2.frame.toString().contains("clicks:1"))
+                assertEquals(1, surface.liveGuestVmCountForTest)
+            }
+
+            // 2. setSource & dispatch fallback failures (both guest throw and budget exhaustion):
+            for (failureMode in listOf("throw", "budget")) {
+                val failExpr = if (failureMode == "throw") {
+                    """throw new Error("boom-on-whole-tree-fallback");"""
+                } else {
+                    """while (true) {}"""
+                }
+                val expectedErrCode = if (failureMode == "throw") "RUNTIME_ERROR" else "INTERRUPTED"
+
+                // 2a. Dispatch triggers post-SVG correction on render #1, then fallback render #2 fails -> inert FRAME_REJECTED, no effects, old handlers disabled, later valid source recovers!
+                engine.createSurface("p13-dispatch-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val interactiveThenFailOnFallbackSrc = """
+                        let fallbackCounter = 0;
+                        export default function DispatchTrap() {
+                          const [armed, setArmed] = useState(false);
+                          if (!armed) {
+                            return <Button onClick={() => { raft.openLink("https://example.com"); setArmed(true); }}>arm</Button>;
+                          }
+                          fallbackCounter += 1;
+                          if (fallbackCounter >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val ready = surface.setSource(1, interactiveThenFailOnFallbackSrc, finished = true)
+                    assertTrue(ready.interactionEnabled)
+                    val btnId = findButtonId(ready)
+
+                    val failedDispatch = surface.dispatch(btnId, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                    assertFalse(failedDispatch.interactionEnabled, "Fallback failure on dispatch ($failureMode) must mark frame read-only")
+                    assertEquals(InertReason.FRAME_REJECTED, failedDispatch.inertReason)
+                    assertTrue(failedDispatch.effects.isEmpty(), "Failed fallback render must emit zero effects")
+                    assertTrue(
+                        failedDispatch.diagnostics.any { it.code == expectedErrCode && it.phase == "render" },
+                        "Expected $expectedErrCode render diagnostic in ${failedDispatch.diagnostics}",
+                    )
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    // Old handler on screen must NOT dispatch while inert:
+                    val staleAttempt = surface.dispatch(btnId, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                    assertTrue(staleAttempt.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Later valid source revision recovers interactivity cleanly:
+                    val recovered = surface.setSource(
+                        2,
+                        """export default function Recovered() { const [k, setK] = useState(0); return <Button onClick={() => setK(k + 1)}>{"ok:" + String(k)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled, "Later valid source must recover after $failureMode")
+                    assertEquals(InertReason.NONE, recovered.inertReason)
+                    val recBtn = findButtonId(recovered)
+                    val recClick = surface.dispatch(recBtn, "click", recovered.frame.frameRevision, recovered.frame.runtimeEpoch)
+                    assertTrue(recClick.frame.toString().contains("ok:1"))
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+
+                // 2a-bis. Normal setSource (preview & strict finished=true) after an interactive frame: render #1 triggers post-SVG correction, fallback render #2 fails -> no exception escapes setSource, old handlers disabled, later valid source recovers!
+                engine.createSurface("p13-setsource-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val baseInteractive = surface.setSource(
+                        1,
+                        """export default function Base() { const [c, setC] = useState(0); return <Button onClick={() => setC(c + 1)}>base:{String(c)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(baseInteractive.interactionEnabled)
+                    val oldBtn = findButtonId(baseInteractive)
+
+                    val setSourceTrap = """
+                        let n = 0;
+                        export default function SourceTrap() {
+                          n += 1;
+                          if (n >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val failedSetSource = surface.setSource(2, setSourceTrap, finished = true)
+                    assertFalse(failedSetSource.interactionEnabled, "Failed setSource fallback ($failureMode) must leave surface non-interactive")
+                    assertEquals(SurfaceStatus.FINAL_INVALID, failedSetSource.status)
+                    assertEquals(InertReason.FINAL_INVALID, failedSetSource.inertReason)
+                    assertTrue(failedSetSource.effects.isEmpty())
+                    assertTrue(failedSetSource.diagnostics.any { it.code == expectedErrCode && it.phase == "render" })
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    // Old handler from revision 1 must be rejected:
+                    val oldClick = surface.dispatch(oldBtn, "click", baseInteractive.frame.frameRevision, baseInteractive.frame.runtimeEpoch)
+                    assertTrue(oldClick.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Later valid source recovers:
+                    val recovered = surface.setSource(
+                        3,
+                        """export default function RecoveredSource() { const [c, setC] = useState(0); return <Button onClick={() => setC(c + 1)}>rec:{String(c)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled)
+                    assertEquals(SurfaceStatus.READY, recovered.status)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+
+                // 2b. Fresh-candidate finishSource (after incremental preview at nowMs=0, finalized at nowMs=5000 so wholeTreesOnly is still false on entry to finishSource!) triggers post-SVG correction on candidate render #1, then fallback render #2 fails -> FINAL_INVALID, candidateGuest closed (liveGuestVmCountForTest == 1), old handlers disabled, later source recovers!
+                engine.createSurface("p13-finish-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val candidateSrc = """
+                        let renders = 0;
+                        export default function CandidateTrap() {
+                          const [x, setX] = useState(0);
+                          if (performance.now() < 1000) {
+                            return <Button onClick={() => setX(x + 1)}>preview</Button>;
+                          }
+                          renders += 1;
+                          if (renders >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+                    val previewCommit = surface.appendSource(1, 0, candidateSrc, nowMs = 0L)
+                    assertTrue(previewCommit.interactionEnabled, "Preview before finishSource must be interactive")
+                    val oldBtn = findButtonId(previewCommit)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    val finished = surface.finishSource(1, nowMs = 5000L)
+                    assertFalse(finished.interactionEnabled, "Failed candidate fallback ($failureMode) must be non-interactive")
+                    assertEquals(SurfaceStatus.FINAL_INVALID, finished.status)
+                    assertEquals(InertReason.FINAL_INVALID, finished.inertReason)
+                    assertTrue(finished.effects.isEmpty(), "Failed candidate finishSource must return empty effects")
+                    assertTrue(
+                        finished.diagnostics.any { it.code == expectedErrCode && it.phase == "render" },
+                        "Expected $expectedErrCode diagnostic in ${finished.diagnostics}",
+                    )
+                    assertEquals(
+                        1,
+                        surface.liveGuestVmCountForTest,
+                        "Uninstalled candidateGuest VM MUST be closed when fallback render fails ($failureMode)",
+                    )
+
+                    val rejectedClick = surface.dispatch(oldBtn, "click", previewCommit.frame.frameRevision, previewCommit.frame.runtimeEpoch)
+                    assertTrue(rejectedClick.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Subsequent valid sourceRevision 2 recovers cleanly with exactly 1 live VM:
+                    val recovered = surface.setSource(
+                        2,
+                        """export default function Clean2() { const [v, setV] = useState(0); return <Button onClick={() => setV(v + 1)}>{"v:" + String(v)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled)
+                    assertEquals(SurfaceStatus.READY, recovered.status)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+            }
+        }
+    }
 }

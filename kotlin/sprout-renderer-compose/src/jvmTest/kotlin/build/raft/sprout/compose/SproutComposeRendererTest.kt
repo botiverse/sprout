@@ -10,6 +10,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -781,6 +783,299 @@ class SproutComposeRendererTest {
 
         assertTrue("p5:alpha" in committed, "Expected legacy 5-arg positional callback to fire, got $committed")
         assertTrue("pwd:s3cr3t" in committed, "Expected named password callback to fire, got $committed")
+    }
+
+    @Test
+    fun catalogCssTransformAlignsParentCoordinateTouchAndFocusForButtonAndInputDescendants() = runComposeUiTest {
+        SproutEngine.prepare().use { engine ->
+            // 1. Translated Button (`translate(100px, 0px)` on a `60x36` Box inside a `240x80` parent Box):
+            //    old layout center `(30, 18)` must miss; visible center `(130, 18)` must dispatch click!
+            val translatedBtnJsx = """
+                export default function TranslatedButtonStage() {
+                  const [hits, setHits] = useSharedState("hits", 0);
+                  return (
+                    <Stack gap="none">
+                      <Text>hits:{hits}</Text>
+                      <Box width={240} height={80}>
+                        <Box width={60} height={36} transform="translate(100px, 0px)">
+                          <Button variant="primary" size="sm" onClick={() => setHits(hits + 1)}>Tap</Button>
+                        </Box>
+                      </Box>
+                    </Stack>
+                  );
+                }
+            """.trimIndent()
+
+            engine.createSurface("touch-translate", catalog = RAFT_UI_CATALOG).use { surface ->
+                var liveFrame by mutableStateOf(surface.setSource(1, translatedBtnJsx, finished = true).frame)
+                fun outerStageTag(): String {
+                    fun findFirstBox(nodes: List<TreeNode>): String? {
+                        for (n in nodes) {
+                            if (n is TreeNode.Element) {
+                                if (n.type == "Box") return "sprout-box:${n.id}"
+                                findFirstBox(n.children)?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    return assertNotNull(findFirstBox(liveFrame.root))
+                }
+
+                setContent {
+                    SproutComposeRenderer(
+                        frame = liveFrame,
+                        onEvent = { ev ->
+                            liveFrame = surface.dispatch(
+                                nodeId = ev.nodeId,
+                                eventName = ev.eventName,
+                                targetFrameRevision = ev.frameRevision,
+                                targetRuntimeEpoch = ev.runtimeEpoch,
+                                arguments = ev.arguments,
+                            ).frame
+                        },
+                    )
+                }
+                waitForIdle()
+                onNodeWithText("hits:0").assertExists()
+
+                // Old layout center `(30, 18)` inside `240x80` parent stage -> misses!
+                onNodeWithTag(outerStageTag()).performTouchInput {
+                    click(Offset(width * (30f / 240f), height * (18f / 80f)))
+                }
+                waitForIdle()
+                onNodeWithText("hits:0").assertExists()
+
+                // Visible translated center `(130, 18)` -> hits!
+                onNodeWithTag(outerStageTag()).performTouchInput {
+                    click(Offset(width * (130f / 240f), height * (18f / 80f)))
+                }
+                waitForIdle()
+                onNodeWithText("hits:1").assertExists()
+            }
+
+            // 2. Non-commuting `scale(2) translate(50px, 0px)` Button + `rotate(90deg) translate(60px, 0px)` Input:
+            //    - `50x32` Box with `scale(2) translate(50px, 0px)`: center `(25, 16)` moves to `(125, 16)` (`x=[75..175]`),
+            //      NOT old `(25, 16)` and NOT commutative `(75-ish)`/`(55, 16)`.
+            //    - `80x36` Box with `rotate(90deg) translate(60px, 0px)`: center `(40, 18)` moves DOWN to `(40, 78)` (`x=[22..58], y=[38..118]`),
+            //      NOT old `(40, 18)` and NOT reversed-order `(100, 18)`.
+            val nonCommutingInteractiveJsx = """
+                export default function NonCommutingInteractiveStage() {
+                  const [scaledHits, setScaledHits] = useSharedState("scaledHits", 0);
+                  const [text, setText] = useSharedState("text", "");
+                  return (
+                    <Stack gap="sm">
+                      <Text>scaled:{scaledHits} val:{text}</Text>
+                      <Box width={240} height={64}>
+                        <Box width={50} height={32} transform="scale(2) translate(50px, 0px)">
+                          <Button variant="accent" size="sm" onClick={() => setScaledHits(scaledHits + 1)}>Go</Button>
+                        </Box>
+                      </Box>
+                      <Box width={240} height={150}>
+                        <Box width={80} height={36} transform="rotate(90deg) translate(60px, 0px)">
+                          <Input value={text} placeholder="rot" onChange={(e) => setText(e.value)} />
+                        </Box>
+                      </Box>
+                    </Stack>
+                  );
+                }
+            """.trimIndent()
+
+            engine.createSurface("touch-noncommuting", catalog = RAFT_UI_CATALOG).use { surface ->
+                var liveFrame by mutableStateOf(surface.setSource(1, nonCommutingInteractiveJsx, finished = true).frame)
+                fun topBoxes(): List<String> {
+                    val stack = liveFrame.root.single() as TreeNode.Element
+                    return stack.children.filterIsInstance<TreeNode.Element>().filter { it.type == "Box" }.map { "sprout-box:${it.id}" }
+                }
+                fun inputTag(): String {
+                    fun scan(nodes: List<TreeNode>): String? {
+                        for (n in nodes) {
+                            if (n is TreeNode.Element) {
+                                if (n.type == "Input") return "sprout-input:${n.id}"
+                                scan(n.children)?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    return assertNotNull(scan(liveFrame.root))
+                }
+
+                setContent {
+                    SproutComposeRenderer(
+                        frame = liveFrame,
+                        onEvent = { ev ->
+                            liveFrame = surface.dispatch(
+                                nodeId = ev.nodeId,
+                                eventName = ev.eventName,
+                                targetFrameRevision = ev.frameRevision,
+                                targetRuntimeEpoch = ev.runtimeEpoch,
+                                arguments = ev.arguments,
+                            ).frame
+                        },
+                    )
+                }
+                waitForIdle()
+
+                val (btnStageTag, inputStageTag) = topBoxes()
+
+                // Scale+translate Button: old `(25, 16)` and unscaled-translate `(60, 16)` both miss; true `(125, 16)` hits!
+                onNodeWithTag(btnStageTag).performTouchInput {
+                    click(Offset(width * (25f / 240f), height * (16f / 64f)))
+                }
+                waitForIdle()
+                onNodeWithText("scaled:0 val:").assertExists()
+
+                onNodeWithTag(btnStageTag).performTouchInput {
+                    click(Offset(width * (60f / 240f), height * (16f / 64f)))
+                }
+                waitForIdle()
+                onNodeWithText("scaled:0 val:").assertExists()
+
+                onNodeWithTag(btnStageTag).performTouchInput {
+                    click(Offset(width * (125f / 240f), height * (16f / 64f)))
+                }
+                waitForIdle()
+                onNodeWithText("scaled:1 val:").assertExists()
+
+                // Rotate+translate Input: old `(40, 18)` and reversed `(100, 18)` do NOT focus Input; true `(40, 78)` focuses Input!
+                val curInputTag = inputTag()
+                onNodeWithTag(curInputTag).assertIsNotFocused()
+
+                onNodeWithTag(inputStageTag).performTouchInput {
+                    click(Offset(width * (40f / 240f), height * (18f / 150f)))
+                }
+                waitForIdle()
+                onNodeWithTag(curInputTag).assertIsNotFocused()
+
+                onNodeWithTag(inputStageTag).performTouchInput {
+                    click(Offset(width * (100f / 240f), height * (18f / 150f)))
+                }
+                waitForIdle()
+                onNodeWithTag(curInputTag).assertIsNotFocused()
+
+                onNodeWithTag(inputStageTag).performTouchInput {
+                    click(Offset(width * (40f / 240f), height * (78f / 150f)))
+                }
+                waitForIdle()
+                onNodeWithTag(curInputTag).assertIsFocused()
+                onNodeWithTag(curInputTag).performTextReplacement("ok")
+                waitForIdle()
+                onNodeWithText("scaled:1 val:ok").assertExists()
+            }
+        }
+    }
+
+    @Test
+    fun svgStrokeOnlyClosedShapesRejectHollowInteriorAndHitOutlineAcrossEllipseRectCircleAndPath() = runComposeUiTest {
+        val jsx = """
+            export default function HollowStrokeSvg() {
+              const [e, setE] = useSharedState("e", 0);
+              const [r, setR] = useSharedState("r", 0);
+              const [c, setC] = useSharedState("c", 0);
+              const [p, setP] = useSharedState("p", 0);
+              const [s, setS] = useSharedState("s", 0);
+              return (
+                <Stack>
+                  <Text>e:{e} r:{r} c:{c} p:{p} s:{s}</Text>
+                  <svg width={240} height={140} viewBox="0 0 240 140">
+                    <ellipse cx={45} cy={35} rx={28} ry={22} fill="none" stroke="#2563eb" strokeWidth={2} onClick={() => setE(e + 1)} />
+                    <rect x={95} y={13} width={60} height={44} fill="none" stroke="#16a34a" strokeWidth={2} onClick={() => setR(r + 1)} />
+                    <circle cx={200} cy={35} r={22} fill="none" stroke="#d97706" strokeWidth={2} onClick={() => setC(c + 1)} />
+                    <path d="M 15 80 L 75 80 L 75 124 L 15 124 Z" fill="none" stroke="#dc2626" strokeWidth={2} onClick={() => setP(p + 1)} />
+                    <ellipse cx={145} cy={102} rx={28} ry={20} fill="#7c3aed" onClick={() => setS(s + 1)} />
+                  </svg>
+                </Stack>
+              );
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface("hollow-svg", catalog = RAFT_UI_CATALOG).use { surface ->
+                var liveFrame by mutableStateOf(surface.setSource(1, jsx, finished = true).frame)
+                var liveInteractive by mutableStateOf(true)
+                val dispatched = ArrayList<SproutDispatchedEvent>()
+
+                fun svgTag(): String {
+                    fun scan(nodes: List<TreeNode>): String? {
+                        for (n in nodes) {
+                            if (n is TreeNode.Element) {
+                                if (n.type == "svg") return "sprout-svg:${n.id}"
+                                scan(n.children)?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    return assertNotNull(scan(liveFrame.root))
+                }
+
+                setContent {
+                    SproutHostFrame(
+                        frame = liveFrame,
+                        interactionEnabled = liveInteractive,
+                        onEvent = { ev ->
+                            dispatched.add(ev)
+                            liveFrame = surface.dispatch(
+                                nodeId = ev.nodeId,
+                                eventName = ev.eventName,
+                                targetFrameRevision = ev.frameRevision,
+                                targetRuntimeEpoch = ev.runtimeEpoch,
+                                arguments = ev.arguments,
+                            ).frame
+                        },
+                    )
+                }
+                waitForIdle()
+                onNodeWithText("e:0 r:0 c:0 p:0 s:0").assertExists()
+
+                fun tapSvg(ux: Float, uy: Float) {
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (ux / 240f), height * (uy / 140f)))
+                    }
+                    waitForIdle()
+                }
+
+                // 1. Hollow centers of ellipse `(45, 35)`, rect `(125, 35)`, circle `(200, 35)`, and closed path `(45, 102)` MUST NOT trigger!
+                tapSvg(45f, 35f)
+                tapSvg(125f, 35f)
+                tapSvg(200f, 35f)
+                tapSvg(45f, 102f)
+                assertEquals(0, dispatched.size, "Hollow centers of fill=\"none\" shapes must not fire click")
+                onNodeWithText("e:0 r:0 c:0 p:0 s:0").assertExists()
+
+                // 2. Rendered stroke outlines DO trigger each respective shape!
+                tapSvg(45f, 13f) // top stroke of hollow ellipse (`cy - ry = 35 - 22 = 13`)
+                onNodeWithText("e:1 r:0 c:0 p:0 s:0").assertExists()
+
+                tapSvg(95f, 35f) // left stroke of hollow rect (`x = 95`)
+                onNodeWithText("e:1 r:1 c:0 p:0 s:0").assertExists()
+
+                tapSvg(222f, 35f) // right stroke of hollow circle (`cx + r = 200 + 22 = 222`)
+                onNodeWithText("e:1 r:1 c:1 p:0 s:0").assertExists()
+
+                tapSvg(45f, 124f) // bottom stroke of hollow closed path (`y = 124`)
+                onNodeWithText("e:1 r:1 c:1 p:1 s:0").assertExists()
+
+                // 3. Filled control `<ellipse>` DOES trigger at its interior center `(145, 102)`!
+                tapSvg(145f, 102f)
+                onNodeWithText("e:1 r:1 c:1 p:1 s:1").assertExists()
+
+                // 4. Disabled & stale-event guards remain enforced on stroke-only shapes
+                val staleStrokeEvent = dispatched.first()
+                liveInteractive = false
+                waitForIdle()
+                tapSvg(45f, 13f)
+                assertEquals(5, dispatched.size)
+
+                val staleRes = surface.dispatch(
+                    nodeId = staleStrokeEvent.nodeId,
+                    eventName = staleStrokeEvent.eventName,
+                    targetFrameRevision = staleStrokeEvent.frameRevision,
+                    targetRuntimeEpoch = staleStrokeEvent.runtimeEpoch,
+                    arguments = staleStrokeEvent.arguments,
+                )
+                assertFalse(staleRes.changed)
+                assertEquals(listOf("STALE_EVENT"), staleRes.diagnostics.map { it.code })
+            }
+        }
     }
 
     private fun Image.nonWhiteInkRatio(): Double {

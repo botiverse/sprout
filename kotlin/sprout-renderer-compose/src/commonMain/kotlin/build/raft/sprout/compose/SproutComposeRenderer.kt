@@ -40,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
@@ -55,11 +54,12 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -1285,6 +1285,26 @@ private fun distSqPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2:
     return rx * rx + ry * ry
 }
 
+/**
+ * Tests whether [pt] lies within the rendered stroke outline [segments] (independently of interior fill!),
+ * across all subpaths (`M ... Z M ...`), line/curve segments, and open vs closed contours.
+ */
+private fun strokeSegmentsContainOffset(
+    segments: List<Pair<Offset, Offset>>,
+    pt: Offset,
+    halfStrokePx: Float,
+): Boolean {
+    if (segments.isEmpty()) return false
+    val tol = (halfStrokePx + 1.5f).coerceAtLeast(2.5f)
+    val tolSq = tol * tol
+    for ((a, b) in segments) {
+        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) {
+            return true
+        }
+    }
+    return false
+}
+
 private fun polylineContainsOffset(
     localPts: List<Pair<Double, Double>>,
     matrix: PortableV6Spec.Affine2D,
@@ -1433,16 +1453,16 @@ private fun DrawScope.drawSvgChildren(
                 else -> parsePaintColor(strokeRaw, currentColor)?.let { it.copy(alpha = (it.alpha * strokeOpacity.toFloat()).coerceIn(0f, 1f)) }
             }
 
-            fun registerPathHitTarget(shapePath: Path, hasFill: Boolean, hasStroke: Boolean) {
+            fun registerPathHitTarget(parsedShape: ParsedCanvasPath, hasFill: Boolean, hasStroke: Boolean) {
                 if (selfClickableId == null || hitTargetsOut == null) return
                 if (!hasFill && !hasStroke) return
-                val strokeHitRadius = (strokeW * 0.5f).coerceAtLeast(3f)
+                val halfStroke = strokeW * 0.5f
                 hitTargetsOut.add(
                     SvgHitTarget(
                         nodeId = selfClickableId,
                         hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
-                            (hasFill && pathContainsOffset(shapePath, pt)) ||
-                                (hasStroke && pathContainsOffset(shapePath, pt, strokeHitRadius))
+                            (hasFill && pathContainsOffset(parsedShape.path, pt)) ||
+                                (hasStroke && strokeSegmentsContainOffset(parsedShape.strokeSegments, pt, halfStroke))
                         },
                     ),
                 )
@@ -1457,14 +1477,14 @@ private fun DrawScope.drawSvgChildren(
                     if (w > 0.0 && h > 0.0) {
                         val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
                         val ry = parseSvgLengthPx(n.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
-                        val rectPath = buildTransformedRectPath(x, y, w, h, rx, ry, matrix)
+                        val rectParsed = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix)
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, fillOpacity) }
-                        if (fillBrush != null) drawPath(rectPath, brush = fillBrush)
-                        else if (fillColor != null) drawPath(rectPath, color = fillColor)
+                        if (fillBrush != null) drawPath(rectParsed.path, brush = fillBrush)
+                        else if (fillColor != null) drawPath(rectParsed.path, color = fillColor)
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, strokeOpacity) }
-                        if (strokeBrush != null && strokeW > 0f) drawPath(rectPath, brush = strokeBrush, style = strokeStyle)
-                        else if (strokeColor != null && strokeW > 0f) drawPath(rectPath, color = strokeColor, style = strokeStyle)
-                        registerPathHitTarget(rectPath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
+                        if (strokeBrush != null && strokeW > 0f) drawPath(rectParsed.path, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(rectParsed.path, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(rectParsed, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "circle" -> {
@@ -1472,14 +1492,14 @@ private fun DrawScope.drawSvgChildren(
                     val cy = parseSvgLengthPx(n.props["cy"], 0f).toDouble()
                     val r = parseSvgLengthPx(n.props["r"], 0f).toDouble()
                     if (r > 0.0) {
-                        val circlePath = buildTransformedRectPath(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix)
+                        val circleParsed = buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix)
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, fillOpacity) }
-                        if (fillBrush != null) drawPath(circlePath, brush = fillBrush)
-                        else if (fillColor != null) drawPath(circlePath, color = fillColor)
+                        if (fillBrush != null) drawPath(circleParsed.path, brush = fillBrush)
+                        else if (fillColor != null) drawPath(circleParsed.path, color = fillColor)
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, strokeOpacity) }
-                        if (strokeBrush != null && strokeW > 0f) drawPath(circlePath, brush = strokeBrush, style = strokeStyle)
-                        else if (strokeColor != null && strokeW > 0f) drawPath(circlePath, color = strokeColor, style = strokeStyle)
-                        registerPathHitTarget(circlePath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
+                        if (strokeBrush != null && strokeW > 0f) drawPath(circleParsed.path, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(circleParsed.path, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(circleParsed, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "ellipse" -> {
@@ -1488,14 +1508,14 @@ private fun DrawScope.drawSvgChildren(
                     val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble()
                     val ry = parseSvgLengthPx(n.props["ry"], 0f).toDouble()
                     if (rx > 0.0 && ry > 0.0) {
-                        val ellipsePath = buildTransformedRectPath(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix)
+                        val ellipseParsed = buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix)
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, fillOpacity) }
-                        if (fillBrush != null) drawPath(ellipsePath, brush = fillBrush)
-                        else if (fillColor != null) drawPath(ellipsePath, color = fillColor)
+                        if (fillBrush != null) drawPath(ellipseParsed.path, brush = fillBrush)
+                        else if (fillColor != null) drawPath(ellipseParsed.path, color = fillColor)
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, strokeOpacity) }
-                        if (strokeBrush != null && strokeW > 0f) drawPath(ellipsePath, brush = strokeBrush, style = strokeStyle)
-                        else if (strokeColor != null && strokeW > 0f) drawPath(ellipsePath, color = strokeColor, style = strokeStyle)
-                        registerPathHitTarget(ellipsePath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
+                        if (strokeBrush != null && strokeW > 0f) drawPath(ellipseParsed.path, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(ellipseParsed.path, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(ellipseParsed, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "line" -> {
@@ -1543,12 +1563,20 @@ private fun DrawScope.drawSvgChildren(
                         val hasFill = fillBrush != null || fillColor != null
                         val hasStroke = (strokeBrush != null || strokeColor != null) && strokeW > 0f
                         if ((hasFill || hasStroke) && selfClickableId != null && hitTargetsOut != null) {
+                            val closedFillPath = if (!isClosed && hasFill) {
+                                Path().apply {
+                                    fillType = fillRule
+                                    addPath(parsed.path)
+                                    close()
+                                }
+                            } else {
+                                parsed.path
+                            }
                             hitTargetsOut.add(
                                 SvgHitTarget(
                                     nodeId = selfClickableId,
                                     hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
-                                        (isClosed && hasFill && pathContainsOffset(parsed.path, pt)) ||
-                                            ((!isClosed && hasFill) && pathContainsOffset(parsed.path, pt)) ||
+                                        (hasFill && pathContainsOffset(closedFillPath, pt)) ||
                                             (hasStroke && polylineContainsOffset(pts, matrix, closed = isClosed, pt = pt, halfStrokePx = strokeW * 0.5f))
                                     },
                                 ),
@@ -1573,7 +1601,7 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
-                        registerPathHitTarget(parsed.path, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
+                        registerPathHitTarget(parsed, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "text", "tspan" -> {
@@ -1715,25 +1743,46 @@ private fun buildTransformedRectPath(
     rx: Double,
     ry: Double,
     matrix: PortableV6Spec.Affine2D,
-): Path {
+): Path = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix).path
+
+private fun buildTransformedRectParsed(
+    x: Double,
+    y: Double,
+    w: Double,
+    h: Double,
+    rx: Double,
+    ry: Double,
+    matrix: PortableV6Spec.Affine2D,
+): ParsedCanvasPath {
     if (rx <= 1e-6 || ry <= 1e-6) {
         val p = Path()
         val (x0, y0) = matrix.mapPoint(x, y)
         val (x1, y1) = matrix.mapPoint(x + w, y)
         val (x2, y2) = matrix.mapPoint(x + w, y + h)
         val (x3, y3) = matrix.mapPoint(x, y + h)
-        p.moveTo(x0.toFloat(), y0.toFloat())
-        p.lineTo(x1.toFloat(), y1.toFloat())
-        p.lineTo(x2.toFloat(), y2.toFloat())
-        p.lineTo(x3.toFloat(), y3.toFloat())
+        val o0 = Offset(x0.toFloat(), y0.toFloat())
+        val o1 = Offset(x1.toFloat(), y1.toFloat())
+        val o2 = Offset(x2.toFloat(), y2.toFloat())
+        val o3 = Offset(x3.toFloat(), y3.toFloat())
+        p.moveTo(o0.x, o0.y)
+        p.lineTo(o1.x, o1.y)
+        p.lineTo(o2.x, o2.y)
+        p.lineTo(o3.x, o3.y)
         p.close()
-        return p
+        return ParsedCanvasPath(
+            path = p,
+            minX = x,
+            minY = y,
+            maxX = x + w,
+            maxY = y + h,
+            strokeSegments = listOf(o0 to o1, o1 to o2, o2 to o3, o3 to o0),
+        )
     }
     val d = "M ${x + rx} $y L ${x + w - rx} $y A $rx $ry 0 0 1 ${x + w} ${y + ry} " +
         "L ${x + w} ${y + h - ry} A $rx $ry 0 0 1 ${x + w - rx} ${y + h} " +
         "L ${x + rx} ${y + h} A $rx $ry 0 0 1 $x ${y + h - ry} " +
         "L $x ${y + ry} A $rx $ry 0 0 1 ${x + rx} $y Z"
-    return parseSvgPathWithMatrix(d, matrix, PathFillType.NonZero).path
+    return parseSvgPathWithMatrix(d, matrix, PathFillType.NonZero)
 }
 
 private data class ParsedCanvasPath(
@@ -1742,6 +1791,7 @@ private data class ParsedCanvasPath(
     val minY: Double,
     val maxX: Double,
     val maxY: Double,
+    val strokeSegments: List<Pair<Offset, Offset>> = emptyList(),
 )
 
 private fun parseSvgPathWithMatrix(
@@ -1750,6 +1800,7 @@ private fun parseSvgPathWithMatrix(
     fillType: PathFillType,
 ): ParsedCanvasPath {
     val path = Path().apply { this.fillType = fillType }
+    val strokeSegs = ArrayList<Pair<Offset, Offset>>()
     var minX = Double.POSITIVE_INFINITY
     var minY = Double.POSITIVE_INFINITY
     var maxX = Double.NEGATIVE_INFINITY
@@ -1762,6 +1813,64 @@ private fun parseSvgPathWithMatrix(
         if (ly > maxY) maxY = ly
         val (tx, ty) = matrix.mapPoint(lx, ly)
         return tx.toFloat() to ty.toFloat()
+    }
+
+    var curScreen = Offset.Zero
+    var startScreen = Offset.Zero
+    var hasSubpath = false
+
+    fun addLineScreen(px: Float, py: Float) {
+        val next = Offset(px, py)
+        if (hasSubpath) {
+            strokeSegs.add(curScreen to next)
+        } else {
+            startScreen = next
+            hasSubpath = true
+        }
+        curScreen = next
+    }
+
+    fun addQuadScreen(c1x: Float, c1y: Float, px: Float, py: Float) {
+        val p0 = curScreen
+        val p1 = Offset(c1x, c1y)
+        val p2 = Offset(px, py)
+        var prev = p0
+        val steps = 16
+        for (k in 1..steps) {
+            val t = k.toFloat() / steps.toFloat()
+            val mt = 1f - t
+            val cur = Offset(
+                x = mt * mt * p0.x + 2f * mt * t * p1.x + t * t * p2.x,
+                y = mt * mt * p0.y + 2f * mt * t * p1.y + t * t * p2.y,
+            )
+            strokeSegs.add(prev to cur)
+            prev = cur
+        }
+        curScreen = p2
+        hasSubpath = true
+    }
+
+    fun addCubicScreen(c1x: Float, c1y: Float, c2x: Float, c2y: Float, px: Float, py: Float) {
+        val p0 = curScreen
+        val p1 = Offset(c1x, c1y)
+        val p2 = Offset(c2x, c2y)
+        val p3 = Offset(px, py)
+        var prev = p0
+        val steps = 16
+        for (k in 1..steps) {
+            val t = k.toFloat() / steps.toFloat()
+            val mt = 1f - t
+            val mt2 = mt * mt
+            val t2 = t * t
+            val cur = Offset(
+                x = mt2 * mt * p0.x + 3f * mt2 * t * p1.x + 3f * mt * t2 * p2.x + t2 * t * p3.x,
+                y = mt2 * mt * p0.y + 3f * mt2 * t * p1.y + 3f * mt * t2 * p2.y + t2 * t * p3.y,
+            )
+            strokeSegs.add(prev to cur)
+            prev = cur
+        }
+        curScreen = p3
+        hasSubpath = true
     }
 
     val s = d.trim()
@@ -1827,6 +1936,10 @@ private fun parseSvgPathWithMatrix(
         i++
         if (rawCmd == 'Z' || rawCmd == 'z') {
             path.close()
+            if (hasSubpath && curScreen != startScreen) {
+                strokeSegs.add(curScreen to startScreen)
+            }
+            curScreen = startScreen
             curX = startX
             curY = startY
             lastCtrlX = curX
@@ -1848,6 +1961,9 @@ private fun parseSvgPathWithMatrix(
                     startX = curX; startY = curY
                     val (px, py) = recordLocal(curX, curY)
                     path.moveTo(px, py)
+                    curScreen = Offset(px, py)
+                    startScreen = curScreen
+                    hasSubpath = true
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                     cmd = if (cmd == 'm') 'l' else 'L'
@@ -1859,6 +1975,7 @@ private fun parseSvgPathWithMatrix(
                     curY = if (cmd == 'l') curY + ny else ny
                     val (px, py) = recordLocal(curX, curY)
                     path.lineTo(px, py)
+                    addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                 }
@@ -1867,6 +1984,7 @@ private fun parseSvgPathWithMatrix(
                     curX = if (cmd == 'h') curX + nx else nx
                     val (px, py) = recordLocal(curX, curY)
                     path.lineTo(px, py)
+                    addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                 }
@@ -1875,6 +1993,7 @@ private fun parseSvgPathWithMatrix(
                     curY = if (cmd == 'v') curY + ny else ny
                     val (px, py) = recordLocal(curX, curY)
                     path.lineTo(px, py)
+                    addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                 }
@@ -1889,6 +2008,7 @@ private fun parseSvgPathWithMatrix(
                     val (p2x, p2y) = recordLocal(x2, y2)
                     val (px, py) = recordLocal(x, y)
                     path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                    addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x2; lastCtrlY = y2
                     lastCmd = cmd
@@ -1904,6 +2024,7 @@ private fun parseSvgPathWithMatrix(
                     val (p2x, p2y) = recordLocal(x2, y2)
                     val (px, py) = recordLocal(x, y)
                     path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                    addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x2; lastCtrlY = y2
                     lastCmd = cmd
@@ -1916,6 +2037,7 @@ private fun parseSvgPathWithMatrix(
                     val (p1x, p1y) = recordLocal(x1, y1)
                     val (px, py) = recordLocal(x, y)
                     path.quadraticTo(p1x, p1y, px, py)
+                    addQuadScreen(p1x, p1y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x1; lastCtrlY = y1
                     lastCmd = cmd
@@ -1928,6 +2050,7 @@ private fun parseSvgPathWithMatrix(
                     val (p1x, p1y) = recordLocal(x1, y1)
                     val (px, py) = recordLocal(x, y)
                     path.quadraticTo(p1x, p1y, px, py)
+                    addQuadScreen(p1x, p1y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x1; lastCtrlY = y1
                     lastCmd = cmd
@@ -1945,6 +2068,7 @@ private fun parseSvgPathWithMatrix(
                         val (p2x, p2y) = recordLocal(c2x, c2y)
                         val (px, py) = recordLocal(ex, ey)
                         path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                        addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     }
                     curX = x; curY = y
                     lastCtrlX = curX; lastCtrlY = curY
@@ -1957,7 +2081,7 @@ private fun parseSvgPathWithMatrix(
     if (!minX.isFinite()) {
         minX = 0.0; minY = 0.0; maxX = 0.0; maxY = 0.0
     }
-    return ParsedCanvasPath(path, minX, minY, maxX, maxY)
+    return ParsedCanvasPath(path, minX, minY, maxX, maxY, strokeSegs)
 }
 
 private fun appendArcAsCubics(
@@ -2205,23 +2329,25 @@ private fun Modifier.applyCatalogMotionAndSize(props: JsonObject): Modifier {
         m = m.alpha(opacityVal.toFloat().coerceIn(0f, 1f))
     }
     val transformSteps = parseCssTransformSteps((props["transform"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
-    if (transformSteps.isNotEmpty()) {
-        m = m.drawWithContent {
-            val d = density
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.5f
-            withTransform({
-                translate(left = cx, top = cy)
-                for (step in transformSteps) {
-                    when (step) {
-                        is CssTransformStep.Translate -> translate(left = step.dxDp * d, top = step.dyDp * d)
-                        is CssTransformStep.Rotate -> rotate(degrees = step.degrees, pivot = Offset.Zero)
-                        is CssTransformStep.Scale -> scale(scaleX = step.sx, scaleY = step.sy, pivot = Offset.Zero)
-                    }
+    // Apply each step as its own `Modifier.graphicsLayer` around `TransformOrigin.Center` (`50% 50%`).
+    // Because `graphicsLayer` preserves child layout `(width, height)`, every layer in the chain shares the exact
+    // same pivot `C = T(cx, cy)`, so `(C * F_1 * C^-1) * ... * (C * F_k * C^-1)` telescopes to `C * F_1 * ... * F_k * C^-1`
+    // while driving Compose `NodeCoordinator` pointer hit-testing, focus, semantics bounds, and Skia rendering identically.
+    for (step in transformSteps) {
+        m = m.graphicsLayer {
+            transformOrigin = TransformOrigin.Center
+            when (step) {
+                is CssTransformStep.Translate -> {
+                    translationX = step.dxDp * density
+                    translationY = step.dyDp * density
                 }
-                translate(left = -cx, top = -cy)
-            }) {
-                this@drawWithContent.drawContent()
+                is CssTransformStep.Rotate -> {
+                    rotationZ = step.degrees
+                }
+                is CssTransformStep.Scale -> {
+                    scaleX = step.sx
+                    scaleY = step.sy
+                }
             }
         }
     }

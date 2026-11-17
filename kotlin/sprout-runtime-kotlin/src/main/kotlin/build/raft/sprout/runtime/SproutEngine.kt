@@ -1264,6 +1264,7 @@ class SproutSurface internal constructor(
     }
 
     private var refs = TreeRefs("$surfaceId:${catalog.catalogId}:${catalog.catalogVersion}:$profile:${engine.guestRuntimeVersion}")
+    private var wholeTreesOnly = false
     private val elementBindingsIndex = HashMap<String, Map<String, EventBinding>>()
     private var lastValidFrame: SurfaceFrame
     private var lastSuggestedInitialState: JsonObject = JsonObject(emptyMap())
@@ -1360,7 +1361,7 @@ class SproutSurface internal constructor(
                 phase = "engine",
                 jsCallExpr = "globalThis.__epoch($epoch)",
             )
-            val deltaFlag = if (useCells) 1 else 0
+            val deltaFlag = if (useCells && !wholeTreesOnly) 1 else 0
             handle.invokeEntry<Any?>(
                 entryName = "__delta",
                 budgetMs = 100L,
@@ -2011,7 +2012,8 @@ class SproutSurface internal constructor(
         candidateGuest.clearCallScratch()
 
         val valMark = TimeSource.Monotonic.markNow()
-        val outcome = SproutFrameValidator.validateJsonString(
+        val activeCandidateRefs = if (wholeTreesOnly) null else candidateRefs
+        var outcome = SproutFrameValidator.validateJsonString(
             rawJson = renderedFrameJson,
             catalog = catalog,
             options = ValidateFrameOptions(
@@ -2020,11 +2022,45 @@ class SproutSurface internal constructor(
                 portableSpecMode = portableSpecMode,
                 maxFrameBytes = maxFrameBytes,
                 idPrefix = "s-$surfaceId-",
-                refs = candidateRefs,
+                refs = activeCandidateRefs,
                 hostEnvelope = buildHostEnvelope(),
                 unresolvedGradientPaint = "none",
             ),
         )
+        var extraCandidateDiags: List<ProtocolDiagnostic> = emptyList()
+        if (outcome.isAccepted && activeCandidateRefs?.unsafeCssAnimationSeen == true) {
+            wholeTreesOnly = true
+            candidateGuest.invokeEntry<Any?>(
+                entryName = "__delta",
+                budgetMs = 50L,
+                phase = "engine",
+                jsCallExpr = "globalThis.__delta(0)",
+                logicalNowMs = logicalNow,
+            )
+            val fullRaw = candidateGuest.invokeEntry<String>(
+                entryName = "__render",
+                budgetMs = limits.sourceUpdateBudgetMs,
+                phase = "render",
+                jsCallExpr = "globalThis.__render(0)",
+                logicalNowMs = logicalNow,
+            )
+            extraCandidateDiags = candidateGuest.pendingDiagnostics.toList()
+            candidateGuest.clearCallScratch()
+            outcome = SproutFrameValidator.validateJsonString(
+                rawJson = fullRaw,
+                catalog = catalog,
+                options = ValidateFrameOptions(
+                    profile = profile,
+                    primitivesVersion = primitivesVersion,
+                    portableSpecMode = portableSpecMode,
+                    maxFrameBytes = maxFrameBytes,
+                    idPrefix = "s-$surfaceId-",
+                    refs = null,
+                    hostEnvelope = buildHostEnvelope(),
+                    unresolvedGradientPaint = "none",
+                ),
+            )
+        }
         val valMs = valMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
 
         val validatedFrame = outcome.frame
@@ -2033,7 +2069,7 @@ class SproutSurface internal constructor(
             markFinalInvalidReadOnly()
             return FrameCommit(
                 frame = lastValidFrame,
-                diagnostics = scratchDiags + outcome.diagnostics,
+                diagnostics = scratchDiags + extraCandidateDiags + outcome.diagnostics,
                 stats = outcome.stats,
                 sharedSubtreeNodes = 0,
                 effects = emptyList(),
@@ -3409,6 +3445,7 @@ class SproutSurface internal constructor(
         droppedOperations: List<PendingStateOperation> = emptyList(),
     ): FrameCommit {
         val valMark = TimeSource.Monotonic.markNow()
+        val activeRefs = if (wholeTreesOnly) null else refs
         val outcome: FrameValidationOutcome = SproutFrameValidator.validateJsonString(
             rawJson = guestFrameRawJson,
             catalog = catalog,
@@ -3418,7 +3455,7 @@ class SproutSurface internal constructor(
                 portableSpecMode = portableSpecMode,
                 maxFrameBytes = maxFrameBytes,
                 idPrefix = "s-$surfaceId-",
-                refs = refs,
+                refs = activeRefs,
                 hostEnvelope = buildHostEnvelope(),
                 unresolvedGradientPaint = "none",
             ),
@@ -3426,8 +3463,8 @@ class SproutSurface internal constructor(
         val valMs = valMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
 
         // Bounded 1-shot recovery on MISSING_REFERENCE / FRAME_BASE_MISMATCH (v5 §14 Decision 13 & v6 §15 Item 13)
-        if (!outcome.isAccepted && outcome.needsFullSnapshot && allowSnapshotRetry) {
-            refs.reset()
+        if (!outcome.isAccepted && outcome.needsFullSnapshot && allowSnapshotRetry && activeRefs != null) {
+            activeRefs.reset()
             val retryRaw = guest.invokeEntry<String>(
                 entryName = "__render",
                 budgetMs = limits.sourceUpdateBudgetMs,
@@ -3443,6 +3480,38 @@ class SproutSurface internal constructor(
                 execMs = execMs,
                 effects = effects,
                 extraHostDiagnostics = extraHostDiagnostics + retryDiags,
+                isStreamingAppend = isStreamingAppend,
+                logicalNowMs = logicalNowMs,
+                allowSnapshotRetry = false,
+                isStrictFinish = isStrictFinish,
+                droppedOperations = droppedOperations,
+            )
+        }
+
+        if (outcome.isAccepted && activeRefs?.unsafeCssAnimationSeen == true) {
+            wholeTreesOnly = true
+            guest.invokeEntry<Any?>(
+                entryName = "__delta",
+                budgetMs = 50L,
+                phase = "engine",
+                jsCallExpr = "globalThis.__delta(0)",
+                logicalNowMs = logicalNowMs,
+            )
+            val fullRaw = guest.invokeEntry<String>(
+                entryName = "__render",
+                budgetMs = limits.sourceUpdateBudgetMs,
+                phase = "render",
+                jsCallExpr = "globalThis.__render(0)",
+                logicalNowMs = logicalNowMs,
+            )
+            val fullDiags = guest.pendingDiagnostics.toList()
+            guest.clearCallScratch()
+            return validateGuestFrameAndCommit(
+                guestFrameRawJson = fullRaw,
+                compileMs = compileMs,
+                execMs = execMs,
+                effects = effects,
+                extraHostDiagnostics = extraHostDiagnostics + fullDiags,
                 isStreamingAppend = isStreamingAppend,
                 logicalNowMs = logicalNowMs,
                 allowSnapshotRetry = false,

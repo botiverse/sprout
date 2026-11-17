@@ -7,6 +7,7 @@ import limitsJson from "../schema/genui.limits.v1.json";
 import treeSchema from "../schema/genui.tree.v1.schema.json";
 import vectorsSchema from "../schema/genui.vectors.v1.schema.json";
 import catalog from "../vectors/catalog.basic.json";
+import catalogSvgExtras from "../vectors/catalog.svg-extras.json";
 import invalid from "../vectors/invalid.json";
 import limits from "../vectors/limits.json";
 import open from "../vectors/open.json";
@@ -15,6 +16,7 @@ import primitivesJson from "../schema/genui.primitives.v1.json";
 import primitives2Json from "../schema/genui.primitives.v2.json";
 import references from "../vectors/references.json";
 import semantic from "../vectors/semantic.json";
+import svgDefsGradients from "../vectors/svg-defs-gradients.json";
 import valid from "../vectors/valid.json";
 
 // The schemas, the TypeScript constants and the vector files say the same thing. ajv
@@ -33,7 +35,7 @@ interface Step {
   schemaValid: boolean;
   expect: { tree?: unknown };
 }
-const FILES = { valid, invalid, references, portable, open, limits } as unknown as Record<string, { cases: { name: string; steps: Step[] }[] }>;
+const FILES = { valid, invalid, references, portable, open, limits, "svg-defs-gradients": svgDefsGradients } as unknown as Record<string, { cases: { name: string; steps: Step[] }[] }>;
 
 describe("the schema and the TypeScript constants agree", () => {
   const defs = treeSchema.$defs;
@@ -145,6 +147,7 @@ describe("the frame schema", () => {
 describe("the vector files", () => {
   it("the catalog is a catalog", () => {
     expect(isCatalog(catalog), JSON.stringify(isCatalog.errors)).toBe(true);
+    expect(isCatalog(catalogSvgExtras), JSON.stringify(isCatalog.errors)).toBe(true);
   });
   it.each(Object.entries(FILES))("%s.json has the vector format, and every frame is schema-valid exactly when it says so", (_name, file) => {
     expect(isVectorFile(file), JSON.stringify(isVectorFile.errors?.slice(0, 3))).toBe(true);

@@ -103,9 +103,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * Unforgeable host-minted user-gesture token (v5 §6 & §7).
@@ -835,7 +837,7 @@ private fun RenderPortablePrimitive(
             }
         }
 
-        "svg" -> RenderPortableSvg(element, frame, interactionEnabled, onEvent)
+        "svg" -> RenderPortableSvg(element, frame, interactionEnabled, onEvent, onDiagnostic)
 
         else -> {
             val msg = "Primitive <${element.type}> cannot appear outside <svg> or is unsupported"
@@ -851,6 +853,45 @@ private data class SvgHitTarget(
     val nodeId: String,
     val hitTest: (Offset) -> Boolean,
 )
+
+/**
+ * Exact IEEE-754 single-precision (`Float`, used by Compose/Skia `Path` and `Offset`) integer precision ceiling (`2^24`).
+ * Above `16,777,216px`, `Float` ULP >= `2px` (so `0.25px` screen-space flatness cannot even be represented) and
+ * extreme composed `<g transform="scale(1000000)">` chains would otherwise overflow `Float` to `Infinity`/`NaN`.
+ */
+internal const val MAX_SAFE_SCREEN_COORD_PX: Double = 16_777_216.0
+internal const val DEFAULT_MAX_SVG_FLATTEN_STEPS: Int = 16_384
+internal const val DEFAULT_MAX_SVG_STROKE_SEGMENTS: Int = 8_192
+internal const val DEFAULT_MAX_SUBDIV_DEPTH: Int = 12
+
+internal class SvgGeometryBudget(
+    val maxFlattenSteps: Int = DEFAULT_MAX_SVG_FLATTEN_STEPS,
+    val maxStrokeSegments: Int = DEFAULT_MAX_SVG_STROKE_SEGMENTS,
+    val maxSubdivDepth: Int = DEFAULT_MAX_SUBDIV_DEPTH,
+) {
+    var visitedSteps: Int = 0
+        private set
+    var emittedSegments: Int = 0
+        internal set
+
+    fun tryConsumeStep(): Boolean {
+        if (visitedSteps >= maxFlattenSteps) return false
+        visitedSteps += 1
+        return true
+    }
+
+    fun tryEmitSegment(): Boolean {
+        if (emittedSegments >= maxStrokeSegments) return false
+        emittedSegments += 1
+        return true
+    }
+}
+
+private fun isFiniteAffine(m: PortableV6Spec.Affine2D): Boolean =
+    m.a.isFinite() && m.b.isFinite() && m.c.isFinite() && m.d.isFinite() && m.e.isFinite() && m.f.isFinite()
+
+private fun isSafeScreenPoint(x: Double, y: Double): Boolean =
+    x.isFinite() && y.isFinite() && abs(x) <= MAX_SAFE_SCREEN_COORD_PX && abs(y) <= MAX_SAFE_SCREEN_COORD_PX
 
 private fun hasAnySvgClickHandler(node: TreeNode.Element): Boolean {
     if ("click" in node.events) return true
@@ -869,6 +910,7 @@ private fun RenderPortableSvg(
     frame: SurfaceFrame,
     interactionEnabled: Boolean,
     onEvent: (SproutDispatchedEvent) -> Unit,
+    onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
 ) {
     if ((svgEl.props["hidden"] as? JsonPrimitive)?.booleanOrNull == true) return
     val currentColor = LocalSproutTextStyle.current.color
@@ -891,11 +933,35 @@ private fun RenderPortableSvg(
         "width" in svgEl.props && viewBoxNums != null && viewBoxNums.size >= 4 -> (widthVal.toDouble() * (vbH / vbW)).toFloat()
         else -> heightVal
     }
+    if (!resolvedW.isFinite() || !resolvedH.isFinite() || resolvedW < 0f || resolvedH < 0f ||
+        resolvedW > PortableV6Spec.MAX_BOX_LENGTH.toFloat() || resolvedH > PortableV6Spec.MAX_BOX_LENGTH.toFloat()
+    ) {
+        val msg = "SVG <svg> (${svgEl.id}): resolved viewport dimensions exceed safe finite range"
+        LaunchedEffect(svgEl.id, frame.frameRevision) {
+            onDiagnostic(ProtocolDiagnostic("LIMIT_EXCEEDED", "render", msg, nodeId = svgEl.id, origin = DiagnosticOrigin.HOST))
+        }
+        NoticeFallbackBox(svgEl.id, "LIMIT_EXCEEDED", msg)
+        return
+    }
     val preserveAspectRatio = (svgEl.props["preserveAspectRatio"] as? JsonPrimitive)?.content ?: "xMidYMid meet"
     val svgOpacity = ((svgEl.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).toFloat().coerceIn(0f, 1f)
     val svgDefs = remember(svgEl, currentColor) { collectSvgDefinitions(svgEl.children, currentColor) }
     val ariaLabel = (svgEl.props["ariaLabel"] as? JsonPrimitive)?.content ?: svgDefs.titleText
     val hitTargets = remember { ArrayList<SvgHitTarget>() }
+    val reportedNodeIds = remember(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, svgEl) { HashSet<String>() }
+    val reportGeometryFailure: (String, String, String) -> Unit = { nodeId, nodeType, reason ->
+        if (reportedNodeIds.add(nodeId)) {
+            onDiagnostic(
+                ProtocolDiagnostic(
+                    code = "LIMIT_EXCEEDED",
+                    phase = "render",
+                    message = "SVG <$nodeType> ($nodeId): $reason",
+                    nodeId = nodeId,
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+    }
     val hasClickAnywhere = remember(svgEl) { hasAnySvgClickHandler(svgEl) }
 
     var mod = Modifier
@@ -929,6 +995,7 @@ private fun RenderPortableSvg(
 
     Canvas(modifier = mod) {
         hitTargets.clear()
+        val svgBudget = SvgGeometryBudget()
         val coords = if (preserveAspectRatio == "none") {
             val scaleX = size.width.toDouble() / vbW
             val scaleY = size.height.toDouble() / vbH
@@ -949,6 +1016,10 @@ private fun RenderPortableSvg(
             e = ox - vbX * sx,
             f = oy - vbY * sy,
         )
+        if (!isFiniteAffine(rootMatrix)) {
+            reportGeometryFailure(svgEl.id, "svg", "non-finite SVG viewBox transform")
+            return@Canvas
+        }
         drawSvgChildren(
             nodes = svgEl.children,
             parentMatrix = rootMatrix,
@@ -966,6 +1037,8 @@ private fun RenderPortableSvg(
             inheritedClickableId = rootClickId,
             hitTargetsOut = hitTargets,
             activeMaskStack = emptySet(),
+            budget = svgBudget,
+            reportGeometryFailure = reportGeometryFailure,
         )
     }
 }
@@ -1125,6 +1198,7 @@ private fun buildPremulGradientBrush(
         t.toFloat() to Color(c.r, c.g, c.b, ((c.a * alphaMul) * 255.0).toInt().coerceIn(0, 255))
     }
     val combined = matrix.times(grad.gradientTransform)
+    if (!isFiniteAffine(combined)) return null
     return when (grad) {
         is GradientDef.Linear -> {
             val lx1 = if (grad.x1 == null && grad.gradientUnits == "userSpaceOnUse") 0.0 else resolveCoord(grad.x1, 0.0, bboxX, bboxW)
@@ -1133,6 +1207,7 @@ private fun buildPremulGradientBrush(
             val ly2 = if (grad.y2 == null && grad.gradientUnits == "userSpaceOnUse") 0.0 else resolveCoord(grad.y2, 0.0, bboxY, bboxH)
             val (sx1, sy1) = combined.mapPoint(lx1, ly1)
             val (sx2, sy2) = combined.mapPoint(lx2, ly2)
+            if (!isSafeScreenPoint(sx1, sy1) || !isSafeScreenPoint(sx2, sy2)) return null
             val endOffset = if (hypot(sx2 - sx1, sy2 - sy1) < 1e-4) {
                 Offset((sx1 + 1.0).toFloat(), sy1.toFloat())
             } else {
@@ -1151,7 +1226,10 @@ private fun buildPremulGradientBrush(
             val lr = resolveCoord(grad.r, 0.5, 0.0, spanAvg).coerceAtLeast(0.5)
             val (scx, scy) = combined.mapPoint(lcx, lcy)
             val (sex, sey) = combined.mapPoint(lcx + lr, lcy)
-            val screenRadius = hypot(sex - scx, sey - scy).toFloat().coerceAtLeast(1f)
+            if (!isSafeScreenPoint(scx, scy) || !isSafeScreenPoint(sex, sey)) return null
+            val radDist = hypot(sex - scx, sey - scy)
+            if (!radDist.isFinite() || radDist > MAX_SAFE_SCREEN_COORD_PX) return null
+            val screenRadius = radDist.toFloat().coerceAtLeast(1f)
             Brush.radialGradient(
                 colorStops = sampledStops,
                 center = Offset(scx.toFloat(), scy.toFloat()),
@@ -1180,33 +1258,101 @@ private fun buildPointsCanvasPath(
     matrix: PortableV6Spec.Affine2D,
     closed: Boolean,
     fillRule: PathFillType = PathFillType.NonZero,
+    budget: SvgGeometryBudget = SvgGeometryBudget(),
 ): ParsedCanvasPath {
+    if (!isFiniteAffine(matrix)) {
+        return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, failureReason = "non-finite SVG transform matrix")
+    }
     val path = Path().apply { this.fillType = fillRule }
     if (pts.isEmpty()) return ParsedCanvasPath(path, 0.0, 0.0, 0.0, 0.0)
+    val savedEmitted = budget.emittedSegments
+    val strokeSegs = ArrayList<Pair<Offset, Offset>>(pts.size)
     var minX = Double.POSITIVE_INFINITY
     var minY = Double.POSITIVE_INFINITY
     var maxX = Double.NEGATIVE_INFINITY
     var maxY = Double.NEGATIVE_INFINITY
+    var firstOffset = Offset.Zero
+    var prevOffset = Offset.Zero
     for ((idx, pt) in pts.withIndex()) {
+        if (!budget.tryConsumeStep()) {
+            budget.emittedSegments = savedEmitted
+            return ParsedCanvasPath(
+                Path(), 0.0, 0.0, 0.0, 0.0,
+                failureReason = "SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted",
+            )
+        }
         val (lx, ly) = pt
+        if (!lx.isFinite() || !ly.isFinite()) {
+            budget.emittedSegments = savedEmitted
+            return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, failureReason = "non-finite SVG point coordinate")
+        }
+        val (tx, ty) = matrix.mapPoint(lx, ly)
+        if (!isSafeScreenPoint(tx, ty)) {
+            budget.emittedSegments = savedEmitted
+            return ParsedCanvasPath(
+                Path(), 0.0, 0.0, 0.0, 0.0,
+                failureReason = "transformed SVG points exceed safe finite screen range (±${MAX_SAFE_SCREEN_COORD_PX.toLong()}px)",
+            )
+        }
         if (lx < minX) minX = lx
         if (ly < minY) minY = ly
         if (lx > maxX) maxX = lx
         if (ly > maxY) maxY = ly
-        val (tx, ty) = matrix.mapPoint(lx, ly)
-        if (idx == 0) path.moveTo(tx.toFloat(), ty.toFloat()) else path.lineTo(tx.toFloat(), ty.toFloat())
+        val cur = Offset(tx.toFloat(), ty.toFloat())
+        if (idx == 0) {
+            path.moveTo(cur.x, cur.y)
+            firstOffset = cur
+        } else {
+            if (!budget.tryEmitSegment()) {
+                budget.emittedSegments = savedEmitted
+                return ParsedCanvasPath(
+                    Path(), 0.0, 0.0, 0.0, 0.0,
+                    failureReason = "SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted",
+                )
+            }
+            path.lineTo(cur.x, cur.y)
+            strokeSegs.add(prevOffset to cur)
+        }
+        prevOffset = cur
     }
-    if (closed) path.close()
-    return ParsedCanvasPath(path, minX, minY, maxX, maxY)
+    if (closed) {
+        path.close()
+        if (pts.size >= 2 && prevOffset != firstOffset) {
+            if (!budget.tryEmitSegment()) {
+                budget.emittedSegments = savedEmitted
+                return ParsedCanvasPath(
+                    Path(), 0.0, 0.0, 0.0, 0.0,
+                    failureReason = "SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted",
+                )
+            }
+            strokeSegs.add(prevOffset to firstOffset)
+        }
+    }
+    return ParsedCanvasPath(path, minX, minY, maxX, maxY, strokeSegs)
 }
 
-private fun buildClipCanvasPath(elements: List<TreeNode.Element>, matrix: PortableV6Spec.Affine2D): Path? {
+private data class ClipBuildResult(
+    val path: Path?,
+    val failureReason: String? = null,
+)
+
+private fun buildClipCanvasPath(
+    elements: List<TreeNode.Element>,
+    matrix: PortableV6Spec.Affine2D,
+    budget: SvgGeometryBudget = SvgGeometryBudget(),
+): ClipBuildResult {
+    if (!isFiniteAffine(matrix)) {
+        return ClipBuildResult(path = null, failureReason = "non-finite clipPath transform matrix")
+    }
     val combined = Path()
     var added = false
     for (el in elements) {
         val localT = PortableV6Spec.parseSvgTransform(el.props["transform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
         val m = matrix.times(localT)
-        val sub: Path? = when (el.type) {
+        if (!isFiniteAffine(m)) {
+            return ClipBuildResult(path = null, failureReason = "non-finite clipPath child transform matrix")
+        }
+        val parsedSub: ParsedCanvasPath? = when (el.type) {
             "rect" -> {
                 val x = parseSvgLengthPx(el.props["x"], 0f).toDouble()
                 val y = parseSvgLengthPx(el.props["y"], 0f).toDouble()
@@ -1215,38 +1361,43 @@ private fun buildClipCanvasPath(elements: List<TreeNode.Element>, matrix: Portab
                 if (w > 0.0 && h > 0.0) {
                     val rx = parseSvgLengthPx(el.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
                     val ry = parseSvgLengthPx(el.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
-                    buildTransformedRectPath(x, y, w, h, rx, ry, m)
+                    buildTransformedRectParsed(x, y, w, h, rx, ry, m, budget)
                 } else null
             }
             "circle" -> {
                 val cx = parseSvgLengthPx(el.props["cx"], 0f).toDouble()
                 val cy = parseSvgLengthPx(el.props["cy"], 0f).toDouble()
                 val r = parseSvgLengthPx(el.props["r"], 0f).toDouble()
-                if (r > 0.0) buildTransformedRectPath(cx - r, cy - r, r * 2.0, r * 2.0, r, r, m) else null
+                if (r > 0.0) buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, m, budget) else null
             }
             "ellipse" -> {
                 val cx = parseSvgLengthPx(el.props["cx"], 0f).toDouble()
                 val cy = parseSvgLengthPx(el.props["cy"], 0f).toDouble()
                 val rx = parseSvgLengthPx(el.props["rx"], 0f).toDouble()
                 val ry = parseSvgLengthPx(el.props["ry"], 0f).toDouble()
-                if (rx > 0.0 && ry > 0.0) buildTransformedRectPath(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, m) else null
+                if (rx > 0.0 && ry > 0.0) buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, m, budget) else null
             }
             "polygon" -> {
                 val pts = parseSvgPointsList((el.props["points"] as? JsonPrimitive)?.content.orEmpty())
-                if (pts.size >= 3) buildPointsCanvasPath(pts, m, closed = true).path else null
+                if (pts.size >= 3) buildPointsCanvasPath(pts, m, closed = true, budget = budget) else null
             }
             "path" -> {
                 val d = (el.props["d"] as? JsonPrimitive)?.content.orEmpty()
-                parseSvgPathWithMatrix(d, m, PathFillType.NonZero).path.takeIf { !it.isEmpty }
+                parseSvgPathWithMatrix(d, m, PathFillType.NonZero, budget)
             }
             else -> null
         }
-        if (sub != null) {
-            combined.addPath(sub)
-            added = true
+        if (parsedSub != null) {
+            if (parsedSub.failureReason != null) {
+                return ClipBuildResult(path = null, failureReason = "clipPath <${el.type}>: ${parsedSub.failureReason}")
+            }
+            if (!parsedSub.path.isEmpty) {
+                combined.addPath(parsedSub.path)
+                added = true
+            }
         }
     }
-    return if (added) combined else null
+    return ClipBuildResult(path = if (added) combined else null, failureReason = null)
 }
 
 private fun extractUrlRefId(raw: String?): String? =
@@ -1268,16 +1419,24 @@ private fun pathContainsOffset(path: Path, pt: Offset, radiusPx: Float = 0.75f):
     return !Path().apply { op(path, probe, PathOperation.Intersect) }.isEmpty
 }
 
-private fun distSqPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+private fun distSqPointToSegmentDouble(
+    px: Double,
+    py: Double,
+    x1: Double,
+    y1: Double,
+    x2: Double,
+    y2: Double,
+): Double {
     val dx = x2 - x1
     val dy = y2 - y1
     val lenSq = dx * dx + dy * dy
-    if (lenSq <= 1e-6f) {
+    if (!lenSq.isFinite()) return Double.NaN
+    if (lenSq <= 1e-12) {
         val ex = px - x1
         val ey = py - y1
         return ex * ex + ey * ey
     }
-    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0.0, 1.0)
     val projX = x1 + t * dx
     val projY = y1 + t * dy
     val rx = px - projX
@@ -1288,6 +1447,7 @@ private fun distSqPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2:
 /**
  * Tests whether [pt] lies within the rendered stroke outline [segments] (independently of interior fill!),
  * across all subpaths (`M ... Z M ...`), line/curve segments, and open vs closed contours.
+ * Evaluated in `Double` so squared distances remain exact and overflow-free across the full `±2^24` canvas range.
  */
 private fun strokeSegmentsContainOffset(
     segments: List<Pair<Offset, Offset>>,
@@ -1295,39 +1455,15 @@ private fun strokeSegmentsContainOffset(
     halfStrokePx: Float,
 ): Boolean {
     if (segments.isEmpty()) return false
-    val tol = (halfStrokePx + 1.5f).coerceAtLeast(2.5f)
+    val tol = (halfStrokePx.toDouble() + 1.5).coerceAtLeast(2.5)
     val tolSq = tol * tol
+    val px = pt.x.toDouble()
+    val py = pt.y.toDouble()
     for ((a, b) in segments) {
-        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) {
+        val dSq = distSqPointToSegmentDouble(px, py, a.x.toDouble(), a.y.toDouble(), b.x.toDouble(), b.y.toDouble())
+        if (dSq.isFinite() && dSq <= tolSq) {
             return true
         }
-    }
-    return false
-}
-
-private fun polylineContainsOffset(
-    localPts: List<Pair<Double, Double>>,
-    matrix: PortableV6Spec.Affine2D,
-    closed: Boolean,
-    pt: Offset,
-    halfStrokePx: Float,
-): Boolean {
-    if (localPts.size < 2) return false
-    val screenPts = localPts.map { (lx, ly) ->
-        val (sx, sy) = matrix.mapPoint(lx, ly)
-        Offset(sx.toFloat(), sy.toFloat())
-    }
-    val tol = halfStrokePx.coerceAtLeast(3f)
-    val tolSq = tol * tol
-    for (i in 0 until screenPts.size - 1) {
-        val a = screenPts[i]
-        val b = screenPts[i + 1]
-        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) return true
-    }
-    if (closed) {
-        val a = screenPts.last()
-        val b = screenPts.first()
-        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) return true
     }
     return false
 }
@@ -1359,12 +1495,18 @@ private fun DrawScope.drawSvgChildren(
     inheritedClickableId: String?,
     hitTargetsOut: MutableList<SvgHitTarget>?,
     activeMaskStack: Set<String>,
+    budget: SvgGeometryBudget,
+    reportGeometryFailure: (nodeId: String, nodeType: String, reason: String) -> Unit,
 ) {
     val nonRenderableTypes = setOf("defs", "linearGradient", "radialGradient", "clipPath", "mask", "title", "stop")
     for (n in nodes) {
         if (n !is TreeNode.Element || n.type in nonRenderableTypes) continue
         val localTransform = PortableV6Spec.parseSvgTransform(n.props["transform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
         val matrix = parentMatrix.times(localTransform)
+        if (!isFiniteAffine(matrix)) {
+            reportGeometryFailure(n.id, n.type, "composed SVG transform overflowed finite floating-point range")
+            continue
+        }
         val nodeOpacity = (inheritedOpacity * ((n.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
         val fillRaw = (n.props["fill"] as? JsonPrimitive)?.content ?: inheritedFill
         val strokeRaw = (n.props["stroke"] as? JsonPrimitive)?.content ?: inheritedStroke
@@ -1373,7 +1515,18 @@ private fun DrawScope.drawSvgChildren(
         val selfClickableId = if ("click" in n.events) n.id else inheritedClickableId
 
         val clipId = extractUrlRefId((n.props["clipPath"] as? JsonPrimitive)?.content)
-        val clipCanvasPath = clipId?.let { defs.clipPaths[it] }?.let { buildClipCanvasPath(it, matrix) }
+        val clipDefs = clipId?.let { defs.clipPaths[it] }
+        val clipResult = clipDefs?.let { buildClipCanvasPath(it, matrix, budget) }
+        if (clipResult?.failureReason != null) {
+            reportGeometryFailure(n.id, n.type, clipResult.failureReason)
+            continue
+        }
+        val clipCanvasPath = clipResult?.path
+        if (clipDefs != null && clipCanvasPath == null) {
+            // Empty `<clipPath>` clips everything out per SVG spec; fail closed rather than drawing unclipped.
+            continue
+        }
+
         val maskId = extractUrlRefId((n.props["mask"] as? JsonPrimitive)?.content)
         val maskEl = maskId?.takeIf { it !in activeMaskStack }?.let { defs.masks[it] }
         val maskRegionPath: Path? = if (maskEl != null) {
@@ -1382,7 +1535,12 @@ private fun DrawScope.drawSvgChildren(
             val mw = maskEl.props["width"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbW)
             val mh = maskEl.props["height"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbH)
             if (mw <= 0.0 || mh <= 0.0) continue
-            buildTransformedRectPath(mx, my, mw, mh, 0.0, 0.0, matrix)
+            val maskParsed = buildTransformedRectParsed(mx, my, mw, mh, 0.0, 0.0, matrix, budget)
+            if (maskParsed.failureReason != null) {
+                reportGeometryFailure(n.id, n.type, "mask region: ${maskParsed.failureReason}")
+                continue
+            }
+            maskParsed.path
         } else {
             null
         }
@@ -1406,13 +1564,33 @@ private fun DrawScope.drawSvgChildren(
                     inheritedClickableId = selfClickableId,
                     hitTargetsOut = hitTargetsOut,
                     activeMaskStack = activeMaskStack,
+                    budget = budget,
+                    reportGeometryFailure = reportGeometryFailure,
                 )
                 return@body
             }
 
             val fillOpacity = (nodeOpacity * ((n.props["fillOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
             val strokeOpacity = (nodeOpacity * ((n.props["strokeOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
-            val scaleApprox = hypot(matrix.a, matrix.b).takeIf { it > 1e-6 } ?: 1.0
+            val scaleXAxis = hypot(matrix.a, matrix.b)
+            val scaleYAxis = hypot(matrix.c, matrix.d)
+            val maxAxisScale = max(scaleXAxis, scaleYAxis)
+            if (!maxAxisScale.isFinite()) {
+                reportGeometryFailure(n.id, n.type, "composed SVG scale overflowed finite floating-point range")
+                return@body
+            }
+            val scaleApprox = scaleXAxis.takeIf { it > 1e-6 } ?: (scaleYAxis.takeIf { it > 1e-6 } ?: 1.0)
+            val strokeWidthScaled = strokeWidthRaw * maxAxisScale
+            if (strokeRaw != null && strokeRaw != "none" && strokeWidthRaw > 0.0 &&
+                (!strokeWidthScaled.isFinite() || strokeWidthScaled > MAX_SAFE_SCREEN_COORD_PX)
+            ) {
+                reportGeometryFailure(
+                    n.id,
+                    n.type,
+                    "transformed strokeWidth exceeds safe finite screen range (±${MAX_SAFE_SCREEN_COORD_PX.toLong()}px)",
+                )
+                return@body
+            }
             val strokeW = (strokeWidthRaw * scaleApprox).toFloat()
             val strokeCap = when ((n.props["strokeLinecap"] as? JsonPrimitive)?.content) {
                 "round" -> StrokeCap.Round
@@ -1426,13 +1604,22 @@ private fun DrawScope.drawSvgChildren(
             }
             val dashRaw = (n.props["strokeDasharray"] as? JsonPrimitive)?.content
             val dashIntervals = dashRaw
-                ?.let { Regex("[-+]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(it).mapNotNull { m -> m.value.toFloatOrNull() }.filter { v -> v > 0f }.toList() }
+                ?.let { Regex("[-+]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(it).mapNotNull { m -> m.value.toDoubleOrNull() }.filter { v -> v > 0.0 }.toList() }
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { rawList ->
                     val evenList = if (rawList.size % 2 == 1) rawList + rawList else rawList
-                    FloatArray(evenList.size) { idx -> (evenList[idx] * scaleApprox.toFloat()).coerceAtLeast(1f) }
+                    if (evenList.any { v -> !(v * scaleApprox).isFinite() || v * scaleApprox > MAX_SAFE_SCREEN_COORD_PX }) {
+                        null
+                    } else {
+                        FloatArray(evenList.size) { idx -> (evenList[idx] * scaleApprox).toFloat().coerceAtLeast(1f) }
+                    }
                 }
-            val dashOffset = (parseSvgLengthPx(n.props["strokeDashoffset"], 0f) * scaleApprox.toFloat())
+            val dashOffsetDouble = parseSvgLengthPx(n.props["strokeDashoffset"], 0f).toDouble() * scaleApprox
+            val dashOffset = if (dashOffsetDouble.isFinite() && abs(dashOffsetDouble) <= MAX_SAFE_SCREEN_COORD_PX) {
+                dashOffsetDouble.toFloat()
+            } else {
+                0f
+            }
             val pathEffect = dashIntervals?.let { PathEffect.dashPathEffect(it, dashOffset) }
             val strokeStyle = Stroke(width = strokeW, cap = strokeCap, join = strokeJoin, pathEffect = pathEffect)
 
@@ -1477,7 +1664,11 @@ private fun DrawScope.drawSvgChildren(
                     if (w > 0.0 && h > 0.0) {
                         val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
                         val ry = parseSvgLengthPx(n.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
-                        val rectParsed = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix)
+                        val rectParsed = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix, budget)
+                        if (rectParsed.failureReason != null) {
+                            reportGeometryFailure(n.id, n.type, rectParsed.failureReason)
+                            return@body
+                        }
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, fillOpacity) }
                         if (fillBrush != null) drawPath(rectParsed.path, brush = fillBrush)
                         else if (fillColor != null) drawPath(rectParsed.path, color = fillColor)
@@ -1492,7 +1683,11 @@ private fun DrawScope.drawSvgChildren(
                     val cy = parseSvgLengthPx(n.props["cy"], 0f).toDouble()
                     val r = parseSvgLengthPx(n.props["r"], 0f).toDouble()
                     if (r > 0.0) {
-                        val circleParsed = buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix)
+                        val circleParsed = buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix, budget)
+                        if (circleParsed.failureReason != null) {
+                            reportGeometryFailure(n.id, n.type, circleParsed.failureReason)
+                            return@body
+                        }
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, fillOpacity) }
                         if (fillBrush != null) drawPath(circleParsed.path, brush = fillBrush)
                         else if (fillColor != null) drawPath(circleParsed.path, color = fillColor)
@@ -1508,7 +1703,11 @@ private fun DrawScope.drawSvgChildren(
                     val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble()
                     val ry = parseSvgLengthPx(n.props["ry"], 0f).toDouble()
                     if (rx > 0.0 && ry > 0.0) {
-                        val ellipseParsed = buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix)
+                        val ellipseParsed = buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix, budget)
+                        if (ellipseParsed.failureReason != null) {
+                            reportGeometryFailure(n.id, n.type, ellipseParsed.failureReason)
+                            return@body
+                        }
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, fillOpacity) }
                         if (fillBrush != null) drawPath(ellipseParsed.path, brush = fillBrush)
                         else if (fillColor != null) drawPath(ellipseParsed.path, color = fillColor)
@@ -1524,23 +1723,18 @@ private fun DrawScope.drawSvgChildren(
                     val x2 = parseSvgLengthPx(n.props["x2"], 0f).toDouble()
                     val y2 = parseSvgLengthPx(n.props["y2"], 0f).toDouble()
                     val pts = listOf(x1 to y1, x2 to y2)
-                    val parsed = buildPointsCanvasPath(pts, matrix, closed = false)
+                    val parsed = buildPointsCanvasPath(pts, matrix, closed = false, budget = budget)
+                    if (parsed.failureReason != null) {
+                        reportGeometryFailure(n.id, n.type, parsed.failureReason)
+                        return@body
+                    }
                     val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
                     val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
                     val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
                     val hasStroke = (strokeBrush != null || strokeColor != null) && strokeW > 0f
                     if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                     else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
-                    if (hasStroke && selfClickableId != null && hitTargetsOut != null) {
-                        hitTargetsOut.add(
-                            SvgHitTarget(
-                                nodeId = selfClickableId,
-                                hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
-                                    polylineContainsOffset(pts, matrix, closed = false, pt = pt, halfStrokePx = strokeW * 0.5f)
-                                },
-                            ),
-                        )
-                    }
+                    registerPathHitTarget(parsed, hasFill = false, hasStroke = hasStroke)
                 }
                 "polyline", "polygon" -> {
                     val fillRule = if ((n.props["fillRule"] as? JsonPrimitive)?.content == "evenodd") {
@@ -1551,7 +1745,11 @@ private fun DrawScope.drawSvgChildren(
                     val pts = parseSvgPointsList((n.props["points"] as? JsonPrimitive)?.content.orEmpty())
                     val isClosed = n.type == "polygon"
                     if (pts.size >= 2) {
-                        val parsed = buildPointsCanvasPath(pts, matrix, closed = isClosed, fillRule = fillRule)
+                        val parsed = buildPointsCanvasPath(pts, matrix, closed = isClosed, fillRule = fillRule, budget = budget)
+                        if (parsed.failureReason != null) {
+                            reportGeometryFailure(n.id, n.type, parsed.failureReason)
+                            return@body
+                        }
                         val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
                         val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
                         val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, fillOpacity) }
@@ -1577,7 +1775,7 @@ private fun DrawScope.drawSvgChildren(
                                     nodeId = selfClickableId,
                                     hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
                                         (hasFill && pathContainsOffset(closedFillPath, pt)) ||
-                                            (hasStroke && polylineContainsOffset(pts, matrix, closed = isClosed, pt = pt, halfStrokePx = strokeW * 0.5f))
+                                            (hasStroke && strokeSegmentsContainOffset(parsed.strokeSegments, pt, strokeW * 0.5f))
                                     },
                                 ),
                             )
@@ -1591,7 +1789,11 @@ private fun DrawScope.drawSvgChildren(
                     } else {
                         PathFillType.NonZero
                     }
-                    val parsed = parseSvgPathWithMatrix(d, matrix, fillRule)
+                    val parsed = parseSvgPathWithMatrix(d, matrix, fillRule, budget)
+                    if (parsed.failureReason != null) {
+                        reportGeometryFailure(n.id, n.type, parsed.failureReason)
+                        return@body
+                    }
                     if (!parsed.path.isEmpty) {
                         val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
                         val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
@@ -1607,15 +1809,30 @@ private fun DrawScope.drawSvgChildren(
                 "text", "tspan" -> {
                     val baseX = parseSvgLengthPx(n.props["x"], 0f).toDouble()
                     val baseY = parseSvgLengthPx(n.props["y"], 12f).toDouble()
+                    val baseFontPxDouble = (parseSvgLengthPx(n.props["fontSize"], 12f).toDouble() * maxAxisScale).coerceAtLeast(6.0)
+                    if (!baseFontPxDouble.isFinite() || baseFontPxDouble > 8192.0) {
+                        reportGeometryFailure(n.id, n.type, "transformed SVG fontSize exceeds safe finite screen range")
+                        return@body
+                    }
                     val baseFontPx = (parseSvgLengthPx(n.props["fontSize"], 12f) * scaleApprox.toFloat()).coerceAtLeast(6f)
                     val baseWeight = parseFontWeight(n.props["fontWeight"]) ?: FontWeight.Normal
                     val anchor = (n.props["textAnchor"] as? JsonPrimitive)?.content ?: "start"
                     val baseTextColor = fillColor ?: currentColor.copy(alpha = fillOpacity.toFloat())
                     val textBoxes = ArrayList<Rect>()
+                    var textOverflowed = false
 
                     fun drawSingleRun(runText: String, lx: Double, ly: Double, fontPx: Float, weight: FontWeight, col: Color, runAnchor: String) {
-                        if (runText.isEmpty()) return
+                        if (runText.isEmpty() || textOverflowed) return
                         val (sxPos, syPos) = matrix.mapPoint(lx, ly)
+                        if (!isSafeScreenPoint(sxPos, syPos) || !fontPx.isFinite() || fontPx > 8192f) {
+                            textOverflowed = true
+                            reportGeometryFailure(
+                                n.id,
+                                n.type,
+                                "transformed SVG text coordinates exceed safe finite screen range (±${MAX_SAFE_SCREEN_COORD_PX.toLong()}px)",
+                            )
+                            return
+                        }
                         val measured = textMeasurer.measure(
                             text = runText,
                             style = TextStyle(
@@ -1641,6 +1858,7 @@ private fun DrawScope.drawSvgChildren(
 
                     var cursorX = baseX
                     for (child in n.children) {
+                        if (textOverflowed) break
                         when (child) {
                             is TreeNode.Text -> {
                                 drawSingleRun(child.text, cursorX, baseY, baseFontPx, baseWeight, baseTextColor, anchor)
@@ -1649,6 +1867,12 @@ private fun DrawScope.drawSvgChildren(
                             is TreeNode.Element -> if (child.type == "tspan") {
                                 val tx = child.props["x"]?.let { parseSvgLengthPx(it, cursorX.toFloat()).toDouble() } ?: cursorX
                                 val ty = child.props["y"]?.let { parseSvgLengthPx(it, baseY.toFloat()).toDouble() } ?: baseY
+                                val tFontPxDouble = child.props["fontSize"]?.let { (parseSvgLengthPx(it, 12f).toDouble() * maxAxisScale).coerceAtLeast(6.0) } ?: baseFontPxDouble
+                                if (!tFontPxDouble.isFinite() || tFontPxDouble > 8192.0) {
+                                    textOverflowed = true
+                                    reportGeometryFailure(child.id, child.type, "transformed SVG fontSize exceeds safe finite screen range")
+                                    break
+                                }
                                 val tFontPx = child.props["fontSize"]?.let { (parseSvgLengthPx(it, 12f) * scaleApprox.toFloat()).coerceAtLeast(6f) } ?: baseFontPx
                                 val tWeight = parseFontWeight(child.props["fontWeight"]) ?: baseWeight
                                 val tAnchor = (child.props["textAnchor"] as? JsonPrimitive)?.content ?: anchor
@@ -1665,7 +1889,7 @@ private fun DrawScope.drawSvgChildren(
                             }
                         }
                     }
-                    if (textBoxes.isNotEmpty() && selfClickableId != null && hitTargetsOut != null) {
+                    if (!textOverflowed && textBoxes.isNotEmpty() && selfClickableId != null && hitTargetsOut != null) {
                         hitTargetsOut.add(
                             SvgHitTarget(
                                 nodeId = selfClickableId,
@@ -1719,6 +1943,8 @@ private fun DrawScope.drawSvgChildren(
                     inheritedClickableId = null,
                     hitTargetsOut = null,
                     activeMaskStack = activeMaskStack + maskId,
+                    budget = budget,
+                    reportGeometryFailure = reportGeometryFailure,
                 )
             }
             drawIntoCanvas { canvas ->
@@ -1735,16 +1961,6 @@ private fun DrawScope.drawSvgChildren(
     }
 }
 
-private fun buildTransformedRectPath(
-    x: Double,
-    y: Double,
-    w: Double,
-    h: Double,
-    rx: Double,
-    ry: Double,
-    matrix: PortableV6Spec.Affine2D,
-): Path = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix).path
-
 private fun buildTransformedRectParsed(
     x: Double,
     y: Double,
@@ -1753,13 +1969,44 @@ private fun buildTransformedRectParsed(
     rx: Double,
     ry: Double,
     matrix: PortableV6Spec.Affine2D,
+    budget: SvgGeometryBudget = SvgGeometryBudget(),
 ): ParsedCanvasPath {
+    if (!isFiniteAffine(matrix)) {
+        return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, failureReason = "non-finite SVG transform matrix")
+    }
+    if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() || !rx.isFinite() || !ry.isFinite()) {
+        return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, failureReason = "non-finite SVG shape geometry")
+    }
     if (rx <= 1e-6 || ry <= 1e-6) {
-        val p = Path()
+        if (!budget.tryConsumeStep()) {
+            return ParsedCanvasPath(
+                Path(), 0.0, 0.0, 0.0, 0.0,
+                failureReason = "SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted",
+            )
+        }
         val (x0, y0) = matrix.mapPoint(x, y)
         val (x1, y1) = matrix.mapPoint(x + w, y)
         val (x2, y2) = matrix.mapPoint(x + w, y + h)
         val (x3, y3) = matrix.mapPoint(x, y + h)
+        if (!isSafeScreenPoint(x0, y0) || !isSafeScreenPoint(x1, y1) ||
+            !isSafeScreenPoint(x2, y2) || !isSafeScreenPoint(x3, y3)
+        ) {
+            return ParsedCanvasPath(
+                Path(), 0.0, 0.0, 0.0, 0.0,
+                failureReason = "transformed SVG rectangle coordinates exceed safe finite screen range (±${MAX_SAFE_SCREEN_COORD_PX.toLong()}px)",
+            )
+        }
+        val savedEmitted = budget.emittedSegments
+        repeat(4) {
+            if (!budget.tryEmitSegment()) {
+                budget.emittedSegments = savedEmitted
+                return ParsedCanvasPath(
+                    Path(), 0.0, 0.0, 0.0, 0.0,
+                    failureReason = "SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted",
+                )
+            }
+        }
+        val p = Path()
         val o0 = Offset(x0.toFloat(), y0.toFloat())
         val o1 = Offset(x1.toFloat(), y1.toFloat())
         val o2 = Offset(x2.toFloat(), y2.toFloat())
@@ -1782,115 +2029,201 @@ private fun buildTransformedRectParsed(
         "L ${x + w} ${y + h - ry} A $rx $ry 0 0 1 ${x + w - rx} ${y + h} " +
         "L ${x + rx} ${y + h} A $rx $ry 0 0 1 $x ${y + h - ry} " +
         "L $x ${y + ry} A $rx $ry 0 0 1 ${x + rx} $y Z"
-    return parseSvgPathWithMatrix(d, matrix, PathFillType.NonZero)
+    return parseSvgPathWithMatrix(d, matrix, PathFillType.NonZero, budget)
 }
 
-private data class ParsedCanvasPath(
+internal data class ParsedCanvasPath(
     val path: Path,
     val minX: Double,
     val minY: Double,
     val maxX: Double,
     val maxY: Double,
     val strokeSegments: List<Pair<Offset, Offset>> = emptyList(),
+    val failureReason: String? = null,
 )
 
-private fun parseSvgPathWithMatrix(
+internal fun parseSvgPathWithMatrix(
     d: String,
     matrix: PortableV6Spec.Affine2D,
     fillType: PathFillType,
+    budget: SvgGeometryBudget = SvgGeometryBudget(),
 ): ParsedCanvasPath {
+    if (!isFiniteAffine(matrix)) {
+        return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, failureReason = "non-finite SVG transform matrix")
+    }
+    val savedEmitted = budget.emittedSegments
     val path = Path().apply { this.fillType = fillType }
     val strokeSegs = ArrayList<Pair<Offset, Offset>>()
     var minX = Double.POSITIVE_INFINITY
     var minY = Double.POSITIVE_INFINITY
     var maxX = Double.NEGATIVE_INFINITY
     var maxY = Double.NEGATIVE_INFINITY
+    var failureReason: String? = null
 
-    fun recordLocal(lx: Double, ly: Double): Pair<Float, Float> {
+    fun fail(reason: String) {
+        if (failureReason == null) failureReason = reason
+    }
+
+    fun recordLocalScreen(lx: Double, ly: Double): Pair<Double, Double>? {
+        if (!lx.isFinite() || !ly.isFinite()) {
+            fail("non-finite SVG path coordinate")
+            return null
+        }
+        val (tx, ty) = matrix.mapPoint(lx, ly)
+        if (!isSafeScreenPoint(tx, ty)) {
+            fail("transformed SVG coordinates exceed safe finite screen range (±${MAX_SAFE_SCREEN_COORD_PX.toLong()}px)")
+            return null
+        }
         if (lx < minX) minX = lx
         if (ly < minY) minY = ly
         if (lx > maxX) maxX = lx
         if (ly > maxY) maxY = ly
-        val (tx, ty) = matrix.mapPoint(lx, ly)
-        return tx.toFloat() to ty.toFloat()
+        return tx to ty
     }
 
-    var curScreen = Offset.Zero
-    var startScreen = Offset.Zero
+    var curScreenX = 0.0
+    var curScreenY = 0.0
+    var startScreenX = 0.0
+    var startScreenY = 0.0
     var hasSubpath = false
 
-    fun addLineScreen(px: Float, py: Float) {
-        val next = Offset(px, py)
+    fun ensureSubpathOrigin(): Boolean {
+        if (hasSubpath) return true
+        val origin = recordLocalScreen(0.0, 0.0) ?: return false
+        curScreenX = origin.first
+        curScreenY = origin.second
+        startScreenX = origin.first
+        startScreenY = origin.second
+        hasSubpath = true
+        return true
+    }
+
+    fun addLineScreen(px: Double, py: Double) {
+        if (!budget.tryConsumeStep()) {
+            fail("SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted")
+            return
+        }
         if (hasSubpath) {
-            strokeSegs.add(curScreen to next)
+            if (!budget.tryEmitSegment()) {
+                fail("SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted")
+                return
+            }
+            strokeSegs.add(Offset(curScreenX.toFloat(), curScreenY.toFloat()) to Offset(px.toFloat(), py.toFloat()))
         } else {
-            startScreen = next
+            startScreenX = px
+            startScreenY = py
             hasSubpath = true
         }
-        curScreen = next
+        curScreenX = px
+        curScreenY = py
     }
 
-    // Adaptive screen-space De Casteljau subdivision with explicit `0.25px` chord flatness bound
-    // (`maxFlatnessSq = 0.0625f`), comfortably below `strokeSegmentsContainOffset`'s `(halfStrokePx + 1.5f).coerceAtLeast(2.5f)`
-    // hit tolerance without inflating touch slop. Each binary split shrinks Bezier chord deviation by 4x,
-    // so `maxSubdivDepth = 14` (`4^14 = 2.68e8` contraction) bounds screen error <= 0.25px across large
-    // coordinates, viewBox/transform scaling, and HiDPI densities.
-    val maxFlatnessPx = 0.25f
-    val maxFlatnessSq = maxFlatnessPx * maxFlatnessPx
-    val maxSubdivDepth = 14
+    // Adaptive screen-space De Casteljau subdivision in `Double`:
+    // - Every transformed point is validated against `±MAX_SAFE_SCREEN_COORD_PX` (`±2^24`) BEFORE native `Path`
+    //   building or subdivision, eliminating `Float`/`Double` overflow and `NaN` recursion.
+    // - Chord flatness bound `0.20px` (`maxFlatnessSq = 0.04`) guarantees <= `0.20px` error for quadratic/cubic
+    //   Beziers and <= `0.25px` total error for elliptical arcs (`<= 0.05px` arc-to-cubic + `<= 0.20px` chord).
+    // - Flatness is checked BEFORE `depth >= budget.maxSubdivDepth`; if either `maxSubdivDepth` or `SvgGeometryBudget`
+    //   is exhausted before meeting flatness, parsing fails closed with a `LIMIT_EXCEEDED` diagnostic rather than
+    //   silently accepting an unverified coarse chord.
+    val maxChordFlatnessPx = 0.20
+    val maxFlatnessSq = maxChordFlatnessPx * maxChordFlatnessPx
 
-    fun subdivideQuadScreen(p0: Offset, p1: Offset, p2: Offset, depth: Int) {
+    fun subdivideQuadScreen(
+        x0: Double, y0: Double,
+        x1: Double, y1: Double,
+        x2: Double, y2: Double,
+        depth: Int,
+    ) {
+        if (failureReason != null) return
+        if (!budget.tryConsumeStep()) {
+            fail("SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted")
+            return
+        }
         // Convex-hull segment distance bound: for all t in [0, 1],
         // dist(Q(t), segment[p0, p2]) <= 0.5 * dist(p1, segment[p0, p2]).
-        val d1Sq = distSqPointToSegment(p1.x, p1.y, p0.x, p0.y, p2.x, p2.y)
-        if (depth >= maxSubdivDepth || 0.25f * d1Sq <= maxFlatnessSq) {
-            strokeSegs.add(p0 to p2)
+        val d1Sq = distSqPointToSegmentDouble(x1, y1, x0, y0, x2, y2)
+        if (d1Sq.isFinite() && 0.25 * d1Sq <= maxFlatnessSq) {
+            if (!budget.tryEmitSegment()) {
+                fail("SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted")
+                return
+            }
+            strokeSegs.add(Offset(x0.toFloat(), y0.toFloat()) to Offset(x2.toFloat(), y2.toFloat()))
             return
         }
-        val q0 = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
-        val q1 = Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f)
-        val mid = Offset((q0.x + q1.x) * 0.5f, (q0.y + q1.y) * 0.5f)
-        subdivideQuadScreen(p0, q0, mid, depth + 1)
-        subdivideQuadScreen(mid, q1, p2, depth + 1)
+        if (depth >= budget.maxSubdivDepth) {
+            fail("SVG curve exceeded max subdivision depth (${budget.maxSubdivDepth}) before meeting 0.25px screen flatness")
+            return
+        }
+        val q0x = (x0 + x1) * 0.5
+        val q0y = (y0 + y1) * 0.5
+        val q1x = (x1 + x2) * 0.5
+        val q1y = (y1 + y2) * 0.5
+        val midX = (q0x + q1x) * 0.5
+        val midY = (q0y + q1y) * 0.5
+        subdivideQuadScreen(x0, y0, q0x, q0y, midX, midY, depth + 1)
+        if (failureReason != null) return
+        subdivideQuadScreen(midX, midY, q1x, q1y, x2, y2, depth + 1)
     }
 
-    fun subdivideCubicScreen(p0: Offset, p1: Offset, p2: Offset, p3: Offset, depth: Int) {
+    fun subdivideCubicScreen(
+        x0: Double, y0: Double,
+        x1: Double, y1: Double,
+        x2: Double, y2: Double,
+        x3: Double, y3: Double,
+        depth: Int,
+    ) {
+        if (failureReason != null) return
+        if (!budget.tryConsumeStep()) {
+            fail("SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted")
+            return
+        }
         // Convex-hull segment distance bound: for all t in [0, 1],
         // dist(B(t), segment[p0, p3]) <= 0.75 * max(dist(p1, segment[p0, p3]), dist(p2, segment[p0, p3])).
-        val d1Sq = distSqPointToSegment(p1.x, p1.y, p0.x, p0.y, p3.x, p3.y)
-        val d2Sq = distSqPointToSegment(p2.x, p2.y, p0.x, p0.y, p3.x, p3.y)
+        val d1Sq = distSqPointToSegmentDouble(x1, y1, x0, y0, x3, y3)
+        val d2Sq = distSqPointToSegmentDouble(x2, y2, x0, y0, x3, y3)
         val worstSq = max(d1Sq, d2Sq)
-        if (depth >= maxSubdivDepth || 0.5625f * worstSq <= maxFlatnessSq) {
-            strokeSegs.add(p0 to p3)
+        if (d1Sq.isFinite() && d2Sq.isFinite() && 0.5625 * worstSq <= maxFlatnessSq) {
+            if (!budget.tryEmitSegment()) {
+                fail("SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted")
+                return
+            }
+            strokeSegs.add(Offset(x0.toFloat(), y0.toFloat()) to Offset(x3.toFloat(), y3.toFloat()))
             return
         }
-        val q0 = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
-        val q1 = Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f)
-        val q2 = Offset((p2.x + p3.x) * 0.5f, (p2.y + p3.y) * 0.5f)
-        val r0 = Offset((q0.x + q1.x) * 0.5f, (q0.y + q1.y) * 0.5f)
-        val r1 = Offset((q1.x + q2.x) * 0.5f, (q1.y + q2.y) * 0.5f)
-        val mid = Offset((r0.x + r1.x) * 0.5f, (r0.y + r1.y) * 0.5f)
-        subdivideCubicScreen(p0, q0, r0, mid, depth + 1)
-        subdivideCubicScreen(mid, r1, q2, p3, depth + 1)
+        if (depth >= budget.maxSubdivDepth) {
+            fail("SVG curve exceeded max subdivision depth (${budget.maxSubdivDepth}) before meeting 0.25px screen flatness")
+            return
+        }
+        val q0x = (x0 + x1) * 0.5
+        val q0y = (y0 + y1) * 0.5
+        val q1x = (x1 + x2) * 0.5
+        val q1y = (y1 + y2) * 0.5
+        val q2x = (x2 + x3) * 0.5
+        val q2y = (y2 + y3) * 0.5
+        val r0x = (q0x + q1x) * 0.5
+        val r0y = (q0y + q1y) * 0.5
+        val r1x = (q1x + q2x) * 0.5
+        val r1y = (q1y + q2y) * 0.5
+        val midX = (r0x + r1x) * 0.5
+        val midY = (r0y + r1y) * 0.5
+        subdivideCubicScreen(x0, y0, q0x, q0y, r0x, r0y, midX, midY, depth + 1)
+        if (failureReason != null) return
+        subdivideCubicScreen(midX, midY, r1x, r1y, q2x, q2y, x3, y3, depth + 1)
     }
 
-    fun addQuadScreen(c1x: Float, c1y: Float, px: Float, py: Float) {
-        val p0 = curScreen
-        val p1 = Offset(c1x, c1y)
-        val p2 = Offset(px, py)
-        subdivideQuadScreen(p0, p1, p2, 0)
-        curScreen = p2
-        hasSubpath = true
+    fun addQuadScreen(c1x: Double, c1y: Double, px: Double, py: Double) {
+        if (!ensureSubpathOrigin()) return
+        subdivideQuadScreen(curScreenX, curScreenY, c1x, c1y, px, py, 0)
+        curScreenX = px
+        curScreenY = py
     }
 
-    fun addCubicScreen(c1x: Float, c1y: Float, c2x: Float, c2y: Float, px: Float, py: Float) {
-        val p0 = curScreen
-        val p1 = Offset(c1x, c1y)
-        val p2 = Offset(c2x, c2y)
-        val p3 = Offset(px, py)
-        subdivideCubicScreen(p0, p1, p2, p3, 0)
-        curScreen = p3
-        hasSubpath = true
+    fun addCubicScreen(c1x: Double, c1y: Double, c2x: Double, c2y: Double, px: Double, py: Double) {
+        if (!ensureSubpathOrigin()) return
+        subdivideCubicScreen(curScreenX, curScreenY, c1x, c1y, c2x, c2y, px, py, 0)
+        curScreenX = px
+        curScreenY = py
     }
 
     val s = d.trim()
@@ -1948,7 +2281,7 @@ private fun parseSvgPathWithMatrix(
     var lastCtrlY = 0.0
     var lastCmd = ' '
 
-    while (i < n) {
+    while (i < n && failureReason == null) {
         skipWs()
         if (i >= n) break
         val rawCmd = s[i]
@@ -1956,10 +2289,17 @@ private fun parseSvgPathWithMatrix(
         i++
         if (rawCmd == 'Z' || rawCmd == 'z') {
             path.close()
-            if (hasSubpath && curScreen != startScreen) {
-                strokeSegs.add(curScreen to startScreen)
+            if (hasSubpath && (curScreenX != startScreenX || curScreenY != startScreenY)) {
+                if (!budget.tryEmitSegment()) {
+                    fail("SVG stroke segment budget (${budget.maxStrokeSegments} segments) exhausted")
+                    break
+                }
+                strokeSegs.add(
+                    Offset(curScreenX.toFloat(), curScreenY.toFloat()) to Offset(startScreenX.toFloat(), startScreenY.toFloat()),
+                )
             }
-            curScreen = startScreen
+            curScreenX = startScreenX
+            curScreenY = startScreenY
             curX = startX
             curY = startY
             lastCtrlX = curX
@@ -1968,7 +2308,7 @@ private fun parseSvgPathWithMatrix(
             continue
         }
         var cmd = rawCmd
-        while (true) {
+        while (failureReason == null) {
             skipWs()
             if (i >= n || isCmd(s[i])) break
             if (s[i] == ',') i++
@@ -1976,13 +2316,19 @@ private fun parseSvgPathWithMatrix(
                 'M', 'm' -> {
                     val nx = readNum() ?: break
                     val ny = readNum() ?: break
+                    if (!budget.tryConsumeStep()) {
+                        fail("SVG curve flattening work budget (${budget.maxFlattenSteps} steps) exhausted")
+                        break
+                    }
                     curX = if (cmd == 'm') curX + nx else nx
                     curY = if (cmd == 'm') curY + ny else ny
                     startX = curX; startY = curY
-                    val (px, py) = recordLocal(curX, curY)
-                    path.moveTo(px, py)
-                    curScreen = Offset(px, py)
-                    startScreen = curScreen
+                    val (px, py) = recordLocalScreen(curX, curY) ?: break
+                    path.moveTo(px.toFloat(), py.toFloat())
+                    curScreenX = px
+                    curScreenY = py
+                    startScreenX = px
+                    startScreenY = py
                     hasSubpath = true
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
@@ -1991,28 +2337,31 @@ private fun parseSvgPathWithMatrix(
                 'L', 'l' -> {
                     val nx = readNum() ?: break
                     val ny = readNum() ?: break
+                    if (!ensureSubpathOrigin()) break
                     curX = if (cmd == 'l') curX + nx else nx
                     curY = if (cmd == 'l') curY + ny else ny
-                    val (px, py) = recordLocal(curX, curY)
-                    path.lineTo(px, py)
+                    val (px, py) = recordLocalScreen(curX, curY) ?: break
+                    path.lineTo(px.toFloat(), py.toFloat())
                     addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                 }
                 'H', 'h' -> {
                     val nx = readNum() ?: break
+                    if (!ensureSubpathOrigin()) break
                     curX = if (cmd == 'h') curX + nx else nx
-                    val (px, py) = recordLocal(curX, curY)
-                    path.lineTo(px, py)
+                    val (px, py) = recordLocalScreen(curX, curY) ?: break
+                    path.lineTo(px.toFloat(), py.toFloat())
                     addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
                 }
                 'V', 'v' -> {
                     val ny = readNum() ?: break
+                    if (!ensureSubpathOrigin()) break
                     curY = if (cmd == 'v') curY + ny else ny
-                    val (px, py) = recordLocal(curX, curY)
-                    path.lineTo(px, py)
+                    val (px, py) = recordLocalScreen(curX, curY) ?: break
+                    path.lineTo(px.toFloat(), py.toFloat())
                     addLineScreen(px, py)
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
@@ -2024,10 +2373,11 @@ private fun parseSvgPathWithMatrix(
                     val y2 = (readNum() ?: break).let { if (cmd == 'c') curY + it else it }
                     val x = (readNum() ?: break).let { if (cmd == 'c') curX + it else it }
                     val y = (readNum() ?: break).let { if (cmd == 'c') curY + it else it }
-                    val (p1x, p1y) = recordLocal(x1, y1)
-                    val (p2x, p2y) = recordLocal(x2, y2)
-                    val (px, py) = recordLocal(x, y)
-                    path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                    if (!ensureSubpathOrigin()) break
+                    val (p1x, p1y) = recordLocalScreen(x1, y1) ?: break
+                    val (p2x, p2y) = recordLocalScreen(x2, y2) ?: break
+                    val (px, py) = recordLocalScreen(x, y) ?: break
+                    path.cubicTo(p1x.toFloat(), p1y.toFloat(), p2x.toFloat(), p2y.toFloat(), px.toFloat(), py.toFloat())
                     addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x2; lastCtrlY = y2
@@ -2040,10 +2390,11 @@ private fun parseSvgPathWithMatrix(
                     val y2 = (readNum() ?: break).let { if (cmd == 's') curY + it else it }
                     val x = (readNum() ?: break).let { if (cmd == 's') curX + it else it }
                     val y = (readNum() ?: break).let { if (cmd == 's') curY + it else it }
-                    val (p1x, p1y) = recordLocal(x1, y1)
-                    val (p2x, p2y) = recordLocal(x2, y2)
-                    val (px, py) = recordLocal(x, y)
-                    path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                    if (!ensureSubpathOrigin()) break
+                    val (p1x, p1y) = recordLocalScreen(x1, y1) ?: break
+                    val (p2x, p2y) = recordLocalScreen(x2, y2) ?: break
+                    val (px, py) = recordLocalScreen(x, y) ?: break
+                    path.cubicTo(p1x.toFloat(), p1y.toFloat(), p2x.toFloat(), p2y.toFloat(), px.toFloat(), py.toFloat())
                     addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x2; lastCtrlY = y2
@@ -2054,9 +2405,10 @@ private fun parseSvgPathWithMatrix(
                     val y1 = (readNum() ?: break).let { if (cmd == 'q') curY + it else it }
                     val x = (readNum() ?: break).let { if (cmd == 'q') curX + it else it }
                     val y = (readNum() ?: break).let { if (cmd == 'q') curY + it else it }
-                    val (p1x, p1y) = recordLocal(x1, y1)
-                    val (px, py) = recordLocal(x, y)
-                    path.quadraticTo(p1x, p1y, px, py)
+                    if (!ensureSubpathOrigin()) break
+                    val (p1x, p1y) = recordLocalScreen(x1, y1) ?: break
+                    val (px, py) = recordLocalScreen(x, y) ?: break
+                    path.quadraticTo(p1x.toFloat(), p1y.toFloat(), px.toFloat(), py.toFloat())
                     addQuadScreen(p1x, p1y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x1; lastCtrlY = y1
@@ -2067,9 +2419,10 @@ private fun parseSvgPathWithMatrix(
                     val y1 = if (lastCmd in "QqTt") 2.0 * curY - lastCtrlY else curY
                     val x = (readNum() ?: break).let { if (cmd == 't') curX + it else it }
                     val y = (readNum() ?: break).let { if (cmd == 't') curY + it else it }
-                    val (p1x, p1y) = recordLocal(x1, y1)
-                    val (px, py) = recordLocal(x, y)
-                    path.quadraticTo(p1x, p1y, px, py)
+                    if (!ensureSubpathOrigin()) break
+                    val (p1x, p1y) = recordLocalScreen(x1, y1) ?: break
+                    val (px, py) = recordLocalScreen(x, y) ?: break
+                    path.quadraticTo(p1x.toFloat(), p1y.toFloat(), px.toFloat(), py.toFloat())
                     addQuadScreen(p1x, p1y, px, py)
                     curX = x; curY = y
                     lastCtrlX = x1; lastCtrlY = y1
@@ -2083,13 +2436,29 @@ private fun parseSvgPathWithMatrix(
                     val sweep = readFlag() ?: break
                     val x = (readNum() ?: break).let { if (cmd == 'a') curX + it else it }
                     val y = (readNum() ?: break).let { if (cmd == 'a') curY + it else it }
-                    appendArcAsCubics(curX, curY, rx, ry, xRot, largeArc == 1, sweep == 1, x, y) { c1x, c1y, c2x, c2y, ex, ey ->
-                        val (p1x, p1y) = recordLocal(c1x, c1y)
-                        val (p2x, p2y) = recordLocal(c2x, c2y)
-                        val (px, py) = recordLocal(ex, ey)
-                        path.cubicTo(p1x, p1y, p2x, p2y, px, py)
+                    if (!ensureSubpathOrigin()) break
+                    appendArcAsCubics(
+                        x0 = curX,
+                        y0 = curY,
+                        rxIn = rx,
+                        ryIn = ry,
+                        xAxisRotDeg = xRot,
+                        largeArc = largeArc == 1,
+                        sweep = sweep == 1,
+                        x1 = x,
+                        y1 = y,
+                        matrix = matrix,
+                        maxSegmentsCap = budget.maxFlattenSteps,
+                        onFail = ::fail,
+                    ) { c1x, c1y, c2x, c2y, ex, ey ->
+                        if (failureReason != null) return@appendArcAsCubics
+                        val (p1x, p1y) = recordLocalScreen(c1x, c1y) ?: return@appendArcAsCubics
+                        val (p2x, p2y) = recordLocalScreen(c2x, c2y) ?: return@appendArcAsCubics
+                        val (px, py) = recordLocalScreen(ex, ey) ?: return@appendArcAsCubics
+                        path.cubicTo(p1x.toFloat(), p1y.toFloat(), p2x.toFloat(), p2y.toFloat(), px.toFloat(), py.toFloat())
                         addCubicScreen(p1x, p1y, p2x, p2y, px, py)
                     }
+                    if (failureReason != null) break
                     curX = x; curY = y
                     lastCtrlX = curX; lastCtrlY = curY
                     lastCmd = cmd
@@ -2097,6 +2466,10 @@ private fun parseSvgPathWithMatrix(
                 else -> break
             }
         }
+    }
+    if (failureReason != null) {
+        budget.emittedSegments = savedEmitted
+        return ParsedCanvasPath(Path(), 0.0, 0.0, 0.0, 0.0, emptyList(), failureReason = failureReason)
     }
     if (!minX.isFinite()) {
         minX = 0.0; minY = 0.0; maxX = 0.0; maxY = 0.0
@@ -2114,11 +2487,20 @@ private fun appendArcAsCubics(
     sweep: Boolean,
     x1: Double,
     y1: Double,
+    matrix: PortableV6Spec.Affine2D,
+    maxSegmentsCap: Int,
+    onFail: (String) -> Unit,
     emitCubic: (Double, Double, Double, Double, Double, Double) -> Unit,
 ) {
-    if ((x0 == x1 && y0 == y1)) return
-    var rx = kotlin.math.abs(rxIn)
-    var ry = kotlin.math.abs(ryIn)
+    if (!x0.isFinite() || !y0.isFinite() || !rxIn.isFinite() || !ryIn.isFinite() ||
+        !xAxisRotDeg.isFinite() || !x1.isFinite() || !y1.isFinite()
+    ) {
+        onFail("non-finite SVG arc parameters")
+        return
+    }
+    if (x0 == x1 && y0 == y1) return
+    var rx = abs(rxIn)
+    var ry = abs(ryIn)
     if (rx < 1e-9 || ry < 1e-9) {
         emitCubic(x0, y0, x1, y1, x1, y1)
         return
@@ -2132,6 +2514,10 @@ private fun appendArcAsCubics(
     val y1p = -sinPhi * dx2 + cosPhi * dy2
 
     val lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if (!lambda.isFinite()) {
+        onFail("SVG arc radius scaling overflowed finite range")
+        return
+    }
     if (lambda > 1.0) {
         val s = kotlin.math.sqrt(lambda)
         rx *= s
@@ -2152,7 +2538,7 @@ private fun appendArcAsCubics(
 
     fun vecAngle(ux: Double, uy: Double, vx: Double, vy: Double): Double {
         val dot = ux * vx + uy * vy
-        val len = (kotlin.math.hypot(ux, uy) * kotlin.math.hypot(vx, vy)).coerceAtLeast(1e-12)
+        val len = (hypot(ux, uy) * hypot(vx, vy)).coerceAtLeast(1e-12)
         val ang = kotlin.math.acos((dot / len).coerceIn(-1.0, 1.0))
         return if (ux * vy - uy * vx < 0.0) -ang else ang
     }
@@ -2162,7 +2548,25 @@ private fun appendArcAsCubics(
     if (!sweep && dTheta > 0.0) dTheta -= 2.0 * kotlin.math.PI
     if (sweep && dTheta < 0.0) dTheta += 2.0 * kotlin.math.PI
 
-    val segments = kotlin.math.ceil(kotlin.math.abs(dTheta) / (kotlin.math.PI * 0.25)).toInt().coerceAtLeast(1)
+    val maxScale = max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
+    val screenR = max(rx, ry) * maxScale
+    if (!cx.isFinite() || !cy.isFinite() || !theta1.isFinite() || !dTheta.isFinite() || !screenR.isFinite()) {
+        onFail("transformed SVG arc geometry overflowed finite floating-point range")
+        return
+    }
+    // Bound arc-to-cubic radial approximation error `(4/27) * (step/4)^6 * screenR <= 0.05px` so that
+    // combined with `0.20px` cubic chord flattening, total screen-space arc error never exceeds `0.25px`.
+    val maxStepAngle = if (screenR <= 5_000.0) {
+        kotlin.math.PI * 0.25
+    } else {
+        (4.0 * (0.05 * 27.0 / (4.0 * screenR)).pow(1.0 / 6.0)).coerceAtMost(kotlin.math.PI * 0.25)
+    }
+    val rawSegments = kotlin.math.ceil(abs(dTheta) / maxStepAngle)
+    if (!rawSegments.isFinite() || rawSegments > maxSegmentsCap.toDouble()) {
+        onFail("SVG arc subdivision exceeded work budget ($maxSegmentsCap steps)")
+        return
+    }
+    val segments = rawSegments.toInt().coerceAtLeast(1)
     val step = dTheta / segments
     val alpha = (4.0 / 3.0) * kotlin.math.tan(step * 0.25)
 

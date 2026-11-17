@@ -8,6 +8,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
@@ -26,9 +27,11 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.use
 import build.raft.sprout.protocol.Catalog
 import build.raft.sprout.protocol.ComponentSpec
+import build.raft.sprout.protocol.DiagnosticOrigin
 import build.raft.sprout.protocol.DroppedOperationReason
 import build.raft.sprout.protocol.GENUI_TREE_PROTOCOL_V1
 import build.raft.sprout.protocol.OpenPolicy
+import build.raft.sprout.protocol.PortableV6Spec
 import build.raft.sprout.protocol.PropSchema
 import build.raft.sprout.protocol.ProtocolDiagnostic
 import build.raft.sprout.protocol.RAFT_UI_CATALOG
@@ -1084,7 +1087,7 @@ class SproutComposeRendererTest {
         SproutEngine.prepare().use { engine ->
             // Part A (`1400x1200` desktop viewport, Density 1f):
             // - Exact P11-3c 1000x1000 cubic `M 0 0 C 0 1000 1000 1000 1000 0` (`strokeWidth={2}`):
-            //   hits at t=15/32 `(453.18604f, 747.0703f)`, t=1/32 `(4.486084f, 90.911865f)`, and non-dyadic t=1/3 `(259.25925f, 666.6667f)`
+            //   hits at t=15/32 `(453.18604f, 747.0703f)`, t=1/32 `(2.8686523f, 90.820312f)`, and non-dyadic t=1/3 `(259.25925f, 666.6667f)`
             //   (which is never a binary De Casteljau split endpoint at any depth!), while rejecting nearby off-stroke `(453.18604f, 740f)`.
             // - Quadratic control `M 0 0 Q 500 900 1000 0` (`strokeWidth={2}`) at non-dyadic t=1/3 `(333.33334f, 400f)` vs off-stroke `(333.33334f, 408f)`.
             // - Multi-subpath open + closed control `M 40 920 L 180 920 M 760 880 L 920 880 L 920 960 L 760 960 Z`:
@@ -1139,11 +1142,16 @@ class SproutComposeRendererTest {
                         waitForIdle()
                     }
 
-                    // 1. Exact P11-3c cubic centerline points: t=15/32, t=1/32, and non-dyadic t=1/3
+                    // 1. Exact P11-3c cubic centerline points:
+                    //    - t=15/32 -> (453.18604, 747.0703)
+                    //    - t=1/32  -> (94000/32768, 2976000/32768) = (2.86865234375, 90.8203125)
+                    //    - t=1/3   -> (7000/27, 18000/27) = (259.25925, 666.6667) (non-dyadic!)
                     tapAt(453.18604f, 747.0703f) // t = 15/32 (missed 16-segment chords by 2.93px!)
                     onNodeWithText("cubic:1 quad:0 multi:0").assertExists()
 
-                    tapAt(4.486084f, 90.911865f) // t = 1/32 (missed 16-segment chords by 2.928px!)
+                    tapAt(10.0f, 90.820312f) // ~7.13px horizontally off t=1/32 -> MUST miss!
+                    onNodeWithText("cubic:1 quad:0 multi:0").assertExists()
+                    tapAt(2.8686523f, 90.820312f) // exact t = 1/32 (missed 16-segment chords by 2.928px!)
                     onNodeWithText("cubic:2 quad:0 multi:0").assertExists()
 
                     tapAt(259.25925f, 666.6667f) // t = 1/3 (never a 2^-k binary split endpoint!)
@@ -1234,6 +1242,238 @@ class SproutComposeRendererTest {
                     }
                     waitForIdle()
                     onNodeWithText("denseHits:1").assertExists()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun svgExtremeTransformsAndCurveBudgetsFailClosedWithDiagnosticsWhilePreservingNormalSiblings() {
+        // 1. Direct white-box budget & invariant checks on `parseSvgPathWithMatrix`:
+        // (a) 8 nested `scale(1000000)` (`1e48` scale, valid under validator!) aborts BEFORE subdividing (`visitedSteps == 1` for `M 0 0`).
+        var extremeMatrix = PortableV6Spec.Affine2D.IDENTITY
+        repeat(8) { extremeMatrix = extremeMatrix.times(PortableV6Spec.Affine2D.scale(1_000_000.0)) }
+        val overflowBudget = SvgGeometryBudget()
+        val overflowParsed = parseSvgPathWithMatrix(
+            d = "M 0 0 C 0 10 10 10 10 0",
+            matrix = extremeMatrix,
+            fillType = PathFillType.NonZero,
+            budget = overflowBudget,
+        )
+        assertTrue(overflowParsed.failureReason != null, "1e48 scaled curve must fail closed")
+        assertTrue(overflowParsed.strokeSegments.isEmpty(), "overflowed curve must not emit NaN/unverified segments")
+        assertEquals(1, overflowBudget.visitedSteps, "overflow must be rejected before De Casteljau recursion")
+        assertEquals(0, overflowBudget.emittedSegments)
+
+        // (b) Finite screen-space curve (`12,000,000px <= MAX_SAFE_SCREEN_COORD_PX`) that reaches `DEFAULT_MAX_SUBDIV_DEPTH` (12)
+        //     with residual chord deviation `0.536px > 0.20px` fails closed instead of accepting the coarse chord.
+        val depthBudget = SvgGeometryBudget()
+        val depthParsed = parseSvgPathWithMatrix(
+            d = "M 0 0 C 0 1000000 1000000 1000000 1000000 0",
+            matrix = PortableV6Spec.Affine2D.scale(12.0),
+            fillType = PathFillType.NonZero,
+            budget = depthBudget,
+        )
+        assertTrue(
+            depthParsed.failureReason?.contains("max subdivision depth") == true,
+            "Expected subdivision-depth failure, got: ${depthParsed.failureReason}",
+        )
+        assertTrue(depthParsed.strokeSegments.isEmpty(), "depth-exhausted curve must not emit unverified coarse chords")
+        assertEquals(0, depthBudget.emittedSegments)
+        assertTrue(depthBudget.visitedSteps <= DEFAULT_MAX_SUBDIV_DEPTH + 2)
+
+        // (c) Finite curve `900,000px` individually converges below `maxSubdivDepth`, while multiple such curves share
+        //     one `SvgGeometryBudget` and fail closed once `DEFAULT_MAX_SVG_FLATTEN_STEPS` / `DEFAULT_MAX_SVG_STROKE_SEGMENTS` is reached.
+        val singleLarge = parseSvgPathWithMatrix(
+            d = "M 0 0 C 0 900000 900000 900000 900000 0",
+            matrix = PortableV6Spec.Affine2D.IDENTITY,
+            fillType = PathFillType.NonZero,
+            budget = SvgGeometryBudget(),
+        )
+        assertEquals(null, singleLarge.failureReason, "Single 900,000px cubic should converge cleanly within depth 11")
+        assertTrue(singleLarge.strokeSegments.isNotEmpty())
+
+        val sharedBudget = SvgGeometryBudget()
+        var sawBudgetFailure = false
+        repeat(10) {
+            val res = parseSvgPathWithMatrix(
+                d = "M 0 0 C 0 900000 900000 900000 900000 0",
+                matrix = PortableV6Spec.Affine2D.IDENTITY,
+                fillType = PathFillType.NonZero,
+                budget = sharedBudget,
+            )
+            if (res.failureReason != null) sawBudgetFailure = true
+        }
+        assertTrue(sawBudgetFailure, "Shared SVG budget must reject excess cumulative curve flattening")
+        assertTrue(sharedBudget.visitedSteps <= DEFAULT_MAX_SVG_FLATTEN_STEPS)
+        assertTrue(sharedBudget.emittedSegments <= DEFAULT_MAX_SVG_STROKE_SEGMENTS)
+
+        // 2. End-to-end validator-accepted guest JSX through `SproutEngine.prepare()` + `SproutComposeRenderer`:
+        SproutEngine.prepare().use { engine ->
+            // Case A: 8 nested `<g transform="scale(1000000)">` + normal sibling curve
+            runDesktopComposeUiTest(width = 1000, height = 1000) {
+                val extremeTransformJsx = """
+                    export default function ExtremeTransformSvg() {
+                      const [bad, setBad] = useSharedState("bad", 0);
+                      const [ok, setOk] = useSharedState("ok", 0);
+                      return (
+                        <Stack gap="none">
+                          <Text>extremeBad:{bad} extremeOk:{ok}</Text>
+                          <svg width={1000} height={1000} viewBox="0 0 1000 1000">
+                            <g transform="scale(1000000)">
+                              <g transform="scale(1000000)">
+                                <g transform="scale(1000000)">
+                                  <g transform="scale(1000000)">
+                                    <g transform="scale(1000000)">
+                                      <g transform="scale(1000000)">
+                                        <g transform="scale(1000000)">
+                                          <g transform="scale(1000000)">
+                                            <path d="M 0 0 C 0 10 10 10 10 0" fill="none" stroke="#dc2626" strokeWidth={2} onClick={() => setBad(bad + 1)} />
+                                          </g>
+                                        </g>
+                                      </g>
+                                    </g>
+                                  </g>
+                                </g>
+                              </g>
+                            </g>
+                            <path d="M 100 100 Q 500 700 900 100" fill="none" stroke="#16a34a" strokeWidth={2} onClick={() => setOk(ok + 1)} />
+                          </svg>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                engine.createSurface("p11-3d-extreme-scale", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val ready = surface.setSource(1, extremeTransformJsx, finished = true)
+                    assertTrue(ready.diagnostics.isEmpty(), "Validator accepts 8 nested scale(1000000) groups: ${ready.diagnostics}")
+                    var liveFrame by mutableStateOf(ready.frame)
+                    val renderDiagnostics = ArrayList<ProtocolDiagnostic>()
+                    fun svgTag(): String {
+                        val stack = liveFrame.root.single() as TreeNode.Element
+                        val svg = stack.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }
+                        return "sprout-svg:${svg.id}"
+                    }
+
+                    setContent {
+                        SproutComposeRenderer(
+                            frame = liveFrame,
+                            onEvent = { ev ->
+                                liveFrame = surface.dispatch(
+                                    nodeId = ev.nodeId,
+                                    eventName = ev.eventName,
+                                    targetFrameRevision = ev.frameRevision,
+                                    targetRuntimeEpoch = ev.runtimeEpoch,
+                                    arguments = ev.arguments,
+                                ).frame
+                            },
+                            onDiagnostic = { renderDiagnostics.add(it) },
+                        )
+                    }
+                    waitForIdle()
+
+                    assertTrue(
+                        renderDiagnostics.any {
+                            it.code == "LIMIT_EXCEEDED" && it.phase == "render" && it.origin == DiagnosticOrigin.HOST
+                        },
+                        "Renderer must emit host LIMIT_EXCEEDED render diagnostic for overflowed <path>, got: $renderDiagnostics",
+                    )
+
+                    // Tapping `(1, 1)` near the overflowed path's `(0, 0)` origin must NOT fire `bad`;
+                    // tapping `t = 0.5` `(500, 400)` on the normal sibling quadratic MUST fire `ok`!
+                    onNodeWithTag(svgTag()).performTouchInput { click(Offset(1f, 1f)) }
+                    waitForIdle()
+                    onNodeWithText("extremeBad:0 extremeOk:0").assertExists()
+
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (400f / 1000f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("extremeBad:0 extremeOk:1").assertExists()
+                }
+            }
+
+            // Case B: Finite geometry (`scale(12)` * `1,000,000` = `12,000,000px`) hitting `maxSubdivDepth` before `0.25px` flatness,
+            //         AND Case C: multiple finite `900,000px` curves exhausting the shared `<svg>` `SvgGeometryBudget`.
+            runDesktopComposeUiTest(width = 1000, height = 1000) {
+                val depthAndBudgetJsx = """
+                    export default function DepthAndBudgetSvg() {
+                      const [earlyOk, setEarlyOk] = useSharedState("earlyOk", 0);
+                      const [depthBad, setDepthBad] = useSharedState("depthBad", 0);
+                      const [lateBad, setLateBad] = useSharedState("lateBad", 0);
+                      return (
+                        <Stack gap="none">
+                          <Text>earlyOk:{earlyOk} depthBad:{depthBad} lateBad:{lateBad}</Text>
+                          <svg width={1000} height={1000} viewBox="0 0 1000 1000">
+                            <path d="M 100 100 Q 500 700 900 100" fill="none" stroke="#2563eb" strokeWidth={2} onClick={() => setEarlyOk(earlyOk + 1)} />
+                            <g transform="scale(12)">
+                              <path d="M 0 0 C 0 1000000 1000000 1000000 1000000 0" fill="none" stroke="#dc2626" strokeWidth={0.2} onClick={() => setDepthBad(depthBad + 1)} />
+                            </g>
+                            <path d="M 0 20 C 0 900000 900000 900000 900000 20 C 900000 900000 0 900000 0 20" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                            <path d="M 0 30 C 0 900000 900000 900000 900000 30 C 900000 900000 0 900000 0 30" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                            <path d="M 0 40 C 0 900000 900000 900000 900000 40 C 900000 900000 0 900000 0 40" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                            <path d="M 0 50 C 0 900000 900000 900000 900000 50 C 900000 900000 0 900000 0 50" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                            <path d="M 200 850 Q 500 950 800 850" fill="none" stroke="#d97706" strokeWidth={2} onClick={() => setLateBad(lateBad + 1)} />
+                          </svg>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                engine.createSurface("p11-3d-depth-and-budget", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val ready = surface.setSource(1, depthAndBudgetJsx, finished = true)
+                    assertTrue(ready.diagnostics.isEmpty(), "Validator accepts finite large curves: ${ready.diagnostics}")
+                    var liveFrame by mutableStateOf(ready.frame)
+                    val renderDiagnostics = ArrayList<ProtocolDiagnostic>()
+                    fun svgTag(): String {
+                        val stack = liveFrame.root.single() as TreeNode.Element
+                        val svg = stack.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }
+                        return "sprout-svg:${svg.id}"
+                    }
+
+                    setContent {
+                        SproutComposeRenderer(
+                            frame = liveFrame,
+                            onEvent = { ev ->
+                                liveFrame = surface.dispatch(
+                                    nodeId = ev.nodeId,
+                                    eventName = ev.eventName,
+                                    targetFrameRevision = ev.frameRevision,
+                                    targetRuntimeEpoch = ev.runtimeEpoch,
+                                    arguments = ev.arguments,
+                                ).frame
+                            },
+                            onDiagnostic = { renderDiagnostics.add(it) },
+                        )
+                    }
+                    waitForIdle()
+
+                    assertTrue(
+                        renderDiagnostics.any { it.code == "LIMIT_EXCEEDED" && it.message.contains("max subdivision depth") },
+                        "Expected LIMIT_EXCEEDED diagnostic for depth-limit curve, got: $renderDiagnostics",
+                    )
+                    assertTrue(
+                        renderDiagnostics.any { it.code == "LIMIT_EXCEEDED" && it.message.contains("budget") },
+                        "Expected LIMIT_EXCEEDED diagnostic for shared SVG curve budget exhaustion, got: $renderDiagnostics",
+                    )
+
+                    // Depth-exceeded path at `(0, 0)` and post-budget path apex at `(500, 900)` must BOTH fail closed!
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(1f, 1f))
+                    }
+                    waitForIdle()
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (900f / 1000f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("earlyOk:0 depthBad:0 lateBad:0").assertExists()
+
+                    // Early sibling curve rendered before budget exhaustion remains interactive at `(500, 400)`!
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (400f / 1000f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("earlyOk:1 depthBad:0 lateBad:0").assertExists()
                 }
             }
         }

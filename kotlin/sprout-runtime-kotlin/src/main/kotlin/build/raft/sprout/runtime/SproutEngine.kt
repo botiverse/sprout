@@ -1223,6 +1223,17 @@ class SproutSurface internal constructor(
         }
     }
 
+    private class SuppressedCallEffectLedger(
+        val sharedViewBeforeCall: JsonObject? = null,
+        val enqueuedStateOperationId: String? = null,
+        val promotedStateOperationId: String? = null,
+        val createdActionRequestIds: List<String> = emptyList(),
+    ) {
+        companion object {
+            val NONE = SuppressedCallEffectLedger()
+        }
+    }
+
     private val pendingBatches = ArrayDeque<PendingStateOperation>()
     private var activeOut: ActiveOutRequest? = null
     private val fencedOps = LinkedHashMap<String, Long>()
@@ -2322,13 +2333,41 @@ class SproutSurface internal constructor(
         val outboundEffects = ArrayList<OutboundEffect>()
         val extraDiags = ArrayList<ProtocolDiagnostic>(drainStartupDiagnostics())
         extraDiags.addAll(guest.pendingDiagnostics)
+        var enqueuedStateOpId: String? = null
+        var promotedStateOpId: String? = null
+        val createdActionRequestIds = ArrayList<String>()
+
+        fun applyRollbackFrameOrMarkInert() {
+            try {
+                val rollbackFrameJson = rollbackGuestShared(viewBefore, logicalNow)
+                if (rollbackFrameJson.isNotEmpty()) {
+                    frameJsonStr = rollbackFrameJson
+                }
+            } catch (err: SproutRuntimeException) {
+                extraDiags.addAll(guest.pendingDiagnostics)
+                guest.clearCallScratch()
+                extraDiags.add(
+                    ProtocolDiagnostic(
+                        code = err.code,
+                        phase = "state",
+                        message = err.message.takeUnicodeCodePoints(240),
+                        nodeId = nodeId,
+                        origin = DiagnosticOrigin.HOST,
+                    ),
+                )
+                frameJsonStr = ""
+                if (lastValidFrame.frameRevision > 0L) {
+                    if (inertReason == InertReason.NONE) {
+                        inertReason = InertReason.FRAME_REJECTED
+                    }
+                    elementBindingsIndex.clear()
+                }
+            }
+        }
 
         // Process shared-state writes or roll back suppressed preview writes in the SAME call (Ruling 3 & 6)
         if (guest.needsSharedRollback) {
-            val rollbackFrameJson = rollbackGuestShared(viewBefore, logicalNow)
-            if (rollbackFrameJson.isNotEmpty()) {
-                frameJsonStr = rollbackFrameJson
-            }
+            applyRollbackFrameOrMarkInert()
         } else if (sourceFinished && guest.latestSharedWriteJson != null) {
             val nextWhole = canonicalizeJsonObject(json.parseToJsonElement(guest.latestSharedWriteJson!!).jsonObject)
             val ops = diffSharedStateOps(viewBefore, nextWhole)
@@ -2349,10 +2388,7 @@ class SproutSurface internal constructor(
                             origin = DiagnosticOrigin.HOST,
                         ),
                     )
-                    val rollbackFrameJson = rollbackGuestShared(viewBefore, logicalNow)
-                    if (rollbackFrameJson.isNotEmpty()) {
-                        frameJsonStr = rollbackFrameJson
-                    }
+                    applyRollbackFrameOrMarkInert()
                 } else if (pendingBatches.size >= limits.maxPendingStateOperations) {
                     extraDiags.add(
                         ProtocolDiagnostic(
@@ -2363,10 +2399,7 @@ class SproutSurface internal constructor(
                             origin = DiagnosticOrigin.HOST,
                         ),
                     )
-                    val rollbackFrameJson = rollbackGuestShared(viewBefore, logicalNow)
-                    if (rollbackFrameJson.isNotEmpty()) {
-                        frameJsonStr = rollbackFrameJson
-                    }
+                    applyRollbackFrameOrMarkInert()
                 } else {
                     val opId = engine.nextUnrepeatableId()
                     val overlayAfter = applyOpsToState(viewBefore, ops)
@@ -2378,7 +2411,8 @@ class SproutSurface internal constructor(
                         baseRevision = confirmedStateRevision,
                     )
                     pendingBatches.addLast(batch)
-                    promoteNextPendingIfIdle(outboundEffects)
+                    enqueuedStateOpId = opId
+                    promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
                 }
             }
         }
@@ -2440,6 +2474,7 @@ class SproutSurface internal constructor(
                     } else {
                         val reqId = engine.nextUnrepeatableId()
                         pendingRequestIds.add(reqId)
+                        createdActionRequestIds.add(reqId)
                         outboundEffects.add(
                             OutboundEffect.ActionRequest(
                                 action = actionName,
@@ -2457,13 +2492,42 @@ class SproutSurface internal constructor(
         }
         guest.clearCallScratch()
 
-        val scheduleJson = guest.invokeEntry<String>(
-            entryName = "__schedule",
-            budgetMs = 50L,
-            phase = "engine",
-            jsCallExpr = "globalThis.__schedule()",
-            logicalNowMs = logicalNow,
+        val callLedger = SuppressedCallEffectLedger(
+            sharedViewBeforeCall = if (enqueuedStateOpId != null) viewBefore else null,
+            enqueuedStateOperationId = enqueuedStateOpId,
+            promotedStateOperationId = promotedStateOpId,
+            createdActionRequestIds = createdActionRequestIds,
         )
+
+        val scheduleJson = try {
+            guest.invokeEntry<String>(
+                entryName = "__schedule",
+                budgetMs = 50L,
+                phase = "engine",
+                jsCallExpr = "globalThis.__schedule()",
+                logicalNowMs = logicalNow,
+            )
+        } catch (err: SproutRuntimeException) {
+            val scratchDiags = guest.pendingDiagnostics.toList()
+            guest.clearCallScratch()
+            rollbackSuppressedCallEffects(callLedger, logicalNow)
+            if (lastValidFrame.frameRevision > 0L) {
+                if (inertReason == InertReason.NONE) {
+                    inertReason = InertReason.FRAME_REJECTED
+                }
+                elementBindingsIndex.clear()
+            }
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = err.code,
+                    phase = err.phase,
+                    message = err.message.takeUnicodeCodePoints(240),
+                    nodeId = nodeId,
+                    origin = DiagnosticOrigin.HOST,
+                ),
+                extraDiags = extraDiags + scratchDiags,
+            )
+        }
         applyScheduleJson(scheduleJson)
         val execMs = execMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
 
@@ -2498,6 +2562,7 @@ class SproutSurface internal constructor(
             extraHostDiagnostics = extraDiags,
             isStreamingAppend = false,
             logicalNowMs = logicalNow,
+            callLedger = callLedger,
         )
     }
 
@@ -2729,6 +2794,7 @@ class SproutSurface internal constructor(
         val outboundEffects = ArrayList<OutboundEffect>()
         val diagnostics = ArrayList<ProtocolDiagnostic>()
         val dropped = ArrayList<PendingStateOperation>()
+        var promotedStateOpId: String? = null
 
         when (receipt) {
             is StateReceipt.Uncertain -> {
@@ -2800,7 +2866,7 @@ class SproutSurface internal constructor(
                     val canonState = canonicalizeJsonObject(receipt.state)
                     if (out.withdrawn) {
                         applyConcurrentAuthoritativeState(receipt.revision, receipt.state, diagnostics, dropped)
-                        promoteNextPendingIfIdle(outboundEffects)
+                        promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
                     } else {
                         val acceptedBatch = pendingBatches.removeFirst()
                         val proven = receipt.revision > confirmedStateRevision &&
@@ -2823,7 +2889,7 @@ class SproutSurface internal constructor(
                                 ),
                             )
                         }
-                        promoteNextPendingIfIdle(outboundEffects)
+                        promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
                     }
                 }
             }
@@ -2868,7 +2934,7 @@ class SproutSurface internal constructor(
                             ),
                         )
                     }
-                    promoteNextPendingIfIdle(outboundEffects)
+                    promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
                 }
             }
 
@@ -2904,7 +2970,7 @@ class SproutSurface internal constructor(
                         ),
                     )
                 }
-                promoteNextPendingIfIdle(outboundEffects)
+                promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
             }
 
             is StateReceipt.Withdrawn -> {
@@ -2962,7 +3028,7 @@ class SproutSurface internal constructor(
                 if (receipt.revision > confirmedStateRevision) {
                     applyConcurrentAuthoritativeState(receipt.revision, receipt.state, diagnostics, dropped)
                 }
-                promoteNextPendingIfIdle(outboundEffects)
+                promotedStateOpId = promoteNextPendingIfIdle(outboundEffects)
             }
         }
 
@@ -2971,6 +3037,7 @@ class SproutSurface internal constructor(
             outboundEffects = outboundEffects,
             diagnostics = drainStartupDiagnostics() + diagnostics,
             dropped = dropped,
+            callLedger = SuppressedCallEffectLedger(promotedStateOperationId = promotedStateOpId),
         )
     }
 
@@ -2979,6 +3046,7 @@ class SproutSurface internal constructor(
         outboundEffects: List<OutboundEffect>,
         diagnostics: List<ProtocolDiagnostic>,
         dropped: List<PendingStateOperation>,
+        callLedger: SuppressedCallEffectLedger = SuppressedCallEffectLedger.NONE,
     ): FrameCommit {
         if (inertReason == InertReason.FINAL_INVALID || abandonedState != null) {
             lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)
@@ -3010,13 +3078,55 @@ class SproutSurface internal constructor(
         val execMark = TimeSource.Monotonic.markNow()
         guest.clearCallScratch()
         val escapedView = Json.encodeToString(kotlinx.serialization.serializer<String>(), targetView.toString())
-        val rawFrameJson = guest.invokeEntry<String>(
-            entryName = "__sharedLoad",
-            budgetMs = limits.dispatchBudgetMs,
-            phase = "state",
-            jsCallExpr = "globalThis.__sharedLoad($escapedView)",
-            logicalNowMs = logicalNow,
-        )
+        val rawFrameJson = try {
+            guest.invokeEntry<String>(
+                entryName = "__sharedLoad",
+                budgetMs = limits.dispatchBudgetMs,
+                phase = "state",
+                jsCallExpr = "globalThis.__sharedLoad($escapedView)",
+                logicalNowMs = logicalNow,
+            )
+        } catch (err: SproutRuntimeException) {
+            val scratchDiags = guest.pendingDiagnostics.toList()
+            guest.clearCallScratch()
+            rollbackSuppressedCallEffects(callLedger, logicalNow)
+            if (lastValidFrame.frameRevision > 0L) {
+                if (inertReason == InertReason.NONE) {
+                    inertReason = InertReason.FRAME_REJECTED
+                }
+                elementBindingsIndex.clear()
+            }
+            lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)
+            val errDiag = ProtocolDiagnostic(
+                code = err.code,
+                phase = "state",
+                message = err.message.takeUnicodeCodePoints(240),
+                origin = DiagnosticOrigin.HOST,
+            )
+            val failDiags = diagnostics + scratchDiags + errDiag
+            return FrameCommit(
+                frame = lastValidFrame,
+                diagnostics = failDiags,
+                stats = ValidationStats(hostDiagnostics = failDiags.size),
+                sharedSubtreeNodes = 0,
+                effects = emptyList(),
+                suggestedInitialState = lastSuggestedInitialState,
+                nextTimerDueMs = nextTimerDueMs,
+                hasAnimationFrame = hasAnimationFrame,
+                interactionEnabled = interactionEnabled,
+                inertReason = inertReason,
+                status = status,
+                uncertain = uncertainOperation(),
+                changed = false,
+                pendingStateOperations = pendingBatches.size,
+                droppedOperations = dropped,
+                guestRuntimeVersion = engine.guestRuntimeVersion,
+                guestAbiVersion = engine.guestAbiVersion,
+                compileMs = 0.0,
+                executeMs = execMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS),
+                validateMs = 0.0,
+            )
+        }
         val scratchDiags = guest.pendingDiagnostics.toList()
         guest.clearCallScratch()
         val allDiags = diagnostics + scratchDiags
@@ -3057,6 +3167,7 @@ class SproutSurface internal constructor(
             isStreamingAppend = false,
             logicalNowMs = logicalNow,
             droppedOperations = dropped,
+            callLedger = callLedger,
         )
     }
 
@@ -3234,7 +3345,7 @@ class SproutSurface internal constructor(
         guest.close()
     }
 
-    private fun promoteNextPendingIfIdle(outboundEffects: MutableList<OutboundEffect>) {
+    private fun promoteNextPendingIfIdle(outboundEffects: MutableList<OutboundEffect>): String? {
         if (activeOut == null && pendingBatches.isNotEmpty()) {
             val nextHead = pendingBatches.removeFirst().copy(baseRevision = confirmedStateRevision, sent = true)
             pendingBatches.addFirst(nextHead)
@@ -3249,6 +3360,39 @@ class SproutSurface internal constructor(
             )
             activeOut = out
             outboundEffects.add(out.toProposeEffect())
+            return out.operationId
+        }
+        return null
+    }
+
+    private fun rollbackSuppressedCallEffects(
+        callLedger: SuppressedCallEffectLedger,
+        logicalNowMs: Long,
+    ) {
+        for (reqId in callLedger.createdActionRequestIds) {
+            pendingRequestIds.remove(reqId)
+        }
+        val promotedId = callLedger.promotedStateOperationId
+        if (promotedId != null) {
+            if (activeOut?.operationId == promotedId) {
+                activeOut = null
+            }
+            if (promotedId != callLedger.enqueuedStateOperationId) {
+                val head = pendingBatches.firstOrNull()
+                if (head != null && head.operationId == promotedId && head.sent) {
+                    pendingBatches.removeFirst()
+                    pendingBatches.addFirst(head.copy(sent = false))
+                }
+            }
+        }
+        val enqueuedId = callLedger.enqueuedStateOperationId
+        if (enqueuedId != null) {
+            pendingBatches.removeAll { it.operationId == enqueuedId }
+        }
+        val restoreView = callLedger.sharedViewBeforeCall
+        if (restoreView != null) {
+            rollbackGuestSharedQuietly(restoreView, logicalNowMs)
+            guest.clearCallScratch()
         }
     }
 
@@ -3503,6 +3647,7 @@ class SproutSurface internal constructor(
         allowSnapshotRetry: Boolean = true,
         isStrictFinish: Boolean = false,
         droppedOperations: List<PendingStateOperation> = emptyList(),
+        callLedger: SuppressedCallEffectLedger = SuppressedCallEffectLedger.NONE,
     ): FrameCommit {
         val valMark = TimeSource.Monotonic.markNow()
         val activeRefs = if (wholeTreesOnly) null else refs
@@ -3525,9 +3670,7 @@ class SproutSurface internal constructor(
         fun handleFallbackGuestError(err: SproutRuntimeException): FrameCommit {
             val fallbackDiags = guest.pendingDiagnostics.toList()
             guest.clearCallScratch()
-            for (eff in effects) {
-                if (eff is OutboundEffect.ActionRequest) pendingRequestIds.remove(eff.requestId)
-            }
+            rollbackSuppressedCallEffects(callLedger, logicalNowMs)
             if (isStrictFinish) {
                 markFinalInvalidReadOnly()
             } else {
@@ -3602,6 +3745,7 @@ class SproutSurface internal constructor(
                 allowSnapshotRetry = false,
                 isStrictFinish = isStrictFinish,
                 droppedOperations = droppedOperations,
+                callLedger = callLedger,
             )
         }
 
@@ -3648,11 +3792,13 @@ class SproutSurface internal constructor(
                 allowSnapshotRetry = false,
                 isStrictFinish = isStrictFinish,
                 droppedOperations = droppedOperations,
+                callLedger = callLedger,
             )
         }
 
         val validatedFrame = outcome.frame
         if (!outcome.isAccepted || validatedFrame == null) {
+            rollbackSuppressedCallEffects(callLedger, logicalNowMs)
             // Spec v6 §15 Item 13: rejected guest render already overwrote guest handler table -> keep visual tree read-only!
             if (isStrictFinish) {
                 markFinalInvalidReadOnly()
@@ -3687,6 +3833,7 @@ class SproutSurface internal constructor(
         if (validatedFrame.runtimeEpoch != runtimeEpoch ||
             (lastValidFrame.runtimeEpoch == runtimeEpoch && validatedFrame.frameRevision <= lastValidFrame.frameRevision)
         ) {
+            rollbackSuppressedCallEffects(callLedger, logicalNowMs)
             inertReason = if (isStrictFinish) InertReason.FINAL_INVALID else InertReason.FRAME_REJECTED
             if (isStrictFinish) status = SurfaceStatus.FINAL_INVALID
             elementBindingsIndex.clear()

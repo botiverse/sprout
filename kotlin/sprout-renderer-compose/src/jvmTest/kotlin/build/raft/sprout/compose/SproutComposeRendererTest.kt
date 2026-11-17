@@ -1815,8 +1815,13 @@ class SproutComposeRendererTest {
                     }
                     val (holeR, holeG, holeB) = sampleRgb(70f, 60f)
                     assertTrue(holeR > 245 && holeG > 245 && holeB > 245, "Center hole (70,60) must show white backdrop, got rgb($holeR,$holeG,$holeB)")
-                    val (ringR, ringG, ringB) = sampleRgb(70f, 26f)
-                    assertTrue(ringB > 180 && ringB > ringG, "Ring body (70,26) must paint blue/purple linearGradient (#2563eb -> #7c3aed), got rgb($ringR,$ringG,$ringB)")
+                    val (ringTopLeftR, ringTopLeftG, ringTopLeftB) = sampleRgb(45f, 35f)
+                    val (ringBottomRightR, ringBottomRightG, ringBottomRightB) = sampleRgb(95f, 85f)
+                    assertTrue(ringTopLeftB > 180 && ringBottomRightB > 180, "Ring body must paint blue/purple linearGradient (#2563eb -> #7c3aed), got topLeft=($ringTopLeftR,$ringTopLeftG,$ringTopLeftB) bottomRight=($ringBottomRightR,$ringBottomRightG,$ringBottomRightB)")
+                    assertTrue(
+                        ringBottomRightR > ringTopLeftR && ringTopLeftG > ringBottomRightG,
+                        "Linear gradient must interpolate diagonally from #2563eb (lower R, higher G) at (45,35) to #7c3aed (higher R, lower G) at (95,85), got topLeft=($ringTopLeftR,$ringTopLeftG,$ringTopLeftB) bottomRight=($ringBottomRightR,$ringBottomRightG,$ringBottomRightB)",
+                    )
                     val (radCenterR, radCenterG, radCenterB) = sampleRgb(195f, 60f)
                     val (radEdgeR, radEdgeG, radEdgeB) = sampleRgb(218f, 60f)
                     assertTrue(radCenterG > radCenterR && radCenterG > 140, "Radial gradient center must paint bright emerald (#10b981), got rgb($radCenterR,$radCenterG,$radCenterB)")

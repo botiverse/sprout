@@ -8808,4 +8808,457 @@ describe("R2, R3, R4 & Spec v32 §37 regressions", () => {
       bridgeInitCas.dispose();
     }
   });
+
+  it("P10-3: lets CAS-declared pure init settle via snapshot even when push carries weak own-viewer origin (no cause), across per-push CAS, bridge-level revisionFence, and CAS-off control without settling ordinary writes or actions", async () => {
+    const engineRuntime = await prepare();
+    const guestSource = `
+      export default function App() {
+        const [count, setCount] = useSharedState("count", 0);
+        return (
+          <Stack>
+            <Text>count:{String(count)}</Text>
+            <Button onClick={() => setCount(count + 1)}>Inc</Button>
+            <Button onClick={() => { setCount(count + 10); raft.reply("submit:" + String(count + 10)); }}>SaveSubmit</Button>
+          </Stack>
+        );
+      }
+    `;
+
+    type TreeElement = { i: string; t: string; e: Record<string, { h: number }>; c?: unknown[] };
+    const findButtons = (nodes: readonly unknown[]): TreeElement[] => {
+      const out: TreeElement[] = [];
+      for (const n of nodes) {
+        if (!n || typeof n !== "object") continue;
+        const el = n as TreeElement;
+        if (el.t === "Button" && el.e?.click) out.push(el);
+        if (Array.isArray(el.c)) out.push(...findButtons(el.c));
+      }
+      return out;
+    };
+
+    // ---- 1 & 2. Own-origin + CAS cross-case under BOTH per-push `monotonicCasGuaranteed: true` and bridge `revisionFence: true` ----
+    for (const mode of ["per-push", "bridge-fence"] as const) {
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: { current: () => 1 } });
+      const wireCalls: ProposeStateInput[] = [];
+      const pendingInitHttpResolvers: Array<() => void> = [];
+      let committedInitOutcome: ProposeStateOutcome | null = null;
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: `sess-p10-3-${mode}`,
+        uncertainAfterMs: 10,
+        ...(mode === "bridge-fence" ? { revisionFence: true } : {}),
+        transport: {
+          sendStateProposal(input) {
+            wireCalls.push(structuredClone(input));
+            if (input.operations[0]?.op === "init") {
+              if (!committedInitOutcome) {
+                committedInitOutcome = authEngine.proposeState("viewer:alice", input);
+              }
+              const toResolve = committedInitOutcome;
+              return new Promise<ProposeStateOutcome>((resolve) => {
+                pendingInitHttpResolvers.push(() => resolve(toResolve));
+              });
+            }
+            return Promise.resolve(authEngine.proposeState("viewer:alice", input));
+          },
+        },
+      });
+
+      const waiter1Receipts: BridgeStateReceipt[] = [];
+      const waiter2Receipts: BridgeStateReceipt[] = [];
+      const writeReceipts: BridgeStateReceipt[] = [];
+      const s1 = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: false, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const s2 = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: false, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const unsub = bridge.adapters.subscribeState(IDENTITY.surfaceId, (snap) => {
+        s1.applyState(snap as Parameters<typeof s1.applyState>[0]);
+        s2.applyState(snap as Parameters<typeof s2.applyState>[0]);
+      });
+
+      const r1 = s1.setSource({ revision: 1, source: guestSource, finished: true });
+      const init1Id = r1.effects.find((e) => e.type === "initState")!.operationId;
+      bridge.onResult(
+        r1 as unknown as BridgeFrameResultLike,
+        "source",
+        { revisionSpace: "authority", sourceRevision: 1, surface: s1 },
+      );
+      bridge.adapters.proposeState(r1.effects[0] as BridgeStateEffect, (rec) => {
+        waiter1Receipts.push(rec);
+        s1.applyState(rec as Parameters<typeof s1.applyState>[0]);
+      });
+
+      // Coalesce a second waiter (`init1bId`) onto the same open pure-`init` track!
+      const r2 = s2.setSource({ revision: 1, source: guestSource, finished: true });
+      const init1bId = r2.effects.find((e) => e.type === "initState")!.operationId;
+      expect(init1bId).not.toBe(init1Id);
+      bridge.adapters.proposeState(r2.effects[0] as BridgeStateEffect, (rec) => {
+        waiter2Receipts.push(rec);
+        s2.applyState(rec as Parameters<typeof s2.applyState>[0]);
+      });
+      expect(wireCalls).toHaveLength(1);
+
+      // Let `init1Id` enter `uncertain` and arm a live hanging retry with `retryListeners`!
+      await new Promise((r) => setTimeout(r, 25));
+      expect(waiter1Receipts, mode).toEqual([expect.objectContaining({ type: "uncertain", operationId: init1Id })]);
+      expect(waiter2Receipts, mode).toEqual([expect.objectContaining({ type: "uncertain", operationId: init1bId })]);
+
+      const retryListeners: BridgeStateReceipt[] = [];
+      expect(bridge.retryUncertainWriteWithStatus(undefined, (rec) => retryListeners.push(rec)), mode).toEqual({
+        ok: true,
+        id: init1Id,
+        attempts: 2,
+      });
+      expect(wireCalls).toHaveLength(2);
+
+      // Under `bridge-fence`, an explicit `monotonicCasGuaranteed: false` override (e.g., halted/unpersisted greeting) MUST NOT settle!
+      if (mode === "bridge-fence") {
+        expect(
+          bridge.applyPush({
+            identity: IDENTITY,
+            revision: 1,
+            state: { count: 0 },
+            monotonicCasGuaranteed: false,
+            origin: { actorId: "viewer:alice", operationId: init1Id },
+          }),
+          mode,
+        ).toBeNull();
+        expect(waiter1Receipts, mode).toHaveLength(1);
+        expect(retryListeners, mode).toHaveLength(0);
+      }
+
+      // Now push arrives with weak own-viewer `origin` (`actorId` + `init1Id`, NO `cause`) and CAS guarantee!
+      const pushed = bridge.applyPush({
+        identity: IDENTITY,
+        revision: 1,
+        state: { count: 0 },
+        ...(mode === "per-push" ? { monotonicCasGuaranteed: true } : {}),
+        origin: { actorId: "viewer:alice", operationId: init1Id },
+      });
+      expect(pushed, mode).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "snapshot",
+        revision: 1,
+        state: { count: 0 },
+      });
+
+      // Each waiter receives `snapshot` with ITS OWN `operationId` (NEVER `accepted`!), and retry listener + timer are retired!
+      expect(waiter1Receipts.at(-1), mode).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "snapshot",
+        operationId: init1Id,
+        revision: 1,
+        state: { count: 0 },
+      });
+      expect(waiter2Receipts.at(-1), mode).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "snapshot",
+        operationId: init1bId,
+        revision: 1,
+        state: { count: 0 },
+      });
+      expect(retryListeners, mode).toEqual([
+        {
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "snapshot",
+          operationId: init1Id,
+          revision: 1,
+          state: { count: 0 },
+        },
+      ]);
+      expect(waiter1Receipts.some((r) => r.type === "accepted"), mode).toBe(false);
+      expect(waiter2Receipts.some((r) => r.type === "accepted"), mode).toBe(false);
+
+      // Wait past `uncertainAfterMs` to prove the hanging retry's timer was retired cleanly!
+      await new Promise((r) => setTimeout(r, 25));
+      expect(waiter1Receipts, mode).toHaveLength(2);
+      expect(waiter2Receipts, mode).toHaveLength(2);
+      expect(retryListeners, mode).toHaveLength(1);
+      expect(bridge.retryUncertainWriteWithStatus(), mode).toMatchObject({
+        ok: false,
+        code: "STALE_RECEIPT",
+      });
+
+      // Subsequent write on `s1` sends ONCE (`expectedRevision: 1`) and saves at `revision: 2`!
+      const [incBtn] = findButtons(s1.current()!.tree as unknown as readonly unknown[]);
+      const click = s1.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: s1.current()!.envelope.runtimeEpoch,
+        frameRevision: s1.current()!.envelope.frameRevision,
+        nodeId: incBtn!.i,
+        name: "click",
+        handler: incBtn!.e.click!.h,
+        args: [],
+      });
+      const editOpId = click.effects.find((e) => e.type === "proposeState")!.operationId;
+      bridge.notifyTrustedGesture();
+      bridge.onResult(
+        click as unknown as BridgeFrameResultLike,
+        "dispatch",
+        { revisionSpace: "authority", sourceRevision: 1, surface: s1 },
+      );
+      bridge.adapters.proposeState(click.effects[0] as BridgeStateEffect, (rec) => {
+        writeReceipts.push(rec);
+        s1.applyState(rec as Parameters<typeof s1.applyState>[0]);
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(wireCalls, mode).toHaveLength(3);
+      expect(wireCalls[2], mode).toMatchObject({
+        operationId: editOpId,
+        expectedRevision: 1,
+        operations: [{ op: "set", key: "count", value: 1 }],
+      });
+      expect(writeReceipts, mode).toEqual([
+        {
+          surfaceId: IDENTITY.surfaceId,
+          surfaceGeneration: 1,
+          type: "accepted",
+          operationId: editOpId,
+          revision: 2,
+          state: { count: 1 },
+        },
+      ]);
+
+      // Late HTTP responses for both the initial `init1Id` and the hanging retry arrive -> completely harmless!
+      expect(pendingInitHttpResolvers, mode).toHaveLength(2);
+      for (const resolveLate of pendingInitHttpResolvers) resolveLate();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(waiter1Receipts, mode).toHaveLength(2);
+      expect(waiter2Receipts, mode).toHaveLength(2);
+      expect(retryListeners, mode).toHaveLength(1);
+      expect(bridge.session.currentStateRevision, mode).toBe(2);
+      expect(bridge.session.view().confirmed, mode).toEqual({ count: 1 });
+
+      unsub();
+      s1.dispose();
+      s2.dispose();
+      bridge.dispose();
+    }
+
+    // ---- 3. CAS-off control + ordinary write & action non-settlement under own-viewer `origin` + CAS ----
+    {
+      const authEngine = new AuthoritativeStateEngine(AUTHORIZER, { sourceAuthority: { current: () => 1 } });
+      let hangInitOnce = true;
+      let hangOrdinaryWrite = false;
+      let hangAction = false;
+      let lastActionSaveOpId = "";
+      let releaseHangingOrdinaryWrite!: () => void;
+      let releaseHangingAction!: () => void;
+
+      const bridge = createSurfaceHostBridge({
+        identity: IDENTITY,
+        actorId: "viewer:alice",
+        sessionInstanceId: "sess-p10-3-control",
+        uncertainAfterMs: 10,
+        transport: {
+          sendStateProposal(input) {
+            if (input.operations[0]?.op === "init" && hangInitOnce) {
+              hangInitOnce = false;
+              authEngine.proposeState("viewer:alice", input);
+              return new Promise<ProposeStateOutcome>(() => {});
+            }
+            if (hangOrdinaryWrite) {
+              const committed = authEngine.proposeState("viewer:alice", input);
+              return new Promise<ProposeStateOutcome>((resolve) => {
+                releaseHangingOrdinaryWrite = () => resolve(committed);
+              });
+            }
+            return Promise.resolve(authEngine.proposeState("viewer:alice", input));
+          },
+          sendAction(input) {
+            if (input.saveOperations) {
+              lastActionSaveOpId = input.saveOperations.operationId;
+            }
+            if (hangAction) {
+              const committed = authEngine.emitAction("viewer:alice", input);
+              return new Promise<EmitActionOutcome>((resolve) => {
+                releaseHangingAction = () => resolve(committed);
+              });
+            }
+            return Promise.resolve(authEngine.emitAction("viewer:alice", input));
+          },
+          atomicSaveWithAction: true,
+        },
+      });
+
+      const initReceipts: BridgeStateReceipt[] = [];
+      const writeReceipts: BridgeStateReceipt[] = [];
+      const actionReceipts: BridgeResultReceipt[] = [];
+      const s = engineRuntime.createSurface({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        catalog: RAFT_UI_CATALOG,
+        adapters: { state: true, action: true, navigation: false },
+        host: { now: () => 1_000 },
+      });
+      const r1 = s.setSource({ revision: 1, source: guestSource, finished: true });
+      const initId = r1.effects.find((e) => e.type === "initState")!.operationId;
+      bridge.onResult(
+        r1 as unknown as BridgeFrameResultLike,
+        "source",
+        { revisionSpace: "authority", sourceRevision: 1, surface: s },
+      );
+      bridge.adapters.proposeState(r1.effects[0] as BridgeStateEffect, (rec) => {
+        initReceipts.push(rec);
+        s.applyState(rec as Parameters<typeof s.applyState>[0]);
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(initReceipts).toEqual([expect.objectContaining({ type: "uncertain", operationId: initId })]);
+
+      // Control (`CAS-off`): weak own-viewer `origin` without CAS returns `null` and keeps `initId` uncertain for same-ID reconciliation!
+      expect(
+        bridge.applyPush({
+          identity: IDENTITY,
+          revision: 1,
+          state: { count: 0 },
+          origin: { actorId: "viewer:alice", operationId: initId },
+        }),
+      ).toBeNull();
+      expect(initReceipts).toHaveLength(1);
+      expect(bridge.session.inFlightStatus).toBe("uncertain");
+
+      const retryInitRes = bridge.retryUncertainWriteWithStatus();
+      expect(retryInitRes).toEqual({ ok: true, id: initId, attempts: 2 });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(initReceipts.at(-1)).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "snapshot",
+        operationId: initId,
+        revision: 1,
+        state: { count: 0 },
+      });
+
+      // Ordinary write (`!track.isInit`) with own-viewer `origin` + `monotonicCasGuaranteed: true` MUST NOT settle or fabricate `accepted`!
+      hangOrdinaryWrite = true;
+      const [incBtn] = findButtons(s.current()!.tree as unknown as readonly unknown[]);
+      const clickInc = s.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: s.current()!.envelope.runtimeEpoch,
+        frameRevision: s.current()!.envelope.frameRevision,
+        nodeId: incBtn!.i,
+        name: "click",
+        handler: incBtn!.e.click!.h,
+        args: [],
+      });
+      const writeOpId = clickInc.effects.find((e) => e.type === "proposeState")!.operationId;
+      bridge.notifyTrustedGesture();
+      bridge.onResult(
+        clickInc as unknown as BridgeFrameResultLike,
+        "dispatch",
+        { revisionSpace: "authority", sourceRevision: 1, surface: s },
+      );
+      bridge.adapters.proposeState(clickInc.effects[0] as BridgeStateEffect, (rec) => {
+        writeReceipts.push(rec);
+        s.applyState(rec as Parameters<typeof s.applyState>[0]);
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(writeReceipts).toEqual([expect.objectContaining({ type: "uncertain", operationId: writeOpId })]);
+
+      expect(
+        bridge.applyPush({
+          identity: IDENTITY,
+          revision: 2,
+          state: { count: 1 },
+          monotonicCasGuaranteed: true,
+          origin: { actorId: "viewer:alice", operationId: writeOpId },
+        }),
+      ).toBeNull();
+      expect(writeReceipts).toHaveLength(1);
+      expect(bridge.session.inFlightStatus).toBe("uncertain");
+
+      releaseHangingOrdinaryWrite();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(writeReceipts.at(-1)).toEqual({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: 1,
+        type: "accepted",
+        operationId: writeOpId,
+        revision: 2,
+        state: { count: 1 },
+      });
+
+      // Action `saveOperations` (`inFlightAction`) with own-viewer `origin` + `monotonicCasGuaranteed: true` MUST NOT settle!
+      hangAction = true;
+      const [, saveSubmitBtn] = findButtons(s.current()!.tree as unknown as readonly unknown[]);
+      const clickSubmit = s.dispatch({
+        surfaceId: IDENTITY.surfaceId,
+        surfaceGeneration: IDENTITY.surfaceGeneration,
+        epoch: s.current()!.envelope.runtimeEpoch,
+        frameRevision: s.current()!.envelope.frameRevision,
+        nodeId: saveSubmitBtn!.i,
+        name: "click",
+        handler: saveSubmitBtn!.e.click!.h,
+        args: [],
+      });
+      bridge.notifyTrustedGesture();
+      bridge.onResult(
+        clickSubmit as unknown as BridgeFrameResultLike,
+        "dispatch",
+        { revisionSpace: "authority", sourceRevision: 1, surface: s },
+      );
+      for (const eff of clickSubmit.effects) {
+        if (eff.type === "proposeState") {
+          bridge.adapters.proposeState(eff as BridgeStateEffect, (rec) => {
+            writeReceipts.push(rec);
+            s.applyState(rec as Parameters<typeof s.applyState>[0]);
+          });
+        } else if (eff.type === "emitAction") {
+          bridge.adapters.emitAction!(eff as BridgeActionEffect, (rec) => {
+            actionReceipts.push(rec);
+            if (!rec.uncertain) {
+              s.applyResult(rec as Parameters<typeof s.applyResult>[0]);
+            }
+          });
+        }
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      expect(actionReceipts).toEqual([
+        expect.objectContaining({ uncertain: true, status: "uncertain: RESULT_UNCONFIRMED" }),
+      ]);
+      const committedSnap = authEngine.readSnapshot("viewer:alice", IDENTITY);
+      expect(committedSnap).toMatchObject({ kind: "snapshot", revision: 3 });
+
+      // Push with own-viewer `origin` naming `lastActionSaveOpId` + `monotonicCasGuaranteed: true` stays suppressed and never settles inFlightAction!
+      expect(lastActionSaveOpId.length).toBeGreaterThan(0);
+      expect(
+        bridge.applyPush({
+          identity: IDENTITY,
+          revision: 3,
+          state: { count: 11 },
+          monotonicCasGuaranteed: true,
+          origin: { actorId: "viewer:alice", operationId: lastActionSaveOpId },
+        }),
+      ).toBeNull();
+      expect(actionReceipts).toHaveLength(1);
+
+      releaseHangingAction();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(actionReceipts).toEqual([
+        expect.objectContaining({ uncertain: true, status: "uncertain: RESULT_UNCONFIRMED" }),
+        expect.objectContaining({ status: "queued for the agent" }),
+      ]);
+
+      s.dispose();
+      bridge.dispose();
+    }
+  });
 });

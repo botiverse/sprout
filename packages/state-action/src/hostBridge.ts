@@ -2047,14 +2047,18 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     }
 
     const pushCause = push.cause ?? push.origin ?? undefined;
+    const casDeclared = Boolean(push.monotonicCasGuaranteed ?? session.revisionFence);
 
-    // Provenance-verified own write push (`P10-1`):
+    // Provenance-verified own write push (`P10-1` / `P10-3`):
     // 1. Only a complete, well-typed `push.cause` (`operationId` + `actorId` + `clientSessionId` + `baseRevision`)
     //    against a bridge with non-empty locally known `actorId` and `sessionInstanceId` proves our own open
     //    request committed (`snapshot` for `init`, `accepted` for `proposeState`). Missing or mismatched fields
     //    NEVER invent `accepted` and fall through to conservative non-proof handling.
     // 2. Viewer-scoped `origin` echoes, in-flight action `saveOperations`, and already-accepted local commits
-    //    suppress duplicate foreign-snapshot treatment only when `actorId` is locally known and matches.
+    //    suppress duplicate foreign-snapshot treatment only when `actorId` is locally known and matches — EXCEPT
+    //    when an authoritative `revision > currentStateRevision` push carries an independent CAS guarantee
+    //    (`monotonicCasGuaranteed` / `revisionFence`) for an open pure `init` (`P10-3`), which must pass through
+    //    to the snapshot-only pure-`init` settlement below without fabricating `accepted`.
     if (
       push.revision > 0 &&
       push.cause !== undefined &&
@@ -2087,7 +2091,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         typeof pushCause.actorId === "string" &&
         pushCause.actorId === actorId;
       if (sentLocalOperationIds.has(pushCause.operationId) && matchesKnownBridgeActor) {
-        const isOriginOnlyOpenTrackEcho = openOwnTrack !== undefined && push.cause === undefined;
+        const isCasSettleablePureInit =
+          casDeclared &&
+          push.revision > session.currentStateRevision &&
+          openOwnTrack !== undefined &&
+          openOwnTrack.isInit;
+        const isOriginOnlyOpenTrackEcho =
+          openOwnTrack !== undefined && push.cause === undefined && !isCasSettleablePureInit;
         const isInFlightActionSave =
           inFlightAction !== null &&
           inFlightAction.handedToTransport &&
@@ -2123,7 +2133,6 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     const activeTrackBeforePush = activeOutboundBeforePush
       ? inFlightStates.get(activeOutboundBeforePush.operationId)
       : undefined;
-    const casDeclared = Boolean(push.monotonicCasGuaranteed ?? session.revisionFence);
     const casGuaranteedForPureInit = casDeclared && Boolean(activeTrackBeforePush?.isInit);
 
     const retiredInitTracks: InFlightStateTrack[] = [];

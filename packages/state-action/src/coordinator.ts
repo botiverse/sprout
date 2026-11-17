@@ -3332,24 +3332,58 @@ export class ClientStateSession {
     return { applied: true, state: this.effectiveState() };
   }
 
-  private matchesOwnInFlightCommit(cause: StateWriteOrigin | StateCommitCause | undefined): boolean {
-    if (!cause || !this.inFlight) return false;
-    if (typeof cause.operationId !== "string" || cause.operationId !== this.inFlight.operationId) {
+  private matchesOwnInFlightCommit(cause: unknown): cause is Required<StateCommitCause> {
+    if (!this.inFlight) return false;
+    if (typeof this.actorId !== "string" || this.actorId.length === 0) return false;
+    if (typeof this.sessionInstanceId !== "string" || this.sessionInstanceId.length === 0) return false;
+    if (!isSafePlainObject(cause)) return false;
+    if (
+      typeof cause.operationId !== "string" ||
+      cause.operationId.length === 0 ||
+      cause.operationId !== this.inFlight.operationId
+    ) {
       return false;
     }
-    // Section B: if session is bound to an actorId, push cause MUST carry that exact actorId
-    if (this.actorId !== null && cause.actorId !== this.actorId) {
+    if (typeof cause.actorId !== "string" || cause.actorId.length === 0 || cause.actorId !== this.actorId) {
       return false;
     }
-    // If server echoed clientSessionId, it MUST match this session instance
-    if (cause.clientSessionId !== undefined && this.sessionInstanceId && cause.clientSessionId !== this.sessionInstanceId) {
+    if (
+      typeof cause.clientSessionId !== "string" ||
+      cause.clientSessionId.length === 0 ||
+      cause.clientSessionId !== this.sessionInstanceId
+    ) {
       return false;
     }
-    // If server echoed baseRevision, it MUST match our in-flight expectedRevision
-    if (cause.baseRevision !== undefined && cause.baseRevision !== this.inFlight.baseRevision) {
+    if (!isExactSafeNonNegativeInt(cause.baseRevision) || cause.baseRevision !== this.inFlight.baseRevision) {
       return false;
     }
     return true;
+  }
+
+  canCorrelateOwnInFlightPush(
+    revision: number,
+    state: unknown,
+    snapshotIdentity: SurfaceIdentity | undefined,
+    cause: unknown,
+  ): boolean {
+    if (!this.inFlight || !this.inFlight.handedToTransport) return false;
+    if (snapshotIdentity === undefined || !this.matchesExactIdentity(snapshotIdentity)) return false;
+    if (
+      !isExactSafeNonNegativeInt(revision) ||
+      revision <= this.confirmedRevision ||
+      !isValidSnapshotStateObject(state)
+    ) {
+      return false;
+    }
+    return this.matchesOwnInFlightCommit(cause);
+  }
+
+  recordConfirmedByEcho(operationId: string, revision: number): void {
+    this.recordBoundedMapEntry(this.confirmedByEchoIds, operationId, revision);
+  }
+
+  hasAcceptedLocalCommit(operationId: string, revision: number): boolean {
+    return this.acceptedLocalCommits.get(operationId) === revision;
   }
 
   applyAuthoritativePush(
@@ -3362,6 +3396,8 @@ export class ClientStateSession {
       readonly cause?: StateCommitCause;
       /** Compatible alias for `cause` (`@Kirby` hostAdapter naming). */
       readonly origin?: StateWriteOrigin;
+      /** Invoked synchronously once the snapshot advances confirmed state (and retires fenced work), BEFORE coordinator observers run. */
+      readonly onSettledBeforeNotify?: () => void;
     },
   ): JsonObject {
     const surfaceId = this.identity?.surfaceId ?? "";
@@ -3372,7 +3408,10 @@ export class ClientStateSession {
       );
       return this.effectiveState();
     }
-    if (!isExactSafeNonNegativeInt(revision)) {
+    if (!isExactSafeNonNegativeInt(revision) || !isValidSnapshotStateObject(state)) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "state", "Ignored snapshot push with invalid revision or state payload", surfaceId),
+      );
       return this.effectiveState();
     }
 
@@ -3410,9 +3449,9 @@ export class ClientStateSession {
       return this.effectiveState();
     }
 
-    // Section B / K2: Provenance-verified self-write commit arriving via push BEFORE HTTP response!
-    // Never guessed from state equality — requires server-verified `cause` matching `inFlight`.
-    if (this.matchesOwnInFlightCommit(pushCause)) {
+    // Section B / K2 (`P10-1`): Provenance-verified self-write commit arriving via push BEFORE HTTP response!
+    // Never guessed from state equality or partial `origin` — requires complete server-verified `options.cause` matching `inFlight`.
+    if (this.matchesOwnInFlightCommit(options?.cause)) {
       const confirmedOpId = this.inFlight!.operationId;
       const nextEffective = this.applyServerOutcome({
         kind: "accepted",
@@ -3434,18 +3473,18 @@ export class ClientStateSession {
     let droppedForCoordinator: PendingOverlayEntry[] = [];
     let droppedReason = "";
     if (this.inFlight !== null || this.queued.length > 0 || this.deferredAction !== null) {
-      const wasPureCreateIfAbsentInit =
+      const isInFlightPureCreateIfAbsentInit =
         this.inFlight !== null &&
-        !this.inFlightOverlayWithdrawn &&
         this.inFlight.baseRevision === 0 &&
         this.inFlight.operations.length === 1 &&
-        this.inFlight.operations[0]?.op === "init" &&
-        this.queued.length === 0;
+        this.inFlight.operations[0]?.op === "init";
+      const wasPureCreateIfAbsentInit = isInFlightPureCreateIfAbsentInit && this.queued.length === 0;
+      const nonInitVisibleBefore = isInFlightPureCreateIfAbsentInit ? [...this.queued] : visibleBefore;
 
       const hadQueuedBefore = this.queued.length > 0;
-      if (visibleBefore.length > 0 && !wasPureCreateIfAbsentInit) {
-        this.discardedDrafts = visibleBefore;
-        droppedForCoordinator = visibleBefore;
+      if (nonInitVisibleBefore.length > 0 && !wasPureCreateIfAbsentInit) {
+        this.discardedDrafts = nonInitVisibleBefore;
+        droppedForCoordinator = nonInitVisibleBefore;
         droppedReason = `External state update (rev ${revision}) superseded pending local edits`;
         this.diagnostics.push(makeDiagnostic("STATE_CONFLICT", "state", droppedReason, surfaceId));
       }
@@ -3471,6 +3510,7 @@ export class ClientStateSession {
         }
       }
     }
+    options?.onSettledBeforeNotify?.();
     if (droppedForCoordinator.length > 0) {
       this.emitCoordinatorChange({
         type: "dropped",
@@ -6157,10 +6197,21 @@ function hasExactKeys(obj: Record<string, unknown>, expected: ReadonlySet<string
 
 function isSafePlainObject(val: unknown): val is Record<string, unknown> {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== null && proto !== Object.prototype) return false;
   for (const key of Object.keys(val)) {
     if (RESERVED_PROTOTYPE_KEYS.has(key)) return false;
   }
   return true;
+}
+
+export function isValidSnapshotStateObject(val: unknown): val is JsonObject {
+  if (!isSafePlainObject(val)) return false;
+  for (const key of Object.keys(val)) {
+    if (val[key] === undefined) return false;
+  }
+  const checked = sanitizeAndCanonicalizeJson(val);
+  return checked.ok && isSafePlainObject(checked.value);
 }
 
 const PERMISSIVE_SNAPSHOT_VALIDATOR: HostAuthorizer = {

@@ -192,6 +192,7 @@ sealed class StateReceipt {
         val code: String,
         override val surfaceId: String? = null,
         override val surfaceGeneration: Long? = null,
+        val local: Boolean? = null,
     ) : StateReceipt()
 
     data class Uncertain(

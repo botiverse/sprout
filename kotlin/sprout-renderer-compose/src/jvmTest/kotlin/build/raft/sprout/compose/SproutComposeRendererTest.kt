@@ -19,10 +19,14 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.use
 import build.raft.sprout.protocol.Catalog
 import build.raft.sprout.protocol.ComponentSpec
+import build.raft.sprout.protocol.DroppedOperationReason
 import build.raft.sprout.protocol.GENUI_TREE_PROTOCOL_V1
 import build.raft.sprout.protocol.OpenPolicy
 import build.raft.sprout.protocol.PropSchema
 import build.raft.sprout.protocol.ProtocolDiagnostic
+import build.raft.sprout.protocol.RAFT_UI_CATALOG
+import build.raft.sprout.protocol.RAFT_UI_COMPONENTS
+import build.raft.sprout.protocol.RAFT_UI_SVG_EXTRAS
 import build.raft.sprout.protocol.SproutFrameValidator
 import build.raft.sprout.protocol.TreeNode
 import build.raft.sprout.protocol.ValidateFrameOptions
@@ -313,6 +317,167 @@ class SproutComposeRendererTest {
                 val ink2 = img2.nonWhiteInkRatio()
                 println("COMPOSE_OFFSCREEN_PNG path=${pngFile.absolutePath} bytes=${pngFile.length()} inkBeforeSvg=${"%.4f".format(ink1)} inkFull=${"%.4f".format(ink2)}")
                 assertTrue(ink1 > 0.01 && ink2 > ink1, "Full frame with SVG + Button must draw more pixels than partial prefix ($ink1 -> $ink2)")
+            }
+        }
+    }
+
+    @Test
+    fun fullRaftUiCatalogComponentsAndSvgExtrasRenderOnOffscreenSkiaAndInteractiveCompose() = runComposeUiTest {
+        // 1. Exact registry lockstep: every component & SVG extra in RAFT_UI_CATALOG is registered
+        assertEquals(32, RAFT_UI_COMPONENTS.size)
+        assertEquals(10, RAFT_UI_SVG_EXTRAS.size)
+        assertTrue(
+            defaultSproutComposeRegistry.entries.keys.containsAll(RAFT_UI_CATALOG.components.keys),
+            "defaultSproutComposeRegistry missing: ${RAFT_UI_CATALOG.components.keys - defaultSproutComposeRegistry.entries.keys}",
+        )
+
+        val fullCatalogJsx = """
+            export default function FullCatalogShowcase() {
+              const [tab, setTab] = useSharedState("tab", "overview");
+              const [gridClicks, setGridClicks] = useSharedState("gridClicks", 0);
+              const [secret, setSecret] = useSharedState("secret", "hunter2");
+              const [flag, setFlag] = useSharedState("flag", true);
+              return (
+                <Card>
+                  <CardHeader>
+                    <Row justify="between" align="center" wrap={true}>
+                      <Row gap="sm" align="center">
+                        <Avatar name="Kate Agent" size="md" type="agent" />
+                        <Stack gap="xs">
+                          <CardTitle><Heading level={2}>Catalog Parity</Heading></CardTitle>
+                          <CardDescription><Text size="small" tone="muted">32 components + 22 SVG elements</Text></CardDescription>
+                        </Stack>
+                      </Row>
+                      <Badge variant="primary" appearance="solid">ABI v2</Badge>
+                    </Row>
+                  </CardHeader>
+                  <Divider />
+                  <CardContent>
+                    <Grid columns={2} gap="sm">
+                      <Box clip={true} minHeight={28}>
+                        <Progress label="Coverage" value={100} max={100} showValue={true} variant="success" size="md" />
+                      </Box>
+                      <Button variant="accent" size="sm" onClick={() => setGridClicks(gridClicks + 1)}>
+                        Grid Action ({String(gridClicks)})
+                      </Button>
+                    </Grid>
+                    <Tabs value={tab} onValueChange={(next) => setTab(next)}>
+                      <TabsList variant="underline">
+                        <TabsTab value="overview">Overview</TabsTab>
+                        <TabsTab value="metrics">Metrics</TabsTab>
+                      </TabsList>
+                      <TabsPanel value="overview">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Module</TableHead>
+                              <TableHead align="right">Status</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            <TableRow>
+                              <TableCell>Compose</TableCell>
+                              <TableCell align="right">Verified</TableCell>
+                            </TableRow>
+                          </TableBody>
+                        </Table>
+                      </TabsPanel>
+                      <TabsPanel value="metrics">
+                        <Text tone="success" weight="bold">Metrics Panel Active</Text>
+                      </TabsPanel>
+                    </Tabs>
+                    <Input label="API Token" type="password" value={secret} placeholder="secret" onChange={(e) => setSecret(e.value)} />
+                    <Row gap="sm" align="center">
+                      <Checkbox label="Enable Fence" checked={flag} onCheckedChange={(v) => setFlag(v)} />
+                      <Separator orientation="vertical" />
+                      <Switch label="Live Sync" checked={flag} onCheckedChange={(v) => setFlag(v)} />
+                    </Row>
+                    <svg width={260} height={90} viewBox="0 0 260 90">
+                      <title>Chart Overview</title>
+                      <defs>
+                        <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+                          <stop offset="0%" stopColor="#7c3aed" />
+                          <stop offset="100%" stopColor="#2563eb" stopOpacity={0.2} />
+                        </radialGradient>
+                        <clipPath id="badgeClip">
+                          <rect x={0} y={0} width={250} height={85} rx={8} />
+                        </clipPath>
+                        <mask id="chartMask" x={0} y={0} width={260} height={90} />
+                      </defs>
+                      <g>
+                        <ellipse cx={45} cy={45} rx={34} ry={24} fill="url(#glow)" clipPath="url(#badgeClip)" mask="url(#chartMask)" />
+                        <line x1={90} y1={70} x2={240} y2={20} stroke="#0284c7" strokeWidth={2} strokeDasharray="4 3" />
+                        <polyline points="90,65 130,45 170,55 235,25" fill="none" stroke="#16a34a" strokeWidth={2.5} />
+                        <polygon points="210,60 230,60 220,42" fill="#d97706" />
+                        <text x={95} y={82} fontSize={11} fill="#0f172a">p95</text>
+                        <tspan x={122} y={82} fontSize={11} fontWeight="bold" fill="#2563eb">1.8ms</tspan>
+                      </g>
+                    </svg>
+                  </CardContent>
+                  <Separator orientation="horizontal" />
+                  <CardFooter>
+                    <Link href="https://raft.build/sprout" variant="strong">Spec Reference</Link>
+                  </CardFooter>
+                </Card>
+              );
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface("full-raft-ui", catalog = RAFT_UI_CATALOG).use { surface ->
+                val ready = surface.setSource(1, fullCatalogJsx, finished = true)
+                assertTrue(ready.changed)
+                assertTrue(ready.diagnostics.isEmpty(), "Expected zero validation/compile diagnostics: ${ready.diagnostics}")
+
+                // 2. Offscreen Skia render produces non-blank PNG with zero renderer diagnostics
+                val offscreenDiags = ArrayList<ProtocolDiagnostic>()
+                val renderedImage = ImageComposeScene(800, 960, Density(2f)) {
+                    SproutHostFrame(
+                        frame = ready.frame,
+                        provenanceLabel = "RAFT_UI Full Catalog",
+                        onDiagnostic = { offscreenDiags.add(it) },
+                    )
+                }.use { scene ->
+                    scene.render()
+                }
+                assertTrue(offscreenDiags.isEmpty(), "Expected zero Compose renderer diagnostics, got: $offscreenDiags")
+                assertTrue(renderedImage.nonWhiteInkRatio() > 0.02, "Expected substantial Skia ink across 32 components + SVG extras")
+
+                // 3. Interactive Compose UI verification: Tabs switching, Grid child Button dispatch, and SproutWithdrawnNotice
+                var liveFrame by mutableStateOf(ready.frame)
+                setContent {
+                    androidx.compose.foundation.layout.Column {
+                        SproutWithdrawnNotice(reasonWire = "source-unbound")
+                        SproutHostFrame(
+                            frame = liveFrame,
+                            onEvent = { ev ->
+                                liveFrame = surface.dispatch(
+                                    nodeId = ev.nodeId,
+                                    eventName = ev.eventName,
+                                    targetFrameRevision = ev.frameRevision,
+                                    targetRuntimeEpoch = ev.runtimeEpoch,
+                                    arguments = ev.arguments,
+                                ).frame
+                            },
+                        )
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithText(DroppedOperationReason.describeForUser("source-unbound")).assertExists()
+                onNodeWithText("KA").assertExists() // Avatar initials for "Kate Agent"
+                onNodeWithText("Compose").assertExists() // Overview table cell
+                onNodeWithText("Metrics Panel Active").assertDoesNotExist()
+
+                // Click Grid child Button -> increments gridClicks (`0` -> `1`) via Grid's `renderNode`!
+                onNodeWithText("Grid Action (0)").performClick()
+                waitForIdle()
+                onNodeWithText("Grid Action (1)").assertExists()
+
+                // Click "Metrics" TabsTab -> dispatches `valueChange("metrics")` on parent `Tabs` and switches active panel!
+                onNodeWithText("Metrics").performClick()
+                waitForIdle()
+                onNodeWithText("Metrics Panel Active").assertExists()
             }
         }
     }

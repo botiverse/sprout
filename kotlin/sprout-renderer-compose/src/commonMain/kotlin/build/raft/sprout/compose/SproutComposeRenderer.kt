@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -40,23 +43,31 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
@@ -64,10 +75,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import build.raft.sprout.protocol.DiagnosticOrigin
+import build.raft.sprout.protocol.DroppedOperationReason
 import build.raft.sprout.protocol.NOTICE_TYPE
 import build.raft.sprout.protocol.NodeKind
 import build.raft.sprout.protocol.PortableV6Spec
 import build.raft.sprout.protocol.ProtocolDiagnostic
+import build.raft.sprout.protocol.RAFT_UI_SVG_EXTRAS
 import build.raft.sprout.protocol.SurfaceFrame
 import build.raft.sprout.protocol.TreeNode
 import kotlinx.serialization.json.JsonArray
@@ -80,6 +93,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -110,6 +125,44 @@ private val LocalSproutTextStyle = compositionLocalOf {
 
 private val LocalSproutInteractionEnabled = compositionLocalOf { true }
 
+internal data class SproutTabsState(
+    val activeValue: String,
+    val onSelectTab: (String) -> Unit,
+)
+
+private val LocalSproutTabsState = compositionLocalOf<SproutTabsState?> { null }
+private val LocalSproutTabsVariant = compositionLocalOf { "default" }
+private val LocalSproutTableCellWeight = compositionLocalOf<(@Composable (content: @Composable () -> Unit) -> Unit)?> { null }
+
+/**
+ * Neutral user-facing notice text for a withdrawn local change (`DroppedOperationReason.describeForUser`).
+ */
+fun sproutWithdrawnNoticeText(reasonWire: String?): String =
+    DroppedOperationReason.describeForUser(reasonWire)
+
+@Composable
+fun SproutWithdrawnNotice(
+    reasonWire: String?,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .border(1.dp, Color(0xFFF59E0B), RoundedCornerShape(8.dp))
+            .background(Color(0xFFFFFBEB))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("sprout-withdrawn-notice"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(
+            text = sproutWithdrawnNoticeText(reasonWire),
+            style = TextStyle(fontSize = 12.sp, color = Color(0xFF92400E)),
+        )
+    }
+}
+
 class SproutComponentScope(
     val element: TreeNode.Element,
     val frame: SurfaceFrame,
@@ -118,6 +171,7 @@ class SproutComponentScope(
     val onOpenLinkRequest: ((String) -> Unit)?,
     val onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
     val renderChildren: @Composable () -> Unit,
+    val renderNode: @Composable (TreeNode) -> Unit = {},
 ) {
     val props: JsonObject get() = element.props
 
@@ -528,6 +582,16 @@ private fun RenderElement(
                         onDiagnostic = onDiagnostic,
                     )
                 },
+                renderNode = { singleNode ->
+                    RenderNodeList(
+                        nodes = listOf(singleNode),
+                        frame = frame,
+                        registry = registry,
+                        onEvent = onEvent,
+                        onOpenLinkRequest = onOpenLinkRequest,
+                        onDiagnostic = onDiagnostic,
+                    )
+                },
             )
             comp.invoke(scope)
         }
@@ -569,6 +633,7 @@ fun ImeSafeTextField(
     nodeId: String,
     enabled: Boolean = true,
     placeholder: String = "",
+    inputType: String = "text",
     onValueCommitted: (String) -> Unit,
     /** Testing/platform hook allowing unit tests to inject raw `TextFieldValue` with active `composition` ranges. */
     externalValueState: androidx.compose.runtime.MutableState<TextFieldValue>? = null,
@@ -584,9 +649,16 @@ fun ImeSafeTextField(
         tfv = TextFieldValue(text = controlledValue, selection = TextRange(clampedCursor))
     }
 
+    val visualTransformation = if (inputType == "password") {
+        PasswordVisualTransformation()
+    } else {
+        VisualTransformation.None
+    }
+
     BasicTextField(
         value = tfv,
         enabled = enabled,
+        visualTransformation = visualTransformation,
         onValueChange = { next ->
             tfv = next
             if (next.composition == null) {
@@ -773,6 +845,7 @@ private fun RenderPortableSvg(
 ) {
     if ((svgEl.props["hidden"] as? JsonPrimitive)?.booleanOrNull == true) return
     val currentColor = LocalSproutTextStyle.current.color
+    val textMeasurer = rememberTextMeasurer()
     val widthVal = parseSvgLengthPx(svgEl.props["width"], 160f)
     val heightVal = parseSvgLengthPx(svgEl.props["height"], 100f)
     val viewBoxNums = (svgEl.props["viewBox"] as? JsonPrimitive)?.content
@@ -783,9 +856,8 @@ private fun RenderPortableSvg(
     val vbH = (viewBoxNums?.getOrNull(3) ?: heightVal.toDouble()).coerceAtLeast(1e-6)
     val preserveAspectRatio = (svgEl.props["preserveAspectRatio"] as? JsonPrimitive)?.content ?: "xMidYMid meet"
     val svgOpacity = ((svgEl.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).toFloat().coerceIn(0f, 1f)
-    val ariaLabel = (svgEl.props["ariaLabel"] as? JsonPrimitive)?.content
-
-    val gradients = remember(svgEl, currentColor) { collectLinearGradients(svgEl.children, currentColor) }
+    val svgDefs = remember(svgEl, currentColor) { collectSvgDefinitions(svgEl.children, currentColor) }
+    val ariaLabel = (svgEl.props["ariaLabel"] as? JsonPrimitive)?.content ?: svgDefs.titleText
 
     var mod = Modifier
         .size(widthVal.dp, heightVal.dp)
@@ -804,7 +876,7 @@ private fun RenderPortableSvg(
 
     val inheritedFill = (svgEl.props["fill"] as? JsonPrimitive)?.content
     val inheritedStroke = (svgEl.props["stroke"] as? JsonPrimitive)?.content
-    val inheritedStrokeW = (svgEl.props["strokeWidth"] as? JsonPrimitive)?.doubleOrNull ?: 1.0
+    val inheritedStrokeW = parseSvgLengthPx(svgEl.props["strokeWidth"], 1f).toDouble()
 
     Canvas(modifier = mod) {
         val coords = if (preserveAspectRatio == "none") {
@@ -835,60 +907,128 @@ private fun RenderPortableSvg(
             inheritedStroke = inheritedStroke,
             inheritedStrokeWidth = inheritedStrokeW,
             inheritedOpacity = 1.0,
-            gradients = gradients,
+            defs = svgDefs,
+            textMeasurer = textMeasurer,
         )
     }
 }
 
-private data class GradientDef(
-    val stops: List<PortableV6Spec.ResolvedGradientStop>,
-    val gradientUnits: String,
-    val x1: String?,
-    val y1: String?,
-    val x2: String?,
-    val y2: String?,
-    val gradientTransform: PortableV6Spec.Affine2D,
+private sealed class GradientDef {
+    abstract val stops: List<PortableV6Spec.ResolvedGradientStop>
+    abstract val gradientUnits: String
+    abstract val gradientTransform: PortableV6Spec.Affine2D
+
+    data class Linear(
+        override val stops: List<PortableV6Spec.ResolvedGradientStop>,
+        override val gradientUnits: String,
+        val x1: String?,
+        val y1: String?,
+        val x2: String?,
+        val y2: String?,
+        override val gradientTransform: PortableV6Spec.Affine2D,
+    ) : GradientDef()
+
+    data class Radial(
+        override val stops: List<PortableV6Spec.ResolvedGradientStop>,
+        override val gradientUnits: String,
+        val cx: String?,
+        val cy: String?,
+        val r: String?,
+        override val gradientTransform: PortableV6Spec.Affine2D,
+    ) : GradientDef()
+}
+
+private data class SvgDefinitions(
+    val gradients: Map<String, GradientDef>,
+    val clipPaths: Map<String, List<TreeNode.Element>>,
+    val masks: Map<String, TreeNode.Element>,
+    val titleText: String?,
 )
 
-private fun collectLinearGradients(nodes: List<TreeNode>, currentColor: Color): Map<String, GradientDef> {
-    val map = LinkedHashMap<String, GradientDef>()
-    // Spec v6 §15 Item 9b: only direct `<linearGradient>` children of `<svg>` define local gradients
-    for (n in nodes) {
-        if (n !is TreeNode.Element || n.type != "linearGradient") continue
-        val id = (n.props["id"] as? JsonPrimitive)?.content ?: continue
-        if (id.isEmpty()) continue
-        val stops = n.children.filterIsInstance<TreeNode.Element>()
-            .filter { it.type == "stop" }
-            .map { stopEl ->
-                val offPrim = stopEl.props["offset"] as? JsonPrimitive
-                val frac = if (offPrim != null && offPrim.isString && offPrim.content.endsWith("%")) {
-                    ((offPrim.content.dropLast(1).toDoubleOrNull() ?: 0.0) / 100.0).coerceIn(0.0, 1.0)
-                } else {
-                    (offPrim?.doubleOrNull ?: 0.0).coerceIn(0.0, 1.0)
-                }
-                val stopOpacity = ((stopEl.props["stopOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).coerceIn(0.0, 1.0)
-                val col = parsePaintColor((stopEl.props["stopColor"] as? JsonPrimitive)?.content, currentColor) ?: Color.Black
-                val srgb = PortableV6Spec.SrgbRgba(
-                    r = (col.red * 255f).toInt().coerceIn(0, 255),
-                    g = (col.green * 255f).toInt().coerceIn(0, 255),
-                    b = (col.blue * 255f).toInt().coerceIn(0, 255),
-                    a = (col.alpha.toDouble() * stopOpacity).coerceIn(0.0, 1.0),
-                )
-                PortableV6Spec.ResolvedGradientStop(offset = frac, color = srgb)
+private fun parseGradientStops(children: List<TreeNode>, currentColor: Color): List<PortableV6Spec.ResolvedGradientStop> =
+    children.filterIsInstance<TreeNode.Element>()
+        .filter { it.type == "stop" }
+        .map { stopEl ->
+            val offPrim = stopEl.props["offset"] as? JsonPrimitive
+            val frac = if (offPrim != null && offPrim.isString && offPrim.content.endsWith("%")) {
+                ((offPrim.content.dropLast(1).toDoubleOrNull() ?: 0.0) / 100.0).coerceIn(0.0, 1.0)
+            } else {
+                (offPrim?.doubleOrNull ?: 0.0).coerceIn(0.0, 1.0)
             }
-        val gradUnits = (n.props["gradientUnits"] as? JsonPrimitive)?.content ?: "objectBoundingBox"
-        val gradMatrix = PortableV6Spec.parseSvgTransform(n.props["gradientTransform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
-        map[id] = GradientDef(
-            stops = stops,
-            gradientUnits = gradUnits,
-            x1 = (n.props["x1"] as? JsonPrimitive)?.content,
-            y1 = (n.props["y1"] as? JsonPrimitive)?.content,
-            x2 = (n.props["x2"] as? JsonPrimitive)?.content,
-            y2 = (n.props["y2"] as? JsonPrimitive)?.content,
-            gradientTransform = gradMatrix,
-        )
+            val stopOpacity = ((stopEl.props["stopOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).coerceIn(0.0, 1.0)
+            val col = parsePaintColor((stopEl.props["stopColor"] as? JsonPrimitive)?.content, currentColor) ?: Color.Black
+            val srgb = PortableV6Spec.SrgbRgba(
+                r = (col.red * 255f).toInt().coerceIn(0, 255),
+                g = (col.green * 255f).toInt().coerceIn(0, 255),
+                b = (col.blue * 255f).toInt().coerceIn(0, 255),
+                a = (col.alpha.toDouble() * stopOpacity).coerceIn(0.0, 1.0),
+            )
+            PortableV6Spec.ResolvedGradientStop(offset = frac, color = srgb)
+        }
+
+private fun collectSvgDefinitions(nodes: List<TreeNode>, currentColor: Color): SvgDefinitions {
+    val gradients = LinkedHashMap<String, GradientDef>()
+    val clipPaths = LinkedHashMap<String, List<TreeNode.Element>>()
+    val masks = LinkedHashMap<String, TreeNode.Element>()
+    var titleText: String? = null
+
+    fun scanDefList(list: List<TreeNode>) {
+        for (n in list) {
+            if (n !is TreeNode.Element) continue
+            when (n.type) {
+                "defs" -> scanDefList(n.children)
+                "title" -> {
+                    if (titleText == null) {
+                        val joined = n.children.filterIsInstance<TreeNode.Text>().joinToString("") { it.text }.trim()
+                        if (joined.isNotEmpty()) titleText = joined
+                    }
+                }
+                "linearGradient" -> {
+                    val id = (n.props["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: continue
+                    val gradUnits = (n.props["gradientUnits"] as? JsonPrimitive)?.content ?: "objectBoundingBox"
+                    val gradMatrix = PortableV6Spec.parseSvgTransform(n.props["gradientTransform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
+                    gradients[id] = GradientDef.Linear(
+                        stops = parseGradientStops(n.children, currentColor),
+                        gradientUnits = gradUnits,
+                        x1 = (n.props["x1"] as? JsonPrimitive)?.content,
+                        y1 = (n.props["y1"] as? JsonPrimitive)?.content,
+                        x2 = (n.props["x2"] as? JsonPrimitive)?.content,
+                        y2 = (n.props["y2"] as? JsonPrimitive)?.content,
+                        gradientTransform = gradMatrix,
+                    )
+                }
+                "radialGradient" -> {
+                    val id = (n.props["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: continue
+                    val gradUnits = (n.props["gradientUnits"] as? JsonPrimitive)?.content ?: "objectBoundingBox"
+                    val gradMatrix = PortableV6Spec.parseSvgTransform(n.props["gradientTransform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
+                    gradients[id] = GradientDef.Radial(
+                        stops = parseGradientStops(n.children, currentColor),
+                        gradientUnits = gradUnits,
+                        cx = (n.props["cx"] as? JsonPrimitive)?.content,
+                        cy = (n.props["cy"] as? JsonPrimitive)?.content,
+                        r = (n.props["r"] as? JsonPrimitive)?.content,
+                        gradientTransform = gradMatrix,
+                    )
+                }
+                "clipPath" -> {
+                    val id = (n.props["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: continue
+                    clipPaths[id] = n.children.filterIsInstance<TreeNode.Element>()
+                }
+                "mask" -> {
+                    val id = (n.props["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: continue
+                    masks[id] = n
+                }
+            }
+        }
     }
-    return map
+
+    scanDefList(nodes)
+    return SvgDefinitions(
+        gradients = gradients,
+        clipPaths = clipPaths,
+        masks = masks,
+        titleText = titleText,
+    )
 }
 
 private fun buildPremulGradientBrush(
@@ -903,10 +1043,12 @@ private fun buildPremulGradientBrush(
     if (grad.stops.isEmpty()) return null
     fun resolveCoord(raw: String?, defaultFrac: Double, origin: Double, span: Double): Double {
         if (raw == null) {
-            return if (grad.gradientUnits == "userSpaceOnUse") defaultFrac else origin + defaultFrac * span
+            return if (grad.gradientUnits == "userSpaceOnUse") origin + defaultFrac * span else origin + defaultFrac * span
         }
-        val isPct = raw.endsWith("%")
-        val num = (if (isPct) raw.dropLast(1) else raw).toDoubleOrNull() ?: defaultFrac
+        val trimmed = raw.trim()
+        val isPct = trimmed.endsWith("%")
+        val clean = if (isPct) trimmed.dropLast(1) else trimmed.removeSuffix("px")
+        val num = clean.toDoubleOrNull() ?: defaultFrac
         return if (grad.gradientUnits == "userSpaceOnUse") {
             if (isPct) origin + (num / 100.0) * span else num
         } else {
@@ -914,37 +1056,144 @@ private fun buildPremulGradientBrush(
             origin + frac * span
         }
     }
-    val lx1 = resolveCoord(grad.x1, 0.0, bboxX, bboxW)
-    val ly1 = resolveCoord(grad.y1, 0.0, bboxY, bboxH)
-    val lx2 = resolveCoord(grad.x2, 1.0, bboxX, bboxW)
-    val ly2 = resolveCoord(grad.y2, 0.0, bboxY, bboxH)
-    val combined = matrix.times(grad.gradientTransform)
-    val (sx1, sy1) = combined.mapPoint(lx1, ly1)
-    val (sx2, sy2) = combined.mapPoint(lx2, ly2)
-
     if (grad.stops.size == 1) {
         val c = grad.stops[0].color
         val solid = Color(c.r, c.g, c.b, ((c.a * alphaMul) * 255.0).toInt().coerceIn(0, 255))
         return Brush.linearGradient(colors = listOf(solid, solid))
     }
-
     val sampleCount = 32
     val sampledStops = Array(sampleCount + 1) { idx ->
         val t = idx.toDouble() / sampleCount.toDouble()
         val c = PortableV6Spec.evalGradientSrgbPremul(grad.stops, t) ?: PortableV6Spec.SrgbRgba(0, 0, 0, 0.0)
         t.toFloat() to Color(c.r, c.g, c.b, ((c.a * alphaMul) * 255.0).toInt().coerceIn(0, 255))
     }
-    val endOffset = if (kotlin.math.hypot(sx2 - sx1, sy2 - sy1) < 1e-4) {
-        Offset((sx1 + 1.0).toFloat(), sy1.toFloat())
-    } else {
-        Offset(sx2.toFloat(), sy2.toFloat())
+    val combined = matrix.times(grad.gradientTransform)
+    return when (grad) {
+        is GradientDef.Linear -> {
+            val lx1 = if (grad.x1 == null && grad.gradientUnits == "userSpaceOnUse") 0.0 else resolveCoord(grad.x1, 0.0, bboxX, bboxW)
+            val ly1 = if (grad.y1 == null && grad.gradientUnits == "userSpaceOnUse") 0.0 else resolveCoord(grad.y1, 0.0, bboxY, bboxH)
+            val lx2 = if (grad.x2 == null && grad.gradientUnits == "userSpaceOnUse") bboxW else resolveCoord(grad.x2, 1.0, bboxX, bboxW)
+            val ly2 = if (grad.y2 == null && grad.gradientUnits == "userSpaceOnUse") 0.0 else resolveCoord(grad.y2, 0.0, bboxY, bboxH)
+            val (sx1, sy1) = combined.mapPoint(lx1, ly1)
+            val (sx2, sy2) = combined.mapPoint(lx2, ly2)
+            val endOffset = if (hypot(sx2 - sx1, sy2 - sy1) < 1e-4) {
+                Offset((sx1 + 1.0).toFloat(), sy1.toFloat())
+            } else {
+                Offset(sx2.toFloat(), sy2.toFloat())
+            }
+            Brush.linearGradient(
+                colorStops = sampledStops,
+                start = Offset(sx1.toFloat(), sy1.toFloat()),
+                end = endOffset,
+            )
+        }
+        is GradientDef.Radial -> {
+            val lcx = resolveCoord(grad.cx, 0.5, bboxX, bboxW)
+            val lcy = resolveCoord(grad.cy, 0.5, bboxY, bboxH)
+            val spanAvg = max(bboxW, bboxH)
+            val lr = resolveCoord(grad.r, 0.5, 0.0, spanAvg).coerceAtLeast(0.5)
+            val (scx, scy) = combined.mapPoint(lcx, lcy)
+            val (sex, sey) = combined.mapPoint(lcx + lr, lcy)
+            val screenRadius = hypot(sex - scx, sey - scy).toFloat().coerceAtLeast(1f)
+            Brush.radialGradient(
+                colorStops = sampledStops,
+                center = Offset(scx.toFloat(), scy.toFloat()),
+                radius = screenRadius,
+            )
+        }
     }
-    return Brush.linearGradient(
-        colorStops = sampledStops,
-        start = Offset(sx1.toFloat(), sy1.toFloat()),
-        end = endOffset,
-    )
 }
+
+private fun parseSvgPointsList(raw: String): List<Pair<Double, Double>> {
+    val nums = Regex("[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
+        .findAll(raw)
+        .mapNotNull { it.value.toDoubleOrNull() }
+        .toList()
+    val pts = ArrayList<Pair<Double, Double>>(nums.size / 2)
+    var idx = 0
+    while (idx + 1 < nums.size) {
+        pts.add(nums[idx] to nums[idx + 1])
+        idx += 2
+    }
+    return pts
+}
+
+private fun buildPointsCanvasPath(
+    pts: List<Pair<Double, Double>>,
+    matrix: PortableV6Spec.Affine2D,
+    closed: Boolean,
+    fillRule: PathFillType = PathFillType.NonZero,
+): ParsedCanvasPath {
+    val path = Path().apply { this.fillType = fillRule }
+    if (pts.isEmpty()) return ParsedCanvasPath(path, 0.0, 0.0, 0.0, 0.0)
+    var minX = Double.POSITIVE_INFINITY
+    var minY = Double.POSITIVE_INFINITY
+    var maxX = Double.NEGATIVE_INFINITY
+    var maxY = Double.NEGATIVE_INFINITY
+    for ((idx, pt) in pts.withIndex()) {
+        val (lx, ly) = pt
+        if (lx < minX) minX = lx
+        if (ly < minY) minY = ly
+        if (lx > maxX) maxX = lx
+        if (ly > maxY) maxY = ly
+        val (tx, ty) = matrix.mapPoint(lx, ly)
+        if (idx == 0) path.moveTo(tx.toFloat(), ty.toFloat()) else path.lineTo(tx.toFloat(), ty.toFloat())
+    }
+    if (closed) path.close()
+    return ParsedCanvasPath(path, minX, minY, maxX, maxY)
+}
+
+private fun buildClipCanvasPath(elements: List<TreeNode.Element>, matrix: PortableV6Spec.Affine2D): Path? {
+    val combined = Path()
+    var added = false
+    for (el in elements) {
+        val localT = PortableV6Spec.parseSvgTransform(el.props["transform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
+        val m = matrix.times(localT)
+        val sub: Path? = when (el.type) {
+            "rect" -> {
+                val x = parseSvgLengthPx(el.props["x"], 0f).toDouble()
+                val y = parseSvgLengthPx(el.props["y"], 0f).toDouble()
+                val w = parseSvgLengthPx(el.props["width"], 0f).toDouble()
+                val h = parseSvgLengthPx(el.props["height"], 0f).toDouble()
+                if (w > 0.0 && h > 0.0) {
+                    val rx = parseSvgLengthPx(el.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
+                    val ry = parseSvgLengthPx(el.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
+                    buildTransformedRectPath(x, y, w, h, rx, ry, m)
+                } else null
+            }
+            "circle" -> {
+                val cx = parseSvgLengthPx(el.props["cx"], 0f).toDouble()
+                val cy = parseSvgLengthPx(el.props["cy"], 0f).toDouble()
+                val r = parseSvgLengthPx(el.props["r"], 0f).toDouble()
+                if (r > 0.0) buildTransformedRectPath(cx - r, cy - r, r * 2.0, r * 2.0, r, r, m) else null
+            }
+            "ellipse" -> {
+                val cx = parseSvgLengthPx(el.props["cx"], 0f).toDouble()
+                val cy = parseSvgLengthPx(el.props["cy"], 0f).toDouble()
+                val rx = parseSvgLengthPx(el.props["rx"], 0f).toDouble()
+                val ry = parseSvgLengthPx(el.props["ry"], 0f).toDouble()
+                if (rx > 0.0 && ry > 0.0) buildTransformedRectPath(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, m) else null
+            }
+            "polygon" -> {
+                val pts = parseSvgPointsList((el.props["points"] as? JsonPrimitive)?.content.orEmpty())
+                if (pts.size >= 3) buildPointsCanvasPath(pts, m, closed = true).path else null
+            }
+            "path" -> {
+                val d = (el.props["d"] as? JsonPrimitive)?.content.orEmpty()
+                parseSvgPathWithMatrix(d, m, PathFillType.NonZero).path.takeIf { !it.isEmpty }
+            }
+            else -> null
+        }
+        if (sub != null) {
+            combined.addPath(sub)
+            added = true
+        }
+    }
+    return if (added) combined else null
+}
+
+private fun extractUrlRefId(raw: String?): String? =
+    raw?.trim()?.takeIf { it.startsWith("url(#") && it.endsWith(")") }?.removePrefix("url(#")?.removeSuffix(")")
 
 private fun DrawScope.drawSvgChildren(
     nodes: List<TreeNode>,
@@ -954,115 +1203,269 @@ private fun DrawScope.drawSvgChildren(
     inheritedStroke: String?,
     inheritedStrokeWidth: Double,
     inheritedOpacity: Double,
-    gradients: Map<String, GradientDef>,
+    defs: SvgDefinitions,
+    textMeasurer: TextMeasurer,
 ) {
+    val nonRenderableTypes = setOf("defs", "linearGradient", "radialGradient", "clipPath", "mask", "title", "stop")
     for (n in nodes) {
-        if (n !is TreeNode.Element || n.type == "linearGradient") continue
+        if (n !is TreeNode.Element || n.type in nonRenderableTypes) continue
         val localTransform = PortableV6Spec.parseSvgTransform(n.props["transform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
         val matrix = parentMatrix.times(localTransform)
         val nodeOpacity = (inheritedOpacity * ((n.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
         val fillRaw = (n.props["fill"] as? JsonPrimitive)?.content ?: inheritedFill
         val strokeRaw = (n.props["stroke"] as? JsonPrimitive)?.content ?: inheritedStroke
-        val strokeWidthRaw = (n.props["strokeWidth"] as? JsonPrimitive)?.doubleOrNull ?: inheritedStrokeWidth
+        val strokeWidthRaw = n.props["strokeWidth"]?.let { parseSvgLengthPx(it, inheritedStrokeWidth.toFloat()).toDouble() }
+            ?: inheritedStrokeWidth
 
-        if (n.type == "g") {
-            drawSvgChildren(
-                nodes = n.children,
-                parentMatrix = matrix,
-                currentColor = currentColor,
-                inheritedFill = fillRaw,
-                inheritedStroke = strokeRaw,
-                inheritedStrokeWidth = strokeWidthRaw,
-                inheritedOpacity = nodeOpacity,
-                gradients = gradients,
-            )
-            continue
+        val clipId = extractUrlRefId((n.props["clipPath"] as? JsonPrimitive)?.content)
+        val clipCanvasPath = clipId?.let { defs.clipPaths[it] }?.let { buildClipCanvasPath(it, matrix) }
+        val maskId = extractUrlRefId((n.props["mask"] as? JsonPrimitive)?.content)
+        val maskPath = maskId?.let { defs.masks[it] }?.let { maskEl ->
+            val mx = parseSvgLengthPx(maskEl.props["x"], 0f).toDouble()
+            val my = parseSvgLengthPx(maskEl.props["y"], 0f).toDouble()
+            val mw = parseSvgLengthPx(maskEl.props["width"], 10_000f).toDouble()
+            val mh = parseSvgLengthPx(maskEl.props["height"], 10_000f).toDouble()
+            if (mw > 0.0 && mh > 0.0) buildTransformedRectPath(mx, my, mw, mh, 0.0, 0.0, matrix) else null
         }
 
-        val fillOpacity = (nodeOpacity * ((n.props["fillOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
-        val strokeOpacity = (nodeOpacity * ((n.props["strokeOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
-        val scaleApprox = kotlin.math.hypot(matrix.a, matrix.b).takeIf { it > 1e-6 } ?: 1.0
-        val strokeW = (strokeWidthRaw * scaleApprox).toFloat()
-        val strokeCap = when ((n.props["strokeLinecap"] as? JsonPrimitive)?.content) {
-            "round" -> StrokeCap.Round
-            "square" -> StrokeCap.Square
-            else -> StrokeCap.Butt
-        }
-        val strokeJoin = when ((n.props["strokeLinejoin"] as? JsonPrimitive)?.content) {
-            "round" -> StrokeJoin.Round
-            "bevel" -> StrokeJoin.Bevel
-            else -> StrokeJoin.Miter
-        }
-        val strokeStyle = Stroke(width = strokeW, cap = strokeCap, join = strokeJoin)
-
-        val fillGradId = fillRaw?.takeIf { it.startsWith("url(#") && it.endsWith(")") }?.removePrefix("url(#")?.removeSuffix(")")
-        val fillGrad = fillGradId?.let { gradients[it] }
-        val fillColor = when {
-            fillGradId != null -> null
-            fillRaw == "none" -> null
-            fillRaw == null -> Color.Black.copy(alpha = fillOpacity.toFloat())
-            else -> parsePaintColor(fillRaw, currentColor)?.let { it.copy(alpha = (it.alpha * fillOpacity.toFloat()).coerceIn(0f, 1f)) }
-        }
-
-        val strokeGradId = strokeRaw?.takeIf { it.startsWith("url(#") && it.endsWith(")") }?.removePrefix("url(#")?.removeSuffix(")")
-        val strokeGrad = strokeGradId?.let { gradients[it] }
-        val strokeColor = when {
-            strokeGradId != null -> null
-            strokeRaw == null || strokeRaw == "none" -> null
-            else -> parsePaintColor(strokeRaw, currentColor)?.let { it.copy(alpha = (it.alpha * strokeOpacity.toFloat()).coerceIn(0f, 1f)) }
-        }
-
-        when (n.type) {
-            "rect" -> {
-                val x = (n.props["x"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                val y = (n.props["y"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                val w = (n.props["width"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                val h = (n.props["height"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                if (w > 0.0 && h > 0.0) {
-                    val rx = ((n.props["rx"] as? JsonPrimitive)?.doubleOrNull ?: 0.0).coerceAtMost(w * 0.5)
-                    val ry = ((n.props["ry"] as? JsonPrimitive)?.doubleOrNull ?: rx).coerceAtMost(h * 0.5)
-                    val rectPath = buildTransformedRectPath(x, y, w, h, rx, ry, matrix)
-                    val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, fillOpacity) }
-                    if (fillBrush != null) drawPath(rectPath, brush = fillBrush)
-                    else if (fillColor != null) drawPath(rectPath, color = fillColor)
-                    val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, strokeOpacity) }
-                    if (strokeBrush != null && strokeW > 0f) drawPath(rectPath, brush = strokeBrush, style = strokeStyle)
-                    else if (strokeColor != null && strokeW > 0f) drawPath(rectPath, color = strokeColor, style = strokeStyle)
-                }
+        val drawBody: DrawScope.() -> Unit = body@{
+            if (n.type == "g") {
+                drawSvgChildren(
+                    nodes = n.children,
+                    parentMatrix = matrix,
+                    currentColor = currentColor,
+                    inheritedFill = fillRaw,
+                    inheritedStroke = strokeRaw,
+                    inheritedStrokeWidth = strokeWidthRaw,
+                    inheritedOpacity = nodeOpacity,
+                    defs = defs,
+                    textMeasurer = textMeasurer,
+                )
+                return@body
             }
-            "circle" -> {
-                val cx = (n.props["cx"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                val cy = (n.props["cy"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                val r = (n.props["r"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
-                if (r > 0.0) {
-                    val circlePath = buildTransformedRectPath(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix)
-                    val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, fillOpacity) }
-                    if (fillBrush != null) drawPath(circlePath, brush = fillBrush)
-                    else if (fillColor != null) drawPath(circlePath, color = fillColor)
-                    val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, strokeOpacity) }
-                    if (strokeBrush != null && strokeW > 0f) drawPath(circlePath, brush = strokeBrush, style = strokeStyle)
-                    else if (strokeColor != null && strokeW > 0f) drawPath(circlePath, color = strokeColor, style = strokeStyle)
-                }
+
+            val fillOpacity = (nodeOpacity * ((n.props["fillOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
+            val strokeOpacity = (nodeOpacity * ((n.props["strokeOpacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
+            val scaleApprox = hypot(matrix.a, matrix.b).takeIf { it > 1e-6 } ?: 1.0
+            val strokeW = (strokeWidthRaw * scaleApprox).toFloat()
+            val strokeCap = when ((n.props["strokeLinecap"] as? JsonPrimitive)?.content) {
+                "round" -> StrokeCap.Round
+                "square" -> StrokeCap.Square
+                else -> StrokeCap.Butt
             }
-            "path" -> {
-                val d = (n.props["d"] as? JsonPrimitive)?.content.orEmpty()
-                val fillRule = if ((n.props["fillRule"] as? JsonPrimitive)?.content == "evenodd") {
-                    PathFillType.EvenOdd
-                } else {
-                    PathFillType.NonZero
+            val strokeJoin = when ((n.props["strokeLinejoin"] as? JsonPrimitive)?.content) {
+                "round" -> StrokeJoin.Round
+                "bevel" -> StrokeJoin.Bevel
+                else -> StrokeJoin.Miter
+            }
+            val dashRaw = (n.props["strokeDasharray"] as? JsonPrimitive)?.content
+            val dashIntervals = dashRaw
+                ?.let { Regex("[-+]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(it).mapNotNull { m -> m.value.toFloatOrNull() }.filter { v -> v > 0f }.toList() }
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { rawList ->
+                    val evenList = if (rawList.size % 2 == 1) rawList + rawList else rawList
+                    FloatArray(evenList.size) { idx -> (evenList[idx] * scaleApprox.toFloat()).coerceAtLeast(1f) }
                 }
-                val parsed = parseSvgPathWithMatrix(d, matrix, fillRule)
-                if (!parsed.path.isEmpty) {
+            val dashOffset = (parseSvgLengthPx(n.props["strokeDashoffset"], 0f) * scaleApprox.toFloat())
+            val pathEffect = dashIntervals?.let { PathEffect.dashPathEffect(it, dashOffset) }
+            val strokeStyle = Stroke(width = strokeW, cap = strokeCap, join = strokeJoin, pathEffect = pathEffect)
+
+            val fillGradId = extractUrlRefId(fillRaw)
+            val fillGrad = fillGradId?.let { defs.gradients[it] }
+            val fillColor = when {
+                fillGradId != null -> null
+                fillRaw == "none" -> null
+                fillRaw == null -> Color.Black.copy(alpha = fillOpacity.toFloat())
+                else -> parsePaintColor(fillRaw, currentColor)?.let { it.copy(alpha = (it.alpha * fillOpacity.toFloat()).coerceIn(0f, 1f)) }
+            }
+
+            val strokeGradId = extractUrlRefId(strokeRaw)
+            val strokeGrad = strokeGradId?.let { defs.gradients[it] }
+            val strokeColor = when {
+                strokeGradId != null -> null
+                strokeRaw == null || strokeRaw == "none" -> null
+                else -> parsePaintColor(strokeRaw, currentColor)?.let { it.copy(alpha = (it.alpha * strokeOpacity.toFloat()).coerceIn(0f, 1f)) }
+            }
+
+            when (n.type) {
+                "rect" -> {
+                    val x = parseSvgLengthPx(n.props["x"], 0f).toDouble()
+                    val y = parseSvgLengthPx(n.props["y"], 0f).toDouble()
+                    val w = parseSvgLengthPx(n.props["width"], 0f).toDouble()
+                    val h = parseSvgLengthPx(n.props["height"], 0f).toDouble()
+                    if (w > 0.0 && h > 0.0) {
+                        val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
+                        val ry = parseSvgLengthPx(n.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
+                        val rectPath = buildTransformedRectPath(x, y, w, h, rx, ry, matrix)
+                        val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, fillOpacity) }
+                        if (fillBrush != null) drawPath(rectPath, brush = fillBrush)
+                        else if (fillColor != null) drawPath(rectPath, color = fillColor)
+                        val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, strokeOpacity) }
+                        if (strokeBrush != null && strokeW > 0f) drawPath(rectPath, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(rectPath, color = strokeColor, style = strokeStyle)
+                    }
+                }
+                "circle" -> {
+                    val cx = parseSvgLengthPx(n.props["cx"], 0f).toDouble()
+                    val cy = parseSvgLengthPx(n.props["cy"], 0f).toDouble()
+                    val r = parseSvgLengthPx(n.props["r"], 0f).toDouble()
+                    if (r > 0.0) {
+                        val circlePath = buildTransformedRectPath(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix)
+                        val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, fillOpacity) }
+                        if (fillBrush != null) drawPath(circlePath, brush = fillBrush)
+                        else if (fillColor != null) drawPath(circlePath, color = fillColor)
+                        val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, strokeOpacity) }
+                        if (strokeBrush != null && strokeW > 0f) drawPath(circlePath, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(circlePath, color = strokeColor, style = strokeStyle)
+                    }
+                }
+                "ellipse" -> {
+                    val cx = parseSvgLengthPx(n.props["cx"], 0f).toDouble()
+                    val cy = parseSvgLengthPx(n.props["cy"], 0f).toDouble()
+                    val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble()
+                    val ry = parseSvgLengthPx(n.props["ry"], 0f).toDouble()
+                    if (rx > 0.0 && ry > 0.0) {
+                        val ellipsePath = buildTransformedRectPath(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix)
+                        val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, fillOpacity) }
+                        if (fillBrush != null) drawPath(ellipsePath, brush = fillBrush)
+                        else if (fillColor != null) drawPath(ellipsePath, color = fillColor)
+                        val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, strokeOpacity) }
+                        if (strokeBrush != null && strokeW > 0f) drawPath(ellipsePath, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(ellipsePath, color = strokeColor, style = strokeStyle)
+                    }
+                }
+                "line" -> {
+                    val x1 = parseSvgLengthPx(n.props["x1"], 0f).toDouble()
+                    val y1 = parseSvgLengthPx(n.props["y1"], 0f).toDouble()
+                    val x2 = parseSvgLengthPx(n.props["x2"], 0f).toDouble()
+                    val y2 = parseSvgLengthPx(n.props["y2"], 0f).toDouble()
+                    val pts = listOf(x1 to y1, x2 to y2)
+                    val parsed = buildPointsCanvasPath(pts, matrix, closed = false)
                     val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
                     val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
-                    val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, fillOpacity) }
-                    if (fillBrush != null) drawPath(parsed.path, brush = fillBrush)
-                    else if (fillColor != null) drawPath(parsed.path, color = fillColor)
                     val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
                     if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                     else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
                 }
+                "polyline", "polygon" -> {
+                    val fillRule = if ((n.props["fillRule"] as? JsonPrimitive)?.content == "evenodd") {
+                        PathFillType.EvenOdd
+                    } else {
+                        PathFillType.NonZero
+                    }
+                    val pts = parseSvgPointsList((n.props["points"] as? JsonPrimitive)?.content.orEmpty())
+                    val isClosed = n.type == "polygon"
+                    if (pts.size >= 2) {
+                        val parsed = buildPointsCanvasPath(pts, matrix, closed = isClosed, fillRule = fillRule)
+                        val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
+                        val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
+                        val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, fillOpacity) }
+                        if (fillBrush != null) drawPath(parsed.path, brush = fillBrush)
+                        else if (fillColor != null) drawPath(parsed.path, color = fillColor)
+                        val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
+                        if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
+                    }
+                }
+                "path" -> {
+                    val d = (n.props["d"] as? JsonPrimitive)?.content.orEmpty()
+                    val fillRule = if ((n.props["fillRule"] as? JsonPrimitive)?.content == "evenodd") {
+                        PathFillType.EvenOdd
+                    } else {
+                        PathFillType.NonZero
+                    }
+                    val parsed = parseSvgPathWithMatrix(d, matrix, fillRule)
+                    if (!parsed.path.isEmpty) {
+                        val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
+                        val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
+                        val fillBrush = fillGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, fillOpacity) }
+                        if (fillBrush != null) drawPath(parsed.path, brush = fillBrush)
+                        else if (fillColor != null) drawPath(parsed.path, color = fillColor)
+                        val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
+                        if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
+                        else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
+                    }
+                }
+                "text" -> {
+                    val baseX = parseSvgLengthPx(n.props["x"], 0f).toDouble()
+                    val baseY = parseSvgLengthPx(n.props["y"], 12f).toDouble()
+                    val baseFontPx = (parseSvgLengthPx(n.props["fontSize"], 12f) * scaleApprox.toFloat()).coerceAtLeast(6f)
+                    val baseWeight = parseFontWeight(n.props["fontWeight"]) ?: FontWeight.Normal
+                    val anchor = (n.props["textAnchor"] as? JsonPrimitive)?.content ?: "start"
+                    val baseTextColor = fillColor ?: currentColor.copy(alpha = fillOpacity.toFloat())
+
+                    fun drawSingleRun(runText: String, lx: Double, ly: Double, fontPx: Float, weight: FontWeight, col: Color, runAnchor: String) {
+                        if (runText.isEmpty()) return
+                        val (sxPos, syPos) = matrix.mapPoint(lx, ly)
+                        val measured = textMeasurer.measure(
+                            text = runText,
+                            style = TextStyle(
+                                color = col,
+                                fontSize = (fontPx / density).sp,
+                                fontWeight = weight,
+                            ),
+                        )
+                        val anchorDx = when (runAnchor) {
+                            "middle" -> -measured.size.width * 0.5f
+                            "end" -> -measured.size.width.toFloat()
+                            else -> 0f
+                        }
+                        val baselineDy = -measured.firstBaseline
+                        drawText(
+                            textLayoutResult = measured,
+                            topLeft = Offset(sxPos.toFloat() + anchorDx, syPos.toFloat() + baselineDy),
+                        )
+                    }
+
+                    var cursorX = baseX
+                    for (child in n.children) {
+                        when (child) {
+                            is TreeNode.Text -> {
+                                drawSingleRun(child.text, cursorX, baseY, baseFontPx, baseWeight, baseTextColor, anchor)
+                                cursorX += child.text.length * (baseFontPx / scaleApprox) * 0.55
+                            }
+                            is TreeNode.Element -> if (child.type == "tspan") {
+                                val tx = child.props["x"]?.let { parseSvgLengthPx(it, cursorX.toFloat()).toDouble() } ?: cursorX
+                                val ty = child.props["y"]?.let { parseSvgLengthPx(it, baseY.toFloat()).toDouble() } ?: baseY
+                                val tFontPx = child.props["fontSize"]?.let { (parseSvgLengthPx(it, 12f) * scaleApprox.toFloat()).coerceAtLeast(6f) } ?: baseFontPx
+                                val tWeight = parseFontWeight(child.props["fontWeight"]) ?: baseWeight
+                                val tAnchor = (child.props["textAnchor"] as? JsonPrimitive)?.content ?: anchor
+                                val tOpacity = (fillOpacity * ((child.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0)).coerceIn(0.0, 1.0)
+                                val tFillRaw = (child.props["fill"] as? JsonPrimitive)?.content
+                                val tCol = if (tFillRaw != null && tFillRaw != "none") {
+                                    parsePaintColor(tFillRaw, currentColor)?.copy(alpha = tOpacity.toFloat()) ?: baseTextColor
+                                } else {
+                                    baseTextColor.copy(alpha = tOpacity.toFloat())
+                                }
+                                val spanText = child.children.filterIsInstance<TreeNode.Text>().joinToString("") { it.text }
+                                drawSingleRun(spanText, tx, ty, tFontPx, tWeight, tCol, tAnchor)
+                                cursorX = tx + spanText.length * (tFontPx / scaleApprox) * 0.55
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        when {
+            clipCanvasPath != null && maskPath != null -> {
+                clipPath(clipCanvasPath) {
+                    clipPath(maskPath) {
+                        drawBody()
+                    }
+                }
+            }
+            clipCanvasPath != null -> {
+                clipPath(clipCanvasPath) {
+                    drawBody()
+                }
+            }
+            maskPath != null -> {
+                clipPath(maskPath) {
+                    drawBody()
+                }
+            }
+            else -> drawBody()
         }
     }
 }
@@ -1457,9 +1860,334 @@ private fun parsePaintColor(raw: String?, currentColor: Color = Color(0xFF1F2933
     }
 }
 
-// ---- Default Pure-Foundation Catalog Registry (`Card`, `Stack`, `Row`, `Text`, `Heading`, `Badge`, `Divider`, `Button`, `Checkbox`, `Switch`, `Input`, `Progress`, `Link`) ----
+private fun resolveGapDp(raw: String): Dp = when (raw) {
+    "none" -> 0.dp
+    "xs" -> 4.dp
+    "sm" -> 8.dp
+    "md" -> 12.dp
+    "lg" -> 16.dp
+    else -> 8.dp
+}
 
+private fun Modifier.applyCatalogMotionAndSize(props: JsonObject): Modifier {
+    var m = this
+    val opacityVal = (props["opacity"] as? JsonPrimitive)?.doubleOrNull
+    if (opacityVal != null) {
+        m = m.alpha(opacityVal.toFloat().coerceIn(0f, 1f))
+    }
+    val transformRaw = (props["transform"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (!transformRaw.isNullOrBlank()) {
+        var tx = 0f
+        var ty = 0f
+        var rotZ = 0f
+        var sx = 1f
+        var sy = 1f
+        for (match in Regex("([a-zA-Z]+)\\(([^)]+)\\)").findAll(transformRaw)) {
+            val fn = match.groupValues[1]
+            val args = match.groupValues[2].split(Regex("[\\s,]+")).filter { it.isNotEmpty() }
+            when (fn) {
+                "translate" -> {
+                    tx += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                    ty += args.getOrNull(1)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                }
+                "translateX" -> tx += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                "translateY" -> ty += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                "rotate" -> rotZ += args.getOrNull(0)?.removeSuffix("deg")?.toFloatOrNull() ?: 0f
+                "scale" -> {
+                    val s0 = args.getOrNull(0)?.toFloatOrNull() ?: 1f
+                    val s1 = args.getOrNull(1)?.toFloatOrNull() ?: s0
+                    sx *= s0
+                    sy *= s1
+                }
+                "scaleX" -> sx *= args.getOrNull(0)?.toFloatOrNull() ?: 1f
+                "scaleY" -> sy *= args.getOrNull(0)?.toFloatOrNull() ?: 1f
+            }
+        }
+        m = m.graphicsLayer {
+            translationX = tx * density
+            translationY = ty * density
+            rotationZ = rotZ
+            scaleX = sx
+            scaleY = sy
+        }
+    }
+    val w = (props["width"] as? JsonPrimitive)?.doubleOrNull
+    val h = (props["height"] as? JsonPrimitive)?.doubleOrNull
+    val minH = (props["minHeight"] as? JsonPrimitive)?.doubleOrNull
+    if (w != null) m = m.width(w.dp)
+    if (h != null) m = m.height(h.dp)
+    if (minH != null) m = m.heightIn(min = minH.dp)
+    return m
+}
+
+private fun initialsFromName(name: String): String {
+    val parts = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (parts.isEmpty()) return "?"
+    if (parts.size == 1) return parts[0].take(2).uppercase()
+    return (parts[0].take(1) + parts[1].take(1)).uppercase()
+}
+
+// ---- Default Pure-Foundation Catalog Registry (full 32 `RAFT_UI_COMPONENTS` + 10 `RAFT_UI_SVG_EXTRAS`) ----
+
+@OptIn(ExperimentalLayoutApi::class)
 val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegistry {
+    component("Stack") {
+        val gapDp = resolveGapDp(stringProp("gap", "sm"))
+        val align = stringProp("align", "stretch")
+        val hAlign = when (align) {
+            "start" -> Alignment.Start
+            "center" -> Alignment.CenterHorizontally
+            "end" -> Alignment.End
+            else -> Alignment.Start
+        }
+        var mod = Modifier.applyCatalogMotionAndSize(props)
+        if ("width" !in props && align == "stretch") {
+            mod = mod.fillMaxWidth()
+        }
+        Column(
+            modifier = mod.testTag("sprout-stack:${element.id}"),
+            verticalArrangement = Arrangement.spacedBy(gapDp),
+            horizontalAlignment = hAlign,
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("Row") {
+        val gapDp = resolveGapDp(stringProp("gap", "sm"))
+        val align = stringProp("align", "center")
+        val justify = stringProp("justify", "start")
+        val wrap = boolProp("wrap", false)
+        val vAlign = when (align) {
+            "start" -> Alignment.Top
+            "end" -> Alignment.Bottom
+            else -> Alignment.CenterVertically
+        }
+        val hArrange: Arrangement.Horizontal = when (justify) {
+            "between" -> Arrangement.SpaceBetween
+            "center" -> Arrangement.spacedBy(gapDp, Alignment.CenterHorizontally)
+            "end" -> Arrangement.spacedBy(gapDp, Alignment.End)
+            else -> Arrangement.spacedBy(gapDp, Alignment.Start)
+        }
+        var mod = Modifier.applyCatalogMotionAndSize(props)
+        if ("width" !in props) mod = mod.fillMaxWidth()
+        if (wrap) {
+            FlowRow(
+                modifier = mod.testTag("sprout-row:${element.id}"),
+                horizontalArrangement = hArrange,
+                verticalArrangement = Arrangement.spacedBy(gapDp),
+            ) {
+                renderChildren()
+            }
+        } else {
+            Row(
+                modifier = mod.testTag("sprout-row:${element.id}"),
+                horizontalArrangement = hArrange,
+                verticalAlignment = vAlign,
+            ) {
+                renderChildren()
+            }
+        }
+    }
+
+    component("Grid") {
+        val cols = doubleProp("columns", 2.0).toInt().coerceIn(1, 4)
+        val gapDp = resolveGapDp(stringProp("gap", "sm"))
+        val childElements = element.children
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .applyCatalogMotionAndSize(props)
+                .testTag("sprout-grid:${element.id}"),
+            verticalArrangement = Arrangement.spacedBy(gapDp),
+        ) {
+            for (rowNodes in childElements.chunked(cols)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gapDp),
+                ) {
+                    for (cellNode in rowNodes) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            renderNode(cellNode)
+                        }
+                    }
+                    repeat(cols - rowNodes.size) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+
+    component("Box") {
+        val clip = boolProp("clip", false)
+        var mod = Modifier.applyCatalogMotionAndSize(props)
+        if (clip) mod = mod.clipToBounds()
+        Box(
+            modifier = mod.testTag("sprout-box:${element.id}"),
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("Text") {
+        val fontSize = when (stringProp("size", "body")) {
+            "small" -> 12.sp
+            "title" -> 16.sp
+            else -> 14.sp
+        }
+        val color = when (stringProp("tone", "default")) {
+            "muted" -> Color(0xFF64748B)
+            "danger" -> Color(0xFFDC2626)
+            "success" -> Color(0xFF16A34A)
+            else -> Color(0xFF1E293B)
+        }
+        val weight = if (stringProp("weight") == "bold") FontWeight.Bold else FontWeight.Normal
+        val style = TextStyle(fontSize = fontSize, color = color, fontWeight = weight)
+        val allInline = element.children.all { isInlineTextRunNode(it) }
+        if (allInline) {
+            val annotated = buildInlineAnnotatedRun(element.children, style)
+            BasicText(
+                text = annotated,
+                style = style,
+                modifier = Modifier.testTag("sprout-text:${element.id}"),
+            )
+        } else {
+            CompositionLocalProvider(LocalSproutTextStyle provides style) {
+                Box(modifier = Modifier.testTag("sprout-text:${element.id}")) {
+                    renderChildren()
+                }
+            }
+        }
+    }
+
+    component("Heading") {
+        val level = doubleProp("level", 2.0).toInt().coerceIn(1, 3)
+        val size = when (level) {
+            1 -> 20.sp
+            2 -> 17.sp
+            else -> 15.sp
+        }
+        val style = TextStyle(fontSize = size, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        val annotated = buildInlineAnnotatedRun(element.children, style)
+        BasicText(
+            text = if (annotated.isNotEmpty()) annotated else androidx.compose.ui.text.AnnotatedString(textChildrenJoined()),
+            style = style,
+            modifier = Modifier.testTag("sprout-heading:${element.id}"),
+        )
+    }
+
+    component("Divider") {
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0xFFE2E8F0))
+                .testTag("sprout-divider:${element.id}"),
+        )
+    }
+
+    component("Button") {
+        val label = stringProp("label")
+        val disabled = boolProp("disabled", false)
+        val variant = stringProp("variant", "default")
+        val size = stringProp("size", "md")
+        val (padH, padV, fontSp) = when (size) {
+            "xs" -> Triple(8.dp, 4.dp, 11.sp)
+            "sm" -> Triple(10.dp, 5.dp, 12.sp)
+            "lg" -> Triple(16.dp, 9.dp, 14.sp)
+            "xl" -> Triple(20.dp, 11.dp, 15.sp)
+            else -> Triple(12.dp, 7.dp, 13.sp)
+        }
+        val (bg, fg, borderCol) = when {
+            disabled -> Triple(Color(0xFFE2E8F0), Color(0xFF94A3B8), null)
+            variant == "primary" -> Triple(Color(0xFF2563EB), Color.White, null)
+            variant == "accent" -> Triple(Color(0xFF7C3AED), Color.White, null)
+            variant == "success" -> Triple(Color(0xFF16A34A), Color.White, null)
+            variant == "warning" -> Triple(Color(0xFFD97706), Color.White, null)
+            variant == "danger" -> Triple(Color(0xFFDC2626), Color.White, null)
+            variant == "information" -> Triple(Color(0xFF0284C7), Color.White, null)
+            variant == "danger-secondary" -> Triple(Color(0xFFFEE2E2), Color(0xFFB91C1C), null)
+            variant == "danger-outline" -> Triple(Color.Transparent, Color(0xFFDC2626), Color(0xFFFCA5A5))
+            variant == "outline" -> Triple(Color.White, Color(0xFF1E293B), Color(0xFFCBD5E1))
+            variant == "ghost" -> Triple(Color.Transparent, Color(0xFF1E293B), null)
+            variant == "muted" -> Triple(Color(0xFFF1F5F9), Color(0xFF64748B), null)
+            else -> Triple(Color(0xFFF1F5F9), Color(0xFF1E293B), null)
+        }
+        val shape = RoundedCornerShape(7.dp)
+        var mod = Modifier
+            .clip(shape)
+            .background(bg)
+        if (borderCol != null) {
+            mod = mod.border(1.dp, borderCol, shape)
+        }
+        mod = mod
+            .clickable(enabled = !disabled && hasEvent("click")) {
+                emitUserEvent("click")
+            }
+            .padding(horizontal = padH, vertical = padV)
+            .testTag("sprout-button:${element.id}")
+
+        val textStyle = TextStyle(fontSize = fontSp, fontWeight = FontWeight.Medium, color = fg)
+        Box(modifier = mod, contentAlignment = Alignment.Center) {
+            if (label.isNotEmpty() || element.children.all { it is TreeNode.Text }) {
+                BasicText(
+                    text = label.ifEmpty { textChildrenJoined().ifEmpty { "Button" } },
+                    style = textStyle,
+                )
+            } else {
+                CompositionLocalProvider(LocalSproutTextStyle provides textStyle) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        renderChildren()
+                    }
+                }
+            }
+        }
+    }
+
+    component("Badge") {
+        val variant = stringProp("variant", "default")
+        val appearance = stringProp("appearance", "soft")
+        val (solidBg, softBg, toneText, outlineBorder) = when (variant) {
+            "primary" -> listOf(Color(0xFF2563EB), Color(0xFFDBEAFE), Color(0xFF1D4ED8), Color(0xFF93C5FD))
+            "information" -> listOf(Color(0xFF0284C7), Color(0xFFE0F2FE), Color(0xFF0369A1), Color(0xFF7DD3FC))
+            "accent" -> listOf(Color(0xFF7C3AED), Color(0xFFEDE9FE), Color(0xFF6D28D9), Color(0xFFC4B5FD))
+            "success" -> listOf(Color(0xFF16A34A), Color(0xFFDCFCE7), Color(0xFF15803D), Color(0xFF86EFAC))
+            "warning" -> listOf(Color(0xFFD97706), Color(0xFFFEF3C7), Color(0xFFB45309), Color(0xFFFCD34D))
+            "danger" -> listOf(Color(0xFFDC2626), Color(0xFFFEE2E2), Color(0xFFB91C1C), Color(0xFFFCA5A5))
+            "muted" -> listOf(Color(0xFF64748B), Color(0xFFF1F5F9), Color(0xFF475569), Color(0xFFCBD5E1))
+            else -> listOf(Color(0xFF334155), Color(0xFFE2E8F0), Color(0xFF1E293B), Color(0xFFCBD5E1))
+        }
+        val bg = when (appearance) {
+            "solid" -> solidBg
+            "outline" -> Color.Transparent
+            else -> softBg
+        }
+        val fg = if (appearance == "solid") Color.White else toneText
+        val shape = RoundedCornerShape(999.dp)
+        var mod = Modifier.clip(shape).background(bg)
+        if (appearance == "outline") {
+            mod = mod.border(1.dp, outlineBorder, shape)
+        }
+        Box(
+            modifier = mod
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+                .testTag("sprout-badge:${element.id}"),
+        ) {
+            val style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg)
+            if (element.children.all { isInlineTextRunNode(it) }) {
+                BasicText(buildInlineAnnotatedRun(element.children, style), style = style)
+            } else {
+                CompositionLocalProvider(LocalSproutTextStyle provides style) {
+                    renderChildren()
+                }
+            }
+        }
+    }
+
     component("Card") {
         val title = stringProp("title")
         Column(
@@ -1483,125 +2211,117 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
         }
     }
 
-    component("Stack") {
-        val gapDp = when (stringProp("gap", "sm")) {
-            "none" -> 0.dp
-            "xs" -> 4.dp
-            "sm" -> 8.dp
-            "md" -> 12.dp
-            "lg" -> 16.dp
-            else -> 8.dp
-        }
+    component("CardHeader") {
         Column(
-            modifier = Modifier.fillMaxWidth().testTag("sprout-stack:${element.id}"),
-            verticalArrangement = Arrangement.spacedBy(gapDp),
+            modifier = Modifier.fillMaxWidth().testTag("sprout-card-header:${element.id}"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             renderChildren()
         }
     }
 
-    component("Row") {
-        val gapDp = when (stringProp("gap", "sm")) {
-            "none" -> 0.dp
-            "xs" -> 4.dp
-            "sm" -> 8.dp
-            "md" -> 12.dp
-            "lg" -> 16.dp
-            else -> 8.dp
+    component("CardTitle") {
+        val style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        CompositionLocalProvider(LocalSproutTextStyle provides style) {
+            Box(modifier = Modifier.fillMaxWidth().testTag("sprout-card-title-slot:${element.id}")) {
+                renderChildren()
+            }
         }
+    }
+
+    component("CardDescription") {
+        val style = TextStyle(fontSize = 13.sp, color = Color(0xFF64748B))
+        CompositionLocalProvider(LocalSproutTextStyle provides style) {
+            Box(modifier = Modifier.fillMaxWidth().testTag("sprout-card-description:${element.id}")) {
+                renderChildren()
+            }
+        }
+    }
+
+    component("CardContent") {
+        Column(
+            modifier = Modifier.fillMaxWidth().testTag("sprout-card-content:${element.id}"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("CardFooter") {
         Row(
-            modifier = Modifier.fillMaxWidth().testTag("sprout-row:${element.id}"),
-            horizontalArrangement = Arrangement.spacedBy(gapDp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp)
+                .testTag("sprout-card-footer:${element.id}"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             renderChildren()
         }
     }
 
-    component("Text") {
-        val fontSize = when (stringProp("size", "body")) {
-            "small" -> 12.sp
-            "title" -> 16.sp
-            else -> 14.sp
-        }
-        val color = when (stringProp("tone", "default")) {
-            "muted" -> Color(0xFF64748B)
-            "danger" -> Color(0xFFDC2626)
-            "success" -> Color(0xFF16A34A)
-            else -> Color(0xFF1E293B)
-        }
-        val weight = if (stringProp("weight") == "bold") FontWeight.Bold else FontWeight.Normal
-        BasicText(
-            text = textChildrenJoined(),
-            style = TextStyle(fontSize = fontSize, color = color, fontWeight = weight),
-            modifier = Modifier.testTag("sprout-text:${element.id}"),
-        )
-    }
-
-    component("Heading") {
-        val level = doubleProp("level", 2.0).toInt().coerceIn(1, 3)
-        val size = when (level) {
-            1 -> 20.sp
-            2 -> 17.sp
-            else -> 15.sp
-        }
-        BasicText(
-            text = textChildrenJoined(),
-            style = TextStyle(fontSize = size, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A)),
-            modifier = Modifier.testTag("sprout-heading:${element.id}"),
-        )
-    }
-
-    component("Badge") {
-        val bg = when (stringProp("variant", "default")) {
-            "success" -> Color(0xFFDCFCE7)
-            "danger" -> Color(0xFFFEE2E2)
-            "warning" -> Color(0xFFFEF3C7)
-            else -> Color(0xFFE2E8F0)
-        }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(bg)
-                .padding(horizontal = 8.dp, vertical = 2.dp)
-                .testTag("sprout-badge:${element.id}"),
-        ) {
-            BasicText(textChildrenJoined(), style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color(0xFF1E293B)))
-        }
-    }
-
-    component("Divider") {
-        Spacer(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(Color(0xFFE2E8F0))
-                .testTag("sprout-divider:${element.id}"),
-        )
-    }
-
-    component("Button") {
-        val label = stringProp("label").ifEmpty { textChildrenJoined().ifEmpty { "Button" } }
+    component("Input") {
+        val label = stringProp("label")
+        val value = stringProp("value")
+        val placeholder = stringProp("placeholder")
+        val inputType = stringProp("type", "text")
         val disabled = boolProp("disabled", false)
-        val isPrimary = stringProp("variant", "default") == "primary"
-        val bg = when {
-            disabled -> Color(0xFFCBD5E1)
-            isPrimary -> Color(0xFF2563EB)
-            else -> Color(0xFFF1F5F9)
-        }
-        val fg = if (isPrimary && !disabled) Color(0xFFFFFFFF) else Color(0xFF1E293B)
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(7.dp))
-                .background(bg)
-                .clickable(enabled = !disabled && hasEvent("click")) {
-                    emitUserEvent("click")
-                }
-                .padding(horizontal = 12.dp, vertical = 7.dp)
-                .testTag("sprout-button:${element.id}"),
-            contentAlignment = Alignment.Center,
-        ) {
-            BasicText(label, style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = fg))
+        var overLimitCodePoints by remember(element.id) { mutableStateOf<Int?>(null) }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (label.isNotEmpty()) {
+                BasicText(label, style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF475569)))
+            }
+            ImeSafeTextField(
+                controlledValue = value,
+                nodeId = element.id,
+                enabled = !disabled,
+                placeholder = placeholder,
+                inputType = inputType,
+                onValueCommitted = { nextText ->
+                    val cpLen = nextText.codePointCount(0, nextText.length)
+                    if (cpLen > 4_000) {
+                        overLimitCodePoints = cpLen
+                        onDiagnostic(
+                            ProtocolDiagnostic(
+                                code = "LIMIT_EXCEEDED",
+                                phase = "event",
+                                message = "Input length $cpLen exceeds 4000 Unicode code points; kept as unsaved native draft",
+                                nodeId = element.id,
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    } else {
+                        overLimitCodePoints = null
+                        if (hasEvent("valueChange")) {
+                            emitUserEvent("valueChange", buildJsonArray { add(JsonPrimitive(nextText)) })
+                        } else if (hasEvent("change")) {
+                            emitUserEvent(
+                                "change",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put(
+                                                "\$event",
+                                                buildJsonObject {
+                                                    put("type", "change")
+                                                    put("value", nextText)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+            if (overLimitCodePoints != null) {
+                BasicText(
+                    text = "Input longer than 4000 characters ($overLimitCodePoints); draft not sent",
+                    style = TextStyle(fontSize = 11.sp, color = Color(0xFFB91C1C)),
+                    modifier = Modifier.testTag("sprout-input-overlimit:${element.id}"),
+                )
+            }
         }
     }
 
@@ -1687,65 +2407,98 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
         }
     }
 
-    component("Input") {
-        val label = stringProp("label")
-        val value = stringProp("value")
-        val placeholder = stringProp("placeholder")
-        val disabled = boolProp("disabled", false)
-        var overLimitCodePoints by remember(element.id) { mutableStateOf<Int?>(null) }
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (label.isNotEmpty()) {
-                BasicText(label, style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF475569)))
+    component("Tabs") {
+        val isControlled = "value" in props
+        val controlledVal = stringProp("value")
+        val defaultVal = stringProp("defaultValue")
+        var uncontrolledVal by remember(element.id) { mutableStateOf(defaultVal) }
+        val activeVal = if (isControlled) controlledVal else uncontrolledVal
+        val tabsState = SproutTabsState(
+            activeValue = activeVal,
+            onSelectTab = { nextVal ->
+                if (!isControlled) uncontrolledVal = nextVal
+                if (hasEvent("valueChange")) {
+                    emitUserEvent("valueChange", buildJsonArray { add(JsonPrimitive(nextVal)) })
+                }
+            },
+        )
+        CompositionLocalProvider(LocalSproutTabsState provides tabsState) {
+            Column(
+                modifier = Modifier.fillMaxWidth().testTag("sprout-tabs:${element.id}"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                renderChildren()
             }
-            ImeSafeTextField(
-                controlledValue = value,
-                nodeId = element.id,
-                enabled = !disabled,
-                placeholder = placeholder,
-                onValueCommitted = { nextText ->
-                    val cpLen = nextText.codePointCount(0, nextText.length)
-                    if (cpLen > 4_000) {
-                        overLimitCodePoints = cpLen
-                        onDiagnostic(
-                            ProtocolDiagnostic(
-                                code = "LIMIT_EXCEEDED",
-                                phase = "event",
-                                message = "Input length $cpLen exceeds 4000 Unicode code points; kept as unsaved native draft",
-                                nodeId = element.id,
-                                origin = DiagnosticOrigin.HOST,
-                            ),
-                        )
-                    } else {
-                        overLimitCodePoints = null
-                        if (hasEvent("valueChange")) {
-                            emitUserEvent("valueChange", buildJsonArray { add(JsonPrimitive(nextText)) })
-                        } else if (hasEvent("change")) {
-                            emitUserEvent(
-                                "change",
-                                buildJsonArray {
-                                    add(
-                                        buildJsonObject {
-                                            put(
-                                                "\$event",
-                                                buildJsonObject {
-                                                    put("type", "change")
-                                                    put("value", nextText)
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        }
-                    }
-                },
-            )
-            if (overLimitCodePoints != null) {
-                BasicText(
-                    text = "Input longer than 4000 characters ($overLimitCodePoints); draft not sent",
-                    style = TextStyle(fontSize = 11.sp, color = Color(0xFFB91C1C)),
-                    modifier = Modifier.testTag("sprout-input-overlimit:${element.id}"),
-                )
+        }
+    }
+
+    component("TabsList") {
+        val variant = stringProp("variant", "default")
+        val mod = if (variant == "underline") {
+            Modifier
+                .fillMaxWidth()
+                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(2.dp))
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        } else {
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFFF1F5F9))
+                .padding(3.dp)
+        }
+        CompositionLocalProvider(LocalSproutTabsVariant provides variant) {
+            Row(
+                modifier = mod.testTag("sprout-tabs-list:${element.id}"),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                renderChildren()
+            }
+        }
+    }
+
+    component("TabsTab") {
+        val tabVal = stringProp("value")
+        val disabled = boolProp("disabled", false)
+        val tabsState = LocalSproutTabsState.current
+        val variant = LocalSproutTabsVariant.current
+        val isSelected = tabsState?.activeValue == tabVal
+        val bg = when {
+            isSelected && variant == "underline" -> Color(0xFFEFF6FF)
+            isSelected -> Color.White
+            else -> Color.Transparent
+        }
+        val fg = when {
+            disabled -> Color(0xFF94A3B8)
+            isSelected -> Color(0xFF2563EB)
+            else -> Color(0xFF475569)
+        }
+        val style = TextStyle(fontSize = 13.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium, color = fg)
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(bg)
+                .clickable(enabled = !disabled && interactionEnabled && tabsState != null) {
+                    tabsState?.onSelectTab?.invoke(tabVal)
+                }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .testTag("sprout-tabs-tab:${element.id}"),
+            contentAlignment = Alignment.Center,
+        ) {
+            CompositionLocalProvider(LocalSproutTextStyle provides style) {
+                renderChildren()
+            }
+        }
+    }
+
+    component("TabsPanel") {
+        val panelVal = stringProp("value")
+        val tabsState = LocalSproutTabsState.current
+        if (tabsState == null || tabsState.activeValue == panelVal) {
+            Column(
+                modifier = Modifier.fillMaxWidth().testTag("sprout-tabs-panel:${element.id}"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                renderChildren()
             }
         }
     }
@@ -1755,14 +2508,38 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
         val max = doubleProp("max", 100.0).coerceAtLeast(1.0)
         val ratio = (value / max).toFloat().coerceIn(0f, 1f)
         val label = stringProp("label")
+        val showValue = boolProp("showValue", false)
+        val variant = stringProp("variant", "primary")
+        val barHeight = when (stringProp("size", "md")) {
+            "sm" -> 5.dp
+            "lg" -> 12.dp
+            else -> 8.dp
+        }
+        val barColor = when (variant) {
+            "information" -> Color(0xFF0284C7)
+            "accent" -> Color(0xFF7C3AED)
+            "success" -> Color(0xFF16A34A)
+            "warning" -> Color(0xFFD97706)
+            "danger" -> Color(0xFFDC2626)
+            else -> Color(0xFF2563EB)
+        }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (label.isNotEmpty()) {
-                BasicText(label, style = TextStyle(fontSize = 12.sp, color = Color(0xFF475569)))
+            if (label.isNotEmpty() || showValue) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText(label, style = TextStyle(fontSize = 12.sp, color = Color(0xFF475569)))
+                    if (showValue) {
+                        BasicText("${(ratio * 100f).toInt()}%", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF334155)))
+                    }
+                }
             }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(8.dp)
+                    .height(barHeight)
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color(0xFFE2E8F0))
                     .testTag("sprout-progress:${element.id}"),
@@ -1771,17 +2548,178 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                     modifier = Modifier
                         .fillMaxWidth(ratio)
                         .fillMaxHeight()
-                        .background(Color(0xFF2563EB)),
+                        .background(barColor),
                 )
             }
         }
     }
 
+    component("Table") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(8.dp))
+                .background(Color.White)
+                .testTag("sprout-table:${element.id}"),
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("TableHeader") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFFF8FAFC))
+                .testTag("sprout-table-header:${element.id}"),
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("TableBody") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sprout-table-body:${element.id}"),
+        ) {
+            renderChildren()
+        }
+    }
+
+    component("TableRow") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.5.dp, Color(0xFFF1F5F9))
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("sprout-table-row:${element.id}"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val weightWrapper: @Composable (@Composable () -> Unit) -> Unit = { cellContent ->
+                Box(modifier = Modifier.weight(1f)) {
+                    cellContent()
+                }
+            }
+            CompositionLocalProvider(LocalSproutTableCellWeight provides weightWrapper) {
+                renderChildren()
+            }
+        }
+    }
+
+    component("TableHead") {
+        val isRight = stringProp("align", "left") == "right"
+        val style = TextStyle(
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFF475569),
+            textAlign = if (isRight) TextAlign.End else TextAlign.Start,
+        )
+        val wrapper = LocalSproutTableCellWeight.current
+        val body: @Composable () -> Unit = {
+            Box(
+                modifier = Modifier.fillMaxWidth().testTag("sprout-table-head:${element.id}"),
+                contentAlignment = if (isRight) Alignment.CenterEnd else Alignment.CenterStart,
+            ) {
+                CompositionLocalProvider(LocalSproutTextStyle provides style) {
+                    renderChildren()
+                }
+            }
+        }
+        if (wrapper != null) wrapper(body) else body()
+    }
+
+    component("TableCell") {
+        val isRight = stringProp("align", "left") == "right"
+        val style = TextStyle(
+            fontSize = 13.sp,
+            color = Color(0xFF1E293B),
+            textAlign = if (isRight) TextAlign.End else TextAlign.Start,
+        )
+        val wrapper = LocalSproutTableCellWeight.current
+        val body: @Composable () -> Unit = {
+            Box(
+                modifier = Modifier.fillMaxWidth().testTag("sprout-table-cell:${element.id}"),
+                contentAlignment = if (isRight) Alignment.CenterEnd else Alignment.CenterStart,
+            ) {
+                CompositionLocalProvider(LocalSproutTextStyle provides style) {
+                    renderChildren()
+                }
+            }
+        }
+        if (wrapper != null) wrapper(body) else body()
+    }
+
+    component("Avatar") {
+        val name = stringProp("name")
+        val avatarType = stringProp("type", "human")
+        val dim = when (stringProp("size", "md")) {
+            "xs" -> 22.dp
+            "sm" -> 28.dp
+            "lg" -> 42.dp
+            else -> 34.dp
+        }
+        val fontSp = when (stringProp("size", "md")) {
+            "xs" -> 9.sp
+            "sm" -> 11.sp
+            "lg" -> 15.sp
+            else -> 13.sp
+        }
+        val (bg, fg, shape) = when (avatarType) {
+            "agent" -> Triple(Color(0xFFEDE9FE), Color(0xFF6D28D9), RoundedCornerShape(8.dp))
+            "server" -> Triple(Color(0xFFE0F2FE), Color(0xFF0369A1), RoundedCornerShape(6.dp))
+            else -> Triple(Color(0xFFE2E8F0), Color(0xFF334155), CircleShape)
+        }
+        Box(
+            modifier = Modifier
+                .size(dim)
+                .clip(shape)
+                .background(bg)
+                .semantics { contentDescription = name.ifBlank { avatarType } }
+                .testTag("sprout-avatar:${element.id}"),
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(
+                text = initialsFromName(name),
+                style = TextStyle(fontSize = fontSp, fontWeight = FontWeight.Bold, color = fg),
+            )
+        }
+    }
+
+    component("Separator") {
+        val vertical = stringProp("orientation", "horizontal") == "vertical"
+        if (vertical) {
+            Spacer(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(16.dp)
+                    .background(Color(0xFFE2E8F0))
+                    .testTag("sprout-separator:${element.id}"),
+            )
+        } else {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0xFFE2E8F0))
+                    .testTag("sprout-separator:${element.id}"),
+            )
+        }
+    }
+
     component("Link") {
         val href = stringProp("href")
+        val variant = stringProp("variant")
+        val (fg, weight, deco) = when (variant) {
+            "muted" -> Triple(Color(0xFF64748B), FontWeight.Normal, TextDecoration.None)
+            "strong" -> Triple(Color(0xFF1D4ED8), FontWeight.SemiBold, TextDecoration.Underline)
+            else -> Triple(Color(0xFF2563EB), FontWeight.Normal, TextDecoration.Underline)
+        }
         BasicText(
             text = textChildrenJoined().ifEmpty { href },
-            style = TextStyle(fontSize = 14.sp, color = Color(0xFF2563EB)),
+            style = TextStyle(fontSize = 14.sp, color = fg, fontWeight = weight, textDecoration = deco),
             modifier = Modifier
                 .clickable {
                     if (href.isNotEmpty() && onOpenLinkRequest != null) {
@@ -1792,5 +2730,12 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                 }
                 .testTag("sprout-link:${element.id}"),
         )
+    }
+
+    // Register SVG extras in registry as well (inside `<svg>` they are drawn directly by `RenderPortableSvg`)
+    for (svgTag in RAFT_UI_SVG_EXTRAS.keys) {
+        component(svgTag) {
+            // SVG child elements are rendered inside `<svg>` Canvas; standalone invocation outside `<svg>` is a safe no-op
+        }
     }
 }

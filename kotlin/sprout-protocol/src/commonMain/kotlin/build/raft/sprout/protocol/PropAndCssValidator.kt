@@ -20,6 +20,9 @@ data class ResourcePolicy(
     val ownsBlob: ((url: String) -> Boolean)? = null,
 )
 
+fun isSafeHttpActionUrl(url: String, maxChars: Int = ProtocolLimits.MAX_URL_CHARS): Boolean =
+    PropAndCssValidator.isSafeHttpUrl(url, maxChars)
+
 internal object PropAndCssValidator {
     const val MAX_INLINE_IMAGE_SIDE: Int = 2048
     const val MAX_INLINE_IMAGE_PIXELS: Int = 1_048_576
@@ -757,7 +760,7 @@ internal object PropAndCssValidator {
         val name = flatControlAndSpace(attrEl.content)
         return name == "href" || name == "xlink:href" || name == "src" ||
             name == "action" || name == "formaction" || name == "srcdoc" ||
-            name.startsWith("on")
+            name.startsWith("on") || name.startsWith("data-sprout-")
     }
 
     private fun openStyle(
@@ -857,7 +860,8 @@ internal object PropAndCssValidator {
             if (name in RESERVED_PROTOTYPE_KEYS ||
                 !OPEN_ATTR_REGEX.matches(name) ||
                 name in policy.neverAttributes ||
-                name.startsWith("on", ignoreCase = true)
+                name.startsWith("on", ignoreCase = true) ||
+                name.startsWith("data-sprout-", ignoreCase = true)
             ) {
                 issues.add(DroppedPropIssue(name, "PROP_DROPPED"))
                 continue

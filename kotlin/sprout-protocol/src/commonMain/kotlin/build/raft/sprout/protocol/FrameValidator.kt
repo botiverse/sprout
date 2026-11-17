@@ -59,8 +59,12 @@ data class HostEnvelopeOverride(
     val profile: String? = null,
 )
 
+const val DEFAULT_PORTABLE_PRIMITIVES_VERSION = "portable-primitives/1"
+val SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS: Set<String> = setOf(DEFAULT_PORTABLE_PRIMITIVES_VERSION)
+
 data class ValidateFrameOptions(
     val profile: ValidationProfile = ValidationProfile.PORTABLE_V1,
+    val primitivesVersion: String = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
     val portableSpecMode: PortableSpecMode = PortableSpecMode.V6_STRICT,
     val strictNullItems: Boolean = true,
     val idPrefix: String = "t-",
@@ -217,6 +221,13 @@ object SproutFrameValidator {
         options: ValidateFrameOptions = ValidateFrameOptions(),
     ): FrameValidationOutcome {
         val isStep2Compat = options.profile == ValidationProfile.STEP2_VECTOR_COMPAT
+
+        if (options.profile != ValidationProfile.WEB_OPEN_V1 && options.primitivesVersion !in SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS) {
+            return rejectEnvelope(
+                "UNSUPPORTED_CAPABILITY",
+                "Unsupported portable primitives version '${options.primitivesVersion.takeUnicodeCodePoints(ProtocolLimits.MAX_NAME_CHARS)}' (Kotlin supports portable-primitives/1)",
+            )
+        }
 
         // 1. Envelope validation
         val obj = raw as? JsonObject ?: return rejectEnvelope("INVALID_FRAME", "Frame must be a JSON object")
@@ -1082,10 +1093,11 @@ object SproutFrameValidator {
         val isPortableProfile = options.profile == ValidationProfile.PORTABLE_V1
 
         // Content placement rules (`primitives.ts` & `catalog.ts`):
-        // `<svg>` and `<g>` allow `content.catalog == "svg"` (`entry.svg == SvgPlacement.CHILD`, e.g. `<ellipse>`, `<title>` in `catalog.basic.json`).
+        // `<svg>`, `<g>`, and catalog SVG containers (`parentPrimitiveTag == null` when `inSvg`, e.g. `<defs>`, `<clipPath>`, `<mask>`, `<radialGradient>`)
+        // allow `entry.svg == SvgPlacement.CHILD`.
         val allowedCatalogSvgChild = entryAndKind?.second == NodeKind.COMPONENT &&
             entry?.svg == SvgPlacement.CHILD &&
-            (parentPrimitiveTag == "svg" || parentPrimitiveTag == "g")
+            (parentPrimitiveTag == null || parentPrimitiveTag == "svg" || parentPrimitiveTag == "g")
 
         val portablePlacementInvalid = isPortableProfile && (
             (parentPrimitiveTag == "span" && (entryAndKind?.second != NodeKind.PRIMITIVE || name != "span")) ||
@@ -1094,8 +1106,8 @@ object SproutFrameValidator {
                 (parentPrimitiveTag == "g" && entryAndKind?.second == NodeKind.PRIMITIVE && name !in PortableV6Spec.SVG_G_ALLOWED_CHILDREN) ||
                 (parentPrimitiveTag == "linearGradient" && (entryAndKind?.second != NodeKind.PRIMITIVE || name != "stop")) ||
                 (parentPrimitiveTag == "text" && inSvg) ||
-                (entryAndKind?.second == NodeKind.PRIMITIVE && name == "stop" && parentPrimitiveTag != "linearGradient") ||
-                (entryAndKind?.second == NodeKind.PRIMITIVE && name == "linearGradient" && parentPrimitiveTag != "svg")
+                (entryAndKind?.second == NodeKind.PRIMITIVE && name == "stop" && parentPrimitiveTag != null && parentPrimitiveTag != "linearGradient") ||
+                (entryAndKind?.second == NodeKind.PRIMITIVE && name == "linearGradient" && parentPrimitiveTag != null && parentPrimitiveTag != "svg")
             )
 
         val placementInvalid = entry != null && (
@@ -1183,7 +1195,7 @@ object SproutFrameValidator {
                     item["c"],
                     depth + 1,
                     inSvg || name == "svg",
-                    name,
+                    if (name == "div") null else name,
                     if (inSvg || name == "svg") activeSvgCtx else null,
                 )
             }

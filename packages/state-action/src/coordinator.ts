@@ -3332,21 +3332,29 @@ export class ClientStateSession {
     return { applied: true, state: this.effectiveState() };
   }
 
-  private matchesOwnInFlightCommit(cause: StateWriteOrigin | StateCommitCause | undefined): boolean {
-    if (!cause || !this.inFlight) return false;
-    if (typeof cause.operationId !== "string" || cause.operationId !== this.inFlight.operationId) {
+  private matchesOwnInFlightCommit(cause: unknown): cause is Required<StateCommitCause> {
+    if (!this.inFlight) return false;
+    if (typeof this.actorId !== "string" || this.actorId.length === 0) return false;
+    if (typeof this.sessionInstanceId !== "string" || this.sessionInstanceId.length === 0) return false;
+    if (!isSafePlainObject(cause)) return false;
+    if (
+      typeof cause.operationId !== "string" ||
+      cause.operationId.length === 0 ||
+      cause.operationId !== this.inFlight.operationId
+    ) {
       return false;
     }
-    // Section B: if session is bound to an actorId, push cause MUST carry that exact actorId
-    if (this.actorId !== null && cause.actorId !== this.actorId) {
+    if (typeof cause.actorId !== "string" || cause.actorId.length === 0 || cause.actorId !== this.actorId) {
       return false;
     }
-    // If server echoed clientSessionId, it MUST match this session instance
-    if (cause.clientSessionId !== undefined && this.sessionInstanceId && cause.clientSessionId !== this.sessionInstanceId) {
+    if (
+      typeof cause.clientSessionId !== "string" ||
+      cause.clientSessionId.length === 0 ||
+      cause.clientSessionId !== this.sessionInstanceId
+    ) {
       return false;
     }
-    // If server echoed baseRevision, it MUST match our in-flight expectedRevision
-    if (cause.baseRevision !== undefined && cause.baseRevision !== this.inFlight.baseRevision) {
+    if (!isExactSafeNonNegativeInt(cause.baseRevision) || cause.baseRevision !== this.inFlight.baseRevision) {
       return false;
     }
     return true;
@@ -3356,11 +3364,10 @@ export class ClientStateSession {
     revision: number,
     state: unknown,
     snapshotIdentity: SurfaceIdentity | undefined,
-    cause: StateWriteOrigin | StateCommitCause | undefined,
+    cause: unknown,
   ): boolean {
     if (!this.inFlight || !this.inFlight.handedToTransport) return false;
-    const effectiveIdentity = snapshotIdentity ?? this.identity ?? undefined;
-    if (!this.matchesExactIdentity(effectiveIdentity)) return false;
+    if (snapshotIdentity === undefined || !this.matchesExactIdentity(snapshotIdentity)) return false;
     if (
       !isExactSafeNonNegativeInt(revision) ||
       revision <= this.confirmedRevision ||
@@ -3442,9 +3449,9 @@ export class ClientStateSession {
       return this.effectiveState();
     }
 
-    // Section B / K2: Provenance-verified self-write commit arriving via push BEFORE HTTP response!
-    // Never guessed from state equality — requires server-verified `cause` matching `inFlight`.
-    if (this.matchesOwnInFlightCommit(pushCause)) {
+    // Section B / K2 (`P10-1`): Provenance-verified self-write commit arriving via push BEFORE HTTP response!
+    // Never guessed from state equality or partial `origin` — requires complete server-verified `options.cause` matching `inFlight`.
+    if (this.matchesOwnInFlightCommit(options?.cause)) {
       const confirmedOpId = this.inFlight!.operationId;
       const nextEffective = this.applyServerOutcome({
         kind: "accepted",

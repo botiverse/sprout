@@ -1069,4 +1069,56 @@ class SproutRuntimeTest {
             }
         }
     }
+
+    @Test
+    fun `StateReceipt Denied preserves legacy positional constructor and supports named local flag`() {
+        val positional = StateReceipt.Denied("op-pos-1", "FORBIDDEN", "surf-pos", 2L)
+        assertEquals("op-pos-1", positional.operationId)
+        assertEquals("FORBIDDEN", positional.code)
+        assertEquals("surf-pos", positional.surfaceId)
+        assertEquals(2L, positional.surfaceGeneration)
+        assertEquals(null, positional.local)
+
+        val copiedPositional = positional.copy("op-pos-2", "STALE_EVENT", "surf-pos", 3L)
+        assertEquals("op-pos-2", copiedPositional.operationId)
+        assertEquals("STALE_EVENT", copiedPositional.code)
+        assertEquals("surf-pos", copiedPositional.surfaceId)
+        assertEquals(3L, copiedPositional.surfaceGeneration)
+        assertEquals(null, copiedPositional.local)
+
+        val localNamed = StateReceipt.Denied(
+            operationId = "op-local-1",
+            code = "SOURCE_UNBOUND",
+            local = true,
+        )
+        assertEquals("op-local-1", localNamed.operationId)
+        assertEquals("SOURCE_UNBOUND", localNamed.code)
+        assertEquals(null, localNamed.surfaceId)
+        assertEquals(null, localNamed.surfaceGeneration)
+        assertEquals(true, localNamed.local)
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface(surfaceId = "surf-denied", surfaceGeneration = 2L, catalog = catalog).use { s ->
+                val init = s.setSource(
+                    revision = 1,
+                    source = """
+                        export default function App() {
+                          const [n, setN] = useSharedState("n", 0);
+                          return <Button label="save" onClick={() => setN(n + 1)} />;
+                        }
+                    """.trimIndent(),
+                    finished = true,
+                )
+                assertTrue(init.changed)
+                val btn = assertNotNull(findElementByLabelOrText(init.frame.root, "save"))
+                val disp = s.dispatch(btn.id, "click", targetFrameRevision = init.frame.frameRevision)
+                val prop = disp.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                val deniedCommit = s.applyStateReceipt(
+                    StateReceipt.Denied(prop.operationId, "FORBIDDEN", "surf-denied", 2L, local = true),
+                )
+                assertEquals(listOf("STATE_DENIED"), deniedCommit.diagnostics.map { it.code })
+                assertEquals(1, deniedCommit.droppedOperations.size)
+            }
+        }
+    }
 }

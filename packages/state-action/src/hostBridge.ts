@@ -2048,23 +2048,25 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
 
     const pushCause = push.cause ?? push.origin ?? undefined;
 
-    // Provenance-verified own write push:
-    // 1. If our own handed-out state request (`init` or `proposeState`) is still open in `inFlightStates`
-    //    and `pushCause` proves that exact request committed (`operationId` + `actorId` + optional session/base),
-    //    correlate and settle that open track (`snapshot` for `init`, `accepted` for `proposeState`).
-    // 2. If our own handed-out action `saveOperations` is in flight, or an already-accepted local commit echoed
-    //    later over SSE, suppress duplicate foreign-snapshot treatment.
-    if (push.revision > 0 && pushCause && typeof pushCause.operationId === "string") {
-      const openOwnTrack = inFlightStates.get(pushCause.operationId);
-      const hasExplicitSessionCorrelation =
-        push.cause !== undefined &&
-        push.cause !== null &&
-        (pushCause as StateCommitCause).clientSessionId !== undefined;
+    // Provenance-verified own write push (`P10-1`):
+    // 1. Only a complete, well-typed `push.cause` (`operationId` + `actorId` + `clientSessionId` + `baseRevision`)
+    //    against a bridge with non-empty locally known `actorId` and `sessionInstanceId` proves our own open
+    //    request committed (`snapshot` for `init`, `accepted` for `proposeState`). Missing or mismatched fields
+    //    NEVER invent `accepted` and fall through to conservative non-proof handling.
+    // 2. Viewer-scoped `origin` echoes, in-flight action `saveOperations`, and already-accepted local commits
+    //    suppress duplicate foreign-snapshot treatment only when `actorId` is locally known and matches.
+    if (
+      push.revision > 0 &&
+      push.cause !== undefined &&
+      push.cause !== null &&
+      typeof push.cause === "object" &&
+      typeof push.cause.operationId === "string"
+    ) {
+      const openOwnTrack = inFlightStates.get(push.cause.operationId);
       if (
-        hasExplicitSessionCorrelation &&
         openOwnTrack &&
         openOwnTrack.handedToTransport &&
-        session.canCorrelateOwnInFlightPush(push.revision, push.state, push.identity, pushCause)
+        session.canCorrelateOwnInFlightPush(push.revision, push.state, push.identity, push.cause)
       ) {
         handleStateOutcome(openOwnTrack.operationId, {
           kind: "accepted",
@@ -2076,15 +2078,26 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         session.recordConfirmedByEcho(openOwnTrack.operationId, push.revision);
         return null;
       }
-      const matchesBridgeActor = actorId === undefined || pushCause.actorId === actorId;
-      if (sentLocalOperationIds.has(pushCause.operationId) && matchesBridgeActor) {
+    }
+    if (push.revision > 0 && pushCause && typeof pushCause.operationId === "string") {
+      const openOwnTrack = inFlightStates.get(pushCause.operationId);
+      const matchesKnownBridgeActor =
+        typeof actorId === "string" &&
+        actorId.length > 0 &&
+        typeof pushCause.actorId === "string" &&
+        pushCause.actorId === actorId;
+      if (sentLocalOperationIds.has(pushCause.operationId) && matchesKnownBridgeActor) {
+        const isOriginOnlyOpenTrackEcho = openOwnTrack !== undefined && push.cause === undefined;
+        const isInFlightActionSave =
+          inFlightAction !== null &&
+          inFlightAction.handedToTransport &&
+          inFlightAction.frozenRequest.saveOperations?.operationId === pushCause.operationId;
         if (
-          openOwnTrack ||
-          (inFlightAction !== null &&
-            inFlightAction.handedToTransport &&
-            inFlightAction.frozenRequest.saveOperations?.operationId === pushCause.operationId) ||
-          session.hasAcceptedLocalCommit(pushCause.operationId, push.revision) ||
-          push.revision <= session.currentStateRevision
+          isOriginOnlyOpenTrackEcho ||
+          isInFlightActionSave ||
+          (!openOwnTrack &&
+            (session.hasAcceptedLocalCommit(pushCause.operationId, push.revision) ||
+              push.revision <= session.currentStateRevision))
         ) {
           return null;
         }

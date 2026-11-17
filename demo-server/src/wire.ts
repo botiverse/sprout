@@ -39,6 +39,9 @@ export interface Snapshot {
  *           change in the engine whose persist() has not returned, or one whose result was
  *           unconfirmed after the rename), the server is HALTED (the event `halted`; also
  *           a connect's greeting during the halt), or nothing was confirmed since the start.
+ *           Also false where the platform cannot sync a directory (durableFile.ts tolerates
+ *           EINVAL / ENOTSUP, and any error on win32): the write stands, but it is not
+ *           confirmed, so it is never sent as committed.
  *           After a restart the server may be at a lower revision and reuse this number.
  *           Shown, never built on.
  *  It is NOT derived from the host being healthy, nor from `origin` (a live push may be

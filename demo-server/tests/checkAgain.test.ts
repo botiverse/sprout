@@ -72,7 +72,8 @@ const lose = {
   action: false,
   /** The interface's own initialisation: the next N of them do not reach the server ("request": the connection broke), or reach it and their answer is lost ("answer"). */
   init: 0,
-  initHow: "request" as "request" | "answer",
+  /** "request": lost on its way; "answer": taken, the answer lost; "timeout": taken, the answer never comes (until released, then lost). */
+  initHow: "request" as "request" | "answer" | "timeout",
   /** Awaited before a lost initialisation goes on (`before`), and, when its answer is lost, before that answer is dropped (`afterAnswer`). */
   gate: null as { before(): Promise<void>; afterAnswer(): Promise<void> } | null,
   /** The next initialisation that is NOT lost is kept back on its way to the server until `releaseInit()`. */
@@ -157,10 +158,11 @@ beforeEach(() => {
     if (what === "init" && lose.init > 0) {
       lose.init--;
       await lose.gate?.before();
-      if (lose.initHow === "answer") {
+      if (lose.initHow === "answer" || lose.initHow === "timeout") {
         await realFetch(input as string, init);
         await lose.gate?.afterAnswer();
       }
+      if (lose.initHow === "timeout") await new Promise<void>((release) => (lose.releaseInit = release));
       throw new TypeError("the connection broke (test)");
     }
     if (what === "init" && lose.holdInit) {
@@ -814,7 +816,7 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
   const initLine = (block: ReturnType<typeof mountBlock>) => block.data("block-init")?.textContent ?? null;
   const initCheck = (block: ReturnType<typeof mountBlock>) => block.data("block-init-check")?.textContent ?? null;
   /** A server with the form, whose state was never initialised (no page has drawn it yet), and a block whose initialisation gets no answer. */
-  async function uninitialised(how: "request" | "answer" = "request", failures = 1, events = true) {
+  async function uninitialised(how: "request" | "answer" | "timeout" = "request", failures = 1, events = true, waitForLine = true) {
     const { dir, a } = await withForm();
     expect(a.read()?.revision ?? 0).toBe(0);
     lose.init = failures;
@@ -831,7 +833,9 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
       unmounts.push(stopEcho);
       lose.gate = { before: () => until(() => block.live(), "the page's event stream"), afterAnswer: () => until(() => echoed, "the echo of the initialisation at the page") };
     }
-    await until(() => initLine(block) !== null, "the line about the initialisation", block.container);
+    // (Not waited for where the block recovers by itself at once: the line may come and go between two looks.)
+    if (waitForLine) await until(() => initLine(block) !== null, "the line about the initialisation", block.container);
+    else await until(() => inits().length >= 1 && (a.read()?.revision ?? 0) >= 1, "the initialisation at the server", block.container);
     return { dir, a, block };
   }
 
@@ -866,7 +870,8 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
   });
 
   it("the server TOOK the request and its answer was lost; the page is refused access and accepted again: the block asks by itself, the same request is answered from the server's record, the line goes; one init id ever", async () => {
-    const { a, block } = await uninitialised("answer");
+    // A page WITHOUT an event stream: no echo reaches it, so nothing but the server accepting the page again is the cue (with the echo, the block asks at once: the test below).
+    const { a, block } = await uninitialised("answer", 1, false);
     const id = inits()[0]!.id;
     // The server has the starting state; the page does not know.
     expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
@@ -886,6 +891,43 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     block.button("Tick")!.click();
     await until(() => a.read()?.state.ticked === true, "a change afterwards", block.container);
   });
+
+  /**
+   * Its OWN echo first, then no answer (Cody, PR #12): the server took the initialisation,
+   * the page's event stream brought the echo (this pane's write: not declared, hostAdapter.ts
+   * "OWN ECHOES"), and only THEN did the request's answer fail: lost, or never coming (the
+   * pane takes it for unanswered after its timeout). Nothing is unanswered when the echo
+   * arrives; the stream then stays live and quiet. The block must still ask again by itself,
+   * once, as the same request, and the server's record answers it.
+   */
+  for (const how of ["answer", "timeout"] as const) {
+    it(`the page's own echo arrives FIRST, then the answer is ${how === "answer" ? "lost" : "never coming (a timeout)"}; the stream stays live and nothing else arrives: the block asks again by itself, once, for the SAME request; the line goes without a press; a change afterwards is saved once`, async () => {
+      if (how === "timeout") budget.uncertainAfterMs = 150;
+      const { a, block } = await uninitialised(how, 1, true, false);
+      const id = inits()[0]!.id;
+      expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+      expect(block.live()).toBe(true);
+      // Nobody presses: the block's own re-check, as the SAME request, answered from the server's record.
+      await until(() => inits().length === 2 && inits()[1]!.status === 200, "the block's own re-check, answered", block.container);
+      await until(() => initLine(block) === null, "the line to go", block.container);
+      expect(block.data("block-init-retry")).toBeNull();
+      expect(inits().map((request) => `${request.id === id ? "same" : "OTHER"}:${request.status}`)).toEqual(["same:lost", "same:200"]);
+      expect(a.read()).toMatchObject({ revision: 1 });
+      block.button("Tick")!.click();
+      await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "a change afterwards", block.container);
+      expect(sent.filter((request) => request.what === "set")).toHaveLength(1);
+      expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
+      if (how === "timeout") {
+        // The original answer, released at last, is lost on the way: nothing comes of it.
+        lose.releaseInit!();
+        lose.releaseInit = null;
+        await sleep(200);
+        expect(a.read()).toMatchObject({ revision: 2, state: { ticked: true } });
+        expect(inits()).toHaveLength(2);
+        expect(initLine(block)).toBeNull();
+      }
+    });
+  }
 
   it("'Check again' while the surface is suspended, and while the connection is refused: not asked, the cause of THAT check is shown, nothing is sent; resumed, the same request is asked and answered", async () => {
     const { a, block } = await uninitialised("request");

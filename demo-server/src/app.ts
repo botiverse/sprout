@@ -177,6 +177,8 @@ export interface AppOptions {
   failMigrationWrite?: () => boolean;
   /** Tests: file calls to use in place of node's for the durable writes (the commit, the migration). */
   fs?: Partial<DurableFs>;
+  /** Tests: the platform the directory sync is judged for (durableFile.ts fsyncDirectory). Default: process.platform. */
+  platform?: NodeJS.Platform;
   /** Tests: return true to make the next durable write fail. */
   failWrite?: () => boolean;
   /** Tests: do not deliver actions to the agent (as if the process died right after the write). */
@@ -288,7 +290,10 @@ export class DemoApp {
       } finally {
         fs.closeSync(fd);
       }
-      fsyncDirectory(fs, this.options.dataDir);
+      if (!fsyncDirectory(fs, this.options.dataDir, this.options.platform)) {
+        this.options.log?.("the data directory cannot be synced on this platform: no snapshot is sent as committed");
+        return;
+      }
     } catch (error) {
       this.options.log?.(`the data file could not be synced at start (${fileErrorText(error)}): no snapshot is sent as committed until a write is confirmed`);
       return;
@@ -494,13 +499,15 @@ export class DemoApp {
     const fs: DurableFs = { ...nodeFs, ...this.options.fs };
     const temp = `${this.file}.tmp`;
     let renamed = false;
+    /** Whether the directory was really synced (false: the platform does not support it; the write stands, but is not CONFIRMED durable). */
+    let directorySynced = false;
     try {
       if (this.options.failWrite?.()) throw new Error("write failure (test)");
       // Every byte or an error, then fsync (durableFile.ts). The file is NOT read back here: this commit trusts the write and fsync contract (a short count, an error); only the migration, once, reads back what it wrote.
       writeFileSynced(fs, temp, Buffer.from(text, "utf8"), "w");
       fs.renameSync(temp, this.file);
       renamed = true;
-      fsyncDirectory(fs, this.options.dataDir);
+      directorySynced = fsyncDirectory(fs, this.options.dataDir, this.options.platform);
     } catch (error) {
       if (renamed) {
         // Memory and the file say the same; what is not known is whether the disk keeps the file.
@@ -519,7 +526,9 @@ export class DemoApp {
       throw new DurabilityError("the change could not be saved; it was not applied");
     }
     this.lastGood = text;
-    this.confirmedSnapshots = candidate;
+    // Only a commit whose directory sync really happened is CONFIRMED (wire.ts, `committed`). Where the platform
+    // cannot sync a directory, the record is cleared: memory is now ahead of anything confirmed, so nothing is sent as committed.
+    this.confirmedSnapshots = directorySynced ? candidate : new Map();
     // The receipts this write carried are durable now: their outbox entries may be left
     // out of the NEXT write.
     for (const [actionId, delivery] of Object.entries(this.host.deliveries)) if (!this.settled.has(actionId) && (delivery.status === "done" || delivery.status === "failed")) this.settled.add(actionId);

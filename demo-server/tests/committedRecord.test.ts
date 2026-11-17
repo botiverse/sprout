@@ -77,6 +77,44 @@ describe("the confirmed record: `committed` is true only for the snapshot a conf
     expect(app.readForViewer(A, surface)).toMatchObject({ snapshot: { revision: 2 }, committed: true });
   });
 
+  it("a platform that cannot sync a directory (EINVAL / ENOTSUP, tolerated): the write stands, but nothing is committed", () => {
+    for (const code of ["EINVAL", "ENOTSUP"]) {
+      const faults: Faults = {};
+      const app = makeApp(tempDir(), { fs: faultFs(faults) });
+      const pushes = listen(app);
+      expect(app.propose(A, init(surface, "op-1", { note: "" })).kind).toBe("accepted");
+      faults.fsync = (_path, directory) => {
+        if (directory) throw fileError(code);
+      };
+      // Not halted (the platform's limit is tolerated), the change is saved and pushed, but it is not CONFIRMED durable.
+      expect(app.propose(A, set(surface, "op-2", 1, "note", "two"))).toMatchObject({ kind: "accepted", revision: 2 });
+      expect(app.halted).toBeNull();
+      expect(pushes.map((push) => [push.revision, push.committed])).toEqual([[1, true], [2, false]]);
+      expect(greeting(app).snapshots.todos).toMatchObject({ revision: 2, committed: false });
+      expect(app.readForViewer(A, surface)).toMatchObject({ snapshot: { revision: 2 }, committed: false });
+      // A later commit whose directory sync really happens is confirmed again.
+      faults.fsync = undefined;
+      expect(app.propose(A, set(surface, "op-3", 2, "note", "three"))).toMatchObject({ kind: "accepted", revision: 3 });
+      expect(app.readForViewer(A, surface)).toMatchObject({ snapshot: { revision: 3 }, committed: true });
+    }
+  });
+
+  it("win32, where a directory cannot be synced (tolerated): writes stand, nothing is committed, at start or later; on a supporting platform the same file is", () => {
+    const dir = tempDir();
+    const first = makeApp(dir);
+    expect(first.propose(A, init(surface, "op-1", { note: "" })).kind).toBe("accepted");
+    const lines: string[] = [];
+    const win = makeApp(dir, { platform: "win32", fs: faultFs({ fsync: (_path, directory) => { if (directory) throw fileError("EPERM"); } }), log: (line) => void lines.push(line) });
+    expect(win.halted).toBeNull();
+    expect(lines).toContain("the data directory cannot be synced on this platform: no snapshot is sent as committed");
+    expect(greeting(win).snapshots.todos).toMatchObject({ revision: 1, committed: false });
+    const pushes = listen(win);
+    expect(win.propose(A, set(surface, "op-2", 1, "note", "two"))).toMatchObject({ kind: "accepted", revision: 2 });
+    expect(pushes.map((push) => [push.revision, push.committed])).toEqual([[2, false]]);
+    expect(win.readForViewer(A, surface)).toMatchObject({ snapshot: { revision: 2 }, committed: false });
+    expect(greeting(makeApp(dir)).snapshots.todos).toMatchObject({ revision: 2, committed: true });
+  });
+
   it("a commit that fails BEFORE the rename: memory is put back to the record, and is committed again", () => {
     const faults: Faults = {};
     const app = makeApp(tempDir(), { fs: faultFs(faults) });
@@ -130,6 +168,14 @@ describe("the confirmed record: `committed` is true only for the snapshot a conf
     faults.fsync = undefined;
     expect(unsynced.propose(A, set(surface, "op-2", 1, "note", "two")).kind).toBe("accepted");
     expect(greeting(unsynced).snapshots.todos).toMatchObject({ revision: 2, committed: true });
+
+    // At start, a platform that cannot sync the directory (tolerated): the loaded file is not counted as confirmed.
+    const noDirSync: Faults = { fsync: (_path, directory) => { if (directory) throw fileError("EINVAL"); } };
+    const startLines: string[] = [];
+    const tolerated = makeApp(dir, { fs: faultFs(noDirSync), log: (line) => void startLines.push(line) });
+    expect(tolerated.halted).toBeNull();
+    expect(startLines).toContain("the data directory cannot be synced on this platform: no snapshot is sent as committed");
+    expect(greeting(tolerated).snapshots.todos).toMatchObject({ revision: 2, committed: false });
   });
 });
 

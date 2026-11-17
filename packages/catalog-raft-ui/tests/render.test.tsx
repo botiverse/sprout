@@ -314,6 +314,40 @@ describe("raft-ui components through the renderer", () => {
     s.unmount();
   });
 
+  it("SVG <defs> linearGradient and radialGradient resolve on portable <path>/<circle>, while duplicate or non-gradient refs fail closed to none", () => {
+    const s = surface(`export default function SvgDefsGradients() {
+  return (
+    <svg viewBox="0 0 260 120" width={260} height={120}>
+      <defs>
+        <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#2563eb" />
+          <stop offset="100%" stopColor="#7c3aed" />
+        </linearGradient>
+        <radialGradient id="radGrad" cx="50%" cy="50%" r="50%">
+          <stop offset={0} stopColor="#10b981" />
+          <stop offset={1} stopColor="#047857" />
+        </radialGradient>
+        <clipPath id="clipOnly"><rect width={20} height={20} /></clipPath>
+      </defs>
+      <path d="M 70 15 A 45 45 0 1 0 70 105 A 45 45 0 1 0 70 15 Z M 70 38 A 22 22 0 1 1 70 82 A 22 22 0 1 1 70 38 Z" fill="url(#ringGrad)" fillRule="evenodd" />
+      <circle cx={190} cy={60} r={24} fill="url(#radGrad)" />
+      <rect x={4} y={4} width={10} height={10} fill="url(#clipOnly)" />
+    </svg>
+  );
+}`);
+    expect(s.status()).toBe("ready");
+    const svg = s.tree.querySelector("svg")!;
+    const lg = svg.querySelector("defs > linearGradient")!;
+    const rg = svg.querySelector("defs > radialGradient")!;
+    expect(lg.id).toMatch(/^gu.+-ringGrad$/);
+    expect(rg.id).toMatch(/^gu.+-radGrad$/);
+    expect(svg.querySelector("svg > path")!.getAttribute("fill")).toBe(`url(#${lg.id})`);
+    expect(svg.querySelector("svg > circle")!.getAttribute("fill")).toBe(`url(#${rg.id})`);
+    expect(svg.querySelector("svg > rect")!.getAttribute("fill")).toBe("none");
+    expect(s.diagnostics.map((d) => d.code)).toEqual(["PROP_DROPPED"]);
+    s.unmount();
+  });
+
   it("the prototype's form and dashboard fixtures are drawn whole, under both profiles", () => {
     for (const profile of ["portable/1", "web-open/1"] as const) {
       for (const source of [FORM_SOURCE, DASHBOARD_SOURCE]) {

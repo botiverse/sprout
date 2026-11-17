@@ -12,9 +12,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -1727,6 +1729,124 @@ class SproutComposeRendererTest {
                     }
                     waitForIdle()
                     onNodeWithText("freshHits:1").assertExists()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun svgDefsLinearAndRadialGradientsPaintAndHitTestHollowEvenOddRing() {
+        val defsGradientJsx = """
+            export default function CloudPhoneSvgDefsRepro() {
+              const [hit, setHit] = useState("none");
+              return (
+                <Stack gap="sm">
+                  <svg width={260} height={120} viewBox="0 0 260 120">
+                    <defs>
+                      <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop offset="0%" stopColor="#2563eb" />
+                        <stop offset="100%" stopColor="#7c3aed" />
+                      </linearGradient>
+                      <radialGradient id="radGrad" cx="50%" cy="50%" r="50%">
+                        <stop offset={0} stopColor="#10b981" />
+                        <stop offset={1} stopColor="#047857" />
+                      </radialGradient>
+                    </defs>
+                    <rect
+                      x={4}
+                      y={4}
+                      width={252}
+                      height={112}
+                      fill="#ffffff"
+                      onClick={() => setHit("backdrop-hole")}
+                    />
+                    <path
+                      d="M 70 15 A 45 45 0 1 0 70 105 A 45 45 0 1 0 70 15 Z M 70 38 A 22 22 0 1 1 70 82 A 22 22 0 1 1 70 38 Z"
+                      fill="url(#ringGrad)"
+                      fillRule="evenodd"
+                      onClick={() => setHit("hollow-ring")}
+                    />
+                    <circle
+                      cx={195}
+                      cy={60}
+                      r={28}
+                      fill="url(#radGrad)"
+                      onClick={() => setHit("radial-circle")}
+                    />
+                  </svg>
+                  <Text>hit:{hit}</Text>
+                </Stack>
+              );
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            runDesktopComposeUiTest(width = 600, height = 400) {
+                engine.createSurface("defs-grad-repro", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val ready = surface.setSource(1, defsGradientJsx, finished = true)
+                    assertTrue(ready.diagnostics.isEmpty(), "Expected zero diagnostics for <defs> linearGradient + radialGradient, got ${ready.diagnostics}")
+                    var liveFrame by mutableStateOf(ready.frame)
+                    setContent {
+                        SproutHostFrame(
+                            frame = liveFrame,
+                            onEvent = { ev ->
+                                liveFrame = surface.dispatch(
+                                    nodeId = ev.nodeId,
+                                    eventName = ev.eventName,
+                                    targetFrameRevision = ev.frameRevision,
+                                    targetRuntimeEpoch = ev.runtimeEpoch,
+                                    arguments = ev.arguments,
+                                ).frame
+                            },
+                        )
+                    }
+                    waitForIdle()
+
+                    val stackEl = liveFrame.root.single() as TreeNode.Element
+                    val svgId = stackEl.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }.id
+
+                    // 0. Pixel-level proof that <defs><linearGradient> and <defs><radialGradient> actually paint interpolated colors (not white/fallback):
+                    val svgPixels = onNodeWithTag("sprout-svg:$svgId").captureToImage().toPixelMap()
+                    fun sampleRgb(vx: Float, vy: Float): Triple<Int, Int, Int> {
+                        val px = ((vx / 260f) * svgPixels.width).toInt().coerceIn(0, svgPixels.width - 1)
+                        val py = ((vy / 120f) * svgPixels.height).toInt().coerceIn(0, svgPixels.height - 1)
+                        val c = svgPixels[px, py]
+                        return Triple((c.red * 255f).toInt(), (c.green * 255f).toInt(), (c.blue * 255f).toInt())
+                    }
+                    val (holeR, holeG, holeB) = sampleRgb(70f, 60f)
+                    assertTrue(holeR > 245 && holeG > 245 && holeB > 245, "Center hole (70,60) must show white backdrop, got rgb($holeR,$holeG,$holeB)")
+                    val (ringTopLeftR, ringTopLeftG, ringTopLeftB) = sampleRgb(45f, 35f)
+                    val (ringBottomRightR, ringBottomRightG, ringBottomRightB) = sampleRgb(95f, 85f)
+                    assertTrue(ringTopLeftB > 180 && ringBottomRightB > 180, "Ring body must paint blue/purple linearGradient (#2563eb -> #7c3aed), got topLeft=($ringTopLeftR,$ringTopLeftG,$ringTopLeftB) bottomRight=($ringBottomRightR,$ringBottomRightG,$ringBottomRightB)")
+                    assertTrue(
+                        ringBottomRightR > ringTopLeftR && ringTopLeftG > ringBottomRightG,
+                        "Linear gradient must interpolate diagonally from #2563eb (lower R, higher G) at (45,35) to #7c3aed (higher R, lower G) at (95,85), got topLeft=($ringTopLeftR,$ringTopLeftG,$ringTopLeftB) bottomRight=($ringBottomRightR,$ringBottomRightG,$ringBottomRightB)",
+                    )
+                    val (radCenterR, radCenterG, radCenterB) = sampleRgb(195f, 60f)
+                    val (radEdgeR, radEdgeG, radEdgeB) = sampleRgb(218f, 60f)
+                    assertTrue(radCenterG > radCenterR && radCenterG > 140, "Radial gradient center must paint bright emerald (#10b981), got rgb($radCenterR,$radCenterG,$radCenterB)")
+                    assertTrue(radEdgeG > radEdgeR && radCenterG > radEdgeG, "Radial gradient must interpolate from brighter center (#10b981) to darker edge (#047857), centerG=$radCenterG edgeG=$radEdgeG")
+
+                    // 1. Center hole (70, 60) falls through the evenodd hole to backdrop-hole:
+                    onNodeWithTag("sprout-svg:$svgId").performTouchInput {
+                        click(Offset(width * (70f / 260f), height * (60f / 120f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("hit:backdrop-hole").assertExists()
+
+                    // 2. Ring body (70, 26) — painted via <defs><linearGradient id="ringGrad"> — hits hollow-ring!
+                    onNodeWithTag("sprout-svg:$svgId").performTouchInput {
+                        click(Offset(width * (70f / 260f), height * (26f / 120f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("hit:hollow-ring").assertExists()
+
+                    // 3. Portable <circle fill="url(#radGrad)"> — painted via <defs><radialGradient id="radGrad"> — hits radial-circle!
+                    onNodeWithTag("sprout-svg:$svgId").performTouchInput {
+                        click(Offset(width * (195f / 260f), height * (60f / 120f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("hit:radial-circle").assertExists()
                 }
             }
         }

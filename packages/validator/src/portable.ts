@@ -258,74 +258,129 @@ export interface SvgFinding {
 }
 
 /**
- * PORTABLE_SVG_RULES on a validated svg root (kind "p"), in place; returns what was taken
- * out. Only portable nodes are looked at (a catalog's own SVG element keeps its own rules).
+ * PORTABLE_SVG_RULES on a validated svg root (kind "p"); returns findings and, when any
+ * prop or stop was adjusted, rewrites `root` while cloning modified descendant `VElement`s
+ * so shared reference-table (`TreeRefs`) nodes from earlier frames are never mutated in place.
  */
 export function checkSvgRoot(root: VElement): SvgFinding[] {
   const findings: SvgFinding[] = [];
   const nodes: VElement[] = [];
-  // A catalog's element in the drawing (a <defs> a catalog registers, say) is walked
-  // through: the portable nodes under it belong to this root too.
+  // Every element in the drawing (portable primitives and catalog SVG elements such as
+  // <defs>, <radialGradient>, <clipPath>, <mask>) shares one <svg> root ID namespace;
+  // portable nodes under catalog containers such as <defs> belong to this root too.
   const collect = (node: VElement): void => {
-    if (node.g === "p") nodes.push(node);
+    nodes.push(node);
     for (const child of node.c) if (typeof child !== "string") collect(child);
   };
   collect(root);
+
   // unique-id: the first node with an id keeps it.
   const ids = new Set<string>();
   const gradients = new Set<string>();
   // An id that two nodes of the root asked for names neither of them for a reference.
   const ambiguous = new Set<string>();
+  const dropDuplicateId = new Set<VElement>();
   for (const node of nodes) {
     const id = node.p.id;
     if (typeof id !== "string") continue;
     if (ids.has(id)) {
       ambiguous.add(id);
-      delete node.p.id;
+      dropDuplicateId.add(node);
       findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "id" was dropped: the id is already used in this svg`, nodeId: node.i });
       continue;
     }
     ids.add(id);
-    if (node.t === "linearGradient") gradients.add(id);
+    if ((node.g === "p" && node.t === "linearGradient") || (node.g === "c" && node.t === "radialGradient")) {
+      gradients.add(id);
+    }
   }
+
+  const propPatches = new Map<VElement, Record<string, VElement["p"][string] | undefined>>();
+  const childPatches = new Map<VElement, VNode[]>();
+  const patchProp = (node: VElement, key: string, value: VElement["p"][string] | undefined): void => {
+    let entry = propPatches.get(node);
+    if (!entry) {
+      entry = {};
+      propPatches.set(node, entry);
+    }
+    entry[key] = value;
+  };
+
   for (const node of nodes) {
-    // local-gradient-reference
-    for (const name of ["fill", "stroke"]) {
-      const value = node.p[name];
-      if (typeof value !== "string" || !value.startsWith("url(#")) continue;
-      const id = value.slice(5, -1);
-      if (gradients.has(id) && !ambiguous.has(id)) continue;
-      // DECISIONS-step5 item 9: nothing is painted. Leaving the prop out would paint the
-      // shape in the default colour (an opaque block nobody asked for), and a reference
-      // that is not exactly one gradient of this root must not reach another one.
-      node.p[name] = "none";
-      findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "${name}" was set to "none": ${ambiguous.has(id) ? "its id is used more than once in this svg" : "it names no linearGradient of this svg"}`, nodeId: node.i });
-    }
-    if (node.t !== "linearGradient") continue;
-    // bounding-box-coordinates
-    if (node.p.gradientUnits !== "userSpaceOnUse") {
-      for (const name of ["x1", "y1", "x2", "y2"]) {
+    if (dropDuplicateId.has(node)) patchProp(node, "id", undefined);
+
+    if (node.g === "p") {
+      // local-gradient-reference
+      for (const name of ["fill", "stroke"]) {
         const value = node.p[name];
-        if (typeof value !== "number" || (value >= 0 && value <= 1)) continue;
-        delete node.p[name];
-        findings.push({ code: "PROP_DROPPED", message: `<linearGradient>: prop "${name}" was dropped: with objectBoundingBox units a number is in 0..1`, nodeId: node.i });
+        if (typeof value !== "string" || !value.startsWith("url(#")) continue;
+        const id = value.slice(5, -1);
+        if (gradients.has(id) && !ambiguous.has(id)) continue;
+        // DECISIONS-step5 item 9: nothing is painted. Leaving the prop out would paint the
+        // shape in the default colour (an opaque block nobody asked for), and a reference
+        // that is not exactly one gradient of this root must not reach another one.
+        patchProp(node, name, "none");
+        findings.push({ code: "PROP_DROPPED", message: `<${node.t}>: prop "${name}" was set to "none": ${ambiguous.has(id) ? "its id is used more than once in this svg" : "it names no linearGradient of this svg"}`, nodeId: node.i });
       }
-    }
-    // stop-order
-    let last = 0;
-    const kept: VNode[] = [];
-    for (const child of node.c) {
-      if (typeof child !== "string" && child.g === "p" && child.t === "stop") {
-        const offset = typeof child.p.offset === "number" ? child.p.offset : 0;
-        if (offset < last) {
-          findings.push({ code: "INVALID_NODE", message: "<stop> was left out: the offsets of a gradient's stops must not decrease", nodeId: child.i });
-          continue;
+      // bounding-box-coordinates
+      if (node.t === "linearGradient" && node.p.gradientUnits !== "userSpaceOnUse") {
+        for (const name of ["x1", "y1", "x2", "y2"]) {
+          const value = node.p[name];
+          if (typeof value !== "number" || (value >= 0 && value <= 1)) continue;
+          patchProp(node, name, undefined);
+          findings.push({ code: "PROP_DROPPED", message: `<linearGradient>: prop "${name}" was dropped: with objectBoundingBox units a number is in 0..1`, nodeId: node.i });
         }
-        last = offset;
       }
-      kept.push(child);
     }
-    if (kept.length !== node.c.length) node.c = kept;
+
+    // stop-order (portable <linearGradient> and catalog <radialGradient>)
+    if ((node.g === "p" && node.t === "linearGradient") || (node.g === "c" && node.t === "radialGradient")) {
+      let last = 0;
+      const kept: VNode[] = [];
+      for (const child of node.c) {
+        if (typeof child !== "string" && child.g === "p" && child.t === "stop") {
+          const offset = typeof child.p.offset === "number" ? child.p.offset : 0;
+          if (offset < last) {
+            findings.push({ code: "INVALID_NODE", message: "<stop> was left out: the offsets of a gradient's stops must not decrease", nodeId: child.i });
+            continue;
+          }
+          last = offset;
+        }
+        kept.push(child);
+      }
+      if (kept.length !== node.c.length) childPatches.set(node, kept);
+    }
   }
+
+  if (propPatches.size > 0 || childPatches.size > 0) {
+    const rewrite = (node: VElement): VElement => {
+      const baseChildren = childPatches.get(node) ?? node.c;
+      let childrenChanged = baseChildren !== node.c;
+      const nextChildren = baseChildren.map((child) => {
+        if (typeof child === "string") return child;
+        const nextChild = rewrite(child);
+        if (nextChild !== child) childrenChanged = true;
+        return nextChild;
+      });
+      const patch = propPatches.get(node);
+      if (!patch && !childrenChanged) return node;
+      let nextProps = node.p;
+      if (patch) {
+        nextProps = { ...node.p };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === undefined) delete nextProps[k];
+          else nextProps[k] = v;
+        }
+      }
+      if (node === root) {
+        root.p = nextProps;
+        root.c = nextChildren;
+        return root;
+      }
+      return { ...node, p: nextProps, c: nextChildren };
+    };
+    rewrite(root);
+  }
+
   return findings;
 }

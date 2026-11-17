@@ -81,7 +81,15 @@ class ProtocolConformanceTest {
         val primsFromSchema = Catalog.primitivesFromJson(
             json.parseToJsonElement(File(protocolDir(), "schema/genui.primitives.v1.json").readText()).jsonObject,
         )
-        val vectorFiles = listOf("valid.json", "invalid.json", "references.json", "open.json", "limits.json", "portable.json")
+        val vectorFiles = listOf(
+            "valid.json",
+            "invalid.json",
+            "references.json",
+            "open.json",
+            "limits.json",
+            "portable.json",
+            "svg-defs-gradients.json",
+        )
         var totalCases = 0
         var totalSteps = 0
 
@@ -116,6 +124,7 @@ class ProtocolConformanceTest {
                     fullCatalog.copy(open = null)
                 }
                 val refs = if (useReferences) TreeRefs("vec:$fileName:$caseName") else null
+                val priorTrees = ArrayList<Pair<Int, Pair<JsonArray, List<TreeNode>>>>()
 
                 for ((stepIdx, stepEl) in caseObj["steps"]!!.jsonArray.withIndex()) {
                     totalSteps += 1
@@ -169,6 +178,18 @@ class ProtocolConformanceTest {
                         assertEquals(expectStats["droppedEvents"]!!.jsonPrimitive.int, outcome.stats.droppedEvents, "stats.droppedEvents mismatch in $label")
                         assertEquals(expectStats["unknownComponents"]!!.jsonPrimitive.int, outcome.stats.unknownComponents, "stats.unknownComponents mismatch in $label")
                     }
+
+                    for ((prevIdx, snapAndLive) in priorTrees) {
+                        val reencoded = JsonArray(snapAndLive.second.map { TreeNodeSerializer.encodeNode(it) })
+                        assertTrue(
+                            jsonElementsSemanticallyEqual(snapAndLive.first, reencoded),
+                            "Step $prevIdx tree was retroactively mutated after $label",
+                        )
+                    }
+                    priorTrees.add(stepIdx to (JsonArray(outcome.tree.map { TreeNodeSerializer.encodeNode(it) }) to outcome.tree))
+                }
+                if (caseName == "reference-expanded shape mutated by svg root check preserves prior frame tree") {
+                    assertTrue(refs?.unsafeCssAnimationSeen == true, "Expected refs.unsafeCssAnimationSeen == true on post-tree SVG mutation")
                 }
             }
         }

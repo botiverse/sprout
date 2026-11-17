@@ -1,0 +1,49 @@
+{
+  "id": "svg-extras-test",
+  "version": "1",
+  "components": {
+    "defs": { "svg": "child", "props": {} },
+    "radialGradient": {
+      "svg": "child",
+      "props": {
+        "id": { "kind": "id" },
+        "cx": { "kind": "length" },
+        "cy": { "kind": "length" },
+        "r": { "kind": "length" },
+        "gradientUnits": { "kind": "enum", "values": ["userSpaceOnUse", "objectBoundingBox"] },
+        "gradientTransform": { "kind": "transform", "target": "svg" }
+      }
+    },
+    "clipPath": {
+      "svg": "child",
+      "props": {
+        "id": { "kind": "id" }
+      }
+    },
+    "mask": {
+      "svg": "child",
+      "props": {
+        "id": { "kind": "id" },
+        "x": { "kind": "length" },
+        "y": { "kind": "length" },
+        "width": { "kind": "length" },
+        "height": { "kind": "length" }
+      }
+    },
+    "ellipse": {
+      "svg": "child",
+      "props": {
+        "cx": { "kind": "length" },
+        "cy": { "kind": "length" },
+        "rx": { "kind": "length" },
+        "ry": { "kind": "length" },
+        "fill": { "kind": "paint" },
+        "mask": { "kind": "idRef" },
+        "clipPath": { "kind": "idRef" },
+        "id": { "kind": "id" }
+      },
+      "events": ["click"]
+    },
+    "title": { "svg": "child", "props": {} }
+  }
+}

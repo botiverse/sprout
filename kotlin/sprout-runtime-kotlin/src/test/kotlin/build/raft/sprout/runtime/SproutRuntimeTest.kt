@@ -1375,4 +1375,570 @@ class SproutRuntimeTest {
             )
         }
     }
+
+    @Test
+    fun p13WholeTreeFallbackContainsGuestThrowAndBudgetExhaustionAcrossSourceDispatchAndCandidateFinish() {
+        val limits = RuntimeLimits(
+            sourceUpdateBudgetMs = 80L,
+            dispatchBudgetMs = 80L,
+            tickBudgetMs = 40L,
+            compilerBudgetMs = 400L,
+        )
+        SproutEngine.prepare(limits = limits).use { engine ->
+            val cat = build.raft.sprout.protocol.RAFT_UI_CATALOG
+
+            fun findButtonId(commit: FrameCommit): String {
+                fun walk(nodes: List<build.raft.sprout.protocol.TreeNode>): String? {
+                    for (n in nodes) {
+                        if (n is build.raft.sprout.protocol.TreeNode.Element) {
+                            if (n.type == "Button") return n.id
+                            walk(n.children)?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                return checkNotNull(walk(commit.frame.root)) { "Expected Button in frame ${commit.frame}" }
+            }
+
+            // 1. Positive control: wholeTreesOnly fallback succeeds when post-SVG check mutates unresolved fill="url(#missing)" under useCells = true
+            engine.createSurface("p13-control", catalog = cat, useCells = true).use { surface ->
+                assertEquals(1, surface.liveGuestVmCountForTest)
+                val okSrc = """
+                    export default function ControlApp() {
+                      const [n, setN] = useState(0);
+                      return (
+                        <Stack gap="sm">
+                          <svg width={40} height={40}><rect width={10} height={10} fill="url(#missing)" /></svg>
+                          <Button onClick={() => setN(n + 1)}>{"clicks:" + String(n)}</Button>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+                val c1 = surface.setSource(1, okSrc, finished = true)
+                assertTrue(c1.interactionEnabled, "Fallback whole-tree render must commit interactive frame")
+                assertEquals(SurfaceStatus.READY, c1.status)
+                assertTrue(c1.diagnostics.any { it.code == "PROP_DROPPED" })
+                val btnId = findButtonId(c1)
+                val c2 = surface.dispatch(btnId, "click", c1.frame.frameRevision, c1.frame.runtimeEpoch)
+                assertTrue(c2.interactionEnabled)
+                assertTrue(c2.frame.toString().contains("clicks:1"))
+                assertEquals(1, surface.liveGuestVmCountForTest)
+            }
+
+            // 2. setSource & dispatch fallback failures (both guest throw and budget exhaustion):
+            for (failureMode in listOf("throw", "budget")) {
+                val failExpr = if (failureMode == "throw") {
+                    """throw new Error("boom-on-whole-tree-fallback");"""
+                } else {
+                    """while (true) {}"""
+                }
+                val expectedErrCode = if (failureMode == "throw") "RUNTIME_ERROR" else "INTERRUPTED"
+
+                // 2a. Dispatch triggers post-SVG correction on render #1, then fallback render #2 fails -> inert FRAME_REJECTED, no effects, old handlers disabled, later valid source recovers!
+                engine.createSurface("p13-dispatch-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val interactiveThenFailOnFallbackSrc = """
+                        let fallbackCounter = 0;
+                        export default function DispatchTrap() {
+                          const [armed, setArmed] = useState(false);
+                          if (!armed) {
+                            return <Button onClick={() => { raft.openLink("https://example.com"); setArmed(true); }}>arm</Button>;
+                          }
+                          fallbackCounter += 1;
+                          if (fallbackCounter >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val ready = surface.setSource(1, interactiveThenFailOnFallbackSrc, finished = true)
+                    assertTrue(ready.interactionEnabled)
+                    val btnId = findButtonId(ready)
+
+                    val failedDispatch = surface.dispatch(btnId, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                    assertFalse(failedDispatch.interactionEnabled, "Fallback failure on dispatch ($failureMode) must mark frame read-only")
+                    assertEquals(InertReason.FRAME_REJECTED, failedDispatch.inertReason)
+                    assertTrue(failedDispatch.effects.isEmpty(), "Failed fallback render must emit zero effects")
+                    assertTrue(
+                        failedDispatch.diagnostics.any { it.code == expectedErrCode && it.phase == "render" },
+                        "Expected $expectedErrCode render diagnostic in ${failedDispatch.diagnostics}",
+                    )
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    // Old handler on screen must NOT dispatch while inert:
+                    val staleAttempt = surface.dispatch(btnId, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                    assertTrue(staleAttempt.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Later valid source revision recovers interactivity cleanly:
+                    val recovered = surface.setSource(
+                        2,
+                        """export default function Recovered() { const [k, setK] = useState(0); return <Button onClick={() => setK(k + 1)}>{"ok:" + String(k)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled, "Later valid source must recover after $failureMode")
+                    assertEquals(InertReason.NONE, recovered.inertReason)
+                    val recBtn = findButtonId(recovered)
+                    val recClick = surface.dispatch(recBtn, "click", recovered.frame.frameRevision, recovered.frame.runtimeEpoch)
+                    assertTrue(recClick.frame.toString().contains("ok:1"))
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+
+                // 2a-bis. Normal setSource (preview & strict finished=true) after an interactive frame: render #1 triggers post-SVG correction, fallback render #2 fails -> no exception escapes setSource, old handlers disabled, later valid source recovers!
+                engine.createSurface("p13-setsource-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val baseInteractive = surface.setSource(
+                        1,
+                        """export default function Base() { const [c, setC] = useState(0); return <Button onClick={() => setC(c + 1)}>base:{String(c)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(baseInteractive.interactionEnabled)
+                    val oldBtn = findButtonId(baseInteractive)
+
+                    val setSourceTrap = """
+                        let n = 0;
+                        export default function SourceTrap() {
+                          n += 1;
+                          if (n >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val failedSetSource = surface.setSource(2, setSourceTrap, finished = true)
+                    assertFalse(failedSetSource.interactionEnabled, "Failed setSource fallback ($failureMode) must leave surface non-interactive")
+                    assertEquals(SurfaceStatus.FINAL_INVALID, failedSetSource.status)
+                    assertEquals(InertReason.FINAL_INVALID, failedSetSource.inertReason)
+                    assertTrue(failedSetSource.effects.isEmpty())
+                    assertTrue(failedSetSource.diagnostics.any { it.code == expectedErrCode && it.phase == "render" })
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    // Old handler from revision 1 must be rejected:
+                    val oldClick = surface.dispatch(oldBtn, "click", baseInteractive.frame.frameRevision, baseInteractive.frame.runtimeEpoch)
+                    assertTrue(oldClick.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Later valid source recovers:
+                    val recovered = surface.setSource(
+                        3,
+                        """export default function RecoveredSource() { const [c, setC] = useState(0); return <Button onClick={() => setC(c + 1)}>rec:{String(c)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled)
+                    assertEquals(SurfaceStatus.READY, recovered.status)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+
+                // 2b. Fresh-candidate finishSource (after incremental preview at nowMs=0, finalized at nowMs=5000 so wholeTreesOnly is still false on entry to finishSource!) triggers post-SVG correction on candidate render #1, then fallback render #2 fails -> FINAL_INVALID, candidateGuest closed (liveGuestVmCountForTest == 1), old handlers disabled, later source recovers!
+                engine.createSurface("p13-finish-$failureMode", catalog = cat, useCells = true).use { surface ->
+                    val candidateSrc = """
+                        let renders = 0;
+                        export default function CandidateTrap() {
+                          const [x, setX] = useState(0);
+                          if (performance.now() < 1000) {
+                            return <Button onClick={() => setX(x + 1)}>preview</Button>;
+                          }
+                          renders += 1;
+                          if (renders >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+                    val previewCommit = surface.appendSource(1, 0, candidateSrc, nowMs = 0L)
+                    assertTrue(previewCommit.interactionEnabled, "Preview before finishSource must be interactive")
+                    val oldBtn = findButtonId(previewCommit)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+
+                    val finished = surface.finishSource(1, nowMs = 5000L)
+                    assertFalse(finished.interactionEnabled, "Failed candidate fallback ($failureMode) must be non-interactive")
+                    assertEquals(SurfaceStatus.FINAL_INVALID, finished.status)
+                    assertEquals(InertReason.FINAL_INVALID, finished.inertReason)
+                    assertTrue(finished.effects.isEmpty(), "Failed candidate finishSource must return empty effects")
+                    assertTrue(
+                        finished.diagnostics.any { it.code == expectedErrCode && it.phase == "render" },
+                        "Expected $expectedErrCode diagnostic in ${finished.diagnostics}",
+                    )
+                    assertEquals(
+                        1,
+                        surface.liveGuestVmCountForTest,
+                        "Uninstalled candidateGuest VM MUST be closed when fallback render fails ($failureMode)",
+                    )
+
+                    val rejectedClick = surface.dispatch(oldBtn, "click", previewCommit.frame.frameRevision, previewCommit.frame.runtimeEpoch)
+                    assertTrue(rejectedClick.diagnostics.any { it.code == "STALE_EVENT" })
+
+                    // Subsequent valid sourceRevision 2 recovers cleanly with exactly 1 live VM:
+                    val recovered = surface.setSource(
+                        2,
+                        """export default function Clean2() { const [v, setV] = useState(0); return <Button onClick={() => setV(v + 1)}>{"v:" + String(v)}</Button>; }""",
+                        finished = true,
+                    )
+                    assertTrue(recovered.interactionEnabled)
+                    assertEquals(SurfaceStatus.READY, recovered.status)
+                    assertEquals(1, surface.liveGuestVmCountForTest)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun p13bFallbackFailureRollsBackCurrentCallSharedWriteWhilePreservingPreExistingInFlightOperations() {
+        val limits = RuntimeLimits(
+            sourceUpdateBudgetMs = 80L,
+            dispatchBudgetMs = 80L,
+            tickBudgetMs = 40L,
+            compilerBudgetMs = 400L,
+        )
+        SproutEngine.prepare(limits = limits).use { engine ->
+            val cat = build.raft.sprout.protocol.RAFT_UI_CATALOG
+
+            fun findButtonId(commit: FrameCommit): String {
+                fun walk(nodes: List<build.raft.sprout.protocol.TreeNode>): String? {
+                    for (n in nodes) {
+                        if (n is build.raft.sprout.protocol.TreeNode.Element) {
+                            if (n.type == "Button") return n.id
+                            walk(n.children)?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                return checkNotNull(walk(commit.frame.root)) { "Expected Button in frame ${commit.frame}" }
+            }
+
+            for (failureMode in listOf("throw", "budget")) {
+                val failExpr = if (failureMode == "throw") {
+                    """throw new Error("p13b-fallback-failure");"""
+                } else {
+                    """while (true) {}"""
+                }
+                val expectedErrCode = if (failureMode == "throw") "RUNTIME_ERROR" else "INTERRUPTED"
+
+                // Part A: Idle ledger + shared write + action + openLink on fallback failure ->
+                // zero phantom pending operation, zero phantom guest overlay, and later valid source shared write emits real ProposeState and settles!
+                engine.createSurface(
+                    surfaceId = "p13b-idle-$failureMode",
+                    catalog = cat,
+                    initialState = buildJsonObject { put("n", 0) },
+                    initialStateRevision = 1L,
+                    useCells = true,
+                ).use { surface ->
+                    val dispatchSharedTrapSrc = """
+                        let fallbackCounter = 0;
+                        export default function DispatchSharedTrap() {
+                          const [n, setN] = useSharedState("n", 0);
+                          const [armed, setArmed] = useState(false);
+                          if (!armed) {
+                            return (
+                              <Button
+                                onClick={() => {
+                                  setN(n + 1);
+                                  raft.reply("suppressed-reply");
+                                  raft.openLink("https://example.com");
+                                  setArmed(true);
+                                  setTimeout(() => setArmed(false), 100);
+                                }}
+                              >
+                                {"shared:" + String(n)}
+                              </Button>
+                            );
+                          }
+                          fallbackCounter += 1;
+                          if (fallbackCounter >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val ready = surface.setSource(1, dispatchSharedTrapSrc, nowMs = 0L, finished = true)
+                    assertTrue(ready.interactionEnabled)
+                    assertTrue(ready.frame.toString().contains("shared:0"))
+                    assertTrue(surface.pendingOperations().isEmpty())
+
+                    // 1) First failing dispatch: assert zero effects, zero phantom pending batch, AND no phantom guest overlay when same-VM timer recovers:
+                    val btn1 = findButtonId(ready)
+                    val failed1 = surface.dispatch(btn1, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch, nowMs = 10L)
+                    assertFalse(failed1.interactionEnabled)
+                    assertEquals(InertReason.FRAME_REJECTED, failed1.inertReason)
+                    assertTrue(failed1.effects.isEmpty(), "Failed fallback dispatch ($failureMode) must emit zero effects")
+                    assertEquals(0, failed1.pendingStateOperations)
+                    assertTrue(surface.pendingOperations().isEmpty(), "Failed fallback dispatch ($failureMode) must leave zero phantom pending operations")
+                    assertEquals(null, surface.uncertainOperation())
+                    assertTrue(surface.retryState().effects.isEmpty())
+                    assertTrue(failed1.diagnostics.any { it.code == expectedErrCode && it.phase == "render" })
+
+                    val tickRecovered = surface.tickWithDiagnostics(nowMs = 200L)
+                    assertTrue(tickRecovered.changed, "Same-VM timer recovery must commit valid frame")
+                    assertTrue(tickRecovered.interactionEnabled)
+                    assertTrue(
+                        tickRecovered.frame.toString().contains("shared:0"),
+                        "Guest shared overlay must be rolled back to 0 (no phantom shared:1) on fallback failure ($failureMode): ${tickRecovered.frame}",
+                    )
+                }
+
+                // 2) Exact source-switch persistence sequence without timer recovery (wholeTreesOnly is false on fresh surface):
+                engine.createSurface(
+                    surfaceId = "p13b-switch-$failureMode",
+                    catalog = cat,
+                    initialState = buildJsonObject { put("n", 0) },
+                    initialStateRevision = 1L,
+                    useCells = true,
+                ).use { surface ->
+                    val trapSrc = """
+                        let fallbackCounter = 0;
+                        export default function DispatchSwitchTrap() {
+                          const [n, setN] = useSharedState("n", 0);
+                          const [armed, setArmed] = useState(false);
+                          if (!armed) {
+                            return (
+                              <Button
+                                onClick={() => {
+                                  setN(n + 1);
+                                  raft.reply("suppressed");
+                                  setArmed(true);
+                                }}
+                              >
+                                {"shared:" + String(n)}
+                              </Button>
+                            );
+                          }
+                          fallbackCounter += 1;
+                          if (fallbackCounter >= 2) {
+                            $failExpr
+                          }
+                          return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                        }
+                    """.trimIndent()
+
+                    val ready = surface.setSource(1, trapSrc, finished = true)
+                    val btnId = findButtonId(ready)
+                    val failedDispatch = surface.dispatch(btnId, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                    assertFalse(failedDispatch.interactionEnabled)
+                    assertEquals(InertReason.FRAME_REJECTED, failedDispatch.inertReason)
+                    assertTrue(failedDispatch.effects.isEmpty())
+                    assertEquals(0, failedDispatch.pendingStateOperations)
+                    assertTrue(surface.pendingOperations().isEmpty())
+                    assertTrue(surface.retryState().effects.isEmpty())
+
+                    // Switch directly to valid sourceRevision 2: must NOT carry a phantom withdrawn activeOut!
+                    val recoveredSrc = """
+                        export default function RecoveredShared() {
+                          const [n, setN] = useSharedState("n", 0);
+                          return <Button onClick={() => setN(n + 1)}>{"saved:" + String(n)}</Button>;
+                        }
+                    """.trimIndent()
+                    val recovered = surface.setSource(2, recoveredSrc, finished = true)
+                    assertTrue(recovered.interactionEnabled)
+                    assertTrue(recovered.droppedOperations.isEmpty(), "No phantom dropped operations on source switch")
+                    assertTrue(recovered.diagnostics.none { it.code == "STATE_CONFLICT" })
+                    assertTrue(recovered.frame.toString().contains("saved:0"))
+
+                    val recBtn = findButtonId(recovered)
+                    val saveClick = surface.dispatch(recBtn, "click", recovered.frame.frameRevision, recovered.frame.runtimeEpoch)
+                    assertTrue(saveClick.interactionEnabled)
+                    val realPropose = saveClick.effects.filterIsInstance<OutboundEffect.ProposeState>().singleOrNull()
+                    checkNotNull(realPropose) {
+                        "Shared write after fallback failure ($failureMode) must promote and emit ProposeState, got effects=${saveClick.effects}"
+                    }
+                    assertEquals(1L, realPropose.baseRevision)
+                    assertEquals(listOf(SharedStateOp.Set("n", JsonPrimitive(1))), realPropose.operations)
+                    assertEquals(1, saveClick.pendingStateOperations)
+
+                    val settled = surface.applyStateReceipt(
+                        StateReceipt.Accepted(
+                            operationId = realPropose.operationId,
+                            revision = 2L,
+                            state = buildJsonObject { put("n", 1) },
+                        ),
+                    )
+                    assertTrue(settled.diagnostics.isEmpty(), "Expected clean Accepted settlement, got ${settled.diagnostics}")
+                    assertEquals(0, settled.pendingStateOperations)
+                    assertTrue(surface.pendingOperations().isEmpty())
+                    assertEquals(2L, settled.frame.stateRevision)
+                    assertTrue(settled.frame.toString().contains("saved:1"))
+                }
+
+                // Part B: Pre-existing genuine in-flight ProposeState + ActionRequest control (both Accepted & Conflict receipts):
+                for (receiptMode in listOf("accepted", "conflict")) {
+                    engine.createSurface(
+                        surfaceId = "p13b-inflight-$failureMode-$receiptMode",
+                        catalog = cat,
+                        initialState = buildJsonObject {
+                            put("n", 0)
+                            put("tag", "init")
+                        },
+                        initialStateRevision = 1L,
+                        useCells = true,
+                    ).use { surface ->
+                        val inFlightTrapSrc = """
+                            let fallbackCounter = 0;
+                            export default function InFlightControlTrap() {
+                              const [n, setN] = useSharedState("n", 0);
+                              const [step, setStep] = useState(0);
+                              const [armed, setArmed] = useState(false);
+                              if (!armed) {
+                                return (
+                                  <Button
+                                    onClick={() => {
+                                      if (step === 0) {
+                                        setN(1);
+                                        raft.reply("genuine-first");
+                                        setStep(1);
+                                      } else {
+                                        setN(2);
+                                        raft.reply("suppressed-second");
+                                        raft.openLink("https://example.com");
+                                        setArmed(true);
+                                      }
+                                    }}
+                                  >
+                                    {"step:" + String(step) + ":n:" + String(n)}
+                                  </Button>
+                                );
+                              }
+                              fallbackCounter += 1;
+                              if (fallbackCounter >= 2) {
+                                $failExpr
+                              }
+                              return <svg width={20} height={20}><rect width={10} height={10} fill="url(#missing)" /></svg>;
+                            }
+                        """.trimIndent()
+
+                        val ready = surface.setSource(1, inFlightTrapSrc, finished = true)
+                        val btn0 = findButtonId(ready)
+
+                        // Click 1: Genuine in-flight shared write (n -> 1) and genuine ActionRequest ("genuine-first")
+                        val genuineCommit = surface.dispatch(btn0, "click", ready.frame.frameRevision, ready.frame.runtimeEpoch)
+                        assertTrue(genuineCommit.interactionEnabled)
+                        val genuineProp = genuineCommit.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                        val genuineAct = genuineCommit.effects.filterIsInstance<OutboundEffect.ActionRequest>().single()
+                        assertEquals(1L, genuineProp.baseRevision)
+                        assertEquals(listOf(SharedStateOp.Set("n", JsonPrimitive(1))), genuineProp.operations)
+                        assertEquals(1, surface.pendingOperations().size)
+
+                        // Click 2: Writes n -> 2 + second reply + openLink, then fails in whole-tree fallback!
+                        val btn1 = findButtonId(genuineCommit)
+                        val failedSecond = surface.dispatch(btn1, "click", genuineCommit.frame.frameRevision, genuineCommit.frame.runtimeEpoch)
+                        assertFalse(failedSecond.interactionEnabled)
+                        assertEquals(InertReason.FRAME_REJECTED, failedSecond.inertReason)
+                        assertTrue(failedSecond.effects.isEmpty())
+                        assertTrue(failedSecond.diagnostics.any { it.code == expectedErrCode && it.phase == "render" })
+
+                        // Genuine Click 1 operation MUST remain intact with its original ID, baseRevision, and operations body:
+                        assertEquals(1, failedSecond.pendingStateOperations)
+                        val preservedPending = surface.pendingOperations().single()
+                        assertEquals(genuineProp.operationId, preservedPending.operationId)
+                        assertEquals(genuineProp.baseRevision, preservedPending.baseRevision)
+                        assertEquals(genuineProp.operations, preservedPending.operations)
+                        assertTrue(preservedPending.sent)
+
+                        // Uncertain + retryState must replay the exact original Click 1 request:
+                        val uncCommit = surface.applyStateReceipt(
+                            StateReceipt.Uncertain(operationId = genuineProp.operationId, reason = "timeout"),
+                        )
+                        assertTrue(uncCommit.diagnostics.any { it.code == "STATE_UNCERTAIN" })
+                        val retried = surface.retryState().effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                        assertEquals(genuineProp.operationId, retried.operationId)
+                        assertEquals(genuineProp.baseRevision, retried.baseRevision)
+                        assertEquals(genuineProp.operations, retried.operations)
+
+                        // Genuine Click 1 ActionRequest receipt must settle cleanly, while any unreturned request ID is STALE_RECEIPT:
+                        val actSettled = surface.applyActionResult(
+                            ActionResultReceipt(requestId = genuineAct.requestId, status = "ok"),
+                        )
+                        assertTrue(actSettled.diagnostics.none { it.code == "STALE_RECEIPT" })
+                        val bogusAct = surface.applyActionResult(
+                            ActionResultReceipt(requestId = "never-sent-req-id", status = "ok"),
+                        )
+                        assertTrue(bogusAct.diagnostics.any { it.code == "STALE_RECEIPT" })
+
+                        // Settle the genuine Click 1 state operation:
+                        if (receiptMode == "accepted") {
+                            val settled1 = surface.applyStateReceipt(
+                                StateReceipt.Accepted(
+                                    operationId = genuineProp.operationId,
+                                    revision = 2L,
+                                    state = buildJsonObject {
+                                        put("n", 1)
+                                        put("tag", "init")
+                                    },
+                                ),
+                            )
+                            assertTrue(
+                                settled1.diagnostics.none { it.code == "STALE_RECEIPT" || it.code == "STATE_CONFLICT" },
+                                "Genuine in-flight Accepted receipt must succeed cleanly ($failureMode): ${settled1.diagnostics}",
+                            )
+                            assertEquals(0, settled1.pendingStateOperations)
+                            assertTrue(surface.pendingOperations().isEmpty())
+                            assertEquals(2L, settled1.frame.stateRevision)
+
+                            val rec = surface.setSource(
+                                2,
+                                """export default function Next() { const [n, setN] = useSharedState("n", 0); return <Button onClick={() => setN(n + 1)}>{"saved:" + String(n)}</Button>; }""",
+                                finished = true,
+                            )
+                            assertTrue(rec.frame.toString().contains("saved:1"))
+                            val nextClick = surface.dispatch(findButtonId(rec), "click", rec.frame.frameRevision, rec.frame.runtimeEpoch)
+                            val nextProp = nextClick.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                            assertEquals(2L, nextProp.baseRevision)
+                            assertEquals(listOf(SharedStateOp.Set("n", JsonPrimitive(2))), nextProp.operations)
+                            val settled2 = surface.applyStateReceipt(
+                                StateReceipt.Accepted(
+                                    operationId = nextProp.operationId,
+                                    revision = 3L,
+                                    state = buildJsonObject {
+                                        put("n", 2)
+                                        put("tag", "init")
+                                    },
+                                ),
+                            )
+                            assertEquals(3L, settled2.frame.stateRevision)
+                            assertTrue(settled2.frame.toString().contains("saved:2"))
+                        } else {
+                            val conflicted1 = surface.applyStateReceipt(
+                                StateReceipt.Conflict(
+                                    operationId = genuineProp.operationId,
+                                    revision = 2L,
+                                    state = buildJsonObject {
+                                        put("n", 99)
+                                        put("tag", "server")
+                                    },
+                                ),
+                            )
+                            assertTrue(
+                                conflicted1.diagnostics.none { it.code == "STALE_RECEIPT" },
+                                "Genuine in-flight Conflict receipt must not be treated as stale ($failureMode): ${conflicted1.diagnostics}",
+                            )
+                            assertEquals(genuineProp.operationId, conflicted1.droppedOperations.single().operationId)
+                            assertEquals(0, conflicted1.pendingStateOperations)
+                            assertTrue(surface.pendingOperations().isEmpty())
+                            assertEquals(2L, conflicted1.frame.stateRevision)
+
+                            val rec = surface.setSource(
+                                2,
+                                """export default function NextConflict() { const [n, setN] = useSharedState("n", 0); return <Button onClick={() => setN(n + 1)}>{"saved:" + String(n)}</Button>; }""",
+                                finished = true,
+                            )
+                            assertTrue(rec.frame.toString().contains("saved:99"))
+                            val nextClick = surface.dispatch(findButtonId(rec), "click", rec.frame.frameRevision, rec.frame.runtimeEpoch)
+                            val nextProp = nextClick.effects.filterIsInstance<OutboundEffect.ProposeState>().single()
+                            assertEquals(2L, nextProp.baseRevision)
+                            assertEquals(listOf(SharedStateOp.Set("n", JsonPrimitive(100))), nextProp.operations)
+                            val settled2 = surface.applyStateReceipt(
+                                StateReceipt.Accepted(
+                                    operationId = nextProp.operationId,
+                                    revision = 3L,
+                                    state = buildJsonObject {
+                                        put("n", 100)
+                                        put("tag", "server")
+                                    },
+                                ),
+                            )
+                            assertEquals(3L, settled2.frame.stateRevision)
+                            assertTrue(settled2.frame.toString().contains("saved:100"))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

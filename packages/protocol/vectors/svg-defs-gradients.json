@@ -1,0 +1,994 @@
+{
+  "format": "genui.vectors/1",
+  "protocol": "genui.tree/1",
+  "description": "Shared TS/Kotlin lockstep conformance vectors for SVG <defs>, <linearGradient>, and <radialGradient> scoping, ID collision, stop ordering, and reference-mode immutability.",
+  "catalog": "catalog.svg-extras.json",
+  "cases": [
+    {
+      "name": "defs linearGradient resolves on portable evenodd path",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": { "width": 260, "height": 120, "viewBox": "0 0 260 120" },
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "ringGrad", "x1": "0%", "y1": "0%", "x2": "100%", "y2": "100%" },
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": "0%", "stopColor": "#2563eb" } },
+                          { "i": "/svg/defs/lg/s1", "g": "p", "t": "stop", "p": { "offset": "100%", "stopColor": "#7c3aed" } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/ring",
+                    "g": "p",
+                    "t": "path",
+                    "p": {
+                      "d": "M 70 15 A 45 45 0 1 0 70 105 A 45 45 0 1 0 70 15 Z M 70 38 A 22 22 0 1 1 70 82 A 22 22 0 1 1 70 38 Z",
+                      "fill": "url(#ringGrad)",
+                      "fillRule": "evenodd"
+                    },
+                    "e": { "click": { "h": 1, "e": 1 } }
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": { "width": 260, "height": 120, "viewBox": "0 0 260 120" },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-ringGrad", "x1": "0%", "y1": "0%", "x2": "100%", "y2": "100%" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#2563ebff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/lg/s1", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#7c3aedff" }, "e": {}, "c": [] }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/ring",
+                    "g": "p",
+                    "t": "path",
+                    "p": {
+                      "d": "M 70 15 A 45 45 0 1 0 70 105 A 45 45 0 1 0 70 15 Z M 70 38 A 22 22 0 1 1 70 82 A 22 22 0 1 1 70 38 Z",
+                      "fill": "url(#t-ringGrad)",
+                      "fillRule": "evenodd"
+                    },
+                    "e": { "click": { "h": 1, "e": 1 } },
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": { "nodes": 6, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "defs radialGradient and direct radialGradient resolve on portable shapes",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "radGrad", "cx": "50%", "cy": "50%", "r": "50%" },
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#ff0000" } },
+                          { "i": "/svg/defs/rg/s1", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#0000ff" } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/rg2",
+                    "g": "c",
+                    "t": "radialGradient",
+                    "p": { "id": "directRad" },
+                    "c": [
+                      { "i": "/svg/rg2/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#00ff00" } },
+                      { "i": "/svg/rg2/s1", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#ffffff" } }
+                    ]
+                  },
+                  { "i": "/svg/c", "g": "p", "t": "circle", "p": { "cx": 40, "cy": 40, "r": 20, "fill": "url(#radGrad)" } },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 30, "height": 30, "stroke": "url(#directRad)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-radGrad", "cx": "50%", "cy": "50%", "r": "50%" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#ff0000ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/rg/s1", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#0000ffff" }, "e": {}, "c": [] }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/rg2",
+                    "g": "c",
+                    "t": "radialGradient",
+                    "p": { "id": "t-directRad" },
+                    "e": {},
+                    "c": [
+                      { "i": "/svg/rg2/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#00ff00ff" }, "e": {}, "c": [] },
+                      { "i": "/svg/rg2/s1", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#ffffffff" }, "e": {}, "c": [] }
+                    ]
+                  },
+                  { "i": "/svg/c", "g": "p", "t": "circle", "p": { "cx": 40, "cy": 40, "r": 20, "fill": "url(#t-radGrad)" }, "e": {}, "c": [] },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 30, "height": 30, "stroke": "url(#t-directRad)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": { "nodes": 10, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "reference-expanded defs gradients resolve in subsequent steps",
+      "references": true,
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "references": { "epoch": 1, "baseFrameRevision": 0 },
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "d": 1,
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "lg" },
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#112233" } }]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "rg" },
+                        "c": [{ "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#445566" } }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r1", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#lg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "codes": [],
+            "stats": { "nodes": 7, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        },
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 2,
+            "references": { "epoch": 1, "baseFrameRevision": 1 },
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  { "r": 1 },
+                  { "i": "/svg/c2", "g": "p", "t": "circle", "p": { "r": 8, "fill": "url(#rg)", "stroke": "url(#lg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-lg" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#112233ff" }, "e": {}, "c": [] }]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-rg" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#445566ff" }, "e": {}, "c": [] }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/c2", "g": "p", "t": "circle", "p": { "r": 8, "fill": "url(#t-rg)", "stroke": "url(#t-lg)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": { "nodes": 7, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "non-gradient defs elements clipPath and mask cannot satisfy portable fill or stroke",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/cp",
+                        "g": "c",
+                        "t": "clipPath",
+                        "p": { "id": "cp" },
+                        "c": [{ "i": "/svg/defs/cp/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10 } }]
+                      },
+                      {
+                        "i": "/svg/defs/mk",
+                        "g": "c",
+                        "t": "mask",
+                        "p": { "id": "mk" },
+                        "c": [{ "i": "/svg/defs/mk/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "#ffffff" } }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/p", "g": "p", "t": "path", "p": { "d": "M0 0L10 10", "fill": "url(#cp)", "stroke": "url(#mk)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/cp",
+                        "g": "c",
+                        "t": "clipPath",
+                        "p": { "id": "t-cp" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/cp/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10 }, "e": {}, "c": [] }]
+                      },
+                      {
+                        "i": "/svg/defs/mk",
+                        "g": "c",
+                        "t": "mask",
+                        "p": { "id": "t-mk" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/mk/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "#ffffffff" }, "e": {}, "c": [] }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/p", "g": "p", "t": "path", "p": { "d": "M0 0L10 10", "fill": "none", "stroke": "none" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["PROP_DROPPED", "PROP_DROPPED"],
+            "stats": { "nodes": 7, "droppedProps": 2, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "duplicate id collision across catalog defs elements and gradients poisons reference",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      { "i": "/svg/defs/cp", "g": "c", "t": "clipPath", "p": { "id": "dup" } },
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "dup" },
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000" } }]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "rdup" },
+                        "c": [{ "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000" } }]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/lg2",
+                    "g": "p",
+                    "t": "linearGradient",
+                    "p": { "id": "rdup" },
+                    "c": [{ "i": "/svg/lg2/s0", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#ffffff" } }]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#dup)" } },
+                  { "i": "/svg/c", "g": "p", "t": "circle", "p": { "r": 5, "fill": "url(#rdup)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      { "i": "/svg/defs/cp", "g": "c", "t": "clipPath", "p": { "id": "t-dup" }, "e": {}, "c": [] },
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": {},
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000ff" }, "e": {}, "c": [] }]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-rdup" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000ff" }, "e": {}, "c": [] }]
+                      }
+                    ]
+                  },
+                  {
+                    "i": "/svg/lg2",
+                    "g": "p",
+                    "t": "linearGradient",
+                    "p": {},
+                    "e": {},
+                    "c": [{ "i": "/svg/lg2/s0", "g": "p", "t": "stop", "p": { "offset": 1, "stopColor": "#ffffffff" }, "e": {}, "c": [] }]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "none" }, "e": {}, "c": [] },
+                  { "i": "/svg/c", "g": "p", "t": "circle", "p": { "r": 5, "fill": "none" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["PROP_DROPPED", "PROP_DROPPED", "PROP_DROPPED", "PROP_DROPPED"],
+            "stats": { "nodes": 11, "droppedProps": 4, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "defs gradients stay isolated to their own svg root",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/box",
+                "g": "p",
+                "t": "div",
+                "c": [
+                  {
+                    "i": "/svg1",
+                    "g": "p",
+                    "t": "svg",
+                    "c": [
+                      {
+                        "i": "/svg1/defs",
+                        "g": "c",
+                        "t": "defs",
+                        "c": [
+                          {
+                            "i": "/svg1/defs/lg",
+                            "g": "p",
+                            "t": "linearGradient",
+                            "p": { "id": "onlyFirst" },
+                            "c": [{ "i": "/svg1/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#ff0000" } }]
+                          },
+                          {
+                            "i": "/svg1/defs/rg",
+                            "g": "c",
+                            "t": "radialGradient",
+                            "p": { "id": "radFirst" },
+                            "c": [{ "i": "/svg1/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#00ff00" } }]
+                          }
+                        ]
+                      },
+                      { "i": "/svg1/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#onlyFirst)", "stroke": "url(#radFirst)" } }
+                    ]
+                  },
+                  {
+                    "i": "/svg2",
+                    "g": "p",
+                    "t": "svg",
+                    "c": [
+                      { "i": "/svg2/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#onlyFirst)", "stroke": "url(#radFirst)" } }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/box",
+                "g": "p",
+                "t": "div",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg1",
+                    "g": "p",
+                    "t": "svg",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg1/defs",
+                        "g": "c",
+                        "t": "defs",
+                        "p": {},
+                        "e": {},
+                        "c": [
+                          {
+                            "i": "/svg1/defs/lg",
+                            "g": "p",
+                            "t": "linearGradient",
+                            "p": { "id": "t-onlyFirst" },
+                            "e": {},
+                            "c": [{ "i": "/svg1/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#ff0000ff" }, "e": {}, "c": [] }]
+                          },
+                          {
+                            "i": "/svg1/defs/rg",
+                            "g": "c",
+                            "t": "radialGradient",
+                            "p": { "id": "t-radFirst" },
+                            "e": {},
+                            "c": [{ "i": "/svg1/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#00ff00ff" }, "e": {}, "c": [] }]
+                          }
+                        ]
+                      },
+                      { "i": "/svg1/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#t-onlyFirst)", "stroke": "url(#t-radFirst)" }, "e": {}, "c": [] }
+                    ]
+                  },
+                  {
+                    "i": "/svg2",
+                    "g": "p",
+                    "t": "svg",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      { "i": "/svg2/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "none", "stroke": "none" }, "e": {}, "c": [] }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "codes": ["PROP_DROPPED", "PROP_DROPPED"],
+            "stats": { "nodes": 10, "droppedProps": 2, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "defs linearGradient coordinate bounds and radialGradient non-decreasing stop order",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "lg", "x1": 0, "x2": 2 },
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.6, "stopColor": "#111111" } },
+                          { "i": "/svg/defs/lg/s1", "g": "p", "t": "stop", "p": { "offset": 0.2, "stopColor": "#222222" } }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "rg" },
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.8, "stopColor": "#333333" } },
+                          { "i": "/svg/defs/rg/s1", "g": "p", "t": "stop", "p": { "offset": 0.3, "stopColor": "#444444" } }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#lg)", "stroke": "url(#rg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-lg", "x1": 0 },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.6, "stopColor": "#111111ff" }, "e": {}, "c": [] }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-rg" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.8, "stopColor": "#333333ff" }, "e": {}, "c": [] }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#t-lg)", "stroke": "url(#t-rg)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["PROP_DROPPED", "INVALID_NODE", "INVALID_NODE"],
+            "stats": { "nodes": 9, "droppedProps": 1, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "linearGradient inside g inside defs is rejected as unsupported placement",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/g",
+                        "g": "p",
+                        "t": "g",
+                        "c": [
+                          { "i": "/svg/defs/g/lg", "g": "p", "t": "linearGradient", "p": { "id": "bad" } }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#bad)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      { "i": "/svg/defs/g", "g": "p", "t": "g", "p": {}, "e": {}, "c": [] }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "none" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["UNSUPPORTED_CAPABILITY", "PROP_DROPPED"],
+            "stats": { "nodes": 5, "droppedProps": 1, "droppedEvents": 0, "unknownComponents": 1 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "reference-expanded shape mutated by svg root check preserves prior frame tree",
+      "references": true,
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "references": { "epoch": 1, "baseFrameRevision": 0 },
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "lg" },
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000" } }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "d": 1, "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#lg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-lg" },
+                        "e": {},
+                        "c": [{ "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0, "stopColor": "#000000ff" }, "e": {}, "c": [] }]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#t-lg)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": [],
+            "stats": { "nodes": 5, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        },
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 2,
+            "references": { "epoch": 1, "baseFrameRevision": 1 },
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  { "r": 1 }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "none" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["PROP_DROPPED"],
+            "stats": { "nodes": 2, "droppedProps": 1, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "sub-epsilon stop decrease is dropped while equal and sub-epsilon increase are kept",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "lg" },
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#111111" } },
+                          { "i": "/svg/defs/lg/s1", "g": "p", "t": "stop", "p": { "offset": 0.4999999995, "stopColor": "#222222" } },
+                          { "i": "/svg/defs/lg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#333333" } },
+                          { "i": "/svg/defs/lg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#444444" } }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "rg" },
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#555555" } },
+                          { "i": "/svg/defs/rg/s1", "g": "p", "t": "stop", "p": { "offset": 0.4999999995, "stopColor": "#666666" } },
+                          { "i": "/svg/defs/rg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#777777" } },
+                          { "i": "/svg/defs/rg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#888888" } }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#lg)", "stroke": "url(#rg)" } }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/svg",
+                "g": "p",
+                "t": "svg",
+                "p": {},
+                "e": {},
+                "c": [
+                  {
+                    "i": "/svg/defs",
+                    "g": "c",
+                    "t": "defs",
+                    "p": {},
+                    "e": {},
+                    "c": [
+                      {
+                        "i": "/svg/defs/lg",
+                        "g": "p",
+                        "t": "linearGradient",
+                        "p": { "id": "t-lg" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/lg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#111111ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/lg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#333333ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/lg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#444444ff" }, "e": {}, "c": [] }
+                        ]
+                      },
+                      {
+                        "i": "/svg/defs/rg",
+                        "g": "c",
+                        "t": "radialGradient",
+                        "p": { "id": "t-rg" },
+                        "e": {},
+                        "c": [
+                          { "i": "/svg/defs/rg/s0", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#555555ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/rg/s2", "g": "p", "t": "stop", "p": { "offset": 0.5, "stopColor": "#777777ff" }, "e": {}, "c": [] },
+                          { "i": "/svg/defs/rg/s3", "g": "p", "t": "stop", "p": { "offset": 0.5000000005, "stopColor": "#888888ff" }, "e": {}, "c": [] }
+                        ]
+                      }
+                    ]
+                  },
+                  { "i": "/svg/r", "g": "p", "t": "rect", "p": { "width": 10, "height": 10, "fill": "url(#t-lg)", "stroke": "url(#t-rg)" }, "e": {}, "c": [] }
+                ]
+              }
+            ],
+            "codes": ["INVALID_NODE", "INVALID_NODE"],
+            "stats": { "nodes": 13, "droppedProps": 0, "droppedEvents": 0, "unknownComponents": 0 }
+          }
+        }
+      ]
+    }
+  ]
+}

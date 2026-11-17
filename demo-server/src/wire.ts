@@ -23,9 +23,36 @@ export interface Snapshot {
 
 /** A snapshot pushed to the viewers of a scope. `origin`: the write that made this
  *  revision (null for the snapshot sent on connect). A viewer uses it to recognise the
- *  echo of its own write, whose answer it gets on the request itself. */
+ *  echo of its own write, whose answer it gets on the request itself. It says nothing
+ *  else: in particular not whether the state is durable (that is `committed`).
+ *
+ *  `committed`: whether THIS snapshot (its full identity, its revision AND its state) is
+ *  CONFIRMED PERSISTED.
+ *    true:  the server built it from its record of the last confirmed commit (app.ts,
+ *           `confirmedSnapshots`): the snapshot that a persist() wrote and that returned
+ *           (written, renamed into place, the directory synced), or the file the server
+ *           started from once that was synced; and the server is not halted. This server
+ *           will never, after any restart, be at a lower revision of this surface's
+ *           generation, nor give this revision number to another state. A reader may take
+ *           "the state exists at this revision" as a fact that stays one.
+ *    false: anything else, sent as memory holds it: memory is AHEAD of that record (a
+ *           change in the engine whose persist() has not returned, or one whose result was
+ *           unconfirmed after the rename), the server is HALTED (the event `halted`; also
+ *           a connect's greeting during the halt), or nothing was confirmed since the start.
+ *           Also false where the platform cannot sync a directory (durableFile.ts tolerates
+ *           EINVAL / ENOTSUP, and any error on win32): the write stands, but it is not
+ *           confirmed, so it is never sent as committed.
+ *           After a restart the server may be at a lower revision and reuse this number.
+ *           Shown, never built on.
+ *  It is NOT derived from the host being healthy, nor from `origin` (a live push may be
+ *  false, a greeting true). The server sets it on every snapshot it sends, whatever the
+ *  transport (event stream, long poll, WebSocket; also an event replayed from its log,
+ *  which is the event as it was sent), and on GET /api/state, by the same rule. ABSENT (a
+ *  server older than this field): not declared; a reader treats it as false. A reader that
+ *  does not know the field ignores it. */
 export interface StatePush extends Snapshot {
   origin: { actorId: string; operationId: string } | null;
+  committed?: boolean;
 }
 
 export interface ProposeRequest {

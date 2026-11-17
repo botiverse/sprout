@@ -7,12 +7,14 @@ import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSurfaceHostBridge } from "@sprout-ui/state-action";
 import { GestureBook, NO_NOTICE, noticeText, outcomeOfEvent, reduceNotice } from "../../demo/src/chat/blockNotice";
-import { PAGE_RETRY_BUDGET, createPaneHost } from "../../demo/src/hostAdapter";
+import { PAGE_RETRY_BUDGET, PUSH_GUARANTEE, createPaneHost } from "../../demo/src/hostAdapter";
 import type { PaneHostOptions, PaneOutcomeFacts } from "../../demo/src/hostAdapter";
 import { ServerConnection } from "../../demo/src/serverClient";
 import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer } from "../src/server";
+import { faultFs, fileError } from "./faultFs";
+import type { Faults } from "./faultFs";
 import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
 import { driveSurface } from "./paneDriver";
 
@@ -40,15 +42,41 @@ const net: {
   change: Partial<Record<Path, (body: { input: Record<string, unknown> }) => void>>;
   /** The server gets the request and answers; the answer does not reach the page. */
   lose: Partial<Record<Path, boolean>>;
-} = { answer: {}, change: {}, lose: {} };
+  /** The event stream of this viewer reaches the page without the `committed` field (as from a server older than it). */
+  noCommittedFor: string | null;
+} = { answer: {}, change: {}, lose: {}, noCommittedFor: null };
+/** The same events without `committed` (whole lines only, so a chunk boundary changes nothing). */
+function withoutCommitted(answer: Response): Response {
+  if (!answer.body) return answer;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const strip = (text: string) => text.replace(/,"committed":(true|false)/g, "");
+  let rest = "";
+  const body = answer.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      rest += decoder.decode(chunk, { stream: true });
+      const cut = rest.lastIndexOf("\n");
+      if (cut === -1) return;
+      controller.enqueue(encoder.encode(strip(rest.slice(0, cut + 1))));
+      rest = rest.slice(cut + 1);
+    },
+    flush(controller) {
+      rest += decoder.decode();
+      if (rest) controller.enqueue(encoder.encode(strip(rest)));
+    },
+  }));
+  return new Response(body, { status: answer.status, statusText: answer.statusText, headers: answer.headers });
+}
 beforeEach(() => {
   sent = [];
   net.answer = {};
   net.change = {};
   net.lose = {};
+  net.noCommittedFor = null;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname as Path;
+    if ((path as string) === "/api/events" && net.noCommittedFor !== null && new URL(String(input)).searchParams.get("viewerId") === net.noCommittedFor) return withoutCommitted(await realFetch(input as string, init));
     if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
     const body = JSON.parse(String(init?.body)) as { input: Record<string, unknown> };
     sent.push({ path, id: String(body.input.operationId ?? body.input.requestId) });
@@ -91,7 +119,7 @@ async function setup(more: Partial<PaneHostOptions> = {}) {
   const results: (ResultReceipt & { uncertain?: boolean })[] = [];
   let op = 0;
   return {
-    server, connection, host, surface, receipts, results, outcomes, known, log,
+    server, url, connection, host, surface, receipts, results, outcomes, known, log,
     read: () => server.app.read("viewer:test", identity)!,
     /** The requests to the agent the server took (one turn of the surface's conversation each). */
     actions: () => server.app.conversation(identity.scopeId).length,
@@ -423,6 +451,144 @@ describe("INJECTED: the host explicitly revoked this surface's permission (the b
     const said = noticeText(reduceNotice(NO_NOTICE, outcomeOfEvent({ kind: "write", operationId: id, result: "denied", code: event.code!, local: event.local!, suspensionCause: event.cause! }, new GestureBook(), event.facts)!).notice!);
     expect(said).toBe("That change was not saved: this page has no permission to change this, so it was not sent. What you entered was put back to what is saved. Nothing was sent to the agent.");
     expect(said).not.toMatch(/token|the server refused it/);
+  });
+});
+
+describe("which of the server's snapshots this host declares to the bridge (hostAdapter.ts, PUSH_GUARANTEE)", () => {
+  const NOT_READY = () => json(503, { error: { code: "NOT_READY", message: "the server is not taking changes" } });
+  /** Another page of another viewer on the same server and surface: it writes for real. */
+  async function other(url: string, token: string) {
+    const identity = ident("editor-block", "demo-message-1");
+    const connection = new ServerConnection(url, token);
+    let live = false;
+    stops.push(connection.connect(identity.scopeId, "b", () => undefined, (status) => void (live = status === "live")));
+    await until(() => live, "the other viewer's event stream");
+    const host = createPaneHost({ connection, identity, viewerId: "b", latency: () => 0, log: () => undefined });
+    stops.push(() => host.dispose());
+    const surface = driveSurface(host, identity);
+    surface.source(1);
+    return surface;
+  }
+
+  /**
+   * A server, a page of viewer "a" that is NOT listening yet and whose initialisation got no
+   * answer, and another viewer that created the state (revision 1) and changed it (2).
+   */
+  async function unansweredWhileOtherWrites(faults: Faults = {}) {
+    const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), fs: faultFs(faults) });
+    servers.push(server);
+    const { url } = await server.listen(0);
+    const identity = ident("editor-block", "demo-message-1");
+    // A rewritten event stream is one this file sees: a streamed fetch, not the WebSocket.
+    const connection = new ServerConnection(url, server.accessToken, net.noCommittedFor === "a" ? { transport: "stream" } : {});
+    const pushes: { revision: number; declared: boolean }[] = [];
+    const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: () => undefined, onPush: (push) => void pushes.push(push) });
+    stops.push(() => host.dispose());
+    const surface = driveSurface(host, identity);
+    surface.source(1);
+    net.answer["/api/state/propose"] = NOT_READY;
+    const init: StateReceipt[] = [];
+    surface.init("a.init", { note: "" }, (r) => init.push(r));
+    await until(() => init.length === 1, "no answer");
+    expect(init[0]).toMatchObject({ type: "uncertain" });
+    net.answer = {};
+    const b = await other(url, server.accessToken);
+    const made: StateReceipt[] = [];
+    b.init("b.init", { note: "" }, (r) => made.push(r));
+    await until(() => made.length === 1, "the other viewer's initialisation");
+    b.dispatch({ write: [["note", "one"]], id: "b.1", reply: (r) => made.push(r) });
+    await until(() => made.length === 2, "the other viewer's change");
+    expect(server.app.read("viewer:test", identity)).toMatchObject({ revision: 2 });
+    let live = false;
+    const listen = async () => {
+      stops.push(connection.connect(identity.scopeId, "a", () => undefined, (status) => void (live = status === "live")));
+      await until(() => live && pushes.length >= 1, "the greeting's snapshot");
+    };
+    return { server, host, surface, init, pushes, b, made, listen };
+  }
+
+  it("a snapshot the server marks `committed` (built from its confirmed record) is declared, a GREETING's as well as a live push's: it ends an unanswered INITIALISATION with the state that exists, and nothing is asked", async () => {
+    expect(PUSH_GUARANTEE).toBe("committed-snapshots");
+    const { host, surface, init, pushes, b, made, listen } = await unansweredWhileOtherWrites();
+    const before = sent.length;
+    // This page connects now: the greeting's snapshot (revision 2, no origin) is committed, so declared.
+    await listen();
+    expect(pushes).toEqual([{ revision: 2, declared: true }]);
+    await until(() => init.length === 2, "the initialisation's end, by the greeting");
+    expect(init[1]).toMatchObject({ type: "snapshot", revision: 2, state: { note: "one" } });
+    expect(host.bridge.session.inFlightStatus).not.toBe("uncertain");
+    // A live push after it: declared too; nothing of this page goes out.
+    b.dispatch({ write: [["note", "two"]], id: "b.2", reply: (r) => made.push(r) });
+    await until(() => pushes.length === 2, "the live push");
+    expect(pushes.at(-1)).toEqual({ revision: 3, declared: true });
+    expect(init).toHaveLength(2);
+    expect(sent.slice(before).map((entry) => entry.id)).toEqual(["b.2"]);
+    // The echo of THIS page's own write is committed too, and is NOT declared (hostAdapter.ts, OWN ECHOES): its own answer settles it.
+    const mine: StateReceipt[] = [];
+    surface.dispatch({ write: [["note", "mine"]], id: "a.1", reply: (r) => mine.push(r) });
+    await until(() => mine.length === 1 && pushes.length === 3, "this page's change and its echo");
+    expect(mine[0]).toMatchObject({ type: "accepted", operationId: "a.1", revision: 4 });
+    expect(pushes.at(-1)).toEqual({ revision: 4, declared: false });
+  });
+
+  it("a snapshot marked `committed: false` (a halted server's greeting: its memory holds a commit it could not confirm) is NOT declared and ends nothing", async () => {
+    const faults: Faults = {};
+    const { server, host, init, pushes, b, made, listen } = await unansweredWhileOtherWrites(faults);
+    // The other viewer's next change is renamed into place and the directory sync fails: the server halts with it in memory.
+    faults.fsync = (_path, directory) => {
+      if (directory) throw fileError("EIO");
+    };
+    b.dispatch({ write: [["note", "maybe"]], id: "b.2", reply: (r) => made.push(r) });
+    await until(() => server.notReady !== null, "the halt");
+    faults.fsync = undefined;
+    expect(server.app.read("viewer:test", ident("editor-block", "demo-message-1"))).toMatchObject({ revision: 3 });
+    await listen();
+    expect(pushes).toEqual([{ revision: 3, declared: false }]);
+    await sleep(80);
+    expect(init).toHaveLength(1);
+    expect(host.bridge.session.inFlightStatus).toBe("uncertain");
+  });
+
+  it("a snapshot WITHOUT `committed` (a server older than the field) is not declared, a live push neither: the initialisation stays unanswered", async () => {
+    net.noCommittedFor = "a";
+    const { host, init, pushes, b, made, listen } = await unansweredWhileOtherWrites();
+    await listen();
+    b.dispatch({ write: [["note", "two"]], id: "b.2", reply: (r) => made.push(r) });
+    await until(() => pushes.length === 2, "the live push");
+    expect(pushes).toEqual([{ revision: 2, declared: false }, { revision: 3, declared: false }]);
+    await sleep(80);
+    expect(init).toHaveLength(1);
+    expect(host.bridge.session.inFlightStatus).toBe("uncertain");
+  });
+
+  it("an ordinary CHANGE without an answer is NOT ended by another viewer's declared push: it stays unanswered under its id until it is asked for again, and then gets its own answer", async () => {
+    const a = await setup();
+    const b = await other(a.url, a.server.accessToken);
+    const first: StateReceipt[] = [];
+    a.surface.init("a.init", { note: "" }, (r) => first.push(r));
+    await until(() => first.length === 1, "the initialisation");
+    // A's change gets no answer.
+    net.answer["/api/state/propose"] = NOT_READY;
+    const id = a.write([["note", "mine"]]);
+    await until(() => a.receipts.length === 1, "no answer");
+    expect(a.receipts[0]).toMatchObject({ type: "uncertain", operationId: id });
+    net.answer = {};
+    // B changes the state: a live, declared push reaches A.
+    await until(() => b.stateRevision === 1, "the state at the other viewer");
+    const made: StateReceipt[] = [];
+    b.dispatch({ write: [["note", "theirs"]], id: "b.1", reply: (r) => made.push(r) });
+    await until(() => made.length === 1, "the other viewer's change");
+    await sleep(150);
+    // A's change: still only "no answer". The push settled nothing of it.
+    expect(a.receipts).toHaveLength(1);
+    expect(a.host.bridge.session.inFlightStatus).toBe("uncertain");
+    expect(a.outcomes).toEqual(["write:uncertain:STATE_UNCERTAIN"]);
+    // Asked again, as the same request: the server's own answer for it (the state moved on first).
+    const again: StateReceipt[] = [];
+    a.surface.retry(id, (r) => again.push(r));
+    await until(() => again.length === 1, "its own answer");
+    expect(again[0]).toMatchObject({ type: "conflict", operationId: id, revision: 2, state: { note: "theirs" } });
+    expect(sent.filter((entry) => entry.id === id)).toHaveLength(2);
   });
 });
 

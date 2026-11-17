@@ -207,6 +207,23 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
   });
   /** The initialisation is without an answer (drawn: its line and its "Check again"). */
   const [initOpen, setInitOpen] = useState(false);
+  /** The one check the block makes by itself when a snapshot arrives while the initialisation is unanswered was made (for this unanswered initialisation). */
+  const askedOnPush = useRef(false);
+  /**
+   * A snapshot showing a saved state (revision > 0) has arrived since the last initialisation
+   * settled. Kept for the order "the snapshot first, then no answer": the page's own echo
+   * (not declared, hostAdapter.ts "OWN ECHOES") can arrive BEFORE its request's answer is
+   * lost or times out. At that moment nothing is unanswered yet, so the snapshot cannot be
+   * the cue to ask again; when the request then becomes unanswered, this says the state has
+   * already moved, and the one re-check is asked then (waiting.init, "unsure").
+   */
+  const stateSeen = useRef(false);
+  /** The one check by itself for an unanswered initialisation whose state has moved (onPush, or waiting.init). */
+  const askOnceForInit = useRef(() => {
+    if (unsure.current.init.open.size === 0 || askedOnPush.current || checking.current || holdRef.current) return;
+    askedOnPush.current = true;
+    checkInitRef.current(false);
+  });
   /** An initialisation that had been without an answer was then refused: the server's code (for "Details"; the line has no code). */
   const [initRefused, setInitRefused] = useState<string | null>(null);
   /** Once, after the check that is out: the next thing to ask again (a server that is back). */
@@ -234,7 +251,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    */
   const without = useCallback((kind: CheckKind) => (connection.accessRefused ? checked(kind, "no-access", connection.accessCause) : checked(kind, "still")), [connection, checked]);
   const [waiting] = useState((): Waiting => ({
-    init(operationId: string, how: "handed" | "unsure" | "settled" | "refused", code?: string, cause?: AccessCause) {
+    init(operationId: string, how: "handed" | "unsure" | "settled" | "refused", code?: string, cause?: AccessCause, local?: boolean) {
       const { open, behind } = unsure.current.init;
       if (how === "handed") {
         // Handed over while another initialisation is unanswered: it waits on that one, and is unanswered with it.
@@ -244,6 +261,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (how === "settled") {
         // The surface was given its starting state (created, or the one that exists): nothing of it is unconfirmed any more, whichever initialisation was answered.
         setInitRefused(null);
+        askedOnPush.current = false;
+        stateSeen.current = false;
         if (open.size + behind.size === 0) return;
         open.clear();
         behind.clear();
@@ -251,17 +270,31 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
         return checked("init", null);
       }
       if (how === "refused") {
-        // A refusal ends THAT initialisation only.
-        //   - One that only waited behind the unanswered one (a version of the interface that
-        //     was itself superseded: the bridge ends it without sending it): not news, and the
-        //     unanswered one is still unanswered.
-        //   - The unanswered one itself, with nothing waiting behind it: said (its line goes,
-        //     and silence would read as "confirmed").
-        // A refusal of one that was never unconfirmed is the ordinary life of a surface (not
-        // bound yet, a preview) and is not news.
+        // A refusal ends THAT initialisation only (by its operation id).
+        //   - `local`: the bridge says it never left the page (a version of the interface that
+        //     was itself superseded, a surface that is not bound or is a preview, a suspended
+        //     bridge). Not news; whatever is unanswered is still unanswered.
+        //   - Not said to be local, and it is the one that HAD no answer (it was handed to the
+        //     transport: that is how it came to have none): the refusal of that request. Said,
+        //     when nothing waits behind it (its line goes, and silence would read as
+        //     "confirmed"); with a newer initialisation behind it, that one's end is the news.
+        //   - Not said to be local, and never unanswered: the ordinary life of a surface with a
+        //     bridge that does not mark its own refusals; not news.
         const wasUnanswered = open.delete(operationId);
         behind.delete(operationId);
-        if (!wasUnanswered) return;
+        // Nothing of this initialisation cycle is left open: the next cycle starts with its own one-shot re-check and its own "a snapshot came" mark.
+        if (open.size + behind.size === 0) {
+          askedOnPush.current = false;
+          stateSeen.current = false;
+        }
+        if (local || !wasUnanswered) {
+          // The last thing that was open is gone without a starting state and without news of its own: the line goes with it.
+          if (wasUnanswered && open.size + behind.size === 0) {
+            setInitOpen(false);
+            checked("init", null);
+          }
+          return;
+        }
         if (open.size + behind.size > 0) return;
         setInitRefused(code ?? "");
         setInitOpen(false);
@@ -276,6 +309,8 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       if (code === "FORBIDDEN") checked("init", "no-access", cause ?? paneRef.current?.suspensionCause() ?? null);
       else if (code === "RETRY_BUDGET_EXHAUSTED") checked("init", checkResultOf(code));
       else if (!first && checking.current) without("init");
+      // Newly unanswered, and a snapshot of the saved state came before (its echo, say): ask once, as for a snapshot that comes after.
+      else if (first && stateSeen.current) queueMicrotask(() => askOnceForInit.current());
     },
     unsure(request: string, code: string | undefined, cause?: AccessCause) {
       if (!request.startsWith("w:")) return;
@@ -308,7 +343,15 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     lines.current.push(entry.what);
     if (lines.current.length > MAX_LINES) lines.current.splice(0, lines.current.length - MAX_LINES);
     dirty.current = true;
-  }, onOutcome: (event, known) => {
+  }, onPush: (push) => queueMicrotask(() => {
+    if (push.revision > 0) stateSeen.current = true;
+    // A snapshot of the state arrived, and the initialisation is STILL unanswered (the
+    // bridge did not end it by that snapshot: this host declared no guarantee for it, see
+    // hostAdapter.ts PUSH_GUARANTEE). The state has moved: the block asks again for the
+    // same request by itself, ONCE for this unanswered initialisation and within the
+    // bridge's bounds. Not once per snapshot: a busy interface is not a retry loop.
+    askOnceForInit.current();
+  }), onOutcome: (event, known) => {
     // Whether THIS request was put on the wire comes with the event, taken when the bridge
     // said it (hostAdapter.ts, PaneOutcomeFacts); why the bridge refused one itself is on the
     // event (its frozen suspension cause). The page's access NOW says nothing about either.
@@ -395,6 +438,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
    * surface has no retry for it (it is not the surface's pending change). The answer comes
    * to the surface as its initialisation's answer (waiting.init above).
    */
+  const checkInitRef = useRef<(byPerson: boolean) => boolean>(() => false);
   const checkInit = useCallback((byPerson: boolean): boolean => {
     if (!pane || checking.current || unsure.current.init.open.size === 0) return false;
     checking.current = true;
@@ -403,6 +447,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
     if (!asked.ok) checked("init", checkResultOf(asked.code), asked.code === "FORBIDDEN" ? asked.suspensionCause ?? null : null);
     return asked.ok;
   }, [pane, checked]);
+  checkInitRef.current = checkInit;
   /**
    * By itself (a server that is back): what was left without an answer is asked again, each
    * as the SAME request, one after the other: the initialisation first (everything else

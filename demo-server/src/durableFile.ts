@@ -81,19 +81,25 @@ export function verifyFile(fs: DurableFs, path: string, bytes: Uint8Array, what:
 }
 
 const NOT_SUPPORTED = new Set(["EINVAL", "ENOTSUP"]);
-/** Makes a rename (or a new file's name) in this directory durable. See the head of this file for what is tolerated. */
-export function fsyncDirectory(fs: DurableFs, directory: string, platform: NodeJS.Platform = process.platform): void {
+/**
+ * Makes a rename (or a new file's name) in this directory durable. See the head of this file for what is tolerated.
+ * Returns true only when the directory WAS synced; false when the platform does not support it (tolerated, not thrown):
+ * the rename then happened but is not known to be on the disk, so a caller that promises durability (app.ts, the
+ * confirmed record behind `committed`) must not count it as confirmed.
+ */
+export function fsyncDirectory(fs: DurableFs, directory: string, platform: NodeJS.Platform = process.platform): boolean {
   let fd: number;
   try {
     fd = fs.openSync(directory, "r");
   } catch (error) {
-    if (platform === "win32") return;
+    if (platform === "win32") return false;
     throw error;
   }
   try {
     fs.fsyncSync(fd);
+    return true;
   } catch (error) {
-    if (platform === "win32" || NOT_SUPPORTED.has(codeOf(error))) return;
+    if (platform === "win32" || NOT_SUPPORTED.has(codeOf(error))) return false;
     throw error;
   } finally {
     try {

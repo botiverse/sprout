@@ -75,6 +75,11 @@ describe("the file steps", () => {
     // ...and what Windows always answers, there.
     expect(thrown(() => fsyncDirectory({ ...nodeFs, openSync: () => { throw fileError("EPERM"); } }, dir, "win32"))).toBeNull();
     expect(thrown(() => fsyncDirectory(failing("EPERM"), dir, "win32"))).toBeNull();
+    // What it returns: true ONLY when the directory was really synced; a tolerated "not supported" (EINVAL / ENOTSUP, win32) is false (app.ts: never `committed`).
+    expect(fsyncDirectory(nodeFs, dir, "linux")).toBe(true);
+    for (const code of ["EINVAL", "ENOTSUP"]) expect([code, fsyncDirectory(failing(code), dir, "linux")]).toEqual([code, false]);
+    expect(fsyncDirectory(failing("EPERM"), dir, "win32")).toBe(false);
+    expect(fsyncDirectory({ ...nodeFs, openSync: () => { throw fileError("EPERM"); } }, dir, "win32")).toBe(false);
   });
 });
 

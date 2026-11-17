@@ -439,9 +439,10 @@ export function createDemoServer(options: ServerOptions): DemoServer {
     }
 
     if (path === "/api/state" && method === "GET") {
-      const snapshot = app.read(parseViewer(url.searchParams.get("viewerId")), queryIdentity(url.searchParams));
-      if (!snapshot) throw new RequestError(409, "GENERATION_MISMATCH", "this is not the surface's live generation");
-      return json(response, 200, { snapshot });
+      const read = app.readForViewer(parseViewer(url.searchParams.get("viewerId")), queryIdentity(url.searchParams));
+      if (!read) throw new RequestError(409, "GENERATION_MISMATCH", "this is not the surface's live generation");
+      // `committed`: by the rule of a pushed snapshot (wire.ts, StatePush; app.ts toSend): true only for the confirmed record's snapshot of a host that is not halted.
+      return json(response, 200, { snapshot: read.snapshot, committed: read.committed });
     }
 
     if (path === "/api/state/propose" && method === "POST") {

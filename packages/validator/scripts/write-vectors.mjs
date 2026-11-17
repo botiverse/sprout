@@ -148,6 +148,8 @@ const files = {
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { c: [n("/0/0", "label", { p: { htmlFor: "name" }, c: ["Name"] }), n("/0/1", "input", { p: { id: "name", "aria-describedby": "hint other" } }), n("/0/2", "div", { p: { id: "bad id" } })] })]) }] },
       { name: "a style element is scoped to the block", description: "Selectors under the scope class, keyframes renamed (also in inline styles), @import and url() dropped.", profile: "web-open/1", idPrefix: "b1-",
         steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { style: { animation: "spin 1s infinite" } }, c: [n("/0/0", "style", { c: ["@import url(\"https://example.com/x.css\"); .card { color: red; background: url(https://example.com/t.gif) } @keyframes spin { from { opacity: 0 } to { opacity: 1 } }"] })] })]) }] },
+      { name: "the floor: host data-sprout-* markers are reserved", description: "Guest data-sprout-* attributes (any case) are dropped as PROP_DROPPED, and SMIL elements targeting them are refused; other data-* attributes pass.", profile: "web-open/1",
+        steps: [{ schemaValid: true, frame: frame([n("/0", "div", { p: { "data-kind": "card", "data-sprouting": "ok", "data-sprout-inert": "final-invalid", "data-sprout-link-held": "true", "DATA-SPROUT-SURFACE": "forged", "Data-Sprout-Notice": "1" }, c: [n("/0/0", "svg", { c: [n("/0/0/0", "set", { p: { attributeName: "data-sprout-link-held", to: "false" } }), n("/0/0/1", "animate", { p: { attributeName: "DATA-SPROUT-INERT", values: "a;b" } })] })] })]) }] },
     ],
   },
 };

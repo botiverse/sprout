@@ -142,6 +142,40 @@ describe("open mode: any HTML and SVG element, with its attributes", () => {
     expect(useRemote!.p).toEqual({});
   });
 
+  it("reserves host data-sprout-* attributes (case-insensitively) and refuses SMIL targeting them while preserving other data-* attributes", () => {
+    const tree = open([
+      node(
+        "div",
+        {
+          "data-kind": "card",
+          "data-sprouting": "allowed",
+          "data-sprout-surface": "forged",
+          "data-sprout-link-held": "",
+          "DATA-SPROUT-INERT": "final-invalid",
+          "Data-Sprout-Status": "ready",
+        },
+        [
+          node("svg", {}, [
+            node("set", { attributeName: "data-sprout-link-held", to: "false" }),
+            node("animate", { attributeName: "DATA-SPROUT-INERT", values: "a;b" }),
+          ]),
+        ],
+      ),
+    ]);
+    const root = first(tree);
+    expect(root.p).toEqual({ "data-kind": "card", "data-sprouting": "allowed" });
+    expect((root.c[0] as El).c).toEqual([]);
+    expect(tree.stats).toMatchObject({ droppedProps: 4, unknownComponents: 2 });
+    expect(codes(tree).sort()).toEqual([
+      "PROP_DROPPED",
+      "PROP_DROPPED",
+      "PROP_DROPPED",
+      "PROP_DROPPED",
+      "UNSUPPORTED_CAPABILITY",
+      "UNSUPPORTED_CAPABILITY",
+    ]);
+  });
+
   it("prefixes ids and every reference to one, so two blocks cannot collide", () => {
     const tree = open([node("div", {}, [
       node("label", { htmlFor: "name" }, ["Name"]),

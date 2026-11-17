@@ -32,12 +32,18 @@ interface Expect {
   uncertain?: boolean;
   /** runtimeEpoch of the frame the surface holds. */
   epoch?: number;
+  /** stateRevision of the frame the surface holds. */
+  stateRevision?: number;
   /** surfaceGeneration of the held frame's envelope; null: the envelope has no such field. */
   generation?: number | null;
   /** Operations not answered yet (sent or waiting to be sent). */
   pending?: number;
   /** How many operations the call handed back as dropped (FrameResult.droppedOperations). */
   droppedCount?: number;
+  /** Exact reason of each dropped operation, in order. */
+  droppedReasons?: string[];
+  /** Length of draftOperations on each dropped operation (null when absent), in order. */
+  droppedDraftLengths?: (number | null)[];
   /** All operation and request ids emitted so far in the scenario: this many, all different. */
   allIdsDistinct?: number;
 }
@@ -139,12 +145,15 @@ function run(scenario: Scenario): void {
       expected.effects.forEach((effect, i) => expect(result.effects[i], `${at}: effect ${i}`).toMatchObject(resolve(effect) as object));
     }
     if (expected.epoch !== undefined) expect(surface.current()!.envelope.runtimeEpoch, at).toBe(expected.epoch);
+    if (expected.stateRevision !== undefined) expect(surface.current()!.envelope.stateRevision, at).toBe(expected.stateRevision);
     if (expected.generation !== undefined) {
       const envelope = surface.current()!.envelope;
       expect("surfaceGeneration" in envelope ? envelope.surfaceGeneration : null, at).toBe(expected.generation);
     }
     if (expected.pending !== undefined) expect(surface.pendingOperations().length, at).toBe(expected.pending);
     if (expected.droppedCount !== undefined) expect(result.droppedOperations?.length ?? 0, at).toBe(expected.droppedCount);
+    if (expected.droppedReasons !== undefined) expect((result.droppedOperations ?? []).map((d) => d.reason), at).toEqual(expected.droppedReasons);
+    if (expected.droppedDraftLengths !== undefined) expect((result.droppedOperations ?? []).map((d) => d.draftOperations?.length ?? null), at).toEqual(expected.droppedDraftLengths);
     if (expected.allIdsDistinct !== undefined) {
       const all = [...operationIds, ...requestIds];
       expect(all.length, at).toBe(expected.allIdsDistinct);

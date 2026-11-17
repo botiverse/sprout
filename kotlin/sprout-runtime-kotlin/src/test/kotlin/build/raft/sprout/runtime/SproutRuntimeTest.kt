@@ -3,6 +3,7 @@ package build.raft.sprout.runtime
 import build.raft.sprout.protocol.Catalog
 import build.raft.sprout.protocol.ComponentSpec
 import build.raft.sprout.protocol.DiagnosticOrigin
+import build.raft.sprout.protocol.DroppedOperationReason
 import build.raft.sprout.protocol.PropSchema
 import build.raft.sprout.protocol.ProtocolLimits
 import build.raft.sprout.protocol.TreeNode
@@ -415,6 +416,7 @@ class SproutRuntimeTest {
 
                 var clockMs = 0L
                 val emittedOpIds = ArrayList<String>()
+                val emittedRequestIds = ArrayList<String>()
                 val allEmittedIds = ArrayList<String>()
 
                 fun makeScenarioSurface(): SproutSurface = engine.createSurface(
@@ -568,9 +570,53 @@ class SproutRuntimeTest {
                                         surfaceId = recSurfId,
                                         surfaceGeneration = recGen,
                                     )
+                                    "withdrawn" -> {
+                                        val draftOps = recObj["draftOperations"]?.jsonArray?.map { rawOp ->
+                                            val opObj = rawOp.jsonObject
+                                            when (opObj["op"]!!.jsonPrimitive.content) {
+                                                "set" -> SharedStateOp.Set(
+                                                    key = opObj["key"]!!.jsonPrimitive.content,
+                                                    value = opObj["value"]!!,
+                                                )
+                                                "delete" -> SharedStateOp.Delete(
+                                                    key = opObj["key"]!!.jsonPrimitive.content,
+                                                )
+                                                else -> error("Unknown draft op")
+                                            }
+                                        }
+                                        StateReceipt.Withdrawn(
+                                            operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
+                                            reason = recObj["reason"]?.jsonPrimitive?.content,
+                                            draftOperations = draftOps,
+                                            revision = recObj["revision"]!!.jsonPrimitive.longOrNull!!,
+                                            state = recObj["state"]!!.jsonObject,
+                                            surfaceId = recSurfId,
+                                            surfaceGeneration = recGen,
+                                        )
+                                    }
                                     else -> error("Unsupported receipt type '$t'")
                                 }
                                 surface.applyStateReceipt(receipt, nowMs = clockMs)
+                            }
+                            "result" -> {
+                                val recObj = step["receipt"]!!.jsonObject
+                                val rawReq = recObj["requestId"]!!.jsonPrimitive.content
+                                val resolvedReq = if (rawReq.startsWith("\$request:")) {
+                                    emittedRequestIds[rawReq.removePrefix("\$request:").toInt()]
+                                } else {
+                                    rawReq
+                                }
+                                surface.applyActionResult(
+                                    ActionResultReceipt(
+                                        requestId = resolvedReq,
+                                        status = recObj["status"]!!.jsonPrimitive.content,
+                                        committedStateRevision = recObj["committedStateRevision"]?.jsonPrimitive?.longOrNull,
+                                        state = recObj["state"]?.jsonObject,
+                                        surfaceId = recObj["surfaceId"]?.jsonPrimitive?.content,
+                                        surfaceGeneration = recObj["surfaceGeneration"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
+                                    ),
+                                    nowMs = clockMs,
+                                )
                             }
                             else -> error("Unsupported scenario step '$action' in '$scenarioName'")
                         }
@@ -583,10 +629,12 @@ class SproutRuntimeTest {
                                     allEmittedIds.add(eff.operationId)
                                 }
                                 is OutboundEffect.ActionRequest -> {
+                                    emittedRequestIds.add(eff.requestId)
                                     allEmittedIds.add(eff.requestId)
                                 }
                                 is OutboundEffect.InitState -> {}
                                 is OutboundEffect.SharedStateSet -> {}
+                                is OutboundEffect.Navigate -> {}
                             }
                         }
 
@@ -646,6 +694,9 @@ class SproutRuntimeTest {
                         expect["epoch"]?.jsonPrimitive?.longOrNull?.let { expEpoch ->
                             assertEquals(expEpoch, surface.currentCommittedFrame.runtimeEpoch, "$ctx epoch")
                         }
+                        expect["stateRevision"]?.jsonPrimitive?.longOrNull?.let { expStateRev ->
+                            assertEquals(expStateRev, surface.currentCommittedFrame.stateRevision, "$ctx stateRevision")
+                        }
                         if ("generation" in expect) {
                             val expGen = expect["generation"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                             assertEquals(expGen, surface.currentCommittedFrame.surfaceGeneration, "$ctx generation")
@@ -655,6 +706,14 @@ class SproutRuntimeTest {
                         }
                         expect["droppedCount"]?.jsonPrimitive?.intOrNull?.let { expDropped ->
                             assertEquals(expDropped, c.droppedOperations.size, "$ctx droppedCount")
+                        }
+                        expect["droppedReasons"]?.jsonArray?.let { expReasonsArr ->
+                            val expReasons = expReasonsArr.map { it.jsonPrimitive.content }
+                            assertEquals(expReasons, c.droppedOperations.map { it.reason }, "$ctx droppedReasons")
+                        }
+                        expect["droppedDraftLengths"]?.jsonArray?.let { expLensArr ->
+                            val expLens = expLensArr.map { if (it is JsonNull) null else it.jsonPrimitive.int }
+                            assertEquals(expLens, c.droppedOperations.map { it.draftOperations?.size }, "$ctx droppedDraftLengths")
                         }
                         expect["allIdsDistinct"]?.jsonPrimitive?.intOrNull?.let { expDistinct ->
                             assertEquals(expDistinct, allEmittedIds.size, "$ctx total emitted IDs")
@@ -1118,7 +1177,202 @@ class SproutRuntimeTest {
                 )
                 assertEquals(listOf("STATE_DENIED"), deniedCommit.diagnostics.map { it.code })
                 assertEquals(1, deniedCommit.droppedOperations.size)
+                assertEquals("denied", deniedCommit.droppedOperations.single().reason)
             }
+        }
+    }
+
+    @Test
+    fun abi2ReportsTimersDroppedPreviewIncompleteAdaptersOpenLinkAndPrimitivesVersionParity() {
+        SproutEngine.prepare(
+            limits = RuntimeLimits(maxPendingRequests = 2),
+        ).use { engine ->
+            // 1. Unknown primitivesVersion ("portable-primitives/2") refused at createSurface with UNSUPPORTED_CAPABILITY
+            val unsupportedPrim = assertFailsWith<SproutRuntimeException> {
+                engine.createSurface("bad-prim", catalog = catalog, primitivesVersion = "portable-primitives/2").close()
+            }
+            assertEquals("UNSUPPORTED_CAPABILITY", unsupportedPrim.code)
+
+            // 2. ABI 2 `__reports` (`repeatedDiagnostics()`) + `TIMERS_DROPPED` (>16 timers)
+            engine.createSurface("abi2-reports", catalog = catalog).use { s ->
+                val timerSpamSrc = """
+                    export default function TimerSpam() {
+                      const [ready, setReady] = useState(false);
+                      useEffect(() => {
+                        for (let i = 0; i < 70; i++) {
+                          setTimeout(() => {}, 500 + i);
+                        }
+                        const id = setInterval(() => {
+                          throw new Error("boom-interval");
+                        }, 10);
+                        return () => clearInterval(id);
+                      }, []);
+                      return <Text>{ready ? "y" : "n"}</Text>;
+                    }
+                """.trimIndent()
+                val loaded = s.setSource(1, timerSpamSrc, finished = true, nowMs = 0L)
+                assertTrue(loaded.diagnostics.any { it.code == "TIMERS_DROPPED" && it.phase == "timer" })
+
+                val t1 = s.tickWithDiagnostics(nowMs = 15L)
+                assertTrue(t1.diagnostics.any { it.code == "RUNTIME_ERROR" && it.phase == "timer" })
+                val t2 = s.tickWithDiagnostics(nowMs = 30L)
+                // Second identical timer error is deduplicated into `__reports()` by ABI 2 guest-runtime!
+                assertTrue(t2.diagnostics.none { it.code == "RUNTIME_ERROR" })
+
+                val rep = s.repeatedDiagnostics()
+                assertTrue(rep.available)
+                assertTrue(rep.entries.any { it.code == "RUNTIME_ERROR" && it.count >= 1 })
+                assertTrue(rep.entries.any { it.code == "TIMERS_DROPPED" && it.count >= 1 })
+            }
+
+            // 3. `incomplete = true` on streaming preview diagnostics vs unmarked on complete strict program / finishSource
+            engine.createSurface("preview-incomplete", catalog = catalog).use { s ->
+                // Incomplete prefix with NO_ROOT_COMPONENT / COMPILE_ERROR -> incomplete = true
+                val p1 = s.appendSource(1, 0, "const x = 1;")
+                assertTrue(p1.diagnostics.isNotEmpty())
+                assertTrue(p1.diagnostics.all { it.incomplete == true })
+
+                // Valid initial preview frame, then incomplete prefix rendering empty tree -> EMPTY_TREE with incomplete = true
+                val validPrefix = "export default function A() { return <Text>hello</Text>; }\n"
+                val p2 = s.setSource(2, validPrefix, finished = false)
+                assertTrue(p2.changed)
+                val incompleteRuntime = s.setSource(3, "const [a, b] = ", finished = false)
+                assertTrue(incompleteRuntime.diagnostics.any { it.incomplete == true })
+
+                // Complete strict program throwing at runtime -> RUNTIME_ERROR has incomplete == null (program bug, not truncation!)
+                val completeThrow = s.setSource(
+                    4,
+                    "export default function Bad() { throw new Error('real-bug'); }",
+                    finished = false,
+                )
+                val rtDiag = completeThrow.diagnostics.single { it.code == "RUNTIME_ERROR" }
+                assertNull(rtDiag.incomplete)
+
+                // finishSource on broken syntax -> COMPILE_ERROR has incomplete == null
+                val brokenFinish = s.setSource(5, "export default function (", finished = false)
+                assertTrue(brokenFinish.diagnostics.any { it.incomplete == true })
+                val finDiag = s.finishSource(5).diagnostics.single()
+                assertEquals("COMPILE_ERROR", finDiag.code)
+                assertNull(finDiag.incomplete)
+            }
+
+            // 4. `SurfaceAdapters(state = false, action = false, navigation = false)` enforcement & rollback
+            engine.createSurface(
+                "no-adapters",
+                catalog = catalog,
+                adapters = SurfaceAdapters(state = false, action = false, navigation = false),
+            ).use { s ->
+                val src = """
+                    export default function Isolated() {
+                      const [v, setV] = useSharedState("v", 0);
+                      return (
+                        <Stack>
+                          <Text>v:{v}</Text>
+                          <Button label="write" onClick={() => setV(v + 1)} />
+                          <Button label="reply" onClick={() => raft.reply("hi")} />
+                          <Button label="link" onClick={() => raft.openLink("https://example.com/a")} />
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+                val ready = s.setSource(1, src, finished = true)
+                assertTrue(ready.effects.isEmpty(), "initState must NOT emit when adapters.state == false")
+                assertEquals(listOf("UNSUPPORTED_CAPABILITY"), ready.diagnostics.map { it.code })
+
+                val writeBtn = assertNotNull(findElementByLabelOrText(ready.frame.root, "write"))
+                val wRes = s.dispatch(writeBtn.id, "click", ready.frame.frameRevision)
+                assertTrue(wRes.effects.isEmpty())
+                assertEquals(listOf("UNSUPPORTED_CAPABILITY"), wRes.diagnostics.map { it.code })
+                assertEquals("v:0", collectTreeText(wRes.frame.root), "Rejected shared write must roll back guest state")
+
+                val replyBtn = assertNotNull(findElementByLabelOrText(wRes.frame.root, "reply"))
+                val rRes = s.dispatch(replyBtn.id, "click", wRes.frame.frameRevision)
+                assertTrue(rRes.effects.isEmpty())
+                assertEquals(listOf("UNSUPPORTED_CAPABILITY"), rRes.diagnostics.map { it.code })
+
+                val linkBtn = assertNotNull(findElementByLabelOrText(rRes.frame.root, "link"))
+                val lRes = s.dispatch(linkBtn.id, "click", rRes.frame.frameRevision)
+                assertTrue(lRes.effects.isEmpty())
+                assertEquals(listOf("UNSUPPORTED_CAPABILITY"), lRes.diagnostics.map { it.code })
+            }
+
+            // 5. `raft.openLink` (`Navigate` vs `LINK_BLOCKED`) & `maxPendingRequests` + `applyActionResult`
+            engine.createSurface("nav-and-requests", catalog = catalog).use { s ->
+                val src = """
+                    export default function Actions() {
+                      return (
+                        <Stack>
+                          <Button label="goodLink" onClick={() => raft.openLink("https://raft.build/docs")} />
+                          <Button label="badLink" onClick={() => raft.openLink("javascript:alert(1)")} />
+                          <Button label="ask" onClick={() => raft.reply("q")} />
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+                val ready = s.setSource(1, src, finished = true)
+
+                val goodBtn = assertNotNull(findElementByLabelOrText(ready.frame.root, "goodLink"))
+                val navCommit = s.dispatch(goodBtn.id, "click", ready.frame.frameRevision)
+                assertEquals(
+                    listOf(OutboundEffect.Navigate(surfaceId = "nav-and-requests", url = "https://raft.build/docs")),
+                    navCommit.effects,
+                )
+
+                val badBtn = assertNotNull(findElementByLabelOrText(ready.frame.root, "badLink"))
+                val blockedCommit = s.dispatch(badBtn.id, "click", ready.frame.frameRevision)
+                assertTrue(blockedCommit.effects.isEmpty())
+                assertEquals(listOf("LINK_BLOCKED"), blockedCommit.diagnostics.map { it.code })
+
+                val askBtn = assertNotNull(findElementByLabelOrText(ready.frame.root, "ask"))
+                val a1 = s.dispatch(askBtn.id, "click", ready.frame.frameRevision)
+                val req1 = (a1.effects.single() as OutboundEffect.ActionRequest).requestId
+                val a2 = s.dispatch(askBtn.id, "click", ready.frame.frameRevision)
+                assertEquals(1, a2.effects.size)
+                // 3rd concurrent request exceeds maxPendingRequests = 2 -> EFFECT_SUPPRESSED!
+                val a3 = s.dispatch(askBtn.id, "click", ready.frame.frameRevision)
+                assertTrue(a3.effects.isEmpty())
+                assertEquals(listOf("EFFECT_SUPPRESSED"), a3.diagnostics.map { it.code })
+
+                // Settling req1 frees capacity!
+                val settled = s.applyActionResult(ActionResultReceipt(requestId = req1, status = "done"))
+                assertTrue(settled.diagnostics.isEmpty())
+                val a4 = s.dispatch(askBtn.id, "click", ready.frame.frameRevision)
+                assertEquals(1, a4.effects.size)
+            }
+
+            // 6. `DroppedOperationReason` contract (`source-unbound`, `normalizeDroppedReason`, `describeForUser`)
+            assertEquals("source-unbound", DroppedOperationReason.SOURCE_UNBOUND.wireName)
+            assertEquals("source-unbound", DroppedOperationReason.normalizeDroppedReason("source-unbound"))
+            assertEquals("custom-host-reason", DroppedOperationReason.normalizeDroppedReason("custom-host-reason"))
+            assertEquals("unspecified", DroppedOperationReason.normalizeDroppedReason(""))
+            assertEquals("unspecified", DroppedOperationReason.normalizeDroppedReason("x".repeat(65)))
+            assertEquals(
+                "This interface cannot save right now; your change was not sent.",
+                DroppedOperationReason.describeForUser("source-unbound"),
+            )
+            assertEquals(
+                DroppedOperationReason.NEUTRAL_WITHDRAWN_MESSAGE,
+                DroppedOperationReason.describeForUser("custom-host-reason"),
+            )
+
+            // 7. Full prop-schema equivalence between TS `packages/catalog-raft-ui/dist/catalog.js` and Kotlin `RAFT_UI_CATALOG`
+            val tsCatalogDist = File(System.getProperty("user.dir") ?: ".")
+                .let { cwd ->
+                    listOf(
+                        File(cwd, "../packages/catalog-raft-ui/dist/catalog.js"),
+                        File(cwd, "../../packages/catalog-raft-ui/dist/catalog.js"),
+                    ).first { it.isFile }
+                }
+            val iifeScript = tsCatalogDist.readText().substringBefore("\nexport {") + "\nJSON.stringify(RAFT_UI_CATALOG);"
+            val tsCatalogJson = com.dokar.quickjs.QuickJs.create(kotlinx.coroutines.Dispatchers.Unconfined).use { vm ->
+                SyncQuickJs.evalSync<String>(vm, 500L, "test", iifeScript)
+            }
+            val parsedTsCatalog = Catalog.fromJson(Json.parseToJsonElement(tsCatalogJson).jsonObject)
+            assertEquals(
+                parsedTsCatalog,
+                build.raft.sprout.protocol.RAFT_UI_CATALOG,
+                "Kotlin RAFT_UI_CATALOG must equal TS RAFT_UI_CATALOG across every component, prop schema, event, and constraint",
+            )
         }
     }
 }

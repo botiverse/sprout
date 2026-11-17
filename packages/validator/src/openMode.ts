@@ -251,10 +251,10 @@ function openStyle(value: unknown, ctx: OpenContext, blocked: string[]): OpenSty
 const rewriteSmilTiming = (value: string, ctx: OpenContext) =>
   value.replace(/(^|[;\s])([A-Za-z_][\w-]*)\.(begin|end|click|mouseover|mouseout|mouseenter|mouseleave|focus|blur|repeat)/g, `$1${ctx.idPrefix}$2.$3`);
 
-/** A SMIL element may animate anything but an attribute that holds a URL or a handler. */
+/** A SMIL element may animate anything but an attribute that holds a URL, a handler, or a host-reserved `data-sprout-*` marker. */
 function smilTargetsFloor(props: Record<string, unknown>): boolean {
   const name = typeof props.attributeName === "string" ? flat(props.attributeName) : "";
-  return name === "href" || name === "xlink:href" || name === "src" || name === "action" || name === "formaction" || name === "srcdoc" || name.startsWith("on");
+  return name === "href" || name === "xlink:href" || name === "src" || name === "action" || name === "formaction" || name === "srcdoc" || name.startsWith("on") || name.startsWith("data-sprout-");
 }
 
 export interface OpenProps {
@@ -295,6 +295,8 @@ export function openProps(tag: string, raw: Record<string, unknown>, ctx: OpenCo
       // A handler is never an attribute: the guest sends functions in `e`. What is left
       // under an `on*` name is a string handler.
       if (/^on/i.test(name)) return undefined;
+      // Host-reserved markers (`data-sprout-*`, any case) are never passed from guest trees.
+      if (/^data-sprout-/i.test(name)) return undefined;
       if (name === "style") return openStyle(value, ctx, blocked);
       if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
       if (typeof value === "boolean") return value;

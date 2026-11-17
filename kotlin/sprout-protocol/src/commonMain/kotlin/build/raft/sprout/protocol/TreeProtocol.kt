@@ -287,14 +287,133 @@ val KNOWN_DIAGNOSTIC_CODES: Set<String> = setOf(
     "PROP_DROPPED", "EVENT_DROPPED",
     "TREE_TOO_DEEP", "TREE_TOO_LARGE", "LIMIT_EXCEEDED",
     "MISSING_REFERENCE", "FRAME_BASE_MISMATCH",
-    // session / state / action / event / resource / module (v5 §14, v6 §15, v8 §17)
+    // session / state / action / event / resource / module (v5 §14, v6 §15, v8 §17, v34 §37)
     "STALE_EVENT", "INVALID_EVENT", "STALE_RECEIPT", "EFFECT_SUPPRESSED",
     "STATE_CONFLICT", "STATE_DENIED", "STATE_QUEUE_FULL", "STATE_UNCERTAIN",
+    "RESULT_UNCONFIRMED", "SOURCE_UNBOUND",
     "REQUEST_ID_CONFLICT", "MISSING_ID_GENERATOR",
     "LINK_BLOCKED", "RESOURCE_BLOCKED", "NOT_VISIBLE", "SURFACE_DISPOSED",
     "MISSING_SURFACE_ID", "DUPLICATE_SURFACE_ID",
     "MODULE_ASYNC_INIT_UNSUPPORTED", "MODULE_NOT_READY", "MODULE_REQUIRES_DOM",
 )
+
+/**
+ * Authoritative state write denial codes (`packages/state-action/src/types.ts` `STATE_DENIAL_CODES`).
+ */
+val STATE_DENIAL_CODES: Set<String> = linkedSetOf(
+    "FORBIDDEN",
+    "SURFACE_NOT_FOUND",
+    "GENERATION_MISMATCH",
+    "SCHEMA_MISMATCH",
+    "MISSING_SURFACE_ID",
+    "DUPLICATE_SURFACE_ID",
+    "PREVIEW_NOT_FINISHED",
+    "PAYLOAD_TOO_LARGE",
+    "LIMIT_EXCEEDED",
+    "PENDING_QUEUE_FULL",
+    "INVALID_JSON_VALUE",
+    "REQUEST_ID_CONFLICT",
+    "MISSING_ID_GENERATOR",
+    "STALE_EVENT",
+    "UNSUPPORTED_CAPABILITY",
+)
+
+/**
+ * Authoritative action emission denial codes (`packages/state-action/src/types.ts` `ACTION_DENIAL_CODES`).
+ */
+val ACTION_DENIAL_CODES: Set<String> = LinkedHashSet<String>(STATE_DENIAL_CODES.size + 5).apply {
+    addAll(STATE_DENIAL_CODES)
+    add("USER_ACTIVATION_REQUIRED")
+    add("STALE_ACTIVATION_TOKEN")
+    add("HOST_CONFIRMATION_DECLINED")
+    add("IN_FLIGHT_WRITE_PENDING")
+    add("UNKNOWN_ACTION")
+}
+
+/**
+ * Structured reason why a local shared-state edit lost its overlay (`Spec v36 §37` / `DroppedOperation.reason`).
+ * Consumers encountering an unknown or absent wire value MUST fall back neutrally via [describeForUser]
+ * ("Your local change was withdrawn.") and never guess "replaced by a new version".
+ */
+const val UNSPECIFIED_DROP_REASON = "unspecified"
+
+@Serializable
+enum class DroppedOperationReason(val wireName: String) {
+    @SerialName("source-switched")
+    SOURCE_SWITCHED("source-switched"),
+
+    @SerialName("source-unbound")
+    SOURCE_UNBOUND("source-unbound"),
+
+    @SerialName("concurrent-state")
+    CONCURRENT_STATE("concurrent-state"),
+
+    @SerialName("conflict")
+    CONFLICT("conflict"),
+
+    @SerialName("denied")
+    DENIED("denied");
+
+    companion object {
+        const val NEUTRAL_WITHDRAWN_MESSAGE: String = "Your local change was withdrawn."
+
+        val WIRE_NAMES: Set<String> = entries.map { it.wireName }.toSet()
+
+        fun isDropReason(wire: String?): Boolean = fromWireOrNull(wire) != null
+
+        fun fromWireOrNull(wire: String?): DroppedOperationReason? = when (wire) {
+            "source-switched" -> SOURCE_SWITCHED
+            "source-unbound" -> SOURCE_UNBOUND
+            "concurrent-state" -> CONCURRENT_STATE
+            "conflict" -> CONFLICT
+            "denied" -> DENIED
+            else -> null
+        }
+
+        /**
+         * Preserves valid short host reason strings (`1..64` UTF-16 code units) verbatim without truncation
+         * or coercion, mapping missing/empty/overlong values to [UNSPECIFIED_DROP_REASON] (`05d7fc7` / `f46dd63`).
+         */
+        fun normalizeDroppedReason(raw: String?): String =
+            if (raw != null && raw.isNotEmpty() && raw.length <= 64) raw else UNSPECIFIED_DROP_REASON
+
+        fun describeForUser(wire: String?): String = when (fromWireOrNull(wire)) {
+            SOURCE_SWITCHED -> "Your local change was withdrawn because the interface updated to a new version."
+            SOURCE_UNBOUND -> "This interface cannot save right now; your change was not sent."
+            CONCURRENT_STATE -> "Your local change was withdrawn because the saved state updated first."
+            CONFLICT -> "Your local change was withdrawn because the saved state updated first."
+            DENIED -> "Your local change was withdrawn because an earlier change was refused."
+            null -> NEUTRAL_WITHDRAWN_MESSAGE
+        }
+    }
+}
+
+@Serializable
+enum class SuspensionCause(val wireName: String) {
+    @SerialName("authentication")
+    AUTHENTICATION("authentication"),
+
+    @SerialName("authorization")
+    AUTHORIZATION("authorization"),
+
+    @SerialName("host-policy")
+    HOST_POLICY("host-policy"),
+
+    @SerialName("unknown")
+    UNKNOWN("unknown");
+
+    companion object {
+        val WIRE_NAMES: Set<String> = entries.map { it.wireName }.toSet()
+
+        fun fromWireOrNull(wire: String?): SuspensionCause? = when (wire) {
+            "authentication" -> AUTHENTICATION
+            "authorization" -> AUTHORIZATION
+            "host-policy" -> HOST_POLICY
+            "unknown" -> UNKNOWN
+            else -> null
+        }
+    }
+}
 
 @Serializable
 data class ProtocolDiagnostic(

@@ -1,7 +1,9 @@
 package build.raft.sprout.runtime
 
 import build.raft.sprout.protocol.Catalog
+import build.raft.sprout.protocol.DEFAULT_PORTABLE_PRIMITIVES_VERSION
 import build.raft.sprout.protocol.DiagnosticOrigin
+import build.raft.sprout.protocol.DroppedOperationReason
 import build.raft.sprout.protocol.EventBinding
 import build.raft.sprout.protocol.FrameValidationOutcome
 import build.raft.sprout.protocol.GENUI_TREE_PROTOCOL_V1
@@ -10,9 +12,11 @@ import build.raft.sprout.protocol.NodeKind
 import build.raft.sprout.protocol.PortableSpecMode
 import build.raft.sprout.protocol.ProtocolDiagnostic
 import build.raft.sprout.protocol.ProtocolLimits
+import build.raft.sprout.protocol.SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS
 import build.raft.sprout.protocol.SproutEventValidator
 import build.raft.sprout.protocol.SproutFrameValidator
 import build.raft.sprout.protocol.SurfaceFrame
+import build.raft.sprout.protocol.isSafeHttpActionUrl
 import build.raft.sprout.protocol.TreeNode
 import build.raft.sprout.protocol.TreeRefs
 import build.raft.sprout.protocol.TreeSharer
@@ -69,6 +73,7 @@ data class RuntimeLimits(
     val compilerMemoryLimitBytes: Long = 32L * 1024L * 1024L,
     val compilerBudgetMs: Long = 100L,
     val maxPendingStateOperations: Int = 32,
+    val maxPendingRequests: Int = 32,
 ) {
     fun validateOrThrow() {
         require(memoryLimitBytes > 0L) { "memoryLimitBytes must be > 0 (got $memoryLimitBytes)" }
@@ -81,14 +86,37 @@ data class RuntimeLimits(
         require(maxPendingStateOperations in 1..256) {
             "maxPendingStateOperations must be in 1..256 (got $maxPendingStateOperations)"
         }
+        require(maxPendingRequests in 1..256) {
+            "maxPendingRequests must be in 1..256 (got $maxPendingRequests)"
+        }
     }
 }
+
+data class SurfaceAdapters(
+    val state: Boolean = true,
+    val action: Boolean = true,
+    val navigation: Boolean = true,
+)
+
+data class RepeatedDiagnosticEntry(
+    val code: String,
+    val phase: String = "timer",
+    val message: String,
+    val count: Int,
+)
+
+data class RepeatedDiagnostics(
+    val available: Boolean = false,
+    val entries: List<RepeatedDiagnosticEntry> = emptyList(),
+    val suppressed: Int = 0,
+)
 
 @Serializable
 data class GuestEntryPointSpec(
     val name: String,
     val params: List<String> = emptyList(),
     val required: Boolean = true,
+    val extension: Boolean = false,
 )
 
 @Serializable
@@ -124,7 +152,7 @@ data class GuestRuntimeAbiManifest(
     val abiVersion: Int get() = abi.abiVersion
     val requiredHostBindings: List<String> get() = abi.requiredBindings
     val consumedUnderscoreBindings: List<String> get() = abi.hostBindings.filter { it.startsWith("__") }
-    val requiredEntries: List<String> get() = abi.entryPoints.filter { it.required }.map { it.name }
+    val requiredEntries: List<String> get() = abi.entryPoints.filter { it.required && !it.extension }.map { it.name }
     val allEntries: Set<String> get() = abi.entryPoints.map { it.name }.toSet()
     val capabilities: GuestRuntimeCapabilities
         get() = GuestRuntimeCapabilities(
@@ -157,6 +185,10 @@ data class PendingStateOperation(
     val operations: List<SharedStateOp>,
     val expectedOverlayAfter: JsonObject,
     val sourceRevision: Long = -1L,
+    val baseRevision: Long = 0L,
+    val sent: Boolean = false,
+    val reason: String? = null,
+    val draftOperations: List<SharedStateOp>? = null,
 )
 
 data class UncertainStateOperation(
@@ -202,6 +234,16 @@ sealed class StateReceipt {
         override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 
+    data class Withdrawn(
+        val operationId: String,
+        val reason: String? = null,
+        val draftOperations: List<SharedStateOp>? = null,
+        val revision: Long,
+        val state: JsonObject,
+        override val surfaceId: String? = null,
+        override val surfaceGeneration: Long? = null,
+    ) : StateReceipt()
+
     data class Snapshot(
         val revision: Long,
         val state: JsonObject,
@@ -210,6 +252,15 @@ sealed class StateReceipt {
         override val surfaceGeneration: Long? = null,
     ) : StateReceipt()
 }
+
+data class ActionResultReceipt(
+    val requestId: String,
+    val status: String,
+    val committedStateRevision: Long? = null,
+    val state: JsonObject? = null,
+    val surfaceId: String? = null,
+    val surfaceGeneration: Long? = null,
+)
 
 sealed class OutboundEffect {
     data class InitState(
@@ -244,6 +295,11 @@ sealed class OutboundEffect {
         val surfaceGeneration: Long? = null,
         val sourceRevision: Long = 0L,
         val expectedStateRevision: Long = 0L,
+    ) : OutboundEffect()
+
+    data class Navigate(
+        val surfaceId: String,
+        val url: String,
     ) : OutboundEffect()
 }
 
@@ -666,8 +722,17 @@ class SproutEngine private constructor(
         maxCatchUpMs: Long = 0L,
         reducedMotion: Boolean = false,
         revisionFence: Boolean = false,
+        primitivesVersion: String = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
+        adapters: SurfaceAdapters = SurfaceAdapters(),
     ): SproutSurface {
         limits.validateOrThrow()
+        if (primitivesVersion !in SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS) {
+            throw SproutRuntimeException(
+                code = "UNSUPPORTED_CAPABILITY",
+                phase = "engine",
+                message = "primitivesVersion \"${primitivesVersion.take(60)}\" is not known to this session (known: ${SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS.joinToString(", ")})",
+            )
+        }
         if (maxCatchUpMs !in 0L..1_000L) {
             throw IllegalArgumentException("Invalid maxCatchUpMs=$maxCatchUpMs: must be finite and within 0..1000")
         }
@@ -718,6 +783,8 @@ class SproutEngine private constructor(
             maxCatchUpMs = maxCatchUpMs,
             requestedReducedMotion = reducedMotion,
             revisionFence = revisionFence,
+            primitivesVersion = primitivesVersion,
+            adapters = adapters,
         )
     }
 
@@ -736,6 +803,12 @@ class SproutEngine private constructor(
  * 3. Stores the one-shot `enterPermit` (`1 -> 0`) and `activeHostEntry` in Kotlin JVM memory, and independently verifies
  *    `activeHostEntry == "__dispatch"` inside `__sharedWrite` and `__hostAction` as a second-layer host call-cause guard.
  */
+internal fun guestLogDiagnosticCode(level: String, message: String): String? = when {
+    level == "error" && message.startsWith("timer callback:") -> "RUNTIME_ERROR"
+    level == "warn" && message.startsWith("more than ") -> "TIMERS_DROPPED"
+    else -> null
+}
+
 internal class GuestVmHandle(
     val vm: QuickJs,
     val epoch: Long,
@@ -774,10 +847,11 @@ internal class GuestVmHandle(
             vm.function("__log") { args ->
                 val level = args.getOrNull(0)?.toString() ?: "log"
                 val message = args.getOrNull(1)?.toString() ?: ""
-                if (activeHostEntry == "__tick" && level == "error" && message.startsWith("timer callback:")) {
+                val diagCode = guestLogDiagnosticCode(level, message)
+                if (diagCode != null) {
                     pendingDiagnostics.add(
                         ProtocolDiagnostic(
-                            code = "RUNTIME_ERROR",
+                            code = diagCode,
                             phase = "timer",
                             message = message.takeUnicodeCodePoints(300),
                             origin = DiagnosticOrigin.HOST,
@@ -1070,6 +1144,8 @@ class SproutSurface internal constructor(
     val maxCatchUpMs: Long = 0L,
     private val requestedReducedMotion: Boolean = false,
     val revisionFence: Boolean = false,
+    val primitivesVersion: String = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
+    val adapters: SurfaceAdapters = SurfaceAdapters(),
 ) : Closeable {
     private val json = Json { ignoreUnknownKeys = true }
     private var guest: GuestVmHandle
@@ -1145,8 +1221,47 @@ class SproutSurface internal constructor(
     private var activeOut: ActiveOutRequest? = null
     private val fencedOps = LinkedHashMap<String, Long>()
     private var pendingInitOpId: String? = null
+    private val pendingRequestIds = LinkedHashSet<String>()
 
     fun uncertainOperation(): UncertainStateOperation? = activeOut?.toUncertainSnapshot()
+
+    fun pendingOperations(): List<PendingStateOperation> = pendingBatches.toList()
+
+    fun repeatedDiagnostics(): RepeatedDiagnostics {
+        if (disposed || guest.vm.isClosed || "__reports" !in engine.guestManifest.allEntries) {
+            return RepeatedDiagnostics(available = false)
+        }
+        val rawText = runCatching {
+            guest.invokeEntry<String?>(
+                entryName = "__reports",
+                budgetMs = 50L,
+                phase = "engine",
+                jsCallExpr = "typeof globalThis.__reports === 'function' ? globalThis.__reports() : null",
+            )
+        }.getOrNull() ?: return RepeatedDiagnostics(available = false)
+        val parsed = runCatching { json.parseToJsonElement(rawText).jsonObject }.getOrNull()
+            ?: return RepeatedDiagnostics(available = false)
+        val rawEntries = (parsed["e"] as? kotlinx.serialization.json.JsonArray)
+            ?: return RepeatedDiagnostics(available = false)
+        val entries = ArrayList<RepeatedDiagnosticEntry>()
+        for (el in rawEntries) {
+            val obj = el as? JsonObject ?: continue
+            val l = (obj["l"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+            val m = (obj["m"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+            val n = obj["n"]?.jsonPrimitive?.intOrNull ?: continue
+            val code = guestLogDiagnosticCode(l, m) ?: continue
+            entries.add(
+                RepeatedDiagnosticEntry(
+                    code = code,
+                    phase = "timer",
+                    message = m.takeUnicodeCodePoints(300),
+                    count = n,
+                ),
+            )
+        }
+        val suppressed = parsed["s"]?.jsonPrimitive?.intOrNull ?: 0
+        return RepeatedDiagnostics(available = true, entries = entries, suppressed = suppressed)
+    }
 
     private var refs = TreeRefs("$surfaceId:${catalog.catalogId}:${catalog.catalogVersion}:$profile:${engine.guestRuntimeVersion}")
     private val elementBindingsIndex = HashMap<String, Map<String, EventBinding>>()
@@ -1325,7 +1440,9 @@ class SproutSurface internal constructor(
                 val outId = if (activeOut != null && !activeOut!!.withdrawn) activeOut!!.operationId else null
                 activeOut?.withdrawn = true
                 if (pendingBatches.isNotEmpty()) {
-                    droppedOnSwitch.addAll(pendingBatches)
+                    for (p in pendingBatches) {
+                        droppedOnSwitch.add(p.copy(reason = DroppedOperationReason.SOURCE_SWITCHED.wireName))
+                    }
                     pendingBatches.clear()
                     startupCapabilityDiagnostics.add(
                         ProtocolDiagnostic(
@@ -1531,9 +1648,11 @@ class SproutSurface internal constructor(
                 preview
             }
         } catch (err: SproutRuntimeException) {
-            return diagnosticOnLastValid(
-                ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
-                dropped = dropped,
+            return markPreviewCommitIncomplete(
+                diagnosticOnLastValid(
+                    ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
+                    dropped = dropped,
+                ),
             )
         }
         val compileMs = compileMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
@@ -1545,14 +1664,16 @@ class SproutSurface internal constructor(
             loadedStrictJs = previewOut.code
         }
 
-        return executeLoadInGuest(
-            targetGuest = guest,
-            loadOutput = previewOut,
-            compileMs = compileMs,
-            logicalNowMs = logicalNow,
-            isStreamingAppend = false,
-            isStrictFinish = false,
-            dropped = dropped,
+        return markPreviewCommitIncomplete(
+            executeLoadInGuest(
+                targetGuest = guest,
+                loadOutput = previewOut,
+                compileMs = compileMs,
+                logicalNowMs = logicalNow,
+                isStreamingAppend = false,
+                isStrictFinish = false,
+                dropped = dropped,
+            ),
         )
     }
 
@@ -1645,20 +1766,24 @@ class SproutSurface internal constructor(
                 allowParts = incrementalPreview,
             )
         } catch (err: SproutRuntimeException) {
-            return diagnosticOnLastValid(
-                ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
-                dropped = dropped,
+            return markPreviewCommitIncomplete(
+                diagnosticOnLastValid(
+                    ProtocolDiagnostic(code = err.code, phase = err.phase, message = err.message, origin = DiagnosticOrigin.HOST),
+                    dropped = dropped,
+                ),
             )
         }
         val compileMs = compileMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
-        return executeLoadInGuest(
-            targetGuest = guest,
-            loadOutput = previewOut,
-            compileMs = compileMs,
-            logicalNowMs = resolveLogicalNowMs(nowMs),
-            isStreamingAppend = true,
-            isStrictFinish = false,
-            dropped = dropped,
+        return markPreviewCommitIncomplete(
+            executeLoadInGuest(
+                targetGuest = guest,
+                loadOutput = previewOut,
+                compileMs = compileMs,
+                logicalNowMs = resolveLogicalNowMs(nowMs),
+                isStreamingAppend = true,
+                isStrictFinish = false,
+                dropped = dropped,
+            ),
         )
     }
 
@@ -1891,6 +2016,7 @@ class SproutSurface internal constructor(
             catalog = catalog,
             options = ValidateFrameOptions(
                 profile = profile,
+                primitivesVersion = primitivesVersion,
                 portableSpecMode = portableSpecMode,
                 maxFrameBytes = maxFrameBytes,
                 idPrefix = "s-$surfaceId-",
@@ -2111,7 +2237,27 @@ class SproutSurface internal constructor(
             val nextWhole = canonicalizeJsonObject(json.parseToJsonElement(guest.latestSharedWriteJson!!).jsonObject)
             val ops = diffSharedStateOps(viewBefore, nextWhole)
             if (ops.isNotEmpty()) {
-                if (pendingBatches.size >= limits.maxPendingStateOperations) {
+                if (!adapters.state) {
+                    val keys = ops.joinToString(", ") { op ->
+                        when (op) {
+                            is SharedStateOp.Set -> op.key
+                            is SharedStateOp.Delete -> op.key
+                        }
+                    }.takeUnicodeCodePoints(120)
+                    extraDiags.add(
+                        ProtocolDiagnostic(
+                            code = "UNSUPPORTED_CAPABILITY",
+                            phase = "state",
+                            message = "shared state write ($keys) was not saved: this surface has no host adapter for shared state (local state still works; nothing was saved or shared)",
+                            nodeId = nodeId,
+                            origin = DiagnosticOrigin.HOST,
+                        ),
+                    )
+                    val rollbackFrameJson = rollbackGuestShared(viewBefore, logicalNow)
+                    if (rollbackFrameJson.isNotEmpty()) {
+                        frameJsonStr = rollbackFrameJson
+                    }
+                } else if (pendingBatches.size >= limits.maxPendingStateOperations) {
                     extraDiags.add(
                         ProtocolDiagnostic(
                             code = "STATE_QUEUE_FULL",
@@ -2133,6 +2279,7 @@ class SproutSurface internal constructor(
                         operations = ops,
                         expectedOverlayAfter = overlayAfter,
                         sourceRevision = sourceRevision,
+                        baseRevision = confirmedStateRevision,
                     )
                     pendingBatches.addLast(batch)
                     promoteNextPendingIfIdle(outboundEffects)
@@ -2143,17 +2290,73 @@ class SproutSurface internal constructor(
         if (sourceFinished) {
             for ((actionName, payloadJson) in guest.pendingActions) {
                 val payloadEl = runCatching { json.parseToJsonElement(payloadJson) }.getOrDefault(JsonNull)
-                outboundEffects.add(
-                    OutboundEffect.ActionRequest(
-                        action = actionName,
-                        payload = payloadEl,
-                        requestId = engine.nextUnrepeatableId(),
-                        surfaceId = surfaceId,
-                        surfaceGeneration = surfaceGeneration,
-                        sourceRevision = sourceRevision,
-                        expectedStateRevision = confirmedStateRevision,
-                    ),
-                )
+                if (actionName == "openLink") {
+                    val urlStr = (payloadEl as? JsonPrimitive)?.takeIf { it.isString }?.content ?: ""
+                    if (!isSafeHttpActionUrl(urlStr)) {
+                        extraDiags.add(
+                            ProtocolDiagnostic(
+                                code = "LINK_BLOCKED",
+                                phase = "action",
+                                message = "raft.openLink: not an http(s) URL: ${urlStr.takeUnicodeCodePoints(120)}",
+                                nodeId = nodeId,
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    } else if (!adapters.navigation) {
+                        extraDiags.add(
+                            ProtocolDiagnostic(
+                                code = "UNSUPPORTED_CAPABILITY",
+                                phase = "action",
+                                message = "raft.openLink was not sent: this surface has no host adapter for navigation (nothing was opened)",
+                                nodeId = nodeId,
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    } else {
+                        outboundEffects.add(
+                            OutboundEffect.Navigate(
+                                surfaceId = surfaceId,
+                                url = urlStr.trim(),
+                            ),
+                        )
+                    }
+                } else {
+                    if (!adapters.action) {
+                        extraDiags.add(
+                            ProtocolDiagnostic(
+                                code = "UNSUPPORTED_CAPABILITY",
+                                phase = "action",
+                                message = "raft.$actionName was not sent: this surface has no host adapter for actions (nothing was delivered to anyone)",
+                                nodeId = nodeId,
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    } else if (pendingRequestIds.size >= limits.maxPendingRequests) {
+                        extraDiags.add(
+                            ProtocolDiagnostic(
+                                code = "EFFECT_SUPPRESSED",
+                                phase = "action",
+                                message = "raft.$actionName was not sent: ${pendingRequestIds.size} requests wait for a result",
+                                nodeId = nodeId,
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    } else {
+                        val reqId = engine.nextUnrepeatableId()
+                        pendingRequestIds.add(reqId)
+                        outboundEffects.add(
+                            OutboundEffect.ActionRequest(
+                                action = actionName,
+                                payload = payloadEl,
+                                requestId = reqId,
+                                surfaceId = surfaceId,
+                                surfaceGeneration = surfaceGeneration,
+                                sourceRevision = sourceRevision,
+                                expectedStateRevision = confirmedStateRevision,
+                            ),
+                        )
+                    }
+                }
             }
         }
         guest.clearCallScratch()
@@ -2323,7 +2526,7 @@ class SproutSurface internal constructor(
         confirmedSharedState = canonicalizeJsonObject(rawState)
         activeOut?.withdrawn = true
         if (pendingBatches.isNotEmpty()) {
-            val withdrawnList = pendingBatches.toList()
+            val withdrawnList = pendingBatches.map { it.copy(reason = DroppedOperationReason.CONCURRENT_STATE.wireName) }
             pendingBatches.clear()
             droppedOut.addAll(withdrawnList)
             diagnostics.add(
@@ -2412,6 +2615,7 @@ class SproutSurface internal constructor(
             is StateReceipt.Accepted -> receipt.revision
             is StateReceipt.Conflict -> receipt.revision
             is StateReceipt.Snapshot -> receipt.revision
+            is StateReceipt.Withdrawn -> receipt.revision
             is StateReceipt.Denied, is StateReceipt.Uncertain -> null
         }
         if (receiptRevision != null && receiptRevision !in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER) {
@@ -2510,7 +2714,9 @@ class SproutSurface internal constructor(
                             confirmedSharedState = canonState
                         }
                         if (!proven && pendingBatches.isNotEmpty()) {
-                            dropped.addAll(pendingBatches)
+                            for (p in pendingBatches) {
+                                dropped.add(p.copy(reason = DroppedOperationReason.CONCURRENT_STATE.wireName))
+                            }
                             pendingBatches.clear()
                             diagnostics.add(
                                 ProtocolDiagnostic(
@@ -2552,8 +2758,10 @@ class SproutSurface internal constructor(
                             confirmedStateRevision = receipt.revision
                             confirmedSharedState = canonicalizeJsonObject(receipt.state)
                         }
-                        dropped.add(head)
-                        dropped.addAll(pendingBatches)
+                        dropped.add(head.copy(reason = DroppedOperationReason.CONFLICT.wireName))
+                        for (p in pendingBatches) {
+                            dropped.add(p.copy(reason = DroppedOperationReason.CONFLICT.wireName))
+                        }
                         pendingBatches.clear()
                         diagnostics.add(
                             ProtocolDiagnostic(
@@ -2586,8 +2794,10 @@ class SproutSurface internal constructor(
                 activeOut = null
                 if (!out.withdrawn) {
                     val head = pendingBatches.removeFirst()
-                    dropped.add(head)
-                    dropped.addAll(pendingBatches)
+                    dropped.add(head.copy(reason = DroppedOperationReason.DENIED.wireName))
+                    for (p in pendingBatches) {
+                        dropped.add(p.copy(reason = DroppedOperationReason.DENIED.wireName))
+                    }
                     pendingBatches.clear()
                     diagnostics.add(
                         ProtocolDiagnostic(
@@ -2600,8 +2810,80 @@ class SproutSurface internal constructor(
                 }
                 promoteNextPendingIfIdle(outboundEffects)
             }
+
+            is StateReceipt.Withdrawn -> {
+                val at = pendingBatches.indexOfFirst { it.operationId == receipt.operationId }
+                val out = activeOut
+                if (at < 0) {
+                    if (out != null && out.operationId == receipt.operationId && out.withdrawn) {
+                        activeOut = null
+                    } else if (fencedOps.remove(receipt.operationId) == null) {
+                        return diagnosticOnLastValid(
+                            ProtocolDiagnostic(
+                                code = "STALE_RECEIPT",
+                                phase = "state",
+                                message = "operation ${receipt.operationId.take(80)} is not waiting",
+                                origin = DiagnosticOrigin.HOST,
+                            ),
+                        )
+                    }
+                } else {
+                    if (out != null && out.operationId == receipt.operationId) {
+                        activeOut = null
+                    }
+                    val normReason = DroppedOperationReason.normalizeDroppedReason(receipt.reason)
+                    val kept = ArrayList<PendingStateOperation>(at)
+                    val gone = ArrayList<PendingStateOperation>(pendingBatches.size - at)
+                    for ((idx, item) in pendingBatches.withIndex()) {
+                        if (idx < at) kept.add(item) else gone.add(item)
+                    }
+                    pendingBatches.clear()
+                    pendingBatches.addAll(kept)
+                    val cleanDraft = receipt.draftOperations?.takeIf { it.isNotEmpty() }
+                    for (item in gone) {
+                        dropped.add(
+                            item.copy(
+                                reason = normReason,
+                                draftOperations = if (item.operationId == receipt.operationId) cleanDraft else null,
+                            ),
+                        )
+                    }
+                    val laterSuffix = if (gone.size > 1) {
+                        " and the ${gone.size - 1} later change${if (gone.size == 2) "" else "s"} made on it"
+                    } else {
+                        ""
+                    }
+                    val idsList = gone.joinToString(", ") { it.operationId }
+                    diagnostics.add(
+                        ProtocolDiagnostic(
+                            code = "STATE_CONFLICT",
+                            phase = "state",
+                            message = "the host withdrew ${receipt.operationId.take(80)} before it was sent ($normReason)$laterSuffix; taken back, not sent again: $idsList",
+                            origin = DiagnosticOrigin.HOST,
+                        ),
+                    )
+                }
+                if (receipt.revision > confirmedStateRevision) {
+                    applyConcurrentAuthoritativeState(receipt.revision, receipt.state, diagnostics, dropped)
+                }
+                promoteNextPendingIfIdle(outboundEffects)
+            }
         }
 
+        return rerenderFromConfirmedState(
+            logicalNow = logicalNow,
+            outboundEffects = outboundEffects,
+            diagnostics = drainStartupDiagnostics() + diagnostics,
+            dropped = dropped,
+        )
+    }
+
+    private fun rerenderFromConfirmedState(
+        logicalNow: Long,
+        outboundEffects: List<OutboundEffect>,
+        diagnostics: List<ProtocolDiagnostic>,
+        dropped: List<PendingStateOperation>,
+    ): FrameCommit {
         if (inertReason == InertReason.FINAL_INVALID || abandonedState != null) {
             lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)
             return FrameCommit(
@@ -2763,6 +3045,84 @@ class SproutSurface internal constructor(
         return unchangedCommit()
     }
 
+    fun applyActionResult(receipt: ActionResultReceipt, nowMs: Long = 0L): FrameCommit {
+        checkNotDisposed()
+        if (receipt.surfaceId != null && receipt.surfaceId != surfaceId) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "STALE_RECEIPT",
+                    phase = "action",
+                    message = "Receipt surfaceId '${receipt.surfaceId}' != '$surfaceId'",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        if (receipt.surfaceGeneration != null && receipt.surfaceGeneration != surfaceGeneration) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "STALE_RECEIPT",
+                    phase = "action",
+                    message = "Receipt surfaceGeneration ${receipt.surfaceGeneration} != $surfaceGeneration",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        if (!pendingRequestIds.remove(receipt.requestId)) {
+            return diagnosticOnLastValid(
+                ProtocolDiagnostic(
+                    code = "STALE_RECEIPT",
+                    phase = "action",
+                    message = "request ${receipt.requestId.take(80)} is not waiting",
+                    origin = DiagnosticOrigin.HOST,
+                ),
+            )
+        }
+        val logicalNow = resolveLogicalNowMs(nowMs)
+        val diagnostics = ArrayList<ProtocolDiagnostic>()
+        val dropped = ArrayList<PendingStateOperation>()
+        val advanced = if (receipt.state != null &&
+            receipt.committedStateRevision != null &&
+            receipt.committedStateRevision in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER
+        ) {
+            applyConcurrentAuthoritativeState(receipt.committedStateRevision, receipt.state, diagnostics, dropped)
+        } else {
+            false
+        }
+        if (advanced) {
+            return rerenderFromConfirmedState(
+                logicalNow = logicalNow,
+                outboundEffects = emptyList(),
+                diagnostics = drainStartupDiagnostics() + diagnostics,
+                dropped = dropped,
+            )
+        }
+        val allDiags = drainStartupDiagnostics() + diagnostics
+        lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)
+        return FrameCommit(
+            frame = lastValidFrame,
+            diagnostics = allDiags,
+            stats = ValidationStats(hostDiagnostics = allDiags.size),
+            sharedSubtreeNodes = 0,
+            effects = emptyList(),
+            suggestedInitialState = lastSuggestedInitialState,
+            nextTimerDueMs = nextTimerDueMs,
+            hasAnimationFrame = hasAnimationFrame,
+            interactionEnabled = interactionEnabled,
+            inertReason = inertReason,
+            status = status,
+            stalePreview = previewStale && status == SurfaceStatus.PREVIEW,
+            uncertain = uncertainOperation(),
+            changed = false,
+            pendingStateOperations = pendingBatches.size,
+            droppedOperations = dropped,
+            guestRuntimeVersion = engine.guestRuntimeVersion,
+            guestAbiVersion = engine.guestAbiVersion,
+            compileMs = 0.0,
+            executeMs = 0.0,
+            validateMs = 0.0,
+        )
+    }
+
     fun memoryUsageBytes(): Long = if (guest.vm.isClosed) 0L else guest.vm.memoryUsage.memoryUsedSize
 
     override fun close() {
@@ -2774,12 +3134,14 @@ class SproutSurface internal constructor(
         pendingBatches.clear()
         activeOut = null
         fencedOps.clear()
+        pendingRequestIds.clear()
         guest.close()
     }
 
     private fun promoteNextPendingIfIdle(outboundEffects: MutableList<OutboundEffect>) {
         if (activeOut == null && pendingBatches.isNotEmpty()) {
-            val nextHead = pendingBatches.first()
+            val nextHead = pendingBatches.removeFirst().copy(baseRevision = confirmedStateRevision, sent = true)
+            pendingBatches.addFirst(nextHead)
             val frozenSourceRev = if (nextHead.sourceRevision >= 0L) nextHead.sourceRevision else sourceRevision
             val out = ActiveOutRequest(
                 operationId = nextHead.operationId,
@@ -2805,6 +3167,16 @@ class SproutSurface internal constructor(
             return commit
         }
         initStateProposedForRevision = sourceRevision
+        if (!adapters.state) {
+            val keys = lastSuggestedInitialState.keys.joinToString(", ").takeUnicodeCodePoints(120)
+            val diag = ProtocolDiagnostic(
+                code = "UNSUPPORTED_CAPABILITY",
+                phase = "state",
+                message = "useSharedState ($keys) is not saved or shared: this surface has no host adapter for shared state",
+                origin = DiagnosticOrigin.HOST,
+            )
+            return commit.copy(diagnostics = commit.diagnostics + diag)
+        }
         val opId = engine.nextUnrepeatableId()
         pendingInitOpId = opId
         val initEffect = OutboundEffect.InitState(
@@ -2817,6 +3189,37 @@ class SproutSurface internal constructor(
             schemaVersion = 1,
         )
         return commit.copy(effects = commit.effects + initEffect)
+    }
+
+    private fun isCurrentSourceCompleteStrict(): Boolean =
+        runCatching { compiler.compileStrict(sourceBuffer.toString()) }.isSuccess
+
+    private fun markPreviewCommitIncomplete(commit: FrameCommit): FrameCommit {
+        if (sourceFinished || commit.diagnostics.isEmpty()) return commit
+        var isComplete: Boolean? = null
+        var changedAny = false
+        val updated = commit.diagnostics.map { d ->
+            val eligiblePhase = d.phase == "compile" || d.phase == "load" || d.phase == "module" || d.phase == "render"
+            if (!eligiblePhase) {
+                d
+            } else {
+                val shouldMark = when (d.code) {
+                    "COMPILE_ERROR", "NO_ROOT_COMPONENT", "EMPTY_TREE" -> true
+                    "RUNTIME_ERROR" -> {
+                        val comp = isComplete ?: isCurrentSourceCompleteStrict().also { isComplete = it }
+                        !comp
+                    }
+                    else -> false
+                }
+                if (shouldMark && d.incomplete != true) {
+                    changedAny = true
+                    d.copy(incomplete = true)
+                } else {
+                    d
+                }
+            }
+        }
+        return if (changedAny) commit.copy(diagnostics = updated) else commit
     }
 
     private fun markFinalInvalidReadOnly() {
@@ -3011,6 +3414,7 @@ class SproutSurface internal constructor(
             catalog = catalog,
             options = ValidateFrameOptions(
                 profile = profile,
+                primitivesVersion = primitivesVersion,
                 portableSpecMode = portableSpecMode,
                 maxFrameBytes = maxFrameBytes,
                 idPrefix = "s-$surfaceId-",

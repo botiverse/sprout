@@ -355,7 +355,7 @@
                     "g": "h",
                     "t": "img",
                     "p": {
-                      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                      "src": "data:image/png;base64,AAAA",
                       "alt": "ok"
                     }
                   },
@@ -409,14 +409,16 @@
                   },
                   {
                     "i": "/0/2",
-                    "g": "h",
-                    "t": "img",
+                    "g": "c",
+                    "t": "$notice",
                     "p": {
-                      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-                      "alt": "ok"
+                      "code": "RESOURCE_BLOCKED",
+                      "name": "img"
                     },
                     "e": {},
-                    "c": []
+                    "c": [
+                      "ok"
+                    ]
                   },
                   {
                     "i": "/0/3",
@@ -442,11 +444,12 @@
               "PROP_DROPPED",
               "PROP_DROPPED",
               "PROP_DROPPED",
+              "RESOURCE_BLOCKED",
               "RESOURCE_BLOCKED"
             ],
             "stats": {
               "nodes": 5,
-              "droppedProps": 8,
+              "droppedProps": 9,
               "droppedEvents": 0,
               "unknownComponents": 0
             }
@@ -549,7 +552,7 @@
                 "p": {
                   "style": {
                     "backgroundImage": "url(https://example.com/t.png)",
-                    "background": "url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==') no-repeat",
+                    "background": "url('data:image/png;base64,AA') no-repeat",
                     "fill": "url(#grad)",
                     "width": "expression(alert(1))",
                     "--x": "1px",
@@ -567,7 +570,6 @@
                 "t": "div",
                 "p": {
                   "style": {
-                    "background": "url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\") no-repeat",
                     "fill": "url(#b1-grad)",
                     "--x": "1px",
                     "inset": 0
@@ -764,6 +766,101 @@
               "droppedProps": 0,
               "droppedEvents": 0,
               "unknownComponents": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the floor: host data-sprout-* markers are reserved",
+      "description": "Guest data-sprout-* attributes (any case) are dropped as PROP_DROPPED, and SMIL elements targeting them are refused; other data-* attributes pass.",
+      "profile": "web-open/1",
+      "steps": [
+        {
+          "schemaValid": true,
+          "frame": {
+            "protocol": "genui.tree/1",
+            "runtimeEpoch": 1,
+            "frameRevision": 1,
+            "root": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "data-kind": "card",
+                  "data-sprouting": "ok",
+                  "data-sprout-inert": "final-invalid",
+                  "data-sprout-link-held": "true",
+                  "DATA-SPROUT-SURFACE": "forged",
+                  "Data-Sprout-Notice": "1"
+                },
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "svg",
+                    "c": [
+                      {
+                        "i": "/0/0/0",
+                        "g": "h",
+                        "t": "set",
+                        "p": {
+                          "attributeName": "data-sprout-link-held",
+                          "to": "false"
+                        }
+                      },
+                      {
+                        "i": "/0/0/1",
+                        "g": "h",
+                        "t": "animate",
+                        "p": {
+                          "attributeName": "DATA-SPROUT-INERT",
+                          "values": "a;b"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "expect": {
+            "tree": [
+              {
+                "i": "/0",
+                "g": "h",
+                "t": "div",
+                "p": {
+                  "data-kind": "card",
+                  "data-sprouting": "ok"
+                },
+                "e": {},
+                "c": [
+                  {
+                    "i": "/0/0",
+                    "g": "h",
+                    "t": "svg",
+                    "p": {},
+                    "e": {},
+                    "c": []
+                  }
+                ]
+              }
+            ],
+            "codes": [
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "PROP_DROPPED",
+              "UNSUPPORTED_CAPABILITY",
+              "UNSUPPORTED_CAPABILITY"
+            ],
+            "stats": {
+              "nodes": 4,
+              "droppedProps": 4,
+              "droppedEvents": 0,
+              "unknownComponents": 2
             }
           }
         }

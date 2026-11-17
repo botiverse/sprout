@@ -970,4 +970,162 @@ class ProtocolConformanceTest {
         assertEquals(1L, guardedRefs.epoch)
         assertNotNull(guardedRefs.getCommittedPart(1L))
     }
+
+    @Test
+    fun raftUiCatalogAndDenialCodesStayInLockstepWithTypeScriptPackages() {
+        val packagesDir = protocolDir().parentFile
+        val tsCatalogFile = File(packagesDir, "catalog-raft-ui/src/catalog.ts")
+        check(tsCatalogFile.isFile) { "Missing TS catalog file at ${tsCatalogFile.absolutePath}" }
+        val tsCatalogText = tsCatalogFile.readText()
+
+        val idMatch = Regex("""export const RAFT_UI_CATALOG_ID\s*=\s*"([^"]+)"""").find(tsCatalogText)
+        assertEquals(RAFT_UI_CATALOG_ID, idMatch?.groupValues?.get(1))
+
+        val verBase = Regex("""export const RAFT_UI_VERSION\s*=\s*"([^"]+)"""").find(tsCatalogText)!!.groupValues[1]
+        val verRev = Regex("""export const RAFT_UI_CATALOG_VERSION\s*=\s*`\$\{RAFT_UI_VERSION\}\+(\d+)`""").find(tsCatalogText)!!.groupValues[1]
+        assertEquals("$verBase+$verRev", RAFT_UI_CATALOG_VERSION)
+        assertEquals(RAFT_UI_CATALOG_VERSION, RAFT_UI_CATALOG.catalogVersion)
+
+        val compBlock = Regex(
+            """export const RAFT_UI_COMPONENTS:\s*Record<string,\s*ComponentSpec>\s*=\s*\{([\s\S]*?)\n\};""",
+        ).find(tsCatalogText)!!.groupValues[1]
+        val tsComponentEntries = Regex("""^\s{2}([A-Za-z][A-Za-z0-9]*):\s*\{(.*)$""", RegexOption.MULTILINE)
+            .findAll(compBlock)
+            .map { it.groupValues[1] to it.groupValues[2] }
+            .toList()
+        assertEquals(32, tsComponentEntries.size, "Expected 32 RAFT_UI_COMPONENTS in catalog.ts")
+        assertEquals(tsComponentEntries.map { it.first }, RAFT_UI_COMPONENTS.keys.toList(), "Ordered RAFT_UI_COMPONENTS keys must match catalog.ts")
+
+        for ((name, rhs) in tsComponentEntries) {
+            val ktSpec = RAFT_UI_COMPONENTS.getValue(name)
+            val tsChildrenFalse = rhs.contains("children: false")
+            assertEquals(!tsChildrenFalse, ktSpec.acceptsChildren, "acceptsChildren mismatch on $name")
+            assertNull(ktSpec.svg, "UI component $name must not be SVG-only")
+
+            val tsControlled = Regex("""controlledProps:\s*\[([^\]]*)]""").find(rhs)
+                ?.groupValues?.get(1)
+                ?.let { inner -> Regex(""""([^"]+)"""").findAll(inner).map { m -> m.groupValues[1] }.toSet() }
+                ?: emptySet()
+            assertEquals(tsControlled, ktSpec.controlledProps, "controlledProps mismatch on $name")
+
+            val tsEvents = when {
+                rhs.contains("events: CLICK") -> setOf("click")
+                else -> Regex("""events:\s*\[([^\]]*)]""").find(rhs)
+                    ?.groupValues?.get(1)
+                    ?.let { inner -> Regex(""""([^"]+)"""").findAll(inner).map { m -> m.groupValues[1] }.toSet() }
+                    ?: emptySet()
+            }
+            assertEquals(tsEvents, ktSpec.events, "events mismatch on $name")
+        }
+
+        val svgBlock = Regex(
+            """export const RAFT_UI_SVG_EXTRAS:\s*Record<string,\s*ComponentSpec>\s*=\s*\{([\s\S]*?)\n\};""",
+        ).find(tsCatalogText)!!.groupValues[1]
+        val tsSvgEntries = Regex("""^\s{2}([a-z][A-Za-z0-9]*):\s*(shape|child)\(""", RegexOption.MULTILINE)
+            .findAll(svgBlock)
+            .map { it.groupValues[1] to it.groupValues[2] }
+            .toList()
+        assertEquals(10, tsSvgEntries.size, "Expected 10 RAFT_UI_SVG_EXTRAS in catalog.ts")
+        assertEquals(tsSvgEntries.map { it.first }, RAFT_UI_SVG_EXTRAS.keys.toList(), "Ordered RAFT_UI_SVG_EXTRAS keys must match catalog.ts")
+        for ((tag, helperKind) in tsSvgEntries) {
+            val ktSpec = RAFT_UI_SVG_EXTRAS.getValue(tag)
+            assertEquals(SvgPlacement.CHILD, ktSpec.svg, "SVG extra $tag must have svg=CHILD")
+            val expectedEvents = if (helperKind == "shape") setOf("click") else emptySet()
+            assertEquals(expectedEvents, ktSpec.events, "SVG extra $tag events mismatch")
+        }
+        assertEquals(42, RAFT_UI_CATALOG.components.size)
+
+        // Lockstep check against `packages/state-action/src/types.ts` denial codes
+        val stateActionTypes = File(packagesDir, "state-action/src/types.ts").readText()
+        val tsStateDenials = Regex("""export const STATE_DENIAL_CODES\s*=\s*\[([\s\S]*?)]\s*as const;""")
+            .find(stateActionTypes)!!.groupValues[1]
+            .let { block -> Regex(""""([A-Z0-9_]+)"""").findAll(block).map { it.groupValues[1] }.toSet() }
+        assertEquals(tsStateDenials, STATE_DENIAL_CODES, "STATE_DENIAL_CODES must match packages/state-action/src/types.ts")
+
+        val tsActionExtras = Regex("""export const ACTION_DENIAL_CODES\s*=\s*\[([\s\S]*?)]\s*as const;""")
+            .find(stateActionTypes)!!.groupValues[1]
+            .let { block -> Regex(""""([A-Z0-9_]+)"""").findAll(block).map { it.groupValues[1] }.toSet() }
+        assertEquals(tsStateDenials + tsActionExtras, ACTION_DENIAL_CODES, "ACTION_DENIAL_CODES must match packages/state-action/src/types.ts")
+
+        assertTrue("RESULT_UNCONFIRMED" in KNOWN_DIAGNOSTIC_CODES)
+        assertTrue("SOURCE_UNBOUND" in KNOWN_DIAGNOSTIC_CODES)
+
+        // DroppedOperationReason wire mapping + neutral fallback
+        assertEquals(
+            setOf("source-switched", "source-unbound", "concurrent-state", "conflict", "denied"),
+            DroppedOperationReason.WIRE_NAMES,
+        )
+        assertEquals("source-unbound", DroppedOperationReason.normalizeDroppedReason("source-unbound"))
+        assertEquals("custom-host-word", DroppedOperationReason.normalizeDroppedReason("custom-host-word"))
+        assertEquals("unspecified", DroppedOperationReason.normalizeDroppedReason(""))
+        assertEquals("unspecified", DroppedOperationReason.normalizeDroppedReason("x".repeat(65)))
+        assertEquals(DroppedOperationReason.NEUTRAL_WITHDRAWN_MESSAGE, DroppedOperationReason.describeForUser(null))
+        assertEquals(DroppedOperationReason.NEUTRAL_WITHDRAWN_MESSAGE, DroppedOperationReason.describeForUser("future-unknown-reason"))
+        assertFalse(DroppedOperationReason.describeForUser("future-unknown-reason").contains("version", ignoreCase = true))
+    }
+
+    @Test
+    fun rejectsUnsupportedPortablePrimitivesVersionsAndReservesDataSproutAttributes() {
+        val v2VecFile = File(protocolDir(), "vectors/portable-semantic.v2.json")
+        val v2Doc = json.parseToJsonElement(v2VecFile.readText()).jsonObject
+        val unknownVerObj = v2Doc["unknownVersion"]!!.jsonObject
+        val unknownVerName = unknownVerObj["primitivesVersion"]!!.jsonPrimitive.content
+        val rawFrame = unknownVerObj["frame"]!!
+
+        val primsV1 = Catalog.primitivesFromJson(
+            json.parseToJsonElement(File(protocolDir(), "schema/genui.primitives.v1.json").readText()).jsonObject,
+        )
+        val cat = RAFT_UI_CATALOG.copy(portablePrimitives = primsV1)
+        val refs = TreeRefs("primitives-ver-guard")
+
+        // Both unknown `portable-primitives/3` AND unsupported `portable-primitives/2` are explicitly refused on Kotlin
+        for (unsupported in listOf(unknownVerName, "portable-primitives/2", "")) {
+            val res = SproutFrameValidator.validateFrame(
+                raw = rawFrame,
+                catalog = cat,
+                options = ValidateFrameOptions(
+                    profile = ValidationProfile.PORTABLE_V1,
+                    primitivesVersion = unsupported,
+                    refs = refs,
+                ),
+            )
+            assertFalse(res.isAccepted, "primitivesVersion '$unsupported' must be rejected on Kotlin")
+            assertEquals("UNSUPPORTED_CAPABILITY", res.errorCode)
+            assertTrue(res.tree.isEmpty())
+            assertEquals(listOf("UNSUPPORTED_CAPABILITY"), res.diagnostics.map { it.code })
+            assertEquals(-1L, refs.epoch)
+        }
+
+        // `portable-primitives/1` remains supported: span style `opacity` is dropped as `PROP_DROPPED` per `/1` contract
+        val v1Res = SproutFrameValidator.validateFrame(
+            raw = rawFrame,
+            catalog = cat,
+            options = ValidateFrameOptions(
+                profile = ValidationProfile.PORTABLE_V1,
+                primitivesVersion = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
+            ),
+        )
+        assertTrue(v1Res.isAccepted)
+        assertEquals(listOf("PROP_DROPPED"), v1Res.diagnostics.map { it.code })
+
+        // Source-compatibility guard (P11-5): legacy positional constructor, destructuring, and positional `.copy(...)`
+        val legacyPositionalOpts = ValidateFrameOptions(
+            ValidationProfile.PORTABLE_V1,
+            PortableSpecMode.V6_STRICT,
+            false,
+            "legacy-",
+        )
+        val (pProfile, pSpecMode, pStrictNull, pPrefix) = legacyPositionalOpts
+        assertEquals(ValidationProfile.PORTABLE_V1, pProfile)
+        assertEquals(PortableSpecMode.V6_STRICT, pSpecMode)
+        assertFalse(pStrictNull)
+        assertEquals("legacy-", pPrefix)
+        assertEquals(DEFAULT_PORTABLE_PRIMITIVES_VERSION, legacyPositionalOpts.primitivesVersion)
+
+        val copiedLegacyOpts = legacyPositionalOpts.copy(ValidationProfile.WEB_OPEN_V1, PortableSpecMode.SCHEMA_COMPAT)
+        assertEquals(ValidationProfile.WEB_OPEN_V1, copiedLegacyOpts.profile)
+        assertEquals(PortableSpecMode.SCHEMA_COMPAT, copiedLegacyOpts.portableSpecMode)
+        val copiedNamedPrimitives = legacyPositionalOpts.copy(primitivesVersion = "portable-primitives/2")
+        assertEquals("portable-primitives/2", copiedNamedPrimitives.primitivesVersion)
+    }
 }

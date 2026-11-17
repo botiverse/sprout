@@ -560,7 +560,10 @@ describe("legacy-quiet, migrated: everything that was settled stays settled", ()
     expect(lines.find((line) => line.includes("MIGRATED"))).toContain(backups[0]!);
 
     // What a reader is shown is what the old server showed (requests 10 and 11 of the ledger).
-    expect((await replay(request(NAME, 10))).body).toEqual(request(NAME, 10).response);
+    // The state read adds the field the old server did not have, `committed` (wire.ts,
+    // StatePush): true, the migrated file was synced (and is again at start).
+    const { committed, ...shown } = (await replay(request(NAME, 10))).body as { committed?: unknown };
+    expect([shown, committed]).toEqual([request(NAME, 10).response, true]);
     expect((await replay(request(NAME, 11))).body).toEqual(request(NAME, 11).response);
 
     // act_1 is still in the outbox of the file and its delivery is done: it is NOT delivered again.

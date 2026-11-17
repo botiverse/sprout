@@ -136,10 +136,10 @@ export interface PaneHostOptions {
   /**
    * Which of the server's snapshots this host declares to the bridge as "monotonic, and
    * initialisation is a compare-and-set on revision 0" (see PUSH_GUARANTEE). Default:
-   * PUSH_GUARANTEE. "none": a host that cannot say so of any (the bridge then settles
+   * PUSH_GUARANTEE: those the server itself marks `committed`. "none": a host that cannot say so of any (the bridge then settles
    * nothing by a snapshot; the page asks again by itself, ChatBlock).
    */
-  pushGuarantee?: "live-pushes" | "none";
+  pushGuarantee?: "committed-snapshots" | "none";
   /** A snapshot of this surface was handed to the bridge (after it took it). `declared`: with the guarantee. */
   onPush?(push: { revision: number; declared: boolean }): void;
 }
@@ -165,23 +165,41 @@ export interface PaneHostOptions {
  *     old engine's records with their revisions (demo-server app.ts, dataFile.ts);
  *   - every snapshot carries the full identity (app.ts `read` / wire.ts `normalIdentity`).
  *
- * ONE WINDOW in which a snapshot is not yet that fact: a commit that was written and could
- * not be confirmed durable HALTS the server with the change still in memory (app.ts
- * `persist`: "the next start decides from the file that is there"), and the GREETING of a
- * connect made during that halt sends the snapshot from memory (app.ts `greeting`). If the
- * disk did not keep the file, the server starts again one revision lower and gives that
- * number to another change. So a greeting's snapshot cannot be declared.
+ * WHEN a snapshot is not yet that fact: whenever the server's memory is ahead of what it
+ * has confirmed on disk. Above all a commit that was written and could not be confirmed
+ * durable HALTS the server with the change still in memory (app.ts `persist`: "the next
+ * start decides from the file that is there"), and a snapshot sent from memory during that
+ * halt (the greeting of a connect) may show that commit. If the disk did not keep the file,
+ * the server starts again one revision lower and gives that number to another change.
  *
- * A LIVE push can: it is published only after `persist()` returned (app.ts `propose`,
- * `action`, the agent's write: each calls `push` after `persist`, which throws when the
- * commit is not confirmed), so its revision is on the disk for good. The wire tells the
- * two apart: a live push names the write that made it (`origin`), a greeting's snapshot
- * has `origin: null` (wire.ts StatePush). Hence: declared for live pushes, and for nothing
- * else; the bridge's own `revisionFence` (which would cover every snapshot) stays off.
- * An initialisation that a greeting's snapshot could have settled is asked again by the
- * page instead, as the same request (ChatBlock).
+ * THE CONTRACT is the wire's own field for exactly this: `committed` on every snapshot the
+ * server sends (demo-server wire.ts, StatePush). true: this snapshot's full identity,
+ * revision and state are confirmed persisted, and the server will never be below that
+ * revision nor reuse its number. false, or absent (an older server): not established. The
+ * server sets it per snapshot from its record of the last confirmed commit (app.ts
+ * `confirmedSnapshots` / `toSend`: true only for a snapshot built from that record, never
+ * while halted, false whenever memory is ahead of it), for a live push and for a greeting
+ * alike; not from "the host is healthy" nor from `origin`. This host declares the guarantee
+ * to the bridge for a snapshot whose `committed` is true, and for no other; it reads no
+ * other field for it (not `origin`, which says who wrote). The bridge's own
+ * `revisionFence` (which would cover every snapshot) stays off. An initialisation that a
+ * snapshot without the declaration could have settled is asked again by the page instead,
+ * as the same request (ChatBlock).
+ *
+ * OWN ECHOES are not declared: a snapshot whose `origin` is this viewer's own actor AND
+ * names a write that THIS pane put on the wire (the echo of its own request, whose answer is
+ * the request's to give) goes to the bridge without the guarantee, whatever its
+ * `committed`. `origin` is no proof of WHICH request made it (demo-server sends no `cause`;
+ * the envelopes carry no clientSessionId), so a declared echo would end this pane's own
+ * initialisation as "a state exists" (a snapshot) and withdraw a change made meanwhile on
+ * that very state. Undeclared, the bridge treats it as the origin-only echo of its open
+ * request (state-action hostBridge.ts), and the request's own answer under its operation id
+ * settles it (or the page's re-check, as the same request). A pane that did NOT send that
+ * write (a newer version of the interface, given the newest snapshot the connection knows)
+ * has no answer coming for it: there the snapshot is declared by `committed` alone.
+ * Withholding a declaration only ever makes the bridge settle less.
  */
-export const PUSH_GUARANTEE = "live-pushes" as const;
+export const PUSH_GUARANTEE = "committed-snapshots" as const;
 
 /**
  * The bounds for asking again BY ITSELF for a request without an answer (the library's
@@ -226,6 +244,8 @@ const never = <T>() => new Promise<T>(() => undefined);
 
 export function createPaneHost(options: PaneHostOptions): PaneHost {
   const { connection, identity, viewerId } = options;
+  /** This page's actor at demo-server (validate.ts, parseViewer). */
+  const actorId = `viewer:${viewerId}`;
   /** The log this pane was made under. */
   const born = connection.logEpoch;
   let disposed = false;
@@ -302,8 +322,10 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     subscribeStatePush: (listener) =>
       connection.onPush(identity.scopeId, identity.surfaceId, (push) => {
         if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
-        // Declared per snapshot, by what it is (PUSH_GUARANTEE): a live push, made after its commit was confirmed durable.
-        const declared = (options.pushGuarantee ?? PUSH_GUARANTEE) === "live-pushes" && push.origin !== null && push.origin !== undefined;
+        // Declared per snapshot, by the server's own word for it (PUSH_GUARANTEE): `committed` is true. Absent or anything else: not declared.
+        // Withheld for the echo of a write THIS pane put on the wire (see PUSH_GUARANTEE, "OWN ECHOES"): its own answer settles it.
+        const ownEcho = push.origin !== null && push.origin !== undefined && push.origin.actorId === actorId && wired.has(`w:${push.origin.operationId}`);
+        const declared = (options.pushGuarantee ?? PUSH_GUARANTEE) === "committed-snapshots" && push.committed === true && !ownEcho;
         listener({ identity: push.identity, revision: push.revision, state: push.state, origin: push.origin ?? null, monotonicCasGuaranteed: declared });
         options.onPush?.({ revision: push.revision, declared });
       }),
@@ -311,11 +333,11 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
 
   const made = createSurfaceHostBridge({
     identity,
-    actorId: `viewer:${viewerId}`,
+    actorId,
     sessionInstanceId: crypto.randomUUID(),
     transport,
     uncertainAfterMs: options.uncertainAfterMs ?? 10_000,
-    // Not for every snapshot (see PUSH_GUARANTEE): the declaration is made per live push, in subscribeStatePush.
+    // Not for every snapshot (see PUSH_GUARANTEE): the declaration is made per snapshot, in subscribeStatePush.
     revisionFence: false,
     // demo-server's request validators take exactly the fields of its wire and refuse any
     // other (validate.ts, parsePropose / parseAction): the envelopes go out without the

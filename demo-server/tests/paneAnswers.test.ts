@@ -13,6 +13,8 @@ import { ServerConnection } from "../../demo/src/serverClient";
 import { ScriptedProvider } from "../src/provider";
 import { createDemoServer } from "../src/server";
 import type { DemoServer } from "../src/server";
+import { faultFs, fileError } from "./faultFs";
+import type { Faults } from "./faultFs";
 import { SOURCES_AT_1, cleanDirs, ident, tempDir } from "./helpers";
 import { driveSurface } from "./paneDriver";
 
@@ -40,15 +42,41 @@ const net: {
   change: Partial<Record<Path, (body: { input: Record<string, unknown> }) => void>>;
   /** The server gets the request and answers; the answer does not reach the page. */
   lose: Partial<Record<Path, boolean>>;
-} = { answer: {}, change: {}, lose: {} };
+  /** The event stream of this viewer reaches the page without the `committed` field (as from a server older than it). */
+  noCommittedFor: string | null;
+} = { answer: {}, change: {}, lose: {}, noCommittedFor: null };
+/** The same events without `committed` (whole lines only, so a chunk boundary changes nothing). */
+function withoutCommitted(answer: Response): Response {
+  if (!answer.body) return answer;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const strip = (text: string) => text.replace(/,"committed":(true|false)/g, "");
+  let rest = "";
+  const body = answer.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      rest += decoder.decode(chunk, { stream: true });
+      const cut = rest.lastIndexOf("\n");
+      if (cut === -1) return;
+      controller.enqueue(encoder.encode(strip(rest.slice(0, cut + 1))));
+      rest = rest.slice(cut + 1);
+    },
+    flush(controller) {
+      rest += decoder.decode();
+      if (rest) controller.enqueue(encoder.encode(strip(rest)));
+    },
+  }));
+  return new Response(body, { status: answer.status, statusText: answer.statusText, headers: answer.headers });
+}
 beforeEach(() => {
   sent = [];
   net.answer = {};
   net.change = {};
   net.lose = {};
+  net.noCommittedFor = null;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const path = new URL(String(input)).pathname as Path;
+    if ((path as string) === "/api/events" && net.noCommittedFor !== null && new URL(String(input)).searchParams.get("viewerId") === net.noCommittedFor) return withoutCommitted(await realFetch(input as string, init));
     if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
     const body = JSON.parse(String(init?.body)) as { input: Record<string, unknown> };
     sent.push({ path, id: String(body.input.operationId ?? body.input.requestId) });
@@ -442,14 +470,17 @@ describe("which of the server's snapshots this host declares to the bridge (host
     return surface;
   }
 
-  it("a LIVE push (it names the write that made it; the server publishes it only after that commit is confirmed durable) is declared and ends an unanswered INITIALISATION with the state that exists; a GREETING's snapshot (no origin: it may show a commit that is not confirmed) is not declared and ends nothing", async () => {
-    expect(PUSH_GUARANTEE).toBe("live-pushes");
-    const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider() });
+  /**
+   * A server, a page of viewer "a" that is NOT listening yet and whose initialisation got no
+   * answer, and another viewer that created the state (revision 1) and changed it (2).
+   */
+  async function unansweredWhileOtherWrites(faults: Faults = {}) {
+    const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), fs: faultFs(faults) });
     servers.push(server);
     const { url } = await server.listen(0);
     const identity = ident("editor-block", "demo-message-1");
-    // A page that is not listening yet: its initialisation gets no answer.
-    const connection = new ServerConnection(url, server.accessToken);
+    // A rewritten event stream is one this file sees: a streamed fetch, not the WebSocket.
+    const connection = new ServerConnection(url, server.accessToken, net.noCommittedFor === "a" ? { transport: "stream" } : {});
     const pushes: { revision: number; declared: boolean }[] = [];
     const host = createPaneHost({ connection, identity, viewerId: "a", latency: () => 0, log: () => undefined, onPush: (push) => void pushes.push(push) });
     stops.push(() => host.dispose());
@@ -461,7 +492,6 @@ describe("which of the server's snapshots this host declares to the bridge (host
     await until(() => init.length === 1, "no answer");
     expect(init[0]).toMatchObject({ type: "uncertain" });
     net.answer = {};
-    // Another viewer creates the state and changes it (revision 2) before this page listens.
     const b = await other(url, server.accessToken);
     const made: StateReceipt[] = [];
     b.init("b.init", { note: "" }, (r) => made.push(r));
@@ -469,24 +499,66 @@ describe("which of the server's snapshots this host declares to the bridge (host
     b.dispatch({ write: [["note", "one"]], id: "b.1", reply: (r) => made.push(r) });
     await until(() => made.length === 2, "the other viewer's change");
     expect(server.app.read("viewer:test", identity)).toMatchObject({ revision: 2 });
-
-    // This page connects now: the greeting brings the snapshot (revision 2, no origin). Not declared; the initialisation is still unanswered.
     let live = false;
-    stops.push(connection.connect(identity.scopeId, "a", () => undefined, (status) => void (live = status === "live")));
-    await until(() => live && pushes.length >= 1, "the greeting's snapshot");
-    expect(pushes).toEqual([{ revision: 2, declared: false }]);
+    const listen = async () => {
+      stops.push(connection.connect(identity.scopeId, "a", () => undefined, (status) => void (live = status === "live")));
+      await until(() => live && pushes.length >= 1, "the greeting's snapshot");
+    };
+    return { server, host, surface, init, pushes, b, made, listen };
+  }
+
+  it("a snapshot the server marks `committed` (built from its confirmed record) is declared, a GREETING's as well as a live push's: it ends an unanswered INITIALISATION with the state that exists, and nothing is asked", async () => {
+    expect(PUSH_GUARANTEE).toBe("committed-snapshots");
+    const { host, surface, init, pushes, b, made, listen } = await unansweredWhileOtherWrites();
+    const before = sent.length;
+    // This page connects now: the greeting's snapshot (revision 2, no origin) is committed, so declared.
+    await listen();
+    expect(pushes).toEqual([{ revision: 2, declared: true }]);
+    await until(() => init.length === 2, "the initialisation's end, by the greeting");
+    expect(init[1]).toMatchObject({ type: "snapshot", revision: 2, state: { note: "one" } });
+    expect(host.bridge.session.inFlightStatus).not.toBe("uncertain");
+    // A live push after it: declared too; nothing of this page goes out.
+    b.dispatch({ write: [["note", "two"]], id: "b.2", reply: (r) => made.push(r) });
+    await until(() => pushes.length === 2, "the live push");
+    expect(pushes.at(-1)).toEqual({ revision: 3, declared: true });
+    expect(init).toHaveLength(2);
+    expect(sent.slice(before).map((entry) => entry.id)).toEqual(["b.2"]);
+    // The echo of THIS page's own write is committed too, and is NOT declared (hostAdapter.ts, OWN ECHOES): its own answer settles it.
+    const mine: StateReceipt[] = [];
+    surface.dispatch({ write: [["note", "mine"]], id: "a.1", reply: (r) => mine.push(r) });
+    await until(() => mine.length === 1 && pushes.length === 3, "this page's change and its echo");
+    expect(mine[0]).toMatchObject({ type: "accepted", operationId: "a.1", revision: 4 });
+    expect(pushes.at(-1)).toEqual({ revision: 4, declared: false });
+  });
+
+  it("a snapshot marked `committed: false` (a halted server's greeting: its memory holds a commit it could not confirm) is NOT declared and ends nothing", async () => {
+    const faults: Faults = {};
+    const { server, host, init, pushes, b, made, listen } = await unansweredWhileOtherWrites(faults);
+    // The other viewer's next change is renamed into place and the directory sync fails: the server halts with it in memory.
+    faults.fsync = (_path, directory) => {
+      if (directory) throw fileError("EIO");
+    };
+    b.dispatch({ write: [["note", "maybe"]], id: "b.2", reply: (r) => made.push(r) });
+    await until(() => server.notReady !== null, "the halt");
+    faults.fsync = undefined;
+    expect(server.app.read("viewer:test", ident("editor-block", "demo-message-1"))).toMatchObject({ revision: 3 });
+    await listen();
+    expect(pushes).toEqual([{ revision: 3, declared: false }]);
     await sleep(80);
     expect(init).toHaveLength(1);
     expect(host.bridge.session.inFlightStatus).toBe("uncertain");
+  });
 
-    // A live push (the other viewer writes again): declared, and it ends the initialisation with the state that exists. Nothing was asked.
-    const before = sent.length;
+  it("a snapshot WITHOUT `committed` (a server older than the field) is not declared, a live push neither: the initialisation stays unanswered", async () => {
+    net.noCommittedFor = "a";
+    const { host, init, pushes, b, made, listen } = await unansweredWhileOtherWrites();
+    await listen();
     b.dispatch({ write: [["note", "two"]], id: "b.2", reply: (r) => made.push(r) });
-    await until(() => init.length === 2, "the initialisation's end, by the push");
-    expect(pushes.at(-1)).toEqual({ revision: 3, declared: true });
-    expect(init[1]).toMatchObject({ type: "snapshot", revision: 3, state: { note: "two" } });
-    expect(sent.slice(before).map((entry) => entry.id)).toEqual(["b.2"]);
-    expect(host.bridge.session.inFlightStatus).not.toBe("uncertain");
+    await until(() => pushes.length === 2, "the live push");
+    expect(pushes).toEqual([{ revision: 2, declared: false }, { revision: 3, declared: false }]);
+    await sleep(80);
+    expect(init).toHaveLength(1);
+    expect(host.bridge.session.inFlightStatus).toBe("uncertain");
   });
 
   it("an ordinary CHANGE without an answer is NOT ended by another viewer's declared push: it stays unanswered under its id until it is asked for again, and then gets its own answer", async () => {

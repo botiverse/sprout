@@ -32,7 +32,7 @@ const budget = vi.hoisted(() => ({
   /** After how long without an answer a request is "unconfirmed" (undefined: the page's own, 10 s). */
   uncertainAfterMs: undefined as number | undefined,
   /** Which snapshots the pane declares the guarantee for (undefined: the page's own, hostAdapter.ts PUSH_GUARANTEE). */
-  pushGuarantee: undefined as "live-pushes" | "none" | undefined,
+  pushGuarantee: undefined as "committed-snapshots" | "none" | undefined,
   /** Every pane the blocks made (their bridges), for a test that plays the HOST towards one. */
   panes: [] as { bridge: { suspendExternalCapabilities(options: { cause: "authentication" | "authorization" | "host-policy" | "unknown"; reason: string }): void; resumeExternalCapabilities(): void } }[],
 }));
@@ -73,6 +73,8 @@ const lose = {
   /** The interface's own initialisation: the next N of them do not reach the server ("request": the connection broke), or reach it and their answer is lost ("answer"). */
   init: 0,
   initHow: "request" as "request" | "answer",
+  /** Awaited before a lost initialisation goes on (`before`), and, when its answer is lost, before that answer is dropped (`afterAnswer`). */
+  gate: null as { before(): Promise<void>; afterAnswer(): Promise<void> } | null,
   /** The next initialisation that is NOT lost is kept back on its way to the server until `releaseInit()`. */
   holdInit: false,
   releaseInit: null as (() => void) | null,
@@ -90,7 +92,31 @@ const fake = {
   release: null as (() => void) | null,
   /** By path: answered here with 401 UNAUTHORIZED (`true`), or with this response. */
   refuse: new Map<string, true | (() => Response)>(),
+  /** The event stream of this viewer's page gets every snapshot with `committed: false` (as a server sends it when the snapshot is not confirmed persisted). */
+  uncommittedFor: null as string | null,
 };
+/** The same events, each `"committed":true` said as false (whole lines only, so a chunk boundary changes nothing). */
+function uncommitted(answer: Response): Response {
+  if (!answer.body) return answer;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const swap = (text: string) => text.replaceAll('"committed":true', '"committed":false');
+  let rest = "";
+  const body = answer.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      rest += decoder.decode(chunk, { stream: true });
+      const cut = rest.lastIndexOf("\n");
+      if (cut === -1) return;
+      controller.enqueue(encoder.encode(swap(rest.slice(0, cut + 1))));
+      rest = rest.slice(cut + 1);
+    },
+    flush(controller) {
+      rest += decoder.decode();
+      if (rest) controller.enqueue(encoder.encode(swap(rest)));
+    },
+  }));
+  return new Response(body, { status: answer.status, statusText: answer.statusText, headers: answer.headers });
+}
 const servers: DemoServer[] = [];
 const unmounts: (() => void)[] = [];
 let engine: unknown;
@@ -103,12 +129,14 @@ beforeEach(() => {
   lose.action = false;
   lose.init = 0;
   lose.initHow = "request";
+  lose.gate = null;
   lose.holdInit = false;
   lose.releaseInit = null;
   fake.set = fake.action = null;
   fake.hold = true;
   fake.release = null;
   fake.refuse = new Map();
+  fake.uncommittedFor = null;
   budget.current = undefined;
   budget.panes.length = 0;
   budget.uncertainAfterMs = undefined;
@@ -119,6 +147,7 @@ beforeEach(() => {
     const path = new URL(String(input)).pathname;
     const refusing = fake.refuse.get(path);
     if (refusing) return refusing === true ? new Response(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "the demo access token is missing or wrong" } }), { status: 401, headers: { "content-type": "application/json" } }) : refusing();
+    if (path === "/api/events" && fake.uncommittedFor !== null && new URL(String(input)).searchParams.get("viewerId") === fake.uncommittedFor) return uncommitted(await realFetch(input as string, init));
     if (path !== "/api/state/propose" && path !== "/api/action") return realFetch(input as string, init);
     const body = (JSON.parse(String(init?.body)) as { input: { operationId?: string; requestId?: string; identity?: unknown; operations?: { op: string }[] } }).input;
     const what = path === "/api/action" ? "action" : body.operations?.[0]?.op === "init" ? "init" : "set";
@@ -127,7 +156,11 @@ beforeEach(() => {
     meta.push({ revision: (body as { sourceRevision?: number }).sourceRevision ?? 0, viewer: (JSON.parse(String(init?.body)) as { viewerId?: string }).viewerId ?? "" });
     if (what === "init" && lose.init > 0) {
       lose.init--;
-      if (lose.initHow === "answer") await realFetch(input as string, init);
+      await lose.gate?.before();
+      if (lose.initHow === "answer") {
+        await realFetch(input as string, init);
+        await lose.gate?.afterAnswer();
+      }
       throw new TypeError("the connection broke (test)");
     }
     if (what === "init" && lose.holdInit) {
@@ -264,9 +297,11 @@ async function withForm(more: Partial<ServerOptions> = {}) {
 
 /** The real ChatBlock of a message, on its own page (connection). `hold`: what the channel would tell it about the server. */
 function mountBlock(url: string, token: string, message: ChatAgentMessage, events = true, viewer = "you-test") {
-  const connection = new ServerConnection(url, token);
+  // A rewritten event stream (fake.uncommittedFor) is one this file sees: a streamed fetch, not the WebSocket.
+  const connection = new ServerConnection(url, token, fake.uncommittedFor === viewer ? { transport: "stream" } : {});
   // `events` false: a page whose event stream is behind (it is told of no state by the server's pushes); its requests work.
-  const stopEvents = events ? connection.connect(SCOPE, viewer, () => undefined, () => undefined) : () => undefined;
+  let live = false;
+  const stopEvents = events ? connection.connect(SCOPE, viewer, () => undefined, (status) => void (live = status === "live")) : () => undefined;
   const registry = new FeedRegistry(createSourceStream as never);
   const container = document.createElement("div");
   document.body.append(container);
@@ -281,6 +316,8 @@ function mountBlock(url: string, token: string, message: ChatAgentMessage, event
   const data = (testid: string) => container.querySelector<HTMLElement>(`[data-testid="${testid}"]`);
   return {
     container, render, connection, data,
+    /** The page's event stream is live (its greeting came). */
+    live: () => live,
     button: (label: string) => [...container.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent === label),
     revision: () => data("block-revision-space")?.dataset.revision ?? null,
     line: () => data("block-notice-text")?.textContent ?? null,
@@ -783,6 +820,17 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     lose.init = failures;
     lose.initHow = how;
     const block = mountBlock(a.url, a.server.accessToken, a.owner(), events);
+    if (events) {
+      // A page whose event stream is live: it is live (greeted, at revision 0) BEFORE the lost
+      // initialisation reaches the server, and when the server took it, its echo has reached
+      // the page before the answer is lost. Otherwise the order is a race: a greeting that
+      // comes after the commit carries the confirmed state (`committed`, declared) and ends
+      // the initialisation before it was ever unanswered.
+      let echoed = false;
+      const stopEcho = block.connection.onPush(SCOPE, a.owner().surface!.surfaceId, (push) => void (push.revision >= 1 && (echoed = true)));
+      unmounts.push(stopEcho);
+      lose.gate = { before: () => until(() => block.live(), "the page's event stream"), afterAnswer: () => until(() => echoed, "the echo of the initialisation at the page") };
+    }
     await until(() => initLine(block) !== null, "the line about the initialisation", block.container);
     return { dir, a, block };
   }
@@ -986,25 +1034,27 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     expect(wire(id).slice(2)).toEqual(["set:own:200"]);
   });
 
-  it("the same order on a page whose event stream is LIVE: the server's push has already told it the saved state, so the new version starts on it at once (the line goes without a request), a change made then is made on the saved state: it waits for the old request's end and is saved; nothing is withdrawn, and no second initialisation is sent", async () => {
-    const { a, block } = await uninitialised("answer");
+  it("the same order on a page whose event stream comes up after the server took the request: its greeting carries the saved state, confirmed persisted (`committed`, so declared), which ends the unanswered initialisation without a request; the new version starts on that state at once, a change made then is saved once; nothing is withdrawn, and no second initialisation is sent", async () => {
+    // (A page whose stream is live BEFORE the commit hears only its own echo, which the bridge
+    // leaves to the request's own answer: that page is the "answer" case above.)
+    const { a, block } = await uninitialised("answer", 1, false);
     const id = inits()[0]!.id;
+    expect(a.read()).toMatchObject({ revision: 1 });
+    expect(initLine(block)).toBe(STARTING);
+    let live = false;
+    unmounts.push(block.connection.connect(SCOPE, "you-test", () => undefined, (status) => void (live = status === "live")));
+    await until(() => live && initLine(block) === null, "the line to go, by the greeting", block.container);
+    expect(wire(id)).toEqual(["init:old:lost"]);
     await publishSecondVersion(a);
-    lose.holdInit = true;
     block.render(a.owner());
     await until(() => block.revision() === "2" && block.text().includes("Version two."), "version 2, drawn", block.container);
-    await until(() => lose.releaseInit !== null, "the old request, on its way again");
-    // The new version was given the saved state (a snapshot): its starting state IS confirmed, and the line is gone.
+    // The new version was given the saved state: its starting state IS confirmed.
     expect(initLine(block)).toBeNull();
     expect(block.text()).toContain("Not ticked.");
     block.button("Tick")!.click();
-    await sleep(250);
-    // The old request is still out: the change waits behind it.
-    expect(wire(id)).toEqual(["init:old:lost", "init:old:lost"]);
-    lose.releaseInit!();
-    lose.releaseInit = null;
     await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the change at the server", block.container);
-    expect(wire(id)).toEqual(["init:old:lost", "init:old:200", "set:own:200"]);
+    // The old request was ended by the snapshot: it is not asked again, and no initialisation of the new version is sent.
+    expect(wire(id)).toEqual(["init:old:lost", "set:own:200"]);
     expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
     // The contract: an existing state is taken as it is; the new version's own key is a render fallback, never written by opening the page.
     expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
@@ -1191,7 +1241,7 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     expect(first.text()).toContain("Ticked.");
   }
 
-  it("the second viewer initialises first, and the server's LIVE PUSH of that (declared by this host: hostAdapter.ts PUSH_GUARANTEE) ends the first viewer's unanswered initialisation: its notice clears without 'Check again' and without another request; the change it made too early is withdrawn and said (never sent), and made again it is saved ONCE; its own original answer, arriving late, changes nothing", async () => {
+  it("the second viewer initialises first, and the server's push of that (`committed`: confirmed persisted, so declared by this host: hostAdapter.ts PUSH_GUARANTEE) ends the first viewer's unanswered initialisation: its notice clears without 'Check again' and without another request; the change it made too early is withdrawn and said (never sent), and made again it is saved ONCE; its own original answer, arriving late, changes nothing", async () => {
     const { a, first, second, by } = await secondViewerFirst();
     // No press, no request of the first viewer for its initialisation: the push did it.
     await until(() => initLine(first) === null, "the first viewer's line to go, by the push", first.container);
@@ -1204,8 +1254,8 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     expect(by()[0]).toBe("init:you-test:first's-init:200");
   });
 
-  it("the same on a host that declares NO guarantee for snapshots (the pane made so): the push does not end the request; the block asks again BY ITSELF, once, for the same request, which is answered with the state that exists; the notice clears without a press; the change made too early is withdrawn and said, and made again it is saved once; the late original answer changes nothing", async () => {
-    budget.pushGuarantee = "none";
+  /** No declaration for the snapshots this first viewer gets: the bounded automatic re-check recovers it, as the SAME request, once. */
+  async function recoveredByReCheck() {
     const { a, first, second, id, by } = await secondViewerFirst();
     await until(() => initLine(first) === null, "the first viewer's line to go, by its own re-check", first.container);
     // The automatic re-check: the first viewer's initialisation again, under the SAME id, once.
@@ -1215,5 +1265,16 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     await heldChangeThenAgain(a, first, by, ["init:you-test:first's-init:lost", "init:mate-test:other:200", "init:you-test:first's-init:200"]);
     await until(() => first.text().includes("Ticked.") && second.text().includes("Ticked."), "the change, drawn for both", first.container);
     await lateOriginalAnswer(a, first, { revision: 2, requests: 4 });
+    expect(inits().filter((request) => request.id === id)).toHaveLength(2);
+  }
+
+  it("the same on a host that declares NO guarantee for snapshots (the pane made so): the push does not end the request; the block asks again BY ITSELF, once, for the same request, which is answered with the state that exists; the notice clears without a press; the change made too early is withdrawn and said, and made again it is saved once; the late original answer changes nothing", async () => {
+    budget.pushGuarantee = "none";
+    await recoveredByReCheck();
+  });
+
+  it("the same with the page's own guarantee when the snapshots it gets say `committed: false` (not confirmed persisted): not declared, so the push ends nothing; the bounded re-check recovers it the same way", async () => {
+    fake.uncommittedFor = "you-test";
+    await recoveredByReCheck();
   });
 });

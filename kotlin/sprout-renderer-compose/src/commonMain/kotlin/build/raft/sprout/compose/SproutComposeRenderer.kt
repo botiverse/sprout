@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -131,11 +132,13 @@ data class SproutDispatchedEvent(
     val gestureToken: SproutGestureToken,
 )
 
-private val LocalSproutTextStyle = compositionLocalOf {
+internal val LocalSproutTextStyle = compositionLocalOf {
     TextStyle(fontSize = 14.sp, color = Color(0xFF1F2933))
 }
 
 private val LocalSproutInteractionEnabled = compositionLocalOf { true }
+private val LocalSproutFrameSvgLedger = compositionLocalOf<FrameSvgGeometryLedger?> { null }
+internal val LocalSproutFrameSvgLedgerObserver = compositionLocalOf<((FrameSvgGeometryLedger) -> Unit)?> { null }
 
 internal data class SproutTabsState(
     val activeValue: String,
@@ -346,7 +349,14 @@ fun SproutComposeRenderer(
     val gatedOnEvent: (SproutDispatchedEvent) -> Unit = { ev ->
         if (interactionEnabled) onEvent(ev)
     }
-    CompositionLocalProvider(LocalSproutInteractionEnabled provides interactionEnabled) {
+    val frameSvgLedger = remember(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, frame.root) {
+        FrameSvgGeometryLedger()
+    }
+    LocalSproutFrameSvgLedgerObserver.current?.invoke(frameSvgLedger)
+    CompositionLocalProvider(
+        LocalSproutInteractionEnabled provides interactionEnabled,
+        LocalSproutFrameSvgLedger provides frameSvgLedger,
+    ) {
         Column(
             modifier = Modifier.fillMaxWidth().clipToBounds(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -858,6 +868,11 @@ private data class SvgHitTarget(
  * Exact IEEE-754 single-precision (`Float`, used by Compose/Skia `Path` and `Offset`) integer precision ceiling (`2^24`).
  * Above `16,777,216px`, `Float` ULP >= `2px` (so `0.25px` screen-space flatness cannot even be represented) and
  * extreme composed `<g transform="scale(1000000)">` chains would otherwise overflow `Float` to `Infinity`/`NaN`.
+ *
+ * `DEFAULT_MAX_SVG_FLATTEN_STEPS` and `DEFAULT_MAX_SVG_STROKE_SEGMENTS` bound aggregate geometry subdivision work and
+ * retained hit-test segments across the ENTIRE logical `SurfaceFrame` (including sibling `<svg>` roots, `<clipPath>`s,
+ * and `<mask>`s) via [FrameSvgGeometryLedger], so splitting curves across hundreds of sibling `<svg>` elements cannot
+ * replenish or multiply the frame's allowance, while unchanged-frame Compose repaints replay cached geometry in O(1).
  */
 internal const val MAX_SAFE_SCREEN_COORD_PX: Double = 16_777_216.0
 internal const val DEFAULT_MAX_SVG_FLATTEN_STEPS: Int = 16_384
@@ -887,6 +902,123 @@ internal class SvgGeometryBudget(
     }
 }
 
+internal class CachedSvgGeometry(
+    val svgEl: TreeNode.Element,
+    val widthPx: Float,
+    val heightPx: Float,
+    val stepsConsumed: Int,
+    val retainedSegments: Int,
+    val pathResults: List<ParsedCanvasPath>,
+    val clipResults: List<ClipBuildResult>,
+)
+
+internal class SvgGeometryPass(
+    val budget: SvgGeometryBudget,
+    private val cached: CachedSvgGeometry?,
+) {
+    private var pathIdx: Int = 0
+    private var clipIdx: Int = 0
+    val recordedPaths = ArrayList<ParsedCanvasPath>()
+    val recordedClips = ArrayList<ClipBuildResult>()
+
+    val isReplay: Boolean get() = cached != null
+
+    fun nextPath(compute: (SvgGeometryBudget) -> ParsedCanvasPath): ParsedCanvasPath {
+        if (cached != null && pathIdx < cached.pathResults.size) {
+            return cached.pathResults[pathIdx++]
+        }
+        val res = compute(budget)
+        recordedPaths.add(res)
+        return res
+    }
+
+    fun nextClip(compute: (SvgGeometryBudget) -> ClipBuildResult): ClipBuildResult {
+        if (cached != null && clipIdx < cached.clipResults.size) {
+            return cached.clipResults[clipIdx++]
+        }
+        val res = compute(budget)
+        recordedClips.add(res)
+        return res
+    }
+}
+
+internal class FrameSvgGeometryLedger(
+    val maxFlattenSteps: Int = DEFAULT_MAX_SVG_FLATTEN_STEPS,
+    val maxStrokeSegments: Int = DEFAULT_MAX_SVG_STROKE_SEGMENTS,
+    val maxSubdivDepth: Int = DEFAULT_MAX_SUBDIV_DEPTH,
+) {
+    private val slots = LinkedHashMap<Any, CachedSvgGeometry>()
+    private var consumedStepsTotal: Int = 0
+    private var retainedSegmentsTotal: Int = 0
+
+    var drawPassCount: Int = 0
+        private set
+    var cacheHitCount: Int = 0
+        private set
+    var cumulativeStepsExecuted: Int = 0
+        private set
+
+    val activeConsumedSteps: Int get() = consumedStepsTotal
+    val activeRetainedSegments: Int get() = retainedSegmentsTotal
+
+    fun beginSvgPass(svgInstanceKey: Any, svgEl: TreeNode.Element, widthPx: Float, heightPx: Float): SvgGeometryPass {
+        drawPassCount += 1
+        val existing = slots[svgInstanceKey]
+        if (existing != null && existing.svgEl === svgEl && existing.widthPx == widthPx && existing.heightPx == heightPx) {
+            cacheHitCount += 1
+            return SvgGeometryPass(
+                budget = SvgGeometryBudget(maxFlattenSteps = 0, maxStrokeSegments = 0, maxSubdivDepth = maxSubdivDepth),
+                cached = existing,
+            )
+        }
+        if (existing != null) {
+            slots.remove(svgInstanceKey)
+            consumedStepsTotal = (consumedStepsTotal - existing.stepsConsumed).coerceAtLeast(0)
+            retainedSegmentsTotal = (retainedSegmentsTotal - existing.retainedSegments).coerceAtLeast(0)
+        }
+        val remainingSteps = (maxFlattenSteps - consumedStepsTotal).coerceAtLeast(0)
+        val remainingSegments = (maxStrokeSegments - retainedSegmentsTotal).coerceAtLeast(0)
+        return SvgGeometryPass(
+            budget = SvgGeometryBudget(
+                maxFlattenSteps = remainingSteps,
+                maxStrokeSegments = remainingSegments,
+                maxSubdivDepth = maxSubdivDepth,
+            ),
+            cached = null,
+        )
+    }
+
+    fun endSvgPass(
+        svgInstanceKey: Any,
+        svgEl: TreeNode.Element,
+        widthPx: Float,
+        heightPx: Float,
+        pass: SvgGeometryPass,
+    ) {
+        if (pass.isReplay) return
+        val visited = pass.budget.visitedSteps
+        val retainedSegs = pass.budget.emittedSegments
+        cumulativeStepsExecuted += visited
+        consumedStepsTotal += visited
+        retainedSegmentsTotal += retainedSegs
+        slots[svgInstanceKey] = CachedSvgGeometry(
+            svgEl = svgEl,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            stepsConsumed = visited,
+            retainedSegments = retainedSegs,
+            pathResults = pass.recordedPaths,
+            clipResults = pass.recordedClips,
+        )
+    }
+
+    fun release(svgInstanceKey: Any) {
+        val removed = slots.remove(svgInstanceKey) ?: return
+        consumedStepsTotal = (consumedStepsTotal - removed.stepsConsumed).coerceAtLeast(0)
+        retainedSegmentsTotal = (retainedSegmentsTotal - removed.retainedSegments).coerceAtLeast(0)
+    }
+}
+
 private fun isFiniteAffine(m: PortableV6Spec.Affine2D): Boolean =
     m.a.isFinite() && m.b.isFinite() && m.c.isFinite() && m.d.isFinite() && m.e.isFinite() && m.f.isFinite()
 
@@ -912,6 +1044,14 @@ private fun RenderPortableSvg(
     onEvent: (SproutDispatchedEvent) -> Unit,
     onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
 ) {
+    val frameSvgLedger = LocalSproutFrameSvgLedger.current
+        ?: remember(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, svgEl) { FrameSvgGeometryLedger() }
+    val svgInstanceKey = remember(frameSvgLedger) { Any() }
+    DisposableEffect(frameSvgLedger, svgInstanceKey) {
+        onDispose {
+            frameSvgLedger.release(svgInstanceKey)
+        }
+    }
     if ((svgEl.props["hidden"] as? JsonPrimitive)?.booleanOrNull == true) return
     val currentColor = LocalSproutTextStyle.current.color
     val textMeasurer = rememberTextMeasurer()
@@ -995,7 +1135,6 @@ private fun RenderPortableSvg(
 
     Canvas(modifier = mod) {
         hitTargets.clear()
-        val svgBudget = SvgGeometryBudget()
         val coords = if (preserveAspectRatio == "none") {
             val scaleX = size.width.toDouble() / vbW
             val scaleY = size.height.toDouble() / vbH
@@ -1020,26 +1159,31 @@ private fun RenderPortableSvg(
             reportGeometryFailure(svgEl.id, "svg", "non-finite SVG viewBox transform")
             return@Canvas
         }
-        drawSvgChildren(
-            nodes = svgEl.children,
-            parentMatrix = rootMatrix,
-            currentColor = currentColor,
-            inheritedFill = inheritedFill,
-            inheritedStroke = inheritedStroke,
-            inheritedStrokeWidth = inheritedStrokeW,
-            inheritedOpacity = 1.0,
-            defs = svgDefs,
-            textMeasurer = textMeasurer,
-            vbX = vbX,
-            vbY = vbY,
-            vbW = vbW,
-            vbH = vbH,
-            inheritedClickableId = rootClickId,
-            hitTargetsOut = hitTargets,
-            activeMaskStack = emptySet(),
-            budget = svgBudget,
-            reportGeometryFailure = reportGeometryFailure,
-        )
+        val svgPass = frameSvgLedger.beginSvgPass(svgInstanceKey, svgEl, size.width, size.height)
+        try {
+            drawSvgChildren(
+                nodes = svgEl.children,
+                parentMatrix = rootMatrix,
+                currentColor = currentColor,
+                inheritedFill = inheritedFill,
+                inheritedStroke = inheritedStroke,
+                inheritedStrokeWidth = inheritedStrokeW,
+                inheritedOpacity = 1.0,
+                defs = svgDefs,
+                textMeasurer = textMeasurer,
+                vbX = vbX,
+                vbY = vbY,
+                vbW = vbW,
+                vbH = vbH,
+                inheritedClickableId = rootClickId,
+                hitTargetsOut = hitTargets,
+                activeMaskStack = emptySet(),
+                pass = svgPass,
+                reportGeometryFailure = reportGeometryFailure,
+            )
+        } finally {
+            frameSvgLedger.endSvgPass(svgInstanceKey, svgEl, size.width, size.height, svgPass)
+        }
     }
 }
 
@@ -1331,7 +1475,7 @@ private fun buildPointsCanvasPath(
     return ParsedCanvasPath(path, minX, minY, maxX, maxY, strokeSegs)
 }
 
-private data class ClipBuildResult(
+internal data class ClipBuildResult(
     val path: Path?,
     val failureReason: String? = null,
 )
@@ -1344,12 +1488,14 @@ private fun buildClipCanvasPath(
     if (!isFiniteAffine(matrix)) {
         return ClipBuildResult(path = null, failureReason = "non-finite clipPath transform matrix")
     }
+    val savedEmitted = budget.emittedSegments
     val combined = Path()
     var added = false
     for (el in elements) {
         val localT = PortableV6Spec.parseSvgTransform(el.props["transform"])?.matrix ?: PortableV6Spec.Affine2D.IDENTITY
         val m = matrix.times(localT)
         if (!isFiniteAffine(m)) {
+            budget.emittedSegments = savedEmitted
             return ClipBuildResult(path = null, failureReason = "non-finite clipPath child transform matrix")
         }
         val parsedSub: ParsedCanvasPath? = when (el.type) {
@@ -1389,6 +1535,7 @@ private fun buildClipCanvasPath(
         }
         if (parsedSub != null) {
             if (parsedSub.failureReason != null) {
+                budget.emittedSegments = savedEmitted
                 return ClipBuildResult(path = null, failureReason = "clipPath <${el.type}>: ${parsedSub.failureReason}")
             }
             if (!parsedSub.path.isEmpty) {
@@ -1495,7 +1642,7 @@ private fun DrawScope.drawSvgChildren(
     inheritedClickableId: String?,
     hitTargetsOut: MutableList<SvgHitTarget>?,
     activeMaskStack: Set<String>,
-    budget: SvgGeometryBudget,
+    pass: SvgGeometryPass,
     reportGeometryFailure: (nodeId: String, nodeType: String, reason: String) -> Unit,
 ) {
     val nonRenderableTypes = setOf("defs", "linearGradient", "radialGradient", "clipPath", "mask", "title", "stop")
@@ -1516,7 +1663,7 @@ private fun DrawScope.drawSvgChildren(
 
         val clipId = extractUrlRefId((n.props["clipPath"] as? JsonPrimitive)?.content)
         val clipDefs = clipId?.let { defs.clipPaths[it] }
-        val clipResult = clipDefs?.let { buildClipCanvasPath(it, matrix, budget) }
+        val clipResult = clipDefs?.let { pass.nextClip { budget -> buildClipCanvasPath(it, matrix, budget) } }
         if (clipResult?.failureReason != null) {
             reportGeometryFailure(n.id, n.type, clipResult.failureReason)
             continue
@@ -1535,7 +1682,7 @@ private fun DrawScope.drawSvgChildren(
             val mw = maskEl.props["width"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbW)
             val mh = maskEl.props["height"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbH)
             if (mw <= 0.0 || mh <= 0.0) continue
-            val maskParsed = buildTransformedRectParsed(mx, my, mw, mh, 0.0, 0.0, matrix, budget)
+            val maskParsed = pass.nextPath { budget -> buildTransformedRectParsed(mx, my, mw, mh, 0.0, 0.0, matrix, budget) }
             if (maskParsed.failureReason != null) {
                 reportGeometryFailure(n.id, n.type, "mask region: ${maskParsed.failureReason}")
                 continue
@@ -1564,7 +1711,7 @@ private fun DrawScope.drawSvgChildren(
                     inheritedClickableId = selfClickableId,
                     hitTargetsOut = hitTargetsOut,
                     activeMaskStack = activeMaskStack,
-                    budget = budget,
+                    pass = pass,
                     reportGeometryFailure = reportGeometryFailure,
                 )
                 return@body
@@ -1664,7 +1811,7 @@ private fun DrawScope.drawSvgChildren(
                     if (w > 0.0 && h > 0.0) {
                         val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble().coerceAtMost(w * 0.5)
                         val ry = parseSvgLengthPx(n.props["ry"], rx.toFloat()).toDouble().coerceAtMost(h * 0.5)
-                        val rectParsed = buildTransformedRectParsed(x, y, w, h, rx, ry, matrix, budget)
+                        val rectParsed = pass.nextPath { budget -> buildTransformedRectParsed(x, y, w, h, rx, ry, matrix, budget) }
                         if (rectParsed.failureReason != null) {
                             reportGeometryFailure(n.id, n.type, rectParsed.failureReason)
                             return@body
@@ -1683,7 +1830,7 @@ private fun DrawScope.drawSvgChildren(
                     val cy = parseSvgLengthPx(n.props["cy"], 0f).toDouble()
                     val r = parseSvgLengthPx(n.props["r"], 0f).toDouble()
                     if (r > 0.0) {
-                        val circleParsed = buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix, budget)
+                        val circleParsed = pass.nextPath { budget -> buildTransformedRectParsed(cx - r, cy - r, r * 2.0, r * 2.0, r, r, matrix, budget) }
                         if (circleParsed.failureReason != null) {
                             reportGeometryFailure(n.id, n.type, circleParsed.failureReason)
                             return@body
@@ -1703,7 +1850,7 @@ private fun DrawScope.drawSvgChildren(
                     val rx = parseSvgLengthPx(n.props["rx"], 0f).toDouble()
                     val ry = parseSvgLengthPx(n.props["ry"], 0f).toDouble()
                     if (rx > 0.0 && ry > 0.0) {
-                        val ellipseParsed = buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix, budget)
+                        val ellipseParsed = pass.nextPath { budget -> buildTransformedRectParsed(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, matrix, budget) }
                         if (ellipseParsed.failureReason != null) {
                             reportGeometryFailure(n.id, n.type, ellipseParsed.failureReason)
                             return@body
@@ -1723,7 +1870,7 @@ private fun DrawScope.drawSvgChildren(
                     val x2 = parseSvgLengthPx(n.props["x2"], 0f).toDouble()
                     val y2 = parseSvgLengthPx(n.props["y2"], 0f).toDouble()
                     val pts = listOf(x1 to y1, x2 to y2)
-                    val parsed = buildPointsCanvasPath(pts, matrix, closed = false, budget = budget)
+                    val parsed = pass.nextPath { budget -> buildPointsCanvasPath(pts, matrix, closed = false, budget = budget) }
                     if (parsed.failureReason != null) {
                         reportGeometryFailure(n.id, n.type, parsed.failureReason)
                         return@body
@@ -1745,7 +1892,7 @@ private fun DrawScope.drawSvgChildren(
                     val pts = parseSvgPointsList((n.props["points"] as? JsonPrimitive)?.content.orEmpty())
                     val isClosed = n.type == "polygon"
                     if (pts.size >= 2) {
-                        val parsed = buildPointsCanvasPath(pts, matrix, closed = isClosed, fillRule = fillRule, budget = budget)
+                        val parsed = pass.nextPath { budget -> buildPointsCanvasPath(pts, matrix, closed = isClosed, fillRule = fillRule, budget = budget) }
                         if (parsed.failureReason != null) {
                             reportGeometryFailure(n.id, n.type, parsed.failureReason)
                             return@body
@@ -1789,7 +1936,7 @@ private fun DrawScope.drawSvgChildren(
                     } else {
                         PathFillType.NonZero
                     }
-                    val parsed = parseSvgPathWithMatrix(d, matrix, fillRule, budget)
+                    val parsed = pass.nextPath { budget -> parseSvgPathWithMatrix(d, matrix, fillRule, budget) }
                     if (parsed.failureReason != null) {
                         reportGeometryFailure(n.id, n.type, parsed.failureReason)
                         return@body
@@ -1943,7 +2090,7 @@ private fun DrawScope.drawSvgChildren(
                     inheritedClickableId = null,
                     hitTargetsOut = null,
                     activeMaskStack = activeMaskStack + maskId,
-                    budget = budget,
+                    pass = pass,
                     reportGeometryFailure = reportGeometryFailure,
                 )
             }

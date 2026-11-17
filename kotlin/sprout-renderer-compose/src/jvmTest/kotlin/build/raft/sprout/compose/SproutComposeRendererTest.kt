@@ -1,5 +1,7 @@
 package build.raft.sprout.compose
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -1474,6 +1476,257 @@ class SproutComposeRendererTest {
                     }
                     waitForIdle()
                     onNodeWithText("earlyOk:1 depthBad:0 lateBad:0").assertExists()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun multiSvgSurfaceFrameEnforcesAggregateBudgetPreservesRedrawAndRecompositionAndResetsOnNewFrame() {
+        // Accepted-input regression for P11-3d frame-wide budget:
+        // - SVG #0: normal interactive curve (`M 100 500 Q 500 900 900 500`, apex at `(500, 700)`) with `<clipPath>` & `<mask>`
+        // - SVGs #1..#299: 299 sibling `1000x1000` `<svg>`s inside `<Box>`, each containing 10 copies of
+        //   `M 0 0 C 0 900000 900000 900000 900000 0`
+        // - SVG #300: `1000x400` sibling `<svg>` (top band `y in 0..400`, non-overlapping `(500, 700)`) with 9 `900,000px`
+        //   curves + clickable curve `M 100 100 Q 500 300 900 100` (apex at `(500, 200)`).
+        // Total > 3,300 element nodes, accepted by `SproutFrameValidator` (`ready.diagnostics.isEmpty()`).
+        val multiSvgJsx = """
+            export default function MultiSvgBudgetFrame() {
+              const [kept, setKept] = useSharedState("kept", 0);
+              const [exhausted, setExhausted] = useSharedState("exhausted", 0);
+              const heavy299 = Array.from({ length: 299 }, (_, s) => (
+                <svg key={"h-" + s} width={1000} height={1000} viewBox="0 0 1000 1000">
+                  {Array.from({ length: 10 }, (__, p) => (
+                    <path key={p} d="M 0 0 C 0 900000 900000 900000 900000 0" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                  ))}
+                </svg>
+              ));
+              return (
+                <Box width={1000} height={1000}>
+                  <svg width={1000} height={1000} viewBox="0 0 1000 1000">
+                    <defs>
+                      <clipPath id="keepClip"><rect x={0} y={0} width={1000} height={1000} /></clipPath>
+                      <mask id="keepMask"><rect x={0} y={0} width={1000} height={1000} fill="#ffffff" /></mask>
+                    </defs>
+                    <ellipse
+                      cx={500}
+                      cy={700}
+                      rx={200}
+                      ry={60}
+                      fill="none"
+                      stroke="#16a34a"
+                      strokeWidth={3}
+                      clipPath="url(#keepClip)"
+                      mask="url(#keepMask)"
+                      onClick={() => setKept(kept + 1)}
+                    />
+                  </svg>
+                  {heavy299}
+                  <svg width={1000} height={400} viewBox="0 0 1000 400">
+                    {Array.from({ length: 9 }, (__, p) => (
+                      <path key={p} d="M 0 0 C 0 900000 900000 900000 900000 0" fill="none" stroke="#7c3aed" strokeWidth={2} />
+                    ))}
+                    <path d="M 100 100 Q 500 300 900 100" fill="none" stroke="#dc2626" strokeWidth={3} onClick={() => setExhausted(exhausted + 1)} />
+                  </svg>
+                </Box>
+              );
+            }
+        """.trimIndent()
+
+        val freshNormalJsx = """
+            export default function FreshNormalSvgFrame() {
+              const [freshHits, setFreshHits] = useSharedState("freshHits", 0);
+              return (
+                <Stack gap="none">
+                  <Text>freshHits:{freshHits}</Text>
+                  <svg width={1000} height={400} viewBox="0 0 1000 400">
+                    <path d="M 100 100 Q 500 300 900 100" fill="none" stroke="#2563eb" strokeWidth={3} onClick={() => setFreshHits(freshHits + 1)} />
+                  </svg>
+                </Stack>
+              );
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            runDesktopComposeUiTest(width = 1200, height = 1200) {
+                engine.createSurface("p11-3d-multi-svg-frame", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val ready = surface.setSource(1, multiSvgJsx, finished = true)
+                    assertTrue(ready.diagnostics.isEmpty(), "Validator must accept 301-SVG Box frame: ${ready.diagnostics}")
+
+                    val boxEl = ready.frame.root.single() as TreeNode.Element
+                    val svgNodes = boxEl.children.filterIsInstance<TreeNode.Element>().filter { it.type == "svg" }
+                    assertEquals(301, svgNodes.size)
+                    val firstSvgId = svgNodes.first().id
+                    val lastSvgId = svgNodes.last().id
+                    val lastClickablePathId = svgNodes.last().children.filterIsInstance<TreeNode.Element>().last().id
+
+                    var liveFrame by mutableStateOf(ready.frame)
+                    var hostTick by mutableStateOf(0)
+                    var hostInteractive by mutableStateOf(true)
+                    var hostTextColor by mutableStateOf(Color(0xFF1F2933))
+                    var containerWidthDp by mutableStateOf(1040)
+                    var forwardToGuest by mutableStateOf(false)
+                    val dispatchedNodeIds = ArrayList<String>()
+                    val renderDiagnostics = ArrayList<ProtocolDiagnostic>()
+                    var observedLedger: FrameSvgGeometryLedger? = null
+
+                    setContent {
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            LocalSproutFrameSvgLedgerObserver provides { observedLedger = it },
+                            LocalSproutTextStyle provides androidx.compose.ui.text.TextStyle(color = hostTextColor),
+                        ) {
+                            androidx.compose.foundation.layout.Box(
+                                modifier = androidx.compose.ui.Modifier.width(androidx.compose.ui.unit.Dp(containerWidthDp.toFloat())),
+                            ) {
+                                SproutHostFrame(
+                                    frame = liveFrame,
+                                    provenanceLabel = "Host tick $hostTick",
+                                    interactionEnabled = hostInteractive,
+                                    onEvent = { ev ->
+                                        dispatchedNodeIds.add(ev.nodeId)
+                                        if (forwardToGuest) {
+                                            liveFrame = surface.dispatch(
+                                                nodeId = ev.nodeId,
+                                                eventName = ev.eventName,
+                                                targetFrameRevision = ev.frameRevision,
+                                                targetRuntimeEpoch = ev.runtimeEpoch,
+                                                arguments = ev.arguments,
+                                            ).frame
+                                        }
+                                    },
+                                    onDiagnostic = { renderDiagnostics.add(it) },
+                                )
+                            }
+                        }
+                    }
+                    waitForIdle()
+
+                    val frame1Ledger = checkNotNull(observedLedger)
+                    val stepsAfterInitialDraw = frame1Ledger.cumulativeStepsExecuted
+                    // 1. Aggregate bound across all 301 SVGs (3,000+ curves + clipPath + mask):
+                    assertTrue(
+                        stepsAfterInitialDraw <= DEFAULT_MAX_SVG_FLATTEN_STEPS,
+                        "Expected frame steps <= $DEFAULT_MAX_SVG_FLATTEN_STEPS across 301 SVGs, got $stepsAfterInitialDraw",
+                    )
+                    assertTrue(
+                        frame1Ledger.activeRetainedSegments <= DEFAULT_MAX_SVG_STROKE_SEGMENTS,
+                        "Expected retained frame segments <= $DEFAULT_MAX_SVG_STROKE_SEGMENTS, got ${frame1Ledger.activeRetainedSegments}",
+                    )
+                    assertTrue(
+                        renderDiagnostics.any {
+                            it.code == "LIMIT_EXCEEDED" && it.phase == "render" && it.nodeId == lastClickablePathId
+                        },
+                        "Exhausted SVG #300 path ($lastClickablePathId) must emit host LIMIT_EXCEEDED render diagnostic",
+                    )
+
+                    // Exhausted SVG #300 curve at `(500, 200)` must NOT dispatch; retained SVG #0 ellipse outline at `(500, 760)` MUST dispatch!
+                    onNodeWithTag("sprout-svg:$lastSvgId").performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (200f / 400f)))
+                    }
+                    waitForIdle()
+                    assertEquals(0, dispatchedNodeIds.size, "Exhausted SVG #300 must skip hit registration")
+
+                    onNodeWithTag("sprout-svg:$firstSvgId").performTouchInput {
+                        val u = kotlin.math.min(width / 1000f, height / 1000f)
+                        val ox = (width - 1000f * u) * 0.5f
+                        val oy = (height - 1000f * u) * 0.5f
+                        click(Offset(ox + 500f * u, oy + 760f * u))
+                    }
+                    waitForIdle()
+                    assertEquals(1, dispatchedNodeIds.size, "Retained SVG #0 target must remain interactive")
+
+                    // 2. Unrelated parent recomposition (`provenanceLabel` changes while `liveFrame` is unchanged):
+                    hostTick = 1
+                    waitForIdle()
+                    hostTick = 2
+                    waitForIdle()
+                    assertTrue(observedLedger === frame1Ledger, "Unrelated recomposition must keep the same frame ledger")
+                    assertEquals(stepsAfterInitialDraw, frame1Ledger.cumulativeStepsExecuted)
+
+                    onNodeWithTag("sprout-svg:$firstSvgId").performTouchInput {
+                        val u = kotlin.math.min(width / 1000f, height / 1000f)
+                        val ox = (width - 1000f * u) * 0.5f
+                        val oy = (height - 1000f * u) * 0.5f
+                        click(Offset(ox + 500f * u, oy + 760f * u))
+                    }
+                    waitForIdle()
+                    assertEquals(2, dispatchedNodeIds.size, "Retained SVG #0 must stay interactive after unrelated recompositions")
+
+                    // 3. Unchanged-frame Canvas redraw (toggling `interactionEnabled` + changing ambient `LocalSproutTextStyle`
+                    //    forces all 301 `RenderPortableSvg` `Canvas` `onDraw` blocks to re-execute on the exact same
+                    //    `SurfaceFrame` and viewport size):
+                    hostInteractive = false
+                    waitForIdle()
+                    hostInteractive = true
+                    hostTextColor = Color(0xFF0F172A)
+                    waitForIdle()
+                    assertEquals(301, frame1Ledger.cacheHitCount, "All 301 unchanged-frame Canvas repaints must replay cached SVG geometry")
+                    assertEquals(
+                        stepsAfterInitialDraw,
+                        frame1Ledger.cumulativeStepsExecuted,
+                        "Unchanged-frame Canvas repaint must not consume additional frame flatten steps",
+                    )
+
+                    onNodeWithTag("sprout-svg:$lastSvgId").performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (200f / 400f)))
+                    }
+                    waitForIdle()
+                    assertEquals(2, dispatchedNodeIds.size, "Exhausted SVG #300 must remain non-clickable after unchanged-frame redraw")
+
+                    onNodeWithTag("sprout-svg:$firstSvgId").performTouchInput {
+                        val u = kotlin.math.min(width / 1000f, height / 1000f)
+                        val ox = (width - 1000f * u) * 0.5f
+                        val oy = (height - 1000f * u) * 0.5f
+                        click(Offset(ox + 500f * u, oy + 760f * u))
+                    }
+                    waitForIdle()
+                    assertEquals(3, dispatchedNodeIds.size, "Retained SVG #0 must NOT lose valid content on unchanged-frame redraw!")
+
+                    // 4. Same-frame container resize (`1040.dp -> 920.dp` shrinks `<svg>` Canvas width while `frameRevision` stays 1):
+                    containerWidthDp = 920
+                    waitForIdle()
+                    assertTrue(
+                        frame1Ledger.activeConsumedSteps <= DEFAULT_MAX_SVG_FLATTEN_STEPS,
+                        "Same-frame resize must preserve aggregate consumed step cap, got ${frame1Ledger.activeConsumedSteps}",
+                    )
+                    assertTrue(
+                        frame1Ledger.cumulativeStepsExecuted <= 2 * DEFAULT_MAX_SVG_FLATTEN_STEPS,
+                        "Same-frame resize across 301 SVGs must not re-open budget for exhausted SVGs, got ${frame1Ledger.cumulativeStepsExecuted}",
+                    )
+                    assertTrue(
+                        frame1Ledger.activeRetainedSegments <= DEFAULT_MAX_SVG_STROKE_SEGMENTS,
+                        "Same-frame resize must preserve aggregate retained segment cap",
+                    )
+                    onNodeWithTag("sprout-svg:$firstSvgId").performTouchInput {
+                        val u = kotlin.math.min(width / 1000f, height / 1000f)
+                        val ox = (width - 1000f * u) * 0.5f
+                        val oy = (height - 1000f * u) * 0.5f
+                        click(Offset(ox + 500f * u, oy + 760f * u))
+                    }
+                    waitForIdle()
+                    assertEquals(4, dispatchedNodeIds.size, "Retained SVG #0 must remain interactive after same-frame resize")
+
+                    // 5. New-frame reset (`setSource(2, ...)` advances `frameRevision` and resets the frame geometry ledger):
+                    renderDiagnostics.clear()
+                    dispatchedNodeIds.clear()
+                    containerWidthDp = 1040
+                    forwardToGuest = true
+                    val freshReady = surface.setSource(2, freshNormalJsx, finished = true)
+                    assertTrue(freshReady.diagnostics.isEmpty())
+                    liveFrame = freshReady.frame
+                    waitForIdle()
+
+                    val frame2Ledger = checkNotNull(observedLedger)
+                    assertTrue(frame2Ledger !== frame1Ledger, "Advancing to a new SurfaceFrame must create a fresh ledger")
+                    assertTrue(renderDiagnostics.isEmpty(), "New frame must have a fresh budget with zero LIMIT_EXCEEDED diagnostics: $renderDiagnostics")
+
+                    val freshStack = liveFrame.root.single() as TreeNode.Element
+                    val freshSvgId = freshStack.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }.id
+                    onNodeWithTag("sprout-svg:$freshSvgId").performTouchInput {
+                        click(Offset(width * (500f / 1000f), height * (200f / 400f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("freshHits:1").assertExists()
                 }
             }
         }

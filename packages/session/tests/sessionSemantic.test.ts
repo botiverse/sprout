@@ -32,6 +32,8 @@ interface Expect {
   uncertain?: boolean;
   /** runtimeEpoch of the frame the surface holds. */
   epoch?: number;
+  /** stateRevision of the frame the surface holds. */
+  stateRevision?: number;
   /** surfaceGeneration of the held frame's envelope; null: the envelope has no such field. */
   generation?: number | null;
   /** Operations not answered yet (sent or waiting to be sent). */
@@ -143,6 +145,7 @@ function run(scenario: Scenario): void {
       expected.effects.forEach((effect, i) => expect(result.effects[i], `${at}: effect ${i}`).toMatchObject(resolve(effect) as object));
     }
     if (expected.epoch !== undefined) expect(surface.current()!.envelope.runtimeEpoch, at).toBe(expected.epoch);
+    if (expected.stateRevision !== undefined) expect(surface.current()!.envelope.stateRevision, at).toBe(expected.stateRevision);
     if (expected.generation !== undefined) {
       const envelope = surface.current()!.envelope;
       expect("surfaceGeneration" in envelope ? envelope.surfaceGeneration : null, at).toBe(expected.generation);

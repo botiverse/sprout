@@ -2870,6 +2870,20 @@ class SproutSurface internal constructor(
             }
         }
 
+        return rerenderFromConfirmedState(
+            logicalNow = logicalNow,
+            outboundEffects = outboundEffects,
+            diagnostics = drainStartupDiagnostics() + diagnostics,
+            dropped = dropped,
+        )
+    }
+
+    private fun rerenderFromConfirmedState(
+        logicalNow: Long,
+        outboundEffects: List<OutboundEffect>,
+        diagnostics: List<ProtocolDiagnostic>,
+        dropped: List<PendingStateOperation>,
+    ): FrameCommit {
         if (inertReason == InertReason.FINAL_INVALID || abandonedState != null) {
             lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)
             return FrameCommit(
@@ -3063,13 +3077,24 @@ class SproutSurface internal constructor(
                 ),
             )
         }
+        val logicalNow = resolveLogicalNowMs(nowMs)
         val diagnostics = ArrayList<ProtocolDiagnostic>()
         val dropped = ArrayList<PendingStateOperation>()
-        if (receipt.state != null &&
+        val advanced = if (receipt.state != null &&
             receipt.committedStateRevision != null &&
             receipt.committedStateRevision in 0L..build.raft.sprout.protocol.MAX_JS_SAFE_INTEGER
         ) {
             applyConcurrentAuthoritativeState(receipt.committedStateRevision, receipt.state, diagnostics, dropped)
+        } else {
+            false
+        }
+        if (advanced) {
+            return rerenderFromConfirmedState(
+                logicalNow = logicalNow,
+                outboundEffects = emptyList(),
+                diagnostics = drainStartupDiagnostics() + diagnostics,
+                dropped = dropped,
+            )
         }
         val allDiags = drainStartupDiagnostics() + diagnostics
         lastValidFrame = lastValidFrame.copy(stateRevision = confirmedStateRevision)

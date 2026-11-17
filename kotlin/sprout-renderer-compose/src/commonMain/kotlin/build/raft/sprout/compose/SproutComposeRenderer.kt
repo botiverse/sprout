@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,18 +40,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -633,18 +643,19 @@ fun ImeSafeTextField(
     nodeId: String,
     enabled: Boolean = true,
     placeholder: String = "",
-    inputType: String = "text",
     onValueCommitted: (String) -> Unit,
     /** Testing/platform hook allowing unit tests to inject raw `TextFieldValue` with active `composition` ranges. */
     externalValueState: androidx.compose.runtime.MutableState<TextFieldValue>? = null,
+    inputType: String = "text",
+    isControlled: Boolean = true,
 ) {
     val internalState = externalValueState ?: remember(nodeId) {
         mutableStateOf(TextFieldValue(text = controlledValue, selection = TextRange(controlledValue.length)))
     }
     var tfv by internalState
 
-    // Sync guest controlled value ONLY when no active IME preedit composition is in flight!
-    if (tfv.composition == null && tfv.text != controlledValue) {
+    // Sync guest controlled value ONLY when controlled and no active IME preedit composition is in flight!
+    if (isControlled && tfv.composition == null && tfv.text != controlledValue) {
         val clampedCursor = tfv.selection.end.coerceIn(0, controlledValue.length)
         tfv = TextFieldValue(text = controlledValue, selection = TextRange(clampedCursor))
     }
@@ -836,6 +847,22 @@ private fun RenderPortablePrimitive(
     }
 }
 
+private data class SvgHitTarget(
+    val nodeId: String,
+    val hitTest: (Offset) -> Boolean,
+)
+
+private fun hasAnySvgClickHandler(node: TreeNode.Element): Boolean {
+    if ("click" in node.events) return true
+    val nonInteractiveContainers = setOf("defs", "linearGradient", "radialGradient", "clipPath", "mask", "title", "stop")
+    for (child in node.children) {
+        if (child is TreeNode.Element && child.type !in nonInteractiveContainers && hasAnySvgClickHandler(child)) {
+            return true
+        }
+    }
+    return false
+}
+
 @Composable
 private fun RenderPortableSvg(
     svgEl: TreeNode.Element,
@@ -846,39 +873,62 @@ private fun RenderPortableSvg(
     if ((svgEl.props["hidden"] as? JsonPrimitive)?.booleanOrNull == true) return
     val currentColor = LocalSproutTextStyle.current.color
     val textMeasurer = rememberTextMeasurer()
-    val widthVal = parseSvgLengthPx(svgEl.props["width"], 160f)
-    val heightVal = parseSvgLengthPx(svgEl.props["height"], 100f)
+    val widthVal = parseSvgLengthPx(svgEl.props["width"], 300f)
+    val heightVal = parseSvgLengthPx(svgEl.props["height"], 150f)
     val viewBoxNums = (svgEl.props["viewBox"] as? JsonPrimitive)?.content
         ?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
     val vbX = viewBoxNums?.getOrNull(0) ?: 0.0
     val vbY = viewBoxNums?.getOrNull(1) ?: 0.0
     val vbW = (viewBoxNums?.getOrNull(2) ?: widthVal.toDouble()).coerceAtLeast(1e-6)
     val vbH = (viewBoxNums?.getOrNull(3) ?: heightVal.toDouble()).coerceAtLeast(1e-6)
+    val resolvedW = when {
+        "width" in svgEl.props -> widthVal
+        "height" in svgEl.props && viewBoxNums != null && viewBoxNums.size >= 4 -> (heightVal.toDouble() * (vbW / vbH)).toFloat()
+        else -> widthVal
+    }
+    val resolvedH = when {
+        "height" in svgEl.props -> heightVal
+        "width" in svgEl.props && viewBoxNums != null && viewBoxNums.size >= 4 -> (widthVal.toDouble() * (vbH / vbW)).toFloat()
+        else -> heightVal
+    }
     val preserveAspectRatio = (svgEl.props["preserveAspectRatio"] as? JsonPrimitive)?.content ?: "xMidYMid meet"
     val svgOpacity = ((svgEl.props["opacity"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).toFloat().coerceIn(0f, 1f)
     val svgDefs = remember(svgEl, currentColor) { collectSvgDefinitions(svgEl.children, currentColor) }
     val ariaLabel = (svgEl.props["ariaLabel"] as? JsonPrimitive)?.content ?: svgDefs.titleText
+    val hitTargets = remember { ArrayList<SvgHitTarget>() }
+    val hasClickAnywhere = remember(svgEl) { hasAnySvgClickHandler(svgEl) }
 
     var mod = Modifier
-        .size(widthVal.dp, heightVal.dp)
+        .size(resolvedW.dp, resolvedH.dp)
         .alpha(svgOpacity)
         .clipToBounds()
         .testTag("sprout-svg:${svgEl.id}")
     if (!ariaLabel.isNullOrBlank()) {
         mod = mod.semantics { contentDescription = ariaLabel }
     }
-    if (interactionEnabled && "click" in svgEl.events) {
-        mod = mod.semantics { role = Role.Button }.clickable {
-            val token = SproutGestureToken(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, svgEl.id, "click")
-            onEvent(SproutDispatchedEvent(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, svgEl.id, "click", JsonArray(emptyList()), token))
-        }
+    if (interactionEnabled && hasClickAnywhere) {
+        mod = mod
+            .semantics { role = Role.Button }
+            .pointerInput(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, svgEl, interactionEnabled) {
+                if (!interactionEnabled) return@pointerInput
+                detectTapGestures { tapOffset ->
+                    val hit = hitTargets.asReversed().firstOrNull { it.hitTest(tapOffset) }
+                    val targetNodeId = hit?.nodeId ?: ("click".takeIf { it in svgEl.events }?.let { svgEl.id })
+                    if (targetNodeId != null) {
+                        val token = SproutGestureToken(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, targetNodeId, "click")
+                        onEvent(SproutDispatchedEvent(frame.surfaceId, frame.runtimeEpoch, frame.frameRevision, targetNodeId, "click", JsonArray(emptyList()), token))
+                    }
+                }
+            }
     }
 
     val inheritedFill = (svgEl.props["fill"] as? JsonPrimitive)?.content
     val inheritedStroke = (svgEl.props["stroke"] as? JsonPrimitive)?.content
     val inheritedStrokeW = parseSvgLengthPx(svgEl.props["strokeWidth"], 1f).toDouble()
+    val rootClickId = if ("click" in svgEl.events) svgEl.id else null
 
     Canvas(modifier = mod) {
+        hitTargets.clear()
         val coords = if (preserveAspectRatio == "none") {
             val scaleX = size.width.toDouble() / vbW
             val scaleY = size.height.toDouble() / vbH
@@ -909,6 +959,13 @@ private fun RenderPortableSvg(
             inheritedOpacity = 1.0,
             defs = svgDefs,
             textMeasurer = textMeasurer,
+            vbX = vbX,
+            vbY = vbY,
+            vbW = vbW,
+            vbH = vbH,
+            inheritedClickableId = rootClickId,
+            hitTargetsOut = hitTargets,
+            activeMaskStack = emptySet(),
         )
     }
 }
@@ -1195,6 +1252,76 @@ private fun buildClipCanvasPath(elements: List<TreeNode.Element>, matrix: Portab
 private fun extractUrlRefId(raw: String?): String? =
     raw?.trim()?.takeIf { it.startsWith("url(#") && it.endsWith(")") }?.removePrefix("url(#")?.removeSuffix(")")
 
+private val SVG_LUMINANCE_TO_ALPHA_MATRIX = ColorMatrix(
+    floatArrayOf(
+        0f, 0f, 0f, 0f, 0f,
+        0f, 0f, 0f, 0f, 0f,
+        0f, 0f, 0f, 0f, 0f,
+        0.2126f, 0.7152f, 0.0722f, 0f, 0f,
+    ),
+)
+
+private fun pathContainsOffset(path: Path, pt: Offset, radiusPx: Float = 0.75f): Boolean {
+    val probe = Path().apply {
+        addRect(Rect(pt.x - radiusPx, pt.y - radiusPx, pt.x + radiusPx, pt.y + radiusPx))
+    }
+    return !Path().apply { op(path, probe, PathOperation.Intersect) }.isEmpty
+}
+
+private fun distSqPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+    val dx = x2 - x1
+    val dy = y2 - y1
+    val lenSq = dx * dx + dy * dy
+    if (lenSq <= 1e-6f) {
+        val ex = px - x1
+        val ey = py - y1
+        return ex * ex + ey * ey
+    }
+    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+    val projX = x1 + t * dx
+    val projY = y1 + t * dy
+    val rx = px - projX
+    val ry = py - projY
+    return rx * rx + ry * ry
+}
+
+private fun polylineContainsOffset(
+    localPts: List<Pair<Double, Double>>,
+    matrix: PortableV6Spec.Affine2D,
+    closed: Boolean,
+    pt: Offset,
+    halfStrokePx: Float,
+): Boolean {
+    if (localPts.size < 2) return false
+    val screenPts = localPts.map { (lx, ly) ->
+        val (sx, sy) = matrix.mapPoint(lx, ly)
+        Offset(sx.toFloat(), sy.toFloat())
+    }
+    val tol = halfStrokePx.coerceAtLeast(3f)
+    val tolSq = tol * tol
+    for (i in 0 until screenPts.size - 1) {
+        val a = screenPts[i]
+        val b = screenPts[i + 1]
+        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) return true
+    }
+    if (closed) {
+        val a = screenPts.last()
+        val b = screenPts.first()
+        if (distSqPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tolSq) return true
+    }
+    return false
+}
+
+private fun gateHitByClipAndMask(
+    clipCanvasPath: Path?,
+    maskRegionPath: Path?,
+    rawHit: (Offset) -> Boolean,
+): (Offset) -> Boolean = { pt ->
+    (clipCanvasPath == null || pathContainsOffset(clipCanvasPath, pt)) &&
+        (maskRegionPath == null || pathContainsOffset(maskRegionPath, pt)) &&
+        rawHit(pt)
+}
+
 private fun DrawScope.drawSvgChildren(
     nodes: List<TreeNode>,
     parentMatrix: PortableV6Spec.Affine2D,
@@ -1205,6 +1332,13 @@ private fun DrawScope.drawSvgChildren(
     inheritedOpacity: Double,
     defs: SvgDefinitions,
     textMeasurer: TextMeasurer,
+    vbX: Double,
+    vbY: Double,
+    vbW: Double,
+    vbH: Double,
+    inheritedClickableId: String?,
+    hitTargetsOut: MutableList<SvgHitTarget>?,
+    activeMaskStack: Set<String>,
 ) {
     val nonRenderableTypes = setOf("defs", "linearGradient", "radialGradient", "clipPath", "mask", "title", "stop")
     for (n in nodes) {
@@ -1216,16 +1350,21 @@ private fun DrawScope.drawSvgChildren(
         val strokeRaw = (n.props["stroke"] as? JsonPrimitive)?.content ?: inheritedStroke
         val strokeWidthRaw = n.props["strokeWidth"]?.let { parseSvgLengthPx(it, inheritedStrokeWidth.toFloat()).toDouble() }
             ?: inheritedStrokeWidth
+        val selfClickableId = if ("click" in n.events) n.id else inheritedClickableId
 
         val clipId = extractUrlRefId((n.props["clipPath"] as? JsonPrimitive)?.content)
         val clipCanvasPath = clipId?.let { defs.clipPaths[it] }?.let { buildClipCanvasPath(it, matrix) }
         val maskId = extractUrlRefId((n.props["mask"] as? JsonPrimitive)?.content)
-        val maskPath = maskId?.let { defs.masks[it] }?.let { maskEl ->
-            val mx = parseSvgLengthPx(maskEl.props["x"], 0f).toDouble()
-            val my = parseSvgLengthPx(maskEl.props["y"], 0f).toDouble()
-            val mw = parseSvgLengthPx(maskEl.props["width"], 10_000f).toDouble()
-            val mh = parseSvgLengthPx(maskEl.props["height"], 10_000f).toDouble()
-            if (mw > 0.0 && mh > 0.0) buildTransformedRectPath(mx, my, mw, mh, 0.0, 0.0, matrix) else null
+        val maskEl = maskId?.takeIf { it !in activeMaskStack }?.let { defs.masks[it] }
+        val maskRegionPath: Path? = if (maskEl != null) {
+            val mx = maskEl.props["x"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (vbX - 0.1 * vbW)
+            val my = maskEl.props["y"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (vbY - 0.1 * vbH)
+            val mw = maskEl.props["width"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbW)
+            val mh = maskEl.props["height"]?.let { parseSvgLengthPx(it, 0f).toDouble() } ?: (1.2 * vbH)
+            if (mw <= 0.0 || mh <= 0.0) continue
+            buildTransformedRectPath(mx, my, mw, mh, 0.0, 0.0, matrix)
+        } else {
+            null
         }
 
         val drawBody: DrawScope.() -> Unit = body@{
@@ -1240,6 +1379,13 @@ private fun DrawScope.drawSvgChildren(
                     inheritedOpacity = nodeOpacity,
                     defs = defs,
                     textMeasurer = textMeasurer,
+                    vbX = vbX,
+                    vbY = vbY,
+                    vbW = vbW,
+                    vbH = vbH,
+                    inheritedClickableId = selfClickableId,
+                    hitTargetsOut = hitTargetsOut,
+                    activeMaskStack = activeMaskStack,
                 )
                 return@body
             }
@@ -1275,7 +1421,7 @@ private fun DrawScope.drawSvgChildren(
             val fillColor = when {
                 fillGradId != null -> null
                 fillRaw == "none" -> null
-                fillRaw == null -> Color.Black.copy(alpha = fillOpacity.toFloat())
+                fillRaw == null -> currentColor.copy(alpha = fillOpacity.toFloat())
                 else -> parsePaintColor(fillRaw, currentColor)?.let { it.copy(alpha = (it.alpha * fillOpacity.toFloat()).coerceIn(0f, 1f)) }
             }
 
@@ -1285,6 +1431,21 @@ private fun DrawScope.drawSvgChildren(
                 strokeGradId != null -> null
                 strokeRaw == null || strokeRaw == "none" -> null
                 else -> parsePaintColor(strokeRaw, currentColor)?.let { it.copy(alpha = (it.alpha * strokeOpacity.toFloat()).coerceIn(0f, 1f)) }
+            }
+
+            fun registerPathHitTarget(shapePath: Path, hasFill: Boolean, hasStroke: Boolean) {
+                if (selfClickableId == null || hitTargetsOut == null) return
+                if (!hasFill && !hasStroke) return
+                val strokeHitRadius = (strokeW * 0.5f).coerceAtLeast(3f)
+                hitTargetsOut.add(
+                    SvgHitTarget(
+                        nodeId = selfClickableId,
+                        hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
+                            (hasFill && pathContainsOffset(shapePath, pt)) ||
+                                (hasStroke && pathContainsOffset(shapePath, pt, strokeHitRadius))
+                        },
+                    ),
+                )
             }
 
             when (n.type) {
@@ -1303,6 +1464,7 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, x, y, w, h, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(rectPath, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(rectPath, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(rectPath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "circle" -> {
@@ -1317,6 +1479,7 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - r, cy - r, r * 2.0, r * 2.0, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(circlePath, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(circlePath, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(circlePath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "ellipse" -> {
@@ -1332,6 +1495,7 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, cx - rx, cy - ry, rx * 2.0, ry * 2.0, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(ellipsePath, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(ellipsePath, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(ellipsePath, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
                 "line" -> {
@@ -1344,8 +1508,19 @@ private fun DrawScope.drawSvgChildren(
                     val bw = (parsed.maxX - parsed.minX).coerceAtLeast(1e-6)
                     val bh = (parsed.maxY - parsed.minY).coerceAtLeast(1e-6)
                     val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
+                    val hasStroke = (strokeBrush != null || strokeColor != null) && strokeW > 0f
                     if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                     else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
+                    if (hasStroke && selfClickableId != null && hitTargetsOut != null) {
+                        hitTargetsOut.add(
+                            SvgHitTarget(
+                                nodeId = selfClickableId,
+                                hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
+                                    polylineContainsOffset(pts, matrix, closed = false, pt = pt, halfStrokePx = strokeW * 0.5f)
+                                },
+                            ),
+                        )
+                    }
                 }
                 "polyline", "polygon" -> {
                     val fillRule = if ((n.props["fillRule"] as? JsonPrimitive)?.content == "evenodd") {
@@ -1365,6 +1540,20 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
+                        val hasFill = fillBrush != null || fillColor != null
+                        val hasStroke = (strokeBrush != null || strokeColor != null) && strokeW > 0f
+                        if ((hasFill || hasStroke) && selfClickableId != null && hitTargetsOut != null) {
+                            hitTargetsOut.add(
+                                SvgHitTarget(
+                                    nodeId = selfClickableId,
+                                    hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
+                                        (isClosed && hasFill && pathContainsOffset(parsed.path, pt)) ||
+                                            ((!isClosed && hasFill) && pathContainsOffset(parsed.path, pt)) ||
+                                            (hasStroke && polylineContainsOffset(pts, matrix, closed = isClosed, pt = pt, halfStrokePx = strokeW * 0.5f))
+                                    },
+                                ),
+                            )
+                        }
                     }
                 }
                 "path" -> {
@@ -1384,15 +1573,17 @@ private fun DrawScope.drawSvgChildren(
                         val strokeBrush = strokeGrad?.let { buildPremulGradientBrush(it, parsed.minX, parsed.minY, bw, bh, matrix, strokeOpacity) }
                         if (strokeBrush != null && strokeW > 0f) drawPath(parsed.path, brush = strokeBrush, style = strokeStyle)
                         else if (strokeColor != null && strokeW > 0f) drawPath(parsed.path, color = strokeColor, style = strokeStyle)
+                        registerPathHitTarget(parsed.path, fillBrush != null || fillColor != null, (strokeBrush != null || strokeColor != null) && strokeW > 0f)
                     }
                 }
-                "text" -> {
+                "text", "tspan" -> {
                     val baseX = parseSvgLengthPx(n.props["x"], 0f).toDouble()
                     val baseY = parseSvgLengthPx(n.props["y"], 12f).toDouble()
                     val baseFontPx = (parseSvgLengthPx(n.props["fontSize"], 12f) * scaleApprox.toFloat()).coerceAtLeast(6f)
                     val baseWeight = parseFontWeight(n.props["fontWeight"]) ?: FontWeight.Normal
                     val anchor = (n.props["textAnchor"] as? JsonPrimitive)?.content ?: "start"
                     val baseTextColor = fillColor ?: currentColor.copy(alpha = fillOpacity.toFloat())
+                    val textBoxes = ArrayList<Rect>()
 
                     fun drawSingleRun(runText: String, lx: Double, ly: Double, fontPx: Float, weight: FontWeight, col: Color, runAnchor: String) {
                         if (runText.isEmpty()) return
@@ -1411,10 +1602,13 @@ private fun DrawScope.drawSvgChildren(
                             else -> 0f
                         }
                         val baselineDy = -measured.firstBaseline
+                        val left = sxPos.toFloat() + anchorDx
+                        val top = syPos.toFloat() + baselineDy
                         drawText(
                             textLayoutResult = measured,
-                            topLeft = Offset(sxPos.toFloat() + anchorDx, syPos.toFloat() + baselineDy),
+                            topLeft = Offset(left, top),
                         )
+                        textBoxes.add(Rect(left, top, left + measured.size.width, top + measured.size.height))
                     }
 
                     var cursorX = baseX
@@ -1443,29 +1637,72 @@ private fun DrawScope.drawSvgChildren(
                             }
                         }
                     }
+                    if (textBoxes.isNotEmpty() && selfClickableId != null && hitTargetsOut != null) {
+                        hitTargetsOut.add(
+                            SvgHitTarget(
+                                nodeId = selfClickableId,
+                                hitTest = gateHitByClipAndMask(clipCanvasPath, maskRegionPath) { pt ->
+                                    textBoxes.any { box -> box.contains(pt) }
+                                },
+                            ),
+                        )
+                    }
                 }
             }
         }
 
-        when {
-            clipCanvasPath != null && maskPath != null -> {
+        if (maskEl != null && maskRegionPath != null) {
+            val layerBounds = Rect(0f, 0f, size.width, size.height)
+            drawIntoCanvas { canvas -> canvas.saveLayer(layerBounds, Paint()) }
+            if (clipCanvasPath != null) {
                 clipPath(clipCanvasPath) {
-                    clipPath(maskPath) {
+                    clipPath(maskRegionPath) {
                         drawBody()
                     }
                 }
-            }
-            clipCanvasPath != null -> {
-                clipPath(clipCanvasPath) {
+            } else {
+                clipPath(maskRegionPath) {
                     drawBody()
                 }
             }
-            maskPath != null -> {
-                clipPath(maskPath) {
-                    drawBody()
-                }
+            val maskPaint = Paint().apply {
+                blendMode = BlendMode.DstIn
+                colorFilter = ColorFilter.colorMatrix(SVG_LUMINANCE_TO_ALPHA_MATRIX)
             }
-            else -> drawBody()
+            drawIntoCanvas { canvas -> canvas.saveLayer(layerBounds, maskPaint) }
+            // Opaque black backdrop guarantees unpainted/black regions evaluate to luminance 0 (alpha 0)
+            // and semi-transparent mask fills composite to `alpha * luminance` per SVG 1.1 §14.4.
+            drawRect(color = Color.Black, topLeft = Offset.Zero, size = size)
+            clipPath(maskRegionPath) {
+                drawSvgChildren(
+                    nodes = maskEl.children,
+                    parentMatrix = matrix,
+                    currentColor = Color.Black,
+                    inheritedFill = null,
+                    inheritedStroke = null,
+                    inheritedStrokeWidth = 1.0,
+                    inheritedOpacity = 1.0,
+                    defs = defs,
+                    textMeasurer = textMeasurer,
+                    vbX = vbX,
+                    vbY = vbY,
+                    vbW = vbW,
+                    vbH = vbH,
+                    inheritedClickableId = null,
+                    hitTargetsOut = null,
+                    activeMaskStack = activeMaskStack + maskId,
+                )
+            }
+            drawIntoCanvas { canvas ->
+                canvas.restore()
+                canvas.restore()
+            }
+        } else if (clipCanvasPath != null) {
+            clipPath(clipCanvasPath) {
+                drawBody()
+            }
+        } else {
+            drawBody()
         }
     }
 }
@@ -1865,58 +2102,129 @@ private fun resolveGapDp(raw: String): Dp = when (raw) {
     "xs" -> 4.dp
     "sm" -> 8.dp
     "md" -> 12.dp
-    "lg" -> 16.dp
+    "lg" -> 20.dp
     else -> 8.dp
+}
+
+internal sealed class CssTransformStep {
+    data class Translate(val dxDp: Float, val dyDp: Float) : CssTransformStep()
+    data class Rotate(val degrees: Float) : CssTransformStep()
+    data class Scale(val sx: Float, val sy: Float) : CssTransformStep()
+}
+
+internal fun parseCssTransformSteps(transformRaw: String?): List<CssTransformStep> {
+    if (transformRaw.isNullOrBlank()) return emptyList()
+    val out = ArrayList<CssTransformStep>()
+    for (match in Regex("([a-zA-Z]+)\\s*\\(([^()]+)\\)").findAll(transformRaw)) {
+        val fn = match.groupValues[1]
+        val args = match.groupValues[2].trim().split(Regex("[\\s,]+")).filter { it.isNotEmpty() }
+        when (fn) {
+            "translate" -> {
+                val dx = args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                val dy = args.getOrNull(1)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                out.add(CssTransformStep.Translate(dx, dy))
+            }
+            "translateX" -> {
+                val dx = args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                out.add(CssTransformStep.Translate(dx, 0f))
+            }
+            "translateY" -> {
+                val dy = args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                out.add(CssTransformStep.Translate(0f, dy))
+            }
+            "rotate" -> {
+                val deg = args.getOrNull(0)?.removeSuffix("deg")?.toFloatOrNull() ?: 0f
+                if (args.size == 3) {
+                    val cx = args.getOrNull(1)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                    val cy = args.getOrNull(2)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
+                    out.add(CssTransformStep.Translate(cx, cy))
+                    out.add(CssTransformStep.Rotate(deg))
+                    out.add(CssTransformStep.Translate(-cx, -cy))
+                } else {
+                    out.add(CssTransformStep.Rotate(deg))
+                }
+            }
+            "scale" -> {
+                val s0 = args.getOrNull(0)?.toFloatOrNull() ?: 1f
+                val s1 = args.getOrNull(1)?.toFloatOrNull() ?: s0
+                out.add(CssTransformStep.Scale(s0, s1))
+            }
+            "scaleX" -> {
+                val sx = args.getOrNull(0)?.toFloatOrNull() ?: 1f
+                out.add(CssTransformStep.Scale(sx, 1f))
+            }
+            "scaleY" -> {
+                val sy = args.getOrNull(0)?.toFloatOrNull() ?: 1f
+                out.add(CssTransformStep.Scale(1f, sy))
+            }
+        }
+    }
+    return out
+}
+
+/**
+ * Evaluates an ordered CSS 2D `transform` function list around the CSS default `transform-origin: 50% 50%`
+ * (`T(cx, cy) * F_1 * F_2 * ... * F_n * T(-cx, -cy)`), preserving exact non-commutative matrix multiplication order.
+ */
+internal fun evaluateCssTransformMatrix(
+    steps: List<CssTransformStep>,
+    widthPx: Double,
+    heightPx: Double,
+    density: Double = 1.0,
+): PortableV6Spec.Affine2D {
+    if (steps.isEmpty()) return PortableV6Spec.Affine2D.IDENTITY
+    val cx = widthPx * 0.5
+    val cy = heightPx * 0.5
+    var m = PortableV6Spec.Affine2D(1.0, 0.0, 0.0, 1.0, cx, cy)
+    for (step in steps) {
+        val stepMatrix = when (step) {
+            is CssTransformStep.Translate -> PortableV6Spec.Affine2D(1.0, 0.0, 0.0, 1.0, step.dxDp * density, step.dyDp * density)
+            is CssTransformStep.Scale -> PortableV6Spec.Affine2D(step.sx.toDouble(), 0.0, 0.0, step.sy.toDouble(), 0.0, 0.0)
+            is CssTransformStep.Rotate -> {
+                val rad = step.degrees.toDouble() * kotlin.math.PI / 180.0
+                val c = kotlin.math.cos(rad)
+                val s = kotlin.math.sin(rad)
+                PortableV6Spec.Affine2D(c, s, -s, c, 0.0, 0.0)
+            }
+        }
+        m = m.times(stepMatrix)
+    }
+    return m.times(PortableV6Spec.Affine2D(1.0, 0.0, 0.0, 1.0, -cx, -cy))
 }
 
 private fun Modifier.applyCatalogMotionAndSize(props: JsonObject): Modifier {
     var m = this
-    val opacityVal = (props["opacity"] as? JsonPrimitive)?.doubleOrNull
-    if (opacityVal != null) {
-        m = m.alpha(opacityVal.toFloat().coerceIn(0f, 1f))
-    }
-    val transformRaw = (props["transform"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-    if (!transformRaw.isNullOrBlank()) {
-        var tx = 0f
-        var ty = 0f
-        var rotZ = 0f
-        var sx = 1f
-        var sy = 1f
-        for (match in Regex("([a-zA-Z]+)\\(([^)]+)\\)").findAll(transformRaw)) {
-            val fn = match.groupValues[1]
-            val args = match.groupValues[2].split(Regex("[\\s,]+")).filter { it.isNotEmpty() }
-            when (fn) {
-                "translate" -> {
-                    tx += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
-                    ty += args.getOrNull(1)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
-                }
-                "translateX" -> tx += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
-                "translateY" -> ty += args.getOrNull(0)?.removeSuffix("px")?.toFloatOrNull() ?: 0f
-                "rotate" -> rotZ += args.getOrNull(0)?.removeSuffix("deg")?.toFloatOrNull() ?: 0f
-                "scale" -> {
-                    val s0 = args.getOrNull(0)?.toFloatOrNull() ?: 1f
-                    val s1 = args.getOrNull(1)?.toFloatOrNull() ?: s0
-                    sx *= s0
-                    sy *= s1
-                }
-                "scaleX" -> sx *= args.getOrNull(0)?.toFloatOrNull() ?: 1f
-                "scaleY" -> sy *= args.getOrNull(0)?.toFloatOrNull() ?: 1f
-            }
-        }
-        m = m.graphicsLayer {
-            translationX = tx * density
-            translationY = ty * density
-            rotationZ = rotZ
-            scaleX = sx
-            scaleY = sy
-        }
-    }
     val w = (props["width"] as? JsonPrimitive)?.doubleOrNull
     val h = (props["height"] as? JsonPrimitive)?.doubleOrNull
     val minH = (props["minHeight"] as? JsonPrimitive)?.doubleOrNull
     if (w != null) m = m.width(w.dp)
     if (h != null) m = m.height(h.dp)
     if (minH != null) m = m.heightIn(min = minH.dp)
+    val opacityVal = (props["opacity"] as? JsonPrimitive)?.doubleOrNull
+    if (opacityVal != null) {
+        m = m.alpha(opacityVal.toFloat().coerceIn(0f, 1f))
+    }
+    val transformSteps = parseCssTransformSteps((props["transform"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
+    if (transformSteps.isNotEmpty()) {
+        m = m.drawWithContent {
+            val d = density
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            withTransform({
+                translate(left = cx, top = cy)
+                for (step in transformSteps) {
+                    when (step) {
+                        is CssTransformStep.Translate -> translate(left = step.dxDp * d, top = step.dyDp * d)
+                        is CssTransformStep.Rotate -> rotate(degrees = step.degrees, pivot = Offset.Zero)
+                        is CssTransformStep.Scale -> scale(scaleX = step.sx, scaleY = step.sy, pivot = Offset.Zero)
+                    }
+                }
+                translate(left = -cx, top = -cy)
+            }) {
+                this@drawWithContent.drawContent()
+            }
+        }
+    }
     return m
 }
 
@@ -1932,7 +2240,7 @@ private fun initialsFromName(name: String): String {
 @OptIn(ExperimentalLayoutApi::class)
 val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegistry {
     component("Stack") {
-        val gapDp = resolveGapDp(stringProp("gap", "sm"))
+        val gapDp = resolveGapDp(stringProp("gap", "md"))
         val align = stringProp("align", "stretch")
         val hAlign = when (align) {
             "start" -> Alignment.Start
@@ -1940,10 +2248,11 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             "end" -> Alignment.End
             else -> Alignment.Start
         }
-        var mod = Modifier.applyCatalogMotionAndSize(props)
+        var mod: Modifier = Modifier
         if ("width" !in props && align == "stretch") {
             mod = mod.fillMaxWidth()
         }
+        mod = mod.applyCatalogMotionAndSize(props)
         Column(
             modifier = mod.testTag("sprout-stack:${element.id}"),
             verticalArrangement = Arrangement.spacedBy(gapDp),
@@ -1969,8 +2278,9 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             "end" -> Arrangement.spacedBy(gapDp, Alignment.End)
             else -> Arrangement.spacedBy(gapDp, Alignment.Start)
         }
-        var mod = Modifier.applyCatalogMotionAndSize(props)
+        var mod: Modifier = Modifier
         if ("width" !in props) mod = mod.fillMaxWidth()
+        mod = mod.applyCatalogMotionAndSize(props)
         if (wrap) {
             FlowRow(
                 modifier = mod.testTag("sprout-row:${element.id}"),
@@ -2276,7 +2586,6 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                 nodeId = element.id,
                 enabled = !disabled,
                 placeholder = placeholder,
-                inputType = inputType,
                 onValueCommitted = { nextText ->
                     val cpLen = nextText.codePointCount(0, nextText.length)
                     if (cpLen > 4_000) {
@@ -2314,6 +2623,8 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                         }
                     }
                 },
+                inputType = inputType,
+                isControlled = "value" in props,
             )
             if (overLimitCodePoints != null) {
                 BasicText(
@@ -2721,11 +3032,12 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             text = textChildrenJoined().ifEmpty { href },
             style = TextStyle(fontSize = 14.sp, color = fg, fontWeight = weight, textDecoration = deco),
             modifier = Modifier
-                .clickable {
+                .clickable(enabled = interactionEnabled && (href.isNotEmpty() || hasEvent("click"))) {
+                    if (hasEvent("click")) {
+                        emitUserEvent("click")
+                    }
                     if (href.isNotEmpty() && onOpenLinkRequest != null) {
                         onOpenLinkRequest.invoke(href)
-                    } else if (hasEvent("click")) {
-                        emitUserEvent("click")
                     }
                 }
                 .testTag("sprout-link:${element.id}"),

@@ -64,7 +64,6 @@ val SUPPORTED_KOTLIN_PRIMITIVES_VERSIONS: Set<String> = setOf(DEFAULT_PORTABLE_P
 
 data class ValidateFrameOptions(
     val profile: ValidationProfile = ValidationProfile.PORTABLE_V1,
-    val primitivesVersion: String = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
     val portableSpecMode: PortableSpecMode = PortableSpecMode.V6_STRICT,
     val strictNullItems: Boolean = true,
     val idPrefix: String = "t-",
@@ -79,6 +78,7 @@ data class ValidateFrameOptions(
     val maxNodes: Int = ProtocolLimits.MAX_NODES,
     val maxItems: Int = ProtocolLimits.MAX_ITEMS,
     val maxDepth: Int = ProtocolLimits.MAX_DEPTH,
+    val primitivesVersion: String = DEFAULT_PORTABLE_PRIMITIVES_VERSION,
 )
 
 data class ValidatedPart(

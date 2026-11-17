@@ -6,12 +6,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -402,7 +406,9 @@ class SproutComposeRendererTest {
                         <clipPath id="badgeClip">
                           <rect x={0} y={0} width={250} height={85} rx={8} />
                         </clipPath>
-                        <mask id="chartMask" x={0} y={0} width={260} height={90} />
+                        <mask id="chartMask" x={0} y={0} width={260} height={90}>
+                          <rect x={0} y={0} width={260} height={90} fill="#ffffff" />
+                        </mask>
                       </defs>
                       <g>
                         <ellipse cx={45} cy={45} rx={34} ry={24} fill="url(#glow)" clipPath="url(#badgeClip)" mask="url(#chartMask)" />
@@ -480,6 +486,301 @@ class SproutComposeRendererTest {
                 onNodeWithText("Metrics Panel Active").assertExists()
             }
         }
+    }
+
+    @Test
+    fun svgMaskLuminanceCompositingHidesEmptyAndBlackMasksAndAttenuatesPartialAndTranslucentMasks() {
+        SproutEngine.prepare().use { engine ->
+            fun renderMaskedBitmap(maskInnerJsx: String): Bitmap {
+                val jsx = """
+                    export default function MaskedSvg() {
+                      return (
+                        <svg width={100} height={60} viewBox="0 0 100 60">
+                          <defs>
+                            <mask id="m" x={0} y={0} width={100} height={60}>
+                              $maskInnerJsx
+                            </mask>
+                          </defs>
+                          <polygon points="0,0 100,0 100,60 0,60" fill="#ff0000" mask="url(#m)" />
+                        </svg>
+                      );
+                    }
+                """.trimIndent()
+                return engine.createSurface("mask-test", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val commit = surface.setSource(1, jsx, finished = true)
+                    assertTrue(commit.diagnostics.isEmpty(), "Unexpected diagnostics: ${commit.diagnostics}")
+                    val img = ImageComposeScene(100, 60, Density(1f)) {
+                        SproutComposeRenderer(frame = commit.frame)
+                    }.use { scene -> scene.render() }
+                    Bitmap.makeFromImage(img)
+                }
+            }
+
+            fun argbComponents(bmp: Bitmap, x: Int, y: Int): IntArray {
+                val c = bmp.getColor(x, y)
+                return intArrayOf((c ushr 24) and 0xFF, (c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF)
+            }
+
+            // 1. Empty `<mask>` -> luminance 0 everywhere -> target red rect is completely hidden (alpha == 0)
+            val emptyBmp = renderMaskedBitmap("")
+            assertEquals(0, argbComponents(emptyBmp, 25, 30)[0], "Empty mask must hide left half")
+            assertEquals(0, argbComponents(emptyBmp, 75, 30)[0], "Empty mask must hide right half")
+
+            // 2. Opaque black `<mask>` -> luminance 0 -> target red rect is completely hidden
+            val blackBmp = renderMaskedBitmap("""<rect x={0} y={0} width={100} height={60} fill="#000000" />""")
+            assertEquals(0, argbComponents(blackBmp, 25, 30)[0], "Black mask must hide left half")
+            assertEquals(0, argbComponents(blackBmp, 75, 30)[0], "Black mask must hide right half")
+
+            // 3. Opaque white `<mask>` -> luminance 1 -> target red rect is fully visible on both halves
+            val whiteBmp = renderMaskedBitmap("""<rect x={0} y={0} width={100} height={60} fill="#ffffff" />""")
+            val whiteLeft = argbComponents(whiteBmp, 25, 30)
+            val whiteRight = argbComponents(whiteBmp, 75, 30)
+            assertTrue(whiteLeft[0] >= 250 && whiteLeft[1] >= 250 && whiteLeft[2] == 0 && whiteLeft[3] == 0, "Expected opaque red at left, got ${whiteLeft.toList()}")
+            assertTrue(whiteRight[0] >= 250 && whiteRight[1] >= 250 && whiteRight[2] == 0 && whiteRight[3] == 0, "Expected opaque red at right, got ${whiteRight.toList()}")
+
+            // 4. Half-width white `<mask>` (`x=0..50`) -> left half is opaque red, right half (`x=75`) is completely hidden
+            val halfBmp = renderMaskedBitmap("""<rect x={0} y={0} width={50} height={60} fill="#ffffff" />""")
+            val halfLeft = argbComponents(halfBmp, 25, 30)
+            val halfRight = argbComponents(halfBmp, 75, 30)
+            assertTrue(halfLeft[0] >= 250 && halfLeft[1] >= 250, "Left half under white mask must be red, got ${halfLeft.toList()}")
+            assertEquals(0, halfRight[0], "Right half outside white mask shape must be hidden, got ${halfRight.toList()}")
+
+            // 5. Semi-transparent white `<mask>` (`opacity={0.5}`) -> target alpha attenuated to ~50% (`alpha * luminance`)
+            val semiBmp = renderMaskedBitmap("""<rect x={0} y={0} width={100} height={60} fill="#ffffff" opacity={0.5} />""")
+            val semiMid = argbComponents(semiBmp, 50, 30)
+            assertTrue(semiMid[0] in 110..145 && semiMid[1] >= 240, "50% white mask must attenuate alpha to ~128, got ${semiMid.toList()}")
+        }
+    }
+
+    @Test
+    fun svgCatalogChildShapesDispatchNodeAwareClicksAndEnforceDisabledAndStaleGuards() = runComposeUiTest {
+        val jsx = """
+            export default function InteractiveSvg() {
+              const [ellipseHits, setEllipseHits] = useSharedState("ellipseHits", 0);
+              const [polyHits, setPolyHits] = useSharedState("polyHits", 0);
+              return (
+                <Stack>
+                  <Text>e:{ellipseHits} p:{polyHits}</Text>
+                  <svg width={160} height={80} viewBox="0 0 160 80">
+                    <ellipse cx={45} cy={40} rx={25} ry={20} fill="#2563eb" onClick={() => setEllipseHits(ellipseHits + 1)} />
+                    <polygon points="110,15 150,15 130,65" fill="#16a34a" onClick={() => setPolyHits(polyHits + 1)} />
+                  </svg>
+                </Stack>
+              );
+            }
+        """.trimIndent()
+
+        SproutEngine.prepare().use { engine ->
+            engine.createSurface("svg-clicks", catalog = RAFT_UI_CATALOG).use { surface ->
+                val ready = surface.setSource(1, jsx, finished = true)
+                assertTrue(ready.diagnostics.isEmpty())
+
+                var liveFrame by mutableStateOf(ready.frame)
+                var liveInteractive by mutableStateOf(true)
+                val dispatchedEvents = ArrayList<SproutDispatchedEvent>()
+
+                fun findSvgTag(): String {
+                    fun scan(nodes: List<TreeNode>): String? {
+                        for (n in nodes) {
+                            if (n is TreeNode.Element) {
+                                if (n.type == "svg") return "sprout-svg:${n.id}"
+                                scan(n.children)?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    return assertNotNull(scan(liveFrame.root))
+                }
+
+                setContent {
+                    SproutHostFrame(
+                        frame = liveFrame,
+                        interactionEnabled = liveInteractive,
+                        onEvent = { ev ->
+                            dispatchedEvents.add(ev)
+                            liveFrame = surface.dispatch(
+                                nodeId = ev.nodeId,
+                                eventName = ev.eventName,
+                                targetFrameRevision = ev.frameRevision,
+                                targetRuntimeEpoch = ev.runtimeEpoch,
+                                arguments = ev.arguments,
+                            ).frame
+                        },
+                    )
+                }
+                waitForIdle()
+                onNodeWithText("e:0 p:0").assertExists()
+
+                // 1. Tap empty corner `(5, 5)` outside both catalog shapes -> no handler fires
+                onNodeWithTag(findSvgTag()).performTouchInput {
+                    click(Offset(width * (5f / 160f), height * (5f / 80f)))
+                }
+                waitForIdle()
+                assertEquals(0, dispatchedEvents.size)
+                onNodeWithText("e:0 p:0").assertExists()
+
+                // 2. Tap inside `<ellipse>` `(45, 40)` -> dispatches `<ellipse>` child click (`e:1 p:0`)
+                onNodeWithTag(findSvgTag()).performTouchInput {
+                    click(Offset(width * (45f / 160f), height * (40f / 80f)))
+                }
+                waitForIdle()
+                assertEquals(1, dispatchedEvents.size)
+                val firstEllipseEvent = dispatchedEvents.first()
+                onNodeWithText("e:1 p:0").assertExists()
+
+                // 3. Tap inside `<polygon>` `(130, 35)` -> dispatches `<polygon>` child click (`e:1 p:1`)
+                onNodeWithTag(findSvgTag()).performTouchInput {
+                    click(Offset(width * (130f / 160f), height * (35f / 80f)))
+                }
+                waitForIdle()
+                assertEquals(2, dispatchedEvents.size)
+                assertTrue(dispatchedEvents[0].nodeId != dispatchedEvents[1].nodeId, "Ellipse and polygon must dispatch distinct child nodeIds")
+                onNodeWithText("e:1 p:1").assertExists()
+
+                // 4. Interaction disabled (`interactionEnabled = false`) -> taps emit zero events
+                liveInteractive = false
+                waitForIdle()
+                onNodeWithTag(findSvgTag()).performTouchInput {
+                    click(Offset(width * (45f / 160f), height * (40f / 80f)))
+                }
+                waitForIdle()
+                assertEquals(2, dispatchedEvents.size)
+                onNodeWithText("e:1 p:1").assertExists()
+
+                // 5. Replaying the earlier child SVG event against the newer committed frameRevision is refused with `STALE_EVENT`
+                val staleReplay = surface.dispatch(
+                    nodeId = firstEllipseEvent.nodeId,
+                    eventName = firstEllipseEvent.eventName,
+                    targetFrameRevision = firstEllipseEvent.frameRevision,
+                    targetRuntimeEpoch = firstEllipseEvent.runtimeEpoch,
+                    arguments = firstEllipseEvent.arguments,
+                )
+                assertFalse(staleReplay.changed)
+                assertEquals(listOf("STALE_EVENT"), staleReplay.diagnostics.map { it.code })
+            }
+        }
+    }
+
+    @Test
+    fun catalogCssTransformPreservesNonCommutingScaleTranslateAndRotateTranslateOrder() {
+        // 1. Algebraic coordinate check around default CSS 50% 50% center `(10, 10)` on a `20x20` box
+        val scaleThenTranslate = evaluateCssTransformMatrix(
+            parseCssTransformSteps("scale(2, 2) translate(30px, 0px)"),
+            widthPx = 20.0,
+            heightPx = 20.0,
+            density = 1.0,
+        )
+        val translateThenScale = evaluateCssTransformMatrix(
+            parseCssTransformSteps("translate(30px, 0px) scale(2, 2)"),
+            widthPx = 20.0,
+            heightPx = 20.0,
+            density = 1.0,
+        )
+        val (stX, stY) = scaleThenTranslate.mapPoint(10.0, 10.0)
+        val (tsX, tsY) = translateThenScale.mapPoint(10.0, 10.0)
+        assertTrue(kotlin.math.abs(stX - 70.0) < 1e-4 && kotlin.math.abs(stY - 10.0) < 1e-4, "scale(2) translate(30px,0) must shift center by +60px to (70,10), got ($stX,$stY)")
+        assertTrue(kotlin.math.abs(tsX - 40.0) < 1e-4 && kotlin.math.abs(tsY - 10.0) < 1e-4, "translate(30px,0) scale(2) must shift center by +30px to (40,10), got ($tsX,$tsY)")
+
+        val rotateThenTranslate = evaluateCssTransformMatrix(
+            parseCssTransformSteps("rotate(90deg) translate(30px, 0px)"),
+            widthPx = 20.0,
+            heightPx = 20.0,
+            density = 1.0,
+        )
+        val translateThenRotate = evaluateCssTransformMatrix(
+            parseCssTransformSteps("translate(30px, 0px) rotate(90deg)"),
+            widthPx = 20.0,
+            heightPx = 20.0,
+            density = 1.0,
+        )
+        val (rtX, rtY) = rotateThenTranslate.mapPoint(10.0, 10.0)
+        val (trX, trY) = translateThenRotate.mapPoint(10.0, 10.0)
+        assertTrue(kotlin.math.abs(rtX - 10.0) < 1e-4 && kotlin.math.abs(rtY - 40.0) < 1e-4, "rotate(90deg) translate(30px,0) must move center down to (10,40), got ($rtX,$rtY)")
+        assertTrue(kotlin.math.abs(trX - 40.0) < 1e-4 && kotlin.math.abs(trY - 10.0) < 1e-4, "translate(30px,0) rotate(90deg) must move center right to (40,10), got ($trX,$trY)")
+
+        // 2. Real Skia `ImageComposeScene` pixel assertions for non-commuting scale+translate and rotate+translate
+        SproutEngine.prepare().use { engine ->
+            fun renderTransformedBox(transformExpr: String): Bitmap {
+                val jsx = """
+                    export default function MotionBox() {
+                      return (
+                        <Box width={120} height={80}>
+                          <Box width={20} height={20} transform="$transformExpr">
+                            <div style={{ width: 20, height: 20, backgroundColor: "#ff0000" }} />
+                          </Box>
+                        </Box>
+                      );
+                    }
+                """.trimIndent()
+                return engine.createSurface("transform-order", catalog = RAFT_UI_CATALOG).use { surface ->
+                    val commit = surface.setSource(1, jsx, finished = true)
+                    assertTrue(commit.diagnostics.isEmpty(), "Unexpected diagnostics: ${commit.diagnostics}")
+                    val img = ImageComposeScene(120, 80, Density(1f)) {
+                        SproutComposeRenderer(frame = commit.frame)
+                    }.use { scene -> scene.render() }
+                    Bitmap.makeFromImage(img)
+                }
+            }
+
+            fun isRed(bmp: Bitmap, x: Int, y: Int): Boolean {
+                val c = bmp.getColor(x, y)
+                val a = (c ushr 24) and 0xFF
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                return a >= 240 && r >= 240 && g < 20 && b < 20
+            }
+
+            // `scale(2) translate(30px, 0px)` spans x=[50..90], y=[-10..30] -> `(80, 10)` is red, `(30, 10)` is unpainted
+            val bmpScaleTranslate = renderTransformedBox("scale(2) translate(30px, 0px)")
+            assertTrue(isRed(bmpScaleTranslate, 80, 10), "scale(2) translate(30px,0) must paint red at x=80")
+            assertFalse(isRed(bmpScaleTranslate, 30, 10), "scale(2) translate(30px,0) must NOT paint at x=30")
+
+            // `translate(30px, 0px) scale(2)` spans x=[20..60], y=[-10..30] -> `(30, 10)` is red, `(80, 10)` is unpainted
+            val bmpTranslateScale = renderTransformedBox("translate(30px, 0px) scale(2)")
+            assertTrue(isRed(bmpTranslateScale, 30, 10), "translate(30px,0) scale(2) must paint red at x=30")
+            assertFalse(isRed(bmpTranslateScale, 80, 10), "translate(30px,0) scale(2) must NOT paint at x=80")
+
+            // `rotate(90deg) translate(30px, 0px)` moves box center to `(10, 40)` vs `translate(30px, 0px) rotate(90deg)` at `(40, 10)`
+            val bmpRotateTranslate = renderTransformedBox("rotate(90deg) translate(30px, 0px)")
+            assertTrue(isRed(bmpRotateTranslate, 10, 40), "rotate(90deg) translate(30px,0) must paint red at (10,40)")
+            assertFalse(isRed(bmpRotateTranslate, 40, 10), "rotate(90deg) translate(30px,0) must NOT paint at (40,10)")
+
+            val bmpTranslateRotate = renderTransformedBox("translate(30px, 0px) rotate(90deg)")
+            assertTrue(isRed(bmpTranslateRotate, 40, 10), "translate(30px,0) rotate(90deg) must paint red at (40,10)")
+            assertFalse(isRed(bmpTranslateRotate, 10, 40), "translate(30px,0) rotate(90deg) must NOT paint at (10,40)")
+        }
+    }
+
+    @Test
+    fun imeSafeTextFieldPreservesLegacyPositionalSignatureAndSupportsNamedInputType() = runComposeUiTest {
+        val committed = ArrayList<String>()
+        val injectedState = mutableStateOf(TextFieldValue("custom", TextRange(6)))
+
+        setContent {
+            androidx.compose.foundation.layout.Column {
+                // Legacy 5-arg positional call (before `inputType` existed)
+                ImeSafeTextField("seed-1", "legacy-pos-5", true, "hint-1", { committed.add("p5:$it") })
+                // Legacy 6-arg positional call with `externalValueState`
+                ImeSafeTextField("custom", "legacy-pos-6", true, "hint-2", { committed.add("p6:$it") }, injectedState)
+                // New named `inputType` + `isControlled` call
+                ImeSafeTextField(
+                    controlledValue = "",
+                    nodeId = "named-password",
+                    onValueCommitted = { committed.add("pwd:$it") },
+                    inputType = "password",
+                    isControlled = false,
+                )
+            }
+        }
+        waitForIdle()
+
+        onNodeWithTag("sprout-input:legacy-pos-5").performTextReplacement("alpha")
+        onNodeWithTag("sprout-input:named-password").performTextReplacement("s3cr3t")
+        waitForIdle()
+
+        assertTrue("p5:alpha" in committed, "Expected legacy 5-arg positional callback to fire, got $committed")
+        assertTrue("pwd:s3cr3t" in committed, "Expected named password callback to fire, got $committed")
     }
 
     private fun Image.nonWhiteInkRatio(): Double {

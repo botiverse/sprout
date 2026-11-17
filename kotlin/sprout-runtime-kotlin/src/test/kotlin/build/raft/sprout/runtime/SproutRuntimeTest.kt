@@ -694,6 +694,9 @@ class SproutRuntimeTest {
                         expect["epoch"]?.jsonPrimitive?.longOrNull?.let { expEpoch ->
                             assertEquals(expEpoch, surface.currentCommittedFrame.runtimeEpoch, "$ctx epoch")
                         }
+                        expect["stateRevision"]?.jsonPrimitive?.longOrNull?.let { expStateRev ->
+                            assertEquals(expStateRev, surface.currentCommittedFrame.stateRevision, "$ctx stateRevision")
+                        }
                         if ("generation" in expect) {
                             val expGen = expect["generation"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
                             assertEquals(expGen, surface.currentCommittedFrame.surfaceGeneration, "$ctx generation")
@@ -1350,6 +1353,25 @@ class SproutRuntimeTest {
             assertEquals(
                 DroppedOperationReason.NEUTRAL_WITHDRAWN_MESSAGE,
                 DroppedOperationReason.describeForUser("custom-host-reason"),
+            )
+
+            // 7. Full prop-schema equivalence between TS `packages/catalog-raft-ui/dist/catalog.js` and Kotlin `RAFT_UI_CATALOG`
+            val tsCatalogDist = File(System.getProperty("user.dir") ?: ".")
+                .let { cwd ->
+                    listOf(
+                        File(cwd, "../packages/catalog-raft-ui/dist/catalog.js"),
+                        File(cwd, "../../packages/catalog-raft-ui/dist/catalog.js"),
+                    ).first { it.isFile }
+                }
+            val iifeScript = tsCatalogDist.readText().substringBefore("\nexport {") + "\nJSON.stringify(RAFT_UI_CATALOG);"
+            val tsCatalogJson = com.dokar.quickjs.QuickJs.create(kotlinx.coroutines.Dispatchers.Unconfined).use { vm ->
+                SyncQuickJs.evalSync<String>(vm, 500L, "test", iifeScript)
+            }
+            val parsedTsCatalog = Catalog.fromJson(Json.parseToJsonElement(tsCatalogJson).jsonObject)
+            assertEquals(
+                parsedTsCatalog,
+                build.raft.sprout.protocol.RAFT_UI_CATALOG,
+                "Kotlin RAFT_UI_CATALOG must equal TS RAFT_UI_CATALOG across every component, prop schema, event, and constraint",
             )
         }
     }

@@ -3566,6 +3566,198 @@
      }
     }
    ]
+  },
+  {
+   "name": "an action result that commits a newer state re-renders the guest, withdraws pending overlays, fences old writes, and refuses duplicate or stale results",
+   "ruling": "5 (revisionFence) / 6 (concurrent state from action result)",
+   "description": "A waiting action returns committedStateRevision 3 and { v: 10 } while two local writes (v: 1, v: 2) computed on revision 1 are pending. The session treats the action's committed state as a confirmed state from elsewhere: it advances stateRevision to 3, withdraws the pending overlays with concurrent-state (STATE_CONFLICT), fences the unanswered base-1 write under revisionFence, and synchronously re-renders the guest so the tree immediately shows v 10 (changed: true). Clicking inc next proposes v: 11 at baseRevision 3 instead of overwriting 10 with 1. Duplicate and unknown requestIds emit STALE_RECEIPT without altering the tree; a second waiting action whose committedStateRevision is older than 3 settles cleanly without rolling state backwards.",
+   "options": {
+    "initialState": {
+     "revision": 1,
+     "state": {
+      "v": 0
+     }
+    },
+    "stateGuarantees": {
+     "revisionFence": true
+    }
+   },
+   "steps": [
+    {
+     "do": "setSource",
+     "revision": 1,
+     "finished": true,
+     "source": "export default function A() {\n  const [v, setV] = useSharedState(\"v\", 0);\n  return <Stack><Button onClick={() => setV(v + 1)}>inc</Button><Button onClick={() => raft.reply(\"sync\")}>act</Button><Text> v {v}</Text></Stack>;\n}\n",
+     "expect": {
+      "status": "ready",
+      "stateRevision": 1,
+      "text": "incact v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "act",
+     "expect": {
+      "effects": [
+       {
+        "type": "emitAction",
+        "action": "reply",
+        "expectedStateRevision": 1
+       }
+      ],
+      "text": "incact v 0"
+     }
+    },
+    {
+     "do": "click",
+     "label": "act",
+     "expect": {
+      "effects": [
+       {
+        "type": "emitAction",
+        "action": "reply",
+        "expectedStateRevision": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 1,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 1
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "incact v 1"
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "effects": [],
+      "pending": 2,
+      "text": "incact v 2"
+     }
+    },
+    {
+     "do": "result",
+     "receipt": {
+      "requestId": "$request:0",
+      "status": "done",
+      "committedStateRevision": 3,
+      "state": {
+       "v": 10
+      }
+     },
+     "expect": {
+      "changed": true,
+      "stateRevision": 3,
+      "codes": [
+       "STATE_CONFLICT"
+      ],
+      "droppedCount": 2,
+      "droppedReasons": [
+       "concurrent-state",
+       "concurrent-state"
+      ],
+      "pending": 0,
+      "text": "incact v 10"
+     }
+    },
+    {
+     "do": "click",
+     "label": "inc",
+     "expect": {
+      "changed": true,
+      "stateRevision": 3,
+      "effects": [
+       {
+        "type": "proposeState",
+        "baseRevision": 3,
+        "operations": [
+         {
+          "op": "set",
+          "key": "v",
+          "value": 11
+         }
+        ]
+       }
+      ],
+      "pending": 1,
+      "text": "incact v 11"
+     }
+    },
+    {
+     "do": "result",
+     "receipt": {
+      "requestId": "$request:0",
+      "status": "done",
+      "committedStateRevision": 4,
+      "state": {
+       "v": 99
+      }
+     },
+     "expect": {
+      "changed": false,
+      "codes": [
+       "STALE_RECEIPT"
+      ],
+      "stateRevision": 3,
+      "pending": 1,
+      "text": "incact v 11"
+     }
+    },
+    {
+     "do": "result",
+     "receipt": {
+      "requestId": "req-never-sent",
+      "status": "done",
+      "committedStateRevision": 5,
+      "state": {
+       "v": 99
+      }
+     },
+     "expect": {
+      "changed": false,
+      "codes": [
+       "STALE_RECEIPT"
+      ],
+      "stateRevision": 3,
+      "pending": 1,
+      "text": "incact v 11"
+     }
+    },
+    {
+     "do": "result",
+     "receipt": {
+      "requestId": "$request:1",
+      "status": "done",
+      "committedStateRevision": 2,
+      "state": {
+       "v": 5
+      }
+     },
+     "expect": {
+      "changed": false,
+      "codes": [],
+      "stateRevision": 3,
+      "pending": 1,
+      "text": "incact v 11"
+     }
+    }
+   ]
   }
  ],
  "eventArguments": {

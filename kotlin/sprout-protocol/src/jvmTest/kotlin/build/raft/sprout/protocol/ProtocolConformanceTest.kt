@@ -1107,5 +1107,25 @@ class ProtocolConformanceTest {
         )
         assertTrue(v1Res.isAccepted)
         assertEquals(listOf("PROP_DROPPED"), v1Res.diagnostics.map { it.code })
+
+        // Source-compatibility guard (P11-5): legacy positional constructor, destructuring, and positional `.copy(...)`
+        val legacyPositionalOpts = ValidateFrameOptions(
+            ValidationProfile.PORTABLE_V1,
+            PortableSpecMode.V6_STRICT,
+            false,
+            "legacy-",
+        )
+        val (pProfile, pSpecMode, pStrictNull, pPrefix) = legacyPositionalOpts
+        assertEquals(ValidationProfile.PORTABLE_V1, pProfile)
+        assertEquals(PortableSpecMode.V6_STRICT, pSpecMode)
+        assertFalse(pStrictNull)
+        assertEquals("legacy-", pPrefix)
+        assertEquals(DEFAULT_PORTABLE_PRIMITIVES_VERSION, legacyPositionalOpts.primitivesVersion)
+
+        val copiedLegacyOpts = legacyPositionalOpts.copy(ValidationProfile.WEB_OPEN_V1, PortableSpecMode.SCHEMA_COMPAT)
+        assertEquals(ValidationProfile.WEB_OPEN_V1, copiedLegacyOpts.profile)
+        assertEquals(PortableSpecMode.SCHEMA_COMPAT, copiedLegacyOpts.portableSpecMode)
+        val copiedNamedPrimitives = legacyPositionalOpts.copy(primitivesVersion = "portable-primitives/2")
+        assertEquals("portable-primitives/2", copiedNamedPrimitives.primitivesVersion)
     }
 }

@@ -115,7 +115,10 @@ describe("compare-and-set", () => {
     app.propose(A, set(id, "o1", 0, "x", 1));
     app.propose(A, set(id, "o1", 0, "x", 1)); // a retry: no second push
     app.propose(B, set(id, "o2", 0, "x", 2)); // a conflict: no push
-    expect(events.filter((e) => e.type === "snapshot")).toEqual([{ type: "snapshot", identity: id, revision: 1, state: { x: 1 }, origin: { actorId: A, operationId: "o1" } }]);
+    // `committed` depends on whether the platform syncs the data directory: committedRecord.test.ts covers it.
+    const snapshots = events.filter((e) => e.type === "snapshot");
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toMatchObject({ type: "snapshot", identity: id, revision: 1, state: { x: 1 }, origin: { actorId: A, operationId: "o1" } });
     // A viewer that connects later gets the current snapshot first, and nothing for another scope.
     const late: ServerEvent[] = [];
     app.subscribe("msg-1", (event) => late.push(event));

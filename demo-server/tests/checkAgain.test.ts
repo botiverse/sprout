@@ -29,13 +29,17 @@ import { cleanDirs, tempDir } from "./helpers";
 /** The bounds the pane is given for asking again; undefined: the page's own (hostAdapter.ts, PAGE_RETRY_BUDGET). */
 const budget = vi.hoisted(() => ({
   current: undefined as { maxAttempts?: number; maxElapsedMs?: number } | undefined,
+  /** After how long without an answer a request is "unconfirmed" (undefined: the page's own, 10 s). */
+  uncertainAfterMs: undefined as number | undefined,
+  /** Which snapshots the pane declares the guarantee for (undefined: the page's own, hostAdapter.ts PUSH_GUARANTEE). */
+  pushGuarantee: undefined as "live-pushes" | "none" | undefined,
   /** Every pane the blocks made (their bridges), for a test that plays the HOST towards one. */
   panes: [] as { bridge: { suspendExternalCapabilities(options: { cause: "authentication" | "authorization" | "host-policy" | "unknown"; reason: string }): void; resumeExternalCapabilities(): void } }[],
 }));
 vi.mock("../../demo/src/hostAdapter", async (original) => {
   const real = await original<typeof import("../../demo/src/hostAdapter")>();
   return { ...real, createPaneHost: (options: Parameters<typeof real.createPaneHost>[0]) => {
-    const made = real.createPaneHost({ ...options, ...(budget.current ? { retryBudget: budget.current } : {}) });
+    const made = real.createPaneHost({ ...options, ...(budget.current ? { retryBudget: budget.current } : {}), ...(budget.uncertainAfterMs ? { uncertainAfterMs: budget.uncertainAfterMs } : {}), ...(budget.pushGuarantee ? { pushGuarantee: budget.pushGuarantee } : {}) });
     budget.panes.push(made);
     return made;
   } };
@@ -107,6 +111,8 @@ beforeEach(() => {
   fake.refuse = new Map();
   budget.current = undefined;
   budget.panes.length = 0;
+  budget.uncertainAfterMs = undefined;
+  budget.pushGuarantee = undefined;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
@@ -1126,42 +1132,88 @@ describe("the interface's own INITIALISATION without an answer (real surface, se
     await until(() => block.text().includes("Ticked.") && block.line() === null, "the tick in the interface, and the line gone", block.container);
   });
 
-  it("a SECOND VIEWER opens the same interface while the first viewer's initialisation is unanswered: the state is created ONCE (by the second), the second's change is saved once and SEEN by the first, the first's notice stays until its own request is answered ('Check again'), which then ends without a refusal; both end on the same state and revision", async () => {
-    const { a, block: first } = await uninitialised("request");
-    const by = () => sent.map((request, index) => `${request.what}:${meta[index]!.viewer}:${request.status}`);
-    // The second viewer (another page: its own connection, session and bridge) draws the same message.
+  /**
+   * The first viewer's initialisation is out and its ORIGINAL ANSWER NEVER RETURNS while the
+   * test runs its course (the request is kept back; the pane takes it for unanswered after
+   * 150 ms); the first viewer makes a change, which the bridge holds; then a second viewer
+   * (another page: its own connection, session and bridge) opens the same interface, and
+   * ITS initialisation creates the state.
+   */
+  async function secondViewerFirst() {
+    budget.uncertainAfterMs = 150;
+    const { a } = await withForm();
+    lose.holdInit = true;
+    const first = mountBlock(a.url, a.server.accessToken, a.owner());
+    await until(() => initLine(first) !== null, "the first viewer's line", first.container);
+    expect(initLine(first)).toBe(STARTING);
+    const id = inits()[0]!.id;
+    first.button("Tick")!.click();
+    await sleep(100);
+    const by = () => sent.map((request, index) => `${request.what}:${meta[index]!.viewer}:${request.id === id ? "first's-init" : "other"}:${request.status}`);
+    expect(by()).toEqual(["init:you-test:first's-init:lost"]);
     const second = mountBlock(a.url, a.server.accessToken, a.owner(), true, "mate-test");
-    await until(() => (a.read()?.revision ?? 0) === 1, "the starting state at the server", second.container);
-    await until(() => second.text().includes("Not ticked."), "the second viewer's interface", second.container);
-    expect(by()).toEqual(["init:you-test:lost", "init:mate-test:200"]);
-    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
-    expect(initLine(second)).toBeNull();
-    // The first viewer's own request is still unanswered, and its line says so (the server's push does not answer a request).
+    await until(() => (a.read()?.revision ?? 0) >= 1, "the starting state at the server", second.container);
+    return { a, first, second, id, by };
+  }
+  /**
+   * What becomes of the change the first viewer made while its initialisation was unanswered,
+   * once the state is confirmed BY ANOTHER VIEWER'S creation: it was made on a state that was
+   * not the saved one, so the bridge withdraws it (it is never sent, under any id), and the
+   * block says so by the reason. Saved "exactly once" is then the person's doing: made again
+   * on the saved state, it is sent and saved, once.
+   */
+  async function heldChangeThenAgain(a: Running, first: ReturnType<typeof mountBlock>, by: () => string[], wireSoFar: string[]) {
+    await until(() => first.line() !== null, "the line for the change that was made too early", first.container);
+    expect(first.line()).toBe(CONFLICT);
     await sleep(200);
-    expect(initLine(first)).toBe(STARTING);
-
-    // The second viewer changes something: saved once, and the first viewer sees it.
-    second.button("Tick")!.click();
-    await until(() => a.read()?.state.ticked === true, "the second viewer's change at the server", second.container);
-    await until(() => first.text().includes("Ticked."), "the change, seen by the first viewer", first.container);
-    expect(by()).toEqual(["init:you-test:lost", "init:mate-test:200", "set:mate-test:200"]);
-    expect(a.read()).toMatchObject({ revision: 2 });
-    expect(initLine(first)).toBe(STARTING);
-
-    // The first viewer checks: its own request, the same id, answered with the state that exists. Not a refusal, and nothing is created again.
-    const id = sent[0]!.id;
-    first.data("block-init-retry")!.click();
-    await until(() => initLine(first) === null, "the first viewer's line to go", first.container);
-    await until(() => sent.at(-1)?.status === 200, "the answer");
-    expect(by()).toEqual(["init:you-test:lost", "init:mate-test:200", "set:mate-test:200", "init:you-test:200"]);
-    expect(sent.at(-1)!.id).toBe(id);
+    expect(by()).toEqual(wireSoFar);
+    expect(a.read()).toMatchObject({ revision: 1, state: { savedNote: "", ticked: false } });
+    expect(first.text()).toContain("Not ticked.");
+    first.button("Tick")!.click();
+    await until(() => a.read()?.state.ticked === true && sent.at(-1)?.status === 200, "the change, made again, at the server", first.container);
+    expect(by()).toEqual([...wireSoFar, "set:you-test:other:200"]);
+    expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
+    await until(() => first.line() === null, "the line to go", first.container);
+  }
+  /** The first viewer's ORIGINAL answer arrives after all: late. Nothing may come of it. */
+  async function lateOriginalAnswer(a: Running, first: ReturnType<typeof mountBlock>, before: { revision: number; requests: number }) {
+    lose.releaseInit!();
+    lose.releaseInit = null;
+    await until(() => sent[0]!.status === 200, "the late original answer");
+    await sleep(300);
+    expect(a.read()).toMatchObject({ revision: before.revision, state: { savedNote: "", ticked: true } });
+    expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
+    expect(sent).toHaveLength(before.requests);
+    expect(initLine(first)).toBeNull();
     expect(first.data("block-init-refused")).toBeNull();
     expect(first.line()).toBeNull();
-    // One creation, one change: the same state and revision for both, at the server and as drawn.
-    expect(a.read()).toMatchObject({ revision: 2, state: { savedNote: "", ticked: true } });
-    expect(Object.keys(a.read()!.state).sort()).toEqual(["savedNote", "ticked"]);
-    for (const viewer of [first, second]) expect(viewer.text()).toContain("Ticked.");
-    // The first viewer works from here on: a change of its own is sent and saved.
-    await a.server.app.idle();
+    expect(first.earlier()).toBeNull();
+    expect(first.text()).toContain("Ticked.");
+  }
+
+  it("the second viewer initialises first, and the server's LIVE PUSH of that (declared by this host: hostAdapter.ts PUSH_GUARANTEE) ends the first viewer's unanswered initialisation: its notice clears without 'Check again' and without another request; the change it made too early is withdrawn and said (never sent), and made again it is saved ONCE; its own original answer, arriving late, changes nothing", async () => {
+    const { a, first, second, by } = await secondViewerFirst();
+    // No press, no request of the first viewer for its initialisation: the push did it.
+    await until(() => initLine(first) === null, "the first viewer's line to go, by the push", first.container);
+    expect(first.data("block-init-check")).toBeNull();
+    expect(first.data("block-init-refused")).toBeNull();
+    await heldChangeThenAgain(a, first, by, ["init:you-test:first's-init:lost", "init:mate-test:other:200"]);
+    // Both viewers show the one state.
+    await until(() => first.text().includes("Ticked.") && second.text().includes("Ticked."), "the change, drawn for both", first.container);
+    await lateOriginalAnswer(a, first, { revision: 2, requests: 3 });
+    expect(by()[0]).toBe("init:you-test:first's-init:200");
+  });
+
+  it("the same on a host that declares NO guarantee for snapshots (the pane made so): the push does not end the request; the block asks again BY ITSELF, once, for the same request, which is answered with the state that exists; the notice clears without a press; the change made too early is withdrawn and said, and made again it is saved once; the late original answer changes nothing", async () => {
+    budget.pushGuarantee = "none";
+    const { a, first, second, id, by } = await secondViewerFirst();
+    await until(() => initLine(first) === null, "the first viewer's line to go, by its own re-check", first.container);
+    // The automatic re-check: the first viewer's initialisation again, under the SAME id, once.
+    await until(() => sent.at(-1)?.status === 200, "the re-check's answer");
+    expect(inits().filter((request) => request.id === id)).toHaveLength(2);
+    expect(first.data("block-init-refused")).toBeNull();
+    await heldChangeThenAgain(a, first, by, ["init:you-test:first's-init:lost", "init:mate-test:other:200", "init:you-test:first's-init:200"]);
+    await until(() => first.text().includes("Ticked.") && second.text().includes("Ticked."), "the change, drawn for both", first.container);
+    await lateOriginalAnswer(a, first, { revision: 2, requests: 4 });
   });
 });

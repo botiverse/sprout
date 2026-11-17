@@ -469,10 +469,12 @@ export interface Waiting {
    * The interface's own initialisation (`initState`, its operation id): it was handed to
    * the bridge (`handed`), it has no answer
    * (`unsure`; `code` as above), or it was answered (`settled`: a receipt that ends it;
-   * `refused`: that receipt is a denial, with its code).
+   * `refused`: that receipt is a denial, with its code, and `local` when the bridge says
+   * that this initialisation never left the page: superseded by a newer version, not bound,
+   * a preview, suspended. Absent, the bridge does not say where the refusal came from).
    * It is not a request of the person and is in none of the lists above.
    */
-  init?(operationId: string, how: "handed" | "unsure" | "settled" | "refused", code?: string, cause?: AccessCause | undefined): void;
+  init?(operationId: string, how: "handed" | "unsure" | "settled" | "refused", code?: string, cause?: AccessCause | undefined, local?: boolean): void;
 }
 /**
  * The same adapters, with a note of which requests of the person are unanswered: from the
@@ -487,8 +489,8 @@ export function trackAdapters<T extends Tracked>(adapters: T, waiting: Waiting):
       if (effect.type === "initState") {
         waiting.init?.(effect.operationId, "handed");
         return propose(effect, (receipt) => {
-          const told = receipt as { type: string; code?: unknown; suspensionCause?: unknown };
-          waiting.init?.(effect.operationId, told.type === "uncertain" ? "unsure" : told.type === "denied" ? "refused" : "settled", typeof told.code === "string" ? told.code : undefined, isSuspensionCause(told.suspensionCause) ? told.suspensionCause : undefined);
+          const told = receipt as { type: string; code?: unknown; suspensionCause?: unknown; local?: unknown };
+          waiting.init?.(effect.operationId, told.type === "uncertain" ? "unsure" : told.type === "denied" ? "refused" : "settled", typeof told.code === "string" ? told.code : undefined, isSuspensionCause(told.suspensionCause) ? told.suspensionCause : undefined, told.local === true);
           reply(receipt);
         });
       }

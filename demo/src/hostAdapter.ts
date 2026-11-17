@@ -133,7 +133,55 @@ export interface PaneHostOptions {
   uncertainAfterMs?: number;
   /** How often and for how long an unanswered request may be asked again. Default: PAGE_RETRY_BUDGET. */
   retryBudget?: { maxAttempts?: number; maxElapsedMs?: number };
+  /**
+   * Which of the server's snapshots this host declares to the bridge as "monotonic, and
+   * initialisation is a compare-and-set on revision 0" (see PUSH_GUARANTEE). Default:
+   * PUSH_GUARANTEE. "none": a host that cannot say so of any (the bridge then settles
+   * nothing by a snapshot; the page asks again by itself, ChatBlock).
+   */
+  pushGuarantee?: "live-pushes" | "none";
+  /** A snapshot of this surface was handed to the bridge (after it took it). `declared`: with the guarantee. */
+  onPush?(push: { revision: number; declared: boolean }): void;
 }
+
+/**
+ * WHAT THIS HOST GUARANTEES OF A SNAPSHOT, and of which snapshots.
+ *
+ * The bridge may end an unanswered INITIALISATION when a snapshot shows that the state
+ * exists (revision > 0), but only if the host declares, for that snapshot, that revisions
+ * of the surface only grow and that initialisation is a compare-and-set on revision 0: then
+ * "the state exists at revision N" can never stop being true, and the initialisation can
+ * never create anything any more. The declaration must be TRUE. For demo-server:
+ *
+ *   - initialisation is a compare-and-set on 0: the engine refuses an `init` whose
+ *     expectedRevision is not 0 and answers "conflict" when the record's revision is not the
+ *     expected one (packages/state-action coordinator.ts, proposeStateInternal: the `init`
+ *     check and `currentRevision !== input.expectedRevision`);
+ *   - a surface's revision only grows by one per commit (`record.revision += 1`, there and in
+ *     the action's save); it starts at 0 again only in a new GENERATION, which is another
+ *     identity (the bridge takes a snapshot only with its own full identity), and demo-server
+ *     never starts one; a new source revision does not touch the state's revision; a restart
+ *     loads the engine's snapshot as it was written, and the legacy migration imports the
+ *     old engine's records with their revisions (demo-server app.ts, dataFile.ts);
+ *   - every snapshot carries the full identity (app.ts `read` / wire.ts `normalIdentity`).
+ *
+ * ONE WINDOW in which a snapshot is not yet that fact: a commit that was written and could
+ * not be confirmed durable HALTS the server with the change still in memory (app.ts
+ * `persist`: "the next start decides from the file that is there"), and the GREETING of a
+ * connect made during that halt sends the snapshot from memory (app.ts `greeting`). If the
+ * disk did not keep the file, the server starts again one revision lower and gives that
+ * number to another change. So a greeting's snapshot cannot be declared.
+ *
+ * A LIVE push can: it is published only after `persist()` returned (app.ts `propose`,
+ * `action`, the agent's write: each calls `push` after `persist`, which throws when the
+ * commit is not confirmed), so its revision is on the disk for good. The wire tells the
+ * two apart: a live push names the write that made it (`origin`), a greeting's snapshot
+ * has `origin: null` (wire.ts StatePush). Hence: declared for live pushes, and for nothing
+ * else; the bridge's own `revisionFence` (which would cover every snapshot) stays off.
+ * An initialisation that a greeting's snapshot could have settled is asked again by the
+ * page instead, as the same request (ChatBlock).
+ */
+export const PUSH_GUARANTEE = "live-pushes" as const;
 
 /**
  * The bounds for asking again BY ITSELF for a request without an answer (the library's
@@ -254,7 +302,10 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     subscribeStatePush: (listener) =>
       connection.onPush(identity.scopeId, identity.surfaceId, (push) => {
         if (disposed || replaced() || !sameIdentity(push.identity, identity)) return;
-        listener({ identity: push.identity, revision: push.revision, state: push.state, origin: push.origin ?? null });
+        // Declared per snapshot, by what it is (PUSH_GUARANTEE): a live push, made after its commit was confirmed durable.
+        const declared = (options.pushGuarantee ?? PUSH_GUARANTEE) === "live-pushes" && push.origin !== null && push.origin !== undefined;
+        listener({ identity: push.identity, revision: push.revision, state: push.state, origin: push.origin ?? null, monotonicCasGuaranteed: declared });
+        options.onPush?.({ revision: push.revision, declared });
       }),
   };
 
@@ -264,6 +315,8 @@ export function createPaneHost(options: PaneHostOptions): PaneHost {
     sessionInstanceId: crypto.randomUUID(),
     transport,
     uncertainAfterMs: options.uncertainAfterMs ?? 10_000,
+    // Not for every snapshot (see PUSH_GUARANTEE): the declaration is made per live push, in subscribeStatePush.
+    revisionFence: false,
     // demo-server's request validators take exactly the fields of its wire and refuse any
     // other (validate.ts, parsePropose / parseAction): the envelopes go out without the
     // library's optional `clientSessionId`, as its option for such a wire provides.

@@ -1830,22 +1830,55 @@ private fun parseSvgPathWithMatrix(
         curScreen = next
     }
 
+    // Adaptive screen-space De Casteljau subdivision with explicit `0.25px` chord flatness bound
+    // (`maxFlatnessSq = 0.0625f`), comfortably below `strokeSegmentsContainOffset`'s `(halfStrokePx + 1.5f).coerceAtLeast(2.5f)`
+    // hit tolerance without inflating touch slop. Each binary split shrinks Bezier chord deviation by 4x,
+    // so `maxSubdivDepth = 14` (`4^14 = 2.68e8` contraction) bounds screen error <= 0.25px across large
+    // coordinates, viewBox/transform scaling, and HiDPI densities.
+    val maxFlatnessPx = 0.25f
+    val maxFlatnessSq = maxFlatnessPx * maxFlatnessPx
+    val maxSubdivDepth = 14
+
+    fun subdivideQuadScreen(p0: Offset, p1: Offset, p2: Offset, depth: Int) {
+        // Convex-hull segment distance bound: for all t in [0, 1],
+        // dist(Q(t), segment[p0, p2]) <= 0.5 * dist(p1, segment[p0, p2]).
+        val d1Sq = distSqPointToSegment(p1.x, p1.y, p0.x, p0.y, p2.x, p2.y)
+        if (depth >= maxSubdivDepth || 0.25f * d1Sq <= maxFlatnessSq) {
+            strokeSegs.add(p0 to p2)
+            return
+        }
+        val q0 = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+        val q1 = Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f)
+        val mid = Offset((q0.x + q1.x) * 0.5f, (q0.y + q1.y) * 0.5f)
+        subdivideQuadScreen(p0, q0, mid, depth + 1)
+        subdivideQuadScreen(mid, q1, p2, depth + 1)
+    }
+
+    fun subdivideCubicScreen(p0: Offset, p1: Offset, p2: Offset, p3: Offset, depth: Int) {
+        // Convex-hull segment distance bound: for all t in [0, 1],
+        // dist(B(t), segment[p0, p3]) <= 0.75 * max(dist(p1, segment[p0, p3]), dist(p2, segment[p0, p3])).
+        val d1Sq = distSqPointToSegment(p1.x, p1.y, p0.x, p0.y, p3.x, p3.y)
+        val d2Sq = distSqPointToSegment(p2.x, p2.y, p0.x, p0.y, p3.x, p3.y)
+        val worstSq = max(d1Sq, d2Sq)
+        if (depth >= maxSubdivDepth || 0.5625f * worstSq <= maxFlatnessSq) {
+            strokeSegs.add(p0 to p3)
+            return
+        }
+        val q0 = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+        val q1 = Offset((p1.x + p2.x) * 0.5f, (p1.y + p2.y) * 0.5f)
+        val q2 = Offset((p2.x + p3.x) * 0.5f, (p2.y + p3.y) * 0.5f)
+        val r0 = Offset((q0.x + q1.x) * 0.5f, (q0.y + q1.y) * 0.5f)
+        val r1 = Offset((q1.x + q2.x) * 0.5f, (q1.y + q2.y) * 0.5f)
+        val mid = Offset((r0.x + r1.x) * 0.5f, (r0.y + r1.y) * 0.5f)
+        subdivideCubicScreen(p0, q0, r0, mid, depth + 1)
+        subdivideCubicScreen(mid, r1, q2, p3, depth + 1)
+    }
+
     fun addQuadScreen(c1x: Float, c1y: Float, px: Float, py: Float) {
         val p0 = curScreen
         val p1 = Offset(c1x, c1y)
         val p2 = Offset(px, py)
-        var prev = p0
-        val steps = 16
-        for (k in 1..steps) {
-            val t = k.toFloat() / steps.toFloat()
-            val mt = 1f - t
-            val cur = Offset(
-                x = mt * mt * p0.x + 2f * mt * t * p1.x + t * t * p2.x,
-                y = mt * mt * p0.y + 2f * mt * t * p1.y + t * t * p2.y,
-            )
-            strokeSegs.add(prev to cur)
-            prev = cur
-        }
+        subdivideQuadScreen(p0, p1, p2, 0)
         curScreen = p2
         hasSubpath = true
     }
@@ -1855,20 +1888,7 @@ private fun parseSvgPathWithMatrix(
         val p1 = Offset(c1x, c1y)
         val p2 = Offset(c2x, c2y)
         val p3 = Offset(px, py)
-        var prev = p0
-        val steps = 16
-        for (k in 1..steps) {
-            val t = k.toFloat() / steps.toFloat()
-            val mt = 1f - t
-            val mt2 = mt * mt
-            val t2 = t * t
-            val cur = Offset(
-                x = mt2 * mt * p0.x + 3f * mt2 * t * p1.x + 3f * mt * t2 * p2.x + t2 * t * p3.x,
-                y = mt2 * mt * p0.y + 3f * mt2 * t * p1.y + 3f * mt * t2 * p2.y + t2 * t * p3.y,
-            )
-            strokeSegs.add(prev to cur)
-            prev = cur
-        }
+        subdivideCubicScreen(p0, p1, p2, p3, 0)
         curScreen = p3
         hasSubpath = true
     }
@@ -2142,7 +2162,7 @@ private fun appendArcAsCubics(
     if (!sweep && dTheta > 0.0) dTheta -= 2.0 * kotlin.math.PI
     if (sweep && dTheta < 0.0) dTheta += 2.0 * kotlin.math.PI
 
-    val segments = kotlin.math.ceil(kotlin.math.abs(dTheta) / (kotlin.math.PI * 0.5)).toInt().coerceAtLeast(1)
+    val segments = kotlin.math.ceil(kotlin.math.abs(dTheta) / (kotlin.math.PI * 0.25)).toInt().coerceAtLeast(1)
     val step = dTheta / segments
     val alpha = (4.0 / 3.0) * kotlin.math.tan(step * 0.25)
 

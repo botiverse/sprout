@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Density
@@ -1074,6 +1075,166 @@ class SproutComposeRendererTest {
                 )
                 assertFalse(staleRes.changed)
                 assertEquals(listOf("STALE_EVENT"), staleRes.diagnostics.map { it.code })
+            }
+        }
+    }
+
+    @Test
+    fun adaptiveCurveStrokeHitTestingHitsNonSubdivisionPointsOnLargeAndScaledCurvesAndRejectsNearbyEmptySpace() {
+        SproutEngine.prepare().use { engine ->
+            // Part A (`1400x1200` desktop viewport, Density 1f):
+            // - Exact P11-3c 1000x1000 cubic `M 0 0 C 0 1000 1000 1000 1000 0` (`strokeWidth={2}`):
+            //   hits at t=15/32 `(453.18604f, 747.0703f)`, t=1/32 `(4.486084f, 90.911865f)`, and non-dyadic t=1/3 `(259.25925f, 666.6667f)`
+            //   (which is never a binary De Casteljau split endpoint at any depth!), while rejecting nearby off-stroke `(453.18604f, 740f)`.
+            // - Quadratic control `M 0 0 Q 500 900 1000 0` (`strokeWidth={2}`) at non-dyadic t=1/3 `(333.33334f, 400f)` vs off-stroke `(333.33334f, 408f)`.
+            // - Multi-subpath open + closed control `M 40 920 L 180 920 M 760 880 L 920 880 L 920 960 L 760 960 Z`:
+            //   gap `(450, 920)` and hollow interior `(840, 920)` miss, while open segment `(110, 920)` and closing `Z` edge `(760, 920)` hit!
+            runDesktopComposeUiTest(width = 1400, height = 1200) {
+                val largeCurvesJsx = """
+                    export default function LargeCurveStage() {
+                      const [cubic, setCubic] = useSharedState("cubic", 0);
+                      const [quad, setQuad] = useSharedState("quad", 0);
+                      const [multi, setMulti] = useSharedState("multi", 0);
+                      return (
+                        <Stack gap="none">
+                          <Text>cubic:{cubic} quad:{quad} multi:{multi}</Text>
+                          <svg width={1000} height={1000} viewBox="0 0 1000 1000">
+                            <path d="M 0 0 C 0 1000 1000 1000 1000 0" fill="none" stroke="#2563eb" strokeWidth={2} onClick={() => setCubic(cubic + 1)} />
+                            <path d="M 0 0 Q 500 900 1000 0" fill="none" stroke="#16a34a" strokeWidth={2} onClick={() => setQuad(quad + 1)} />
+                            <path d="M 40 920 L 180 920 M 760 880 L 920 880 L 920 960 L 760 960 Z" fill="none" stroke="#d97706" strokeWidth={2} onClick={() => setMulti(multi + 1)} />
+                          </svg>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                engine.createSurface("adaptive-curves-1000", catalog = RAFT_UI_CATALOG).use { surface ->
+                    var liveFrame by mutableStateOf(surface.setSource(1, largeCurvesJsx, finished = true).frame)
+                    fun svgTag(): String {
+                        val stack = liveFrame.root.single() as TreeNode.Element
+                        val svg = stack.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }
+                        return "sprout-svg:${svg.id}"
+                    }
+
+                    setContent {
+                        SproutComposeRenderer(
+                            frame = liveFrame,
+                            onEvent = { ev ->
+                                liveFrame = surface.dispatch(
+                                    nodeId = ev.nodeId,
+                                    eventName = ev.eventName,
+                                    targetFrameRevision = ev.frameRevision,
+                                    targetRuntimeEpoch = ev.runtimeEpoch,
+                                    arguments = ev.arguments,
+                                ).frame
+                            },
+                        )
+                    }
+                    waitForIdle()
+
+                    fun tapAt(ux: Float, uy: Float) {
+                        onNodeWithTag(svgTag()).performTouchInput {
+                            click(Offset(width * (ux / 1000f), height * (uy / 1000f)))
+                        }
+                        waitForIdle()
+                    }
+
+                    // 1. Exact P11-3c cubic centerline points: t=15/32, t=1/32, and non-dyadic t=1/3
+                    tapAt(453.18604f, 747.0703f) // t = 15/32 (missed 16-segment chords by 2.93px!)
+                    onNodeWithText("cubic:1 quad:0 multi:0").assertExists()
+
+                    tapAt(4.486084f, 90.911865f) // t = 1/32 (missed 16-segment chords by 2.928px!)
+                    onNodeWithText("cubic:2 quad:0 multi:0").assertExists()
+
+                    tapAt(259.25925f, 666.6667f) // t = 1/3 (never a 2^-k binary split endpoint!)
+                    onNodeWithText("cubic:3 quad:0 multi:0").assertExists()
+
+                    // Nearby off-stroke negatives (~6.5px away from strokeWidth=2 centerline) MUST miss!
+                    tapAt(453.18604f, 740.5f)
+                    tapAt(259.25925f, 673.5f)
+                    onNodeWithText("cubic:3 quad:0 multi:0").assertExists()
+
+                    // 2. Quadratic curve at non-dyadic t=1/3 `(333.33334f, 400f)` hits; nearby `(333.33334f, 407f)` misses
+                    tapAt(333.33334f, 407f)
+                    onNodeWithText("cubic:3 quad:0 multi:0").assertExists()
+                    tapAt(333.33334f, 400f)
+                    onNodeWithText("cubic:3 quad:1 multi:0").assertExists()
+
+                    // 3. Multi-subpath control: jump gap `(450, 920)` and hollow interior `(840, 920)` miss; open & Z-close edges hit
+                    tapAt(450f, 920f)
+                    tapAt(840f, 920f)
+                    onNodeWithText("cubic:3 quad:1 multi:0").assertExists()
+
+                    tapAt(110f, 920f)
+                    onNodeWithText("cubic:3 quad:1 multi:1").assertExists()
+
+                    tapAt(760f, 920f)
+                    onNodeWithText("cubic:3 quad:1 multi:2").assertExists()
+                }
+            }
+
+            // Part B (`1800x1600` physical px at HiDPI `Density(2f)` + `<g transform="scale(4)">` magnification):
+            // Small user-space cubic `M 0 0 C 0 200 200 200 200 0` magnified 4x inside `800x700` viewBox (= 1600px physical span!):
+            // non-dyadic t=1/3 in SVG space `(200 * 7/27 * 4, 200 * 18/27 * 4) = (207.40741f, 533.3333f)` hits, while `5px` away misses.
+            runDesktopComposeUiTest(width = 1800, height = 1600) {
+                val scaledDenseJsx = """
+                    export default function ScaledDenseCurveStage() {
+                      const [hits, setHits] = useSharedState("hits", 0);
+                      return (
+                        <Stack gap="none">
+                          <Text>denseHits:{hits}</Text>
+                          <svg width={800} height={700} viewBox="0 0 800 700">
+                            <g transform="scale(4)">
+                              <path d="M 0 0 C 0 200 200 200 200 0" fill="none" stroke="#7c3aed" strokeWidth={0.5} onClick={() => setHits(hits + 1)} />
+                            </g>
+                          </svg>
+                        </Stack>
+                      );
+                    }
+                """.trimIndent()
+
+                engine.createSurface("adaptive-curves-dense-scaled", catalog = RAFT_UI_CATALOG).use { surface ->
+                    var liveFrame by mutableStateOf(surface.setSource(1, scaledDenseJsx, finished = true).frame)
+                    fun svgTag(): String {
+                        val stack = liveFrame.root.single() as TreeNode.Element
+                        val svg = stack.children.filterIsInstance<TreeNode.Element>().single { it.type == "svg" }
+                        return "sprout-svg:${svg.id}"
+                    }
+
+                    setContent {
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            androidx.compose.ui.platform.LocalDensity provides Density(2f),
+                        ) {
+                            SproutComposeRenderer(
+                                frame = liveFrame,
+                                onEvent = { ev ->
+                                    liveFrame = surface.dispatch(
+                                        nodeId = ev.nodeId,
+                                        eventName = ev.eventName,
+                                        targetFrameRevision = ev.frameRevision,
+                                        targetRuntimeEpoch = ev.runtimeEpoch,
+                                        arguments = ev.arguments,
+                                    ).frame
+                                },
+                            )
+                        }
+                    }
+                    waitForIdle()
+
+                    // Off-stroke by 5 user units (= 10 physical px at 2x density) -> misses!
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (207.40741f / 800f), height * ((533.3333f + 5f) / 700f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("denseHits:0").assertExists()
+
+                    // Non-dyadic t=1/3 centerline on 4x-scaled + 2x-HiDPI curve -> hits!
+                    onNodeWithTag(svgTag()).performTouchInput {
+                        click(Offset(width * (207.40741f / 800f), height * (533.3333f / 700f)))
+                    }
+                    waitForIdle()
+                    onNodeWithText("denseHits:1").assertExists()
+                }
             }
         }
     }

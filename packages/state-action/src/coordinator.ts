@@ -3352,6 +3352,33 @@ export class ClientStateSession {
     return true;
   }
 
+  canCorrelateOwnInFlightPush(
+    revision: number,
+    state: unknown,
+    snapshotIdentity: SurfaceIdentity | undefined,
+    cause: StateWriteOrigin | StateCommitCause | undefined,
+  ): boolean {
+    if (!this.inFlight || !this.inFlight.handedToTransport) return false;
+    const effectiveIdentity = snapshotIdentity ?? this.identity ?? undefined;
+    if (!this.matchesExactIdentity(effectiveIdentity)) return false;
+    if (
+      !isExactSafeNonNegativeInt(revision) ||
+      revision <= this.confirmedRevision ||
+      !isValidSnapshotStateObject(state)
+    ) {
+      return false;
+    }
+    return this.matchesOwnInFlightCommit(cause);
+  }
+
+  recordConfirmedByEcho(operationId: string, revision: number): void {
+    this.recordBoundedMapEntry(this.confirmedByEchoIds, operationId, revision);
+  }
+
+  hasAcceptedLocalCommit(operationId: string, revision: number): boolean {
+    return this.acceptedLocalCommits.get(operationId) === revision;
+  }
+
   applyAuthoritativePush(
     revision: number,
     state: JsonObject,
@@ -3362,6 +3389,8 @@ export class ClientStateSession {
       readonly cause?: StateCommitCause;
       /** Compatible alias for `cause` (`@Kirby` hostAdapter naming). */
       readonly origin?: StateWriteOrigin;
+      /** Invoked synchronously once the snapshot advances confirmed state (and retires fenced work), BEFORE coordinator observers run. */
+      readonly onSettledBeforeNotify?: () => void;
     },
   ): JsonObject {
     const surfaceId = this.identity?.surfaceId ?? "";
@@ -3372,7 +3401,10 @@ export class ClientStateSession {
       );
       return this.effectiveState();
     }
-    if (!isExactSafeNonNegativeInt(revision)) {
+    if (!isExactSafeNonNegativeInt(revision) || !isValidSnapshotStateObject(state)) {
+      this.diagnostics.push(
+        makeDiagnostic("STALE_RECEIPT", "state", "Ignored snapshot push with invalid revision or state payload", surfaceId),
+      );
       return this.effectiveState();
     }
 
@@ -3434,18 +3466,18 @@ export class ClientStateSession {
     let droppedForCoordinator: PendingOverlayEntry[] = [];
     let droppedReason = "";
     if (this.inFlight !== null || this.queued.length > 0 || this.deferredAction !== null) {
-      const wasPureCreateIfAbsentInit =
+      const isInFlightPureCreateIfAbsentInit =
         this.inFlight !== null &&
-        !this.inFlightOverlayWithdrawn &&
         this.inFlight.baseRevision === 0 &&
         this.inFlight.operations.length === 1 &&
-        this.inFlight.operations[0]?.op === "init" &&
-        this.queued.length === 0;
+        this.inFlight.operations[0]?.op === "init";
+      const wasPureCreateIfAbsentInit = isInFlightPureCreateIfAbsentInit && this.queued.length === 0;
+      const nonInitVisibleBefore = isInFlightPureCreateIfAbsentInit ? [...this.queued] : visibleBefore;
 
       const hadQueuedBefore = this.queued.length > 0;
-      if (visibleBefore.length > 0 && !wasPureCreateIfAbsentInit) {
-        this.discardedDrafts = visibleBefore;
-        droppedForCoordinator = visibleBefore;
+      if (nonInitVisibleBefore.length > 0 && !wasPureCreateIfAbsentInit) {
+        this.discardedDrafts = nonInitVisibleBefore;
+        droppedForCoordinator = nonInitVisibleBefore;
         droppedReason = `External state update (rev ${revision}) superseded pending local edits`;
         this.diagnostics.push(makeDiagnostic("STATE_CONFLICT", "state", droppedReason, surfaceId));
       }
@@ -3471,6 +3503,7 @@ export class ClientStateSession {
         }
       }
     }
+    options?.onSettledBeforeNotify?.();
     if (droppedForCoordinator.length > 0) {
       this.emitCoordinatorChange({
         type: "dropped",
@@ -6157,10 +6190,21 @@ function hasExactKeys(obj: Record<string, unknown>, expected: ReadonlySet<string
 
 function isSafePlainObject(val: unknown): val is Record<string, unknown> {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== null && proto !== Object.prototype) return false;
   for (const key of Object.keys(val)) {
     if (RESERVED_PROTOTYPE_KEYS.has(key)) return false;
   }
   return true;
+}
+
+export function isValidSnapshotStateObject(val: unknown): val is JsonObject {
+  if (!isSafePlainObject(val)) return false;
+  for (const key of Object.keys(val)) {
+    if (val[key] === undefined) return false;
+  }
+  const checked = sanitizeAndCanonicalizeJson(val);
+  return checked.ok && isSafePlainObject(checked.value);
 }
 
 const PERMISSIVE_SNAPSHOT_VALIDATOR: HostAuthorizer = {

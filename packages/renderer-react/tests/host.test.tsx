@@ -547,4 +547,52 @@ describe("timers and visibility", () => {
     expect(env.pending()).toBe(1);
     m.unmount();
   });
+
+  it("forwards local: true on host-local denied receipts across initState and proposeState", () => {
+    const src = `export default function A() {
+      const [n, setN] = useSharedState("n", 0);
+      return <Button onClick={() => setN(n + 1)}>n {n}</Button>;
+    }`;
+    const receivedReceipts: StateReceipt[] = [];
+    const seen = recorder();
+    const host: SproutHostAdapters = {
+      proposeState(effect, reply) {
+        if (effect.type === "initState") {
+          const rec: StateReceipt = { type: "denied", operationId: effect.operationId, code: "STALE_EVENT", local: true };
+          receivedReceipts.push(rec);
+          return reply(rec);
+        }
+        const rec: StateReceipt = { type: "denied", operationId: effect.operationId, code: "FORBIDDEN", local: true };
+        receivedReceipts.push(rec);
+        reply(rec);
+      },
+    };
+    const m = mount(
+      <SproutSurface
+        sourceRevision={1}
+        engine={prepared}
+        surfaceId="s-local-denied"
+        catalog={TEST_CATALOG}
+        components={TEST_COMPONENTS}
+        source={src}
+        host={host}
+        onDiagnostics={seen.onDiagnostics}
+      />,
+    );
+    expect(receivedReceipts[0]).toEqual({
+      type: "denied",
+      operationId: expect.any(String),
+      code: "STALE_EVENT",
+      local: true,
+    });
+    m.container.querySelector("button")!.click();
+    expect(receivedReceipts[1]).toEqual({
+      type: "denied",
+      operationId: expect.any(String),
+      code: "FORBIDDEN",
+      local: true,
+    });
+    expect(seen.codes()).toContain("STATE_DENIED");
+    m.unmount();
+  });
 });

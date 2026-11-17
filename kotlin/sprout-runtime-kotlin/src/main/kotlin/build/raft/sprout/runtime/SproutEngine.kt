@@ -190,6 +190,7 @@ sealed class StateReceipt {
     data class Denied(
         val operationId: String,
         val code: String,
+        val local: Boolean? = null,
         override val surfaceId: String? = null,
         override val surfaceGeneration: Long? = null,
     ) : StateReceipt()

@@ -1,4 +1,4 @@
-import { ClientStateSession } from "./coordinator";
+import { ClientStateSession, isValidSnapshotStateObject } from "./coordinator";
 import type { ClientStateSessionOptions, CryptoIdSource } from "./coordinator";
 import { isSuspensionCause } from "./types";
 import type {
@@ -81,6 +81,8 @@ export type BridgeStateReceipt = {
       readonly type: "denied";
       readonly operationId: string;
       readonly code: string;
+      /** True when the host/bridge refused the request locally before handing it to external transport; omitted means provenance is undeclared (never infer "sent to server" from omission). */
+      readonly local?: boolean;
     }
   | {
       readonly type: "uncertain";
@@ -148,6 +150,8 @@ export interface SurfaceHostPush {
   readonly state: JsonObject;
   readonly origin?: StateWriteOrigin | null;
   readonly cause?: StateCommitCause | null;
+  /** Per-push override for monotonic CAS guarantee; defaults to bridge `revisionFence` (`false`). */
+  readonly monotonicCasGuaranteed?: boolean;
 }
 
 export interface SurfaceHostTransport {
@@ -403,6 +407,7 @@ interface InitReplyWaiter {
   readonly operationId: string;
   readonly reply: (receipt: BridgeStateReceipt) => void;
   readonly externalDeniedCode?: string;
+  handedToTransport: boolean;
 }
 
 interface InFlightStateTrack {
@@ -968,9 +973,12 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         type: "denied",
         operationId: waiter.operationId,
         code: waiter.externalDeniedCode ?? "STALE_EVENT",
+        ...(waiter.handedToTransport ? {} : { local: true }),
       });
     }
     if (superseded.retryResultListeners.length > 0) {
+      const primaryWasHanded =
+        superseded.waiters.find((w) => w.operationId === superseded.primaryOperationId)?.handedToTransport === true;
       const listeners = superseded.retryResultListeners.splice(0, superseded.retryResultListeners.length);
       for (const listener of listeners) {
         invokeReplySafely(listener, {
@@ -978,6 +986,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: superseded.primaryOperationId,
           code: "STALE_EVENT",
+          ...(primaryWasHanded ? {} : { local: true }),
         });
       }
     }
@@ -1130,6 +1139,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                 operationId: waiter.operationId,
                 reply: waiter.reply,
                 externalDeniedCode: waiter.externalDeniedCode ?? deniedOutcome.code,
+                handedToTransport: waiter.handedToTransport,
               });
             }
           }
@@ -1153,6 +1163,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                 operationId: waiter.operationId,
                 reply: waiter.reply,
                 externalDeniedCode: waiter.externalDeniedCode ?? deniedOutcome.code,
+                handedToTransport: waiter.handedToTransport,
               });
             }
           }
@@ -1277,6 +1288,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               operationId: waiter.operationId,
               reply: waiter.reply,
               externalDeniedCode: waiter.externalDeniedCode ?? withIdentity.code,
+              handedToTransport: waiter.handedToTransport,
             });
           }
         }
@@ -1329,6 +1341,11 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     }
     rememberSentOperationId(proposal.operationId);
     track.handedToTransport = true;
+    if (track.isInit) {
+      for (const waiter of track.initWaiters) {
+        waiter.handedToTransport = true;
+      }
+    }
     session.markInFlightHandedToTransport(proposal.operationId);
 
     let attemptPromise: Promise<ProposeStateOutcome>;
@@ -1363,7 +1380,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
     const resolvedInitWaiters: InitReplyWaiter[] = isInit
       ? initialWaiters
         ? [...initialWaiters]
-        : [{ operationId: proposal.operationId, reply }]
+        : [{ operationId: proposal.operationId, reply, handedToTransport: false }]
       : [];
     // R6-1 & R8-2: Live suspension gate immediately before first transport handoff!
     if (session.isExternalCapabilitiesSuspended) {
@@ -1429,6 +1446,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: proposal.operationId,
           code: "FORBIDDEN",
+          local: true,
         });
       } else {
         for (const waiter of resolvedInitWaiters) {
@@ -1436,7 +1454,8 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             ...where,
             type: "denied",
             operationId: waiter.operationId,
-            code: "FORBIDDEN",
+            code: waiter.externalDeniedCode ?? "FORBIDDEN",
+            ...(waiter.handedToTransport ? {} : { local: true }),
           });
         }
       }
@@ -1800,7 +1819,13 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       for (const opId of coalescedGuestOpIds) {
         const st = coalescedStateReplies.get(opId);
         coalescedStateReplies.delete(opId);
-        invokeReplySafely(st?.reply, { ...where, type: "denied", operationId: opId, code: "UNSUPPORTED_CAPABILITY" });
+        invokeReplySafely(st?.reply, {
+          ...where,
+          type: "denied",
+          operationId: opId,
+          code: "UNSUPPORTED_CAPABILITY",
+          local: true,
+        });
       }
       invokeReplySafely(reply, { ...where, requestId: request.requestId, status: "denied: UNSUPPORTED_CAPABILITY" });
       return;
@@ -1840,6 +1865,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: opId,
             code: "FORBIDDEN",
+            local: true,
           });
         }
       }
@@ -1992,18 +2018,77 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
   };
 
   const applyPush = (push: SurfaceHostPush): BridgeStateReceipt | null => {
-    if (disposed || !sameSurfaceIdentity(push.identity, identity)) return null;
+    if (disposed) return null;
+    if (!push || typeof push !== "object" || !push.identity || typeof push.identity !== "object") {
+      reportBridgeCorrelationMismatch("state", "STALE_RECEIPT", "Ignored malformed snapshot push envelope");
+      return null;
+    }
+    if (!sameSurfaceIdentity(push.identity, identity)) return null;
+    if (
+      typeof push.revision !== "number" ||
+      !Number.isSafeInteger(push.revision) ||
+      push.revision < 0 ||
+      !isValidSnapshotStateObject(push.state)
+    ) {
+      reportBridgeCorrelationMismatch(
+        "state",
+        "STALE_RECEIPT",
+        `Ignored snapshot push with invalid revision or state payload for "${identity.surfaceId}"`,
+      );
+      return null;
+    }
+    if (push.monotonicCasGuaranteed !== undefined && typeof push.monotonicCasGuaranteed !== "boolean") {
+      reportBridgeCorrelationMismatch(
+        "state",
+        "STALE_RECEIPT",
+        `Ignored snapshot push with invalid monotonicCasGuaranteed flag for "${identity.surfaceId}"`,
+      );
+      return null;
+    }
+
     const pushCause = push.cause ?? push.origin ?? undefined;
 
-    // Own write push echo: let the in-flight request/action settle with its exact guest IDs
-    // instead of treating our own server commit as a foreign concurrent snapshot.
-    if (
-      pushCause &&
-      typeof pushCause.operationId === "string" &&
-      sentLocalOperationIds.has(pushCause.operationId) &&
-      (actorId === undefined || pushCause.actorId === undefined || pushCause.actorId === actorId)
-    ) {
-      return null;
+    // Provenance-verified own write push:
+    // 1. If our own handed-out state request (`init` or `proposeState`) is still open in `inFlightStates`
+    //    and `pushCause` proves that exact request committed (`operationId` + `actorId` + optional session/base),
+    //    correlate and settle that open track (`snapshot` for `init`, `accepted` for `proposeState`).
+    // 2. If our own handed-out action `saveOperations` is in flight, or an already-accepted local commit echoed
+    //    later over SSE, suppress duplicate foreign-snapshot treatment.
+    if (push.revision > 0 && pushCause && typeof pushCause.operationId === "string") {
+      const openOwnTrack = inFlightStates.get(pushCause.operationId);
+      const hasExplicitSessionCorrelation =
+        push.cause !== undefined &&
+        push.cause !== null &&
+        (pushCause as StateCommitCause).clientSessionId !== undefined;
+      if (
+        hasExplicitSessionCorrelation &&
+        openOwnTrack &&
+        openOwnTrack.handedToTransport &&
+        session.canCorrelateOwnInFlightPush(push.revision, push.state, push.identity, pushCause)
+      ) {
+        handleStateOutcome(openOwnTrack.operationId, {
+          kind: "accepted",
+          identity: push.identity,
+          revision: push.revision,
+          state: push.state,
+          operationId: openOwnTrack.operationId,
+        });
+        session.recordConfirmedByEcho(openOwnTrack.operationId, push.revision);
+        return null;
+      }
+      const matchesBridgeActor = actorId === undefined || pushCause.actorId === actorId;
+      if (sentLocalOperationIds.has(pushCause.operationId) && matchesBridgeActor) {
+        if (
+          openOwnTrack ||
+          (inFlightAction !== null &&
+            inFlightAction.handedToTransport &&
+            inFlightAction.frozenRequest.saveOperations?.operationId === pushCause.operationId) ||
+          session.hasAcceptedLocalCommit(pushCause.operationId, push.revision) ||
+          push.revision <= session.currentStateRevision
+        ) {
+          return null;
+        }
+      }
     }
 
     // Revision 0 means "no committed state on server yet": record snapshot readiness without
@@ -2018,19 +2103,108 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
       return null;
     }
 
+    // msg=b0855d52: Only a pure create-if-absent `init` (`track.isInit === true`) may be retired by a
+    // confirmed `revision > 0` snapshot when the host declares monotonic CAS (`monotonicCasGuaranteed` / `revisionFence`).
+    // Ordinary writes and actions are NEVER settled by a foreign snapshot.
+    const activeOutboundBeforePush = session.currentOutboundProposal();
+    const activeTrackBeforePush = activeOutboundBeforePush
+      ? inFlightStates.get(activeOutboundBeforePush.operationId)
+      : undefined;
+    const casDeclared = Boolean(push.monotonicCasGuaranteed ?? session.revisionFence);
+    const casGuaranteedForPureInit = casDeclared && Boolean(activeTrackBeforePush?.isInit);
+
+    const retiredInitTracks: InFlightStateTrack[] = [];
+    let settledQueuedInit: QueuedInitTrack | null = null as QueuedInitTrack | null;
     session.applyAuthoritativePush(push.revision, push.state, push.identity, {
+      monotonicCasGuaranteed: casGuaranteedForPureInit,
       ...(push.cause ? { cause: push.cause } : {}),
       ...(push.origin ? { origin: push.origin } : {}),
+      onSettledBeforeNotify: () => {
+        if (casDeclared && session.currentStateRevision > 0) {
+          for (const [opId, track] of Array.from(inFlightStates.entries())) {
+            if (track.isInit && session.currentOutboundProposal()?.operationId !== opId) {
+              clearUncertainTimer(track);
+              inFlightStates.delete(opId);
+              retiredInitTracks.push(track);
+            }
+          }
+        }
+        if (queuedInitTrack && session.currentStateRevision > 0) {
+          settledQueuedInit = queuedInitTrack;
+          queuedInitTrack = null;
+          session.clearStagedCreateIfAbsentIfMatches(settledQueuedInit.primaryOperationId);
+        }
+      },
     });
     drainDiagnostics();
-    settleQueuedInitSnapshotIfConfirmed();
-    settleWaitingActionIfResolved();
+    if (disposed) return null;
 
+    if (retiredInitTracks.length > 0 || settledQueuedInit !== null) {
+      const snapRev = session.currentStateRevision;
+      const snapState = session.view().confirmed;
+      for (const track of retiredInitTracks) {
+        for (const waiter of track.initWaiters) {
+          invokeReplySafely(waiter.reply, {
+            ...where,
+            type: "snapshot",
+            operationId: waiter.operationId,
+            revision: snapRev,
+            state: snapState,
+          });
+        }
+        if (track.retryResultListeners.length > 0) {
+          const listeners = track.retryResultListeners.splice(0, track.retryResultListeners.length);
+          for (const listener of listeners) {
+            invokeReplySafely(listener, {
+              ...where,
+              type: "snapshot",
+              operationId: track.operationId,
+              revision: snapRev,
+              state: snapState,
+            });
+          }
+        }
+      }
+      if (settledQueuedInit) {
+        for (const waiter of settledQueuedInit.waiters) {
+          invokeReplySafely(waiter.reply, {
+            ...where,
+            type: "snapshot",
+            operationId: waiter.operationId,
+            revision: snapRev,
+            state: snapState,
+          });
+        }
+        if (settledQueuedInit.retryResultListeners.length > 0) {
+          const listeners = settledQueuedInit.retryResultListeners.splice(
+            0,
+            settledQueuedInit.retryResultListeners.length,
+          );
+          for (const listener of listeners) {
+            invokeReplySafely(listener, {
+              ...where,
+              type: "snapshot",
+              operationId: settledQueuedInit.primaryOperationId,
+              revision: snapRev,
+              state: snapState,
+            });
+          }
+        }
+      }
+    }
+
+    settleQueuedInitSnapshotIfConfirmed();
+    promoteNextQueuedWriteIfOutbound();
+    settleWaitingActionIfResolved();
+    if (disposed) return null;
+
+    const confirmedRev = session.currentStateRevision;
+    const confirmedState = session.view().confirmed;
     const receipt: BridgeStateReceipt = {
       ...where,
       type: "snapshot",
-      revision: push.revision,
-      state: asReceiptState(push.state),
+      revision: confirmedRev,
+      state: confirmedState,
     };
     for (const listener of Array.from(stateListeners)) {
       listener(receipt);
@@ -2155,7 +2329,9 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         }
       }
     }
-    if (queuedInitTrack) {
+    if (queuedInitTrack && session.currentStateRevision > 0) {
+      settleQueuedInitSnapshotIfConfirmed();
+    } else if (queuedInitTrack) {
       const carriedInit = queuedInitTrack;
       queuedInitTrack = null;
       session.clearStagedCreateIfAbsentIfMatches(carriedInit.primaryOperationId);
@@ -2234,6 +2410,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         type: "denied",
         operationId: waiter.operationId,
         code: waiter.externalDeniedCode ?? lifecycleCode,
+        ...(waiter.handedToTransport ? {} : { local: true }),
       });
     }
     if (deferredCancelledAction) {
@@ -2297,6 +2474,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: effect.operationId,
           code: mismatchCode,
+          local: true,
         });
         return;
       }
@@ -2323,6 +2501,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code: "SOURCE_UNBOUND",
+            local: true,
           });
           return;
         }
@@ -2337,6 +2516,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code: "PREVIEW_NOT_FINISHED",
+            local: true,
           });
           return;
         }
@@ -2346,6 +2526,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code: "FORBIDDEN",
+            local: true,
           });
           return;
         }
@@ -2358,10 +2539,19 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
         if (activeInitOrZeroTrack || inFlightAction !== null) {
           if (activeInitOrZeroTrack && activeInitOrZeroTrack.sourceRevision === effect.sourceRevision) {
             const existingIdx = activeInitOrZeroTrack.initWaiters.findIndex((w) => w.operationId === effect.operationId);
+            const waiterHanded = activeInitOrZeroTrack.isInit && activeInitOrZeroTrack.handedToTransport;
             if (existingIdx >= 0) {
-              activeInitOrZeroTrack.initWaiters[existingIdx] = { operationId: effect.operationId, reply };
+              activeInitOrZeroTrack.initWaiters[existingIdx] = {
+                operationId: effect.operationId,
+                reply,
+                handedToTransport: waiterHanded,
+              };
             } else {
-              activeInitOrZeroTrack.initWaiters.push({ operationId: effect.operationId, reply });
+              activeInitOrZeroTrack.initWaiters.push({
+                operationId: effect.operationId,
+                reply,
+                handedToTransport: waiterHanded,
+              });
             }
             if (session.inFlightStatus === "uncertain") {
               if (activeInitOrZeroTrack.isInit) {
@@ -2402,9 +2592,17 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           ) {
             const existingIdx = queuedInitTrack.waiters.findIndex((w) => w.operationId === effect.operationId);
             if (existingIdx >= 0) {
-              queuedInitTrack.waiters[existingIdx] = { operationId: effect.operationId, reply };
+              queuedInitTrack.waiters[existingIdx] = {
+                operationId: effect.operationId,
+                reply,
+                handedToTransport: false,
+              };
             } else {
-              queuedInitTrack.waiters.push({ operationId: effect.operationId, reply });
+              queuedInitTrack.waiters.push({
+                operationId: effect.operationId,
+                reply,
+                handedToTransport: false,
+              });
             }
           } else {
             if (queuedInitTrack) {
@@ -2421,6 +2619,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                 type: "denied",
                 operationId: effect.operationId,
                 code,
+                local: true,
               });
               return;
             }
@@ -2428,7 +2627,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               sourceRevision: staged.sourceRevision,
               primaryOperationId: staged.operationId,
               primaryReply: reply,
-              waiters: [{ operationId: effect.operationId, reply }],
+              waiters: [{ operationId: effect.operationId, reply, handedToTransport: false }],
               retryResultListeners: [],
             };
             queuedInitTrack = thisQueuedInit;
@@ -2464,6 +2663,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
                   type: "denied",
                   operationId: waiter.operationId,
                   code: waiter.externalDeniedCode ?? retireCode,
+                  ...(waiter.handedToTransport ? {} : { local: true }),
                 });
               }
               return;
@@ -2536,6 +2736,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code,
+            local: true,
           });
           return;
         }
@@ -2569,6 +2770,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code: retireCode,
+            local: true,
           });
           return;
         }
@@ -2665,6 +2867,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
             type: "denied",
             operationId: effect.operationId,
             code: plan.diagnostic.code,
+            local: true,
           });
           return;
         }
@@ -2693,6 +2896,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
               type: "denied",
               operationId: effect.operationId,
               code: "FORBIDDEN",
+              local: true,
             });
             return;
           }
@@ -2746,6 +2950,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: effect.operationId,
           code: "PREVIEW_NOT_FINISHED",
+          local: true,
         });
         return;
       }
@@ -2777,6 +2982,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: effect.operationId,
           code: proposed.diagnostic.code,
+          local: true,
         });
         return;
       }
@@ -3604,7 +3810,9 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           (inFlightAction !== null && inFlightAction.handedToTransport) ||
           session.stagedCreateIfAbsent?.operationId === queuedInitTrack.primaryOperationId ||
           activeOutbound?.operationId === queuedInitTrack.primaryOperationId);
-      if (queuedInitTrack && !willRetainQueuedInit) {
+      if (queuedInitTrack && session.currentStateRevision > 0) {
+        settleQueuedInitSnapshotIfConfirmed();
+      } else if (queuedInitTrack && !willRetainQueuedInit) {
         const unhandedQueuedInit = queuedInitTrack;
         queuedInitTrack = null;
         session.clearStagedCreateIfAbsentIfMatches(unhandedQueuedInit.primaryOperationId);
@@ -3664,7 +3872,8 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           ...where,
           type: "denied",
           operationId: waiter.operationId,
-          code: "FORBIDDEN",
+          code: waiter.externalDeniedCode ?? "FORBIDDEN",
+          ...(waiter.handedToTransport ? {} : { local: true }),
         });
       }
       for (const st of deferredStateDenials) {
@@ -3682,6 +3891,7 @@ export function createSurfaceHostBridge(options: SurfaceHostBridgeOptions): Surf
           type: "denied",
           operationId: st.operationId,
           code: "FORBIDDEN",
+          local: true,
         });
       }
       if (deferredCancelledAction) {

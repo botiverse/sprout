@@ -551,6 +551,7 @@ class SproutRuntimeTest {
                                     "denied" -> StateReceipt.Denied(
                                         operationId = resolveOpRef(recObj["operationId"]!!.jsonPrimitive.content),
                                         code = recObj["code"]!!.jsonPrimitive.content,
+                                        local = recObj["local"]?.jsonPrimitive?.booleanOrNull,
                                         surfaceId = recSurfId,
                                         surfaceGeneration = recGen,
                                     )

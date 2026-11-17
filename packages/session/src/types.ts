@@ -263,7 +263,13 @@ export type StateReceipt = ReceiptIdentity &
   (
     | { type: "accepted"; operationId: string; revision: number; state: Record<string, JsonValue> }
     | { type: "conflict"; operationId: string; revision: number; state: Record<string, JsonValue> }
-    | { type: "denied"; operationId: string; code: string }
+    | {
+        type: "denied";
+        operationId: string;
+        code: string;
+        /** True when the host/bridge refused the request locally before handing it to external transport; omitted means provenance is undeclared (never infer "sent to server" from omission). */
+        local?: boolean;
+      }
     /** NO ANSWER (ruling 5): the transport's deadline passed, the connection broke, the
      *  server answered 5xx. It is unknown whether the write was committed. Not a denial:
      *  the request stays the one that is out, with its id and body; the surface reports

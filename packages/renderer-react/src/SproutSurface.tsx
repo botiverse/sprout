@@ -427,7 +427,7 @@ function SurfaceInner(props: SproutSurfaceProps): ReactNode {
       };
       // No adapter (it was there at mount and is gone): refused, never accepted locally.
       if (host?.proposeState) host.proposeState(effect, reply);
-      else if (effect.type === "proposeState") reply({ type: "denied", operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY" });
+      else if (effect.type === "proposeState") reply({ type: "denied", operationId: effect.operationId, code: "UNSUPPORTED_CAPABILITY", local: true });
     } else if (effect.type === "emitAction") {
       const reply = (receipt: ResultReceipt) => {
         if (alive()) call("result", surface, (s) => s.applyResult(receipt));

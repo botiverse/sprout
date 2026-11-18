@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { compile } from "./helpers/legacyCompile";
-import { createBlock, initEngine, SandboxError,TICK_BUDGET_MS,TickBudget } from "../src/index";
+import { createBlock, initEngine, SandboxError, TICK_BUDGET_MS, TickBudget } from "../src/index";
 import type { SandboxBlock } from "../src/index";
 
 type Node = string | { i: string; g: string; t: string; p: Record<string, any>; e?: Record<string, { h: number; e: number }>; c: Node[] };

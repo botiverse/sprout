@@ -568,7 +568,7 @@ function LiveBlock({ engine, message, input, connection, viewerId, host, onChang
       info.current.epoch = result.frame.envelope.runtimeEpoch;
     }
     dirty.current = true;
-  }, [pane, book]);
+  }, [pane, book, noticed, firstWithdrawal]);
 
   const rows = stats.current.rows().sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
   const sourceFrames = rows.filter((row) => SOURCE_KINDS.includes(row.kind)).reduce((sum, row) => sum + row.frames, 0);

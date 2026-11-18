@@ -168,7 +168,7 @@ export function App() {
   const ownImagesRef = useRef(ownImages);
   ownImagesRef.current = ownImages;
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
-  const [stateLog, setStateLog] = useState<StateLogEntry[]>([]);
+  const [stateLog] = useState<StateLogEntry[]>([]);
   const [more, setMore] = useState(false);
 
   const options = useMemo<BlockOptions>(() => ({ profile, cells, coalesce }), [profile, cells, coalesce]);
@@ -184,9 +184,6 @@ export function App() {
   const [health, setHealth] = useState<{ provider: string; model: string | null } | null>(null);
   const [turns, setTurns] = useState<TurnEntry[]>([]);
   const turnsRef = useRef<TurnEntry[]>([]);
-  const logState = useCallback((entry: StateLogEntry) => setStateLog((log) => [...log.slice(-60), entry]), []);
-  const latencyRef = useRef(latency);
-  latencyRef.current = latency;
   const sendWholeRef = useRef(main.sendWhole);
   sendWholeRef.current = main.sendWhole;
 
@@ -241,9 +238,6 @@ export function App() {
   // then and the library refuses (UNSUPPORTED_CAPABILITY in the block's status line and
   // diagnostics): the page no longer has refusing adapters of its own.
   const offline = base;
-  const paneServer = useCallback((name: string) => (connection.token ? { connection, identity: EDITOR_SURFACE, viewerId: `${name}-${TAB}`, latency: () => latencyRef.current, log: logState } : undefined), [connection, logState]);
-  const _serverA = useMemo(() => paneServer("pane-a"), [paneServer]);
-  const _serverB = useMemo(() => paneServer("pane-b"), [paneServer]);
 
   const pick = (id: string) => {
     const sample = SAMPLES.find((s) => s.id === id)!;

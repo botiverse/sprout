@@ -1,6 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { AuthoritativeStateEngine, ClientStateSession, createSessionCoordinator, mintUserActivationToken, sanitizeAndCanonicalizeJson, sha256HexSync, SnapshotValidationError } from '../src/index';
-import type { AuthoritativeEngineOptions, CoordinatorChange, HostAuthorizer, ProposeStateInput, SourceAuthority, SurfaceIdentity, SurfaceStateChangeEvent } from '../src/index';
+import {
+  AuthoritativeStateEngine,
+  ClientStateSession,
+  createSessionCoordinator,
+  mintUserActivationToken,
+  sanitizeAndCanonicalizeJson,
+  sha256HexSync,
+  SnapshotValidationError,
+} from "../src/index";
+import type {
+  AuthoritativeEngineOptions,
+  CoordinatorChange,
+  HostAuthorizer,
+  ProposeStateInput,
+  SourceAuthority,
+  SurfaceIdentity,
+  SurfaceStateChangeEvent,
+} from "../src/index";
 
 const IDENTITY: SurfaceIdentity = {
   scopeId: "msg-42",
@@ -250,6 +266,7 @@ describe("@sprout-ui/state-action (v4 §4, §6, §7)", () => {
 
     const unsafeRev = engine.proposeState("user:alice", {
       identity: IDENTITY,
+      // oxlint-disable-next-line no-loss-of-precision -- Deliberate > Number.MAX_SAFE_INTEGER test vector.
       sourceRevision: 9007199254740993,
       expectedRevision: 0,
       operationId: "op-unsafe",

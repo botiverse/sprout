@@ -206,7 +206,7 @@ properties. SVG elements exist only inside \`<svg>\`.
   breaks one of these is ignored as a whole.
 - Text directly in a \`div\` is one line of text; put differently styled words in
   \`<span>\`s next to each other, or in one \`<span>\` that holds text and \`<span>\`s. A
-  \`span\` holds only text and \`span\`s and takes only the text styles${options.primitivesVersion === "portable-primitives/2" ? " and \`opacity\` (0..1: it fades the\n  span as a whole, it does not hide it and does not change the layout)" : ""}.
+  \`span\` holds only text and \`span\`s and takes only the text styles${options.primitivesVersion === "portable-primitives/2" ? " and `opacity` (0..1: it fades the\n  span as a whole, it does not hide it and does not change the layout)" : ""}.
 - \`svg\` holds \`g\`, shapes, \`text\` and \`linearGradient\` (directly: no \`defs\` needed);
   \`linearGradient\` holds \`stop\`s with offsets that do not decrease; \`fill="url(#id)"\`
   must name a gradient of the same \`svg\`. Without \`width\` / \`height\` an \`svg\` is

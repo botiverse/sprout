@@ -251,7 +251,7 @@ say(`- \`createSurface\` after that, ${cs.n} times: p50 ${ms(cs.p50)} ms, p95 ${
 say();
 say("## appendSource");
 say();
-say(`Each sample streamed ${REPEAT} times in chunks of 16 / 64 / 256 characters into a new surface; every call is one sample. \"default\": incremental compile, full trees. \"cells\": the optional cache cells and tree references. \"p95 of calls with a frame\": only the calls that returned a new frame (the others changed no compiled code and did not reach the guest). Times in ms.`);
+say(`Each sample streamed ${REPEAT} times in chunks of 16 / 64 / 256 characters into a new surface; every call is one sample. "default": incremental compile, full trees. "cells": the optional cache cells and tree references. "p95 of calls with a frame": only the calls that returned a new frame (the others changed no compiled code and did not reach the guest). Times in ms.`);
 say();
 say("| Sample | Mode | Chunk | Calls | p50 | p95 | max | p95 of calls with a frame | Frames per stream |");
 say("|---|---|---|---|---|---|---|---|---|");

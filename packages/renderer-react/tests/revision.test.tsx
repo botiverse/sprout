@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Diagnostic,Catalog } from "@genui/protocol";
+import type { Catalog, Diagnostic } from "@genui/protocol";
 import { isDropReason, prepare } from "@genui/session";
 import type { FrameResult, Prepared, StateReceipt } from "@genui/session";
 import { SproutSurface, createEphemeralState, createSourceStream, useSproutSurface } from "../src/index";

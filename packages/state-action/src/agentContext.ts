@@ -1,4 +1,4 @@
-import type { AuthoritativeStateEngine} from "./coordinator";
+import type { AuthoritativeStateEngine } from "./coordinator";
 import { sanitizeAndCanonicalizeJson, utf8ByteLength } from "./coordinator";
 import type { JsonObject, StateDenialCode, SurfaceIdentity } from "./types";
 

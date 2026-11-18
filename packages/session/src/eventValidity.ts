@@ -30,9 +30,11 @@ export type LiveBindings = Map<string, Record<string, EventBinding>>;
 export function collectBindings(tree: readonly VNode[], into: LiveBindings = new Map()): LiveBindings {
   for (const node of tree) {
     if (typeof node === "string") continue;
-    for (const _name in node.e) {
-      into.set(node.i, node.e);
-      break;
+    for (const name in node.e) {
+      if (Object.hasOwn(node.e, name)) {
+        into.set(node.i, node.e);
+        break;
+      }
     }
     collectBindings(node.c, into);
   }

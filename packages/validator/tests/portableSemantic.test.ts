@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Catalog,VNode } from "@genui/protocol";
+import type { Catalog, VNode } from "@genui/protocol";
 import { CatalogError, canonicalColor, canonicalFontWeight, canonicalFraction, canonicalViewBox, capabilityManifest, isPathData, parseSvgTransform, validateFrame } from "../src/index";
 import catalog from "../../protocol/vectors/catalog.basic.json";
 import vectors from "../../protocol/vectors/portable-semantic.json";

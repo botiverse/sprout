@@ -71,7 +71,8 @@ describe.each([
     guestFrames.length = 0;
     let now = 0;
     const surface = surfaceOf(prepared, { ...options, host: { now: () => now } });
-    for (const _result of feed(surface, source, 48)) check(surface, `${name} while streaming`);
+    feed(surface, source, 48);
+    check(surface, `${name} while streaming`);
     // A click and a tick in the preview, when there is something to click.
     const preview = surface.current();
     const clickable = preview ? find(preview.tree, (n) => n.e.click !== undefined) : undefined;

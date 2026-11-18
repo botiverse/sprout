@@ -68,6 +68,7 @@ export function writeFileSynced(fs: DurableFs, path: string, bytes: Uint8Array, 
       fs.closeSync(fd);
     } catch (error) {
       // An error of the write or the sync is the one to report, not the close after it.
+      // oxlint-disable-next-line no-unsafe-finally -- Only throws when write and fsync succeeded (!failed).
       if (!failed) throw error;
     }
   }

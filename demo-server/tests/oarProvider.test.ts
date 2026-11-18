@@ -331,7 +331,7 @@ describe("the OAR provider: sessions", () => {
     expect(second.opens[0]!.resume).toBe(id);
     expect(second.provider.sessionId("channel-1")).toBe(id);
     // The resume carries the whole lock-down: the same options but for `resume` and the new server.
-    const { resume: _resume, mcpServers, ...again } = second.opens[0]!;
+    const { resume, mcpServers, ...again } = second.opens[0]!;
     const { mcpServers: before, ...fresh } = first.opens[0]!;
     expect(again).toEqual(fresh);
     expect(mcpServers).toHaveLength(1);
@@ -481,8 +481,8 @@ describe("the OAR provider: sessions", () => {
     expect(opens[0]!.resume).toBeUndefined();
     expect(existsSync(opens[0]!.cwd)).toBe(false);
     expect(existsSync(join(dataDir, "oar-sessions.json"))).toBe(false);
-    const { cwd: _cwd, mcpServers: _mcpServers, ...rest } = opens[0]!;
-    const { cwd: _c, mcpServers: _m, ...locked } = lockedSessionOptions({ cwd: "/x", model: "test-model", systemPrompt: SYSTEM + OAR_TOOL_NOTE, server: serverOf(opens[0]!), inherited: INHERITED });
+    const { cwd, mcpServers, ...rest } = opens[0]!;
+    const { cwd: c, mcpServers: m, ...locked } = lockedSessionOptions({ cwd: "/x", model: "test-model", systemPrompt: SYSTEM + OAR_TOOL_NOTE, server: serverOf(opens[0]!), inherited: INHERITED });
     expect(rest).toEqual(locked);
   });
 });

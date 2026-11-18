@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChannelViewProps,ServerInfo } from "../../demo/src/chat/ChannelView";
+import type { ChannelViewProps, ServerInfo } from "../../demo/src/chat/ChannelView";
 import { ChannelView } from "../../demo/src/chat/ChannelView";
 import { accessWords } from "../../demo/src/access";
 import { ACCESS_REFUSED } from "../../demo/src/chat/composer";

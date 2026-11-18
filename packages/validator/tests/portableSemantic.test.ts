@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { Catalog } from "@genui/protocol";
+import type { Catalog,VNode } from "@genui/protocol";
 import { CatalogError, canonicalColor, canonicalFontWeight, canonicalFraction, canonicalViewBox, capabilityManifest, isPathData, parseSvgTransform, validateFrame } from "../src/index";
 import catalog from "../../protocol/vectors/catalog.basic.json";
 import vectors from "../../protocol/vectors/portable-semantic.json";
 import vectors2 from "../../protocol/vectors/portable-semantic.v2.json";
 import { portableItems } from "@genui/protocol";
-import type { VNode } from "@genui/protocol";
 
 // vectors/portable-semantic.json is hand-derived from the ruling (SPEC section 15, item
 // 9): nothing in it was produced by this validator. Only what the file states is compared.

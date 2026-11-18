@@ -242,8 +242,8 @@ export function App() {
   // diagnostics): the page no longer has refusing adapters of its own.
   const offline = base;
   const paneServer = useCallback((name: string) => (connection.token ? { connection, identity: EDITOR_SURFACE, viewerId: `${name}-${TAB}`, latency: () => latencyRef.current, log: logState } : undefined), [connection, logState]);
-  const serverA = useMemo(() => paneServer("pane-a"), [paneServer]);
-  const serverB = useMemo(() => paneServer("pane-b"), [paneServer]);
+  const _serverA = useMemo(() => paneServer("pane-a"), [paneServer]);
+  const _serverB = useMemo(() => paneServer("pane-b"), [paneServer]);
 
   const pick = (id: string) => {
     const sample = SAMPLES.find((s) => s.id === id)!;

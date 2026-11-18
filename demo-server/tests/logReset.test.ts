@@ -40,7 +40,7 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(10);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
+const _frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 const identity = ident("ui-1", "channel");
 const revisions = (receipts: readonly (StateReceipt | StatePush)[]) => receipts.map((r) => ("revision" in r ? r.revision : null));
 

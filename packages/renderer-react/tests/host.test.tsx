@@ -1,8 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { prepare } from "@genui/session";
-import type { Prepared } from "@genui/session";
+import type { Prepared,StateReceipt } from "@genui/session";
 import { SproutSurface, createEphemeralState } from "../src/index";
-import type { StateReceipt } from "@genui/session";
 import type { EmitActionEffect, ProposeStateEffect, SproutHostAdapters } from "../src/index";
 import { TEST_CATALOG, TEST_COMPONENTS, fakeEnvironment, frame, mount, recorder, text, tree } from "./helpers";
 

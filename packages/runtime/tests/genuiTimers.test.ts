@@ -1,8 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { compile } from "./helpers/legacyCompile";
-import { createBlock, initEngine, SandboxError } from "../src/index";
+import { createBlock, initEngine, SandboxError,TICK_BUDGET_MS,TickBudget } from "../src/index";
 import type { SandboxBlock } from "../src/index";
-import { TICK_BUDGET_MS, TickBudget } from "../src/index";
 
 type Node = string | { i: string; g: string; t: string; p: Record<string, any>; e?: Record<string, { h: number; e: number }>; c: Node[] };
 /** The items of a frame (genui.tree/1), from its JSON text. */

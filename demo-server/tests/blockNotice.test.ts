@@ -36,7 +36,7 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(5);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
+const _frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 /** A sentence for a person: no wire code in it. */
 const CODE = /[A-Z]{2,}_[A-Z]/;
 

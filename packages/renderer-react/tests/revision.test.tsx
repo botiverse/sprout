@@ -5,12 +5,11 @@
 import { useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Diagnostic } from "@genui/protocol";
+import type { Diagnostic,Catalog } from "@genui/protocol";
 import { isDropReason, prepare } from "@genui/session";
 import type { FrameResult, Prepared, StateReceipt } from "@genui/session";
 import { SproutSurface, createEphemeralState, createSourceStream, useSproutSurface } from "../src/index";
 import type { EmitActionEffect, InitStateEffect, ProposeStateEffect, RendererMap, SourceStream, SourceStreamEvent, SproutCallKind, SproutHostAdapters, SproutResultInfo } from "../src/index";
-import type { Catalog } from "@genui/protocol";
 import { TEST_CATALOG, TEST_COMPONENTS, frame, mount, recordingEngine, text } from "./helpers";
 
 let prepared: Prepared;

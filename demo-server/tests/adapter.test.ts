@@ -31,7 +31,7 @@ const until = async (test: () => boolean, what: string) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 };
-const frame = (frameRevision: number, status = "ready", runtimeEpoch = 1) => ({ status, frame: { envelope: { sourceRevision: 1, runtimeEpoch, frameRevision } } }) as unknown as FrameResult;
+const _frame = (frameRevision: number, status = "ready", runtimeEpoch = 1) => ({ status, frame: { envelope: { sourceRevision: 1, runtimeEpoch, frameRevision } } }) as unknown as FrameResult;
 
 async function setup(options: Partial<ServerOptions> = {}) {
   const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), ...options });

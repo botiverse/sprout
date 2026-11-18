@@ -23,7 +23,6 @@ import type {
   SourceAuthority,
   StateCommitCause,
   StateCoordinator,
-  StateDenialCode,
   StateIntent,
   StateOperation,
   StateWriteOrigin,

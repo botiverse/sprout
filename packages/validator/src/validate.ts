@@ -11,8 +11,7 @@
  * the catalog is an argument instead of the web registry.
  */
 import {
-  DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_FRAME_BYTES, MAX_ITEMS, RESERVED_KEYS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODES,
-  MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PROTOCOL, portablePrimitives,
+  DIAGNOSTIC_CODES, DIAGNOSTIC_PHASES, MAX_DEPTH, MAX_DIAGNOSTICS, MAX_FRAME_BYTES, MAX_ITEMS, RESERVED_KEYS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_GUEST_DIAGNOSTICS, MAX_NAME_CHARS, MAX_NODE_ID_CHARS, MAX_TITLE_CHARS, NOTICE_TYPE, PRIMITIVES_VERSION, PRIMITIVES_VERSIONS, PROTOCOL, portablePrimitives,
 } from "@genui/protocol";
 import type { Catalog, ComponentSpec, Diagnostic, DiagnosticCode, EventBinding, HostEnvelope, Profile, PropSchema, PropValue, StyleValue, VElement, VNode } from "@genui/protocol";
 import { IMAGE_ELEMENTS, WEB_OPEN_POLICY, checkBinding, cssLoadsResources, isOpenElement, isOpenEvent, openProps, renameInlineAnimations, scopedClass } from "./openMode";

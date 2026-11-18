@@ -1,20 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  AuthoritativeStateEngine,
-  ClientStateSession,
-  createSessionCoordinator,
-  mintUserActivationToken,
-  sanitizeAndCanonicalizeJson,
-  sha256HexSync,
-  SnapshotValidationError,
-  type AuthoritativeEngineOptions,
-  type CoordinatorChange,
-  type HostAuthorizer,
-  type ProposeStateInput,
-  type SourceAuthority,
-  type SurfaceIdentity,
-  type SurfaceStateChangeEvent,
-} from "../src/index";
+import { AuthoritativeStateEngine, ClientStateSession, createSessionCoordinator, mintUserActivationToken, sanitizeAndCanonicalizeJson, sha256HexSync, SnapshotValidationError } from '../src/index';
+import type { AuthoritativeEngineOptions, CoordinatorChange, HostAuthorizer, ProposeStateInput, SourceAuthority, SurfaceIdentity, SurfaceStateChangeEvent } from '../src/index';
 
 const IDENTITY: SurfaceIdentity = {
   scopeId: "msg-42",

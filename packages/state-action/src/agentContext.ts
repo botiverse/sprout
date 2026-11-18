@@ -1,4 +1,5 @@
-import { AuthoritativeStateEngine, sanitizeAndCanonicalizeJson, utf8ByteLength } from "./coordinator";
+import type { AuthoritativeStateEngine} from "./coordinator";
+import { sanitizeAndCanonicalizeJson, utf8ByteLength } from "./coordinator";
 import type { JsonObject, StateDenialCode, SurfaceIdentity } from "./types";
 
 const DEFAULT_MAX_ENTRY_BYTES = 16_384;

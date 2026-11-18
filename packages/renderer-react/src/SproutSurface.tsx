@@ -335,7 +335,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
 }
 
 function SurfaceInner(props: SproutSurfaceProps): ReactNode {
-  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, initialState: _initialState, scheduling = "immediate", renderNotice } = props;
   const environment = props.environment ?? defaultEnvironment();
   const [view, setView] = useState<View>(EMPTY_VIEW);
   const [paused, setPaused] = useState(false);

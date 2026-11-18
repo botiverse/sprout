@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "import"],
+  "extends": [
+    "./node_modules/@botiverse/lint/dist/configs/typescript.json",
+    "./node_modules/@botiverse/lint/dist/configs/vitest.json"
+  ],
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/dist-next/**",
+    "**/dist-bench/**",
+    "**/dist-oar/**",
+    "**/build/**",
+    "**/.expo/**",
+    "**/android/**",
+    "**/ios/**",
+    "**/coverage/**",
+    "kotlin/**",
+    "test-fixtures/**",
+    "packages/compiler/src/sucrase/**"
+  ]
+}

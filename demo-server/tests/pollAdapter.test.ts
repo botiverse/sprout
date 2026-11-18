@@ -40,7 +40,7 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(10);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
+const _frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 
 interface ProxyOptions {
   /** true: the upstream answered, and its answer is thrown away (the client sees a broken connection). */

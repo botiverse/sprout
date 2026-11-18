@@ -43,7 +43,7 @@ import { checkResolvedResource, guestResourceUrl, inlineImage } from "./resource
 import type { ResourcePolicy } from "./resources";
 import { cssResources, decodeCssEscapes } from "./cssText";
 import { hasUnsafeCssValue, renameAnimations } from "./scopeCss";
-import { MAX_DATA_IMAGE_CHARS, RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
+import { RESERVED_KEYS, WEB_OPEN_EVENTS } from "@genui/protocol";
 import type { EventBinding, OpenPolicy, ResourceKind, StyleValue } from "@genui/protocol";
 
 export const NEVER_ELEMENTS: readonly string[] = ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"];

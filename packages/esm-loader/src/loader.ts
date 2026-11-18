@@ -3,12 +3,14 @@ import {
   EsmLoaderError,
   SPROUT_JSX_RUNTIME_SHIM_MODULE_ID,
   SPROUT_REACT_SHIM_MODULE_ID,
-  type EsmFetchConstraints,
-  type EsmFetcher,
-  type EsmFetchResult,
-  type EsmResolverOptions,
-  type LockedModuleEntry,
-  type LockedModuleGraph,
+} from "./types";
+import type {
+  EsmFetchConstraints,
+  EsmFetcher,
+  EsmFetchResult,
+  EsmResolverOptions,
+  LockedModuleEntry,
+  LockedModuleGraph,
 } from "./types";
 
 const DEFAULT_ALLOWED_ORIGINS = ["https://esm.sh"] as const;

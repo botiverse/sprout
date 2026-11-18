@@ -120,7 +120,10 @@ async function cuttable(port: number) {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const cut = () => {
-    for (const [near, far] of [...pairs]) (near.destroy(), far.destroy());
+    for (const [near, far] of [...pairs]) {
+      near.destroy();
+      far.destroy();
+    }
   };
   closers.push(async () => {
     cut();

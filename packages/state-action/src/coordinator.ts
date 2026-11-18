@@ -23,7 +23,6 @@ import type {
   SourceAuthority,
   StateCommitCause,
   StateCoordinator,
-  StateDenialCode,
   StateIntent,
   StateOperation,
   StateWriteOrigin,
@@ -1364,6 +1363,7 @@ export class ClientStateSession {
     if (options?.send) {
       this.outboundListeners.add(options.send);
     }
+    // oxlint-disable-next-line typescript/no-this-alias -- Object-literal getter reads the outer instance.
     const self = this;
     return {
       get revisionFence(): boolean {

@@ -2,7 +2,7 @@
 // client coordinator between a surface's effects and the server) and its stream adapter
 // (demo/src/modelStream.ts), against a real server on an ephemeral loopback port. The
 // surface is played by hand: the effects a session would emit, the receipts it would get.
-import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
+import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import type { PaneHost } from "../../demo/src/hostAdapter";
@@ -31,7 +31,6 @@ const until = async (test: () => boolean, what: string) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 };
-const frame = (frameRevision: number, status = "ready", runtimeEpoch = 1) => ({ status, frame: { envelope: { sourceRevision: 1, runtimeEpoch, frameRevision } } }) as unknown as FrameResult;
 
 async function setup(options: Partial<ServerOptions> = {}) {
   const server = createDemoServer({ ...SOURCES_AT_1, dataDir: tempDir(), provider: new ScriptedProvider(), ...options });

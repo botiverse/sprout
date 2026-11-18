@@ -161,6 +161,7 @@ function graphemes(): Segments | null {
 
 const isLow = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 const isHigh = (code: number) => code >= 0xd800 && code <= 0xdbff;
+// oxlint-disable-next-line no-misleading-character-class -- Deliberate code-point-at-a-time check for ZWJ and variation selectors.
 const EXTENDS = /^[\p{M}‍︎️\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]/u;
 const REGIONAL = /^[\u{1f1e6}-\u{1f1ff}]$/u;
 

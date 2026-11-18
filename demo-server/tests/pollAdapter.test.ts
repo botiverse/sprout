@@ -5,7 +5,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
+import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { ServerModelStream } from "../../demo/src/modelStream";
@@ -40,7 +40,6 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(10);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 
 interface ProxyOptions {
   /** true: the upstream answered, and its answer is thrown away (the client sees a broken connection). */

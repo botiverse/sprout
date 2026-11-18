@@ -311,6 +311,7 @@ class Boundary extends Component<{ resetKey: unknown; onError(message: string): 
   }
   componentDidUpdate(): void {
     // Another tree: try again.
+    // oxlint-disable-next-line react/no-did-update-set-state -- Reset the error boundary when resetKey changes.
     if (this.state.failed && this.state.failedKey !== null && this.state.failedKey !== this.props.resetKey) this.setState({ failed: false, failedKey: null });
   }
 }
@@ -335,7 +336,7 @@ function Problems({ problems, view, render }: { problems: readonly Diagnostic[];
 }
 
 function SurfaceInner(props: SproutSurfaceProps): ReactNode {
-  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, initialState, scheduling = "immediate", renderNotice } = props;
+  const { engine, surfaceId, surfaceGeneration, catalog, components, profile = "portable/1", primitivesVersion, source, sourceRevision, stream, scheduling = "immediate", renderNotice } = props;
   const environment = props.environment ?? defaultEnvironment();
   const [view, setView] = useState<View>(EMPTY_VIEW);
   const [paused, setPaused] = useState(false);

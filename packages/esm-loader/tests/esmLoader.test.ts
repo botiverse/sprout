@@ -6,8 +6,8 @@ import {
   SPROUT_JSX_RUNTIME_SHIM_MODULE_ID,
   SPROUT_REACT_SHIM_MODULE_ID,
   scanEsmModule,
-  type EsmFetcher,
 } from "../src/index";
+import type { EsmFetcher } from "../src/index";
 
 function mockFetcher(table: Record<string, { body: string; status?: number; finalUrl?: string; redirects?: number }>): EsmFetcher {
   return async (url) => {

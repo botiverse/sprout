@@ -78,7 +78,7 @@ const ticksOf = (surface: Surface, clock: { now: number }, count: number, step =
 
 describe("timers of a preview", () => {
   it.each([[1, 20], [1, 100], [3, 20], [16, 50], [64, 200]])("a pomodoro timer, %i character(s) at a time with %i ticks between: the timer diagnostics do not grow with the ticks; the finish is ready and counts down", (size, ticksBetween) => {
-    const { surface, seen, chunks, advance } = stream(POMODORO, size, ticksBetween);
+    const { surface, seen, advance } = stream(POMODORO, size, ticksBetween);
     const timer = seen.filter((d) => d.phase === "timer");
     // One per different report and guest instance, never one per tick. A stream is one
     // instance unless a statement-by-statement load has to start over; measured: 2 for

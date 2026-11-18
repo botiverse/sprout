@@ -3,7 +3,7 @@
 // with the page's real connection, log reducer, feeds and host adapter: the owner's block
 // gets the new source revision on the same surface with its saved state, and the answer
 // never gets a surface (a second live interface) of its own.
-import type { FrameResult, StateReceipt } from "@genui/session";
+import type { StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSourceStream } from "../../packages/renderer-react/src/sourceStream";
 import { EMPTY_CHAT, reduceChat, applySent } from "../../demo/src/chat/chatStore";
@@ -168,7 +168,6 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(5);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 
 /** One viewer as ChannelView is one: connection, log, feeds; and every send's body as it left the page. */
 async function viewer() {
@@ -259,7 +258,6 @@ describe("a message sent about an interface, as the page sees it (real server, c
     // The owner's surface, as a real one drives the bridge (paneDriver.ts): at the message's revision 1.
     const surface = driveSurface(pane, identity);
     surface.source(1);
-    const pushed = surface.pushed;
     const write = (operationId: string, key: string, value: unknown) => surface.dispatch({ write: [[key, value]], id: operationId, reply: (r) => receipts.push(r) });
     write("w.1", "done", { "Draft the spec": true });
     await until(() => receipts.length === 1, "the write");

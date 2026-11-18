@@ -7,7 +7,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { FrameResult, StateReceipt } from "@genui/session";
+import type { StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPaneHost } from "../../demo/src/hostAdapter";
 import { LOG_REPLACED, ServerConnection, ServerError } from "../../demo/src/serverClient";
@@ -40,7 +40,6 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(10);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 const identity = ident("ui-1", "channel");
 const revisions = (receipts: readonly (StateReceipt | StatePush)[]) => receipts.map((r) => ("revision" in r ? r.revision : null));
 

@@ -4,7 +4,7 @@
 // a real server, are read on their way to the surface. No clock decides what belongs
 // together: outcomes of one gesture seconds apart are one notice, and an independent
 // interaction a moment later is another gesture.
-import type { FrameResult, ResultReceipt, StateReceipt } from "@genui/session";
+import type { ResultReceipt, StateReceipt } from "@genui/session";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACCESS_CAUSES, accessWords } from "../../demo/src/access";
 import { composerStatus } from "../../demo/src/chat/composer";
@@ -36,7 +36,6 @@ const until = async (test: () => boolean, what: string) => {
     await sleep(5);
   }
 };
-const frame = (frameRevision: number) => ({ status: "ready", frame: { envelope: { sourceRevision: 1, runtimeEpoch: 1, frameRevision } } }) as unknown as FrameResult;
 /** A sentence for a person: no wire code in it. */
 const CODE = /[A-Z]{2,}_[A-Z]/;
 

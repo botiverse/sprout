@@ -12,6 +12,7 @@
       "@genui/runtime": ["../runtime/src/index.ts"],
       "@genui/session": ["../session/src/index.ts"],
       "@genui/validator": ["../validator/src/index.ts"],
+      "@genui/renderer-react/tree": ["../renderer-react/src/tree.ts"],
       "@genui/renderer-react": ["../renderer-react/src/index.ts"]
     }
   },

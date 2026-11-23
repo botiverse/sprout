@@ -2,6 +2,7 @@ package build.raft.sprout.compose
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -1848,6 +1849,97 @@ class SproutComposeRendererTest {
                     waitForIdle()
                     onNodeWithText("hit:radial-circle").assertExists()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun localSproutThemeSwitchesLightAndDarkWithoutRerunningGuestSurface() {
+        SproutEngine.prepare().use { engine ->
+            val jsx = """
+                export default function ThemedCard() {
+                  return (
+                    <Card>
+                      <CardHeader><CardTitle>Theme Parity</CardTitle></CardHeader>
+                      <CardContent>
+                        <Text>Body copy</Text>
+                        <Button variant="outline">Allow access</Button>
+                      </CardContent>
+                    </Card>
+                  );
+                }
+            """.trimIndent()
+            engine.createSurface("theme-switch", catalog = RAFT_UI_CATALOG).use { surface ->
+                val ready = surface.setSource(1, jsx, finished = true)
+                assertTrue(ready.diagnostics.isEmpty(), "Unexpected diagnostics: ${ready.diagnostics}")
+                val frozenFrame = ready.frame
+
+                var currentTheme by mutableStateOf(lightSproutTheme())
+                val (lightImg, darkImg) = ImageComposeScene(400, 240, Density(1f)) {
+                    CompositionLocalProvider(LocalSproutTheme provides currentTheme) {
+                        SproutHostFrame(frame = frozenFrame, provenanceLabel = "Theme Check")
+                    }
+                }.use { scene ->
+                    val light = scene.render()
+                    currentTheme = darkSproutTheme()
+                    Snapshot.sendApplyNotifications()
+                    val dark = scene.render()
+                    light to dark
+                }
+
+                // Sample a top host provenance bar pixel: light slate in light theme, dark slate in dark theme,
+                // using the exact same `frozenFrame` (zero QuickJS re-execution).
+                val lightBmp = Bitmap.makeFromImage(lightImg)
+                val darkBmp = Bitmap.makeFromImage(darkImg)
+                val lightPx = lightBmp.getColor(200, 12)
+                val darkPx = darkBmp.getColor(200, 12)
+                val lightLuma = ((lightPx ushr 16) and 0xFF) + ((lightPx ushr 8) and 0xFF) + (lightPx and 0xFF)
+                val darkLuma = ((darkPx ushr 16) and 0xFF) + ((darkPx ushr 8) and 0xFF) + (darkPx and 0xFF)
+                assertTrue(lightLuma > 650, "Expected bright light provenance pixel, got luma=$lightLuma")
+                assertTrue(darkLuma < 180, "Expected dark provenance pixel after switching LocalSproutTheme, got luma=$darkLuma")
+                assertEquals(ready.frame.frameRevision, frozenFrame.frameRevision)
+                assertEquals(ready.frame.runtimeEpoch, frozenFrame.runtimeEpoch)
+            }
+        }
+    }
+
+    @Test
+    fun sproutReadOnlyRendererDisablesAllInteractionsAndLinks() = runComposeUiTest {
+        SproutEngine.prepare().use { engine ->
+            val jsx = """
+                export default function ActionCard() {
+                  const [n, setN] = useSharedState("n", 0);
+                  return (
+                    <Card>
+                      <CardHeader><CardTitle>Frozen Snapshot</CardTitle></CardHeader>
+                      <CardContent>
+                        <Text>count:{n}</Text>
+                        <Button key="b1" variant="outline" onClick={() => setN(n + 1)}>Approve</Button>
+                        <Checkbox key="c1" checked={false} label="Confirm" onCheckedChange={() => setN(n + 1)} />
+                        <Input key="i1" value="locked" onChange={() => setN(n + 1)} />
+                        <Link href="https://raft.build/docs">Open docs</Link>
+                      </CardContent>
+                    </Card>
+                  );
+                }
+            """.trimIndent()
+            engine.createSurface("readonly-card", catalog = RAFT_UI_CATALOG).use { surface ->
+                val ready = surface.setSource(1, jsx, finished = true)
+                assertTrue(ready.diagnostics.isEmpty(), "Unexpected diagnostics: ${ready.diagnostics}")
+                val frame = ready.frame
+
+                setContent {
+                    SproutReadOnlyRenderer(frame = frame)
+                }
+                waitForIdle()
+
+                onNodeWithTag("sprout-readonly-renderer:readonly-card").assertExists()
+                onNodeWithText("Frozen Snapshot").assertExists()
+                onNodeWithText("Approve").performClick()
+                onNodeWithText("Confirm").performClick()
+                onNodeWithText("Open docs").performClick()
+                waitForIdle()
+                onNodeWithText("count:0").assertExists()
             }
         }
     }

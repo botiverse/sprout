@@ -2,10 +2,11 @@ import { beforeAll, describe, expect, it } from "vitest";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
-import type { Diagnostic } from "@genui/protocol";
+import type { Diagnostic, VNode } from "@genui/protocol";
 import { prepare } from "@genui/session";
 import type { Prepared } from "@genui/session";
 import { SproutSurface } from "@genui/renderer-react";
+import { ReadOnlyTree, SproutTree } from "@genui/renderer-react/tree";
 import { DASHBOARD_SOURCE, FORM_SOURCE } from "../../../test-fixtures/genuiExamples";
 import { RAFT_UI_CATALOG, RAFT_UI_RENDERERS } from "../src/index";
 
@@ -359,5 +360,47 @@ describe("raft-ui components through the renderer", () => {
         s.unmount();
       }
     }
+  });
+
+  it("renders RAFT_UI_RENDERERS under SproutTree and enforces ReadOnlyTree without QuickJS", () => {
+    const tree: VNode[] = [
+      {
+        i: "/n:0",
+        g: "c",
+        t: "Stack",
+        p: { gap: "sm" },
+        e: {},
+        c: [
+          { i: "/n:0/0", g: "c", t: "Button", p: { variant: "outline" }, e: { click: { h: 0, e: 1 } }, c: ["Confirm"] },
+          { i: "/n:0/1", g: "c", t: "Input", p: { label: "Note", value: "frozen" }, e: { change: { h: 1, e: 1 } }, c: [] },
+          { i: "/n:0/2", g: "c", t: "Link", p: { href: "https://raft.build/docs" }, e: {}, c: ["Docs"] },
+        ],
+      },
+    ];
+
+    let clicks = 0;
+    const live = mount(
+      <SproutTree
+        surfaceId="tier-a-card"
+        tree={tree}
+        components={RAFT_UI_RENDERERS}
+        dispatch={() => {
+          clicks += 1;
+          return true;
+        }}
+      />,
+    );
+    const liveBtn = live.container.querySelector("button")!;
+    expect(liveBtn.disabled).toBe(false);
+    liveBtn.click();
+    expect(clicks).toBe(1);
+    live.unmount();
+
+    const ro = mount(<ReadOnlyTree surfaceId="tier-a-frozen" tree={tree} components={RAFT_UI_RENDERERS} />);
+    expect(ro.container.querySelector("button")!.disabled).toBe(true);
+    expect(ro.container.querySelector("input")!.disabled).toBe(true);
+    expect(ro.container.querySelector("a")!.hasAttribute("href")).toBe(false);
+    expect(ro.container.querySelector("a")!.hasAttribute("data-sprout-link-held")).toBe(true);
+    ro.unmount();
   });
 });

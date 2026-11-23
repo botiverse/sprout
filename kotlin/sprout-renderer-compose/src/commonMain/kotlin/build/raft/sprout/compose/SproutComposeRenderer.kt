@@ -132,9 +132,9 @@ data class SproutDispatchedEvent(
     val gestureToken: SproutGestureToken,
 )
 
-internal val LocalSproutTextStyle = compositionLocalOf {
-    TextStyle(fontSize = 14.sp, color = Color(0xFF1F2933))
-}
+private val DEFAULT_SPROUT_TEXT_STYLE = TextStyle(fontSize = 14.sp, color = Color(0xFF1F2933))
+
+internal val LocalSproutTextStyle = compositionLocalOf { DEFAULT_SPROUT_TEXT_STYLE }
 
 private val LocalSproutInteractionEnabled = compositionLocalOf { true }
 private val LocalSproutFrameSvgLedger = compositionLocalOf<FrameSvgGeometryLedger?> { null }
@@ -160,12 +160,13 @@ fun SproutWithdrawnNotice(
     reasonWire: String?,
     modifier: Modifier = Modifier,
 ) {
+    val theme = LocalSproutTheme.current
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .border(1.dp, Color(0xFFF59E0B), RoundedCornerShape(8.dp))
-            .background(Color(0xFFFFFBEB))
+            .border(1.dp, theme.noticeBorder, RoundedCornerShape(8.dp))
+            .background(theme.noticeBackground)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .testTag("sprout-withdrawn-notice"),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -173,7 +174,7 @@ fun SproutWithdrawnNotice(
     ) {
         BasicText(
             text = sproutWithdrawnNoticeText(reasonWire),
-            style = TextStyle(fontSize = 12.sp, color = Color(0xFF92400E)),
+            style = TextStyle(fontSize = 12.sp, color = theme.noticeText),
         )
     }
 }
@@ -270,13 +271,14 @@ fun SproutHostFrame(
     onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val theme = LocalSproutTheme.current
     val scrollState = rememberScrollState()
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .border(1.dp, Color(0xFFD6DCE5), RoundedCornerShape(12.dp))
-            .background(Color(0xFFFFFFFF))
+            .border(1.dp, theme.frameBorder, RoundedCornerShape(12.dp))
+            .background(theme.surface)
             .clipToBounds()
             .testTag("sprout-host-frame:${frame.surfaceId ?: "anonymous"}"),
     ) {
@@ -284,26 +286,26 @@ fun SproutHostFrame(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFFF5F7FA))
+                .background(theme.surfaceSubtle)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(
                 text = provenanceLabel,
-                style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color(0xFF52606D)),
+                style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = theme.provenanceText),
                 modifier = Modifier.testTag("sprout-provenance-label"),
             )
             if (!interactionEnabled) {
                 BasicText(
                     text = "Read-only (paused)",
-                    style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color(0xFFB45309)),
+                    style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = theme.warningStrong),
                     modifier = Modifier.testTag("sprout-paused-badge"),
                 )
             } else if (isStreaming) {
                 BasicText(
                     text = "Generating preview (local state only)…",
-                    style = TextStyle(fontSize = 11.sp, color = Color(0xFF2563EB)),
+                    style = TextStyle(fontSize = 11.sp, color = theme.primary),
                     modifier = Modifier.testTag("sprout-streaming-badge"),
                 )
             }
@@ -335,6 +337,29 @@ fun SproutHostFrame(
 }
 
 /**
+ * Explicit read-only Compose entry point for frozen, archived, or cross-server frames.
+ * Unconditionally disables all interaction, drops all event handlers, and blocks link navigation.
+ */
+@Composable
+fun SproutReadOnlyRenderer(
+    frame: SurfaceFrame,
+    registry: SproutComponentRegistry = defaultSproutComposeRegistry,
+    onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.testTag("sprout-readonly-renderer:${frame.surfaceId ?: "anonymous"}")) {
+        SproutComposeRenderer(
+            frame = frame,
+            registry = registry,
+            interactionEnabled = false,
+            onEvent = {},
+            onOpenLinkRequest = null,
+            onDiagnostic = onDiagnostic,
+        )
+    }
+}
+
+/**
  * Core Compose renderer over a validated `SurfaceFrame` (`compose.runtime` + `compose.foundation` + `compose.ui`, zero Material coupling).
  */
 @Composable
@@ -346,6 +371,13 @@ fun SproutComposeRenderer(
     onOpenLinkRequest: ((String) -> Unit)? = null,
     onDiagnostic: (ProtocolDiagnostic) -> Unit = {},
 ) {
+    val theme = LocalSproutTheme.current
+    val ambientTextStyle = LocalSproutTextStyle.current
+    val resolvedTextStyle = if (ambientTextStyle == DEFAULT_SPROUT_TEXT_STYLE) {
+        ambientTextStyle.copy(color = theme.textBase)
+    } else {
+        ambientTextStyle
+    }
     val gatedOnEvent: (SproutDispatchedEvent) -> Unit = { ev ->
         if (interactionEnabled) onEvent(ev)
     }
@@ -354,6 +386,7 @@ fun SproutComposeRenderer(
     }
     LocalSproutFrameSvgLedgerObserver.current?.invoke(frameSvgLedger)
     CompositionLocalProvider(
+        LocalSproutTextStyle provides resolvedTextStyle,
         LocalSproutInteractionEnabled provides interactionEnabled,
         LocalSproutFrameSvgLedger provides frameSvgLedger,
     ) {
@@ -622,12 +655,13 @@ private fun RenderElement(
 
 @Composable
 private fun NoticeFallbackBox(nodeId: String, code: String, message: String) {
+    val theme = LocalSproutTheme.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .border(1.dp, Color(0xFFF59E0B), RoundedCornerShape(8.dp))
-            .background(Color(0xFFFFFBEB))
+            .border(1.dp, theme.noticeBorder, RoundedCornerShape(8.dp))
+            .background(theme.noticeBackground)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .testTag("sprout-notice:$nodeId"),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -635,11 +669,11 @@ private fun NoticeFallbackBox(nodeId: String, code: String, message: String) {
     ) {
         BasicText(
             text = "[$code]",
-            style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB45309)),
+            style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.noticeCodeText),
         )
         BasicText(
             text = message,
-            style = TextStyle(fontSize = 12.sp, color = Color(0xFF92400E)),
+            style = TextStyle(fontSize = 12.sp, color = theme.noticeText),
         )
     }
 }
@@ -672,6 +706,7 @@ fun ImeSafeTextField(
         tfv = TextFieldValue(text = controlledValue, selection = TextRange(clampedCursor))
     }
 
+    val theme = LocalSproutTheme.current
     val visualTransformation = if (inputType == "password") {
         PasswordVisualTransformation()
     } else {
@@ -688,18 +723,18 @@ fun ImeSafeTextField(
                 onValueCommitted(next.text)
             }
         },
-        textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF111827)),
+        textStyle = TextStyle(fontSize = 14.sp, color = theme.textHeading),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(6.dp))
-            .background(if (enabled) Color(0xFFFFFFFF) else Color(0xFFF1F5F9))
+            .border(1.dp, theme.inputBorder, RoundedCornerShape(6.dp))
+            .background(if (enabled) theme.surface else theme.inputDisabledSurface)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .testTag("sprout-input:$nodeId"),
         decorationBox = { innerTextField ->
             Box {
                 if (tfv.text.isEmpty() && placeholder.isNotEmpty()) {
-                    BasicText(placeholder, style = TextStyle(fontSize = 14.sp, color = Color(0xFF94A3B8)))
+                    BasicText(placeholder, style = TextStyle(fontSize = 14.sp, color = theme.textPlaceholder))
                 }
                 innerTextField()
             }
@@ -2925,6 +2960,21 @@ private fun Modifier.applyCatalogMotionAndSize(props: JsonObject): Modifier {
     return m
 }
 
+private fun countUnicodeCodePoints(text: String): Int {
+    var count = 0
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+            i += 2
+        } else {
+            i += 1
+        }
+        count += 1
+    }
+    return count
+}
+
 private fun initialsFromName(name: String): String {
     val parts = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (parts.isEmpty()) return "?"
@@ -3038,16 +3088,17 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Text") {
+        val theme = LocalSproutTheme.current
         val fontSize = when (stringProp("size", "body")) {
             "small" -> 12.sp
             "title" -> 16.sp
             else -> 14.sp
         }
         val color = when (stringProp("tone", "default")) {
-            "muted" -> Color(0xFF64748B)
-            "danger" -> Color(0xFFDC2626)
-            "success" -> Color(0xFF16A34A)
-            else -> Color(0xFF1E293B)
+            "muted" -> theme.textMuted
+            "danger" -> theme.danger
+            "success" -> theme.success
+            else -> theme.textPrimary
         }
         val weight = if (stringProp("weight") == "bold") FontWeight.Bold else FontWeight.Normal
         val style = TextStyle(fontSize = fontSize, color = color, fontWeight = weight)
@@ -3069,13 +3120,14 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Heading") {
+        val theme = LocalSproutTheme.current
         val level = doubleProp("level", 2.0).toInt().coerceIn(1, 3)
         val size = when (level) {
             1 -> 20.sp
             2 -> 17.sp
             else -> 15.sp
         }
-        val style = TextStyle(fontSize = size, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        val style = TextStyle(fontSize = size, fontWeight = FontWeight.Bold, color = theme.textHeading)
         val annotated = buildInlineAnnotatedRun(element.children, style)
         BasicText(
             text = if (annotated.isNotEmpty()) annotated else androidx.compose.ui.text.AnnotatedString(textChildrenJoined()),
@@ -3085,16 +3137,18 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Divider") {
+        val theme = LocalSproutTheme.current
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(Color(0xFFE2E8F0))
+                .background(theme.border)
                 .testTag("sprout-divider:${element.id}"),
         )
     }
 
     component("Button") {
+        val theme = LocalSproutTheme.current
         val label = stringProp("label")
         val disabled = boolProp("disabled", false)
         val variant = stringProp("variant", "default")
@@ -3107,19 +3161,19 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             else -> Triple(12.dp, 7.dp, 13.sp)
         }
         val (bg, fg, borderCol) = when {
-            disabled -> Triple(Color(0xFFE2E8F0), Color(0xFF94A3B8), null)
-            variant == "primary" -> Triple(Color(0xFF2563EB), Color.White, null)
-            variant == "accent" -> Triple(Color(0xFF7C3AED), Color.White, null)
-            variant == "success" -> Triple(Color(0xFF16A34A), Color.White, null)
-            variant == "warning" -> Triple(Color(0xFFD97706), Color.White, null)
-            variant == "danger" -> Triple(Color(0xFFDC2626), Color.White, null)
-            variant == "information" -> Triple(Color(0xFF0284C7), Color.White, null)
-            variant == "danger-secondary" -> Triple(Color(0xFFFEE2E2), Color(0xFFB91C1C), null)
-            variant == "danger-outline" -> Triple(Color.Transparent, Color(0xFFDC2626), Color(0xFFFCA5A5))
-            variant == "outline" -> Triple(Color.White, Color(0xFF1E293B), Color(0xFFCBD5E1))
-            variant == "ghost" -> Triple(Color.Transparent, Color(0xFF1E293B), null)
-            variant == "muted" -> Triple(Color(0xFFF1F5F9), Color(0xFF64748B), null)
-            else -> Triple(Color(0xFFF1F5F9), Color(0xFF1E293B), null)
+            disabled -> Triple(theme.buttonDisabledBg, theme.buttonDisabledFg, null)
+            variant == "primary" -> Triple(theme.primary, theme.onSolid, null)
+            variant == "accent" -> Triple(theme.accent, theme.onSolid, null)
+            variant == "success" -> Triple(theme.success, theme.onSolid, null)
+            variant == "warning" -> Triple(theme.warning, theme.onSolid, null)
+            variant == "danger" -> Triple(theme.danger, theme.onSolid, null)
+            variant == "information" -> Triple(theme.information, theme.onSolid, null)
+            variant == "danger-secondary" -> Triple(theme.dangerSoft, theme.dangerStrong, null)
+            variant == "danger-outline" -> Triple(Color.Transparent, theme.danger, theme.dangerBorder)
+            variant == "outline" -> Triple(theme.buttonOutlineBg, theme.textPrimary, theme.inputBorder)
+            variant == "ghost" -> Triple(Color.Transparent, theme.textPrimary, null)
+            variant == "muted" -> Triple(theme.buttonMutedBg, theme.textMuted, null)
+            else -> Triple(theme.buttonDefaultBg, theme.textPrimary, null)
         }
         val shape = RoundedCornerShape(7.dp)
         var mod = Modifier
@@ -3156,28 +3210,29 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Badge") {
+        val theme = LocalSproutTheme.current
         val variant = stringProp("variant", "default")
         val appearance = stringProp("appearance", "soft")
-        val (solidBg, softBg, toneText, outlineBorder) = when (variant) {
-            "primary" -> listOf(Color(0xFF2563EB), Color(0xFFDBEAFE), Color(0xFF1D4ED8), Color(0xFF93C5FD))
-            "information" -> listOf(Color(0xFF0284C7), Color(0xFFE0F2FE), Color(0xFF0369A1), Color(0xFF7DD3FC))
-            "accent" -> listOf(Color(0xFF7C3AED), Color(0xFFEDE9FE), Color(0xFF6D28D9), Color(0xFFC4B5FD))
-            "success" -> listOf(Color(0xFF16A34A), Color(0xFFDCFCE7), Color(0xFF15803D), Color(0xFF86EFAC))
-            "warning" -> listOf(Color(0xFFD97706), Color(0xFFFEF3C7), Color(0xFFB45309), Color(0xFFFCD34D))
-            "danger" -> listOf(Color(0xFFDC2626), Color(0xFFFEE2E2), Color(0xFFB91C1C), Color(0xFFFCA5A5))
-            "muted" -> listOf(Color(0xFF64748B), Color(0xFFF1F5F9), Color(0xFF475569), Color(0xFFCBD5E1))
-            else -> listOf(Color(0xFF334155), Color(0xFFE2E8F0), Color(0xFF1E293B), Color(0xFFCBD5E1))
+        val tone = when (variant) {
+            "primary" -> theme.badgePrimary
+            "information" -> theme.badgeInformation
+            "accent" -> theme.badgeAccent
+            "success" -> theme.badgeSuccess
+            "warning" -> theme.badgeWarning
+            "danger" -> theme.badgeDanger
+            "muted" -> theme.badgeMuted
+            else -> theme.badgeDefault
         }
         val bg = when (appearance) {
-            "solid" -> solidBg
+            "solid" -> tone.solidBackground
             "outline" -> Color.Transparent
-            else -> softBg
+            else -> tone.softBackground
         }
-        val fg = if (appearance == "solid") Color.White else toneText
+        val fg = if (appearance == "solid") theme.onSolid else tone.text
         val shape = RoundedCornerShape(999.dp)
         var mod = Modifier.clip(shape).background(bg)
         if (appearance == "outline") {
-            mod = mod.border(1.dp, outlineBorder, shape)
+            mod = mod.border(1.dp, tone.outlineBorder, shape)
         }
         Box(
             modifier = mod
@@ -3196,13 +3251,14 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Card") {
+        val theme = LocalSproutTheme.current
         val title = stringProp("title")
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(10.dp))
-                .background(Color(0xFFFAFBFD))
+                .border(1.dp, theme.border, RoundedCornerShape(10.dp))
+                .background(theme.cardSurface)
                 .padding(12.dp)
                 .testTag("sprout-card:${element.id}"),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -3210,7 +3266,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             if (title.isNotEmpty()) {
                 BasicText(
                     text = title,
-                    style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A)),
+                    style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Bold, color = theme.textHeading),
                     modifier = Modifier.testTag("sprout-card-title:${element.id}"),
                 )
             }
@@ -3228,7 +3284,8 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("CardTitle") {
-        val style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        val theme = LocalSproutTheme.current
+        val style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold, color = theme.textHeading)
         CompositionLocalProvider(LocalSproutTextStyle provides style) {
             Box(modifier = Modifier.fillMaxWidth().testTag("sprout-card-title-slot:${element.id}")) {
                 renderChildren()
@@ -3237,7 +3294,8 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("CardDescription") {
-        val style = TextStyle(fontSize = 13.sp, color = Color(0xFF64748B))
+        val theme = LocalSproutTheme.current
+        val style = TextStyle(fontSize = 13.sp, color = theme.textMuted)
         CompositionLocalProvider(LocalSproutTextStyle provides style) {
             Box(modifier = Modifier.fillMaxWidth().testTag("sprout-card-description:${element.id}")) {
                 renderChildren()
@@ -3268,6 +3326,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Input") {
+        val theme = LocalSproutTheme.current
         val label = stringProp("label")
         val value = stringProp("value")
         val placeholder = stringProp("placeholder")
@@ -3276,15 +3335,15 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
         var overLimitCodePoints by remember(element.id) { mutableStateOf<Int?>(null) }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (label.isNotEmpty()) {
-                BasicText(label, style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF475569)))
+                BasicText(label, style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = theme.textSecondary))
             }
             ImeSafeTextField(
                 controlledValue = value,
                 nodeId = element.id,
-                enabled = !disabled,
+                enabled = !disabled && interactionEnabled,
                 placeholder = placeholder,
                 onValueCommitted = { nextText ->
-                    val cpLen = nextText.codePointCount(0, nextText.length)
+                    val cpLen = countUnicodeCodePoints(nextText)
                     if (cpLen > 4_000) {
                         overLimitCodePoints = cpLen
                         onDiagnostic(
@@ -3326,7 +3385,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             if (overLimitCodePoints != null) {
                 BasicText(
                     text = "Input longer than 4000 characters ($overLimitCodePoints); draft not sent",
-                    style = TextStyle(fontSize = 11.sp, color = Color(0xFFB91C1C)),
+                    style = TextStyle(fontSize = 11.sp, color = theme.dangerStrong),
                     modifier = Modifier.testTag("sprout-input-overlimit:${element.id}"),
                 )
             }
@@ -3334,6 +3393,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Checkbox") {
+        val theme = LocalSproutTheme.current
         val checked = boolProp("checked", false)
         val disabled = boolProp("disabled", false)
         val label = stringProp("label")
@@ -3358,21 +3418,22 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                 modifier = Modifier
                     .size(18.dp)
                     .clip(RoundedCornerShape(4.dp))
-                    .background(if (checked) Color(0xFF2563EB) else Color(0xFFFFFFFF))
-                    .border(1.5.dp, if (checked) Color(0xFF2563EB) else Color(0xFF94A3B8), RoundedCornerShape(4.dp)),
+                    .background(if (checked) theme.primary else theme.surface)
+                    .border(1.5.dp, if (checked) theme.primary else theme.checkboxUncheckedBorder, RoundedCornerShape(4.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 if (checked) {
-                    BasicText("✓", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White))
+                    BasicText("✓", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold, color = theme.onSolid))
                 }
             }
             if (label.isNotEmpty()) {
-                BasicText(label, style = TextStyle(fontSize = 14.sp, color = Color(0xFF1E293B)))
+                BasicText(label, style = TextStyle(fontSize = 14.sp, color = theme.textPrimary))
             }
         }
     }
 
     component("Switch") {
+        val theme = LocalSproutTheme.current
         val checked = boolProp("checked", false)
         val disabled = boolProp("disabled", false)
         val label = stringProp("label")
@@ -3398,7 +3459,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                     .width(34.dp)
                     .height(20.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(if (checked) Color(0xFF2563EB) else Color(0xFFCBD5E1))
+                    .background(if (checked) theme.primary else theme.switchUncheckedTrack)
                     .padding(2.dp),
                 contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
             ) {
@@ -3406,11 +3467,11 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                     modifier = Modifier
                         .size(16.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color.White),
+                        .background(theme.switchThumb),
                 )
             }
             if (label.isNotEmpty()) {
-                BasicText(label, style = TextStyle(fontSize = 14.sp, color = Color(0xFF1E293B)))
+                BasicText(label, style = TextStyle(fontSize = 14.sp, color = theme.textPrimary))
             }
         }
     }
@@ -3441,16 +3502,17 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TabsList") {
+        val theme = LocalSproutTheme.current
         val variant = stringProp("variant", "default")
         val mod = if (variant == "underline") {
             Modifier
                 .fillMaxWidth()
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(2.dp))
+                .border(1.dp, theme.border, RoundedCornerShape(2.dp))
                 .padding(horizontal = 4.dp, vertical = 2.dp)
         } else {
             Modifier
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFFF1F5F9))
+                .background(theme.tabsListSurface)
                 .padding(3.dp)
         }
         CompositionLocalProvider(LocalSproutTabsVariant provides variant) {
@@ -3465,20 +3527,21 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TabsTab") {
+        val theme = LocalSproutTheme.current
         val tabVal = stringProp("value")
         val disabled = boolProp("disabled", false)
         val tabsState = LocalSproutTabsState.current
         val variant = LocalSproutTabsVariant.current
         val isSelected = tabsState?.activeValue == tabVal
         val bg = when {
-            isSelected && variant == "underline" -> Color(0xFFEFF6FF)
-            isSelected -> Color.White
+            isSelected && variant == "underline" -> theme.tabSelectedUnderlineSurface
+            isSelected -> theme.tabSelectedSurface
             else -> Color.Transparent
         }
         val fg = when {
-            disabled -> Color(0xFF94A3B8)
-            isSelected -> Color(0xFF2563EB)
-            else -> Color(0xFF475569)
+            disabled -> theme.buttonDisabledFg
+            isSelected -> theme.primary
+            else -> theme.textSecondary
         }
         val style = TextStyle(fontSize = 13.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium, color = fg)
         Box(
@@ -3512,6 +3575,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Progress") {
+        val theme = LocalSproutTheme.current
         val value = doubleProp("value", 0.0)
         val max = doubleProp("max", 100.0).coerceAtLeast(1.0)
         val ratio = (value / max).toFloat().coerceIn(0f, 1f)
@@ -3524,12 +3588,12 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             else -> 8.dp
         }
         val barColor = when (variant) {
-            "information" -> Color(0xFF0284C7)
-            "accent" -> Color(0xFF7C3AED)
-            "success" -> Color(0xFF16A34A)
-            "warning" -> Color(0xFFD97706)
-            "danger" -> Color(0xFFDC2626)
-            else -> Color(0xFF2563EB)
+            "information" -> theme.information
+            "accent" -> theme.accent
+            "success" -> theme.success
+            "warning" -> theme.warning
+            "danger" -> theme.danger
+            else -> theme.primary
         }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (label.isNotEmpty() || showValue) {
@@ -3538,9 +3602,9 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    BasicText(label, style = TextStyle(fontSize = 12.sp, color = Color(0xFF475569)))
+                    BasicText(label, style = TextStyle(fontSize = 12.sp, color = theme.textSecondary))
                     if (showValue) {
-                        BasicText("${(ratio * 100f).toInt()}%", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF334155)))
+                        BasicText("${(ratio * 100f).toInt()}%", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = theme.textPrimary))
                     }
                 }
             }
@@ -3549,7 +3613,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                     .fillMaxWidth()
                     .height(barHeight)
                     .clip(RoundedCornerShape(4.dp))
-                    .background(Color(0xFFE2E8F0))
+                    .background(theme.progressTrack)
                     .testTag("sprout-progress:${element.id}"),
             ) {
                 Box(
@@ -3563,12 +3627,13 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Table") {
+        val theme = LocalSproutTheme.current
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(8.dp))
-                .background(Color.White)
+                .border(1.dp, theme.border, RoundedCornerShape(8.dp))
+                .background(theme.surface)
                 .testTag("sprout-table:${element.id}"),
         ) {
             renderChildren()
@@ -3576,10 +3641,11 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TableHeader") {
+        val theme = LocalSproutTheme.current
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFFF8FAFC))
+                .background(theme.tableHeaderSurface)
                 .testTag("sprout-table-header:${element.id}"),
         ) {
             renderChildren()
@@ -3597,10 +3663,11 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TableRow") {
+        val theme = LocalSproutTheme.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(0.5.dp, Color(0xFFF1F5F9))
+                .border(0.5.dp, theme.tableRowBorder)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
                 .testTag("sprout-table-row:${element.id}"),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3618,11 +3685,12 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TableHead") {
+        val theme = LocalSproutTheme.current
         val isRight = stringProp("align", "left") == "right"
         val style = TextStyle(
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
-            color = Color(0xFF475569),
+            color = theme.textSecondary,
             textAlign = if (isRight) TextAlign.End else TextAlign.Start,
         )
         val wrapper = LocalSproutTableCellWeight.current
@@ -3640,10 +3708,11 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("TableCell") {
+        val theme = LocalSproutTheme.current
         val isRight = stringProp("align", "left") == "right"
         val style = TextStyle(
             fontSize = 13.sp,
-            color = Color(0xFF1E293B),
+            color = theme.textPrimary,
             textAlign = if (isRight) TextAlign.End else TextAlign.Start,
         )
         val wrapper = LocalSproutTableCellWeight.current
@@ -3661,6 +3730,7 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Avatar") {
+        val theme = LocalSproutTheme.current
         val name = stringProp("name")
         val avatarType = stringProp("type", "human")
         val dim = when (stringProp("size", "md")) {
@@ -3676,9 +3746,9 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
             else -> 13.sp
         }
         val (bg, fg, shape) = when (avatarType) {
-            "agent" -> Triple(Color(0xFFEDE9FE), Color(0xFF6D28D9), RoundedCornerShape(8.dp))
-            "server" -> Triple(Color(0xFFE0F2FE), Color(0xFF0369A1), RoundedCornerShape(6.dp))
-            else -> Triple(Color(0xFFE2E8F0), Color(0xFF334155), CircleShape)
+            "agent" -> Triple(theme.avatarAgentBg, theme.avatarAgentFg, RoundedCornerShape(8.dp))
+            "server" -> Triple(theme.avatarServerBg, theme.avatarServerFg, RoundedCornerShape(6.dp))
+            else -> Triple(theme.avatarHumanBg, theme.avatarHumanFg, CircleShape)
         }
         Box(
             modifier = Modifier
@@ -3697,13 +3767,14 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
     }
 
     component("Separator") {
+        val theme = LocalSproutTheme.current
         val vertical = stringProp("orientation", "horizontal") == "vertical"
         if (vertical) {
             Spacer(
                 modifier = Modifier
                     .width(1.dp)
                     .height(16.dp)
-                    .background(Color(0xFFE2E8F0))
+                    .background(theme.border)
                     .testTag("sprout-separator:${element.id}"),
             )
         } else {
@@ -3711,19 +3782,20 @@ val defaultSproutComposeRegistry: SproutComponentRegistry = sproutComponentRegis
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(Color(0xFFE2E8F0))
+                    .background(theme.border)
                     .testTag("sprout-separator:${element.id}"),
             )
         }
     }
 
     component("Link") {
+        val theme = LocalSproutTheme.current
         val href = stringProp("href")
         val variant = stringProp("variant")
         val (fg, weight, deco) = when (variant) {
-            "muted" -> Triple(Color(0xFF64748B), FontWeight.Normal, TextDecoration.None)
-            "strong" -> Triple(Color(0xFF1D4ED8), FontWeight.SemiBold, TextDecoration.Underline)
-            else -> Triple(Color(0xFF2563EB), FontWeight.Normal, TextDecoration.Underline)
+            "muted" -> Triple(theme.textMuted, FontWeight.Normal, TextDecoration.None)
+            "strong" -> Triple(theme.primaryStrong, FontWeight.SemiBold, TextDecoration.Underline)
+            else -> Triple(theme.primary, FontWeight.Normal, TextDecoration.Underline)
         }
         BasicText(
             text = textChildrenJoined().ifEmpty { href },

@@ -15,6 +15,7 @@ export default defineConfig({
       "@genui/runtime": src("runtime"),
       "@genui/session": src("session"),
       "@genui/validator": src("validator"),
+      "@genui/renderer-react/tree": fileURLToPath(new URL("../packages/renderer-react/src/tree.ts", import.meta.url)),
       "@genui/renderer-react": src("renderer-react"),
       "@genui/catalog-raft-ui": src("catalog-raft-ui"),
       "@sprout-ui/state-action": src("state-action"),

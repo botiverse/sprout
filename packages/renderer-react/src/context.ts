@@ -11,6 +11,12 @@ export interface SproutSurfaceContext {
   profile: Profile;
   /** The prefix of the ids of this block (for a component that makes ids of its own). */
   idPrefix: string;
+  /**
+   * Explicit read-only surface (no interactive controls, no guest/host event dispatch,
+   * no navigable links). Catalog components check this to stay visually readable while
+   * refusing all user mutations.
+   */
+  readOnly?: boolean;
   /** Hand a link to the host. The host shows the real target and decides; nothing navigates here. */
   openLink(url: string): void;
   /**

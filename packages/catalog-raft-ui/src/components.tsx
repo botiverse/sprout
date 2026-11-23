@@ -46,8 +46,8 @@ import {
   TabsTab,
   TextLink,
 } from "@botiverse/raft-ui";
-import { useSproutSurface, useTextInputGuard } from "@genui/renderer-react";
-import type { RendererMap } from "@genui/renderer-react";
+import { useSproutSurface, useTextInputGuard } from "@genui/renderer-react/tree";
+import type { RendererMap } from "@genui/renderer-react/tree";
 import type { AVATAR_SIZES, AVATAR_TYPES, BADGE_APPEARANCE, BADGE_VARIANTS, BUTTON_SIZES, BUTTON_VARIANTS, CELL_ALIGN, LINK_VARIANTS, PROGRESS_SIZES, PROGRESS_VARIANTS, SEPARATOR_ORIENTATION, TABS_VARIANTS } from "./catalog";
 import { INPUT_VALUE_MAX, RAFT_UI_SVG_EXTRAS } from "./catalog";
 
@@ -108,10 +108,11 @@ const Heading = ({ level = 2, children }: Kids & { level?: number }) => {
 const Divider = () => <Separator />;
 
 // ---- raft-ui components, wrapped so only schema props are forwarded --------------------
-const GButton = ({ variant, size, disabled, onClick, children }: Kids & { variant?: (typeof BUTTON_VARIANTS)[number]; size?: (typeof BUTTON_SIZES)[number]; disabled?: boolean; onClick?: Handler }) => (
+const GButton = ({ variant, size, disabled, onClick, children }: Kids & { variant?: (typeof BUTTON_VARIANTS)[number]; size?: (typeof BUTTON_SIZES)[number]; disabled?: boolean; onClick?: Handler }) => {
+  const readOnly = useSproutSurface()?.readOnly === true;
   // The DOM event stays on the host: the guest's handler is called without arguments.
-  <Button variant={variant} size={size} disabled={disabled} onClick={() => onClick?.()}>{children}</Button>
-);
+  return <Button variant={variant} size={size} disabled={disabled || readOnly} onClick={readOnly ? undefined : () => onClick?.()}>{children}</Button>;
+};
 
 const GBadge = ({ variant, appearance, children }: Kids & { variant?: (typeof BADGE_VARIANTS)[number]; appearance?: (typeof BADGE_APPEARANCE)[number] }) => (
   <Badge variant={variant} appearance={appearance}>{children}</Badge>
@@ -127,11 +128,12 @@ const GCardFooter = ({ children }: Kids) => <CardFooter>{children}</CardFooter>;
 const FIELD_STYLE: CSSProperties = { display: "flex", minWidth: 0, flexDirection: "column", gap: 4 };
 const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label?: string; value?: string; placeholder?: string; type?: string; disabled?: boolean; onChange?: Handler }) => {
   const id = useId();
+  const readOnly = useSproutSurface()?.readOnly === true;
   // The input-method rule (renderer-react, textInput.tsx): while a composition is open
   // the field keeps the native text and the guest is not told; compositionend sends it.
   // The handler gets an event-like object built in the guest ({ target: { value }, value }).
   // What the handler returns (false: the session refused the change) keeps the text in the field.
-  const guard = useTextInputGuard<HTMLInputElement>(value, (event) => onChange?.({ $event: { value: event.currentTarget.value } }));
+  const guard = useTextInputGuard<HTMLInputElement>(value, (event) => (readOnly ? false : onChange?.({ $event: { value: event.currentTarget.value } })));
   const input = (
     <Input
       id={id}
@@ -139,18 +141,19 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
       {...(guard.value !== undefined ? { value: guard.value } : {})}
       placeholder={placeholder}
       type={type}
-      disabled={disabled}
-      onChange={guard.onChange}
-      onCompositionStart={guard.onCompositionStart}
-      onCompositionEnd={guard.onCompositionEnd}
+      disabled={disabled || readOnly}
+      readOnly={readOnly || undefined}
+      onChange={readOnly ? undefined : guard.onChange}
+      onCompositionStart={readOnly ? undefined : guard.onCompositionStart}
+      onCompositionEnd={readOnly ? undefined : guard.onCompositionEnd}
       // The last change was refused (the text is over the limit): the field keeps it and says so.
       // raft-ui's Input sets aria-invalid itself, from data-invalid (an aria-invalid
       // passed to it is overwritten with nothing): the invalid state is given its way.
-      {...(guard.unsent ? { "data-invalid": true, "data-sprout-unsent": "" } : {})}
+      {...(!readOnly && guard.unsent ? { "data-invalid": true, "data-sprout-unsent": "" } : {})}
     />
   );
   // Said at the field: the text is kept as typed (never cut) and was not sent.
-  const note = guard.unsent ? <div role="status" data-sprout-field-note="" style={NOTE_STYLE}>Not sent: over the limit of {INPUT_VALUE_MAX} characters, or the block could not show it. The text is kept here.</div> : null;
+  const note = !readOnly && guard.unsent ? <div role="status" data-sprout-field-note="" style={NOTE_STYLE}>Not sent: over the limit of {INPUT_VALUE_MAX} characters, or the block could not show it. The text is kept here.</div> : null;
   if (!label && !note) return input;
   return (
     <div style={FIELD_STYLE}>
@@ -164,19 +167,25 @@ const GInput = ({ label, value, placeholder, type, disabled, onChange }: { label
 const NOTE_STYLE: CSSProperties = { fontSize: 12, opacity: 0.8 };
 const CHOICE_STYLE: CSSProperties = { display: "inline-flex", cursor: "pointer", alignItems: "center", gap: 8 };
 const GCheckbox = ({ label, checked, disabled, onCheckedChange }: { label?: string; checked?: boolean; disabled?: boolean; onCheckedChange?: Handler }) => {
-  const box = <Checkbox checked={checked ?? false} disabled={disabled} onCheckedChange={(c) => onCheckedChange?.(c === true)} />;
+  const readOnly = useSproutSurface()?.readOnly === true;
+  const box = <Checkbox checked={checked ?? false} disabled={disabled || readOnly} onCheckedChange={readOnly ? undefined : (c) => onCheckedChange?.(c === true)} />;
   return label ? <label style={CHOICE_STYLE}>{box}<span>{label}</span></label> : box;
 };
 const GSwitch = ({ label, checked, disabled, onCheckedChange }: { label?: string; checked?: boolean; disabled?: boolean; onCheckedChange?: Handler }) => {
-  const sw = <Switch checked={checked ?? false} disabled={disabled} onCheckedChange={(c) => onCheckedChange?.(c === true)} />;
+  const readOnly = useSproutSurface()?.readOnly === true;
+  const sw = <Switch checked={checked ?? false} disabled={disabled || readOnly} onCheckedChange={readOnly ? undefined : (c) => onCheckedChange?.(c === true)} />;
   return label ? <label style={CHOICE_STYLE}>{sw}<span>{label}</span></label> : sw;
 };
 
-const GTabs = ({ value, defaultValue, onValueChange, children }: Kids & { value?: string; defaultValue?: string; onValueChange?: Handler }) => (
-  <Tabs {...(value !== undefined ? { value } : { defaultValue })} onValueChange={(v) => onValueChange?.(String(v))}>{children}</Tabs>
-);
+const GTabs = ({ value, defaultValue, onValueChange, children }: Kids & { value?: string; defaultValue?: string; onValueChange?: Handler }) => {
+  const readOnly = useSproutSurface()?.readOnly === true;
+  return <Tabs {...(value !== undefined ? { value } : { defaultValue })} onValueChange={readOnly ? undefined : (v) => onValueChange?.(String(v))}>{children}</Tabs>;
+};
 const GTabsList = ({ variant, children }: Kids & { variant?: (typeof TABS_VARIANTS)[number] }) => <TabsList variant={variant}>{children}</TabsList>;
-const GTabsTab = ({ value = "", disabled, children }: Kids & { value?: string; disabled?: boolean }) => <TabsTab value={value} disabled={disabled}>{children}</TabsTab>;
+const GTabsTab = ({ value = "", disabled, children }: Kids & { value?: string; disabled?: boolean }) => {
+  const readOnly = useSproutSurface()?.readOnly === true;
+  return <TabsTab value={value} disabled={disabled || readOnly}>{children}</TabsTab>;
+};
 const GTabsPanel = ({ value = "", children }: Kids & { value?: string }) => <TabsPanel value={value}>{children}</TabsPanel>;
 
 type ProgressProps = { value?: number; max?: number; label?: string; showValue?: boolean; variant?: (typeof PROGRESS_VARIANTS)[number]; size?: (typeof PROGRESS_SIZES)[number] };
@@ -221,7 +230,8 @@ const GSeparator = ({ orientation }: { orientation?: (typeof SEPARATOR_ORIENTATI
 
 const GLink = ({ href, variant, onClick, children }: Kids & { href?: string; variant?: (typeof LINK_VARIANTS)[number]; onClick?: Handler }) => {
   const surface = useSproutSurface();
-  if (!href) return <TextLink variant={variant} onClick={() => onClick?.()}>{children}</TextLink>;
+  const readOnly = surface?.readOnly === true;
+  if (!href) return <TextLink variant={variant} onClick={readOnly ? undefined : () => onClick?.()}>{children}</TextLink>;
   // An http(s) page (the `url` schema). The click does not navigate: the surface stops
   // it at its root and hands the URL to the host (SproutHostAdapters.openLink).
   // The anchor's address comes from the surface (linkProps): href, target "_blank" and
@@ -230,7 +240,7 @@ const GLink = ({ href, variant, onClick, children }: Kids & { href?: string; var
   // in its own memory), so there is never an address in the document to follow.
   // Outside a surface (the component drawn on its own) it is the plain external link.
   const link = surface ? surface.linkProps(href, "_blank") : { href, target: "_blank", rel: "noopener noreferrer" };
-  return <MarkdownLink {...link} onClick={() => onClick?.()}>{children}</MarkdownLink>;
+  return <MarkdownLink {...link} onClick={readOnly ? undefined : () => onClick?.()}>{children}</MarkdownLink>;
 };
 
 // ---- SVG elements beyond the portable primitives ------------------------------------------
@@ -239,9 +249,10 @@ function svgElement(tag: string): ComponentType<SvgProps> {
   const allowed = RAFT_UI_SVG_EXTRAS[tag]!.props;
   // Only the schema's attributes; the DOM event stays on the host.
   const SvgElement = ({ children, onClick, ...attributes }: SvgProps) => {
+    const readOnly = useSproutSurface()?.readOnly === true;
     const props: Record<string, unknown> = {};
     for (const name of Object.keys(attributes)) if (Object.hasOwn(allowed, name)) props[name] = attributes[name];
-    if (onClick) props.onClick = () => onClick();
+    if (onClick && !readOnly) props.onClick = () => onClick();
     return createElement(tag, props, children);
   };
   SvgElement.displayName = `RaftUiSvg(${tag})`;

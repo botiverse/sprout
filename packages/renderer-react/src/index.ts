@@ -4,6 +4,8 @@
  */
 export { SproutSurface } from "./SproutSurface";
 export type { EmitActionEffect, InitStateEffect, ProblemState, ProposeStateEffect, SproutCallKind, SproutHostAdapters, SproutResultInfo, SproutRevisionSpace, SproutSurfaceProps, SproutTiming } from "./SproutSurface";
+export { ReadOnlyTree, SproutTree, renderReadOnlyNode, renderReadOnlyTree } from "./SproutTree";
+export type { ReadOnlyRenderContext, ReadOnlyTreeProps, SproutTreeProps } from "./SproutTree";
 export { createEphemeralState } from "./ephemeralState";
 export type { EphemeralState } from "./ephemeralState";
 export { FRAME_WALL, SproutFrame } from "./SproutFrame";

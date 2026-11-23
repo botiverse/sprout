@@ -12,6 +12,7 @@ export default defineConfig({
       "@genui/runtime": src("runtime"),
       "@genui/session": src("session"),
       "@genui/validator": src("validator"),
+      "@genui/renderer-react/tree": fileURLToPath(new URL("../renderer-react/src/tree.ts", import.meta.url)),
       "@genui/renderer-react": src("renderer-react"),
     },
   },

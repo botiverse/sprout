@@ -20,4 +20,11 @@ await build({
   logLevel: "warning",
   outdir: join(root, "dist"),
 });
-console.log(`dist/index.js: ${readFileSync(outfile).length} bytes`);
+const indexText = readFileSync(outfile, "utf8");
+if (!indexText.includes("@genui/renderer-react/tree")) {
+  throw new Error("catalog-raft-ui dist/index.js must import from @genui/renderer-react/tree");
+}
+if (/from\s+["']@genui\/renderer-react["']/.test(indexText) || /@genui\/session|quickjs/i.test(indexText)) {
+  throw new Error("catalog-raft-ui dist/index.js must not import root @genui/renderer-react, @genui/session, or quickjs");
+}
+console.log(`dist/index.js: ${indexText.length} bytes`);

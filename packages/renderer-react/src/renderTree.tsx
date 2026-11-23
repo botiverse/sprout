@@ -50,6 +50,9 @@ export interface RenderContext {
    *  is drawn WITHOUT href and target (not drawn and then stripped), and the element is
    *  told to the surface with the address it stands for (`holdLink`). */
   linksHeld?: boolean;
+  /** Explicit read-only tree mode: never wires event handlers, strips link targets,
+   *  disables interactive controls, and strips external resource fetches. */
+  readOnly?: boolean;
   holdLink?(element: Element | null, href: string | undefined): void;
   /** The primitives version of the surface (the host's choice; default
    *  "portable-primitives/1"). A span's opacity is drawn under /2 only: under /1 the
@@ -92,6 +95,10 @@ export const REDUCED_MOTION_CSS = `@layer ${HOST_LAYER}, ${GUEST_LAYER};
 [data-sprout-reduced-motion], [data-sprout-reduced-motion] *, [data-sprout-reduced-motion] *::before, [data-sprout-reduced-motion] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }`;
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
+/** Open HTML/SVG tags that could initiate a remote resource fetch if left unstripped in read-only mode. */
+const READONLY_RESOURCE_TAGS = new Set(["img", "audio", "video", "source", "track", "image", "use", "link", "object", "iframe", "embed"]);
+const READONLY_RESOURCE_ATTRS = ["src", "srcSet", "srcset", "poster", "data", "href", "xlinkHref", "xlink:href"] as const;
+const READONLY_INTERACTIVE_TAGS = new Set(["button", "input", "textarea", "select", "fieldset"]);
 
 const NOTICE_STYLE = { display: "inline-block", border: "1px dashed currentColor", borderRadius: 4, padding: "0 6px", fontSize: 12, opacity: 0.7 } as const;
 
@@ -130,16 +137,18 @@ function renderComponent(node: VElement, context: RenderContext): ReactNode {
   if (!implementation) return undrawable(node, context);
   const props: Record<string, unknown> = { key: node.i };
   for (const name of Object.keys(node.p)) if (!NEVER_PROPS.has(name)) props[name] = node.p[name];
-  for (const name of Object.keys(node.e)) {
-    const kind = context.catalog ? eventArgumentsKind(context.catalog, "c", node.t, name) : kindOfEvent(name);
-    props[handlerProp(name)] = (...args: unknown[]) => context.dispatch(node, name, { args: toHandlerArgs(args, kind) });
+  if (!context.readOnly) {
+    for (const name of Object.keys(node.e)) {
+      const kind = context.catalog ? eventArgumentsKind(context.catalog, "c", node.t, name) : kindOfEvent(name);
+      props[handlerProp(name)] = (...args: unknown[]) => context.dispatch(node, name, { args: toHandlerArgs(args, kind) });
+    }
   }
   return createElement(implementation, props, ...children(node, context));
 }
 
 /** Enter and Space activate what a click activates (a click must never be mouse-only). */
 function activation(node: VElement, context: RenderContext): Record<string, unknown> {
-  if (!Object.hasOwn(node.e, "click")) return {};
+  if (context.readOnly || !Object.hasOwn(node.e, "click")) return {};
   // The DOM event stays on the host: the handler is called without arguments.
   const fire = () => void context.dispatch(node, "click", { args: [] });
   return {
@@ -225,13 +234,16 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
     props[name] = typeof value === "object" ? { ...value } : value;
   }
   const handlers: Record<string, (event: SyntheticEvent) => boolean | void> = {};
-  for (const name of Object.keys(node.e)) {
-    const kind = kindOfEvent(name);
-    handlers[handlerProp(name)] = (event: SyntheticEvent) => context.dispatch(node, name, { args: [eventArgument(event, kind)] });
+  if (!context.readOnly) {
+    for (const name of Object.keys(node.e)) {
+      const kind = kindOfEvent(name);
+      handlers[handlerProp(name)] = (event: SyntheticEvent) => context.dispatch(node, name, { args: [eventArgument(event, kind)] });
+    }
   }
   const tag = node.t;
-  if (context.linksHeld && (tag === "a" || tag === "area")) {
-    // A preview: the link is never in the document. Decided here, at render.
+  const linksHeld = context.linksHeld === true || context.readOnly === true;
+  if (linksHeld && (tag === "a" || tag === "area")) {
+    // A preview or explicit read-only tree: the link is never in the document. Decided here, at render.
     const href = typeof props.href === "string" ? props.href : typeof props.xlinkHref === "string" ? props.xlinkHref : typeof props["xlink:href"] === "string" ? (props["xlink:href"] as string) : undefined;
     delete props.href;
     delete props.xlinkHref;
@@ -240,7 +252,30 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
     if (href !== undefined) {
       props["data-sprout-link-held"] = "";
       const hold = context.holdLink;
-      props.ref = (element: Element | null) => hold?.(element, href);
+      if (hold) props.ref = (element: Element | null) => hold(element, href);
+    }
+  }
+  if (context.readOnly) {
+    // Defense-in-depth: read-only rendering never triggers remote fetches or interactive controls.
+    if (READONLY_RESOURCE_TAGS.has(tag)) {
+      if (tag === "img") {
+        const alt = typeof props.alt === "string" ? props.alt : "";
+        return (
+          <span key={node.i} data-sprout-readonly-media="" role={alt ? "img" : undefined} aria-label={alt || undefined}>
+            {alt}
+          </span>
+        );
+      }
+      for (const attr of READONLY_RESOURCE_ATTRS) {
+        const val = props[attr];
+        if (typeof val === "string" && !(tag === "use" && val.startsWith("#"))) {
+          delete props[attr];
+        }
+      }
+    }
+    if (READONLY_INTERACTIVE_TAGS.has(tag)) {
+      props.disabled = true;
+      props.tabIndex = -1;
     }
   }
   if (tag === "form") {
@@ -253,6 +288,12 @@ function renderOpenElement(node: VElement, context: RenderContext): ReactNode {
   }
   if (tag === "button" && props.type === undefined) props.type = "button";
   if (tag === "textarea" || (tag === "input" && TEXT_INPUT_TYPES.has(typeof props.type === "string" ? props.type.toLowerCase() : ""))) {
+    if (context.readOnly) {
+      const attributes: Record<string, unknown> = { ...props, disabled: true, readOnly: true, tabIndex: -1 };
+      delete attributes.key;
+      if (tag === "textarea" && attributes.value === undefined && attributes.defaultValue === undefined) attributes.defaultValue = textOf(node.c);
+      return createElement(tag, { key: node.i, ...attributes });
+    }
     // Text fields are under the input-method rule (textInput.tsx).
     const { onChange, onInput, ...rest } = handlers;
     const attributes = { ...props, ...rest };

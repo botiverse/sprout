@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 await build({
-  entryPoints: [join(root, "src/main.ts")],
+  entryPoints: [join(root, "src/server/main.ts")],
   bundle: true,
   format: "esm",
   target: "node24",

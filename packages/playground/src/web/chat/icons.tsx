@@ -1,10 +1,30 @@
-/** The few icons the chat page draws itself (the demo does not depend on an icon package). */
+/** The few icons the chat page draws itself (the playground does not depend on an icon package). */
 import type { SVGProps } from "react";
 
-const base = (props: SVGProps<SVGSVGElement>) => ({ width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true, ...props });
+const base = (props: SVGProps<SVGSVGElement>) => ({
+  width: 16,
+  height: 16,
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 2,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+  "aria-hidden": true,
+  ...props,
+});
 
 export const HashIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" /></svg>
+);
+export const PlusIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="M12 5v14M5 12h14" /></svg>
+);
+export const ChatIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+);
+export const TrashIcon = (props: SVGProps<SVGSVGElement>) => (
+  <svg {...base(props)}><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></svg>
 );
 export const SendIcon = (props: SVGProps<SVGSVGElement>) => (
   <svg {...base(props)}><path d="M12 19V5M5 12l7-7 7 7" /></svg>

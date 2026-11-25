@@ -44,26 +44,12 @@ import { Sprout, SproutTree } from "@sprout/react";
 import type { ChatSendPayload, ComponentMap, Diagnostic, JsonValue, SurfaceFrame } from "@sprout/react";
 import { DESIGN_SYSTEM_META, PIKA_COMPONENTS, PikaSurfaceHost } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
-import { StickToEnd, applyChunk, applyDone, mergeSnapshot, upsertMessage } from "./chatSync";
-import type { ServerSnapshot, WireMessage } from "./chatSync";
+import { StickToEnd } from "./chatSync";
+import type { WireChat, WireMessage } from "./chatSync";
 import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
-
-export const CHANNEL_NAME = "generative-ui";
-export type { WireMessage } from "./chatSync";
-
-const WS_IDLE_TIMEOUT_MS = 45_000;
-const WS_PING_TIMEOUT_MS = 5_000;
-const FALLBACK_POLL_INTERVAL_MS = 1000;
-const FALLBACK_STALE_WS_MS = 1500;
-
-export interface ConnectionInfo {
-  link: "connecting" | "live" | "offline" | "no-token";
-  provider: string | null;
-  model: string | null;
-  hasToken: boolean;
-}
+import type { PlaygroundClient } from "./usePlaygroundClient";
 
 interface ParsedSegment {
   kind: "text" | "sprout";
@@ -72,11 +58,15 @@ interface ParsedSegment {
 }
 
 const SUGGESTIONS = [
+  "来个今天要做的事情的事务卡片",
+  "Raft 风格经营数据报表",
   "A lunch poll for the team",
-  "A mortgage calculator with sliders for rate and term",
   "A CSS Grid & SVG latency dashboard",
-  "A release checklist I can tick off",
 ] as const;
+
+const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
+const EMPTY_MESSAGES: readonly WireMessage[] = [];
+const EMPTY_SURFACE_STATES: Record<string, Record<string, JsonValue>> = {};
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
@@ -161,17 +151,23 @@ function SproutCardBlock({
     />
   );
 
-  const snapshotNode = showSnapshot && frame ? (
-    <SproutTree
-      frame={frame}
-      components={components}
-      readOnly
-      label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/tree)`}
-    />
-  ) : null;
+  const snapshotNode =
+    showSnapshot && frame ? (
+      <SproutTree
+        frame={frame}
+        components={components}
+        readOnly
+        label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/tree)`}
+      />
+    ) : null;
 
   return (
-    <div className="chat-block" data-building={building ? "" : undefined} data-design-system={designSystem} data-testid="sprout-block">
+    <div
+      className="chat-block"
+      data-building={building ? "" : undefined}
+      data-design-system={designSystem}
+      data-testid="sprout-block"
+    >
       {designSystem === "pika" ? <PikaSurfaceHost>{cardNode}</PikaSurfaceHost> : cardNode}
       <div className="chat-block-foot">
         <details className="chat-details">
@@ -187,7 +183,9 @@ function SproutCardBlock({
             <dl>
               <div>
                 <dt>Host DS</dt>
-                <dd>{dsMeta.label} ({dsMeta.subtitle})</dd>
+                <dd>
+                  {dsMeta.label} ({dsMeta.subtitle})
+                </dd>
               </div>
               <div>
                 <dt>Surface</dt>
@@ -196,7 +194,9 @@ function SproutCardBlock({
               {frame ? (
                 <div>
                   <dt>Tree</dt>
-                  <dd>{frame.stats.nodes} nodes, max depth {frame.stats.maxDepth}, revision {frame.revision}</dd>
+                  <dd>
+                    {frame.stats.nodes} nodes, max depth {frame.stats.maxDepth}, revision {frame.revision}
+                  </dd>
                 </div>
               ) : null}
             </dl>
@@ -205,7 +205,9 @@ function SproutCardBlock({
                 <b>Diagnostics</b>
                 {diagnostics.map((d, i) => (
                   // oxlint-disable-next-line react/no-array-index-key -- Static diagnostic list for current frame.
-                  <div key={i}>[{d.code}] {d.message}</div>
+                  <div key={i}>
+                    [{d.code}] {d.message}
+                  </div>
                 ))}
               </div>
             ) : null}
@@ -222,7 +224,9 @@ function SproutCardBlock({
                 <span>tsx sprout</span>
                 <CopyButton text={() => source} />
               </div>
-              <pre className="chat-code"><code>{source}</code></pre>
+              <pre className="chat-code">
+                <code>{source}</code>
+              </pre>
             </div>
           </div>
         </details>
@@ -234,24 +238,33 @@ function SproutCardBlock({
 export interface ChannelPaneProps {
   role: "you" | "mate";
   token: string;
-  designSystem: DesignSystemId;
+  client: PlaygroundClient;
+  chat: WireChat | null;
   split: boolean;
   streaming: boolean;
+  focusSeq?: number;
   onStreaming(on: boolean): void;
-  onConnection?(info: ConnectionInfo): void;
+  onChangeDesignSystem?(ds: DesignSystemId): void;
 }
 
-export function ChannelPane({ role, token, designSystem, split, streaming, onStreaming, onConnection }: ChannelPaneProps): ReactNode {
+export function ChannelPane({
+  role,
+  token,
+  client,
+  chat,
+  split,
+  streaming,
+  focusSeq,
+  onStreaming,
+  onChangeDesignSystem,
+}: ChannelPaneProps): ReactNode {
   const actorName = role === "you" ? "You" : "Teammate";
-  const [messages, setMessages] = useState<WireMessage[]>([]);
-  const [optimistic, setOptimistic] = useState<{ user: WireMessage; assistant: WireMessage } | null>(null);
-  const [surfaceStates, setSurfaceStates] = useState<Record<string, Record<string, JsonValue>>>({});
-  const [conn, setConn] = useState<ConnectionInfo>({
-    link: token ? "connecting" : "no-token",
-    provider: null,
-    model: null,
-    hasToken: Boolean(token),
-  });
+  const chatId = chat?.id ?? "";
+  const designSystem: DesignSystemId = chat?.designSystem ?? "raft-ui";
+  const messages = chat?.messages ?? EMPTY_MESSAGES;
+  const surfaceStates = chat?.surfaceStates ?? EMPTY_SURFACE_STATES;
+
+  const [optimistic, setOptimistic] = useState<{ chatId: string; user: WireMessage; assistant: WireMessage } | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ url: string; from: "message" | "guest" } | null>(null);
@@ -259,239 +272,40 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
   const listRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastWsEventRef = useRef(0);
   const stickRef = useRef(new StickToEnd());
   const handRef = useRef(0);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
+  // Reset scroll stickiness when switching chats.
   useEffect(() => {
-    onConnection?.(conn);
-  }, [conn, onConnection]);
+    stickRef.current.stuck = true;
+    setAtBottom(true);
+    setPendingLink(null);
+    const el = listRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+  }, [chatId]);
 
   useEffect(() => {
-    if (!token) {
-      setConn({ link: "no-token", provider: null, model: null, hasToken: false });
-      return;
+    if (focusSeq && role === "you") {
+      inputRef.current?.focus();
     }
-    let closed = false;
-    let ws: WebSocket | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let pongTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const clearSocketTimers = () => {
-      if (idleTimer !== null) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-      if (pongTimer !== null) {
-        clearTimeout(pongTimer);
-        pongTimer = null;
-      }
-    };
-
-    const scheduleReconnect = (delayMs: number) => {
-      if (closed || retryTimer !== null) return;
-      retryTimer = setTimeout(() => {
-        retryTimer = null;
-        connect();
-      }, delayMs);
-    };
-
-    const armIdleWatchdog = (socket: WebSocket) => {
-      if (idleTimer !== null) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (closed || ws !== socket) return;
-        socket.close();
-      }, WS_IDLE_TIMEOUT_MS);
-    };
-
-    const applySnapshot = (data: ServerSnapshot) => {
-      setMessages((prev) => mergeSnapshot(prev, data.messages));
-      setSurfaceStates(data.surfaceStates);
-      setConn({ link: "live", provider: data.provider, model: data.model, hasToken: true });
-    };
-
-    const openSocket = () => {
-      if (closed) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(`${proto}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}`);
-      ws = socket;
-
-      socket.onopen = () => {
-        if (closed || ws !== socket) {
-          socket.close();
-          return;
-        }
-        lastWsEventRef.current = Date.now();
-        armIdleWatchdog(socket);
-      };
-
-      socket.onmessage = (ev) => {
-        if (closed || ws !== socket) return;
-        lastWsEventRef.current = Date.now();
-        if (pongTimer !== null) {
-          clearTimeout(pongTimer);
-          pongTimer = null;
-        }
-        armIdleWatchdog(socket);
-
-        const event = JSON.parse(String(ev.data)) as {
-          type: string;
-          message?: WireMessage;
-          messages?: WireMessage[];
-          surfaceStates?: Record<string, Record<string, JsonValue>>;
-          provider?: string;
-          model?: string | null;
-          id?: string;
-          delta?: string;
-          offset?: number;
-          content?: string;
-          status?: WireMessage["status"];
-          error?: string;
-          surfaceId?: string;
-          state?: Record<string, JsonValue>;
-        };
-        if (event.type === "hello" && Array.isArray(event.messages)) {
-          applySnapshot({
-            messages: event.messages,
-            surfaceStates: event.surfaceStates ?? {},
-            provider: event.provider ?? "live",
-            model: event.model ?? null,
-          });
-        } else if (event.type === "beat" || event.type === "pong") {
-          // Keepalive acknowledged; idle watchdog already refreshed above.
-        } else if (event.type === "message" && event.message) {
-          setMessages((prev) => upsertMessage(prev, event.message!));
-        } else if (event.type === "chunk" && event.id && event.delta) {
-          setMessages((prev) => applyChunk(prev, event.id!, event.delta!, event.offset));
-        } else if (event.type === "done" && event.id) {
-          setMessages((prev) => applyDone(prev, event.id!, event.status, event.error, event.content));
-        } else if (event.type === "state" && event.surfaceId && event.state) {
-          setSurfaceStates((prev) => ({ ...prev, [event.surfaceId!]: event.state! }));
-        } else if (event.type === "reset") {
-          setMessages([]);
-          setSurfaceStates({});
-          setOptimistic(null);
-        }
-      };
-
-      socket.onerror = () => {
-        if (closed || ws !== socket) return;
-        socket.close();
-      };
-
-      socket.onclose = () => {
-        if (ws === socket) {
-          clearSocketTimers();
-          ws = null;
-        }
-        if (closed) return;
-        setConn((prev) => ({ ...prev, link: "offline" }));
-        scheduleReconnect(1500);
-      };
-    };
-
-    const connect = () => {
-      if (closed) return;
-      if (ws) {
-        const prevWs = ws;
-        ws = null;
-        clearSocketTimers();
-        prevWs.close();
-      }
-      setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", hasToken: true }));
-      const headers = { Authorization: `Bearer ${token}` };
-      void fetch("/api/state", { headers })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((data: ServerSnapshot) => {
-          if (closed) return;
-          applySnapshot(data);
-          openSocket();
-        })
-        .catch(() => {
-          if (closed) return;
-          setConn((prev) => ({ ...prev, link: "offline" }));
-          scheduleReconnect(2000);
-        });
-    };
-
-    const probeConnection = () => {
-      if (closed) return;
-      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-        if (retryTimer !== null) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        connect();
-        return;
-      }
-      if (ws.readyState === WebSocket.OPEN) {
-        const socket = ws;
-        try {
-          socket.send(JSON.stringify({ type: "ping" }));
-          if (pongTimer !== null) clearTimeout(pongTimer);
-          pongTimer = setTimeout(() => {
-            if (closed || ws !== socket) return;
-            socket.close();
-          }, WS_PING_TIMEOUT_MS);
-        } catch {
-          socket.close();
-        }
-      }
-    };
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") probeConnection();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("online", probeConnection);
-
-    connect();
-    return () => {
-      closed = true;
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("online", probeConnection);
-      if (retryTimer !== null) clearTimeout(retryTimer);
-      clearSocketTimers();
-      ws?.close();
-    };
-  }, [token]);
+  }, [focusSeq, role]);
 
   const displayedMessages = useMemo(() => {
-    if (!optimistic) return messages;
+    if (!optimistic || optimistic.chatId !== chatId) return messages;
     const echoed = messages.some(
-      (m) => m.role === "user" && m.content === optimistic.user.content && m.createdAt >= optimistic.user.createdAt - 5000,
+      (m) =>
+        m.role === "user" &&
+        m.content === optimistic.user.content &&
+        m.createdAt >= optimistic.user.createdAt - 5000,
     );
     return echoed ? messages : [...messages, optimistic.user, optimistic.assistant];
-  }, [messages, optimistic]);
+  }, [chatId, messages, optimistic]);
 
   const busy = useMemo(
     () => displayedMessages.some((m) => m.role === "assistant" && m.streaming),
     [displayedMessages],
   );
-
-  // Fallback sync while a turn is streaming: if the WebSocket dropped silently or is still upgrading,
-  // poll /api/state until WS traffic resumes or the turn finishes so updates never stall.
-  useEffect(() => {
-    if (!token || !busy) return;
-    let cancelled = false;
-    const poll = setInterval(() => {
-      if (cancelled || Date.now() - lastWsEventRef.current < FALLBACK_STALE_WS_MS) return;
-      void fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: ServerSnapshot | null) => {
-          if (cancelled || !data) return;
-          setMessages((prev) => mergeSnapshot(prev, data.messages));
-          setSurfaceStates(data.surfaceStates);
-        })
-        .catch(() => {});
-    }, FALLBACK_POLL_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(poll);
-    };
-  }, [token, busy]);
 
   const reportStick = useCallback(() => {
     const stuck = stickRef.current.stuck;
@@ -515,7 +329,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
     reportStick();
   }, [reportStick]);
 
-  useLayoutEffect(follow, [follow, displayedMessages]);
+  useLayoutEffect(follow, [follow, displayedMessages, chatId]);
 
   const observeScrollTarget = useCallback(
     (element: HTMLDivElement | null, which: "list" | "content") => {
@@ -546,15 +360,10 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
     window.addEventListener("pointerup", () => { handRef.current = performance.now() + 700; }, { once: true });
   }, []);
 
-  const authHeaders = useMemo(
-    () => ({ "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }),
-    [token],
-  );
-
   const sendText = useCallback(
     async (raw: string) => {
       const text = raw.trim();
-      if (!text || !token || busy || sending) return;
+      if (!text || !token || !chatId || busy || sending) return;
       const now = Date.now();
       const echoId = `pending-${now}-${Math.random().toString(36).slice(2, 7)}`;
       setSending(true);
@@ -562,6 +371,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
       stickRef.current.stuck = true;
       setAtBottom(true);
       setOptimistic({
+        chatId,
         user: { id: `${echoId}-u`, role: "user", author: actorName, designSystem, content: text, createdAt: now },
         assistant: {
           id: `${echoId}-a`,
@@ -575,23 +385,16 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
         },
       });
       try {
-        const res = await fetch("/api/chat", {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ text, author: actorName, delivery: streaming ? "stream" : "oneshot", designSystem }),
+        await client.sendMessage(chatId, {
+          text,
+          author: actorName,
+          delivery: streaming ? "stream" : "oneshot",
+          designSystem,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const payload = (await res.json()) as { userMessage?: WireMessage; assistantMessage?: WireMessage };
-        setMessages((prev) => {
-          let next = prev;
-          if (payload.userMessage) next = upsertMessage(next, payload.userMessage);
-          if (payload.assistantMessage) next = upsertMessage(next, payload.assistantMessage);
-          return next;
-        });
-        setOptimistic(null);
+        setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
         scrollToEnd();
       } catch (err) {
-        setOptimistic(null);
+        setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
         setDraft((prev) => (prev === "" ? text : prev));
         toast.error("Could not send message", {
           description: err instanceof Error ? err.message : "Server unreachable",
@@ -600,48 +403,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
         setSending(false);
       }
     },
-    [actorName, authHeaders, busy, designSystem, scrollToEnd, sending, streaming, token],
-  );
-
-  const stopTurn = useCallback(async () => {
-    await fetch("/api/stop", { method: "POST", headers: authHeaders }).catch(() => {});
-  }, [authHeaders]);
-
-  const syncSurfaceState = useCallback(
-    (surfaceId: string, next: Record<string, JsonValue>) => {
-      setSurfaceStates((prev) => ({ ...prev, [surfaceId]: next }));
-      void fetch(`/api/surfaces/${encodeURIComponent(surfaceId)}/state`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ state: next }),
-      });
-    },
-    [authHeaders],
-  );
-
-  const sendSurfaceAction = useCallback(
-    (surfaceId: string, payload: ChatSendPayload, surfaceDs: DesignSystemId) => {
-      stickRef.current.stuck = true;
-      setAtBottom(true);
-      void fetch(`/api/surfaces/${encodeURIComponent(surfaceId)}/send`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ ...payload, author: actorName, designSystem: surfaceDs }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((res: { userMessage?: WireMessage; assistantMessage?: WireMessage } | null) => {
-          if (!res) return;
-          setMessages((prev) => {
-            let next = prev;
-            if (res.userMessage) next = upsertMessage(next, res.userMessage);
-            if (res.assistantMessage) next = upsertMessage(next, res.assistantMessage);
-            return next;
-          });
-          scrollToEnd();
-        })
-        .catch(() => {});
-    },
-    [actorName, authHeaders, scrollToEnd],
+    [actorName, busy, chatId, client, designSystem, scrollToEnd, sending, streaming, token],
   );
 
   const handleDraftFromSurface = useCallback((text: string) => {
@@ -656,7 +418,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
     void sendText(draft);
   };
 
-  const disabled = !token || conn.link !== "live";
+  const disabled = !token || !chatId || client.conn.link !== "live";
   const canSend = !disabled && !busy && !sending && draft.trim().length > 0;
   const firstMsg = displayedMessages[0];
 
@@ -685,16 +447,36 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
             {displayedMessages.length === 0 ? (
               <EmptyState className="chat-empty">
                 <EmptyStateContent>
-                  <EmptyStateIcon><SproutIcon width={24} height={24} /></EmptyStateIcon>
-                  <EmptyStateTitle>This is the start of #{CHANNEL_NAME}</EmptyStateTitle>
+                  <EmptyStateIcon>
+                    <SproutIcon width={24} height={24} />
+                  </EmptyStateIcon>
+                  <EmptyStateTitle>{chat?.title && chat.title !== "New chat" ? chat.title : "Start a new chat"}</EmptyStateTitle>
                   <EmptyStateDescription>
-                    Ask for a small tool and the agent answers with a working interface right inside its message — full HTML/CSS/SVG + Raft UI components, synced live across viewers.
+                    Ask for any interactive card, dashboard, or mini-tool — Sprout renders safe HTML/CSS/SVG + your chosen host design system right inside the reply.
                   </EmptyStateDescription>
+                  {onChangeDesignSystem ? (
+                    <div className="chat-empty-ds" role="group" aria-label="Host Design System">
+                      {DS_OPTIONS.map((id) => (
+                        <Button
+                          key={id}
+                          type="button"
+                          size="sm"
+                          variant={designSystem === id ? "default" : "outline"}
+                          data-testid={`empty-ds-${id}`}
+                          onClick={() => onChangeDesignSystem(id)}
+                        >
+                          {DESIGN_SYSTEM_META[id].label}
+                        </Button>
+                      ))}
+                    </div>
+                  ) : null}
                 </EmptyStateContent>
               </EmptyState>
             ) : (
               <>
-                <div className="chat-start"><MessageListNotice>Beginning of #{CHANNEL_NAME}</MessageListNotice></div>
+                <div className="chat-start">
+                  <MessageListNotice>Beginning of {chat?.title ?? "chat"}</MessageListNotice>
+                </div>
                 {firstMsg ? (
                   <MessageListDateDivider>
                     <time dateTime={new Date(firstMsg.createdAt).toISOString().slice(0, 10)}>
@@ -712,11 +494,15 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                 return (
                   <MessageItem key={m.id} data-testid="message" data-kind="user">
                     <MessageItemAvatarSlot>
-                      <Avatar size="md" type="human"><AvatarFallback>{initials}</AvatarFallback></Avatar>
+                      <Avatar size="md" type="human">
+                        <AvatarFallback>{initials}</AvatarFallback>
+                      </Avatar>
                     </MessageItemAvatarSlot>
                     <MessageItemContent>
                       <MessageItemHeader>
-                        <MessageItemSenderGroup><MessageItemSender>{name}</MessageItemSender></MessageItemSenderGroup>
+                        <MessageItemSenderGroup>
+                          <MessageItemSender>{name}</MessageItemSender>
+                        </MessageItemSenderGroup>
                         <MessageItemTime dateTime={new Date(m.createdAt).toISOString()} title={fullDate.format(m.createdAt)}>
                           {clock.format(m.createdAt)}
                         </MessageItemTime>
@@ -755,7 +541,9 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                     <MessageItemHeader>
                       <MessageItemSenderGroup>
                         <MessageItemSender>Sprout agent</MessageItemSender>
-                        <MessageItemSenderBadges><Badge appearance="outline">agent</Badge></MessageItemSenderBadges>
+                        <MessageItemSenderBadges>
+                          <Badge appearance="outline">agent</Badge>
+                        </MessageItemSenderBadges>
                       </MessageItemSenderGroup>
                       <MessageItemTime dateTime={new Date(m.createdAt).toISOString()} title={fullDate.format(m.createdAt)}>
                         {clock.format(m.createdAt)}
@@ -775,7 +563,11 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
 
                         {open && segments.length === 0 ? (
                           <div className="chat-typing" role="status">
-                            <span className="chat-typing-dots" aria-hidden><i /><i /><i /></span>
+                            <span className="chat-typing-dots" aria-hidden>
+                              <i />
+                              <i />
+                              <i />
+                            </span>
                             <span className="chat-typing-label">
                               {m.delivery === "oneshot" ? "Working on the whole answer" : "Thinking"}
                             </span>
@@ -794,16 +586,26 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                             />
                           ) : (
                             <SproutCardBlock
-                              key={`${m.id}-${idx}`}
+                              key={`${chatId}-${m.id}-${idx}`}
                               surfaceId={`${m.id}-${idx}`}
                               source={seg.content}
                               designSystem={m.designSystem ?? "raft-ui"}
                               building={open && !seg.closed}
                               tolerantStreaming={open || !seg.closed}
                               sharedState={surfaceStates[`${m.id}-${idx}`]}
-                              onSharedStateChange={(next) => syncSurfaceState(`${m.id}-${idx}`, next)}
+                              onSharedStateChange={(next) => client.syncSurfaceState(chatId, `${m.id}-${idx}`, next)}
                               onDraft={handleDraftFromSurface}
-                              onSend={(payload) => sendSurfaceAction(`${m.id}-${idx}`, payload, m.designSystem ?? "raft-ui")}
+                              onSend={(payload) => {
+                                stickRef.current.stuck = true;
+                                setAtBottom(true);
+                                void client
+                                  .sendSurfaceAction(chatId, `${m.id}-${idx}`, {
+                                    ...payload,
+                                    author: actorName,
+                                    designSystem: m.designSystem ?? "raft-ui",
+                                  })
+                                  .then(() => scrollToEnd());
+                              }}
                               onOpenLink={(url) => setPendingLink({ url, from: "guest" })}
                             />
                           ),
@@ -854,7 +656,9 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
               <BannerTitle>
                 {pendingLink.from === "message" ? "Open this link from the agent's message?" : "An interface wants to open a link"}
               </BannerTitle>
-              <BannerDescription><code>{pendingLink.url}</code></BannerDescription>
+              <BannerDescription>
+                <code>{pendingLink.url}</code>
+              </BannerDescription>
               <BannerAction>
                 <Button type="button" variant="ghost" size="md" onClick={() => setPendingLink(null)}>
                   Cancel
@@ -874,7 +678,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
             </Banner>
           ) : null}
 
-          {displayedMessages.length === 0 && token ? (
+          {displayedMessages.length === 0 && token && chatId ? (
             <div className="chat-suggestions" data-testid="suggestions">
               {SUGGESTIONS.map((text) => (
                 <Button
@@ -900,11 +704,11 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
             <Composer>
               <ComposerInput
                 ref={inputRef}
-                aria-label={`Message #${CHANNEL_NAME}`}
+                aria-label="Message Sprout"
                 placeholder={
                   !token
                     ? "Open the page with its #token=… access link to write here"
-                    : `Message #${CHANNEL_NAME}`
+                    : "Message Sprout…"
                 }
                 data-testid="composer-input"
                 value={draft}
@@ -928,7 +732,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                       size="icon-md"
                       aria-label="Stop the answer"
                       title="Stop the answer"
-                      onClick={() => void stopTurn()}
+                      onClick={() => void client.stopTurn(chatId)}
                     >
                       <StopIcon width={14} height={14} />
                     </Button>
@@ -948,15 +752,18 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                 <AlertIcon width={12} height={12} />
                 Open this page with the #token=… access link printed by the server to send messages.
               </>
-            ) : conn.link === "offline" ? (
+            ) : client.conn.link === "offline" ? (
               <>
                 <AlertIcon width={12} height={12} />
-                Reconnecting to demo server…
+                Reconnecting to playground server…
               </>
-            ) : conn.provider === "scripted" ? (
+            ) : client.conn.provider === "scripted" ? (
               <span>Scripted server (no model): try asking for a lunch poll or CSS Grid latency dashboard.</span>
             ) : (
-              <span>Enter to send · Shift+Enter for a new line{streaming ? "" : " · one-shot answers"}</span>
+              <span>
+                Enter to send · Shift+Enter for a new line · {DESIGN_SYSTEM_META[designSystem].label}
+                {streaming ? "" : " · one-shot"}
+              </span>
             )}
           </div>
         </div>

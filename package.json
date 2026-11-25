@@ -11,7 +11,8 @@
     "test": "pnpm -r --if-present run test",
     "lint": "oxlint --deny-warnings",
     "typecheck": "pnpm -r run typecheck",
-    "dev": "pnpm --filter demo dev"
+    "dev": "pnpm --filter @sprout/playground dev",
+    "playground": "pnpm --filter @sprout/playground start"
   },
   "devDependencies": {
     "@botiverse/lint": "^0.1.0",

@@ -1,11 +1,9 @@
 packages:
   - packages/*
-  - demo
-  - demo-server
 
 allowBuilds:
   esbuild: true
-  # Transitive dependencies of @botiverse/oar (demo-server): their install scripts are NOT run.
+  # Transitive dependencies of @botiverse/oar (@sprout/playground): their install scripts are NOT run.
   '@google/genai': false
   protobufjs: false
 

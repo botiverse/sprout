@@ -49,6 +49,8 @@ export interface SuiteCSeedCase {
   readonly taskSummary: string;
   /** Lightweight rendered-tree check: at least one of these element/component tags must appear. */
   readonly requiredControlTags: readonly string[];
+  /** Optional additional structural tags that must appear (e.g. `Badge` for C-SEED-09). */
+  readonly requiredStructureTags?: readonly string[];
   /** Lightweight rendered-tree check: rendered text/labels must match this pattern. */
   readonly requiredTextRe: RegExp;
   /** Optional source-level check when the fix must preserve a specific API (e.g. useSharedState / host.chat.send). */

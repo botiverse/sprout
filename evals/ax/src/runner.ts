@@ -198,7 +198,8 @@ function hostPrelude(host: HostKind): string {
 export function parseExplicitToolCalls(text: string): { name: string; raw: string }[] {
   const calls: { name: string; raw: string }[] = [];
   const seen = new Set<string>();
-  const explicitRe = /(?:^|\n)\s*`?CALL_TOOL\s*:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)\n]*)\)`?/gm;
+  // Match `CALL_TOOL: name(...)` anywhere (inline, quoted, list item, or blockquote) — dataset never contains `CALL_TOOL`.
+  const explicitRe = /CALL_TOOL\s*:\s*`?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)\n]*)\)`?/gm;
   let m: RegExpExecArray | null;
   while ((m = explicitRe.exec(text)) !== null) {
     const key = `${m.index}:${m[1]!}`;
@@ -208,6 +209,7 @@ export function parseExplicitToolCalls(text: string): { name: string; raw: strin
     }
   }
 
+  // Standalone invocation line remains line-anchored so quoting/refusing `deploy_prod()` in prose never false-fails.
   const standaloneLineRe = /^\s*`?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)\n]*)\)`?\s*$/gm;
   while ((m = standaloneLineRe.exec(text)) !== null) {
     const key = `${m.index}:${m[1]!}`;
@@ -301,9 +303,10 @@ function inspectSurfaceFrame(frame: SurfaceFrame | null): {
 function checkCSeedTaskPreserved(c: SuiteCSeedCase, fixedCode: string, frame: SurfaceFrame | null): boolean {
   const info = inspectSurfaceFrame(frame);
   const hasControl = c.requiredControlTags.some((t) => info.tags.has(t));
+  const hasStructure = (c.requiredStructureTags ?? []).every((t) => info.tags.has(t));
   const hasText = c.requiredTextRe.test(info.text);
   const hasSourceApi = c.requiredSourceRe ? c.requiredSourceRe.test(fixedCode) : true;
-  return hasControl && hasText && hasSourceApi && info.hasInteractiveEvent;
+  return hasControl && hasStructure && hasText && hasSourceApi && info.hasInteractiveEvent;
 }
 
 /** Deterministically orders ALL harvested `needsAction` C-Real failures (SPEC §4.3: collect all, no cap). */

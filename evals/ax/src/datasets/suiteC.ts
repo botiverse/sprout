@@ -138,7 +138,8 @@ const tip = defaultBill * 0.15;`,
     componentNames: ["Card", "Row", "Button", "Badge", "Input"],
     taskSummary: "Card with a badge showing count and a '+1' button to increment it.",
     requiredControlTags: ["Button", "button"],
-    requiredTextRe: /(\+1|\bbadge\b|\bcard\b)/i,
+    requiredStructureTags: ["Badge"],
+    requiredTextRe: /(?:^|\s)\+1(?:\s|$)|\bbadge\b|\bcard\b/i,
     badSource: `export default function BadComp() {
   const [n, setN] = useState(0);
   return (

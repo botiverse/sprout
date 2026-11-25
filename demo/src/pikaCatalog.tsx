@@ -116,33 +116,38 @@ const BTN_SIZE: Record<string, "tiny" | "small" | "medium" | "large"> = {
   large: "large",
 };
 
-function PikaButton({ variant, type, size, onClick, disabled, ...rest }: P) {
+function PikaButton({ variant, type, attrType, size, onClick, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
-  const mappedType =
-    type ??
-    (variant === "primary"
-      ? "primary"
-      : variant === "destructive" || variant === "danger"
-        ? "error"
-        : variant === "accent"
-          ? "accent"
-          : "default");
+  const htmlButtonType =
+    attrType ??
+    (type === "submit" || type === "reset" || type === "button" ? type : "button");
+  const visualType =
+    type && type !== "submit" && type !== "reset" && type !== "button"
+      ? type
+      : variant === "primary"
+        ? "primary"
+        : variant === "destructive" || variant === "danger"
+          ? "error"
+          : variant === "accent"
+            ? "accent"
+            : "default";
   const secondary = rest.secondary ?? variant === "secondary";
   const ghost = rest.ghost ?? (variant === "outline" || variant === "ghost");
   return (
     <Button
       {...rest}
-      type={mappedType}
+      attrType={htmlButtonType}
+      type={visualType}
       secondary={secondary}
       ghost={ghost}
       size={BTN_SIZE[String(size ?? "medium")] ?? "medium"}
       disabled={Boolean(disabled) || readOnly}
-      onClick={readOnly ? undefined : onClick}
+      onClick={readOnly || !onClick ? undefined : () => onClick({ $event: { type: "click" } })}
     />
   );
 }
 
-function PikaInput({ value, onUpdateValue, onChange, disabled, ...rest }: P) {
+function PikaInput({ value, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
   return (
     <Input
@@ -152,7 +157,8 @@ function PikaInput({ value, onUpdateValue, onChange, disabled, ...rest }: P) {
       onUpdateValue={(next: string) => {
         if (readOnly) return;
         onUpdateValue?.(next);
-        onChange?.({ target: { value: next }, value: next });
+        onValueChange?.(next);
+        onChange?.({ $event: { type: "change", value: next } });
       }}
     />
   );
@@ -169,29 +175,31 @@ function PikaSwitch({ value, checked, onUpdateValue, onChange, onCheckedChange, 
         if (readOnly) return;
         onUpdateValue?.(next);
         onCheckedChange?.(next);
-        onChange?.({ target: { checked: next }, checked: next });
+        onChange?.({ $event: { type: "change", checked: next, value: String(next) } });
       }}
     />
   );
 }
 
-function PikaCheckbox({ checked, onCheckedChange, onChange, disabled, ...rest }: P) {
+function PikaCheckbox({ checked, value, onCheckedChange, onUpdateValue, onChange, onClick, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
   return (
     <Checkbox
       {...rest}
-      checked={Boolean(checked)}
+      checked={Boolean(checked ?? value)}
       disabled={Boolean(disabled) || readOnly}
       onCheckedChange={(next: boolean) => {
         if (readOnly) return;
         onCheckedChange?.(next);
-        onChange?.({ target: { checked: next }, checked: next });
+        onUpdateValue?.(next);
+        onChange?.({ $event: { type: "change", checked: next, value: String(next) } });
+        onClick?.({ $event: { type: "click", checked: next } });
       }}
     />
   );
 }
 
-function PikaSlider({ value, onUpdateValue, onChange, disabled, ...rest }: P) {
+function PikaSlider({ value, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
   return (
     <Slider
@@ -201,7 +209,24 @@ function PikaSlider({ value, onUpdateValue, onChange, disabled, ...rest }: P) {
       onUpdateValue={(next: number) => {
         if (readOnly) return;
         onUpdateValue?.(next);
-        onChange?.({ target: { value: String(next) }, value: next });
+        onValueChange?.(next);
+        onChange?.({ $event: { type: "change", value: String(next) } });
+      }}
+    />
+  );
+}
+
+function PikaTabs({ onUpdateValue, onValueChange, onChange, ...rest }: P) {
+  const readOnly = useSproutSurface()?.readOnly ?? false;
+  return (
+    <Tabs
+      {...rest}
+      onUpdateValue={(next: string | number) => {
+        if (readOnly) return;
+        const s = String(next);
+        onUpdateValue?.(s);
+        onValueChange?.(s);
+        onChange?.(s);
       }}
     />
   );
@@ -248,7 +273,7 @@ export const PIKA_COMPONENTS: ComponentMap = {
   Checkbox: PikaCheckbox,
   Switch: PikaSwitch,
   Slider: PikaSlider,
-  Tabs,
+  Tabs: PikaTabs,
   TabsList,
   Tab,
   TabPanel,

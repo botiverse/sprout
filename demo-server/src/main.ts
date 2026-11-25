@@ -28,6 +28,7 @@ async function main(): Promise<void> {
     provider,
     accessToken: accessToken || undefined,
     staticDir: env.SPROUT_STATIC_DIR ? resolve(env.SPROUT_STATIC_DIR) : undefined,
+    dataDir: env.SPROUT_DATA_DIR ? resolve(env.SPROUT_DATA_DIR) : undefined,
   });
 
   const { url } = await server.listen(Number(env.SPROUT_PORT ?? 8787));

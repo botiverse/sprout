@@ -4,20 +4,27 @@
  * and optional static file hosting for demo/dist.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 import type { ChatSendPayload, JsonValue } from "@sprout/core/types";
-import type { ModelProvider } from "./providers";
+import { normalizeDesignSystem } from "./providers";
+import type { DesignSystemId, ModelProvider } from "./providers";
 
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
+  author?: string;
   content: string;
+  designSystem?: DesignSystemId;
   streaming?: boolean;
+  status?: "streaming" | "done" | "stopped" | "error";
+  delivery?: "stream" | "oneshot";
+  error?: string;
+  actionContext?: { surfaceId: string; action: string; actor: string };
   createdAt: number;
 }
 
@@ -25,6 +32,7 @@ export interface DemoServerOptions {
   provider: ModelProvider;
   accessToken?: string;
   staticDir?: string;
+  dataDir?: string;
 }
 
 export interface DemoServer {
@@ -77,6 +85,40 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
   let nextId = 1;
   let activeAbort: AbortController | null = null;
 
+  const storeFile = options.dataDir ? join(resolve(options.dataDir), "chat.json") : null;
+  if (storeFile && existsSync(storeFile)) {
+    try {
+      const saved = JSON.parse(readFileSync(storeFile, "utf8")) as {
+        messages?: ChatMessage[];
+        surfaceStates?: Record<string, Record<string, JsonValue>>;
+        nextId?: number;
+      };
+      if (Array.isArray(saved.messages)) {
+        for (const m of saved.messages) {
+          messages.push({ ...m, streaming: false, status: m.status === "streaming" ? "done" : m.status });
+        }
+      }
+      if (saved.surfaceStates && typeof saved.surfaceStates === "object") {
+        Object.assign(surfaceStates, saved.surfaceStates);
+      }
+      if (typeof saved.nextId === "number" && saved.nextId > nextId) nextId = saved.nextId;
+    } catch {
+      // Ignore corrupt snapshot file and start fresh.
+    }
+  }
+
+  const persist = () => {
+    if (!storeFile) return;
+    try {
+      mkdirSync(resolve(options.dataDir!), { recursive: true });
+      const tmp = `${storeFile}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ messages, surfaceStates, nextId }), "utf8");
+      renameSync(tmp, storeFile);
+    } catch {
+      // Best-effort persistence for demo restarts.
+    }
+  };
+
   const isAuthorized = (req: IncomingMessage): boolean => {
     const auth = req.headers.authorization;
     const provided = auth?.startsWith("Bearer ")
@@ -93,33 +135,71 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
     }
   };
 
-  const runAssistantTurn = async (action?: { surfaceId: string; payload: ChatSendPayload }): Promise<ChatMessage> => {
+  const runAssistantTurn = async (opts: {
+    action?: { surfaceId: string; payload: ChatSendPayload; actor?: string };
+    delivery?: "stream" | "oneshot";
+    designSystem?: DesignSystemId;
+  } = {}): Promise<ChatMessage> => {
     activeAbort?.abort();
     const ac = new AbortController();
     activeAbort = ac;
-    const msg: ChatMessage = { id: `m${nextId++}`, role: "assistant", content: "", streaming: true, createdAt: Date.now() };
+    const delivery = opts.delivery === "oneshot" ? "oneshot" : "stream";
+    const designSystem = opts.designSystem ?? "raft-ui";
+    const msg: ChatMessage = {
+      id: `m${nextId++}`,
+      role: "assistant",
+      content: "",
+      designSystem,
+      streaming: true,
+      status: "streaming",
+      delivery,
+      ...(opts.action
+        ? {
+            actionContext: {
+              surfaceId: opts.action.surfaceId,
+              action: opts.action.payload.action ?? "message",
+              actor: opts.action.actor ?? "You",
+            },
+          }
+        : {}),
+      createdAt: Date.now(),
+    };
     messages.push(msg);
     broadcast({ type: "message", message: msg });
     try {
       await options.provider.runTurn({
         messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
         surfaceStates,
-        action,
+        designSystem,
+        action: opts.action ? { surfaceId: opts.action.surfaceId, payload: opts.action.payload } : undefined,
         signal: ac.signal,
         onChunk: (chunk) => {
           msg.content += chunk;
-          broadcast({ type: "chunk", id: msg.id, delta: chunk });
+          if (delivery === "stream") {
+            broadcast({ type: "chunk", id: msg.id, delta: chunk });
+          }
         },
       });
+      if (delivery === "oneshot" && msg.content) {
+        broadcast({ type: "chunk", id: msg.id, delta: msg.content });
+      }
+      msg.status = ac.signal.aborted ? "stopped" : "done";
     } catch (err) {
-      if (!ac.signal.aborted) {
+      if (ac.signal.aborted) {
+        msg.status = "stopped";
+      } else {
         const text = err instanceof Error ? err.message : String(err);
-        msg.content += `\n\n> Error: ${text}`;
-        broadcast({ type: "chunk", id: msg.id, delta: `\n\n> Error: ${text}` });
+        msg.status = "error";
+        msg.error = text;
+        if (!msg.content) {
+          msg.content = `> Error: ${text}`;
+          broadcast({ type: "chunk", id: msg.id, delta: msg.content });
+        }
       }
     } finally {
       msg.streaming = false;
-      broadcast({ type: "done", id: msg.id });
+      broadcast({ type: "done", id: msg.id, status: msg.status, error: msg.error });
+      persist();
       if (activeAbort === ac) activeAbort = null;
     }
     return msg;
@@ -143,17 +223,30 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
 
       if (req.method === "POST" && url.pathname === "/api/chat") {
         try {
-          const body = JSON.parse(await readBody(req)) as { text?: string };
+          const body = JSON.parse(await readBody(req)) as {
+            text?: string;
+            author?: string;
+            delivery?: "stream" | "oneshot";
+            designSystem?: unknown;
+          };
           const text = typeof body.text === "string" ? body.text.trim() : "";
           if (!text) return json(res, 400, { error: "Missing text" });
-          const userMsg: ChatMessage = { id: `m${nextId++}`, role: "user", content: text, createdAt: Date.now() };
+          const author = typeof body.author === "string" && body.author.trim() ? body.author.trim().slice(0, 40) : "You";
+          const designSystem = normalizeDesignSystem(body.designSystem);
+          const userMsg: ChatMessage = { id: `m${nextId++}`, role: "user", author, designSystem, content: text, createdAt: Date.now() };
           messages.push(userMsg);
           broadcast({ type: "message", message: userMsg });
-          void runAssistantTurn();
+          persist();
+          void runAssistantTurn({ delivery: body.delivery, designSystem });
           return json(res, 202, { ok: true, id: userMsg.id });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });
         }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/stop") {
+        activeAbort?.abort();
+        return json(res, 200, { ok: true });
       }
 
       const stateMatch = /^\/api\/surfaces\/([^/]+)\/state$/.exec(url.pathname);
@@ -166,6 +259,7 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
           }
           surfaceStates[surfaceId] = body.state;
           broadcast({ type: "state", surfaceId, state: body.state });
+          persist();
           return json(res, 200, { ok: true });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });
@@ -176,13 +270,21 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
       if (req.method === "POST" && sendMatch) {
         try {
           const surfaceId = decodeURIComponent(sendMatch[1]!);
-          const payload = JSON.parse(await readBody(req)) as ChatSendPayload;
+          const raw = JSON.parse(await readBody(req)) as ChatSendPayload & { author?: string; designSystem?: unknown };
+          const actor = typeof raw.author === "string" && raw.author.trim() ? raw.author.trim().slice(0, 40) : "You";
+          const designSystem = normalizeDesignSystem(raw.designSystem);
+          const payload: ChatSendPayload = {
+            ...(raw.text !== undefined ? { text: raw.text } : {}),
+            ...(raw.action !== undefined ? { action: raw.action } : {}),
+            ...(raw.data !== undefined ? { data: raw.data } : {}),
+          };
           if (payload.text && payload.text.trim()) {
-            const userMsg: ChatMessage = { id: `m${nextId++}`, role: "user", content: payload.text.trim(), createdAt: Date.now() };
+            const userMsg: ChatMessage = { id: `m${nextId++}`, role: "user", author: actor, designSystem, content: payload.text.trim(), createdAt: Date.now() };
             messages.push(userMsg);
             broadcast({ type: "message", message: userMsg });
           }
-          void runAssistantTurn({ surfaceId, payload });
+          persist();
+          void runAssistantTurn({ action: { surfaceId, payload, actor }, designSystem });
           return json(res, 202, { ok: true });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });
@@ -194,6 +296,7 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
         messages.length = 0;
         for (const key of Object.keys(surfaceStates)) delete surfaceStates[key];
         broadcast({ type: "reset" });
+        persist();
         return json(res, 200, { ok: true });
       }
 

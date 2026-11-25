@@ -14,13 +14,21 @@ describe("demo-server", () => {
       expect(unauth.status).toBe(401);
 
       const headers = { Authorization: "Bearer secret-token", "Content-Type": "application/json" };
-      const chatRes = await fetch(`${url}/api/chat`, { method: "POST", headers, body: JSON.stringify({ text: "build a poll" }) });
+      const chatRes = await fetch(`${url}/api/chat`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "build a poll", designSystem: "pika" }),
+      });
       expect(chatRes.status).toBe(202);
 
       await new Promise((r) => setTimeout(r, 80));
-      const state = await fetch(`${url}/api/state`, { headers }).then((r) => r.json()) as { messages: { role: string; content: string }[] };
+      const state = await fetch(`${url}/api/state`, { headers }).then((r) => r.json()) as {
+        messages: { role: string; content: string; designSystem?: string }[];
+      };
       expect(state.messages).toHaveLength(2);
+      expect(state.messages[1]!.designSystem).toBe("pika");
       expect(state.messages[1]!.content).toContain("```sprout");
+      expect(state.messages[1]!.content).toContain("LinearProgress");
 
       const saveRes = await fetch(`${url}/api/surfaces/m2-0/state`, {
         method: "POST",

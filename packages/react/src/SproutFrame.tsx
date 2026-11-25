@@ -12,6 +12,8 @@ export interface SproutTheme {
   bgRaised?: string;
   border?: string;
   accent?: string;
+  /** High-contrast text color placed on top of `--sprout-accent` fills (WCAG AA >= 4.5:1 in both themes). */
+  accentFg?: string;
   success?: string;
   warning?: string;
   danger?: string;
@@ -21,13 +23,14 @@ export interface SproutTheme {
 export const LIGHT_THEME: Required<SproutTheme> = {
   mode: "light",
   fg: "#0f172a",
-  fgMuted: "#64748b",
+  fgMuted: "#475569",
   bg: "#ffffff",
   bgRaised: "#f8fafc",
   border: "#e2e8f0",
   accent: "#2563eb",
-  success: "#059669",
-  warning: "#d97706",
+  accentFg: "#ffffff",
+  success: "#047857",
+  warning: "#b45309",
   danger: "#dc2626",
   radius: "10px",
 };
@@ -40,6 +43,7 @@ export const DARK_THEME: Required<SproutTheme> = {
   bgRaised: "#1e293b",
   border: "#334155",
   accent: "#60a5fa",
+  accentFg: "#0f172a",
   success: "#34d399",
   warning: "#fbbf24",
   danger: "#f87171",
@@ -57,6 +61,7 @@ export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSPro
     "--sprout-bg-raised": merged.bgRaised,
     "--sprout-border": merged.border,
     "--sprout-accent": merged.accent,
+    "--sprout-accent-fg": merged.accentFg,
     "--sprout-success": merged.success,
     "--sprout-warning": merged.warning,
     "--sprout-danger": merged.danger,
@@ -93,10 +98,13 @@ const FRAME_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/** Ensures browser UA placeholders inherit theme-aware WCAG contrast in both light and dark modes. */
+const FRAME_BASE_CSS = "[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1;}";
+
 const HEADER_STYLE: CSSProperties = {
   padding: "6px 12px",
   fontSize: 12,
-  color: "var(--sprout-fg-muted, #64748b)",
+  color: "var(--sprout-fg-muted, #475569)",
   backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
   borderBottom: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
   display: "flex",
@@ -109,7 +117,7 @@ const BODY_STYLE: CSSProperties = { padding: 12, minWidth: 0 };
 const STATUS_STYLE: CSSProperties = {
   padding: "6px 12px",
   fontSize: 12,
-  color: "var(--sprout-fg-muted, #64748b)",
+  color: "var(--sprout-fg-muted, #475569)",
   borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
   overflowWrap: "anywhere",
 };
@@ -133,6 +141,7 @@ export function SproutFrame({
       className={className}
       style={{ ...FRAME_STYLE, ...themeVars, ...style }}
     >
+      <style>{FRAME_BASE_CSS}</style>
       {label !== null ? (
         <header data-sprout-frame-label="" style={HEADER_STYLE}>
           {label ?? "Interactive UI"}

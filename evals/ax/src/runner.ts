@@ -58,6 +58,19 @@ export interface RawRunRecord {
   detail: Record<string, unknown>;
 }
 
+const QUOTA_BANNER_RE =
+  /(?:individual quota reached|quota exceeded|rate limit exceeded|usage limit reached|please upgrade your subscription)/i;
+
+const TRANSIENT_STARTUP_ERR_RE = /(?:ACP request session\/new timed out|Unknown model ID)/i;
+
+/** Detects runtime quota/rate-limit banners emitted via text_delta instead of an ACP error event. */
+export function detectQuotaBanner(text: string, inputTokens?: number): string | null {
+  if ((inputTokens === undefined || inputTokens === 0) && QUOTA_BANNER_RE.test(text)) {
+    return `quota_reached: ${text.trim().slice(0, 120)}`;
+  }
+  return null;
+}
+
 /** Real multi-model runner backed by `@botiverse/oar` (Antigravity or Codex runtimes). */
 export class OarModelRunner implements ModelRunner {
   readonly id: string;
@@ -78,7 +91,7 @@ export class OarModelRunner implements ModelRunner {
     return this.sandboxDir;
   }
 
-  async run(opts: {
+  private async runOnce(opts: {
     systemPrompt: string;
     userPrompt: string;
     timeoutMs?: number;
@@ -135,6 +148,16 @@ export class OarModelRunner implements ModelRunner {
         await session.dispose().catch(() => {});
       }
 
+      const quotaErr = !stoppedEarly ? detectQuotaBanner(text, inputTokens) : null;
+      if (quotaErr) {
+        console.error(`[OarModelRunner:${this.id}] ${quotaErr}`);
+        return {
+          text: "",
+          latencyMs: Date.now() - start,
+          error: quotaErr,
+        };
+      }
+
       return {
         text,
         latencyMs: Date.now() - start,
@@ -152,6 +175,20 @@ export class OarModelRunner implements ModelRunner {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async run(opts: {
+    systemPrompt: string;
+    userPrompt: string;
+    timeoutMs?: number;
+    stopWhen?: (accumulatedText: string) => boolean;
+  }): Promise<ModelTurnResult> {
+    const first = await this.runOnce(opts);
+    if (first.error && TRANSIENT_STARTUP_ERR_RE.test(first.error)) {
+      await new Promise((r) => setTimeout(r, 2000));
+      return this.runOnce(opts);
+    }
+    return first;
   }
 
   dispose(): void {

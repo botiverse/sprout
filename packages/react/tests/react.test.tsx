@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { Sprout, initEngine } from "../src/index";
+import { DARK_THEME, LIGHT_THEME, Sprout, initEngine } from "../src/index";
 import { SproutTree } from "../src/tree";
 import type { SurfaceFrame } from "../src/tree";
 
@@ -45,6 +45,8 @@ describe("@sprout/react & @sprout/react/tree", () => {
 
     const frameEl = mountNode.querySelector("[data-sprout-frame]") as HTMLElement;
     expect(frameEl.style.getPropertyValue("--sprout-bg")).toBe("#0f172a");
+    expect(frameEl.style.getPropertyValue("--sprout-accent-fg")).toBe("#0f172a");
+    expect(frameEl.querySelector("style")?.textContent).toContain("::placeholder");
 
     const incBtn = mountNode.querySelector('[data-testid="inc"]') as HTMLButtonElement;
     expect(incBtn.textContent).toBe("N=0");
@@ -155,5 +157,33 @@ describe("@sprout/react & @sprout/react/tree", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("ensures LIGHT_THEME and DARK_THEME default tokens meet WCAG AA >= 4.5:1 across bg, bgRaised, and accent fills", () => {
+    const parseHex = (hex: string) => {
+      const n = parseInt(hex.slice(1), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255] as const;
+    };
+    const lum = (hex: string) => {
+      const [r, g, b] = parseHex(hex).map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    const ratio = (a: string, b: string) => {
+      const l1 = lum(a);
+      const l2 = lum(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    for (const theme of [LIGHT_THEME, DARK_THEME]) {
+      for (const surface of [theme.bg, theme.bgRaised]) {
+        for (const role of [theme.fg, theme.fgMuted, theme.accent, theme.success, theme.warning, theme.danger]) {
+          expect(ratio(role, surface), `${theme.mode} ${role} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      expect(ratio(theme.accentFg, theme.accent), `${theme.mode} accentFg on accent`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

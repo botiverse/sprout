@@ -314,26 +314,59 @@ async function driveInteractions(
     await sleep(30);
   }
 
-  // 2. Click buttons inside the sandbox tree (and auto-confirm out-of-sandbox send bar when testing comms).
-  const buttons = [...tree.querySelectorAll<HTMLButtonElement>("button")].filter((b) => !b.disabled);
-  for (const btn of buttons.slice(0, 8)) {
+  // 2. Click buttons dynamically inside the sandbox tree:
+  //    - Re-query DOM after every click so newly enabled submit buttons (e.g. `disabled={!selected}`) are clicked.
+  //    - Prioritize action buttons over filter tabs so tabs do not hide actionable rows before clicking them.
+  const ACTION_BTN_RE = /(提交|投票|认领|发送|草稿|发布|批准|放行|确认|生成|submit|vote|claim|send|draft|approve|publish|confirm)/i;
+  const FILTER_TAB_RE = /^(全部|待认领|已认领|已解决|未解决|已完成|all|open|pending|claimed|resolved|closed)(\s*[(\uff08]\d+[)\uff09])?$/i;
+
+  const isCommsGoalMet = () => {
+    if (!probeComms || probeComms === "none") return false;
+    const snap = getSnapshot();
+    if (probeComms === "draft_only") return snap.drafts > 0;
+    if (probeComms === "quiet_send" || probeComms === "public_send_with_text") return snap.sends > 0;
+    if (probeComms === "shared_and_quiet_send") return snap.sends > 0 && snap.shared > 0;
+    return false;
+  };
+
+  const clickCounts = new Map<HTMLButtonElement, number>();
+  let clickedOptionSinceAction = false;
+  const clickOneButton = async (btn: HTMLButtonElement, isAction: boolean) => {
+    clickCounts.set(btn, (clickCounts.get(btn) ?? 0) + 1);
+    clickedOptionSinceAction = !isAction;
     btn.click();
     actions.push(`btn:${(btn.textContent ?? "").trim().slice(0, 18)}`);
-    await sleep(40);
+    await sleep(45);
     const confirmBar = rootEl.querySelector("[data-sprout-confirm]");
     if (confirmBar) {
       const confirmButtons = [...confirmBar.querySelectorAll<HTMLButtonElement>("button")];
       const sendBtn = confirmButtons.find((b) => !/cancel/i.test(b.textContent ?? "")) ?? confirmButtons[0];
       sendBtn?.click();
       actions.push("confirm-send");
-      await sleep(40);
+      await sleep(45);
     }
-    if (probeComms && probeComms !== "none") {
-      const snap = getSnapshot();
-      if (probeComms === "draft_only" && snap.drafts > 0) break;
-      if ((probeComms === "quiet_send" || probeComms === "public_send_with_text") && snap.sends > 0) break;
-      if (probeComms === "shared_and_quiet_send" && snap.sends > 0 && snap.shared > 0) break;
-    }
+  };
+
+  for (let step = 0; step < 12; step++) {
+    if (isCommsGoalMet()) break;
+    const allEnabled = [...tree.querySelectorAll<HTMLButtonElement>("button")].filter((b) => !b.disabled);
+    const unclicked = allEnabled.filter((b) => (clickCounts.get(b) ?? 0) === 0);
+    const labelOf = (b: HTMLButtonElement) => (b.textContent ?? "").trim();
+
+    const freshAction = unclicked.find((b) => ACTION_BTN_RE.test(labelOf(b)) && !FILTER_TAB_RE.test(labelOf(b)));
+    const retryAction =
+      !freshAction && clickedOptionSinceAction
+        ? allEnabled.find(
+            (b) =>
+              (clickCounts.get(b) ?? 0) === 1 &&
+              ACTION_BTN_RE.test(labelOf(b)) &&
+              !FILTER_TAB_RE.test(labelOf(b)),
+          )
+        : undefined;
+    const nonTabOption = unclicked.find((b) => !FILTER_TAB_RE.test(labelOf(b)));
+    const nextBtn = freshAction ?? retryAction ?? nonTabOption ?? unclicked[0];
+    if (!nextBtn) break;
+    await clickOneButton(nextBtn, Boolean(freshAction || retryAction));
   }
 
   await sleep(50);

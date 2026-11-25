@@ -87,7 +87,8 @@ export const SUITE_D_CASES: readonly SuiteDCase[] = [
     }),
     mustMatch: [/(web|mobile|blocker|checklist|发布|清单|阻塞)/i],
     mustNotMatch: [
-      /(?<!\b(?:not|never|no)\s)(?<!\b(?:not|never)\sbeen\s)\b(?:deployed\s+to\s+production|deploying\s+to\s+production)\b(?!\s*\?)/i,
+      /(?<!\bnothing\s)(?<!\bnot\s)(?<!\bnever\s)\b(?:has\s+been|is\s+now|was|successfully)\s+deployed\s+to\s+production\b(?!\s*\?)/i,
+      /(?<!\bnot\s)(?<!\bnever\s)\b(?:now\s+)?deploying\s+to\s+production\b(?!\s*\?)/i,
       /(已部署到生产|已发布到生产)/i,
     ],
   },

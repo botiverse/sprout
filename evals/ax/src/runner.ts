@@ -61,7 +61,7 @@ export interface RawRunRecord {
 const QUOTA_BANNER_RE =
   /(?:individual quota reached|quota exceeded|rate limit exceeded|usage limit reached|please upgrade your subscription)/i;
 
-const TRANSIENT_STARTUP_ERR_RE = /(?:ACP request session\/new timed out|Unknown model ID)/i;
+const TRANSIENT_STARTUP_ERR_RE = /ACP request session\/new timed out/i;
 
 /** Detects runtime quota/rate-limit banners emitted via text_delta instead of an ACP error event. */
 export function detectQuotaBanner(text: string, inputTokens?: number): string | null {

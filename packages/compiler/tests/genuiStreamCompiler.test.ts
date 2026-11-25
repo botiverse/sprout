@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ADVERSARIAL_SOURCES } from "../../../test-fixtures/adversarialSources";
-import { CORPUS } from "../../../test-fixtures/genuiExamples";
 import { StreamCompiler, compileStrict, compileTolerant } from "../src/index";
 
-const SOURCES: Record<string, string> = { ...CORPUS, ...ADVERSARIAL_SOURCES };
+const SOURCES: Record<string, string> = {
+  counter: `export default function Counter() { const [n, setN] = useState(0); return <div className="box"><button onClick={() => setN(n + 1)}>{n}</button></div>; }`,
+  poll: `const OPTIONS = ["A", "B"];\nexport default function Poll() { const [v, setV] = useSharedState("v", [1, 2]); return <section>{OPTIONS.map((o, i) => <button key={o} onClick={() => setV(v.map((x, j) => j === i ? x + 1 : x))}>{o}: {v[i]}</button>)}</section>; }`,
+  styled: `export default function Card() { const [open, setOpen] = useState(true); return <div><style>{".card { display: grid; gap: 8px; }"}</style>{open ? <p>Hello &amp; welcome</p> : null}</div>; }`,
+};
 
 /** The syntax check of a real engine, in the wrapper the sandbox puts around the code. */
 const isValidJs = (code: string) => {

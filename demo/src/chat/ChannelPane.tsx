@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
   Avatar,
@@ -44,25 +44,19 @@ import { Sprout, SproutTree } from "@sprout/react";
 import type { ChatSendPayload, ComponentMap, Diagnostic, JsonValue, SurfaceFrame } from "@sprout/react";
 import { DESIGN_SYSTEM_META, PIKA_COMPONENTS, PikaSurfaceHost } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
+import { StickToEnd, applyChunk, applyDone, mergeSnapshot, upsertMessage } from "./chatSync";
+import type { ServerSnapshot, WireMessage } from "./chatSync";
 import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
 
 export const CHANNEL_NAME = "generative-ui";
+export type { WireMessage } from "./chatSync";
 
-export interface WireMessage {
-  id: string;
-  role: "user" | "assistant";
-  author?: string;
-  content: string;
-  designSystem?: DesignSystemId;
-  streaming?: boolean;
-  status?: "streaming" | "done" | "stopped" | "error";
-  delivery?: "stream" | "oneshot";
-  error?: string;
-  actionContext?: { surfaceId: string; action: string; actor: string };
-  createdAt: number;
-}
+const WS_IDLE_TIMEOUT_MS = 45_000;
+const WS_PING_TIMEOUT_MS = 5_000;
+const FALLBACK_POLL_INTERVAL_MS = 1000;
+const FALLBACK_STALE_WS_MS = 1500;
 
 export interface ConnectionInfo {
   link: "connecting" | "live" | "offline" | "no-token";
@@ -121,6 +115,7 @@ function SproutCardBlock({
   source,
   designSystem,
   building,
+  tolerantStreaming,
   sharedState,
   onSharedStateChange,
   onDraft,
@@ -131,6 +126,7 @@ function SproutCardBlock({
   source: string;
   designSystem: DesignSystemId;
   building: boolean;
+  tolerantStreaming: boolean;
   sharedState?: Record<string, JsonValue>;
   onSharedStateChange(next: Record<string, JsonValue>): void;
   onDraft(text: string): void;
@@ -146,7 +142,7 @@ function SproutCardBlock({
   const cardNode = (
     <Sprout
       source={source}
-      streaming={building}
+      streaming={tolerantStreaming}
       components={components}
       sharedState={sharedState}
       onSharedStateChange={onSharedStateChange}
@@ -248,6 +244,7 @@ export interface ChannelPaneProps {
 export function ChannelPane({ role, token, designSystem, split, streaming, onStreaming, onConnection }: ChannelPaneProps): ReactNode {
   const actorName = role === "you" ? "You" : "Teammate";
   const [messages, setMessages] = useState<WireMessage[]>([]);
+  const [optimistic, setOptimistic] = useState<{ user: WireMessage; assistant: WireMessage } | null>(null);
   const [surfaceStates, setSurfaceStates] = useState<Record<string, Record<string, JsonValue>>>({});
   const [conn, setConn] = useState<ConnectionInfo>({
     link: token ? "connecting" : "no-token",
@@ -260,7 +257,12 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
   const [pendingLink, setPendingLink] = useState<{ url: string; from: "message" | "guest" } | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastWsEventRef = useRef(0);
+  const stickRef = useRef(new StickToEnd());
+  const handRef = useRef(0);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
   useEffect(() => {
     onConnection?.(conn);
@@ -274,82 +276,275 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let pongTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearSocketTimers = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (pongTimer !== null) {
+        clearTimeout(pongTimer);
+        pongTimer = null;
+      }
+    };
+
+    const scheduleReconnect = (delayMs: number) => {
+      if (closed || retryTimer !== null) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, delayMs);
+    };
+
+    const armIdleWatchdog = (socket: WebSocket) => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (closed || ws !== socket) return;
+        socket.close();
+      }, WS_IDLE_TIMEOUT_MS);
+    };
+
+    const applySnapshot = (data: ServerSnapshot) => {
+      setMessages((prev) => mergeSnapshot(prev, data.messages));
+      setSurfaceStates(data.surfaceStates);
+      setConn({ link: "live", provider: data.provider, model: data.model, hasToken: true });
+    };
+
+    const openSocket = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${proto}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}`);
+      ws = socket;
+
+      socket.onopen = () => {
+        if (closed || ws !== socket) {
+          socket.close();
+          return;
+        }
+        lastWsEventRef.current = Date.now();
+        armIdleWatchdog(socket);
+      };
+
+      socket.onmessage = (ev) => {
+        if (closed || ws !== socket) return;
+        lastWsEventRef.current = Date.now();
+        if (pongTimer !== null) {
+          clearTimeout(pongTimer);
+          pongTimer = null;
+        }
+        armIdleWatchdog(socket);
+
+        const event = JSON.parse(String(ev.data)) as {
+          type: string;
+          message?: WireMessage;
+          messages?: WireMessage[];
+          surfaceStates?: Record<string, Record<string, JsonValue>>;
+          provider?: string;
+          model?: string | null;
+          id?: string;
+          delta?: string;
+          offset?: number;
+          content?: string;
+          status?: WireMessage["status"];
+          error?: string;
+          surfaceId?: string;
+          state?: Record<string, JsonValue>;
+        };
+        if (event.type === "hello" && Array.isArray(event.messages)) {
+          applySnapshot({
+            messages: event.messages,
+            surfaceStates: event.surfaceStates ?? {},
+            provider: event.provider ?? "live",
+            model: event.model ?? null,
+          });
+        } else if (event.type === "beat" || event.type === "pong") {
+          // Keepalive acknowledged; idle watchdog already refreshed above.
+        } else if (event.type === "message" && event.message) {
+          setMessages((prev) => upsertMessage(prev, event.message!));
+        } else if (event.type === "chunk" && event.id && event.delta) {
+          setMessages((prev) => applyChunk(prev, event.id!, event.delta!, event.offset));
+        } else if (event.type === "done" && event.id) {
+          setMessages((prev) => applyDone(prev, event.id!, event.status, event.error, event.content));
+        } else if (event.type === "state" && event.surfaceId && event.state) {
+          setSurfaceStates((prev) => ({ ...prev, [event.surfaceId!]: event.state! }));
+        } else if (event.type === "reset") {
+          setMessages([]);
+          setSurfaceStates({});
+          setOptimistic(null);
+        }
+      };
+
+      socket.onerror = () => {
+        if (closed || ws !== socket) return;
+        socket.close();
+      };
+
+      socket.onclose = () => {
+        if (ws === socket) {
+          clearSocketTimers();
+          ws = null;
+        }
+        if (closed) return;
+        setConn((prev) => ({ ...prev, link: "offline" }));
+        scheduleReconnect(1500);
+      };
+    };
 
     const connect = () => {
       if (closed) return;
-      setConn((prev) => ({ ...prev, link: "connecting", hasToken: true }));
+      if (ws) {
+        const prevWs = ws;
+        ws = null;
+        clearSocketTimers();
+        prevWs.close();
+      }
+      setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", hasToken: true }));
       const headers = { Authorization: `Bearer ${token}` };
       void fetch("/api/state", { headers })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((data: { messages: WireMessage[]; surfaceStates: Record<string, Record<string, JsonValue>>; provider: string; model: string | null }) => {
+        .then((data: ServerSnapshot) => {
           if (closed) return;
-          setMessages(data.messages);
-          setSurfaceStates(data.surfaceStates);
-          setConn({ link: "live", provider: data.provider, model: data.model, hasToken: true });
-
-          const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-          ws = new WebSocket(`${proto}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}`);
-          ws.onmessage = (ev) => {
-            const event = JSON.parse(String(ev.data)) as {
-              type: string;
-              message?: WireMessage;
-              id?: string;
-              delta?: string;
-              status?: WireMessage["status"];
-              error?: string;
-              surfaceId?: string;
-              state?: Record<string, JsonValue>;
-            };
-            if (event.type === "message" && event.message) {
-              setMessages((prev) => (prev.some((m) => m.id === event.message!.id) ? prev : [...prev, event.message!]));
-            } else if (event.type === "chunk" && event.id && event.delta) {
-              setMessages((prev) => prev.map((m) => (m.id === event.id ? { ...m, content: m.content + event.delta } : m)));
-            } else if (event.type === "done" && event.id) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === event.id ? { ...m, streaming: false, status: event.status ?? "done", error: event.error } : m,
-                ),
-              );
-            } else if (event.type === "state" && event.surfaceId && event.state) {
-              setSurfaceStates((prev) => ({ ...prev, [event.surfaceId!]: event.state! }));
-            } else if (event.type === "reset") {
-              setMessages([]);
-              setSurfaceStates({});
-            }
-          };
-          ws.onclose = () => {
-            if (closed) return;
-            setConn((prev) => ({ ...prev, link: "offline" }));
-            retryTimer = setTimeout(connect, 2000);
-          };
+          applySnapshot(data);
+          openSocket();
         })
         .catch(() => {
           if (closed) return;
           setConn((prev) => ({ ...prev, link: "offline" }));
-          retryTimer = setTimeout(connect, 2500);
+          scheduleReconnect(2000);
         });
     };
+
+    const probeConnection = () => {
+      if (closed) return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        connect();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        const socket = ws;
+        try {
+          socket.send(JSON.stringify({ type: "ping" }));
+          if (pongTimer !== null) clearTimeout(pongTimer);
+          pongTimer = setTimeout(() => {
+            if (closed || ws !== socket) return;
+            socket.close();
+          }, WS_PING_TIMEOUT_MS);
+        } catch {
+          socket.close();
+        }
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") probeConnection();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", probeConnection);
 
     connect();
     return () => {
       closed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", probeConnection);
       if (retryTimer !== null) clearTimeout(retryTimer);
+      clearSocketTimers();
       ws?.close();
     };
   }, [token]);
 
-  const busy = useMemo(() => messages.some((m) => m.role === "assistant" && m.streaming), [messages]);
+  const displayedMessages = useMemo(() => {
+    if (!optimistic) return messages;
+    const echoed = messages.some(
+      (m) => m.role === "user" && m.content === optimistic.user.content && m.createdAt >= optimistic.user.createdAt - 5000,
+    );
+    return echoed ? messages : [...messages, optimistic.user, optimistic.assistant];
+  }, [messages, optimistic]);
+
+  const busy = useMemo(
+    () => displayedMessages.some((m) => m.role === "assistant" && m.streaming),
+    [displayedMessages],
+  );
+
+  // Fallback sync while a turn is streaming: if the WebSocket dropped silently or is still upgrading,
+  // poll /api/state until WS traffic resumes or the turn finishes so updates never stall.
+  useEffect(() => {
+    if (!token || !busy) return;
+    let cancelled = false;
+    const poll = setInterval(() => {
+      if (cancelled || Date.now() - lastWsEventRef.current < FALLBACK_STALE_WS_MS) return;
+      void fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: ServerSnapshot | null) => {
+          if (cancelled || !data) return;
+          setMessages((prev) => mergeSnapshot(prev, data.messages));
+          setSurfaceStates(data.surfaceStates);
+        })
+        .catch(() => {});
+    }, FALLBACK_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+    };
+  }, [token, busy]);
+
+  const reportStick = useCallback(() => {
+    const stuck = stickRef.current.stuck;
+    setAtBottom((prev) => (prev === stuck ? prev : stuck));
+  }, []);
+
+  const follow = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const to = stickRef.current.onContent(el);
+    if (to !== null && Math.abs(el.scrollTop - to) > 1) {
+      el.scrollTo({ top: to, behavior: "instant" });
+    }
+    reportStick();
+  }, [reportStick]);
 
   const scrollToEnd = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-    setAtBottom(true);
+    el.scrollTo({ top: stickRef.current.toEnd(el), behavior: "instant" });
+    reportStick();
+  }, [reportStick]);
+
+  useLayoutEffect(follow, [follow, displayedMessages]);
+
+  const observeScrollTarget = useCallback(
+    (element: HTMLDivElement | null, which: "list" | "content") => {
+      if (which === "list") listRef.current = element;
+      else contentRef.current = element;
+      if (typeof ResizeObserver === "undefined") return;
+      resizeObserverRef.current ??= new ResizeObserver(() => follow());
+      resizeObserverRef.current.disconnect();
+      if (listRef.current) resizeObserverRef.current.observe(listRef.current);
+      if (contentRef.current) resizeObserverRef.current.observe(contentRef.current);
+      follow();
+    },
+    [follow],
+  );
+
+  const setList = useCallback((el: HTMLDivElement | null) => observeScrollTarget(el, "list"), [observeScrollTarget]);
+  const setContent = useCallback((el: HTMLDivElement | null) => observeScrollTarget(el, "content"), [observeScrollTarget]);
+
+  useEffect(() => () => resizeObserverRef.current?.disconnect(), []);
+
+  const markReaderScroll = useCallback(() => {
+    handRef.current = Math.max(handRef.current, performance.now() + 700);
   }, []);
 
-  useEffect(() => {
-    if (atBottom) scrollToEnd();
-  }, [messages, atBottom, scrollToEnd]);
+  const handleTimelinePointerDown = useCallback((event: { target: EventTarget | null }) => {
+    if (event.target instanceof Node && contentRef.current?.contains(event.target)) return;
+    handRef.current = Infinity;
+    window.addEventListener("pointerup", () => { handRef.current = performance.now() + 700; }, { once: true });
+  }, []);
 
   const authHeaders = useMemo(
     () => ({ "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }),
@@ -360,8 +555,25 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
     async (raw: string) => {
       const text = raw.trim();
       if (!text || !token || busy || sending) return;
+      const now = Date.now();
+      const echoId = `pending-${now}-${Math.random().toString(36).slice(2, 7)}`;
       setSending(true);
       setDraft("");
+      stickRef.current.stuck = true;
+      setAtBottom(true);
+      setOptimistic({
+        user: { id: `${echoId}-u`, role: "user", author: actorName, designSystem, content: text, createdAt: now },
+        assistant: {
+          id: `${echoId}-a`,
+          role: "assistant",
+          content: "",
+          designSystem,
+          streaming: true,
+          status: "streaming",
+          delivery: streaming ? "stream" : "oneshot",
+          createdAt: now,
+        },
+      });
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -369,9 +581,18 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
           body: JSON.stringify({ text, author: actorName, delivery: streaming ? "stream" : "oneshot", designSystem }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const payload = (await res.json()) as { userMessage?: WireMessage; assistantMessage?: WireMessage };
+        setMessages((prev) => {
+          let next = prev;
+          if (payload.userMessage) next = upsertMessage(next, payload.userMessage);
+          if (payload.assistantMessage) next = upsertMessage(next, payload.assistantMessage);
+          return next;
+        });
+        setOptimistic(null);
         scrollToEnd();
       } catch (err) {
-        setDraft(text);
+        setOptimistic(null);
+        setDraft((prev) => (prev === "" ? text : prev));
         toast.error("Could not send message", {
           description: err instanceof Error ? err.message : "Server unreachable",
         });
@@ -400,13 +621,27 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
 
   const sendSurfaceAction = useCallback(
     (surfaceId: string, payload: ChatSendPayload, surfaceDs: DesignSystemId) => {
+      stickRef.current.stuck = true;
+      setAtBottom(true);
       void fetch(`/api/surfaces/${encodeURIComponent(surfaceId)}/send`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({ ...payload, author: actorName, designSystem: surfaceDs }),
-      });
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res: { userMessage?: WireMessage; assistantMessage?: WireMessage } | null) => {
+          if (!res) return;
+          setMessages((prev) => {
+            let next = prev;
+            if (res.userMessage) next = upsertMessage(next, res.userMessage);
+            if (res.assistantMessage) next = upsertMessage(next, res.assistantMessage);
+            return next;
+          });
+          scrollToEnd();
+        })
+        .catch(() => {});
     },
-    [actorName, authHeaders],
+    [actorName, authHeaders, scrollToEnd],
   );
 
   const handleDraftFromSurface = useCallback((text: string) => {
@@ -416,14 +651,14 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
   }, []);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing) return;
+    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     void sendText(draft);
   };
 
   const disabled = !token || conn.link !== "live";
   const canSend = !disabled && !busy && !sending && draft.trim().length > 0;
-  const firstMsg = messages[0];
+  const firstMsg = displayedMessages[0];
 
   return (
     <section className="chat-pane" aria-label={actorName} data-testid={`channel-pane-${role}`}>
@@ -434,17 +669,20 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
         </div>
       ) : null}
 
-      <div className="chat-timeline">
+      <div className="chat-timeline" onPointerDown={handleTimelinePointerDown}>
         <MessageList
-          ref={listRef}
+          ref={setList}
           className="h-full"
+          onWheel={markReaderScroll}
+          onTouchMove={markReaderScroll}
+          onKeyDown={markReaderScroll}
           onScroll={(e) => {
-            const el = e.currentTarget;
-            setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
+            stickRef.current.onScroll(e.currentTarget, performance.now() < handRef.current);
+            reportStick();
           }}
         >
-          <div className="chat-column">
-            {messages.length === 0 ? (
+          <div className="chat-column" ref={setContent}>
+            {displayedMessages.length === 0 ? (
               <EmptyState className="chat-empty">
                 <EmptyStateContent>
                   <EmptyStateIcon><SproutIcon width={24} height={24} /></EmptyStateIcon>
@@ -467,7 +705,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
               </>
             )}
 
-            {messages.map((m) => {
+            {displayedMessages.map((m) => {
               if (m.role === "user") {
                 const name = m.author ?? "You";
                 const initials = name.slice(0, 2).toUpperCase();
@@ -561,6 +799,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
                               source={seg.content}
                               designSystem={m.designSystem ?? "raft-ui"}
                               building={open && !seg.closed}
+                              tolerantStreaming={open || !seg.closed}
                               sharedState={surfaceStates[`${m.id}-${idx}`]}
                               onSharedStateChange={(next) => syncSurfaceState(`${m.id}-${idx}`, next)}
                               onDraft={handleDraftFromSurface}
@@ -635,7 +874,7 @@ export function ChannelPane({ role, token, designSystem, split, streaming, onStr
             </Banner>
           ) : null}
 
-          {messages.length === 0 && token ? (
+          {displayedMessages.length === 0 && token ? (
             <div className="chat-suggestions" data-testid="suggestions">
               {SUGGESTIONS.map((text) => (
                 <Button

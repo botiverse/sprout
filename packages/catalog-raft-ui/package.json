@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@botiverse/raft-ui": "0.102.2",
+    "@sprout/core": "workspace:*",
     "@sprout/react": "workspace:*"
   },
   "peerDependencies": {

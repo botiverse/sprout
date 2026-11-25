@@ -279,6 +279,9 @@ importers:
       '@botiverse/raft-ui':
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@sprout/core':
+        specifier: workspace:*
+        version: link:../core
       '@sprout/react':
         specifier: workspace:*
         version: link:../react

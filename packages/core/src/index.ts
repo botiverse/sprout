@@ -10,3 +10,4 @@ export type { ScopedCss } from "./scopeCss";
 export { checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
 export type { ResourcePolicy } from "./resources";
 export { GUEST_RUNTIME_SOURCE } from "./guestRuntime";
+export * from "./ax";

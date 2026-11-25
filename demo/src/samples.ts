@@ -1,7 +1,10 @@
+import type { DesignSystemId } from "./pikaCatalog";
+
 export interface DemoSample {
   id: string;
   title: string;
   description: string;
+  designSystem: DesignSystemId;
   source: string;
 }
 
@@ -10,6 +13,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
     id: "arbitrary-css",
     title: "Arbitrary HTML / CSS Grid + Keyframes",
     description: "Full CSS Grid, linear-gradient, scoped <style>, @keyframes, range input, and reactive --sprout-* tokens.",
+    designSystem: "open",
     source: `export default function CreativeCard() {
   const [hue, setHue] = useState(215);
   const [cols, setCols] = useState(3);
@@ -60,8 +64,9 @@ export const DEMO_SAMPLES: DemoSample[] = [
   },
   {
     id: "poll",
-    title: "Raft UI Poll + host.chat.{draft, send}",
+    title: "Raft Design Poll + host.chat.{draft, send}",
     description: "Combines @botiverse/raft-ui components, useSharedState, host.chat.draft, and quiet host.chat.send({ action, data }).",
+    designSystem: "raft-ui",
     source: `export default function TeamPoll() {
   const [votes, setVotes] = useSharedState("votes", { Web: 3, Mobile: 2, Docs: 1 });
   const [note, setNote] = useState("");
@@ -98,9 +103,52 @@ export const DEMO_SAMPLES: DemoSample[] = [
 `,
   },
   {
+    id: "pika-poll",
+    title: "Pika Design System Card + Slider",
+    description: "Same Sprout runtime, switched to Pika (@pika-lab/react) host components + free custom CSS Grid layout.",
+    designSystem: "pika",
+    source: `export default function PikaSprintCard() {
+  const [votes, setVotes] = useSharedState("votes", { Web: 4, Mobile: 2, AX: 5 });
+  const [confidence, setConfidence] = useState(80);
+  const [ready, setReady] = useState(true);
+  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
+  const cast = (k) => setVotes((v) => ({ ...v, [k]: (v[k] || 0) + 1 }));
+  return (
+    <Card title="Sprint Priority (Pika Host)" size="small">
+      <Flex vertical size="medium">
+        {Object.entries(votes).map(([k, n]) => (
+          <div key={k} style={{ display: "grid", gridTemplateColumns: "64px 1fr auto", gap: 10, alignItems: "center" }}>
+            <Text strong>{k}</Text>
+            <LinearProgress percentage={Math.round((n / total) * 100)} />
+            <Button size="small" secondary onClick={() => cast(k)}>Vote ({n})</Button>
+          </div>
+        ))}
+        <Separator />
+        <Flex align="center" justify="space-between" size="small">
+          <Text>Confidence: {confidence}%</Text>
+          <div style={{ width: 170 }}><Slider value={confidence} min={0} max={100} step={5} onUpdateValue={setConfidence} /></div>
+        </Flex>
+        <Flex align="center" justify="space-between" size="small">
+          <Flex align="center" size="small">
+            <Switch value={ready} onUpdateValue={setReady} />
+            <Text>Ready to ship</Text>
+          </Flex>
+          <Flex size="small">
+            <Button size="small" ghost onClick={() => host.chat.draft("Pika poll confidence: " + confidence + "%")}>Draft</Button>
+            <Button size="small" type="primary" onClick={() => host.chat.send({ action: "pika_vote", data: { votes, confidence, ready } })}>Submit</Button>
+          </Flex>
+        </Flex>
+      </Flex>
+    </Card>
+  );
+}
+`,
+  },
+  {
     id: "svg-clock",
     title: "Animated SVG + Timers + Reduced Motion",
     description: "Host-ticked requestAnimationFrame & setInterval that automatically pause offscreen or under reduced motion.",
+    designSystem: "raft-ui",
     source: `export default function OrbitClock() {
   const reduced = useReducedMotion();
   const [ticks, setTicks] = useState(0);
@@ -143,6 +191,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
     id: "security-gauntlet",
     title: "Security Gauntlet (Attacks Blocked)",
     description: "Attempts <script>, <iframe>, remote <img> fetch, javascript: link, CSS url() exfil, and render-time host.chat.send.",
+    designSystem: "open",
     source: `export default function AttackTest() {
   // Attempt to trigger host.chat.send during render — blocked by strict origin guard!
   host.chat.send({ text: "spoofed send during render" });

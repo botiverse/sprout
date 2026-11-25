@@ -12,7 +12,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SproutSurface, initEngine } from "@sprout/core";
 import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout/core/ax";
-import type { ChatSendPayload, Diagnostic, DiagnosticCode, SurfaceFrame } from "@sprout/core";
+import type { ChatSendPayload, Diagnostic, DiagnosticCode, SurfaceFrame, VNode } from "@sprout/core";
 import { RAFT_UI_COMPONENT_NAMES } from "@sprout/catalog-raft-ui";
 import type { CommsExpectation, SurfaceVerificationResult, VerifierMode } from "./types";
 
@@ -40,25 +40,118 @@ export interface QuickJSCheckResult {
   diagnosticCodes: readonly DiagnosticCode[];
   diagnosticText: string;
   needsAction: boolean;
+  /** Populated when `opts.probeInteraction` is true: true iff dispatching a click/input event changes state/callbacks cleanly. */
+  interactionStateChanged: boolean;
 }
 
-/** Fast deterministic QuickJS compile + render verification using `@sprout/core` + `@sprout/core/ax`. */
+function collectFrameSnapshot(frame: SurfaceFrame | null): string {
+  if (!frame) return "";
+  const parts: string[] = [];
+  const walk = (nodes: readonly VNode[]) => {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        parts.push(n);
+      } else {
+        parts.push(`<${n.tag}`);
+        for (const k of ["value", "checked", "aria-pressed", "aria-selected"]) {
+          if (n.props[k] !== undefined) parts.push(`${k}=${String(n.props[k])}`);
+        }
+        parts.push(">");
+        walk(n.children);
+      }
+    }
+  };
+  walk(frame.root);
+  return parts.join("|");
+}
+
+function collectInteractiveTargets(
+  frame: SurfaceFrame | null,
+): { eventName: string; handlerId: number; currentValue?: string }[] {
+  const targets: { eventName: string; handlerId: number; currentValue?: string }[] = [];
+  if (!frame) return targets;
+  const walk = (nodes: readonly VNode[]) => {
+    for (const n of nodes) {
+      if (typeof n === "string") continue;
+      const ev = n.events;
+      if (ev) {
+        const curVal = typeof n.props.value === "string" || typeof n.props.value === "number" ? String(n.props.value) : undefined;
+        for (const eventName of ["click", "change", "input", "submit"]) {
+          if (typeof ev[eventName] === "number") {
+            targets.push({ eventName, handlerId: ev[eventName]!, currentValue: curVal });
+          }
+        }
+      }
+      walk(n.children);
+    }
+  };
+  walk(frame.root);
+  return targets;
+}
+
+/** Fast deterministic QuickJS compile + render verification (plus optional simulated click/input probe). */
 export async function verifyQuickJS(
   source: string,
-  opts: { componentNames?: readonly string[] } = {},
+  opts: { componentNames?: readonly string[]; probeInteraction?: boolean } = {},
 ): Promise<QuickJSCheckResult> {
   await initEngine();
+  let callbackCount = 0;
   const surface = new SproutSurface({
     components: opts.componentNames ?? [],
+    callbacks: {
+      onDraft: () => {
+        callbackCount += 1;
+      },
+      onSend: () => {
+        callbackCount += 1;
+      },
+      onSharedStateChange: () => {
+        callbackCount += 1;
+      },
+    },
   });
   try {
     const res = surface.updateSource(source, { streaming: false });
-    const rendered = Boolean(res.frame && res.frame.root !== null && !res.error);
-    const diagnostics = res.diagnostics;
+    let rendered = Boolean(res.frame && res.frame.root !== null && !res.error);
+    const diagnostics: Diagnostic[] = [...res.diagnostics];
     const codes: DiagnosticCode[] = [
       ...(res.error ? [res.error.code] : []),
       ...diagnostics.map((d) => d.code),
     ];
+
+    let interactionStateChanged = false;
+    if (rendered && opts.probeInteraction && res.frame) {
+      const beforeSnap = collectFrameSnapshot(res.frame);
+      const targets = collectInteractiveTargets(res.frame).slice(0, 6);
+      for (const t of targets) {
+        const isNumeric = t.currentValue !== undefined && /^-?\d+(\.\d+)?$/.test(t.currentValue.trim());
+        const nextVal = isNumeric ? String(Number(t.currentValue) + 50) : "Alice";
+        const payload =
+          t.eventName === "click"
+            ? { $event: { type: "click" } }
+            : t.eventName === "submit"
+              ? { $event: { type: "submit" } }
+              : { $event: { type: t.eventName, value: nextVal, checked: true } };
+        const disp = surface.dispatch(t.handlerId, [payload]);
+        if (disp.diagnostics.length > 0) {
+          for (const d of disp.diagnostics) {
+            diagnostics.push(d);
+            codes.push(d.code);
+          }
+        }
+        if (disp.error) {
+          codes.push(disp.error.code);
+          rendered = false;
+          continue;
+        }
+        const afterSnap = collectFrameSnapshot(disp.frame ?? res.frame);
+        if (afterSnap !== beforeSnap || callbackCount > 0) {
+          interactionStateChanged = true;
+          break;
+        }
+      }
+    }
+
     const compileOk = !codes.includes("COMPILE_ERROR");
     const diagnosticText = formatDiagnosticsForAgent(
       { frame: res.frame, error: res.error, diagnostics },
@@ -73,6 +166,7 @@ export async function verifyQuickJS(
       diagnosticCodes: codes,
       diagnosticText,
       needsAction,
+      interactionStateChanged,
     };
   } finally {
     surface.dispose();

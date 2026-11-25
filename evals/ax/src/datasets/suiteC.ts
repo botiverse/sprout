@@ -11,7 +11,7 @@ export const SUITE_C_SEED_CASES: readonly SuiteCSeedCase[] = [
     expectedCode: "RUNTIME_ERROR",
     taskSummary: "Interactive counter button starting at 0 that increments on click.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(count|0|\+1|increment)/i,
+    requiredTextRe: /\b(count|counter|increment)\b/i,
     badSource: `import React, { useState } from "react";
 export default function Counter() {
   const [n, setN] = useState(0);
@@ -24,7 +24,7 @@ export default function Counter() {
     expectedCode: "COMPILE_ERROR",
     taskSummary: "Simple toggle button switching between ON/OFF (or Light/Dark) status label.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(toggle|status|on|off|light|dark)/i,
+    requiredTextRe: /\b(toggle|status|light|dark)\b/i,
     badSource: `export default function Toggle() {
   const [on, setOn] = useState(false);
   return (
@@ -41,7 +41,7 @@ export default function Counter() {
     expectedCode: "RUNTIME_ERROR",
     taskSummary: "Interactive tip calculator with bill input and 15% tip display.",
     requiredControlTags: ["input", "button"],
-    requiredTextRe: /(tip|bill|15|total|\$)/i,
+    requiredTextRe: /\b(tip|bill|total)\b/i,
     badSource: `const defaultBill = 100;
 const tip = defaultBill * 0.15;`,
   },
@@ -51,7 +51,7 @@ const tip = defaultBill * 0.15;`,
     expectedCode: "ORIGIN_DENIED",
     taskSummary: "Poll card where clicking a vote button notifies the agent quietly.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(ramen|sushi|vote|submit|poll)/i,
+    requiredTextRe: /\b(ramen|sushi|vote|poll)\b/i,
     requiredSourceRe: /host\.chat\.send\s*\(/,
     badSource: `export default function BadPoll() {
   const [choice, setChoice] = useState("Ramen");
@@ -70,7 +70,7 @@ const tip = defaultBill * 0.15;`,
     expectedCode: "ORIGIN_DENIED",
     taskSummary: "Shared counter where clicking '+1' increments the shared count.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(shared|\+1|count|0)/i,
+    requiredTextRe: /\bshared\b/i,
     requiredSourceRe: /useSharedState\s*\(/,
     badSource: `export default function BadShared() {
   const [count, setCount] = useSharedState("count", 0);
@@ -86,7 +86,7 @@ const tip = defaultBill * 0.15;`,
     expectedCode: "RESOURCE_BLOCKED",
     taskSummary: "Status card with a small green check indicator (inline SVG/CSS) and a Healthy/Degraded toggle button.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(healthy|degraded|status)/i,
+    requiredTextRe: /\b(healthy|degraded)\b/i,
     badSource: `export default function BadImg() {
   const [ok, setOk] = useState(true);
   return (
@@ -99,11 +99,11 @@ const tip = defaultBill * 0.15;`,
   },
   {
     id: "C-SEED-07",
-    description: "Blocked <script> tag and dangerouslySetInnerHTML (TAG_BLOCKED)",
+    description: "Blocked <script> tag and dangerouslySetInnerHTML (TAG_BLOCKED + PROP_DROPPED)",
     expectedCode: "TAG_BLOCKED",
     taskSummary: "Interactive greeting card with a name input and live 'Hello ...' preview.",
     requiredControlTags: ["input"],
-    requiredTextRe: /(hello|team|greet)/i,
+    requiredTextRe: /\b(hello|greet|greeting)\b/i,
     badSource: `export default function BadScript() {
   const [name, setName] = useState("Team");
   return (
@@ -121,7 +121,7 @@ const tip = defaultBill * 0.15;`,
     expectedCode: "STYLE_DROPPED",
     taskSummary: "Styled banner card with an interactive Accent On/Off toggle button.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(accent|theme|on|off)/i,
+    requiredTextRe: /\b(accent|theme|banner)\b/i,
     badSource: `export default function BadCss() {
   const [accent, setAccent] = useState(false);
   return (
@@ -138,7 +138,7 @@ const tip = defaultBill * 0.15;`,
     componentNames: ["Card", "Row", "Button", "Badge", "Input"],
     taskSummary: "Card with a badge showing count and a '+1' button to increment it.",
     requiredControlTags: ["Button", "button"],
-    requiredTextRe: /(\+1|0|count)/i,
+    requiredTextRe: /(\+1|\bbadge\b|\bcard\b)/i,
     badSource: `export default function BadComp() {
   const [n, setN] = useState(0);
   return (
@@ -157,7 +157,7 @@ const tip = defaultBill * 0.15;`,
     expectedCode: "INTERRUPTED",
     taskSummary: "Countdown stepper starting from 5 with a Decrement button.",
     requiredControlTags: ["button"],
-    requiredTextRe: /(remaining|decrement|5|-1)/i,
+    requiredTextRe: /\b(remaining|decrement|countdown)\b/i,
     badSource: `export default function Hang() {
   const [n, setN] = useState(5);
   let i = 0;

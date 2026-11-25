@@ -33,6 +33,8 @@ export interface DemoServerOptions {
   accessToken?: string;
   staticDir?: string;
   dataDir?: string;
+  /** Interval for WebSocket ping + application beat frames (keeps tunnels alive). Default 20_000 ms. */
+  wsHeartbeatMs?: number;
 }
 
 export interface DemoServer {
@@ -82,6 +84,8 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
   const messages: ChatMessage[] = [];
   const surfaceStates: Record<string, Record<string, JsonValue>> = {};
   const clients = new Set<WebSocket>();
+  const alive = new WeakMap<WebSocket, boolean>();
+  const wsHeartbeatMs = options.wsHeartbeatMs ?? 20_000;
   let nextId = 1;
   let activeAbort: AbortController | null = null;
 
@@ -135,11 +139,11 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
     }
   };
 
-  const runAssistantTurn = async (opts: {
+  const startAssistantTurn = (opts: {
     action?: { surfaceId: string; payload: ChatSendPayload; actor?: string };
     delivery?: "stream" | "oneshot";
     designSystem?: DesignSystemId;
-  } = {}): Promise<ChatMessage> => {
+  } = {}): ChatMessage => {
     activeAbort?.abort();
     const ac = new AbortController();
     activeAbort = ac;
@@ -166,42 +170,48 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
     };
     messages.push(msg);
     broadcast({ type: "message", message: msg });
-    try {
-      await options.provider.runTurn({
-        messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
-        surfaceStates,
-        designSystem,
-        action: opts.action ? { surfaceId: opts.action.surfaceId, payload: opts.action.payload } : undefined,
-        signal: ac.signal,
-        onChunk: (chunk) => {
-          msg.content += chunk;
-          if (delivery === "stream") {
-            broadcast({ type: "chunk", id: msg.id, delta: chunk });
-          }
-        },
-      });
-      if (delivery === "oneshot" && msg.content) {
-        broadcast({ type: "chunk", id: msg.id, delta: msg.content });
-      }
-      msg.status = ac.signal.aborted ? "stopped" : "done";
-    } catch (err) {
-      if (ac.signal.aborted) {
-        msg.status = "stopped";
-      } else {
-        const text = err instanceof Error ? err.message : String(err);
-        msg.status = "error";
-        msg.error = text;
-        if (!msg.content) {
-          msg.content = `> Error: ${text}`;
-          broadcast({ type: "chunk", id: msg.id, delta: msg.content });
+    const historySnapshot = messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }));
+
+    void (async () => {
+      try {
+        await options.provider.runTurn({
+          messages: historySnapshot,
+          surfaceStates,
+          designSystem,
+          action: opts.action ? { surfaceId: opts.action.surfaceId, payload: opts.action.payload } : undefined,
+          signal: ac.signal,
+          onChunk: (chunk) => {
+            const offset = msg.content.length;
+            msg.content += chunk;
+            if (delivery === "stream") {
+              broadcast({ type: "chunk", id: msg.id, offset, delta: chunk });
+            }
+          },
+        });
+        if (delivery === "oneshot" && msg.content) {
+          broadcast({ type: "chunk", id: msg.id, offset: 0, delta: msg.content });
         }
+        msg.status = ac.signal.aborted ? "stopped" : "done";
+      } catch (err) {
+        if (ac.signal.aborted) {
+          msg.status = "stopped";
+        } else {
+          const text = err instanceof Error ? err.message : String(err);
+          msg.status = "error";
+          msg.error = text;
+          if (!msg.content) {
+            msg.content = `> Error: ${text}`;
+            broadcast({ type: "chunk", id: msg.id, offset: 0, delta: msg.content });
+          }
+        }
+      } finally {
+        msg.streaming = false;
+        broadcast({ type: "done", id: msg.id, status: msg.status, error: msg.error, content: msg.content });
+        persist();
+        if (activeAbort === ac) activeAbort = null;
       }
-    } finally {
-      msg.streaming = false;
-      broadcast({ type: "done", id: msg.id, status: msg.status, error: msg.error });
-      persist();
-      if (activeAbort === ac) activeAbort = null;
-    }
+    })();
+
     return msg;
   };
 
@@ -237,8 +247,8 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
           messages.push(userMsg);
           broadcast({ type: "message", message: userMsg });
           persist();
-          void runAssistantTurn({ delivery: body.delivery, designSystem });
-          return json(res, 202, { ok: true, id: userMsg.id });
+          const assistantMsg = startAssistantTurn({ delivery: body.delivery, designSystem });
+          return json(res, 202, { ok: true, id: userMsg.id, userMessage: userMsg, assistantMessage: assistantMsg });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });
         }
@@ -278,14 +288,15 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
             ...(raw.action !== undefined ? { action: raw.action } : {}),
             ...(raw.data !== undefined ? { data: raw.data } : {}),
           };
+          let userMsg: ChatMessage | undefined;
           if (payload.text && payload.text.trim()) {
-            const userMsg: ChatMessage = { id: `m${nextId++}`, role: "user", author: actor, designSystem, content: payload.text.trim(), createdAt: Date.now() };
+            userMsg = { id: `m${nextId++}`, role: "user", author: actor, designSystem, content: payload.text.trim(), createdAt: Date.now() };
             messages.push(userMsg);
             broadcast({ type: "message", message: userMsg });
           }
           persist();
-          void runAssistantTurn({ action: { surfaceId, payload, actor }, designSystem });
-          return json(res, 202, { ok: true });
+          const assistantMsg = startAssistantTurn({ action: { surfaceId, payload, actor }, designSystem });
+          return json(res, 202, { ok: true, userMessage: userMsg, assistantMessage: assistantMsg });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });
         }
@@ -321,7 +332,7 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
     res.writeHead(404).end("Not found");
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   httpServer.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname !== "/api/ws" || !isAuthorized(req)) {
@@ -331,9 +342,59 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       clients.add(ws);
+      alive.set(ws, true);
+      ws.on("pong", () => alive.set(ws, true));
+      ws.on("message", (raw) => {
+        alive.set(ws, true);
+        try {
+          const ev = JSON.parse(String(raw)) as { type?: string };
+          if (ev.type === "ping" && ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: "pong", t: Date.now() }));
+          }
+        } catch {
+          // Ignore malformed client frames.
+        }
+      });
       ws.on("close", () => clients.delete(ws));
+      ws.on("error", () => clients.delete(ws));
+      if (ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            messages,
+            surfaceStates,
+            provider: options.provider.name,
+            model: options.provider.model,
+          }),
+        );
+      }
     });
   });
+
+  const heartbeatTimer =
+    wsHeartbeatMs > 0
+      ? setInterval(() => {
+          const beat = JSON.stringify({ type: "beat", t: Date.now() });
+          for (const ws of clients) {
+            if (alive.get(ws) === false) {
+              clients.delete(ws);
+              ws.terminate();
+              continue;
+            }
+            alive.set(ws, false);
+            if (ws.readyState === ws.OPEN) {
+              try {
+                ws.ping();
+                ws.send(beat);
+              } catch {
+                clients.delete(ws);
+                ws.terminate();
+              }
+            }
+          }
+        }, wsHeartbeatMs)
+      : null;
+  heartbeatTimer?.unref();
 
   return {
     accessToken: token,
@@ -348,6 +409,7 @@ export function createDemoServer(options: DemoServerOptions): DemoServer {
       });
     },
     close() {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       activeAbort?.abort();
       for (const ws of clients) ws.close();
       return new Promise((resolveClose) => httpServer.close(() => resolveClose()));

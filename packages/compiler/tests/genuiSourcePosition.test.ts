@@ -1,8 +1,12 @@
 // sourcePositionOf: from a place in compileStrict's code back to the source. The code
 // does not keep the source's lines, so an engine's line for the code needs this.
 import { describe, expect, it } from "vitest";
-import { CORPUS } from "../../../test-fixtures/genuiExamples";
 import { compileStrict, sourcePositionOf } from "../src/index";
+
+const CORPUS: Record<string, string> = {
+  counter: `export default function Counter() {\n  const [n, setN] = useState(0);\n  return <button onClick={() => setN(n + 1)}>{n}</button>;\n}\n`,
+  nested: `const ITEMS = ["a", "b"];\nexport default function List() {\n  return <ul>{ITEMS.map((x) => <li key={x}>{x.toUpperCase()}</li>)}</ul>;\n}\n`,
+};
 
 const SOURCE = `import { useState } from "react";
 

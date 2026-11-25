@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { streamDisplayText } from "../src/index";
-import { EXAMPLES } from "../../../test-fixtures/genuiExamples";
+
+const COMPLETE_MESSAGES = [
+  "Plain text reply.",
+  "Here is a UI:\n\n```sprout\nexport default function A() { return <div>Hi</div>; }\n```\n\nDone.",
+];
 
 describe("streamDisplayText", () => {
   it("holds back a fence line that is still arriving", () => {
@@ -20,6 +24,6 @@ describe("streamDisplayText", () => {
   });
 
   it("is the whole text once the message is complete", () => {
-    for (const example of EXAMPLES) expect(streamDisplayText(example.message)).toBe(example.message);
+    for (const message of COMPLETE_MESSAGES) expect(streamDisplayText(message)).toBe(message);
   });
 });

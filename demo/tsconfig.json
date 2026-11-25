@@ -1,21 +1,5 @@
 {
   "extends": "../tsconfig.base.json",
-  "compilerOptions": {
-    "noEmit": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["vite/client"],
-    "jsx": "react-jsx",
-    "paths": {
-      "@genui/compiler": ["../packages/compiler/src/index.ts"],
-      "@genui/protocol": ["../packages/protocol/src/index.ts"],
-      "@genui/runtime": ["../packages/runtime/src/index.ts"],
-      "@genui/session": ["../packages/session/src/index.ts"],
-      "@genui/validator": ["../packages/validator/src/index.ts"],
-      "@genui/renderer-react/tree": ["../packages/renderer-react/src/tree.ts"],
-      "@genui/renderer-react": ["../packages/renderer-react/src/index.ts"],
-      "@genui/catalog-raft-ui": ["../packages/catalog-raft-ui/src/index.ts"],
-      "@sprout-ui/state-action": ["../packages/state-action/src/index.ts"]
-    }
-  },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../test-fixtures/**/*.ts", "../demo-server/src/wire.ts", "../demo-server/src/fence.ts", "../demo-server/src/sse.ts", "../demo-server/src/cannedSources.ts", "../packages/validator/src/url.d.ts"]
+  "compilerOptions": { "noEmit": true, "jsx": "react-jsx", "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": [] },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

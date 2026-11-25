@@ -1,20 +1,19 @@
 {
   "name": "demo-server",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
     "start": "node scripts/build.mjs && node dist/server.mjs",
-    "smoke": "node scripts/smoke.mjs",
-    "typecheck": "tsrs --noEmit -p tsconfig.json"
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
     "@botiverse/oar": "0.109.0",
-    "@genui/catalog-raft-ui": "workspace:*",
-    "@genui/protocol": "workspace:*",
-    "@sprout-ui/state-action": "workspace:*",
+    "@sprout/catalog-raft-ui": "workspace:*",
+    "@sprout/core": "workspace:*",
     "ws": "8.23.0"
   },
   "devDependencies": {

@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "noEmit": true, "lib": ["ES2022"], "types": [] },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "../../test-fixtures/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

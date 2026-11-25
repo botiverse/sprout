@@ -109,7 +109,7 @@ const splitSelectors = (prelude: string) => splitOutside(prelude, ",");
  * `.gu-c-card.gu-c-big`. Not inside `[...]` or a string: an attribute selector on
  * `class` is left as written and so matches nothing of the guest's.
  */
-function renameClasses(selector: string, classOf: (name: string) => string): string {
+function renameClasses(selector: string, classOf?: (name: string) => string, idPrefix?: string): string {
   let out = "";
   let quote = "";
   let brackets = 0;
@@ -126,10 +126,17 @@ function renameClasses(selector: string, classOf: (name: string) => string): str
     if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "[") brackets++;
     else if (ch === "]") brackets = Math.max(0, brackets - 1);
-    else if (ch === "." && brackets === 0) {
+    else if (ch === "." && brackets === 0 && classOf) {
       const name = /^-?[A-Za-z_][\w-]*/.exec(selector.slice(i + 1));
       if (name) {
         out += `.${classOf(name[0]).split(/\s+/).filter(Boolean).join(".")}`;
+        i += name[0].length;
+        continue;
+      }
+    } else if (ch === "#" && brackets === 0 && idPrefix) {
+      const name = /^[A-Za-z_][\w-]*/.exec(selector.slice(i + 1));
+      if (name) {
+        out += `#${idPrefix}${name[0]}`;
         i += name[0].length;
         continue;
       }
@@ -139,8 +146,8 @@ function renameClasses(selector: string, classOf: (name: string) => string): str
   return out;
 }
 
-function scopeSelector(selector: string, scope: string, classOf?: (name: string) => string): string {
-  if (classOf) selector = renameClasses(selector, classOf);
+function scopeSelector(selector: string, scope: string, prefix: string, classOf?: (name: string) => string): string {
+  selector = renameClasses(selector, classOf, prefix);
   const rooted = selector.replace(/^(?::root|html|body)\b/i, "").trim();
   if (rooted !== selector.trim()) return rooted ? `.${scope} ${rooted}` : `.${scope}`;
   return `.${scope} ${selector}`;
@@ -188,7 +195,7 @@ function scopeRules(rules: Rule[], scope: string, names: readonly string[], pref
       }
       // any other at-rule (@import, @font-face, @namespace, @page ...) is dropped
     } else if (rule.prelude && !/[{};@]/.test(rule.prelude) && selectorIsWhole(rule.prelude)) {
-      const selectors = splitSelectors(rule.prelude).map((s) => scopeSelector(s, scope, classOf));
+      const selectors = splitSelectors(rule.prelude).map((s) => scopeSelector(s, scope, prefix, classOf));
       if (selectors.length) out.push(`${selectors.join(", ")} { ${declarations(rule.body, names, prefix)} }`);
     }
   }

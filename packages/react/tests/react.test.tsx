@@ -120,4 +120,40 @@ describe("@sprout/react & @sprout/react/tree", () => {
       root.unmount();
     });
   });
+
+  it("enforces defense-in-depth in @sprout/react/tree against unsanitized stored frames", async () => {
+    mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+    const malicious: SurfaceFrame = {
+      revision: 1,
+      stats: { nodes: 4, maxDepth: 2 },
+      root: [
+        {
+          id: "/n:0",
+          kind: "html",
+          tag: "div",
+          props: {},
+          children: [
+            { id: "/n:0/n:0", kind: "html", tag: "script", props: {}, children: ["window.__pwned = 1"] },
+            { id: "/n:0/n:1", kind: "html", tag: "iframe", props: { srcDoc: "<b>bad</b>" }, children: [] },
+            { id: "/n:0/n:2", kind: "html", tag: "a", props: { href: "javascript:alert(1)" }, children: ["Click"] },
+          ],
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(<SproutTree frame={malicious} readOnly={false} />);
+    });
+
+    expect(mountNode.querySelector("script")).toBeNull();
+    expect(mountNode.querySelector("iframe")).toBeNull();
+    const anchor = mountNode.querySelector("a")!;
+    expect(anchor.getAttribute("href")).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

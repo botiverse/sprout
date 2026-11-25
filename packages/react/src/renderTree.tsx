@@ -4,7 +4,7 @@
  */
 import { createElement, useMemo } from "react";
 import type { ComponentType, ReactNode, SyntheticEvent } from "react";
-import { EVENT_FIELD_TYPES, VOID_ELEMENTS } from "@sprout/core/types";
+import { EVENT_FIELD_TYPES, VOID_ELEMENTS, isSafeHttpUrl } from "@sprout/core/types";
 import type { EventArgument, EventFields, SurfaceFrame, VNode } from "@sprout/core/types";
 import { SproutSurfaceContext } from "./context";
 import { SproutFrame } from "./SproutFrame";
@@ -34,11 +34,16 @@ export const REDUCED_MOTION_CSS = `@layer sprout-host, sprout-guest;
 }
 }`;
 
-const NEVER_PROPS = new Set(["key", "ref", "children", "dangerouslySetInnerHTML"]);
+const NEVER_TAGS = new Set(["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"]);
+const SAFE_TAG_RE = /^[a-z][A-Za-z0-9]*$/;
+const NEVER_PROPS = new Set([
+  "key", "ref", "children", "dangerouslysetinnerhtml", "srcdoc", "innerhtml", "outerhtml",
+  "formaction", "action", "ping", "download", "autofocus", "is", "nonce",
+]);
 const TEXT_ONLY = new Set(["style", "textarea", "title", "option"]);
-const SMIL_TAGS = new Set(["animate", "animateMotion", "animateTransform", "animateColor", "set"]);
+const SMIL_TAGS = new Set(["animate", "animatemotion", "animatetransform", "animatecolor", "set"]);
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
-const READONLY_MEDIA_TAGS = new Set(["img", "audio", "video", "source", "track", "image", "use", "link", "object", "iframe", "embed"]);
+const READONLY_MEDIA_TAGS = new Set(["img", "audio", "video", "source", "track", "image", "feimage", "use", "link", "object", "iframe", "embed"]);
 const READONLY_MEDIA_ATTRS = ["src", "srcSet", "srcset", "poster", "data", "href", "xlinkHref", "xlink:href"] as const;
 const READONLY_INPUT_TAGS = new Set(["button", "input", "textarea", "select", "fieldset"]);
 
@@ -115,7 +120,9 @@ function renderNode(node: VNode, opts: RenderTreeOptions): ReactNode {
     }
     const props: Record<string, unknown> = { key: node.id };
     for (const [k, v] of Object.entries(node.props)) {
-      if (!NEVER_PROPS.has(k) && !/^on/i.test(k) && !/^data-sprout-/i.test(k)) {
+      const lowerK = k.toLowerCase();
+      if (!NEVER_PROPS.has(lowerK) && !/^on/i.test(k) && !/^data-sprout-/i.test(k)) {
+        if (lowerK === "href" && typeof v === "string" && !isSafeHttpUrl(v)) continue;
         props[k] = typeof v === "object" ? { ...v } : v;
       }
     }
@@ -128,13 +135,16 @@ function renderNode(node: VNode, opts: RenderTreeOptions): ReactNode {
     return kids.length > 0 ? createElement(Comp, props, ...kids) : createElement(Comp, props);
   }
 
-  // Arbitrary safe HTML / SVG tag
+  // Arbitrary safe HTML / SVG tag (defense-in-depth even for pre-stored frames)
   const tag = node.tag;
-  if (opts.reducedMotion && SMIL_TAGS.has(tag)) return null;
+  const lowerTag = tag.toLowerCase();
+  if (!SAFE_TAG_RE.test(tag) || NEVER_TAGS.has(lowerTag)) return null;
+  if (opts.reducedMotion && SMIL_TAGS.has(lowerTag)) return null;
 
   const props: Record<string, unknown> = { key: node.id };
   for (const [k, v] of Object.entries(node.props)) {
-    if (NEVER_PROPS.has(k) || /^on/i.test(k) || /^data-sprout-/i.test(k)) continue;
+    const lowerK = k.toLowerCase();
+    if (NEVER_PROPS.has(lowerK) || /^on/i.test(k) || /^data-sprout-/i.test(k)) continue;
     props[k] = typeof v === "object" ? { ...v } : v;
   }
 
@@ -145,20 +155,31 @@ function renderNode(node: VNode, opts: RenderTreeOptions): ReactNode {
     }
   }
 
-  // Strip link targets in readOnly or preview (linksHeld) mode
-  if ((readOnly || opts.linksHeld) && (tag === "a" || tag === "area")) {
-    delete props.href;
-    delete props.xlinkHref;
-    delete props["xlink:href"];
-    delete props.target;
-  } else if (tag === "a" && typeof props.href === "string") {
-    props.target = "_blank";
-    props.rel = "noopener noreferrer";
+  // Validate or strip link targets in readOnly / preview (linksHeld) / stored frames
+  if (lowerTag === "a" || lowerTag === "area") {
+    if (readOnly || opts.linksHeld) {
+      for (const key of Object.keys(props)) {
+        const lk = key.toLowerCase();
+        if (lk === "href" || lk === "xlinkhref" || lk === "xlink:href" || lk === "target") delete props[key];
+      }
+    } else {
+      for (const key of Object.keys(props)) {
+        const lk = key.toLowerCase();
+        if (lk === "href" || lk === "xlinkhref" || lk === "xlink:href") {
+          const val = props[key];
+          if (typeof val !== "string" || (!isSafeHttpUrl(val) && !val.startsWith("#"))) delete props[key];
+        }
+      }
+      if (lowerTag === "a" && typeof props.href === "string") {
+        props.target = "_blank";
+        props.rel = "noopener noreferrer";
+      }
+    }
   }
 
   if (readOnly) {
-    if (READONLY_MEDIA_TAGS.has(tag)) {
-      if (tag === "img") {
+    if (READONLY_MEDIA_TAGS.has(lowerTag)) {
+      if (lowerTag === "img") {
         const alt = typeof props.alt === "string" ? props.alt : "";
         return (
           <span key={node.id} data-sprout-readonly-media="" role={alt ? "img" : undefined} aria-label={alt || undefined}>
@@ -168,50 +189,50 @@ function renderNode(node: VNode, opts: RenderTreeOptions): ReactNode {
       }
       for (const attr of READONLY_MEDIA_ATTRS) {
         const val = props[attr];
-        if (typeof val === "string" && !(tag === "use" && val.startsWith("#"))) delete props[attr];
+        if (typeof val === "string" && !(lowerTag === "use" && val.startsWith("#"))) delete props[attr];
       }
     }
-    if (READONLY_INPUT_TAGS.has(tag)) {
+    if (READONLY_INPUT_TAGS.has(lowerTag)) {
       props.disabled = true;
       props.tabIndex = -1;
     }
   }
 
-  if (tag === "form") {
+  if (lowerTag === "form") {
     const guestSubmit = handlers.onSubmit;
     handlers.onSubmit = (event) => {
       event.preventDefault();
       return guestSubmit?.(event);
     };
   }
-  if (tag === "button" && props.type === undefined) props.type = "button";
+  if (lowerTag === "button" && props.type === undefined) props.type = "button";
 
   // CJK IME-safe input/textarea
   if (
-    tag === "textarea" ||
-    (tag === "input" && TEXT_INPUT_TYPES.has(typeof props.type === "string" ? props.type.toLowerCase() : ""))
+    lowerTag === "textarea" ||
+    (lowerTag === "input" && TEXT_INPUT_TYPES.has(typeof props.type === "string" ? props.type.toLowerCase() : ""))
   ) {
     if (readOnly) {
       const attrs: Record<string, unknown> = { ...props, disabled: true, readOnly: true, tabIndex: -1 };
       delete attrs.key;
-      if (tag === "textarea" && attrs.value === undefined && attrs.defaultValue === undefined) {
+      if (lowerTag === "textarea" && attrs.value === undefined && attrs.defaultValue === undefined) {
         attrs.defaultValue = textOf(node.children);
       }
-      return createElement(tag, { key: node.id, ...attrs });
+      return createElement(lowerTag, { key: node.id, ...attrs });
     }
     const { onChange, onInput, ...restHandlers } = handlers;
     const attrs: Record<string, unknown> = { ...props, ...restHandlers };
     delete attrs.key;
-    if (tag === "textarea" && attrs.value === undefined && attrs.defaultValue === undefined) {
+    if (lowerTag === "textarea" && attrs.value === undefined && attrs.defaultValue === undefined) {
       const text = textOf(node.children);
       if (text) attrs.defaultValue = text;
     }
-    return <GuardedTextInput key={node.id} tag={tag} attributes={attrs} onChange={onChange} onInput={onInput} />;
+    return <GuardedTextInput key={node.id} tag={lowerTag} attributes={attrs} onChange={onChange} onInput={onInput} />;
   }
 
   Object.assign(props, handlers);
-  if (VOID_ELEMENTS.has(tag)) return createElement(tag, props);
-  if (TEXT_ONLY.has(tag)) {
+  if (VOID_ELEMENTS.has(lowerTag)) return createElement(tag, props);
+  if (TEXT_ONLY.has(lowerTag)) {
     const text = textOf(node.children);
     return text ? createElement(tag, props, text) : createElement(tag, props);
   }

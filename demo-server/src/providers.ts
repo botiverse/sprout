@@ -4,7 +4,7 @@
  * - AnthropicProvider (Messages API streaming)
  * - OarProvider (@botiverse/oar — Claude Code / Antigravity runtimes)
  */
-import { buildAgentGuide } from "@sprout/catalog-raft-ui/guide";
+import { buildAuthoringContract, formatSurfaceInbound } from "@sprout/core/ax";
 import type { ChatSendPayload, JsonValue } from "@sprout/core/types";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
@@ -59,7 +59,7 @@ Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {
   if (designSystem === "pika") {
-    return buildAgentGuide({
+    return buildAuthoringContract({
       componentNames: PIKA_COMPONENT_NAMES,
       hostNotes: `## Host Design System Convention: Pika (@pika-lab/react)
 This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write any HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG for everything outside those controls.
@@ -79,7 +79,7 @@ ${OUTPUT_FORMAT_NOTE}`,
   }
 
   if (designSystem === "open") {
-    return buildAgentGuide({
+    return buildAuthoringContract({
       componentNames: [],
       hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG
 No component library is registered in this host. Build crisp, responsive interactive UIs directly with standard HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), and inline SVG.
@@ -88,7 +88,7 @@ ${OUTPUT_FORMAT_NOTE}`,
     });
   }
 
-  return buildAgentGuide({
+  return buildAuthoringContract({
     componentNames: RAFT_UI_COMPONENT_NAMES,
     hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui)
 This host is a **Raft Design** environment. Prefer the registered Raft components above for standard controls (cards, buttons, inputs, tabs, badges, progress) so the card blends seamlessly with Raft; outside them, freely use any standard HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG.
@@ -285,7 +285,19 @@ export class AnthropicProvider implements ModelProvider {
     if (ctx.action) {
       messages.push({
         role: "user",
-        content: `[Surface action "${ctx.action.payload.action ?? "send"}"]\nData: ${JSON.stringify(ctx.action.payload.data ?? ctx.surfaceStates[ctx.action.surfaceId] ?? {})}`,
+        content: formatSurfaceInbound({
+          id: ctx.action.surfaceId,
+          rev: 1,
+          state: "active",
+          unreadSubmits: [
+            {
+              action: ctx.action.payload.action ?? "send",
+              data: ctx.action.payload.data,
+              by: "@user",
+            },
+          ],
+          data: ctx.surfaceStates[ctx.action.surfaceId],
+        }),
       });
     }
     const stream = client.messages.stream(
@@ -316,7 +328,21 @@ export class OarProvider implements ModelProvider {
       ...ctx.messages.slice(-8).map((m) => `${m.role}: ${m.content}`),
     ];
     if (ctx.action) {
-      promptLines.push(`user action (${ctx.action.payload.action ?? "send"}): ${JSON.stringify(ctx.action.payload.data ?? {})}`);
+      promptLines.push(
+        formatSurfaceInbound({
+          id: ctx.action.surfaceId,
+          rev: 1,
+          state: "active",
+          unreadSubmits: [
+            {
+              action: ctx.action.payload.action ?? "send",
+              data: ctx.action.payload.data,
+              by: "@user",
+            },
+          ],
+          data: ctx.surfaceStates[ctx.action.surfaceId],
+        }),
+      );
     }
     const session = await runtime.session(install, {
       model: this.model,

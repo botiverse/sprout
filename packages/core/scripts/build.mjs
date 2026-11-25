@@ -30,4 +30,13 @@ await Promise.all([
     outfile: join(root, "dist/types.js"),
     logLevel: "warning",
   }),
+  build({
+    entryPoints: [join(root, "src/ax.ts")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    outfile: join(root, "dist/ax.js"),
+    logLevel: "warning",
+  }),
 ]);

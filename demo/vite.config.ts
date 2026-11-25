@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@sprout/compiler": pkg("compiler/src/index.ts"),
+      "@sprout/core/ax": pkg("core/src/ax.ts"),
       "@sprout/core/types": pkg("core/src/types.ts"),
       "@sprout/core": pkg("core/src/index.ts"),
       "@sprout/react/tree": pkg("react/src/tree.ts"),

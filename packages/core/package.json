@@ -8,7 +8,8 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./types": { "types": "./dist/types.d.ts", "default": "./dist/types.js" }
+    "./types": { "types": "./dist/types.d.ts", "default": "./dist/types.js" },
+    "./ax": { "types": "./dist/ax.d.ts", "default": "./dist/ax.js" }
   },
   "files": ["dist"],
   "scripts": {

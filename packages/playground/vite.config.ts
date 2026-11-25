@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
-const pkg = (rel: string) => fileURLToPath(new URL(`../packages/${rel}`, import.meta.url));
+const pkg = (rel: string) => fileURLToPath(new URL(`../${rel}`, import.meta.url));
 
 export default defineConfig({
   plugins: [tailwindcss()],
@@ -24,5 +24,10 @@ export default defineConfig({
     },
   },
   oxc: { jsx: { runtime: "automatic" } },
-  build: { target: "es2022", sourcemap: false },
+  build: {
+    outDir: "dist/web",
+    emptyOutDir: true,
+    target: "es2022",
+    sourcemap: false,
+  },
 });

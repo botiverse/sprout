@@ -1,32 +1,44 @@
 {
-  "name": "demo",
+  "name": "@sprout/playground",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsrs --noEmit -p tsconfig.json"
+    "build:web": "vite build",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "pnpm run build:web && pnpm run build:server",
+    "start": "pnpm run build && node dist/server.mjs",
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.8.0",
+    "@botiverse/oar": "0.109.0",
     "@botiverse/raft-ui": "0.102.2",
     "@pika-lab/react": "0.0.3",
     "@sprout/catalog-raft-ui": "workspace:*",
+    "@sprout/compiler": "workspace:*",
     "@sprout/core": "workspace:*",
     "@sprout/react": "workspace:*",
     "mdast-util-from-markdown": "2.0.3",
     "mdast-util-gfm": "3.1.0",
     "micromark-extension-gfm": "3.0.0",
     "react": "^19",
-    "react-dom": "^19"
+    "react-dom": "^19",
+    "ws": "8.23.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",
-    "@types/mdast": "4.0.4",
+    "@types/mdast": "^4.0.4",
+    "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/ws": "8.18.1",
+    "esbuild": "^0.28.2",
     "tailwindcss": "^4",
     "typescript": "6.0.3",
-    "vite": "^8"
+    "vite": "^8",
+    "vitest": "^5.0.3"
   }
 }

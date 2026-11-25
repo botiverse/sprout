@@ -24,6 +24,7 @@ One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) vi
 | `@sprout/core` | QuickJS-WASM (+ asm.js fallback) mini-React runtime, frozen `host.*` bridge, CSS/URL/HTML sanitizer, `SproutSurface` |
 | `@sprout/react` | `<Sprout>` interactive component + `@sprout/react/tree` zero-QuickJS static/historical renderer + IME guard + CSS theme tokens |
 | `@sprout/catalog-raft-ui` | Optional Raft UI component registry and concise LLM authoring guide |
+| `@sprout/playground` | Standalone multi-chat Playground package (Vite web app + HTTP/WebSocket server + DevLab + multi-DS switching) |
 
 ## Quick Usage
 

@@ -1,5 +1,5 @@
 /**
- * Pure message synchronization and bottom-stick scroll helpers for the Sprout chat playground.
+ * Pure multi-chat synchronization and bottom-stick scroll helpers for @sprout/playground.
  */
 import type { JsonValue } from "@sprout/react";
 
@@ -19,9 +19,18 @@ export interface WireMessage {
   createdAt: number;
 }
 
-export interface ServerSnapshot {
+export interface WireChat {
+  id: string;
+  title: string;
+  designSystem: ChatDesignSystemId;
   messages: WireMessage[];
   surfaceStates: Record<string, Record<string, JsonValue>>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ServerSnapshot {
+  chats: WireChat[];
   provider: string;
   model: string | null;
 }
@@ -72,7 +81,7 @@ export function upsertMessage(prev: readonly WireMessage[], incoming: WireMessag
   return out;
 }
 
-/** Apply a streaming text delta using an optional byte/char offset to prevent duplicate or out-of-order overlap. */
+/** Apply a streaming text delta using an optional char offset to prevent duplicate overlap. */
 export function applyChunk(
   prev: readonly WireMessage[],
   id: string,
@@ -122,8 +131,8 @@ export function applyDone(
 }
 
 /**
- * Reconcile a full server snapshot (/api/state or WS hello) while preserving object identity
- * for unchanged messages so rendered Sprout cards do not remount on reconnect.
+ * Reconcile a full message list while preserving object identity for unchanged messages
+ * so rendered Sprout cards do not remount on reconnect or poll.
  */
 export function mergeSnapshot(
   prev: readonly WireMessage[],
@@ -142,6 +151,139 @@ export function mergeSnapshot(
     return incoming;
   });
   return changed ? out : (prev as WireMessage[]);
+}
+
+function sortChatsDesc(list: WireChat[]): WireChat[] {
+  return [...list].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+}
+
+/** Reconcile full multi-chat server snapshot while preserving unchanged chat/message object identities. */
+export function mergeChatsSnapshot(
+  prev: readonly WireChat[],
+  snapshot: readonly WireChat[],
+): WireChat[] {
+  const byId = new Map(prev.map((c) => [c.id, c]));
+  const merged = snapshot.map((incoming) => {
+    const held = byId.get(incoming.id);
+    if (!held) return incoming;
+    const nextMessages = mergeSnapshot(held.messages, incoming.messages);
+    const statesSame = JSON.stringify(held.surfaceStates) === JSON.stringify(incoming.surfaceStates);
+    if (
+      held.title === incoming.title &&
+      held.designSystem === incoming.designSystem &&
+      held.updatedAt === incoming.updatedAt &&
+      nextMessages === held.messages &&
+      statesSame
+    ) {
+      return held;
+    }
+    return {
+      ...incoming,
+      messages: nextMessages,
+      surfaceStates: statesSame ? held.surfaceStates : incoming.surfaceStates,
+    };
+  });
+  return sortChatsDesc(merged);
+}
+
+export function upsertChat(prev: readonly WireChat[], chat: WireChat): WireChat[] {
+  const idx = prev.findIndex((c) => c.id === chat.id);
+  if (idx === -1) return sortChatsDesc([chat, ...prev]);
+  const held = prev[idx]!;
+  let nextMessages = held.messages;
+  for (const m of chat.messages) {
+    nextMessages = upsertMessage(nextMessages, m);
+  }
+  const updated: WireChat = {
+    ...held,
+    ...chat,
+    messages: nextMessages,
+    surfaceStates: { ...held.surfaceStates, ...chat.surfaceStates },
+  };
+  const out = [...prev];
+  out[idx] = updated;
+  return sortChatsDesc(out);
+}
+
+export function removeChat(
+  prev: readonly WireChat[],
+  chatId: string,
+  replacementChat?: WireChat,
+): WireChat[] {
+  const filtered = prev.filter((c) => c.id !== chatId);
+  if (replacementChat && !filtered.some((c) => c.id === replacementChat.id)) {
+    return sortChatsDesc([replacementChat, ...filtered]);
+  }
+  return filtered;
+}
+
+export function upsertChatMessage(
+  prev: readonly WireChat[],
+  chatId: string,
+  message: WireMessage,
+  chatTitle?: string,
+): WireChat[] {
+  const idx = prev.findIndex((c) => c.id === chatId);
+  if (idx === -1) return prev as WireChat[];
+  const held = prev[idx]!;
+  const nextMessages = upsertMessage(held.messages, message);
+  const nextTitle = chatTitle ?? held.title;
+  const nextUpdatedAt = Math.max(held.updatedAt, message.createdAt);
+  if (nextMessages === held.messages && nextTitle === held.title && nextUpdatedAt === held.updatedAt) {
+    return prev as WireChat[];
+  }
+  const out = [...prev];
+  out[idx] = { ...held, title: nextTitle, messages: nextMessages, updatedAt: nextUpdatedAt };
+  return sortChatsDesc(out);
+}
+
+export function applyChatChunk(
+  prev: readonly WireChat[],
+  chatId: string,
+  messageId: string,
+  delta: string,
+  offset?: number,
+): WireChat[] {
+  const idx = prev.findIndex((c) => c.id === chatId);
+  if (idx === -1) return prev as WireChat[];
+  const held = prev[idx]!;
+  const nextMessages = applyChunk(held.messages, messageId, delta, offset);
+  if (nextMessages === held.messages) return prev as WireChat[];
+  const out = [...prev];
+  out[idx] = { ...held, messages: nextMessages };
+  return out;
+}
+
+export function applyChatDone(
+  prev: readonly WireChat[],
+  chatId: string,
+  messageId: string,
+  status: WireMessage["status"],
+  error?: string,
+  content?: string,
+): WireChat[] {
+  const idx = prev.findIndex((c) => c.id === chatId);
+  if (idx === -1) return prev as WireChat[];
+  const held = prev[idx]!;
+  const nextMessages = applyDone(held.messages, messageId, status, error, content);
+  if (nextMessages === held.messages) return prev as WireChat[];
+  const out = [...prev];
+  out[idx] = { ...held, messages: nextMessages, updatedAt: Date.now() };
+  return sortChatsDesc(out);
+}
+
+export function applyChatSurfaceState(
+  prev: readonly WireChat[],
+  chatId: string,
+  surfaceId: string,
+  state: Record<string, JsonValue>,
+): WireChat[] {
+  const idx = prev.findIndex((c) => c.id === chatId);
+  if (idx === -1) return prev as WireChat[];
+  const held = prev[idx]!;
+  const out = [...prev];
+  out[idx] = { ...held, surfaceStates: { ...held.surfaceStates, [surfaceId]: state } };
+  return out;
 }
 
 export interface ScrollMetrics {

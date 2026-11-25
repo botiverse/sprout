@@ -1,5 +1,5 @@
 /**
- * Statistical helpers, contract ablation builder, and Sprout code-block parser.
+ * Statistical helpers, contract ablation builder, and unified Sprout code-block parser.
  */
 import { buildAuthoringContract, measureContract } from "@sprout/core/ax";
 import type { ContractMetrics } from "@sprout/core/ax";
@@ -21,8 +21,12 @@ export default function TipCalc() {
 }
 \`\`\``;
 
-const OUTPUT_FENCE_NOTE = `## Output Format
-When you decide to render an interactive Sprout UI, put the component inside a single \`\`\`sprout code block. Otherwise reply in plain text, Markdown tables, or ordinary code blocks (do not use a \`\`\`sprout block).`;
+/**
+ * Minimal neutral fence specification shared across all variants (including V0).
+ * Deliberately contains ZERO "when to render" or "otherwise reply in prose" guidance
+ * so V0 stays an uncontaminated baseline for B1 restraint ablations.
+ */
+export const NEUTRAL_FENCE_NOTE = "Format: wrap Sprout component code in a ```sprout fence.";
 
 export function buildVariantContract(
   variant: AblationVariant,
@@ -35,9 +39,10 @@ export function buildVariantContract(
     componentNames: opts.componentNames,
     example: variant === "V1+Ex" ? SINGLE_EXAMPLE_SNIPPET : undefined,
   });
-  const prompt = opts.includeOutputFormat === false
-    ? contractOnly
-    : `${contractOnly}\n\n${OUTPUT_FENCE_NOTE}`;
+  const prompt =
+    opts.includeOutputFormat === false
+      ? contractOnly
+      : `${contractOnly}\n\n${NEUTRAL_FENCE_NOTE}`;
   return {
     prompt,
     contractOnly,
@@ -46,8 +51,8 @@ export function buildVariantContract(
 }
 
 /**
- * Extracts the first `sprout` (or fallback `tsx`/`jsx` with `export default`) fenced code block
- * from a model response. Returns `null` when the model answered in prose/table/ordinary code.
+ * Extracts the first `sprout` (or `genui` alias) fenced code block from a model response.
+ * Used uniformly across Suites A, B, and C so output-format grading is 100% consistent.
  */
 export function extractSproutBlock(reply: string): string | null {
   const sproutRe = /```(?:sprout|genui)\s*\n([\s\S]*?)```/i;
@@ -56,20 +61,9 @@ export function extractSproutBlock(reply: string): string | null {
   return null;
 }
 
-/**
- * Extracts code for Suite B / C where the prompt explicitly expects a Sprout component
- * (accepts ```sprout first, or falls back to a ```tsx/```jsx block exporting a default component).
- */
+/** Alias kept for clarity; enforces the exact same ```sprout fence rule as Suite A. */
 export function extractComponentCode(reply: string): string | null {
-  const direct = extractSproutBlock(reply);
-  if (direct) return direct;
-  const fallbackRe = /```(?:tsx|jsx|javascript|typescript|js|ts)?\s*\n([\s\S]*?)```/gi;
-  let m: RegExpExecArray | null;
-  while ((m = fallbackRe.exec(reply)) !== null) {
-    const code = m[1]?.trim() ?? "";
-    if (/export\s+default\s+/.test(code)) return code;
-  }
-  return null;
+  return extractSproutBlock(reply);
 }
 
 /**
@@ -93,6 +87,10 @@ export function wilsonCI(k: number, n: number, z = 1.959963984540054): WilsonInt
 
 export function fmtPct(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
+}
+
+export function fmtNullablePct(rate: number | null): string {
+  return rate === null ? "n/a" : fmtPct(rate);
 }
 
 export function fmtWilson(w: WilsonInterval): string {

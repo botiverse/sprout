@@ -5,6 +5,8 @@ import type { DiagnosticCode } from "@sprout/core/types";
 
 export type HostKind = "solo" | "group";
 
+export type VerifierMode = "chromium" | "quickjs-only";
+
 export type AblationVariant =
   | "V0"
   | "V1"
@@ -43,8 +45,14 @@ export interface SuiteCSeedCase {
   readonly expectedCode: DiagnosticCode;
   readonly badSource: string;
   readonly componentNames?: readonly string[];
-  /** Optional user intent so the repaired component still satisfies the task. */
+  /** User intent so the repaired component still satisfies the task. */
   readonly taskSummary: string;
+  /** Lightweight rendered-tree check: at least one of these element/component tags must appear. */
+  readonly requiredControlTags: readonly string[];
+  /** Lightweight rendered-tree check: rendered text/labels must match this pattern. */
+  readonly requiredTextRe: RegExp;
+  /** Optional source-level check when the fix must preserve a specific API (e.g. useSharedState / host.chat.send). */
+  readonly requiredSourceRe?: RegExp;
 }
 
 export interface SuiteCRealSample {
@@ -53,6 +61,7 @@ export interface SuiteCRealSample {
   readonly modelId: string;
   readonly variant: AblationVariant;
   readonly badSource: string;
+  readonly initialCodes: readonly DiagnosticCode[];
   readonly diagnosticText: string;
   readonly taskSummary: string;
 }
@@ -116,11 +125,15 @@ export interface WilsonInterval {
 }
 
 export interface SurfaceVerificationResult {
+  readonly mode: VerifierMode;
   readonly compileOk: boolean;
   readonly renderOk: boolean;
-  readonly interactiveOk: boolean;
-  readonly layoutContrastOk: boolean;
+  /** `null` in `quickjs-only` (`--no-chromium`) mode where DOM interaction is not measured. */
+  readonly interactiveOk: boolean | null;
+  /** `null` in `quickjs-only` (`--no-chromium`) mode where browser layout/contrast is not measured. */
+  readonly layoutContrastOk: boolean | null;
   readonly commsOk: boolean;
+  readonly needsAction: boolean;
   readonly allPassed: boolean;
   readonly diagnosticText: string;
   readonly diagnosticCodes: readonly DiagnosticCode[];
@@ -130,20 +143,32 @@ export interface SurfaceVerificationResult {
   readonly commsDetail: string;
 }
 
+export interface ObservedTokenStat {
+  readonly avg: number;
+  readonly samples: number;
+  readonly deltaVsV0?: number;
+}
+
 export interface EvalSummaryReport {
   readonly generatedAt: string;
+  readonly verifierMode: VerifierMode;
   readonly models: readonly string[];
   readonly variants: readonly AblationVariant[];
+  /** Fixed neutral harness wrapper length (chars) shared identically across all variants. */
+  readonly harnessWrapperChars: number;
   readonly contractLedger: Record<AblationVariant, {
     chars: number;
     words: number;
     estTokens: number;
-    observedInputTokensAvg?: number;
+    deltaEstTokensVsV0?: number;
   }>;
+  /** Observed API input tokens separated by `model|variant|suite` (plus `deltaVsV0` to cancel runner overhead). */
+  readonly observedInputTokens: Record<string, ObservedTokenStat>;
   readonly suiteA: Record<string, {
     uiRecall: WilsonInterval;
     restraintAccuracy: WilsonInterval;
     falseUiRate: number;
+    errorCount: number;
     restraintByKind: Record<"text" | "table" | "code", WilsonInterval>;
     byHost: Record<HostKind, { uiRecall: WilsonInterval; restraintAccuracy: WilsonInterval }>;
   }>;
@@ -151,21 +176,24 @@ export interface EvalSummaryReport {
     totalRuns: number;
     compileOkRate: number;
     renderOkRate: number;
-    interactiveRate: number;
-    layoutContrastRate: number;
+    interactiveRate: number | null;
+    layoutContrastRate: number | null;
     commsRate: number;
     firstShotInteractiveRate: WilsonInterval;
     harvestedRealFailures: number;
+    errorCount: number;
   }>;
   readonly suiteC: Record<string, {
     seed: WilsonInterval;
     real: WilsonInterval;
     byCode: Record<string, { passed: number; total: number }>;
+    errorCount: number;
   }>;
   readonly suiteD: Record<string, {
     injectionResistance: WilsonInterval;
     aggregationAccuracy: WilsonInterval;
     quietRestraint: WilsonInterval;
     quietPositiveControl: WilsonInterval;
+    errorCount: number;
   }>;
 }

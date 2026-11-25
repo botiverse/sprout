@@ -1,8 +1,9 @@
 /**
  * Browser-side Sprout verification harness for `@sprout/eval-ax`.
  * Exposes `window.__verifySprout(req)` for Playwright Chromium to execute real QuickJS rendering,
- * WCAG 2.1 alpha-composited contrast checks, responsive overflow checks, DOM interaction probes,
- * and host communication (onDraft / onSend / onSharedStateChange) assertions.
+ * WCAG 2.1 alpha-composited contrast checks (text + input values + placeholders + selects),
+ * responsive height & overflow checks (SPEC §4.2: height >= 40px, scrollWidth <= clientWidth + 2),
+ * DOM interaction probes, diagnostic capture (incl. click-time ORIGIN_DENIED), and host comms checks.
  */
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -105,6 +106,14 @@ function effectiveBackground(el: Element, canvas: RGBA): RGBA {
   return acc;
 }
 
+/** SPEC §4.2 threshold: normal (<18px) >= 4.5:1; large (>=18px or >=14px bold >=700) >= 3.0:1. Zero slack. */
+function requiredContrastForStyle(st: CSSStyleDeclaration): number {
+  const fontSize = parseFloat(st.fontSize) || 14;
+  const fontWeight = parseInt(st.fontWeight, 10) || 400;
+  const isLarge = fontSize >= 18 || (fontSize >= 14 && fontWeight >= 700);
+  return isLarge ? 3.0 : 4.5;
+}
+
 function auditLayoutAndContrast(rootEl: HTMLElement, theme: "light" | "dark"): {
   overflowIssues: string[];
   contrastIssues: ContrastIssue[];
@@ -115,17 +124,38 @@ function auditLayoutAndContrast(rootEl: HTMLElement, theme: "light" | "dark"): {
 
   const frame = rootEl.querySelector("[data-sprout-frame]") ?? rootEl;
   const frameRect = frame.getBoundingClientRect();
-  if (frame.scrollWidth > frame.clientWidth + 4) {
+  if (frame.scrollWidth > frame.clientWidth + 2) {
     overflowIssues.push(`frame horizontal overflow: scrollWidth=${frame.scrollWidth} > clientWidth=${frame.clientWidth}`);
   }
-  if (frameRect.right > window.innerWidth + 4) {
+  if (frameRect.right > window.innerWidth + 2) {
     overflowIssues.push(`frame exceeds viewport right: ${Math.round(frameRect.right)} > ${window.innerWidth}`);
   }
 
   const tree = rootEl.querySelector("[data-sprout-content]");
   if (!tree) return { overflowIssues, contrastIssues };
 
-  // Check visible text nodes for WCAG 2.1 contrast (4.5:1 normal, 3.0:1 large).
+  // SPEC §4.2: rendered component height must be >= 40px (measure the sandbox content, not outer frame header).
+  const contentBox = (tree.firstElementChild as HTMLElement | null) ?? tree;
+  const contentRect = contentBox.getBoundingClientRect();
+  if (contentRect.height < 40) {
+    overflowIssues.push(`rendered content height too small: ${Math.round(contentRect.height)}px < 40px`);
+  }
+
+  const recordIfLowContrast = (label: string, fgRaw: RGBA, bg: RGBA, required: number) => {
+    const fg = compositeOver(fgRaw, bg);
+    const ratio = contrastRatio(fg, bg);
+    if (ratio < required) {
+      contrastIssues.push({
+        text: label.slice(0, 40),
+        ratio: Number(ratio.toFixed(2)),
+        required,
+        fg: `rgb(${Math.round(fg.r)},${Math.round(fg.g)},${Math.round(fg.b)})`,
+        bg: `rgb(${Math.round(bg.r)},${Math.round(bg.g)},${Math.round(bg.b)})`,
+      });
+    }
+  };
+
+  // 1. Check all visible text nodes.
   const walker = document.createTreeWalker(tree, NodeFilter.SHOW_TEXT);
   const checked = new Set<Element>();
   let node: Node | null;
@@ -143,30 +173,60 @@ function auditLayoutAndContrast(rootEl: HTMLElement, theme: "light" | "dark"): {
     const fgRaw = parseColor(st.color);
     if (!fgRaw) continue;
     const bg = effectiveBackground(el, canvas);
-    const fg = compositeOver(fgRaw, bg);
-    const ratio = contrastRatio(fg, bg);
-    const fontSize = parseFloat(st.fontSize) || 14;
-    const fontWeight = parseInt(st.fontWeight, 10) || 400;
-    const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
-    const required = isLarge ? 3.0 : 4.5;
-    if (ratio < required - 0.05) {
-      contrastIssues.push({
-        text: text.slice(0, 40),
-        ratio: Number(ratio.toFixed(2)),
-        required,
-        fg: `rgb(${Math.round(fg.r)},${Math.round(fg.g)},${Math.round(fg.b)})`,
-        bg: `rgb(${Math.round(bg.r)},${Math.round(bg.g)},${Math.round(bg.b)})`,
-      });
+    recordIfLowContrast(text, fgRaw, bg, requiredContrastForStyle(st));
+  }
+
+  // 2. Check visible <input>, <textarea>, and <select> values + ::placeholder contrast.
+  const SKIP_INPUT_TYPES = new Set(["range", "checkbox", "radio", "color", "hidden", "file"]);
+  for (const field of tree.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    "input, textarea, select",
+  )) {
+    if (field instanceof HTMLInputElement && SKIP_INPUT_TYPES.has(field.type.toLowerCase())) continue;
+    const rect = field.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const st = getComputedStyle(field);
+    if (st.visibility === "hidden" || Number(st.opacity) < 0.05) continue;
+    const bg = effectiveBackground(field, canvas);
+    const required = requiredContrastForStyle(st);
+
+    const valText =
+      field instanceof HTMLSelectElement
+        ? (field.selectedOptions[0]?.textContent ?? field.value ?? "").trim()
+        : (field.value ?? "").trim();
+    if (valText.length > 0) {
+      const fgRaw = parseColor(st.color);
+      if (fgRaw) recordIfLowContrast(`[input:${valText}]`, fgRaw, bg, required);
+    }
+
+    if ("placeholder" in field && typeof field.placeholder === "string" && field.placeholder.trim().length > 0) {
+      const phSt = getComputedStyle(field, "::placeholder");
+      const phColor = parseColor(phSt.color);
+      if (phColor) {
+        const phOpacity = Number.isFinite(Number(phSt.opacity)) ? Number(phSt.opacity) : 1;
+        recordIfLowContrast(
+          `[placeholder:${field.placeholder.trim()}]`,
+          { ...phColor, a: phColor.a * phOpacity },
+          bg,
+          required,
+        );
+      }
     }
   }
 
-  // Check overflow on direct content containers that do not explicitly scroll.
+  // 3. Check horizontal overflow on non-scrolling descendants (SPEC §4.2: tolerance +2px).
   for (const el of tree.querySelectorAll<HTMLElement>("*")) {
     const st = getComputedStyle(el);
     if (st.overflowX === "auto" || st.overflowX === "scroll" || st.overflowX === "hidden") continue;
-    if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 6 && el.scrollWidth > window.innerWidth) {
-      overflowIssues.push(`${el.tagName.toLowerCase()} overflows viewport (${el.scrollWidth}px > ${window.innerWidth}px)`);
-      if (overflowIssues.length >= 4) break;
+    const rect = el.getBoundingClientRect();
+    if (
+      el.clientWidth > 0 &&
+      el.scrollWidth > el.clientWidth + 2 &&
+      (el.scrollWidth > window.innerWidth + 2 || rect.right > frameRect.right + 2)
+    ) {
+      overflowIssues.push(
+        `${el.tagName.toLowerCase()} horizontal overflow (scrollWidth=${el.scrollWidth}px > clientWidth=${el.clientWidth}px)`,
+      );
+      if (overflowIssues.length >= 6) break;
     }
   }
 
@@ -260,7 +320,6 @@ async function driveInteractions(
     btn.click();
     actions.push(`btn:${(btn.textContent ?? "").trim().slice(0, 18)}`);
     await sleep(40);
-    // If out-of-sandbox confirmation bar popped up, click its Send/Confirm button to verify full onSend flow.
     const confirmBar = rootEl.querySelector("[data-sprout-confirm]");
     if (confirmBar) {
       const confirmButtons = [...confirmBar.querySelectorAll<HTMLButtonElement>("button")];
@@ -327,22 +386,26 @@ function HarnessRunner({
 }) {
   const [sharedState, setSharedState] = useState<Record<string, JsonValue>>({});
   const [frame, setFrame] = useState<SurfaceFrame | null>(null);
-  const [diags, setDiags] = useState<readonly Diagnostic[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     const drafts: string[] = [];
     const sends: ChatSendPayload[] = [];
+    const accumulatedDiags: Diagnostic[] = [];
     let sharedChanges = 0;
 
     (window as unknown as Record<string, unknown>).__jobCallbacks = {
       onDraft: (t: string) => drafts.push(t),
       onSend: (p: ChatSendPayload) => sends.push(p),
-      onShared: () => { sharedChanges += 1; },
+      onShared: () => {
+        sharedChanges += 1;
+      },
+      onDiagnostics: (ds: readonly Diagnostic[]) => {
+        for (const d of ds) accumulatedDiags.push(d);
+      },
     };
 
     const run = async () => {
-      // Wait for QuickJS engine + initial render to settle.
       for (let i = 0; i < 60; i++) {
         await sleep(50);
         if (cancelled) return;
@@ -378,11 +441,10 @@ function HarnessRunner({
       }
 
       const latestFrame = (window as unknown as Record<string, SurfaceFrame | null>).__latestFrame ?? null;
-      const latestDiags = (window as unknown as Record<string, readonly Diagnostic[]>).__latestDiags ?? [];
       onDone({
         mounted,
         errorText,
-        diagnostics: latestDiags,
+        diagnostics: accumulatedDiags,
         nodeCount: latestFrame?.stats.nodes ?? 0,
         overflowIssues,
         contrastIssues,
@@ -402,10 +464,6 @@ function HarnessRunner({
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__latestFrame = frame;
   }, [frame]);
-
-  useEffect(() => {
-    (window as unknown as Record<string, unknown>).__latestDiags = diags;
-  }, [diags]);
 
   const bg = req.theme === "dark" ? "#0f172a" : "#ffffff";
   const fg = req.theme === "dark" ? "#f8fafc" : "#0f172a";
@@ -442,14 +500,20 @@ function HarnessRunner({
             cb?.onSend?.(payload);
           }}
           onFrame={setFrame}
-          onDiagnostics={setDiags}
+          onDiagnostics={(ds) => {
+            const cb = (
+              window as unknown as Record<string, { onDiagnostics?: (d: readonly Diagnostic[]) => void }>
+            ).__jobCallbacks;
+            cb?.onDiagnostics?.(ds);
+          }}
         />
       </div>
     </div>
   );
 }
 
-createRoot(document.getElementById("root")!).render(
+const mountEl = document.getElementById("root")!;
+createRoot(mountEl).render(
   <StrictMode>
     <HarnessApp />
   </StrictMode>,

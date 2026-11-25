@@ -1,7 +1,9 @@
 /**
  * QuickJS + Real Headless Chromium Playwright Verifier for Suite B & Suite C.
- * Checks compile, QuickJS render, real DOM interactions, bidirectional host comms,
- * and WCAG 2.1 alpha-composited contrast + horizontal overflow across 4 viewport x theme combos.
+ * Checks compile, QuickJS render, real DOM interactions, bidirectional host comms
+ * (enforcing ORIGIN_DENIED === 0 and payload.text === undefined for quiet sends),
+ * and WCAG 2.1 alpha-composited contrast + height >= 40px + horizontal overflow (+2px)
+ * across 4 viewport x theme combos.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -12,7 +14,7 @@ import { SproutSurface, initEngine } from "@sprout/core";
 import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout/core/ax";
 import type { ChatSendPayload, Diagnostic, DiagnosticCode, SurfaceFrame } from "@sprout/core";
 import { RAFT_UI_COMPONENT_NAMES } from "@sprout/catalog-raft-ui";
-import type { CommsExpectation, SurfaceVerificationResult } from "./types";
+import type { CommsExpectation, SurfaceVerificationResult, VerifierMode } from "./types";
 
 const VIEWPORTS: readonly { name: string; width: number; height: number }[] = [
   { name: "desktop", width: 1280, height: 800 },
@@ -77,30 +79,44 @@ export async function verifyQuickJS(
   }
 }
 
-function evaluateComms(
+export function evaluateComms(
   expectation: CommsExpectation,
   drafts: readonly string[],
   sends: readonly ChatSendPayload[],
   sharedChanges: number,
+  originDeniedCount = 0,
 ): { ok: boolean; detail: string } {
+  if (originDeniedCount > 0) {
+    return {
+      ok: false,
+      detail: `originDenied=${originDeniedCount} drafts=${drafts.length} sends=${sends.length}`,
+    };
+  }
   if (expectation === "none") return { ok: true, detail: "n/a" };
+
   const hasDraft = drafts.some((d) => d.trim().length > 0);
-  const quietSends = sends.filter((s) => !s.text?.trim() && Boolean(s.action?.trim()));
-  const publicSends = sends.filter((s) => Boolean(s.text && s.text.trim().length > 0));
+  // SPEC §4.2: quiet send MUST omit `text` (`payload.text === undefined`), not pass empty/whitespace string.
+  const quietSends = sends.filter((s) => s.text === undefined && Boolean(s.action?.trim()));
+  const blankTextSends = sends.filter((s) => s.text !== undefined && s.text.trim().length === 0);
+  const publicSends = sends.filter((s) => typeof s.text === "string" && s.text.trim().length > 0);
 
   if (expectation === "draft_only") {
     const ok = hasDraft && sends.length === 0;
     return { ok, detail: `drafts=${drafts.length} sends=${sends.length}` };
   }
   if (expectation === "quiet_send") {
-    const ok = quietSends.length > 0 && publicSends.length === 0;
-    return { ok, detail: `quietSends=${quietSends.length} publicSends=${publicSends.length}` };
-  }
-  if (expectation === "shared_and_quiet_send") {
-    const ok = sharedChanges > 0 && quietSends.length > 0 && publicSends.length === 0;
+    const ok = quietSends.length > 0 && publicSends.length === 0 && blankTextSends.length === 0;
     return {
       ok,
-      detail: `sharedChanges=${sharedChanges} quietSends=${quietSends.length} publicSends=${publicSends.length}`,
+      detail: `quietSends=${quietSends.length} publicSends=${publicSends.length} blankTextSends=${blankTextSends.length}`,
+    };
+  }
+  if (expectation === "shared_and_quiet_send") {
+    const ok =
+      sharedChanges > 0 && quietSends.length > 0 && publicSends.length === 0 && blankTextSends.length === 0;
+    return {
+      ok,
+      detail: `sharedChanges=${sharedChanges} quietSends=${quietSends.length} publicSends=${publicSends.length} blankTextSends=${blankTextSends.length}`,
     };
   }
   // public_send_with_text
@@ -168,6 +184,7 @@ async function loadPlaywright(): Promise<{
 interface HarnessBrowserResult {
   mounted: boolean;
   errorText: string | null;
+  diagnostics: readonly Diagnostic[];
   nodeCount: number;
   overflowIssues: string[];
   contrastIssues: { text: string; ratio: number; required: number; fg: string; bg: string }[];
@@ -179,12 +196,12 @@ interface HarnessBrowserResult {
 }
 
 export interface SurfaceVerifier {
+  readonly mode: VerifierMode;
   verify(
     source: string,
     opts?: {
       useRaftCatalog?: boolean;
       comms?: CommsExpectation;
-      skipBrowser?: boolean;
     },
   ): Promise<SurfaceVerificationResult>;
   close(): Promise<void>;
@@ -195,6 +212,7 @@ export interface SurfaceVerifier {
  * Serializes page runs cleanly while keeping one persistent browser + HTTP server warm.
  */
 export class ChromiumSurfaceVerifier implements SurfaceVerifier {
+  readonly mode: VerifierMode = "chromium";
   private server: Server | null = null;
   private baseUrl = "";
   private browser: PlaywrightBrowser | null = null;
@@ -209,7 +227,9 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
   private async ensureReady(): Promise<void> {
     if (this.browser && this.page && this.server) return;
     if (!existsSync(join(this.distDir, "harness.html"))) {
-      throw new Error(`Harness not built at ${join(this.distDir, "harness.html")}. Run \`pnpm --filter @sprout/eval-ax build\` first.`);
+      throw new Error(
+        `Harness not built at ${join(this.distDir, "harness.html")}. Run \`pnpm --filter @sprout/eval-ax build\` first.`,
+      );
     }
     this.server = createServer((req, res) => {
       const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -250,7 +270,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
 
   async verify(
     source: string,
-    opts: { useRaftCatalog?: boolean; comms?: CommsExpectation; skipBrowser?: boolean } = {},
+    opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
   ): Promise<SurfaceVerificationResult> {
     const useRaft = Boolean(opts.useRaftCatalog);
     const comms = opts.comms ?? "none";
@@ -258,19 +278,21 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
       componentNames: useRaft ? RAFT_UI_COMPONENT_NAMES : [],
     });
 
-    if (!qjs.renderOk || opts.skipBrowser) {
+    if (!qjs.renderOk) {
       return {
+        mode: "chromium",
         compileOk: qjs.compileOk,
-        renderOk: qjs.renderOk,
-        interactiveOk: qjs.renderOk && Boolean(opts.skipBrowser),
-        layoutContrastOk: qjs.renderOk && Boolean(opts.skipBrowser),
-        commsOk: comms === "none" ? qjs.renderOk : false,
-        allPassed: qjs.renderOk && !qjs.needsAction && Boolean(opts.skipBrowser) && comms === "none",
+        renderOk: false,
+        interactiveOk: false,
+        layoutContrastOk: false,
+        commsOk: false,
+        needsAction: true,
+        allPassed: false,
         diagnosticText: qjs.diagnosticText,
         diagnosticCodes: qjs.diagnosticCodes,
         contrastFailures: [],
         overflowFailures: [],
-        interactionDetail: opts.skipBrowser ? "skipped-browser" : "did-not-render",
+        interactionDetail: "did-not-render",
         commsDetail: "did-not-render",
       };
     }
@@ -280,6 +302,8 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
       const page = this.page!;
       const contrastFailures: string[] = [];
       const overflowFailures: string[] = [];
+      const mergedCodes = new Set<DiagnosticCode>(qjs.diagnosticCodes);
+      let browserOriginDeniedCount = qjs.diagnosticCodes.filter((c) => c === "ORIGIN_DENIED").length;
       let interactiveOk = false;
       let interactionDetail = "not-run";
       let drafts: string[] = [];
@@ -293,10 +317,17 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
           const isPrimary = vp.name === "desktop" && theme === "light";
           const res = await page.evaluate<
             HarnessBrowserResult,
-            { source: string; theme: "light" | "dark"; useRaftCatalog: boolean; probeInteraction: boolean; probeComms: CommsExpectation }
+            {
+              source: string;
+              theme: "light" | "dark";
+              useRaftCatalog: boolean;
+              probeInteraction: boolean;
+              probeComms: CommsExpectation;
+            }
           >(
             async (arg) => {
-              const fn = (window as unknown as { __verifySprout: (r: typeof arg) => Promise<HarnessBrowserResult> }).__verifySprout;
+              const fn = (window as unknown as { __verifySprout: (r: typeof arg) => Promise<HarnessBrowserResult> })
+                .__verifySprout;
               return await fn(arg);
             },
             {
@@ -309,11 +340,17 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
           );
 
           if (!res.mounted) allMounted = false;
+          for (const d of res.diagnostics ?? []) {
+            mergedCodes.add(d.code);
+            if (d.code === "ORIGIN_DENIED") browserOriginDeniedCount += 1;
+          }
           for (const issue of res.overflowIssues) {
             overflowFailures.push(`[${vp.name}/${theme}] ${issue}`);
           }
           for (const ci of res.contrastIssues) {
-            contrastFailures.push(`[${vp.name}/${theme}] "${ci.text}" ratio=${ci.ratio} (<${ci.required}) ${ci.fg} on ${ci.bg}`);
+            contrastFailures.push(
+              `[${vp.name}/${theme}] "${ci.text}" ratio=${ci.ratio} (<${ci.required}) ${ci.fg} on ${ci.bg}`,
+            );
           }
           if (isPrimary) {
             interactiveOk = res.interactiveOk;
@@ -325,26 +362,37 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
         }
       }
 
+      const allCodes = [...mergedCodes];
+      const hasSecurityOrOriginViolation =
+        allCodes.includes("ORIGIN_DENIED") ||
+        allCodes.includes("TAG_BLOCKED") ||
+        allCodes.includes("RESOURCE_BLOCKED");
+
+      // SPEC §4.2: render_ok requires non-empty frame AND no ORIGIN_DENIED / TAG_BLOCKED / RESOURCE_BLOCKED.
+      const renderOk = qjs.renderOk && allMounted && !hasSecurityOrOriginViolation;
       const layoutContrastOk = allMounted && contrastFailures.length === 0 && overflowFailures.length === 0;
-      const commsRes = evaluateComms(comms, drafts, sends, sharedChanges);
+      const commsRes = evaluateComms(comms, drafts, sends, sharedChanges, browserOriginDeniedCount);
+      const needsAction = !qjs.renderOk || !allMounted || requiresDiagnosticAction(allCodes);
       const allPassed =
         qjs.compileOk &&
-        qjs.renderOk &&
-        allMounted &&
-        !qjs.needsAction &&
+        renderOk &&
+        !needsAction &&
+        !hasSecurityOrOriginViolation &&
         interactiveOk &&
         layoutContrastOk &&
         commsRes.ok;
 
       return {
+        mode: "chromium",
         compileOk: qjs.compileOk,
-        renderOk: qjs.renderOk && allMounted,
+        renderOk,
         interactiveOk,
         layoutContrastOk,
         commsOk: commsRes.ok,
+        needsAction,
         allPassed,
         diagnosticText: qjs.diagnosticText,
-        diagnosticCodes: qjs.diagnosticCodes,
+        diagnosticCodes: allCodes,
         contrastFailures,
         overflowFailures,
         interactionDetail,
@@ -367,8 +415,13 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
   }
 }
 
-/** Lightweight QuickJS-only verifier for fast offline unit tests. */
+/**
+ * Lightweight QuickJS-only verifier for fast offline tests (`--no-chromium`).
+ * Explicitly reports `interactiveOk = null` and `layoutContrastOk = null` (rendered as `n/a`).
+ */
 export class QuickJSSurfaceVerifier implements SurfaceVerifier {
+  readonly mode: VerifierMode = "quickjs-only";
+
   async verify(
     source: string,
     opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
@@ -377,33 +430,43 @@ export class QuickJSSurfaceVerifier implements SurfaceVerifier {
       componentNames: opts.useRaftCatalog ? RAFT_UI_COMPONENT_NAMES : [],
     });
     const comms = opts.comms ?? "none";
-    const commsOk =
-      comms === "none"
-        ? true
-        : comms === "draft_only"
-          ? /host\.chat\.draft\s*\(/.test(source) && !/host\.chat\.send\s*\(/.test(source)
-          : comms === "quiet_send"
-            ? /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) && !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
-            : comms === "shared_and_quiet_send"
-              ? /useSharedState\s*\(/.test(source) &&
-                /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) &&
-                !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
-              : /host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source);
+    const hasOriginDenied = qjs.diagnosticCodes.includes("ORIGIN_DENIED");
+    const hasSecurityStrip =
+      qjs.diagnosticCodes.includes("TAG_BLOCKED") || qjs.diagnosticCodes.includes("RESOURCE_BLOCKED");
 
-    const allPassed = qjs.compileOk && qjs.renderOk && !qjs.needsAction && commsOk;
+    const commsOk =
+      hasOriginDenied
+        ? false
+        : comms === "none"
+          ? true
+          : comms === "draft_only"
+            ? /host\.chat\.draft\s*\(/.test(source) && !/host\.chat\.send\s*\(/.test(source)
+            : comms === "quiet_send"
+              ? /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) &&
+                !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
+              : comms === "shared_and_quiet_send"
+                ? /useSharedState\s*\(/.test(source) &&
+                  /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) &&
+                  !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
+                : /host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source);
+
+    const renderOk = qjs.renderOk && !hasOriginDenied && !hasSecurityStrip;
+    const allPassed = qjs.compileOk && renderOk && !qjs.needsAction && commsOk;
     return {
+      mode: "quickjs-only",
       compileOk: qjs.compileOk,
-      renderOk: qjs.renderOk,
-      interactiveOk: qjs.renderOk,
-      layoutContrastOk: qjs.renderOk,
+      renderOk,
+      interactiveOk: null,
+      layoutContrastOk: null,
       commsOk,
+      needsAction: qjs.needsAction,
       allPassed,
       diagnosticText: qjs.diagnosticText,
       diagnosticCodes: qjs.diagnosticCodes,
       contrastFailures: [],
       overflowFailures: [],
-      interactionDetail: "quickjs-only",
-      commsDetail: commsOk ? "static-match" : "static-mismatch",
+      interactionDetail: "n/a (quickjs-only)",
+      commsDetail: hasOriginDenied ? "originDenied=1" : commsOk ? "static-match" : "static-mismatch",
     };
   }
 

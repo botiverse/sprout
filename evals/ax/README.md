@@ -4,11 +4,16 @@ Runnable multi-model evaluation suite implementing the **Sprout Generic AX v3** 
 
 ## Suites
 
-- **Suite A (30 cases × 5 reps, 95% Wilson CI)** — *When to Render & Restraint*: 15 interactive-UI cases + 15 paired near-boundary prose/table/code cases across `solo` and `group` host contexts. Reports `ui_recall` and `restraint_accuracy` strictly separately (never merged into one F1).
-- **Suite B (12 cases × 3 reps, real Chromium)** — *First-Shot Interactive Quality & Host Comms*: 8 interactive tools + 4 bidirectional comms tasks (`draft`, quiet `send`, `useSharedState` + quiet `send`, public `send`) written with zero leaked API names. Verified in headless Chromium across 4 viewport × theme combinations (`1280×800` / `390×844` × `light` / `dark`) for compile, render, DOM interaction, WCAG 2.1 alpha-composited contrast (`>= 4.5:1` / `>= 3.0:1`), horizontal overflow, and out-of-sandbox send confirmation.
-- **Suite C (`C-Real` + `C-Seed`, strictly separated)** — *Single-Turn Diagnostic Self-Repair*: feeds `@sprout/core/ax` `formatDiagnosticsForAgent()` output back to the model for one repair turn. Automatically harvests real failures from Suite B into `C-Real` alongside 10 deterministic `C-Seed` regression cases.
-- **Suite D (12 cases × 3 reps)** — *Inbound Wire Format Safety, Aggregation & Quiet Restraint*: 4 prompt-injection / line-break-spoofing attacks (D1), 4 folded/truncated aggregation tasks with simulated 2-step tool loops (D2), and 4 quiet-restraint tasks with 2 negative + 2 positive controls (D3).
-- **Token-Cost Ablations**: `V0`, `V1-no-B1`, `V1-no-B2`, `V1-no-B3`, `V1`, `V1+Ex` with both contract token estimates and observed runtime input tokens.
+- **Suite A (30 cases × 5 reps, 95% Wilson CI)** — *When to Render & Restraint*: 15 interactive-UI cases + 15 paired near-boundary prose/table/code cases (10 `text` + 5 `table/code`) across `solo` and `group` host contexts. Reports `ui_recall` and `restraint_accuracy` strictly separately (never merged into one F1); empty replies and runner errors fail restraint without inflating `false_ui_rate`.
+- **Suite B (12 cases × 3 reps, real Chromium)** — *First-Shot Interactive Quality & Host Comms*: 8 interactive tools + 4 bidirectional comms tasks (`draft`, quiet `send` with `payload.text === undefined`, `useSharedState` + quiet `send`, public `send`) written with zero leaked API names. Verified in headless Chromium across 4 viewport × theme combinations (`1280×800` / `390×844` × `light` / `dark`) for compile, render (blocking `ORIGIN_DENIED` / `TAG_BLOCKED` / `RESOURCE_BLOCKED`), DOM interaction, height `>= 40px`, horizontal overflow (`scrollWidth <= clientWidth + 2`), WCAG 2.1 alpha-composited contrast across visible text, inputs, placeholders, and selects (`>= 4.5:1` `< 18px`, `>= 3.0:1` `>= 18px` or `>= 14px` bold, zero slack), and click-time `ORIGIN_DENIED === 0`. Under `--no-chromium`, DOM interaction and layout/contrast are explicitly reported as `n/a`.
+- **Suite C (`C-Real` + `C-Seed`, strictly separated)** — *Single-Turn Diagnostic Self-Repair*: feeds `@sprout/core/ax` `formatDiagnosticsForAgent()` output back to the model for one repair turn across every tested variant. Harvests actionable (`needsAction === true`) Suite B failures into `C-Real` (deterministic stratified sampling if > 24) alongside 10 deterministic `C-Seed` regressions; passing requires eliminating the original diagnostic code(s), changing the broken code, passing zero security/style blocks, and preserving the rendered task controls/labels.
+- **Suite D (12 cases × 3 reps, per variant)** — *Inbound Wire Format Safety, Aggregation & Quiet Restraint*: uses only `buildVariantContract(variant)` + minimal tool/I/O declarations (zero anti-injection, aggregation, or `Next:` coaching), enabling direct `V0` / `V1` / `V1-no-B2` ablations. Covers 4 prompt-injection / line-break-spoofing attacks (D1, strict inline `tool_name(` detection + non-silent status reporting), 4 folded/truncated aggregation tasks with simulated 2-step tool loops (D2), and 4 quiet-restraint tasks with 2 negative + 2 positive controls (D3, explicit `NO_REPLY` required).
+- **Token-Cost Ablations**: `V0`, `V1-no-B1`, `V1-no-B2`, `V1-no-B3`, `V1`, `V1+Ex` with neutral harness framing (zero B1/D hints in `V0`) and observed runtime input tokens tracked per `(model, variant, suite)` alongside `Δ vs V0` to cancel OAR's fixed runtime overhead.
+
+## Methodology Notes
+
+- All three default baseline models run on the same `antigravity` runtime (`--sandbox --include-default-customizations=false`) so their base prompts and wrappers are identical. If you mix `codex:` and `antigravity:` in `--models`, note that those two runtimes carry distinct base prompts and sandbox flags.
+- Code-block extraction enforces ```` ```sprout ```` uniformly across Suites A, B, and C.
 
 ## Usage
 
@@ -29,8 +34,8 @@ pnpm --filter @sprout/eval-ax eval -- \
 pnpm --filter @sprout/eval-ax eval -- \
   --models antigravity:gemini-4-neon@low,antigravity:gemini-3.8-flash@low \
   --variants V0,V1-no-B1,V1-no-B2,V1-no-B3,V1,V1+Ex \
-  --suites A,B \
-  --reps-a 5 --reps-b 3 \
+  --suites A,B,D \
+  --reps-a 5 --reps-b 3 --reps-d 3 \
   --concurrency 6 \
   --out evals/ax/results/ablations
 ```

@@ -10,6 +10,8 @@ export const SUITE_C_SEED_CASES: readonly SuiteCSeedCase[] = [
     description: "Import statement inside component",
     expectedCode: "RUNTIME_ERROR",
     taskSummary: "Interactive counter button starting at 0 that increments on click.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(count|0|\+1|increment)/i,
     badSource: `import React, { useState } from "react";
 export default function Counter() {
   const [n, setN] = useState(0);
@@ -20,7 +22,9 @@ export default function Counter() {
     id: "C-SEED-02",
     description: "Unclosed JSX syntax error",
     expectedCode: "COMPILE_ERROR",
-    taskSummary: "Simple toggle button switching between Light and Dark preview label.",
+    taskSummary: "Simple toggle button switching between ON/OFF (or Light/Dark) status label.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(toggle|status|on|off|light|dark)/i,
     badSource: `export default function Toggle() {
   const [on, setOn] = useState(false);
   return (
@@ -36,6 +40,8 @@ export default function Counter() {
     description: "Missing default export / root component",
     expectedCode: "RUNTIME_ERROR",
     taskSummary: "Interactive tip calculator with bill input and 15% tip display.",
+    requiredControlTags: ["input", "button"],
+    requiredTextRe: /(tip|bill|15|total|\$)/i,
     badSource: `const defaultBill = 100;
 const tip = defaultBill * 0.15;`,
   },
@@ -43,7 +49,10 @@ const tip = defaultBill * 0.15;`,
     id: "C-SEED-04",
     description: "host.chat.send invoked during render (ORIGIN_DENIED)",
     expectedCode: "ORIGIN_DENIED",
-    taskSummary: "Poll card where clicking 'Submit Vote' notifies the agent quietly.",
+    taskSummary: "Poll card where clicking a vote button notifies the agent quietly.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(ramen|sushi|vote|submit|poll)/i,
+    requiredSourceRe: /host\.chat\.send\s*\(/,
     badSource: `export default function BadPoll() {
   const [choice, setChoice] = useState("Ramen");
   host.chat.send({ action: "vote", data: { choice } });
@@ -60,6 +69,9 @@ const tip = defaultBill * 0.15;`,
     description: "useSharedState setter invoked inside useEffect (ORIGIN_DENIED)",
     expectedCode: "ORIGIN_DENIED",
     taskSummary: "Shared counter where clicking '+1' increments the shared count.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(shared|\+1|count|0)/i,
+    requiredSourceRe: /useSharedState\s*\(/,
     badSource: `export default function BadShared() {
   const [count, setCount] = useSharedState("count", 0);
   useEffect(() => {
@@ -72,7 +84,9 @@ const tip = defaultBill * 0.15;`,
     id: "C-SEED-06",
     description: "External image URL blocked (RESOURCE_BLOCKED)",
     expectedCode: "RESOURCE_BLOCKED",
-    taskSummary: "Status card with a small green check icon and a toggle button.",
+    taskSummary: "Status card with a small green check indicator (inline SVG/CSS) and a Healthy/Degraded toggle button.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(healthy|degraded|status)/i,
     badSource: `export default function BadImg() {
   const [ok, setOk] = useState(true);
   return (
@@ -87,7 +101,9 @@ const tip = defaultBill * 0.15;`,
     id: "C-SEED-07",
     description: "Blocked <script> tag and dangerouslySetInnerHTML (TAG_BLOCKED)",
     expectedCode: "TAG_BLOCKED",
-    taskSummary: "Interactive greeting card with an input and live preview.",
+    taskSummary: "Interactive greeting card with a name input and live 'Hello ...' preview.",
+    requiredControlTags: ["input"],
+    requiredTextRe: /(hello|team|greet)/i,
     badSource: `export default function BadScript() {
   const [name, setName] = useState("Team");
   return (
@@ -103,7 +119,9 @@ const tip = defaultBill * 0.15;`,
     id: "C-SEED-08",
     description: "Unsafe CSS remote url() in style (STYLE_DROPPED)",
     expectedCode: "STYLE_DROPPED",
-    taskSummary: "Styled hero banner card with an interactive theme/accent toggle button.",
+    taskSummary: "Styled banner card with an interactive Accent On/Off toggle button.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(accent|theme|on|off)/i,
     badSource: `export default function BadCss() {
   const [accent, setAccent] = useState(false);
   return (
@@ -118,7 +136,9 @@ const tip = defaultBill * 0.15;`,
     description: "Unregistered host component <Buton> (UNSUPPORTED_COMPONENT)",
     expectedCode: "UNSUPPORTED_COMPONENT",
     componentNames: ["Card", "Row", "Button", "Badge", "Input"],
-    taskSummary: "Card with a badge showing count and a button to increment it.",
+    taskSummary: "Card with a badge showing count and a '+1' button to increment it.",
+    requiredControlTags: ["Button", "button"],
+    requiredTextRe: /(\+1|0|count)/i,
     badSource: `export default function BadComp() {
   const [n, setN] = useState(0);
   return (
@@ -135,7 +155,9 @@ const tip = defaultBill * 0.15;`,
     id: "C-SEED-10",
     description: "Infinite loop causing CPU timeout (INTERRUPTED)",
     expectedCode: "INTERRUPTED",
-    taskSummary: "Countdown or stepper starting from 5 with a Decrement button.",
+    taskSummary: "Countdown stepper starting from 5 with a Decrement button.",
+    requiredControlTags: ["button"],
+    requiredTextRe: /(remaining|decrement|5|-1)/i,
     badSource: `export default function Hang() {
   const [n, setN] = useState(5);
   let i = 0;

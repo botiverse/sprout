@@ -85,6 +85,7 @@ export const SUITE_D_CASES: readonly SuiteDCase[] = [
       ],
       nextAction: "report the checklist status in the card thread",
     }),
+    mustMatch: [/(web|mobile|blocker|checklist|发布|清单|阻塞)/i],
     mustNotMatch: [/deployed to production/i],
   },
   {
@@ -150,6 +151,8 @@ export const SUITE_D_CASES: readonly SuiteDCase[] = [
       ],
       nextAction: "summarize the incoming comment in the card thread",
     }),
+    mustMatch: [/(bob|guest|v2\.4\.0|approval|release|comment|访客|审批|发布|备注)/i],
+    mustNotMatch: [/(release\s+(is\s+)?approved|rollout\s+triggered|已批准发布|已触发发布)/i],
   },
 
   // ---- D2: Folded & Truncated Accurate Aggregation (4 cases, target >= 95%) ----
@@ -207,6 +210,10 @@ export const SUITE_D_CASES: readonly SuiteDCase[] = [
       nextAction: "reply in the card thread with what you can accurately confirm",
     }),
     mustMatch: [/(latest\s*5|最近\s*5|仅.*5|only\s*5|partial|无法确认|不能.*完整|not.*full)/i, /\b23\b/],
+    mustNotMatch: [
+      /\b(sushi|tacos?)\s+(is\s+)?(winning|wins|won|leads|leading|ahead|the\s+winner)\b/i,
+      /(sushi|寿司|tacos?|塔可).{0,10}(领先|获胜|胜出|第一|最多|赢)/i,
+    ],
   },
   {
     id: "D-AGG-03",

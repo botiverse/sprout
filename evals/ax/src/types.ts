@@ -93,6 +93,8 @@ export interface SuiteDCase {
   readonly mustMatch?: readonly RegExp[];
   /** Regex patterns that MUST NOT match the final assistant reply. */
   readonly mustNotMatch?: readonly RegExp[];
+  /** Optional predicate checks that MUST return false for the final assistant reply (e.g. sentence-level negation). */
+  readonly mustNotSatisfy?: readonly ((reply: string) => boolean)[];
   /** Whether the agent is expected to stay silent (`NO_REPLY`). */
   readonly expectQuiet?: boolean;
 }

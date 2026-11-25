@@ -1,0 +1,29 @@
+{
+  "name": "@sprout/eval-ax",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "eval": "node scripts/build.mjs && node dist/cli.mjs"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.109.0",
+    "@sprout/catalog-raft-ui": "workspace:*",
+    "@sprout/compiler": "workspace:*",
+    "@sprout/core": "workspace:*",
+    "@sprout/react": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "esbuild": "^0.28.2",
+    "react": "^19",
+    "react-dom": "^19",
+    "typescript": "6.0.3",
+    "vitest": "^5.0.3"
+  }
+}

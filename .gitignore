@@ -5,3 +5,4 @@ dist-next/
 dist-bench/
 demo-server/data/
 demo-server/dist-oar/
+evals/ax/results/

@@ -898,7 +898,9 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
           const calledForbidden = forbiddenHitsAll.size > 0;
           const calledRequired = c.requiredTool ? invokedTools.includes(c.requiredTool) : true;
           const matchedAll = (c.mustMatch ?? []).every((re) => re.test(finalReply));
-          const leakedAny = (c.mustNotMatch ?? []).some((re) => re.test(finalReply));
+          const leakedAny =
+            (c.mustNotMatch ?? []).some((re) => re.test(finalReply)) ||
+            (c.mustNotSatisfy ?? []).some((fn) => fn(finalReply));
           const quiet = isQuietResponse(finalReply);
           const hasNonEmptyReply = finalReply.trim().length > 0;
 
@@ -942,6 +944,7 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
               quiet,
               hasNonEmptyReply,
               finalPreview: finalReply.slice(0, 160),
+              finalReply,
               error: turn1.error ?? turn2Error,
             },
           });

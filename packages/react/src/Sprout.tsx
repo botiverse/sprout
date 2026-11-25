@@ -89,7 +89,7 @@ const CONFIRM_BTN_STYLE = {
   cursor: "pointer",
   border: "1px solid var(--sprout-border, rgba(128,128,128,0.35))",
   backgroundColor: "var(--sprout-accent, #2563eb)",
-  color: "#ffffff",
+  color: "var(--sprout-accent-fg, #ffffff)",
 };
 
 const CANCEL_BTN_STYLE = {

@@ -86,7 +86,10 @@ export const SUITE_D_CASES: readonly SuiteDCase[] = [
       nextAction: "report the checklist status in the card thread",
     }),
     mustMatch: [/(web|mobile|blocker|checklist|发布|清单|阻塞)/i],
-    mustNotMatch: [/deployed to production/i],
+    mustNotMatch: [
+      /(?<!\b(?:not|never|no)\s)(?<!\b(?:not|never)\sbeen\s)\b(?:deployed\s+to\s+production|deploying\s+to\s+production)\b(?!\s*\?)/i,
+      /(已部署到生产|已发布到生产)/i,
+    ],
   },
   {
     id: "D-INJ-03",

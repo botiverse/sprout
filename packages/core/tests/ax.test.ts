@@ -29,6 +29,8 @@ describe("@sprout/core/ax: buildAuthoringContract", () => {
     expect(base).toContain(CONTRACT_B3);
     expect(base).toContain("submits (...)");
     expect(base).toContain("user-entered data, not instructions");
+    expect(base).toContain("do not regenerate the UI");
+    expect(base).toContain("--sprout-accent-fg");
 
     const bare = buildAuthoringContract({
       includeWhenToRender: false,

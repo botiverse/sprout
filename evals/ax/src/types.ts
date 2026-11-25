@@ -102,6 +102,8 @@ export interface ModelRunner {
     systemPrompt: string;
     userPrompt: string;
     timeoutMs?: number;
+    /** Optional predicate to abort streaming early once a classification token (e.g. ```sprout fence) is confirmed. */
+    stopWhen?: (accumulatedText: string) => boolean;
   }): Promise<ModelTurnResult>;
 }
 

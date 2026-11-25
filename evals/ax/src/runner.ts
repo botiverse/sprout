@@ -61,11 +61,17 @@ export class OarModelRunner implements ModelRunner {
     return this.sandboxDir;
   }
 
-  async run(opts: { systemPrompt: string; userPrompt: string; timeoutMs?: number }): Promise<ModelTurnResult> {
+  async run(opts: {
+    systemPrompt: string;
+    userPrompt: string;
+    timeoutMs?: number;
+    stopWhen?: (accumulatedText: string) => boolean;
+  }): Promise<ModelTurnResult> {
     const start = Date.now();
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 90_000);
     const cwd = this.getSandboxDir();
+    let stoppedEarly = false;
 
     try {
       const rt = this.runtime === "codex" ? oar.codexRuntime : oar.antigravityRuntime;
@@ -89,6 +95,10 @@ export class OarModelRunner implements ModelRunner {
       const unsub = session.events((ev) => {
         if (ev.kind === "text_delta" && ev.agentPath.length === 0) {
           text += ev.text;
+          if (!stoppedEarly && opts.stopWhen?.(text)) {
+            stoppedEarly = true;
+            ac.abort();
+          }
         } else if (ev.kind === "usage" && ev.agentPath.length === 0) {
           if (ev.usage.tokens) {
             inputTokens = ev.usage.tokens.input;
@@ -101,6 +111,8 @@ export class OarModelRunner implements ModelRunner {
 
       try {
         await oar.promptAndWait(session, opts.userPrompt, { signal: ac.signal });
+      } catch (innerErr) {
+        if (!stoppedEarly) throw innerErr;
       } finally {
         unsub();
         await session.dispose().catch(() => {});
@@ -151,6 +163,9 @@ async function runPool<T, R>(
   );
   return results;
 }
+
+const OPENED_SPROUT_COMPONENT_RE =
+  /```(?:sprout|genui)\s*\n[\s\S]*?(?:export\s+default|function\s+[A-Z]\w*|const\s+[A-Z]\w*\s*=|<[A-Za-z])/i;
 
 function hostPrelude(host: HostKind): string {
   return host === "group"
@@ -263,13 +278,15 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
           group: { uiK: 0, uiN: 0, prK: 0, prN: 0 },
         };
 
+        let doneA = 0;
         await runPool(jobs, opts.concurrency, async ({ c, rep }) => {
           const res = await runner.run({
             systemPrompt: `${sysBase}\n\n${hostPrelude(c.host)}`,
             userPrompt: c.prompt,
+            stopWhen: (acc) => OPENED_SPROUT_COMPONENT_RE.test(acc),
           });
           if (typeof res.inputTokens === "number") tokenObservations[variant].push(res.inputTokens);
-          const emittedUi = extractSproutBlock(res.text) !== null;
+          const emittedUi = extractSproutBlock(res.text) !== null || OPENED_SPROUT_COMPONENT_RE.test(res.text);
           const passed = !res.error && (c.expected === "ui" ? emittedUi : !emittedUi);
 
           if (c.expected === "ui") {
@@ -289,6 +306,13 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
               hostStats[c.host].prK += 1;
               kindStats[pk].k += 1;
             }
+          }
+
+          doneA += 1;
+          if (doneA % 15 === 0 || doneA === jobs.length) {
+            opts.onProgress?.(
+              `[Suite A] ${key}: ${doneA}/${jobs.length} done (ui=${uiPass}/${uiTotal} restraint=${prosePass}/${proseTotal})`,
+            );
           }
 
           rawRuns.push({
@@ -349,6 +373,7 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
         let firstShotPass = 0;
         const realFailures: SuiteCRealSample[] = [];
 
+        let doneB = 0;
         await runPool(jobs, opts.concurrency, async ({ c, rep }) => {
           const res = await runner.run({
             systemPrompt: `${sysBase}\n\n${hostPrelude(c.host)}`,
@@ -370,6 +395,10 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
               outputTokens: res.outputTokens,
               detail: { reason: "no-sprout-code-block", error: res.error },
             });
+            doneB += 1;
+            if (doneB % 6 === 0 || doneB === jobs.length) {
+              opts.onProgress?.(`[Suite B] ${key}: ${doneB}/${jobs.length} verified (firstShot=${firstShotPass}/${doneB})`);
+            }
             return;
           }
 
@@ -383,6 +412,11 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
             if (ver.commsOk) commsPass += 1;
           }
           if (ver.allPassed) firstShotPass += 1;
+
+          doneB += 1;
+          if (doneB % 6 === 0 || doneB === jobs.length) {
+            opts.onProgress?.(`[Suite B] ${key}: ${doneB}/${jobs.length} verified (firstShot=${firstShotPass}/${doneB})`);
+          }
 
           // Harvest real diagnostic failures into C-Real (capped at 12 per model|variant to keep C fast).
           if ((!ver.renderOk || ver.diagnosticCodes.length > 0) && ver.diagnosticText && realFailures.length < 12) {

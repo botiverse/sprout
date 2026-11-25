@@ -92,6 +92,41 @@ describe("@sprout/eval-ax datasets & spec invariants", () => {
     expect(extractSproutBlock("```ts\nconst x = 1;\n```")).toBeNull();
   });
 
+  it("triggers Suite A early-stop on an opened sprout component without needing a closing fence", async () => {
+    let sawStopWhen = false;
+    const partialUiRunner: ModelRunner = {
+      id: "mock:early-stop",
+      runtime: "mock",
+      model: "early-stop",
+      async run({ userPrompt, stopWhen }) {
+        const isProse = SUITE_A_CASES.some((c) => c.expected === "prose" && c.prompt === userPrompt);
+        if (isProse) {
+          expect(stopWhen?.("Here is a concise markdown table:\n| A | B |\n| - | - |")).toBe(false);
+          return { text: "Here is a concise markdown table:\n| A | B |\n| - | - |", latencyMs: 1 };
+        }
+        const prefix = "Sure! Here you go:\n```sprout\nexport default function Calc() {";
+        if (stopWhen?.(prefix)) {
+          sawStopWhen = true;
+          return { text: prefix, latencyMs: 1 };
+        }
+        return { text: `${prefix}\n  return <div/>;\n}\n\`\`\``, latencyMs: 1 };
+      },
+    };
+    const { report } = await runAxBenchmark({
+      runners: [partialUiRunner],
+      variants: ["V1"],
+      suites: ["A"],
+      repsA: 1,
+      repsB: 1,
+      repsD: 1,
+      concurrency: 4,
+      verifier: new QuickJSSurfaceVerifier(),
+    });
+    expect(sawStopWhen).toBe(true);
+    expect(report.suiteA["mock:early-stop|V1"]!.uiRecall.rate).toBe(1);
+    expect(report.suiteA["mock:early-stop|V1"]!.restraintAccuracy.rate).toBe(1);
+  });
+
   it("runs a full offline mock pass across Suites A, B, C, and D and generates a Markdown report", async () => {
     const validCard = `\`\`\`sprout
 export default function Ok() {

@@ -8,15 +8,18 @@
  * - Path B (cold cache): renders `<SproutFallbackView>` plain text (no premature spinner),
  *   hydrates only when intersecting the viewport, shows a subtle skeleton only if cold start > 1s,
  *   then fades in live UI once and emits `onStaticSnapshot` for local caching.
- * - Host-owned UX timers & status rows (`raft-design#1608`): 1s pending threshold, 5s in-place
- *   `Removed · Undo` list placeholders, modal irreversible stage confirmation with action-named
- *   primary button, inline under-input `ifSeq` conflict resolution, rule vs transport rejection
- *   separation, offline >5s read-only result mode, and unforgeable transparency row.
+ * - Host-owned UX timers & status rows (`raft-design#1616`): 1s pending threshold (faint passive
+ *   state inside the card, out-of-box status row outside), 5s delayed `list.remove` Undo rows
+ *   outside `[data-sprout-content]`, modal irreversible stage confirmation with action-named
+ *   primary button, out-of-box `ifSeq` conflict rows linked via `aria-describedby`, rule vs
+ *   transport rejection separation, >3 row folding, offline >5s read-only result mode, and
+ *   unforgeable transparency row.
  */
 import {
   forwardRef,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -35,6 +38,7 @@ import type {
   AnonymityMode,
   LocalPendingOp,
   OpConflictDetail,
+  VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   SharedOpRequest,
   SharedStateSpec,
@@ -48,14 +52,15 @@ import type {
 import type {
   Diagnostic,
   LocalOpMeta,
+  ResolveResource,
+  ResourcePolicy,
   SandboxPool,
   SproutRuntime,
   V2SurfaceFrame,
 } from "@sprout/core";
 import {
   DefaultHostChrome,
-  DefaultInlineConflict,
-  DefaultInlineRemoved,
+  HOST_TOKEN_CHIP_STYLE,
   deriveHostTransparency,
   deriveStageBadge,
   formatRejectCodeMessage,
@@ -63,13 +68,17 @@ import {
   formatTransportErrorMessage,
 } from "./hostState";
 import {
+  MAX_STAGE_NAME_CHARS,
+  formatHostToken,
   formatStageConfirmTitle,
   formatStageFallbackAction,
+  sanitizeHostDisplayText,
 } from "./hostText";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
 import type {
+  ConflictFieldMeta,
   HostChromeRenderProps,
   HostConflictNotice,
   HostDelayedRemoveItem,
@@ -142,16 +151,21 @@ export interface SproutViewProps {
   readonly delayedRemoveMs?: number;
   readonly pendingDelayMs?: number;
   readonly offlineReadOnlyDelayMs?: number;
+  /** Optional host resolver for remote `<img src>` URLs (default: only bounded inline PNG/JPEG/WebP). */
+  readonly resolveResource?: ResolveResource;
+  readonly resourcePolicy?: ResourcePolicy;
+  /** Optional explicit allowlist of `http(s)://origin` strings permitted on `<img src>` in `<SproutStaticView>`. */
+  readonly allowedImageOrigins?: readonly string[];
   readonly hydrateMode?: "auto" | "eager" | "on-interaction";
   readonly renderHostChrome?: (props: HostChromeRenderProps) => ReactNode;
-  /** Optional custom renderer for in-place list `"Removed · Undo"` placeholders. */
+  /** @deprecated All host action rows now render strictly outside `[data-sprout-content]` via `renderHostChrome`. */
   readonly renderInlineRemoved?: (
     item: HostDelayedRemoveItem,
     onUndo: (opId: string) => void,
     locale: SproutLocale,
     readOnly?: boolean,
   ) => ReactNode;
-  /** Optional custom renderer for inline under-input `ifSeq` conflict bars. */
+  /** @deprecated All host action rows now render strictly outside `[data-sprout-content]` via `renderHostChrome`. */
   readonly renderInlineConflict?: (
     conflict: HostConflictNotice,
     onUseMine: () => void,
@@ -173,7 +187,35 @@ export interface SproutViewProps {
   readonly onUpdateApp?: () => void;
 }
 
-interface InFlightOpRecord {
+type InputArgsKind = "string" | "event" | "value-obj";
+
+interface InputOpBinding {
+  readonly bindsInput: boolean;
+  readonly draftText?: string;
+  readonly draftKind?: "string" | "number";
+  readonly draftHandlerId?: string;
+  readonly draftEventKey?: string;
+  readonly draftArgsKind?: InputArgsKind;
+  readonly fromInputMismatch?: boolean;
+}
+
+interface ActiveDispatchInput {
+  readonly nodeId: string;
+  readonly text: string | undefined;
+  readonly handlerId: string;
+  readonly eventKey?: string;
+  readonly argsKind?: InputArgsKind;
+  readonly isTextChange: boolean;
+}
+
+interface ConflictProbeCapture {
+  readonly targetState: string;
+  capturedOp: SharedOpRequest | null;
+  readonly probeOpIds: string[];
+  readonly probeDelayedRemoveOpIds: string[];
+}
+
+interface InFlightOpRecord extends InputOpBinding {
   readonly opId: string;
   readonly state: string;
   readonly wireOp: SharedOpRequest;
@@ -192,13 +234,6 @@ interface PendingActivationClick {
   readonly seenSeq: number;
 }
 
-interface RemovedAnchor {
-  readonly anchorParentId?: string;
-  readonly anchorPrevSiblingId?: string | null;
-  readonly anchorNextSiblingId?: string | null;
-  readonly anchorIndex?: number;
-}
-
 interface ActiveStageConfirm extends HostPendingStageConfirm {
   readonly runtime: SproutRuntime;
 }
@@ -215,7 +250,7 @@ interface RuntimeBinding {
 }
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
-const INPUT_TAGS = new Set(["Input", "Textarea"]);
+const INPUT_TAGS = new Set(["Input", "Textarea", "input", "textarea"]);
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
 const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
 const EMPTY_TRANSPORTS: readonly HostTransportFailureNotice[] = [];
@@ -313,6 +348,7 @@ function isValidWarmCache(
   messageId: string,
   sourceHash: string,
   snapshot: ViewerSnapshot | undefined,
+  allowExternalImageUrls = false,
 ): initialSnapshot is StaticTreeSnapshot {
   if (!isPlainRecord(initialSnapshot)) return false;
   if (initialSnapshot.protocolVersion !== 2) return false;
@@ -346,7 +382,7 @@ function isValidWarmCache(
     return false;
   }
   if (!isPlainRecord(initialSnapshot.root)) return false;
-  return validateVNodeTree(initialSnapshot.root, catalog.policy).ok;
+  return validateVNodeTree(initialSnapshot.root, catalog.policy, { allowExternalImageUrls }).ok;
 }
 
 function isStageConfirmStillValid(
@@ -366,105 +402,311 @@ function isStageConfirmStillValid(
   return rt.getPendingOps().some((o) => o.opId === pending.opId);
 }
 
-function treeContainsId(nodes: readonly ProtocolVNode[] | undefined, id: string | undefined): boolean {
-  if (!nodes || !id) return false;
-  for (const n of nodes) {
-    if (typeof n === "string") continue;
-    if (n.id === id) return true;
-    if (n.children && treeContainsId(n.children, id)) return true;
-    if (n.slots) {
-      for (const slotNodes of Object.values(n.slots)) {
-        if (treeContainsId(slotNodes, id)) return true;
+function findVNodeItemLabel(
+  nodes: readonly ProtocolVNode[] | undefined,
+  targetNodeId?: string,
+): string | undefined {
+  if (!nodes || !targetNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): string | undefined => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (n.id === targetNodeId) {
+        // Only treat form-control labels as item names; buttons carry action verbs, never field names.
+        if (n.tag === "button" || n.tag === "Button") return undefined;
+        const props = isPlainRecord(n.props) ? n.props : null;
+        if (props) {
+          for (const k of ["label", "aria-label", "placeholder"] as const) {
+            const v = readOwnData(props, k);
+            if (typeof v === "string") {
+              const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+              if (clean) return clean;
+            }
+          }
+        }
+        return undefined;
       }
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const hit = walk(slotNodes);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes);
+}
+
+function extractVNodeDisplayText(node: ProtocolVNode): string {
+  if (typeof node === "string") return node;
+  if (node.tag === "button" || node.tag === "Button") return "";
+  if (node.children) {
+    for (const c of node.children) {
+      const text = extractVNodeDisplayText(c);
+      const clean = sanitizeHostDisplayText(text, MAX_STAGE_NAME_CHARS);
+      if (clean) return clean;
+    }
+  }
+  return "";
+}
+
+function resolveRemovedItemLabel(
+  rt: SproutRuntime,
+  preDispatchRoot: readonly ProtocolVNode[] | undefined,
+  stateName: string,
+  itemId: string,
+): string | undefined {
+  const st = rt.confirmedViewerSnapshot.states[stateName];
+  if (st && st.kind === "list" && Array.isArray(st.items)) {
+    const found = st.items.find((it) => it.id === itemId);
+    if (found) {
+      const val = found.value;
+      if (typeof val === "string") {
+        const clean = sanitizeHostDisplayText(val, MAX_STAGE_NAME_CHARS);
+        if (clean) return clean;
+      } else if (isPlainRecord(val)) {
+        for (const k of ["text", "title", "label", "name"] as const) {
+          const v = readOwnData(val, k);
+          if (typeof v === "string") {
+            const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+            if (clean) return clean;
+          }
+        }
+        for (const k of Object.keys(val)) {
+          const v = readOwnData(val, k);
+          if (typeof v === "string") {
+            const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+            if (clean) return clean;
+          }
+        }
+      }
+    }
+  }
+  if (preDispatchRoot && itemId) {
+    const keySuffix = `:k_${itemId}`;
+    const walk = (list: readonly ProtocolVNode[]): string | undefined => {
+      for (const n of list) {
+        if (typeof n === "string") continue;
+        if (n.id.endsWith(keySuffix) || n.id === `k_${itemId}`) {
+          const text = extractVNodeDisplayText(n);
+          if (text) return text;
+        }
+        if (n.children) {
+          const hit = walk(n.children);
+          if (hit) return hit;
+        }
+        if (n.slots) {
+          for (const slotNodes of Object.values(n.slots)) {
+            const hit = walk(slotNodes);
+            if (hit) return hit;
+          }
+        }
+      }
+      return undefined;
+    };
+    const found = walk(preDispatchRoot);
+    if (found) return found;
+  }
+  return sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined;
+}
+
+function findVNodeById(
+  nodes: readonly ProtocolVNode[] | undefined,
+  targetNodeId?: string,
+): ProtocolVElement | undefined {
+  if (!nodes || !targetNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): ProtocolVElement | undefined => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (n.id === targetNodeId) return n;
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const hit = walk(slotNodes);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes);
+}
+
+function findEventKeyForHandler(
+  nodes: readonly ProtocolVNode[] | undefined,
+  sourceNodeId: string | undefined,
+  handlerId: string,
+): string | undefined {
+  const el = findVNodeById(nodes, sourceNodeId);
+  if (!el || !isPlainRecord(el.events)) return undefined;
+  for (const [k, v] of Object.entries(el.events)) {
+    if (v === handlerId) return k;
+  }
+  return undefined;
+}
+
+function detectInputArgsKind(args: readonly unknown[]): InputArgsKind | undefined {
+  const first = args[0];
+  if (typeof first === "string") return "string";
+  if (isPlainRecord(first)) {
+    const direct = readOwnData(first, "value");
+    if (typeof direct === "string") return "value-obj";
+    const ev = readOwnData(first, "$event");
+    if (isPlainRecord(ev) && typeof readOwnData(ev, "value") === "string") return "event";
+  }
+  return undefined;
+}
+
+function isTextChangeEvent(args: readonly unknown[], eventKey: string | undefined): boolean {
+  if (eventKey) {
+    return eventKey === "valueChange" || eventKey === "change" || eventKey === "input";
+  }
+  const first = args[0];
+  if (typeof first === "string") return true;
+  if (isPlainRecord(first)) {
+    const ev = readOwnData(first, "$event");
+    if (isPlainRecord(ev)) {
+      const t = readOwnData(ev, "type");
+      return t === "change" || t === "input" || t === "compositionend";
     }
   }
   return false;
 }
 
-function locateRemovedListItemAnchor(
-  nodes: readonly ProtocolVNode[] | undefined,
-  itemId: string,
-  sourceNodeId?: string,
-): RemovedAnchor {
-  if (!nodes) return {};
-  const keySuffix = `:k_${itemId}`;
-
-  let keyMatch: RemovedAnchor | null = null;
-  let sourceAncestorMatch: RemovedAnchor | null = null;
-
-  const walk = (list: readonly ProtocolVNode[], parentId?: string): boolean => {
-    let subtreeHasSource = false;
-    for (let i = 0; i < list.length; i++) {
-      const n = list[i]!;
-      if (typeof n === "string") continue;
-      const isSource = sourceNodeId !== undefined && n.id === sourceNodeId;
-      let childHasSource = false;
-      if (n.children) childHasSource = walk(n.children, n.id) || childHasSource;
-      if (n.slots) {
-        for (const slotNodes of Object.values(n.slots)) {
-          childHasSource = walk(slotNodes, n.id) || childHasSource;
-        }
-      }
-      const prevEl = i > 0 ? list[i - 1] : undefined;
-      const nextEl = i + 1 < list.length ? list[i + 1] : undefined;
-      const anchor: RemovedAnchor = {
-        anchorParentId: parentId,
-        anchorPrevSiblingId: prevEl && typeof prevEl !== "string" ? prevEl.id : null,
-        anchorNextSiblingId: nextEl && typeof nextEl !== "string" ? nextEl.id : null,
-        anchorIndex: i,
-      };
-      if (parentId && (n.id.endsWith(keySuffix) || n.id === `k_${itemId}`)) {
-        keyMatch = anchor;
-      }
-      if (parentId && (isSource || childHasSource) && !sourceAncestorMatch) {
-        sourceAncestorMatch = anchor;
-      }
-      if (isSource || childHasSource) subtreeHasSource = true;
-    }
-    return subtreeHasSource;
-  };
-
-  walk(nodes);
-  return keyMatch ?? sourceAncestorMatch ?? {};
+function buildInputProbeArgs(
+  draftText: string,
+  argsKind: InputArgsKind | undefined,
+  eventKey: string | undefined,
+): readonly unknown[] {
+  if (argsKind === "string" || (!argsKind && eventKey === "valueChange")) {
+    return [draftText];
+  }
+  if (argsKind === "value-obj") {
+    return [{ value: draftText }];
+  }
+  return [{ $event: { type: eventKey === "input" ? "input" : "change", value: draftText } }];
 }
 
+function resolveLiveInputHandler(
+  nodes: readonly ProtocolVNode[] | undefined,
+  anchorNodeId: string,
+  preferredEventKey: string | undefined,
+):
+  | { readonly mounted: false }
+  | { readonly mounted: true; readonly handlerId?: string; readonly eventKey?: string } {
+  const el = findVNodeById(nodes, anchorNodeId);
+  if (!el || !INPUT_TAGS.has(el.tag)) return { mounted: false };
+  const events = isPlainRecord(el.events) ? el.events : null;
+  if (events) {
+    if (preferredEventKey) {
+      const preferred = readOwnData(events, preferredEventKey);
+      if (typeof preferred === "string" && preferred) {
+        return { mounted: true, handlerId: preferred, eventKey: preferredEventKey };
+      }
+    }
+    for (const key of ["valueChange", "change", "input"] as const) {
+      const hid = readOwnData(events, key);
+      if (typeof hid === "string" && hid) {
+        return { mounted: true, handlerId: hid, eventKey: key };
+      }
+    }
+  }
+  return { mounted: true };
+}
+
+function extractInputEventText(args: readonly unknown[]): string | undefined {
+  const first = args[0];
+  if (typeof first === "string") return first;
+  if (isPlainRecord(first)) {
+    const direct = readOwnData(first, "value");
+    if (typeof direct === "string") return direct;
+    const ev = readOwnData(first, "$event");
+    if (isPlainRecord(ev)) {
+      const evVal = readOwnData(ev, "value");
+      if (typeof evVal === "string") return evVal;
+    }
+  }
+  return undefined;
+}
+
+function matchOpToInputDraft(
+  wireOp: SharedOpRequest,
+  sourceNodeId: string | undefined,
+  activeInput: ActiveDispatchInput | null,
+): InputOpBinding {
+  if (
+    !activeInput ||
+    !activeInput.isTextChange ||
+    activeInput.text === undefined ||
+    !sourceNodeId ||
+    activeInput.nodeId !== sourceNodeId
+  ) {
+    return { bindsInput: false };
+  }
+  if (wireOp.op.type === "set") {
+    const val = wireOp.op.value;
+    if (typeof val === "string" && val === activeInput.text) {
+      return {
+        bindsInput: true,
+        draftText: activeInput.text,
+        draftKind: "string",
+        draftHandlerId: activeInput.handlerId,
+        draftEventKey: activeInput.eventKey,
+        draftArgsKind: activeInput.argsKind,
+      };
+    }
+    if (typeof val === "number" && Number.isFinite(val) && Number(activeInput.text) === val) {
+      return {
+        bindsInput: true,
+        draftText: activeInput.text,
+        draftKind: "number",
+        draftHandlerId: activeInput.handlerId,
+        draftEventKey: activeInput.eventKey,
+        draftArgsKind: activeInput.argsKind,
+      };
+    }
+  }
+  // Same input handler emitted a side-effect op whose value != input event value (e.g. `b.set("approved")`):
+  // do NOT attribute this op to the input's label, conflict outline, or live draft.
+  return { bindsInput: false, fromInputMismatch: true };
+}
+
+/**
+ * Matches ONLY when `sourceNodeId` itself is a text input/textarea in the rendered VNode tree.
+ * Never falls back to an unrelated sibling or first `<Input>` (e.g. button-triggered field edits).
+ */
 function locateConflictInputAnchor(
   nodes: readonly ProtocolVNode[] | undefined,
   sourceNodeId?: string,
 ): string | undefined {
-  if (!nodes) return sourceNodeId;
-  let firstInputId: string | undefined;
-  let exactInputId: string | undefined;
-  let siblingInputId: string | undefined;
-
-  const walk = (list: readonly ProtocolVNode[]): boolean => {
-    let containsSource = false;
-    let localInputId: string | undefined;
+  if (!nodes || !sourceNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): string | undefined => {
     for (const n of list) {
       if (typeof n === "string") continue;
-      if (INPUT_TAGS.has(n.tag)) {
-        if (!firstInputId) firstInputId = n.id;
-        if (!localInputId) localInputId = n.id;
-        if (sourceNodeId && n.id === sourceNodeId) exactInputId = n.id;
+      if (n.id === sourceNodeId) {
+        return INPUT_TAGS.has(n.tag) ? n.id : undefined;
       }
-      const isSrc = sourceNodeId !== undefined && n.id === sourceNodeId;
-      let childSrc = false;
-      if (n.children) childSrc = walk(n.children) || childSrc;
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
       if (n.slots) {
         for (const slotNodes of Object.values(n.slots)) {
-          childSrc = walk(slotNodes) || childSrc;
+          const hit = walk(slotNodes);
+          if (hit) return hit;
         }
       }
-      if (isSrc || childSrc) containsSource = true;
     }
-    if (containsSource && localInputId && !siblingInputId) {
-      siblingInputId = localInputId;
-    }
-    return containsSource;
+    return undefined;
   };
-
-  walk(nodes);
-  return exactInputId ?? siblingInputId ?? firstInputId ?? sourceNodeId;
+  return walk(nodes);
 }
 
 function resolveStageLockerName(
@@ -532,10 +774,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     delayedRemoveMs = LIST_REMOVE_UNDO_DELAY_MS,
     pendingDelayMs = PENDING_INDICATOR_DELAY_MS,
     offlineReadOnlyDelayMs = OFFLINE_READONLY_DELAY_MS,
+    resolveResource,
+    resourcePolicy,
+    allowedImageOrigins,
     hydrateMode = "auto",
     renderHostChrome,
-    renderInlineRemoved,
-    renderInlineConflict,
+    renderInlineRemoved: _renderInlineRemoved,
+    renderInlineConflict: _renderInlineConflict,
     loadCore = defaultLoadCore,
     onSharedOp,
     onDraft,
@@ -550,6 +795,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 ): ReactNode {
   const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
   const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
+  const hostIdBase = useId().replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0";
   const sourceHash = useMemo(() => computeSourceHash(source), [source]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -566,6 +812,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const evictedNeedsRefreshRef = useRef(false);
   const onlineRef = useRef(online);
   const pendingActivationRef = useRef<PendingActivationClick | null>(null);
+  const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
+  const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
+  const conflictProbeCaptureRef = useRef<ConflictProbeCapture | null>(null);
   const inFlightOpsRef = useRef<Map<string, InFlightOpRecord>>(new Map());
   const delayedTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStageConfirmRef = useRef<ActiveStageConfirm | null>(null);
@@ -594,9 +843,24 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     }
   }, [safeSnapshotProp]);
 
+  const effectiveAllowedImageOrigins = useMemo(() => {
+    if (allowedImageOrigins) return allowedImageOrigins;
+    if (!resolveResource || !resourcePolicy) return undefined;
+    const origins = [...(resourcePolicy.origins ?? []), ...(resourcePolicy.httpOrigins ?? [])];
+    return origins.length > 0 ? origins : undefined;
+  }, [allowedImageOrigins, resolveResource, resourcePolicy]);
+  const allowExternalImages = Boolean(effectiveAllowedImageOrigins?.length);
   const warmCacheValid = useMemo(
-    () => isValidWarmCache(initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp),
-    [initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp],
+    () =>
+      isValidWarmCache(
+        initialSnapshot,
+        catalog,
+        messageId,
+        sourceHash,
+        safeSnapshotProp,
+        allowExternalImages,
+      ),
+    [initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp, allowExternalImages],
   );
   const warmCacheStale =
     warmCacheValid &&
@@ -798,6 +1062,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     confirmIrreversibleStage,
     pendingDelayMs,
     delayedRemoveMs,
+    resolveResource,
+    resourcePolicy,
     effectiveReadOnly,
     streaming,
   });
@@ -840,6 +1106,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       confirmIrreversibleStage,
       pendingDelayMs,
       delayedRemoveMs,
+      resolveResource,
+      resourcePolicy,
       effectiveReadOnly,
       streaming,
     };
@@ -1096,6 +1364,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const rt = getLiveRuntime();
       // Per security review #3: strictly ignore imperative late acks for ops belonging to another card.
       if (!rt || !isKnownOpOnCurrentCard(opId, rt)) return;
+      const confirmedState =
+        inFlightOpsRef.current.get(opId)?.state ??
+        rt.getPendingOps().find((o) => o.opId === opId)?.state ??
+        transportFailuresRef.current.find((t) => t.retryOp.opId === opId)?.state;
       clearInFlightOp(opId);
       // Per review #16: a late ack clears any lingering transport retry bar for this `opId`.
       if (transportFailuresRef.current.some((t) => t.retryOp.opId === opId)) {
@@ -1109,8 +1381,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       let next: V2SurfaceFrame | null = null;
       try {
         next = rt.confirmSharedOp(opId, normalizedSnapshot);
-      } catch {
+      } catch (err) {
+        runtimeBindingsRef.current.get(rt)?.onDiagnostics?.([
+          {
+            code: "RUNTIME_ERROR",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ]);
         return;
+      }
+      // Clear any stale conflict notice for this state once a newer op on it confirms.
+      if (confirmedState && conflictNoticesRef.current.some((c) => c.state === confirmedState)) {
+        const remaining = conflictNoticesRef.current.filter((c) => c.state !== confirmedState);
+        conflictNoticesRef.current = remaining;
+        setConflictNotices(remaining);
       }
       applyRuntimeMutationFrame(rt, next);
       if (normalizedSnapshot) {
@@ -1126,18 +1410,23 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     ],
   );
 
-  const buildRuleRejectionMessage = useCallback(
-    (code: SproutOpRejectCode, stateName: string): string => {
+  const buildRuleRejectionInfo = useCallback(
+    (
+      code: SproutOpRejectCode,
+      stateName: string,
+    ): { readonly message: string; readonly closedBy: string | null; readonly isPoll: boolean } => {
       const rt = getLiveRuntime();
       const decl = rt?.declaration ?? null;
       const snap = rt?.projectedSnapshot ?? null;
       const spec = decl?.shared[stateName];
       const closedBy =
         code === "stage_locked" ? resolveStageLockerName(decl, snap, stateName) : null;
-      return formatRejectCodeMessage(code, cbRef.current.locale, {
+      const isPoll = spec?.kind === "perUser";
+      return {
+        message: formatRejectCodeMessage(code, cbRef.current.locale, { closedBy, isPoll }),
         closedBy,
-        isPoll: spec?.kind === "perUser",
-      });
+        isPoll,
+      };
     },
     [getLiveRuntime],
   );
@@ -1163,8 +1452,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const next = rt.rejectSharedOp(opId, code, _message, conflict);
       applyRuntimeMutationFrame(rt, next);
       const stateName = rec?.state ?? pendingBefore?.state ?? "";
-      // Per raft-design#1608: `conflict` NEVER goes into the rejection row; it anchors inline under the input,
-      // and multiple fields can hold independent conflict drafts simultaneously.
+      // Per raft-design#1616: `conflict` renders strictly outside `[data-sprout-content]`
+      // in host chrome (one row per conflicting field, with passive marker on the in-card input).
       if (code === "conflict") {
         setRuleRejection(null);
         if (rec) {
@@ -1174,12 +1463,23 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             currentValue: curState && "value" in curState ? curState.value : null,
             updatedBy: curState && "updatedBy" in curState ? curState.updatedBy : null,
           };
-          const anchorNodeId = locateConflictInputAnchor(
-            lastRenderedRootRef.current ?? preDispatchRootRef.current,
-            rec.sourceNodeId,
-          );
+          const rootForLookup = lastRenderedRootRef.current ?? preDispatchRootRef.current;
+          const anchorNodeId = rec.bindsInput
+            ? locateConflictInputAnchor(rootForLookup, rec.sourceNodeId)
+            : undefined;
+          const itemLabel =
+            (anchorNodeId ? findVNodeItemLabel(rootForLookup, anchorNodeId) : undefined) ??
+            (sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined);
+          const draftValue = anchorNodeId ? rec.draftText : undefined;
+          const draftKind = anchorNodeId ? rec.draftKind : undefined;
           const entry: HostConflictNotice = {
             state: stateName,
+            itemLabel,
+            draftValue,
+            draftKind,
+            draftHandlerId: anchorNodeId ? rec.draftHandlerId : undefined,
+            draftEventKey: anchorNodeId ? rec.draftEventKey : undefined,
+            draftArgsKind: anchorNodeId ? rec.draftArgsKind : undefined,
             conflict: fallbackConflict,
             originalOp: rec.wireOp,
             sourceNodeId: rec.sourceNodeId,
@@ -1194,12 +1494,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         }
         return;
       }
+      const ruleItemLabel =
+        (!rec?.fromInputMismatch
+          ? findVNodeItemLabel(lastRenderedRootRef.current ?? preDispatchRootRef.current, rec?.sourceNodeId)
+          : undefined) ?? (sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined);
+      const rejInfo = buildRuleRejectionInfo(code, stateName);
       // Never wipe unrelated open conflict drafts on a non-conflict rule rejection.
       setRuleRejection({
         kind: "rule",
         code,
         state: stateName,
-        message: buildRuleRejectionMessage(code, stateName),
+        itemLabel: ruleItemLabel,
+        message: rejInfo.message,
+        closedBy: rejInfo.closedBy,
+        isPoll: rejInfo.isPoll,
       });
     },
     [
@@ -1207,7 +1515,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       isKnownOpOnCurrentCard,
       clearInFlightOp,
       applyRuntimeMutationFrame,
-      buildRuleRejectionMessage,
+      buildRuleRejectionInfo,
     ],
   );
 
@@ -1226,12 +1534,24 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       applyRuntimeMutationFrame(rt, next);
       if (!rec) return;
       // Never wipe open conflict drafts or prior failed transport ops (preserve each independently).
+      const transportItemLabel =
+        (!rec.fromInputMismatch
+          ? findVNodeItemLabel(lastRenderedRootRef.current ?? preDispatchRootRef.current, rec.sourceNodeId)
+          : undefined) ?? (sanitizeHostDisplayText(rec.state, MAX_STAGE_NAME_CHARS) || undefined);
       const entry: HostTransportFailureNotice = {
         kind: "transport",
         state: rec.state,
+        itemLabel: transportItemLabel,
         message: formatTransportErrorMessage(cbRef.current.locale),
         retryOp: rec.wireOp,
         sourceNodeId: rec.sourceNodeId,
+        bindsInput: rec.bindsInput,
+        draftText: rec.draftText,
+        draftKind: rec.draftKind,
+        draftHandlerId: rec.draftHandlerId,
+        draftEventKey: rec.draftEventKey,
+        draftArgsKind: rec.draftArgsKind,
+        fromInputMismatch: rec.fromInputMismatch,
       };
       const nextTransports = [
         ...transportFailuresRef.current.filter((t) => t.retryOp.opId !== opId),
@@ -1250,6 +1570,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       meta: LocalOpMeta,
       explicitBinding?: RuntimeBinding,
       isUnmountFlush = false,
+      explicitInputBinding?: InputOpBinding,
     ) => {
       const binding = explicitBinding ?? runtimeBindingsRef.current.get(rt);
       // Per security review #1 (r3): NEVER emit through another card/actor's callback or across
@@ -1270,12 +1591,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const isStage = spec?.kind === "stage";
       // Per Kirby's UI spec: `counter` ops do NOT show "Saving..." (tiny number); `stage` shows immediately.
       const trackPending = spec?.kind !== "counter";
+      const inputBinding =
+        explicitInputBinding ??
+        matchOpToInputDraft(wireOp, meta.localOp.sourceNodeId, activeDispatchInputRef.current);
 
       const rec: InFlightOpRecord = {
         opId: wireOp.opId,
         state: wireOp.state,
         wireOp,
         sourceNodeId: meta.localOp.sourceNodeId,
+        ...inputBinding,
         isStage,
         trackPending,
         visible: isStage,
@@ -1508,6 +1833,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           reducedMotion: initialReducedMotionRef.current,
           colorScheme: initialColorSchemeRef.current,
           delayedRemoveMs: cbRef.current.delayedRemoveMs,
+          resolveResource: cbRef.current.resolveResource,
+          resourcePolicy: cbRef.current.resourcePolicy,
           // Per review r4 #3: share the exact same epoch clock (`Date.now`) between guest
           // timers and host `tick()` / `schedule()` so `nextAt - now` never overflows 2^31.
           now: () => Date.now(),
@@ -1515,6 +1842,15 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             onSharedOp: (wireOp, meta) => {
               if (committedIdentityRef.current !== capturedIdentityKey) return;
               if (!flushingOnUnmount && runtimeRef.current !== rt) return;
+              const probe = conflictProbeCaptureRef.current;
+              if (probe) {
+                probe.probeOpIds.push(wireOp.opId);
+                if (wireOp.state === probe.targetState) {
+                  probe.capturedOp = wireOp;
+                }
+                return;
+              }
+              activeDispatchEmittedOpsRef.current?.set(wireOp.state, wireOp);
               if (
                 !flushingOnUnmount &&
                 meta.isIrreversibleStageTransition &&
@@ -1561,19 +1897,38 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               if (runtimeRef.current !== rt || committedIdentityRef.current !== capturedIdentityKey) {
                 return;
               }
+              if (conflictProbeCaptureRef.current) return;
               rejectedInDispatchRef.current = true;
               if (rej.code === "conflict") {
                 setRuleRejection(null);
                 return;
               }
+              // When the user is editing a conflicting input and the card's handler emits an invalid
+              // value for that same state, the conflict row switches to Kirby's unaccepted-draft copy
+              // instead of stacking a duplicate rule-rejection row.
+              const activeInput = activeDispatchInputRef.current;
+              if (
+                activeInput?.isTextChange &&
+                conflictNoticesRef.current.some(
+                  (c) => c.state === rej.state && c.anchorNodeId === activeInput.nodeId,
+                )
+              ) {
+                return;
+              }
               // Never clear open conflict drafts or transport failures on an unrelated rule rejection.
+              const localItemLabel =
+                findVNodeItemLabel(preDispatchRootRef.current ?? lastRenderedRootRef.current, sourceNodeId) ??
+                (sanitizeHostDisplayText(rej.state, MAX_STAGE_NAME_CHARS) || undefined);
+              const rejInfo = buildRuleRejectionInfo(rej.code, rej.state);
               setRuleRejection({
                 kind: "rule",
                 code: rej.code,
                 state: rej.state,
-                message: buildRuleRejectionMessage(rej.code, rej.state),
+                itemLabel: localItemLabel,
+                message: rejInfo.message,
+                closedBy: rejInfo.closedBy,
+                isPoll: rejInfo.isPoll,
               });
-              void sourceNodeId;
             },
             onDelayedRemoveQueued: (localOp: LocalPendingOp) => {
               if (
@@ -1583,21 +1938,26 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               ) {
                 return;
               }
+              if (conflictProbeCaptureRef.current) {
+                conflictProbeCaptureRef.current.probeDelayedRemoveOpIds.push(localOp.opId);
+                return;
+              }
               const itemId =
                 localOp.op.type === "remove" && "id" in localOp.op ? localOp.op.id : "";
               const delay = Math.max(0, cbRef.current.delayedRemoveMs);
-              const anchor = locateRemovedListItemAnchor(
+              const itemLabel = resolveRemovedItemLabel(
+                rt,
                 preDispatchRootRef.current ?? lastRenderedRootRef.current,
+                localOp.state,
                 itemId,
-                localOp.sourceNodeId,
               );
               const entry: HostDelayedRemoveItem = {
                 opId: localOp.opId,
                 state: localOp.state,
                 itemId,
+                itemLabel,
                 enqueuedAt: localOp.enqueuedAt,
                 expiresAt: localOp.enqueuedAt + delay,
-                ...anchor,
               };
               setDelayedRemoves((prev) => [...prev.filter((d) => d.opId !== localOp.opId), entry]);
               const timer = setTimeout(() => {
@@ -1631,11 +1991,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               setDelayedRemoves((prev) => prev.filter((d) => d.opId !== localOp.opId));
             },
             onDraft: (text) => {
+              if (conflictProbeCaptureRef.current) return;
               if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
                 binding.onDraft?.(text);
               }
             },
             onOpenLink: (url) => {
+              if (conflictProbeCaptureRef.current) return;
               if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
                 binding.onOpenLink?.(url);
               }
@@ -1794,9 +2156,27 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         const sameTree = JSON.stringify(res.frame.root) === pendingClick.seenRootJson;
         if (sameSeq && sameTree && !cbRef.current.effectiveReadOnly && !streaming) {
           preDispatchRootRef.current = res.frame.root;
-          const disp = rt.dispatch(pendingClick.handlerId, pendingClick.args, {
-            expectedRevision: res.frame.revision,
-          });
+          const pendingEventKey = findEventKeyForHandler(
+            res.frame.root,
+            pendingClick.sourceNodeId,
+            pendingClick.handlerId,
+          );
+          activeDispatchInputRef.current = {
+            nodeId: pendingClick.sourceNodeId,
+            text: extractInputEventText(pendingClick.args),
+            handlerId: pendingClick.handlerId,
+            eventKey: pendingEventKey,
+            argsKind: detectInputArgsKind(pendingClick.args),
+            isTextChange: isTextChangeEvent(pendingClick.args, pendingEventKey),
+          };
+          let disp: ReturnType<SproutRuntime["dispatch"]>;
+          try {
+            disp = rt.dispatch(pendingClick.handlerId, pendingClick.args, {
+              expectedRevision: res.frame.revision,
+            });
+          } finally {
+            activeDispatchInputRef.current = null;
+          }
           if (disp.frame) applyFrameUpdate(rt, disp.frame);
           if (disp.diagnostics.length > 0) binding?.onDiagnostics?.(disp.diagnostics);
           if (disp.error) {
@@ -1980,9 +2360,28 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
       preDispatchRootRef.current = effectiveFrame?.root ?? lastRenderedRootRef.current;
       rejectedInDispatchRef.current = false;
-      const res = rt.dispatch(handlerId, args, {
-        expectedRevision: effectiveFrame?.revision,
-      });
+      const eventKey = findEventKeyForHandler(preDispatchRootRef.current, sourceNodeId, handlerId);
+      const argsKind = detectInputArgsKind(args);
+      const textChange = isTextChangeEvent(args, eventKey);
+      const emittedOps = new Map<string, SharedOpRequest>();
+      activeDispatchInputRef.current = {
+        nodeId: sourceNodeId,
+        text: extractInputEventText(args),
+        handlerId,
+        eventKey,
+        argsKind,
+        isTextChange: textChange,
+      };
+      activeDispatchEmittedOpsRef.current = emittedOps;
+      let res: ReturnType<SproutRuntime["dispatch"]>;
+      try {
+        res = rt.dispatch(handlerId, args, {
+          expectedRevision: effectiveFrame?.revision,
+        });
+      } finally {
+        activeDispatchInputRef.current = null;
+        activeDispatchEmittedOpsRef.current = null;
+      }
       if (res.frame) applyFrameUpdate(rt, res.frame);
       if (res.diagnostics.length > 0) {
         runtimeBindingsRef.current.get(rt)?.onDiagnostics?.(res.diagnostics);
@@ -2005,6 +2404,43 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             : "This card just updated — please try again.",
         );
         return false;
+      }
+      // Per review r4 #2 & Kirby msg=c930ff5b: track whether the card's input handler actually
+      // emitted an accepted op for each conflicting state bound to this input. If not, hide
+      // "Use mine" and tell the user the card doesn't accept the current draft; restore it
+      // once the draft changes to a value the handler accepts.
+      if (textChange && conflictNoticesRef.current.some((c) => c.anchorNodeId === sourceNodeId)) {
+        let changed = false;
+        const nextList = conflictNoticesRef.current.map((c) => {
+          if (c.anchorNodeId !== sourceNodeId) return c;
+          const acceptedOp = emittedOps.get(c.state);
+          const nextUnaccepted = acceptedOp === undefined;
+          const nextOp = acceptedOp ?? c.originalOp;
+          const nextEventKey = eventKey ?? c.draftEventKey;
+          const nextArgsKind = argsKind ?? c.draftArgsKind;
+          if (
+            c.draftUnaccepted !== nextUnaccepted ||
+            c.originalOp !== nextOp ||
+            c.draftHandlerId !== handlerId ||
+            c.draftEventKey !== nextEventKey ||
+            c.draftArgsKind !== nextArgsKind
+          ) {
+            changed = true;
+            return {
+              ...c,
+              draftUnaccepted: nextUnaccepted,
+              originalOp: nextOp,
+              draftHandlerId: handlerId,
+              draftEventKey: nextEventKey,
+              draftArgsKind: nextArgsKind,
+            };
+          }
+          return c;
+        });
+        if (changed) {
+          conflictNoticesRef.current = nextList;
+          setConflictNotices(nextList);
+        }
       }
       return !rejectedInDispatchRef.current;
     },
@@ -2041,19 +2477,35 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       });
       if (res.ok) {
         applyRuntimeMutationFrame(rt, res.frame);
-        dispatchWireOpToHost(rt, res.wireOp, res.meta);
+        dispatchWireOpToHost(rt, res.wireOp, res.meta, undefined, false, {
+          bindsInput: notice.bindsInput === true,
+          draftText: notice.draftText,
+          draftKind: notice.draftKind,
+          draftHandlerId: notice.draftHandlerId,
+          draftEventKey: notice.draftEventKey,
+          draftArgsKind: notice.draftArgsKind,
+          fromInputMismatch: notice.fromInputMismatch,
+        });
       } else {
         applyRuntimeMutationFrame(rt, res.frame);
         if (res.rejection.code === "conflict") {
           // Per review #10: never silently drop the user's draft if a retry hits a newer seq;
           // restore an inline conflict bar so the user can still choose "Use mine" or "Use theirs".
           const latest = rt.confirmedViewerSnapshot.states[notice.state];
-          const anchorNodeId = locateConflictInputAnchor(
-            lastRenderedRootRef.current ?? preDispatchRootRef.current,
-            notice.sourceNodeId,
-          );
+          const anchorNodeId = notice.bindsInput
+            ? locateConflictInputAnchor(
+                lastRenderedRootRef.current ?? preDispatchRootRef.current,
+                notice.sourceNodeId,
+              )
+            : undefined;
           const restored: HostConflictNotice = {
             state: notice.state,
+            itemLabel: notice.itemLabel,
+            draftValue: anchorNodeId ? notice.draftText : undefined,
+            draftKind: anchorNodeId ? notice.draftKind : undefined,
+            draftHandlerId: anchorNodeId ? notice.draftHandlerId : undefined,
+            draftEventKey: anchorNodeId ? notice.draftEventKey : undefined,
+            draftArgsKind: anchorNodeId ? notice.draftArgsKind : undefined,
             conflict: {
               currentSeq: latest && "seq" in latest && typeof latest.seq === "number" ? latest.seq : 0,
               currentValue: latest && "value" in latest ? latest.value : null,
@@ -2073,16 +2525,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           conflictNoticesRef.current = nextConflicts;
           setConflictNotices(nextConflicts);
         } else {
+          const rejInfo = buildRuleRejectionInfo(res.rejection.code, res.rejection.state);
           setRuleRejection({
             kind: "rule",
             code: res.rejection.code,
             state: res.rejection.state,
-            message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
+            itemLabel: notice.itemLabel,
+            message: rejInfo.message,
+            closedBy: rejInfo.closedBy,
+            isPoll: rejInfo.isPoll,
           });
         }
       }
     },
-    [getLiveRuntime, applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionMessage],
+    [getLiveRuntime, applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionInfo],
   );
 
   const handleDismissRejection = useCallback((opId?: string) => {
@@ -2103,28 +2559,96 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (cbRef.current.effectiveReadOnly || !onlineRef.current) return;
       const list = conflictNoticesRef.current;
       const c = targetState ? list.find((item) => item.state === targetState) : list[0];
-      if (!c) return;
+      if (!c || c.draftUnaccepted) return;
       const rt = getLiveRuntime();
       if (!rt) return;
       // Synchronously remove from ref first so same-tick double clicks cannot emit two ops.
       const remaining = list.filter((item) => item.state !== c.state);
       conflictNoticesRef.current = remaining;
-      const freshOpId = `${c.originalOp.opId}_r${++retrySeqRef.current}`;
+
+      // Per review r4 #2 & Kirby msg=c930ff5b: when bound to a mounted input, re-run the input's
+      // own handler against the user's current draft in probe-capture mode and submit ONLY the op
+      // the card's handler emits for `c.state` (cancelling all probe pending ops in `finally`).
+      // Host never synthesizes or coerces a value that the card's handler wouldn't write.
+      let opToSubmit: SharedOpRequest = c.originalOp;
+      let probeFrame: V2SurfaceFrame | null = null;
+      if (c.anchorNodeId) {
+        const liveHandler = resolveLiveInputHandler(
+          lastRenderedRootRef.current,
+          c.anchorNodeId,
+          c.draftEventKey,
+        );
+        if (liveHandler.mounted) {
+          if (!liveHandler.handlerId) {
+            const restored = [...remaining, { ...c, draftUnaccepted: true }];
+            conflictNoticesRef.current = restored;
+            setConflictNotices(restored);
+            return;
+          }
+          const probeArgs = buildInputProbeArgs(
+            c.draftValue ?? "",
+            c.draftArgsKind,
+            liveHandler.eventKey ?? c.draftEventKey,
+          );
+          const probe: ConflictProbeCapture = {
+            targetState: c.state,
+            capturedOp: null,
+            probeOpIds: [],
+            probeDelayedRemoveOpIds: [],
+          };
+          conflictProbeCaptureRef.current = probe;
+          let probeError = false;
+          try {
+            const disp = rt.dispatch(liveHandler.handlerId, probeArgs);
+            if (disp.frame) probeFrame = disp.frame;
+            probeError = Boolean(disp.error);
+          } finally {
+            conflictProbeCaptureRef.current = null;
+            for (const pid of probe.probeOpIds) {
+              const f = rt.cancelPendingOp(pid);
+              if (f) probeFrame = f;
+            }
+            for (const did of probe.probeDelayedRemoveOpIds) {
+              const f = rt.undoDelayedRemove(did);
+              if (f) probeFrame = f;
+            }
+          }
+          if (probeError || !probe.capturedOp) {
+            if (probeFrame) applyRuntimeMutationFrame(rt, probeFrame);
+            const restored = [...remaining, { ...c, draftUnaccepted: true }];
+            conflictNoticesRef.current = restored;
+            setConflictNotices(restored);
+            return;
+          }
+          opToSubmit = probe.capturedOp;
+        }
+      }
+
+      const freshOpId = `${opToSubmit.opId}_r${++retrySeqRef.current}`;
       const res = rt.submitHostOp(
-        { ...c.originalOp, opId: freshOpId, ifSeq: c.conflict.currentSeq },
+        { ...opToSubmit, opId: freshOpId, ifSeq: c.conflict.currentSeq },
         { sourceNodeId: c.sourceNodeId, opId: freshOpId },
       );
       if (res.ok) {
         setConflictNotices(remaining);
-        applyRuntimeMutationFrame(rt, res.frame);
-        dispatchWireOpToHost(rt, res.wireOp, res.meta);
+        applyRuntimeMutationFrame(rt, res.frame ?? probeFrame);
+        dispatchWireOpToHost(rt, res.wireOp, res.meta, undefined, false, {
+          bindsInput: c.anchorNodeId !== undefined,
+          draftText: c.draftValue,
+          draftKind: c.draftKind,
+          draftHandlerId: c.draftHandlerId,
+          draftEventKey: c.draftEventKey,
+          draftArgsKind: c.draftArgsKind,
+          fromInputMismatch: c.anchorNodeId === undefined && c.sourceNodeId !== undefined,
+        });
       } else {
-        applyRuntimeMutationFrame(rt, res.frame);
+        applyRuntimeMutationFrame(rt, res.frame ?? probeFrame);
         if (res.rejection.code === "conflict") {
           // Preserve user's draft and refresh the conflict detail against the latest confirmed state.
           const latest = rt.confirmedViewerSnapshot.states[c.state];
           const refreshed: HostConflictNotice = {
             ...c,
+            originalOp: opToSubmit,
             conflict: {
               currentSeq:
                 latest && "seq" in latest && typeof latest.seq === "number"
@@ -2142,17 +2666,38 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           setConflictNotices(restored);
         } else {
           setConflictNotices(remaining);
+          const rejInfo = buildRuleRejectionInfo(res.rejection.code, res.rejection.state);
           setRuleRejection({
             kind: "rule",
             code: res.rejection.code,
             state: res.rejection.state,
-            message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
+            itemLabel: c.itemLabel,
+            message: rejInfo.message,
+            closedBy: rejInfo.closedBy,
+            isPoll: rejInfo.isPoll,
           });
         }
       }
     },
-    [getLiveRuntime, applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionMessage],
+    [getLiveRuntime, applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionInfo],
   );
+
+  const handleConflictDraftChange = useCallback((nodeId: string, nextValue: string) => {
+    const list = conflictNoticesRef.current;
+    if (!list.some((c) => c.anchorNodeId === nodeId)) return;
+    const nextList = list.map((c) => {
+      if (c.anchorNodeId !== nodeId) return c;
+      const liveHandler = resolveLiveInputHandler(lastRenderedRootRef.current, nodeId, c.draftEventKey);
+      const inert = liveHandler.mounted && !liveHandler.handlerId;
+      return {
+        ...c,
+        draftValue: nextValue,
+        ...(inert ? { draftUnaccepted: true } : {}),
+      };
+    });
+    conflictNoticesRef.current = nextList;
+    setConflictNotices(nextList);
+  }, []);
 
   const handleConflictUseTheirs = useCallback(
     (targetState?: string) => {
@@ -2228,7 +2773,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
       if (!anchor) return;
       const href = anchor.getAttribute("href");
-      if (!href || href.startsWith("#")) return;
+      if (!href) return;
+      if (href.startsWith("#")) {
+        if (event.type === "auxclick") event.preventDefault();
+        return;
+      }
       event.preventDefault();
       // Per review #8: never open links from an unreconciled pre-hydration warm cache.
       if (!streaming && !effectiveReadOnly && !isPreHydrationWarmCache && isSafeHttpUrl(href)) {
@@ -2238,35 +2787,50 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [streaming, effectiveReadOnly, isPreHydrationWarmCache],
   );
 
-  // Split inline-anchored items (rendered in place inside the tree) from unanchored fallbacks
-  const activeRootNodes = useMemo<readonly ProtocolVNode[] | undefined>(
+  // Per raft-design#1616: ALL host actions (conflicts, delayed removes, rejections, retries)
+  // render strictly outside `[data-sprout-content]` in `[data-sprout-frame-footer]`. Inside the
+  // card we pass only passive `conflictNodeIds` + `conflictDescribedBy` (neutral outline +
+  // `aria-describedby` pointing to the out-of-box conflict explanation, never `aria-invalid`).
+  const addressedConflicts = useMemo<readonly HostConflictNotice[]>(
     () =>
-      effectiveFrame?.root ??
-      (effectiveEvictedSnapshot
-        ? [effectiveEvictedSnapshot.root]
-        : canUseWarmCache && initialSnapshot
-          ? [initialSnapshot.root]
-          : undefined),
-    [effectiveFrame, effectiveEvictedSnapshot, canUseWarmCache, initialSnapshot],
+      effectiveConflictNotices.map((c, idx) =>
+        c.descriptionId ? c : { ...c, descriptionId: `sp_cf_${hostIdBase}_${idx}` },
+      ),
+    [effectiveConflictNotices, hostIdBase],
   );
-
-  const inlineDelayedRemoves = useMemo(
-    () => effectiveDelayedRemoves.filter((d) => treeContainsId(activeRootNodes, d.anchorParentId)),
-    [effectiveDelayedRemoves, activeRootNodes],
-  );
-  const unanchoredDelayedRemoves = useMemo(
-    () => effectiveDelayedRemoves.filter((d) => !treeContainsId(activeRootNodes, d.anchorParentId)),
-    [effectiveDelayedRemoves, activeRootNodes],
-  );
-
-  const inlineConflicts = useMemo(
-    () => effectiveConflictNotices.filter((c) => treeContainsId(activeRootNodes, c.anchorNodeId)),
-    [effectiveConflictNotices, activeRootNodes],
-  );
-  const unanchoredConflicts = useMemo(
-    () => effectiveConflictNotices.filter((c) => !treeContainsId(activeRootNodes, c.anchorNodeId)),
-    [effectiveConflictNotices, activeRootNodes],
-  );
+  const { conflictNodeIds, conflictDescribedBy, conflictFields } = useMemo(() => {
+    if (addressedConflicts.length === 0) {
+      return {
+        conflictNodeIds: new Set<string>() as ReadonlySet<string>,
+        conflictDescribedBy: undefined as Readonly<Record<string, string>> | undefined,
+        conflictFields: undefined as Readonly<Record<string, ConflictFieldMeta>> | undefined,
+      };
+    }
+    const ids = new Set<string>();
+    const descMap: Record<string, string> = {};
+    const fieldMap: Record<string, ConflictFieldMeta> = {};
+    for (const c of addressedConflicts) {
+      if (c.anchorNodeId) {
+        ids.add(c.anchorNodeId);
+        const prevDesc = descMap[c.anchorNodeId];
+        const nextDesc = c.descriptionId
+          ? prevDesc
+            ? `${prevDesc} ${c.descriptionId}`
+            : c.descriptionId
+          : prevDesc;
+        if (nextDesc) descMap[c.anchorNodeId] = nextDesc;
+        fieldMap[c.anchorNodeId] = {
+          describedBy: nextDesc,
+          draft: c.draftValue ?? fieldMap[c.anchorNodeId]?.draft,
+        };
+      }
+    }
+    return {
+      conflictNodeIds: ids as ReadonlySet<string>,
+      conflictDescribedBy: Object.keys(descMap).length > 0 ? descMap : undefined,
+      conflictFields: Object.keys(fieldMap).length > 0 ? fieldMap : undefined,
+    };
+  }, [addressedConflicts]);
 
   const effectiveDeclaration = effectiveDeclarationState ?? propDeclaration ?? null;
   const matchedLiveRuntime =
@@ -2312,9 +2876,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     rejection: primaryRejection,
     ruleRejection: effectiveRuleRejection,
     transportFailures: effectiveTransportFailures,
-    conflict: unanchoredConflicts[0] ?? null,
-    conflicts: unanchoredConflicts,
-    delayedRemoves: unanchoredDelayedRemoves,
+    conflict: addressedConflicts[0] ?? null,
+    conflicts: addressedConflicts,
+    delayedRemoves: effectiveDelayedRemoves,
     pendingStageConfirm: effectivePendingStageConfirm,
     transparency,
     onRetryTransport: handleRetryTransport,
@@ -2339,51 +2903,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         {footer}
       </>
     ) : undefined;
-
-  const renderRemovedNode = useCallback(
-    (item: HostDelayedRemoveItem) =>
-      renderInlineRemoved ? (
-        renderInlineRemoved(item, handleUndoDelayedRemove, locale, effectiveReadOnly)
-      ) : (
-        <DefaultInlineRemoved
-          key={`rm_${item.opId}`}
-          item={item}
-          locale={locale}
-          readOnly={effectiveReadOnly}
-          onUndo={handleUndoDelayedRemove}
-        />
-      ),
-    [renderInlineRemoved, handleUndoDelayedRemove, locale, effectiveReadOnly],
-  );
-
-  const renderConflictNode = useCallback(
-    (c: HostConflictNotice) =>
-      renderInlineConflict ? (
-        renderInlineConflict(
-          c,
-          () => handleConflictKeepMine(c.state),
-          () => handleConflictUseTheirs(c.state),
-          locale,
-          effectiveReadOnly,
-        )
-      ) : (
-        <DefaultInlineConflict
-          key={`cf_${c.state}`}
-          conflict={c}
-          locale={locale}
-          readOnly={effectiveReadOnly}
-          onUseMine={() => handleConflictKeepMine(c.state)}
-          onUseTheirs={() => handleConflictUseTheirs(c.state)}
-        />
-      ),
-    [
-      renderInlineConflict,
-      handleConflictKeepMine,
-      handleConflictUseTheirs,
-      locale,
-      effectiveReadOnly,
-    ],
-  );
 
   if (isUnknownCatalogVersion) {
     return (
@@ -2435,13 +2954,72 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     );
   }
 
-  const statusNode = effectiveHostNotice
-    ? effectiveHostNotice
-    : streaming
-      ? locale === "zh"
-        ? "生成预览中…"
-        : "Streaming preview…"
-      : null;
+  // Per raft-design#1616 & #1618: host status messages (streaming, >1s pending saves naming
+  // items in `<bdi>` chips, host errors) live strictly outside `[data-sprout-content]`.
+  const statusNodes: ReactNode[] = [];
+  if (effectiveHostNotice) {
+    statusNodes.push(<span key="notice">{effectiveHostNotice}</span>);
+  } else if (streaming) {
+    statusNodes.push(<span key="stream">{locale === "zh" ? "生成预览中…" : "Streaming preview…"}</span>);
+  }
+  if (
+    visiblePendingStates.size > 0 ||
+    visiblePendingNodeIds.size > 0 ||
+    visibleStagePendingNodeIds.size > 0
+  ) {
+    const pendingLabels: string[] = [];
+    for (const stName of visiblePendingStates) {
+      const clean = formatHostToken(stName, MAX_STAGE_NAME_CHARS, true);
+      if (clean) pendingLabels.push(clean);
+    }
+    if (pendingLabels.length > 0) {
+      const shown = pendingLabels.slice(0, 3);
+      const extra = pendingLabels.length - shown.length;
+      const chips: ReactNode[] = [];
+      for (let idx = 0; idx < shown.length; idx++) {
+        if (idx > 0) chips.push(locale === "zh" ? "、" : ", ");
+        chips.push(
+          <bdi key={`p_${idx}`} data-sprout-host-token="" style={HOST_TOKEN_CHIP_STYLE}>
+            {shown[idx]}
+          </bdi>,
+        );
+      }
+      statusNodes.push(
+        <span key="pending">
+          {locale === "zh" ? (
+            extra > 0 ? (
+              <>
+                {chips} 等 {pendingLabels.length} 项保存中…
+              </>
+            ) : (
+              <>{chips} 保存中…</>
+            )
+          ) : extra > 0 ? (
+            <>
+              Saving {chips} (+{extra} more)…
+            </>
+          ) : (
+            <>Saving {chips}…</>
+          )}
+        </span>,
+      );
+    } else {
+      statusNodes.push(
+        <span key="pending">{locale === "zh" ? "有改动正在保存…" : "Saving changes…"}</span>,
+      );
+    }
+  }
+  const statusNode: ReactNode =
+    statusNodes.length === 0
+      ? null
+      : statusNodes.length === 1
+        ? statusNodes[0]
+        : statusNodes.map((n, i) => (
+            <span key={i}>
+              {i > 0 ? " · " : null}
+              {n}
+            </span>
+          ));
 
   return (
     <div ref={containerRef} onClick={handleLinkClick} onAuxClick={handleLinkClick}>
@@ -2458,16 +3036,17 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         offlineReadOnly={offlineReadOnly}
         linksHeld={streaming || isPreHydrationWarmCache}
         reducedMotion={reducedMotion}
+        allowedImageOrigins={effectiveAllowedImageOrigins}
         sourceName={overlaySourceName}
         sourceIcon={sourceIcon}
+        scopeSeed={messageId}
         pendingStates={visiblePendingStates}
         pendingNodeIds={visiblePendingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
-        inlineDelayedRemoves={inlineDelayedRemoves}
-        renderInlineRemoved={renderRemovedNode}
-        inlineConflict={inlineConflicts[0] ?? null}
-        inlineConflicts={inlineConflicts}
-        renderInlineConflict={renderConflictNode}
+        conflictNodeIds={conflictNodeIds}
+        conflictDescribedBy={conflictDescribedBy}
+        conflictFields={conflictFields}
+        onConflictDraftChange={handleConflictDraftChange}
         fallbackText={fallbackText || computedFallbackRef.current || undefined}
         onUpdateApp={onUpdateApp}
         locale={locale}

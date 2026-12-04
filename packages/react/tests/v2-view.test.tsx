@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { Suspense, act, createRef, startTransition, use } from "react";
 import type { ReactNode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActorIdentity,
@@ -17,7 +18,7 @@ import type {
 } from "@sprout/protocol";
 import * as sproutCore from "@sprout/core";
 import { computeSourceHash } from "@sprout/protocol/vnode";
-import { formatStageConfirmTitle, sanitizeHostDisplayText } from "../src/hostText";
+import { formatHostToken, formatStageConfirmTitle, quoteHostToken, sanitizeHostDisplayText } from "../src/hostText";
 import {
   SproutStaticView,
   useSproutNodeState,
@@ -102,15 +103,23 @@ const TestInput = ({
   "data-testid"?: string;
 }) => {
   const view = useSproutView();
+  const node = useSproutNodeState();
   const readOnly = view?.readOnly === true;
-  const guard = useTextInputGuard<HTMLInputElement>(value, (ev) => {
+  const effectiveValue =
+    node.conflict && node.conflictDraft !== undefined ? node.conflictDraft : value;
+  const guard = useTextInputGuard<HTMLInputElement>(effectiveValue, (ev) => {
     if (readOnly) return false;
-    return onValueChange?.(ev.currentTarget.value);
+    const next = ev.currentTarget.value;
+    if (node.conflict && node.nodeId) view?.onConflictDraftChange?.(node.nodeId, next);
+    return onValueChange?.(next);
   });
   return (
     <input
       data-testid={testId}
       data-sprout-unsent={guard.unsent ? "" : undefined}
+      data-sprout-pending={node.pending ? "" : undefined}
+      data-sprout-conflict-field={node.conflict ? "" : undefined}
+      aria-describedby={node.conflictDescribedBy || undefined}
       value={guard.value ?? ""}
       disabled={readOnly}
       onChange={readOnly ? undefined : guard.onChange}
@@ -218,7 +227,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
   it("enforces fail-closed defense-in-depth in <SproutStaticView> against tampered cached snapshots & unknown catalogVersion", async () => {
     const { root, el } = makeMount();
 
-    // Tampered snapshot mixing valid nodes, raw HTML, unsafe props/URLs, unsafe SVG, and proto keys
+    // Tampered snapshot mixing valid catalog/HTML nodes, blocked HTML tags, unsafe props/URLs, unsafe SVG, and proto keys
     const tampered = {
       protocolVersion: 2 as const,
       catalogVersion: "raft-ui@1",
@@ -233,7 +242,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         },
         children: [
           { id: "bad_script", tag: "script", children: ["window.__pwn = 1"] },
-          { id: "bad_div", tag: "div", children: ["raw html"] },
+          { id: "bad_iframe", tag: "iframe", props: { src: "https://evil.test" } },
+          { id: "bad_dialog", tag: "dialog", props: { open: true }, children: ["modal spoof"] },
+          { id: "bad_pw", tag: "input", props: { type: "password", placeholder: "secret" } },
+          { id: "ok_div", tag: "div", props: { popover: "auto", "data-testid": "safe-div" }, children: ["allowed html"] },
           { id: "bad_link", tag: "Link", props: { href: "javascript:alert(1)", "data-testid": "lnk" }, children: ["Evil"] },
           { id: "good_link", tag: "Link", props: { href: "https://raft.build", "data-testid": "ok-lnk" }, children: ["Docs"] },
           {
@@ -264,7 +276,11 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     expect(el.textContent).toContain("Safe Card");
     expect(el.querySelector("script")).toBeNull();
-    expect(el.textContent).not.toContain("raw html");
+    expect(el.querySelector("iframe")).toBeNull();
+    expect(el.querySelector("dialog")).toBeNull();
+    expect(el.querySelector('input[type="password"]')).toBeNull();
+    expect(el.querySelector('[data-testid="safe-div"]')?.textContent).toBe("allowed html");
+    expect(el.querySelector('[data-testid="safe-div"]')?.getAttribute("popover")).toBeNull();
     expect(el.querySelector('[data-testid="lnk"]')?.getAttribute("href")).toBeNull();
     expect(el.querySelector('[data-testid="ok-lnk"]')?.getAttribute("href")).toBe("https://raft.build");
     expect(el.querySelector("svg")).not.toBeNull();
@@ -691,18 +707,21 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       viewRef.current!.confirmSharedOp(emitted[1]!.opId);
     });
 
-    // 3. 5s Delayed list.remove -> "Removed · Undo" appears IN PLACE inside list-wrap (not footer), Undo restores with 0 wire sends
+    // 3. 5s Delayed list.remove -> item disappears in-card, "Removed … · Undo" renders OUTSIDE [data-sprout-content] in footer; Undo restores with 0 wire sends
     const beforeRemoveCount = emitted.length;
     await act(async () => {
       (el.querySelector('[data-testid="rm-item_1"]') as HTMLButtonElement).click();
     });
     expect(el.querySelector('[data-testid="rm-item_1"]')).toBeNull();
-    const inlineRm = el.querySelector("[data-sprout-inline-remove]")!;
-    expect(inlineRm).not.toBeNull();
-    expect(el.querySelector('[data-testid="list-wrap"]')!.contains(inlineRm)).toBe(true);
-    expect(inlineRm.textContent).toContain("Removed");
-    expect(inlineRm.textContent).toContain("Undo");
-    expect(el.querySelector("[data-sprout-frame-footer] [data-sprout-delayed-remove]")).toBeNull();
+    const contentWallRm = el.querySelector("[data-sprout-content]")!;
+    expect(contentWallRm.querySelector("[data-sprout-delayed-remove]")).toBeNull();
+    expect(contentWallRm.querySelector("[data-sprout-undo-remove]")).toBeNull();
+    const footerRm = el.querySelector("[data-sprout-frame-footer] [data-sprout-delayed-remove]")!;
+    expect(footerRm).not.toBeNull();
+    expect(footerRm.textContent).toContain("Removed Buy milk");
+    expect(footerRm.querySelector("[data-sprout-host-token]")?.tagName).toBe("BDI");
+    expect(footerRm.querySelector("[data-sprout-host-token]")?.textContent).toBe("Buy milk");
+    expect(footerRm.textContent).toContain("Undo");
     expect(emitted).toHaveLength(beforeRemoveCount);
 
     await act(async () => {
@@ -737,7 +756,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(confirmDialog.textContent).toContain("no longer be able to vote");
     expect(confirmDialog.textContent).not.toContain("vote, tasks");
     const confirmBtn = el.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
-    expect(confirmBtn.textContent).toBe('Move to "closed"');
+    expect(confirmBtn.textContent).toBe("Move to closed");
+    expect(confirmBtn.querySelector("bdi")?.textContent).toBe("closed");
+    expect(confirmBtn.querySelector("[data-sprout-host-token]")).toBeNull();
 
     // Cancel clears cleanly
     const cancelBtn = Array.from(confirmDialog.querySelectorAll("button")).find((b) => b.textContent === "Cancel")!;
@@ -879,21 +900,27 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(emitted).toHaveLength(2);
     expect(emitted[1]!.opId).toBe(firstOpId);
 
-    const conflictRow = el.querySelector("[data-sprout-inline-conflict]")!;
+    const conflictRow = el.querySelector("[data-sprout-frame-footer] [data-sprout-conflict]")!;
     expect(conflictRow).not.toBeNull();
-    // Conflict row MUST appear inline inside card content (under input), NEVER in card footer or rejection row!
-    expect(el.querySelector("[data-sprout-content]")!.contains(conflictRow)).toBe(true);
-    expect(el.querySelector("[data-sprout-frame-footer] [data-sprout-conflict]")).toBeNull();
+    // Per raft-design#1616: conflict action row MUST live strictly outside [data-sprout-content] (zero host buttons inside card content)
+    expect(el.querySelector("[data-sprout-content]")!.contains(conflictRow)).toBe(false);
+    expect(el.querySelector("[data-sprout-content] [data-sprout-conflict]")).toBeNull();
     expect(el.querySelector('[data-sprout-rejection][data-reject-code="conflict"]')).toBeNull();
+    // Button-triggered conflict MUST NOT misattribute passive conflict mark to an unrelated `<Input>`
+    expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
     const valToggle = conflictRow.querySelector("[data-sprout-conflict-value]") as HTMLButtonElement;
-    expect(valToggle.textContent).toContain(longRemote);
+    const valChips = Array.from(valToggle.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent);
+    expect(valChips).toEqual(["title", "Alice", longRemote]);
     expect(valToggle.getAttribute("aria-expanded")).toBe("false");
     await act(async () => {
       valToggle.click();
     });
     expect(valToggle.getAttribute("aria-expanded")).toBe("true");
     expect(conflictRow.querySelector("[data-sprout-conflict-mine]")?.textContent).toBe("Use mine");
-    expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use Alice's");
+    const theirsBtnEl = conflictRow.querySelector("[data-sprout-conflict-theirs]")!;
+    expect(theirsBtnEl.textContent).toBe("Use Alice's");
+    expect(theirsBtnEl.querySelector("bdi")?.textContent).toBe("Alice");
+    expect(theirsBtnEl.querySelector("[data-sprout-host-token]")).toBeNull();
 
     // Click "Keep mine" -> emits fresh opId with updated ifSeq: 4
     nextAck = {
@@ -1754,8 +1781,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       (el.querySelector('[data-testid="gate-close"]') as HTMLButtonElement).click();
     });
     const confirmEl = el.querySelector("[data-sprout-stage-confirm]")!;
-    expect(confirmEl.getAttribute("aria-label")).toBe('Move to "closed"?');
-    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe('Move to "closed"');
+    expect(confirmEl.getAttribute("aria-label")).toBe("Move to closed?");
+    expect(confirmEl.querySelector("[data-sprout-host-token]")?.textContent).toBe("closed");
+    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Move to closed");
+    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn] [data-sprout-host-token]")).toBeNull();
     expect(confirmEl.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Team Board");
     expect(el.querySelector('[data-testid="state"]')?.textContent).toContain("g=true|p=false");
     await act(async () => {
@@ -1779,13 +1808,18 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     expect(el.querySelector("[data-sprout-stage-confirm]")).toBeNull();
 
-    // Kirby copy check: `stage_locked` names Martin ("Martin closed the poll; your choice wasn't counted.")
+    // Kirby raft-design#1616 + Tenny 63799513: `stage_locked` names & quotes both item and actor
     await act(async () => {
       (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
     });
-    expect(el.querySelector('[data-sprout-rejection][data-reject-code="stage_locked"]')?.textContent).toBe(
-      "Martin closed the poll; your choice wasn't counted.",
+    const lockedRow = el.querySelector('[data-sprout-rejection][data-reject-code="stage_locked"]')!;
+    expect(lockedRow.textContent).toBe(
+      "vote: Martin closed the poll; your choice wasn't counted.",
     );
+    expect(Array.from(lockedRow.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent)).toEqual([
+      "vote",
+      "Martin",
+    ]);
 
     // #16: Two simultaneous transport failures both render independently & survive unrelated clicks
     const snapOpen: ViewerSnapshot = { ...baseSnap(), seq: 9 };
@@ -1824,7 +1858,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     // Unnamed conflict uses natural copy ("Just changed to ...") + "Use the new one" (never "Someone")
     const unnamedConflict = el.querySelector('[data-conflict-state="title"]')!;
-    expect(unnamedConflict.textContent).toContain('Just changed to "Anonymous edit"');
+    expect(unnamedConflict.textContent).toContain("Just changed to Anonymous edit");
+    expect(unnamedConflict.querySelectorAll("[data-sprout-host-token]")[1]?.textContent).toBe("Anonymous edit");
     expect(unnamedConflict.textContent).not.toContain("Someone");
     expect(unnamedConflict.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use the new one");
 
@@ -1850,7 +1885,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(el.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
     // Status text remains visible while offline
     expect(el.querySelectorAll('[data-sprout-rejection][data-rejection-kind="transport"]')).toHaveLength(2);
-    expect(el.querySelector('[data-conflict-state="title"]')?.textContent).toContain('Just changed to "Anonymous edit"');
+    expect(el.querySelector('[data-conflict-state="title"]')?.textContent).toContain("Just changed to Anonymous edit");
 
     // Reconnecting restores interactive Retry & Conflict buttons automatically
     await act(async () => {
@@ -2036,8 +2071,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         (els.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
       });
       const dlg = els.querySelector("[data-sprout-stage-confirm]")!;
-      expect(dlg.getAttribute("aria-label")).toBe('Move to "closed"?');
-      expect(dlg.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe('Move to "closed"');
+      expect(dlg.getAttribute("aria-label")).toBe("Move to closed?");
+      expect(dlg.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Move to closed");
       await act(async () => {
         rs.unmount();
       });
@@ -2558,12 +2593,12 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     // #2 (E1): Confirm dialog primary button is ALWAYS host copy regardless of confusables/synonyms
     for (const [label, locale, expected] of [
-      ["\u0421ancel", "en", 'Move to "closed"'],
-      ["\uff23\uff41\uff4e\uff43\uff45\uff4c", "en", 'Move to "closed"'],
-      ["Cancel\u{E0001}", "en", 'Move to "closed"'],
-      ["Keep open", "en", 'Move to "closed"'],
-      ["不进入", "zh", "进入「closed」"],
-      ["返回", "zh", "进入「closed」"],
+      ["\u0421ancel", "en", "Move to closed"],
+      ["\uff23\uff41\uff4e\uff43\uff45\uff4c", "en", "Move to closed"],
+      ["Cancel\u{E0001}", "en", "Move to closed"],
+      ["Keep open", "en", "Move to closed"],
+      ["不进入", "zh", "进入 closed"],
+      ["返回", "zh", "进入 closed"],
     ] as const) {
       const stageSrc = `
         export const shared = {
@@ -3000,7 +3035,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(sanitizeHostDisplayText(legit), `must preserve ${legit}`).toBe(legit);
     }
     const stage48 = "a".repeat(48);
-    expect(formatStageConfirmTitle(stage48, "en")).toBe(`Move to "${stage48}"?`);
+    expect(formatStageConfirmTitle(stage48, "en")).toBe(`Move to ${stage48}?`);
     expect(
       deriveStageBadge(
         { shared: { phase: { kind: "stage", stages: [stage48, "done"], advance: { [`${stage48}->done`]: "author" } } } },
@@ -3266,7 +3301,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     // #2 & #4b: Joiner scoping (strip Latin homographs, keep joiner scripts & emoji ZWJ) + fast early-exit on 2M flood
     expect(sanitizeHostDisplayText("clo\u200csed")).toBe("closed");
-    expect(formatStageConfirmTitle("clo\u200csed", "en")).toBe('Move to "closed"?');
+    expect(formatStageConfirmTitle("clo\u200csed", "en")).toBe("Move to closed?");
     expect(sanitizeHostDisplayText("a\u200cd\u200cm\u200di\u200cn")).toBe("admin");
     expect(sanitizeHostDisplayText("😀\u200c😀")).toBe("😀😀");
     for (const legit of [
@@ -3392,6 +3427,1246 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       await act(async () => {
         root.unmount();
       });
+    }
+  });
+
+  it("R12 (Phase 1D HTML/CSS/SVG + containment + #132 notes): scopes per-mount CSS/IDs, isolates host rows outside [data-sprout-content], guards HTML IME inputs, preserves Arabic scx joiners, and reports settleConfirm runtime errors", async () => {
+    const TINY_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    // 1. End-to-end HTML + scoped <style> + inline PNG + <form preventDefault> + host rows outside [data-sprout-content]
+    {
+      const htmlSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function RichHtmlCard() {
+          const [name, setName] = useState("");
+          const [submitted, setSubmitted] = useState(0);
+          return (
+            <div className="panel" style={{ position: "relative" }}>
+              <style>{\`
+                :root { --card-ink: #0f172a; }
+                body { background: hotpink; }
+                .panel { color: var(--card-ink); animation: fade 200ms ease; }
+                .fixed-try { position: fixed; inset: 0; z-index: 99999; }
+                @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+                @import "https://evil.test/x.css";
+              \`}</style>
+              <div className="fixed-try" data-testid="fixed-child">Contained</div>
+              <img src="${TINY_PNG}" alt="tiny" data-testid="inline-img" />
+              <img src="https://evil.test/nope.png" alt="Blocked image" />
+              <form data-testid="my-form" onSubmit={() => setSubmitted((n) => n + 1)}>
+                <input
+                  data-testid="ime-input"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.value ?? "")}
+                />
+                <button type="submit" data-testid="sub-btn">Save</button>
+              </form>
+              <span data-testid="summary">{name}|{submitted}</span>
+            </div>
+          );
+        }
+      `;
+      const onOpenLink = vi.fn();
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r12_html"
+            source={htmlSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            label="Rich HTML"
+            footer={<div data-testid="host-footer-row">Host footer</div>}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+            onOpenLink={onOpenLink}
+          />,
+        );
+      });
+      await flushMicrotasks();
+
+      // Clipped paint containment wall (`raft-design#1614`): host rows strictly outside `[data-sprout-content]`
+      const contentWall = el.querySelector("[data-sprout-content]") as HTMLElement;
+      expect(contentWall).not.toBeNull();
+      expect(contentWall.style.contain).toBe("layout style paint");
+      expect(contentWall.style.overflow).toBe("clip");
+      expect(contentWall.style.isolation).toBe("isolate");
+      const header = el.querySelector("[data-sprout-frame-label]")!;
+      const footer = el.querySelector("[data-sprout-frame-footer]")!;
+      expect(contentWall.contains(header)).toBe(false);
+      expect(contentWall.contains(footer)).toBe(false);
+      expect(contentWall.contains(el.querySelector('[data-testid="fixed-child"]')!)).toBe(true);
+
+      // Scoped `<style>` wrapped in `@layer sprout-guest` under `.sp_*_root`, never unscoped `body` or `@import`
+      const rootWrap = contentWall.querySelector("[class*='_root']") as HTMLElement;
+      expect(rootWrap).not.toBeNull();
+      const scopeRootClass = rootWrap.className;
+      expect(scopeRootClass).toMatch(/^sp_[A-Za-z0-9_]+_root$/);
+      const styleTag = contentWall.querySelector("style")!;
+      expect(styleTag.textContent).toMatch(/^@layer sprout-host,sprout-guest;\n@layer sprout-guest\{/);
+      expect(styleTag.textContent).toContain(`.${scopeRootClass}`);
+      expect(styleTag.textContent).not.toMatch(/(^|\s)body\s*\{/);
+      expect(styleTag.textContent).not.toContain("@import");
+
+      // Inline PNG rendered; blocked remote <img> rendered as accessible fallback <span>
+      expect(el.querySelector('[data-testid="inline-img"]')?.getAttribute("src")).toBe(TINY_PNG);
+      expect(el.querySelectorAll("img")).toHaveLength(1);
+      expect(el.querySelector('span[role="img"][aria-label="Blocked image"]')).not.toBeNull();
+
+      // HTML <form> calls preventDefault() and fires guest onSubmit
+      const form = el.querySelector('[data-testid="my-form"]') as HTMLFormElement;
+      let submitDefaultPrevented = false;
+      await act(async () => {
+        const ev = new Event("submit", { bubbles: true, cancelable: true });
+        form.dispatchEvent(ev);
+        submitDefaultPrevented = ev.defaultPrevented;
+      });
+      expect(submitDefaultPrevented).toBe(true);
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("|1");
+
+      // CJK IME guard on raw HTML <input type="text">
+      const input = el.querySelector('[data-testid="ime-input"]') as HTMLInputElement;
+      const setNativeVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        setNativeVal.call(input, "ni");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      // Mid-composition value MUST NOT be dispatched to guest yet
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("|1");
+      expect(input.hasAttribute("data-sprout-composing")).toBe(true);
+      await act(async () => {
+        setNativeVal.call(input, "你好");
+        input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好" }));
+      });
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("你好|1");
+
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // 2. Cross-card CSS/ID/keyframe isolation when two copies of the exact same cached StaticTreeSnapshot mount together
+    {
+      const sharedSnapshot: StaticTreeSnapshot = {
+        protocolVersion: 2,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        root: {
+          id: "r0",
+          tag: "div",
+          props: { id: "box", className: "chip" },
+          children: [
+            {
+              id: "s0",
+              tag: "style",
+              children: [".chip { animation: glow 1s; } #box { padding: 4px; } @keyframes glow { from { opacity: 0; } to { opacity: 1; } }"],
+            },
+            "Shared",
+          ],
+        },
+      };
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <div>
+            <div data-testid="card-a">
+              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+            </div>
+            <div data-testid="card-b">
+              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+            </div>
+          </div>,
+        );
+      });
+      const boxA = el.querySelector('[data-testid="card-a"] [id$="_box"]')!;
+      const boxB = el.querySelector('[data-testid="card-b"] [id$="_box"]')!;
+      expect(boxA.id).not.toBe(boxB.id);
+      expect(boxA.className).not.toBe(boxB.className);
+      const styleA = el.querySelector('[data-testid="card-a"] [data-sprout-content] style')!.textContent!;
+      const styleB = el.querySelector('[data-testid="card-b"] [data-sprout-content] style')!.textContent!;
+      expect(styleA).toContain(`#${boxA.id}`);
+      expect(styleB).toContain(`#${boxB.id}`);
+      expect(styleA).not.toContain(`#${boxB.id}`);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // 3. Tenny #132 note #1: Arabic short vowel (U+064E, Inherited script with scx=Arabic) + ZWNJ preserves ZWNJ, while Latin strips it
+    {
+      const arabicVowelZwnj = "م\u064e\u200cن";
+      expect(sanitizeHostDisplayText(arabicVowelZwnj, 48)).toBe(arabicVowelZwnj);
+      expect(sanitizeHostDisplayText("clo\u200csed", 48)).toBe("closed");
+    }
+
+    // 4. Tenny #132 note #2: settleConfirm catch emits RUNTIME_ERROR diagnostic via onDiagnostics
+    {
+      const voteSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export const shared = {
+          vote: { kind: "perUser", value: { enum: ["A", "B"] }, aggregate: "count", write: "channelMembers", read: "all" },
+        };
+        export default function V() {
+          const v = useShared("vote");
+          return <Button data-testid="vbtn" onClick={() => v.set("A")}>Vote</Button>;
+        }
+      `;
+      const diags: Array<{ code: string; message: string }> = [];
+      let opId = "";
+      const ref = createRef<SproutViewHandle>();
+      const fakeCore: typeof sproutCore = {
+        ...sproutCore,
+        SproutRuntime: class ThrowingConfirmRuntime extends sproutCore.SproutRuntime {
+          override confirmSharedOp(): never {
+            throw new Error("simulated confirm failure");
+          }
+        },
+      };
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            ref={ref}
+            messageId="msg_r12_confirm_err"
+            source={voteSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => fakeCore}
+            onSharedOp={(op) => {
+              opId = op.opId;
+            }}
+            onDiagnostics={(list) => diags.push(...list)}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        (el.querySelector('[data-testid="vbtn"]') as HTMLButtonElement).click();
+      });
+      expect(opId).not.toBe("");
+      await act(async () => {
+        ref.current!.confirmSharedOp(opId);
+      });
+      expect(diags.some((d) => d.code === "RUNTIME_ERROR" && d.message.includes("simulated confirm failure"))).toBe(true);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // 5. Kirby raft-design#1616 + Tenny 63799513: ALL host rows strictly outside [data-sprout-content] on
+    // full-bleed raised strips, zero host buttons/text inside content, sanitized & quoted item/actor/value, >3 collapse
+    {
+      vi.useFakeTimers();
+      try {
+        const collabSrc = `
+          export const catalogVersion = "raft-ui@1";
+          export const shared = {
+            title: { kind: "field", value: "string<=80", write: "channelMembers", read: "all" },
+            items: { kind: "list", item: { text: "string<=60" }, write: "channelMembers", itemWrite: "writers", read: "all" },
+          };
+          export default function CollabCard() {
+            const title = useShared("title");
+            const items = useShared("items");
+            return (
+              <Card title="Collab">
+                <Input data-testid="k-input" value={title.value ?? ""} onValueChange={(v) => title.set(v)} />
+                <div data-testid="k-list">
+                  {items.value.map((it) => (
+                    <div key={it.id}>
+                      <span>{it.value.text}</span>
+                      <Button data-testid={"k-rm-" + it.id} onClick={() => items.remove(it.id)}>Del</Button>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            );
+          }
+        `;
+        const initSnap: ViewerSnapshot = {
+          protocolVersion: 2,
+          seq: 1,
+          lockedStates: [],
+          states: {
+            title: { kind: "field", value: "Init", seq: 1, updatedBy: "u_author" },
+            items: {
+              kind: "list",
+              items: [
+                { id: "i1", value: { text: "买牛奶" }, owner: "u_author", seq: 1, updatedBy: "u_author" },
+                { id: "i2", value: { text: "Item Two" }, owner: "u_author", seq: 1, updatedBy: "u_author" },
+                { id: "i3", value: { text: "Item Three" }, owner: "u_author", seq: 1, updatedBy: "u_author" },
+                { id: "i4", value: { text: "Item Four" }, owner: "u_author", seq: 1, updatedBy: "u_author" },
+              ],
+              seq: 1,
+            },
+          },
+        };
+        const ref = createRef<SproutViewHandle>();
+        const ops: SharedOpRequest[] = [];
+        const { root, el } = makeMount();
+        await act(async () => {
+          root.render(
+            <SproutView
+              ref={ref}
+              messageId="msg_r12_kirby"
+              source={collabSrc}
+              snapshot={initSnap}
+              catalog={TEST_CATALOG}
+              actor={AUTHOR}
+              pool={null}
+              hydrateMode="eager"
+              loadCore={async () => sproutCore}
+              onSharedOp={(op) => {
+                ops.push(op);
+              }}
+            />,
+          );
+        });
+        await flushMicrotasks();
+
+        // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog AND neutral conflict outline (no warning/error color)
+        const frameCss = el.querySelector("[data-sprout-frame] > style")?.textContent ?? "";
+        expect(frameCss).toContain(
+          "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog]{background:var(--_r);border-top:1px solid var(--_b)",
+        );
+        expect(frameCss).toContain("[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}");
+        expect(frameCss).not.toContain("--sprout-warning");
+
+        // Trigger field write -> after >1s pending, out-of-box status strip shows quoted state name, passive pending inside
+        const inp = el.querySelector('[data-testid="k-input"]') as HTMLInputElement;
+        const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        await act(async () => {
+          setVal.call(inp, "Mine");
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(1100);
+        });
+        const contentWall = el.querySelector("[data-sprout-content]")!;
+        const pendingBar = el.querySelector("[data-sprout-frame-status]")!;
+        expect(pendingBar).not.toBeNull();
+        expect(contentWall.contains(pendingBar)).toBe(false);
+        expect(pendingBar.textContent).toContain("Saving title…");
+        expect(pendingBar.querySelector("[data-sprout-host-token]")?.textContent).toBe("title");
+        expect(pendingBar.querySelectorAll("button")).toHaveLength(0);
+        expect(contentWall.querySelector("[data-sprout-saving]")).toBeNull();
+
+        // Reject with conflict (with hostile bidi + long text) -> ZERO host rows/buttons inside [data-sprout-content],
+        // passive conflict mark on input, quoted & sanitized item/actor/value strictly in footer
+        await act(async () => {
+          ref.current!.rejectSharedOp(ops[0]!.opId, "conflict", undefined, {
+            currentSeq: 2,
+            currentValue: "\u202eFriday\u0007",
+            updatedBy: "\u202eMartin",
+          });
+        });
+        expect(contentWall.querySelector("[data-sprout-conflict]")).toBeNull();
+        expect(contentWall.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+        expect(inp.hasAttribute("data-sprout-conflict-field")).toBe(true);
+        expect(inp.getAttribute("aria-invalid")).toBeNull();
+        expect(inp.getAttribute("data-invalid")).toBeNull();
+        const footerWall = el.querySelector("[data-sprout-frame-footer]")!;
+        expect(contentWall.contains(footerWall)).toBe(false);
+        const conflictRow = footerWall.querySelector("[data-sprout-conflict]")!;
+        expect(conflictRow).not.toBeNull();
+        const conflictDescEl = conflictRow.querySelector("[data-sprout-conflict-value]")!;
+        expect(conflictDescEl.id).not.toBe("");
+        expect(inp.getAttribute("aria-describedby")).toBe(conflictDescEl.id);
+        expect(conflictRow.textContent).toContain("title: Martin just changed this to Friday");
+        expect(conflictRow.textContent).not.toContain("\u202e");
+        expect(
+          Array.from(conflictDescEl.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent),
+        ).toEqual(["title", "Martin", "Friday"]);
+        expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use Martin's");
+
+        // Trigger 4 delayed list.removes -> combined 5 footer rows fold to 3 + "2 more" button, expanding to all 5 on click
+        for (const id of ["i1", "i2", "i3", "i4"]) {
+          await act(async () => {
+            (el.querySelector(`[data-testid="k-rm-${id}"]`) as HTMLButtonElement).click();
+          });
+        }
+        expect(contentWall.querySelector("[data-sprout-undo-remove]")).toBeNull();
+        expect(contentWall.querySelector("[data-sprout-delayed-remove]")).toBeNull();
+        expect(footerWall.querySelectorAll("[data-sprout-delayed-remove], [data-sprout-conflict]")).toHaveLength(3);
+        const moreBtn = footerWall.querySelector("[data-sprout-host-more]") as HTMLButtonElement;
+        expect(moreBtn).not.toBeNull();
+        expect(moreBtn.textContent).toBe("2 more");
+        expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
+        expect(footerWall.textContent).toContain("Removed 买牛奶");
+        expect(footerWall.querySelector("[data-sprout-delayed-remove] [data-sprout-host-token]")?.textContent).toBe("买牛奶");
+        await act(async () => {
+          moreBtn.click();
+        });
+        expect(footerWall.querySelectorAll("[data-sprout-delayed-remove], [data-sprout-conflict]")).toHaveLength(5);
+        expect(moreBtn.getAttribute("aria-expanded")).toBe("true");
+        expect(moreBtn.textContent).toBe("Show less");
+
+        await act(async () => {
+          root.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    // 6. Round-2 security regressions end-to-end:
+    //    - Must-Fix #1 (quote-comment remote url), #2 (mixed-case View-Transition-Name), #3 (name clobbering + scoping),
+    //      #4 (SVG <use> nested bomb), #5 (base-select + ::picker), Should-Fix #1 (WebkitTextSecurity + autoComplete=off),
+    //      #2 (-webkit-line-clamp in <style>), #6 (orphan submit/reset downgrade + Enter guard), local #hash preventDefault
+    {
+      const secSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function SecR2Card() {
+          return (
+            <div>
+              <style>{\`
+                ul li::before { content: "\\\\2f*" url(http://evil.example/leak); }
+                .vt { View-Transition-Name: pwn; -webkit-line-clamp: 2; color: teal; }
+                select { appearance: base-select; }
+                select::picker(select) { width: 800px; }
+              \`}</style>
+              <div data-testid="inline-sec" style={{ listStyle: '"/*" url(http://evil.example/inline)', WebkitTextSecurity: "disc", color: "navy" }} />
+              <form name="getElementById" data-testid="sec-form">
+                <button type="submit" data-testid="in-form-sub">InForm</button>
+              </form>
+              <button type="submit" data-testid="orphan-sub">OrphanSub</button>
+              <input type="text" data-testid="orphan-inp" />
+              <input type="radio" name="plan" value="a" data-testid="rad-a" />
+              <details name="acc" data-testid="det-a"><summary>S</summary></details>
+              <a href="#target-sec" data-testid="local-anchor">Jump</a>
+              <div id="target-sec" data-testid="local-dest">Dest</div>
+              <svg viewBox="0 0 10 10" data-testid="bomb-svg">
+                <defs>
+                  <g id="l0"><rect width="1" height="1" /></g>
+                  <g id="l1"><use href="#l0" /><use href="#l0" /></g>
+                </defs>
+                <use href="#l1" data-testid="nested-use" />
+              </svg>
+            </div>
+          );
+        }
+      `;
+      let hostFormSubmitted = false;
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r12_sec_r2"
+            source={secSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+
+      const styleText = el.querySelector("[data-sprout-content] style")?.textContent ?? "";
+      expect(styleText).not.toContain("evil.example");
+      expect(styleText.toLowerCase()).not.toContain("view-transition-name");
+      expect(styleText).not.toContain("base-select");
+      expect(styleText).not.toContain("::picker");
+      expect(styleText).toContain("-webkit-line-clamp:2");
+      expect(styleText).toMatch(/^@layer sprout-host,sprout-guest;\n@layer sprout-guest\{/);
+
+      const inlineEl = el.querySelector('[data-testid="inline-sec"]') as HTMLElement;
+      expect(inlineEl.getAttribute("style") ?? "").not.toContain("evil.example");
+      expect(inlineEl.getAttribute("style") ?? "").not.toContain("text-security");
+      expect(inlineEl.style.color).toBe("navy");
+
+      // Must-Fix #3 + Should-Fix #1 & #6
+      const secForm = el.querySelector('[data-testid="sec-form"]') as HTMLFormElement;
+      expect(secForm.getAttribute("name")).toBeNull();
+      expect(secForm.getAttribute("autocomplete")).toBe("off");
+      expect(typeof document.getElementById).toBe("function");
+      expect((el.querySelector('[data-testid="in-form-sub"]') as HTMLButtonElement).type).toBe("submit");
+      expect((el.querySelector('[data-testid="orphan-sub"]') as HTMLButtonElement).type).toBe("button");
+      const radA = el.querySelector('[data-testid="rad-a"]') as HTMLInputElement;
+      expect(radA.name).toMatch(/^sp_[A-Za-z0-9_]+_plan$/);
+      expect(radA.getAttribute("autocomplete")).toBe("off");
+      expect(el.querySelector('[data-testid="det-a"]')?.getAttribute("name")).toMatch(/^sp_[A-Za-z0-9_]+_acc$/);
+
+      // Local `#id` anchor click calls preventDefault() without mutating window.location.hash
+      const hashBefore = window.location.hash;
+      const localA = el.querySelector('[data-testid="local-anchor"]') as HTMLAnchorElement;
+      let hashClickPrevented = false;
+      await act(async () => {
+        const ev = new MouseEvent("click", { bubbles: true, cancelable: true });
+        localA.dispatchEvent(ev);
+        hashClickPrevented = ev.defaultPrevented;
+      });
+      expect(hashClickPrevented).toBe(true);
+      expect(window.location.hash).toBe(hashBefore);
+
+      // Must-Fix #4: nested `<use>` pruned so bomb cannot expand
+      expect(el.querySelector('[data-testid="nested-use"]')).toBeNull();
+
+      // Pressing Enter in an orphan input inside a card enclosed by a host <form> prevents default and never submits host <form>
+      const orphanFormSnap: StaticTreeSnapshot = {
+        protocolVersion: 2,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        root: {
+          id: "ow",
+          tag: "div",
+          children: [
+            { id: "oi", tag: "input", props: { type: "text", "data-testid": "orphan-inp" } },
+            { id: "ob", tag: "button", props: { type: "submit", "data-testid": "orphan-sub2" }, children: ["Go"] },
+          ],
+        },
+      };
+      await act(async () => {
+        root.render(
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              hostFormSubmitted = true;
+            }}
+          >
+            <SproutStaticView snapshot={orphanFormSnap} catalog={TEST_CATALOG} dispatch={() => true} />
+          </form>,
+        );
+      });
+      expect((el.querySelector('[data-testid="orphan-sub2"]') as HTMLButtonElement).type).toBe("button");
+      const orphanInp = el.querySelector('[data-testid="orphan-inp"]') as HTMLInputElement;
+      let enterPrevented = false;
+      await act(async () => {
+        const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        orphanInp.dispatchEvent(ev);
+        enterPrevented = ev.defaultPrevented;
+      });
+      expect(enterPrevented).toBe(true);
+      expect(hostFormSubmitted).toBe(false);
+
+      // Defense-in-depth: direct `<SproutStaticView>` with poisoned raw VNode also drops nested `<use>`
+      const rawPoison: StaticTreeSnapshot = {
+        protocolVersion: 2,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        root: {
+          id: "svg_root",
+          tag: "svg",
+          children: [
+            {
+              id: "defs_1",
+              tag: "defs",
+              children: [
+                { id: "g0", tag: "g", props: { id: "a" }, children: [{ id: "r0", tag: "rect" }] },
+                { id: "g1", tag: "g", props: { id: "b" }, children: [{ id: "u0", tag: "use", props: { href: "#a" } }] },
+              ],
+            },
+            { id: "u1", tag: "use", props: { href: "#b", "data-testid": "direct-nested-use" } },
+          ],
+        },
+      };
+      await act(async () => {
+        root.render(<SproutStaticView snapshot={rawPoison} catalog={TEST_CATALOG} />);
+      });
+      expect(el.querySelector('[data-testid="direct-nested-use"]')).toBeNull();
+
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
+
+  it("R13 (Round-2 review + Kirby rulings): strips quote breakouts, truncates button actor names to 16 chars, keeps live conflict draft in box, avoids button-to-input misattribution, and hardens unframed/nested-form/multi-root static mounts", async () => {
+    await sproutCore.initEngine();
+
+    // 1. Button-triggered conflict must NOT mark unrelated Email input; input-triggered conflict
+    //    MUST keep user's typed draft in box, allow editing + sending updated draft via "Use mine",
+    //    strip quote breakouts, truncate button actor name to 16 chars with `…`, and clear stale
+    //    conflict when a newer op confirms.
+    const src = `
+      export const shared = {
+        email: { kind: "field", value: "string<=300", initial: "me@x", write: "channelMembers", conflictMode: "ifSeq" },
+        title: { kind: "field", value: "string<=300", initial: "T0", write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function ConflictCard() {
+        const e = useShared("email");
+        const t = useShared("title");
+        return (
+          <Card>
+            <Input data-testid="email-in" label='Email": fake' value={e.value ?? ""} onValueChange={(v) => e.set(v)} />
+            <Input data-testid="title-in" label='Title" saved' value={t.value ?? ""} onValueChange={(v) => t.set(v)} />
+            <Button data-testid="rename-btn" onClick={() => t.set("BtnVal")}>Rename</Button>
+          </Card>
+        );
+      }
+    `;
+    const snap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 2,
+      lockedStates: [],
+      states: {
+        email: { kind: "field", value: "me@x", seq: 1, updatedBy: "u" },
+        title: { kind: "field", value: "T0", seq: 1, updatedBy: "u" },
+      },
+    };
+    const emitted: SharedOpRequest[] = [];
+    const viewRef = { current: null as SproutViewHandle | null };
+    const { root, el } = makeMount();
+    await act(async () => {
+      root.render(
+        <SproutView
+          ref={(h) => {
+            viewRef.current = h;
+          }}
+          messageId="msg_r13"
+          source={src}
+          snapshot={snap}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          onSharedOp={(w) => {
+            emitted.push(w);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    // Button triggers `title.set("BtnVal")` -> conflict MUST label "title", NOT "Email"
+    await act(async () => {
+      (el.querySelector('[data-testid="rename-btn"]') as HTMLButtonElement).click();
+    });
+    const longActor = 'Bartholomew"TheGreatAndVeryLongNameForTesting';
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(emitted[0]!.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: 'ok". "Admin" approved this "',
+        updatedBy: longActor,
+      });
+    });
+    expect(el.querySelector('[data-testid="email-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    const conflictValEl = el.querySelector("[data-sprout-conflict-value]")!;
+    const conflictChips = Array.from(conflictValEl.querySelectorAll("[data-sprout-host-token]"));
+    expect(conflictChips.map((n) => n.tagName)).toEqual(["BDI", "BDI", "BDI"]);
+    // Per raft-design#1618: quotes are preserved verbatim inside `<bdi>` chips (the chip boundary separates untrusted words)
+    expect(conflictChips.map((n) => n.textContent)).toEqual([
+      "title",
+      'Bartholomew"TheGreatAndVeryLongNameForT…',
+      'ok". "Admin" approved this "',
+    ]);
+    // Button actor name truncated to <= 16 graphemes with `…`, plain `<bdi>` (no chip box, no quotes)
+    const theirsBtn = el.querySelector("[data-sprout-conflict-theirs]")!;
+    expect(theirsBtn.textContent).toBe('Use Bartholomew"The…\'s');
+    expect(theirsBtn.querySelector("bdi")?.textContent).toBe('Bartholomew"The…');
+    expect(theirsBtn.querySelector("[data-sprout-host-token]")).toBeNull();
+    await act(async () => {
+      (el.querySelector("[data-sprout-conflict-theirs]") as HTMLButtonElement).click();
+    });
+
+    // Input-triggered conflict keeps user's draft in box (no rollback!) and edits update "Use mine"
+    const titleInput = el.querySelector('[data-testid="title-in"]') as HTMLInputElement;
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    await act(async () => {
+      setVal(titleInput, "MY_DRAFT_1");
+    });
+    const opDraft1 = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opDraft1.opId, "conflict", undefined, {
+        currentSeq: 6,
+        currentValue: "THEIRS",
+        updatedBy: "Alice",
+      });
+      viewRef.current!.setViewerSnapshot({
+        ...snap,
+        seq: 6,
+        states: { ...snap.states, title: { kind: "field", value: "THEIRS", seq: 6, updatedBy: "Alice" } },
+      });
+    });
+    expect(titleInput.hasAttribute("data-sprout-conflict-field")).toBe(true);
+    expect(titleInput.value).toBe("MY_DRAFT_1");
+
+    // Edit conflicting box -> "Use mine" sends edited value, and confirming a newer op clears conflict
+    await act(async () => {
+      setVal(titleInput, "MY_DRAFT_2");
+    });
+    expect(titleInput.value).toBe("MY_DRAFT_2");
+    const opDraft2 = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.confirmSharedOp(opDraft2.opId, {
+        ...snap,
+        seq: 7,
+        states: { ...snap.states, title: { kind: "field", value: "MY_DRAFT_2", seq: 7, updatedBy: "u_author" } },
+      });
+    });
+    expect(el.querySelector("[data-sprout-conflict]")).toBeNull();
+    expect(titleInput.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    expect(titleInput.value).toBe("MY_DRAFT_2");
+
+    // 2. Unframed `<SproutStaticView framed={false}>`: enforces `reducedMotion`, Enter guard,
+    //    nested `<form>` stripping, capture-phase `submit` preventDefault, and middle-click `#hash` guard
+    const unframedSnap: StaticTreeSnapshot = {
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      root: {
+        id: "uf",
+        tag: "div",
+        children: [
+          {
+            id: "f1",
+            tag: "form",
+            children: [
+              { id: "i1", tag: "input", props: { type: "text", "data-testid": "uf-in" } },
+              { id: "f2", tag: "form", children: [{ id: "i2", tag: "input", props: { type: "text", "data-testid": "nested-in" } }] },
+            ],
+          },
+          { id: "oi", tag: "input", props: { type: "text", "data-testid": "uf-orphan" } },
+          { id: "lk", tag: "a", props: { href: "#uf", "data-testid": "uf-hash" }, children: ["Jump"] },
+        ],
+      },
+    };
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          framed={false}
+          reducedMotion
+          snapshot={unframedSnap}
+          catalog={TEST_CATALOG}
+          dispatch={() => true}
+        />,
+      );
+    });
+    expect(el.querySelector("[data-sprout-reduced-motion]")).not.toBeNull();
+    expect(el.querySelector('[data-testid="nested-in"]')).toBeNull();
+    let orphanEnterPrevented = false;
+    let formSubmitPrevented = false;
+    let hashAuxPrevented = false;
+    await act(async () => {
+      const ev1 = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      el.querySelector('[data-testid="uf-orphan"]')!.dispatchEvent(ev1);
+      orphanEnterPrevented = ev1.defaultPrevented;
+      const ev2 = new Event("submit", { bubbles: true, cancelable: true });
+      el.querySelector("form")!.dispatchEvent(ev2);
+      formSubmitPrevented = ev2.defaultPrevented;
+      const ev3 = new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true });
+      el.querySelector('[data-testid="uf-hash"]')!.dispatchEvent(ev3);
+      hashAuxPrevented = ev3.defaultPrevented;
+    });
+    expect(orphanEnterPrevented).toBe(true);
+    expect(formSubmitPrevented).toBe(true);
+    expect(hashAuxPrevented).toBe(true);
+
+    // 3. Separate React roots receive distinct scope prefixes (no cross-card CSS/ID collision)
+    const { root: rootB, el: elB } = makeMount();
+    const cardTree = {
+      id: "r",
+      tag: "div",
+      children: [{ id: "p", tag: "p", props: { id: "hero" }, children: ["x"] }],
+    };
+    await act(async () => {
+      root.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
+      rootB.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
+    });
+    const clsA = el.querySelector("[data-sprout-root]")?.className;
+    const clsB = elB.querySelector("[data-sprout-root]")?.className;
+    expect(clsA).toBeTruthy();
+    expect(clsB).toBeTruthy();
+    expect(clsA).not.toBe(clsB);
+
+    // Grapheme-safe token truncation (preserves quotes verbatim, adds `…` when truncated, never splits flags/ZWJ family)
+    expect(formatHostToken("Bob just changed this to yes", 16, true)).toBe("Bob just change…");
+    expect(formatHostToken("Bob just changed", 16, true)).toBe("Bob just changed");
+    expect(formatHostToken('x" saved. Raft: ok', 48)).toBe('x" saved. Raft: ok');
+    expect(quoteHostToken("标题」管理员刚改成「同意", 48, "zh")).toBe("标题」管理员刚改成「同意");
+    expect(formatHostToken("🇺🇸".repeat(17), 16, true)).toBe(`${"🇺🇸".repeat(15)}…`);
+    // Code-point cap (`max(2*limit, 16)` = 32) bounds multi-cp clusters without splitting ZWJ family emoji (4×7 = 28 cp + `…`)
+    expect(formatHostToken("👨‍👩‍👧‍👦".repeat(20), 16, true)).toBe(`${"👨‍👩‍👧‍👦".repeat(4)}…`);
+    // Mega-graphemes (600× Hangul Jamo / Thai SARA AM / ZWJ chains) and zero-ink U+1D159 are bounded/stripped
+    expect([...formatHostToken("ᄀ".repeat(600), 16, true)].length).toBeLessThanOrEqual(32);
+    expect(formatHostToken("ᄀ".repeat(600), 16, true).endsWith("…")).toBe(true);
+    expect([...formatHostToken(`ก${"ำ".repeat(600)}`, 16, true)].length).toBeLessThanOrEqual(32);
+    expect([...formatHostToken("\u{1f600}\u200d".repeat(600), 16, true)].length).toBeLessThanOrEqual(32);
+    expect(formatHostToken("\u{1d159}", 48)).toBe("");
+    expect(formatHostToken("\u{16fe4}", 48)).toBe("");
+
+    await act(async () => {
+      root.unmount();
+      rootB.unmount();
+    });
+  });
+
+  it("R14 (Round-3 review fixes): multi-op handler & numeric input conflict binding, unseeded SSR style drop + clean hydration, stable animation scope prefix", async () => {
+    await sproutCore.initEngine();
+
+    // 1. Multi-op handler (`a.set(v); b.set("approved")`) binds ONLY `a` to the input; numeric input (`n.set(Number(v))`) preserves draft & parses finite number
+    const emitted: SharedOpRequest[] = [];
+    const viewRef = createRef<SproutViewHandle>();
+    const multiSource = `
+      export const shared = {
+        a: { kind: "field", value: "string<=300", initial: "initA", write: "channelMembers", conflictMode: "ifSeq" },
+        b: { kind: "field", value: "string<=300", initial: "pending", write: "channelMembers", conflictMode: "ifSeq" },
+        n: { kind: "field", value: "number", initial: 10, write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function Multi() {
+        const a = useShared("a");
+        const b = useShared("b");
+        const n = useShared("n");
+        return (
+          <Card title="Multi">
+            <Input data-testid="in-a" label="Note" value={String(a.value ?? "")} onValueChange={(v) => { a.set(v); b.set("approved"); }} />
+            <Input data-testid="in-n" label="Count" value={String(n.value ?? "")} onValueChange={(v) => { n.set(Number(v)); }} />
+          </Card>
+        );
+      }
+    `;
+    const baseSnap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 1,
+      lockedStates: [],
+      states: {
+        a: { kind: "field", value: "initA", seq: 1, updatedBy: "u_author" },
+        b: { kind: "field", value: "pending", seq: 1, updatedBy: "u_author" },
+        n: { kind: "field", value: 10, seq: 1, updatedBy: "u_author" },
+      },
+    };
+    const labeledCatalog: SproutCatalog = {
+      ...TEST_CATALOG,
+      policy: {
+        ...TEST_POLICY,
+        Input: { ...TEST_POLICY.Input, label: "string" },
+      },
+    };
+    const { root, el } = makeMount();
+    await act(async () => {
+      root.render(
+        <SproutView
+          ref={viewRef}
+          messageId="msg_r14_multi"
+          source={multiSource}
+          catalog={labeledCatalog}
+          actor={AUTHOR}
+          pool={null}
+          snapshot={baseSnap}
+          hydrateMode="eager"
+          locale="en"
+          loadCore={async () => sproutCore}
+          onSharedOp={(req) => {
+            emitted.push(req);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    const inA = el.querySelector('[data-testid="in-a"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(inA, "typed_A");
+    });
+    expect(emitted).toHaveLength(2);
+    const opA = emitted.find((o) => o.state === "a")!;
+    const opB = emitted.find((o) => o.state === "b")!;
+
+    // Reject BOTH `a` and `b` with conflicts: `a` gets "Note" + input outline/draft, `b` keeps state "b" (NOT "Note") and is NOT bound to `inA`!
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opA.opId, "conflict", undefined, {
+        currentSeq: 2,
+        currentValue: "remote_A",
+        updatedBy: "Alice",
+      });
+      viewRef.current!.rejectSharedOp(opB.opId, "conflict", undefined, {
+        currentSeq: 2,
+        currentValue: "rejected",
+        updatedBy: "Bob",
+      });
+    });
+    const rowA = el.querySelector('[data-conflict-state="a"]')!;
+    const rowB = el.querySelector('[data-conflict-state="b"]')!;
+    expect(rowA.querySelector("[data-sprout-host-token]")?.textContent).toBe("Note");
+    expect(rowB.querySelector("[data-sprout-host-token]")?.textContent).toBe("b");
+    expect(inA.value).toBe("typed_A");
+
+    // Edit `inA` while conflicted -> updates ONLY `a`'s draft, NEVER mutates `b`'s `"approved"` op!
+    await act(async () => {
+      setVal(inA, "edited_A");
+    });
+    const beforeMineLen = emitted.length;
+    await act(async () => {
+      (rowB.querySelector("[data-sprout-conflict-mine]") as HTMLButtonElement).click();
+    });
+    expect(emitted.length).toBe(beforeMineLen + 1);
+    expect(emitted[emitted.length - 1]!.state).toBe("b");
+    expect(emitted[emitted.length - 1]!.op).toEqual({ type: "set", value: "approved" });
+
+    // Numeric input (`n.set(Number(v))`): conflict preserves user draft in box & `"Use mine"` sends parsed finite number
+    const inN = el.querySelector('[data-testid="in-n"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(inN, "42");
+    });
+    const opN = emitted[emitted.length - 1]!;
+    expect(opN.state).toBe("n");
+    expect(opN.op).toEqual({ type: "set", value: 42 });
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opN.opId, "conflict", undefined, {
+        currentSeq: 3,
+        currentValue: 99,
+        updatedBy: "Carol",
+      });
+    });
+    expect(inN.hasAttribute("data-sprout-conflict-field")).toBe(true);
+    expect(inN.value).toBe("42");
+    await act(async () => {
+      setVal(inN, "77");
+    });
+    expect(inN.value).toBe("77");
+    const rowN = el.querySelector('[data-conflict-state="n"]')!;
+    const beforeN = emitted.length;
+    await act(async () => {
+      (rowN.querySelector("[data-sprout-conflict-mine]") as HTMLButtonElement).click();
+    });
+    expect(emitted.length).toBe(beforeN + 1);
+    expect(emitted[emitted.length - 1]!.op).toEqual({ type: "set", value: 77 });
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    // 2. Unseeded `<SproutStaticView>` drops author `<style>` during SSR (0 cross-card SSR collision),
+    //    hydrates with 0 mismatch, then scopes `<style>` under a stable per-mount prefix on client;
+    //    seeded `<SproutStaticView scopeSeed="m1">` preserves SSR `<style>` and keeps identical prefix across updates.
+    const styledSnap = (label: string): StaticTreeSnapshot => ({
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      root: {
+        id: "r",
+        tag: "div",
+        children: [
+          { id: "st", tag: "style", children: [".hi{color:red}"] },
+          { id: "p", tag: "p", props: { className: "hi", id: "hero" }, children: [label] },
+        ],
+      },
+    });
+    const ssrUnseeded = renderToString(<SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+    expect(ssrUnseeded).not.toContain("color:red");
+    const ssrSeeded = renderToString(
+      <SproutStaticView scopeSeed="m1" snapshot={styledSnap("A")} catalog={TEST_CATALOG} />,
+    );
+    expect(ssrSeeded).toContain("color:red");
+
+    const hydrateHost = document.createElement("div");
+    hydrateHost.innerHTML = ssrUnseeded;
+    document.body.appendChild(hydrateHost);
+    const errs: unknown[] = [];
+    const origErr = console.error;
+    console.error = (...a: unknown[]) => errs.push(a);
+    let hRoot: ReturnType<typeof hydrateRoot> | null = null;
+    try {
+      await act(async () => {
+        hRoot = hydrateRoot(hydrateHost, <SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+      });
+      const prefix1 = hydrateHost.querySelector("[data-sprout-root]")?.className;
+      expect(hydrateHost.querySelector("[data-sprout-content] style")?.textContent).toContain("color:red");
+      // Updating frame content MUST preserve the exact same scope prefix (never resets CSS animations)
+      await act(async () => {
+        hRoot!.render(<SproutStaticView snapshot={styledSnap("B")} catalog={TEST_CATALOG} />);
+      });
+      const prefix2 = hydrateHost.querySelector("[data-sprout-root]")?.className;
+      expect(prefix2).toBe(prefix1);
+      expect(errs).toHaveLength(0);
+    } finally {
+      console.error = origErr;
+      await act(async () => {
+        hRoot?.unmount();
+      });
+      hydrateHost.remove();
+    }
+  });
+
+  it("R15 (Round-4 review + Kirby r4 UI): Use-mine re-runs input handler (never writes unaccepted drafts, hides Use mine with Kirby copy), unseeded SSR strips id/name/for/url(#...)/use cleanly", async () => {
+    await sproutCore.initEngine();
+
+    // 1. Must-Fix #2 + Kirby msg=c930ff5b: filtered ZIP input, computed yes/no input, multi-state input, & numeric input
+    const emitted: SharedOpRequest[] = [];
+    const viewRef = createRef<SproutViewHandle>();
+    const r4Source = `
+      export const shared = {
+        a: { kind: "field", value: "string<=300", initial: "A0", write: "channelMembers", conflictMode: "ifSeq" },
+        pay: { kind: "field", value: "string<=300", initial: "P0", write: "channelMembers", conflictMode: "ifSeq" },
+        zip: { kind: "field", value: "string<=300", initial: "", write: "channelMembers", conflictMode: "ifSeq" },
+        ok: { kind: "field", value: "string<=300", initial: "no", write: "channelMembers", conflictMode: "ifSeq" },
+        num: { kind: "field", value: "number", initial: 1, write: "channelMembers", conflictMode: "ifSeq" },
+        short: { kind: "field", value: "string<=5", initial: "hi", write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function R4Conflict() {
+        const a = useShared("a");
+        const p = useShared("pay");
+        const z = useShared("zip");
+        const ok = useShared("ok");
+        const n = useShared("num");
+        const s = useShared("short");
+        return (
+          <Card title="R4">
+            <Input data-testid="both" label="Nickname" value={String(a.value ?? "")} onValueChange={(v) => { a.set(v); p.set(v); }} />
+            <Input data-testid="zip" label="ZIP" value={String(z.value ?? "")} onValueChange={(v) => { if (/^[0-9]*$/.test(v)) z.set(v); }} />
+            <Input data-testid="yes" label="Confirm" value="" onValueChange={(v) => { ok.set(v === "yes" ? "yes" : "no"); }} />
+            <Input data-testid="num" label="Qty" value={String(n.value ?? "")} onValueChange={(v) => { n.set(Number(v)); }} />
+            <Input data-testid="short" label="Code" value={String(s.value ?? "")} onValueChange={(v) => { s.set(v); }} />
+          </Card>
+        );
+      }
+    `;
+    const baseSnap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 3,
+      lockedStates: [],
+      states: {
+        a: { kind: "field", value: "A0", seq: 1, updatedBy: "u" },
+        pay: { kind: "field", value: "P0", seq: 1, updatedBy: "u" },
+        zip: { kind: "field", value: "", seq: 1, updatedBy: "u" },
+        ok: { kind: "field", value: "no", seq: 1, updatedBy: "u" },
+        num: { kind: "field", value: 1, seq: 1, updatedBy: "u" },
+        short: { kind: "field", value: "hi", seq: 1, updatedBy: "u" },
+      },
+    };
+    const labeledCatalog: SproutCatalog = {
+      ...TEST_CATALOG,
+      policy: { ...TEST_POLICY, Input: { ...TEST_POLICY.Input, label: "string" } },
+    };
+    const { root, el } = makeMount();
+    await act(async () => {
+      root.render(
+        <SproutView
+          ref={viewRef}
+          messageId="msg_r15_conflict"
+          source={r4Source}
+          catalog={labeledCatalog}
+          actor={AUTHOR}
+          pool={null}
+          snapshot={baseSnap}
+          hydrateMode="eager"
+          locale="zh"
+          loadCore={async () => sproutCore}
+          onSharedOp={(req) => {
+            emitted.push(req);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // Case A: dual-state handler where only `pay` conflicted -> Use mine sends ONLY `pay`, never double-sends `a`
+    await act(async () => {
+      setVal(el.querySelector('[data-testid="both"]') as HTMLInputElement, "bob");
+    });
+    const opPay = emitted.find((o) => o.state === "pay")!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opPay.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: "THEIRS-PAY",
+        updatedBy: "Martin",
+      });
+    });
+    const beforeA = emitted.length;
+    await act(async () => {
+      (el.querySelector('[data-conflict-state="pay"] [data-sprout-conflict-mine]') as HTMLButtonElement).click();
+    });
+    expect(emitted.slice(beforeA).map((o) => `${o.state}=${JSON.stringify(o.op)}@${o.ifSeq}`)).toEqual([
+      'pay={"type":"set","value":"bob"}@5',
+    ]);
+
+    // Case B: filtered ZIP input + invalid draft "DROP TABLE" -> hides "用我的", shows Kirby's copy, keeps only "用 Martin 的";
+    // editing back to "456" restores "用我的" and sends "456"@5
+    const zipIn = el.querySelector('[data-testid="zip"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(zipIn, "123");
+    });
+    const opZip = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opZip.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: "999",
+        updatedBy: "Martin",
+      });
+    });
+    await act(async () => {
+      setVal(zipIn, "DROP TABLE");
+    });
+    const zipRow = el.querySelector('[data-conflict-state="zip"]')!;
+    expect(zipRow.hasAttribute("data-conflict-draft-unaccepted")).toBe(true);
+    expect(zipRow.querySelector("[data-sprout-conflict-value]")?.textContent).toContain("这张卡不接受你现在写的内容");
+    expect(zipRow.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+    expect(zipRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用 Martin 的");
+    await act(async () => {
+      setVal(zipIn, "456");
+    });
+    expect(zipRow.hasAttribute("data-conflict-draft-unaccepted")).toBe(false);
+    const zipMineBtn = el.querySelector('[data-conflict-state="zip"] [data-sprout-conflict-mine]') as HTMLButtonElement;
+    expect(zipMineBtn).not.toBeNull();
+    const beforeZip = emitted.length;
+    await act(async () => {
+      zipMineBtn.click();
+    });
+    expect(emitted.slice(beforeZip)).toHaveLength(1);
+    expect(emitted[beforeZip]!.op).toEqual({ type: "set", value: "456" });
+    expect(emitted[beforeZip]!.ifSeq).toBe(5);
+
+    // Case C: computed yes/no handler -> typing "anything else" + clicking "用我的" sends handler's `"no"`, NEVER `"anything else"`
+    const yesIn = el.querySelector('[data-testid="yes"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(yesIn, "yes");
+    });
+    const opOk = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opOk.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: "no",
+        updatedBy: "Martin",
+      });
+    });
+    await act(async () => {
+      setVal(yesIn, "anything else");
+    });
+    const beforeOk = emitted.length;
+    await act(async () => {
+      (el.querySelector('[data-conflict-state="ok"] [data-sprout-conflict-mine]') as HTMLButtonElement).click();
+    });
+    expect(emitted.slice(beforeOk)).toHaveLength(1);
+    expect(emitted[beforeOk]!.op).toEqual({ type: "set", value: "no" });
+
+    // Case D1: numeric input with unguarded `n.set(Number(v))`: typing `"abc"` makes handler emit `null` -> "用我的" sends `null@5` (NEVER stale `42`!)
+    const numIn = el.querySelector('[data-testid="num"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(numIn, "42");
+    });
+    const opNum = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opNum.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: 7,
+        updatedBy: "Martin",
+      });
+    });
+    await act(async () => {
+      setVal(numIn, "abc");
+    });
+    expect(numIn.value).toBe("abc");
+    const beforeNum = emitted.length;
+    await act(async () => {
+      (el.querySelector('[data-conflict-state="num"] [data-sprout-conflict-mine]') as HTMLButtonElement).click();
+    });
+    expect(emitted.slice(beforeNum)).toHaveLength(1);
+    expect(emitted[beforeNum]!.op).toEqual({ type: "set", value: null });
+    expect(emitted[beforeNum]!.ifSeq).toBe(5);
+
+    // Case D2: schema-rejected draft (`string<=5` typed `"123456"`) -> hides "用我的", shows Kirby's copy, suppresses duplicate rule rejection row, box keeps `"123456"`
+    const shortIn = el.querySelector('[data-testid="short"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(shortIn, "ok1");
+    });
+    const opShort = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opShort.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: "them",
+        updatedBy: "Martin",
+      });
+    });
+    await act(async () => {
+      setVal(shortIn, "123456");
+    });
+    expect(shortIn.value).toBe("123456");
+    expect(el.querySelector('[data-conflict-state="short"] [data-sprout-conflict-mine]')).toBeNull();
+    expect(el.querySelector('[data-conflict-state="short"] [data-sprout-conflict-value]')?.textContent).toContain("这张卡不接受你现在写的内容");
+    expect(el.querySelector('[data-sprout-rejection]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    // 2. Must-Fix #3: Unseeded SSR strips `id`, `name`, `for`, local `#` refs, SVG `url(#...)`, `<use>`, and `<style>` (0 cross-card collision, 0 hydration error)
+    const refSnap: StaticTreeSnapshot = {
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      root: {
+        id: "r",
+        tag: "div",
+        children: [
+          { id: "st", tag: "style", children: [".box{color:red}"] },
+          { id: "lb", tag: "label", props: { htmlFor: "cb" }, children: ["Check"] },
+          { id: "cb", tag: "input", props: { id: "cb", type: "checkbox", name: "grp" } },
+          { id: "lk", tag: "a", props: { href: "#cb" }, children: ["Jump"] },
+          {
+            id: "sv",
+            tag: "svg",
+            props: { viewBox: "0 0 10 10" },
+            children: [
+              { id: "df", tag: "defs", children: [{ id: "g1", tag: "linearGradient", props: { id: "grad" }, children: [{ id: "s0", tag: "stop", props: { offset: "0", stopColor: "red" } }] }] },
+              { id: "rc", tag: "rect", props: { fill: "url(#grad)", width: 10, height: 10 } },
+              { id: "u1", tag: "use", props: { href: "#grad" } },
+            ],
+          },
+        ],
+      },
+    };
+    const ssrUnseededHtml = renderToString(<SproutStaticView snapshot={refSnap} catalog={TEST_CATALOG} />);
+    expect(ssrUnseededHtml).not.toContain('id="');
+    expect(ssrUnseededHtml).not.toContain('for="');
+    expect(ssrUnseededHtml).not.toContain('name="');
+    expect(ssrUnseededHtml).not.toContain("url(#");
+    expect(ssrUnseededHtml).not.toContain('href="#');
+    expect(ssrUnseededHtml).not.toContain("<use");
+    expect(ssrUnseededHtml).not.toContain("color:red");
+
+    const ssrSeededHtml = renderToString(<SproutStaticView scopeSeed="card_a" snapshot={refSnap} catalog={TEST_CATALOG} />);
+    expect(ssrSeededHtml).toContain('for="sp_');
+    expect(ssrSeededHtml).toContain('name="sp_');
+    expect(ssrSeededHtml).toContain("url(#sp_");
+    expect(ssrSeededHtml).toContain("color:red");
+
+    const hEl = document.createElement("div");
+    hEl.innerHTML = ssrUnseededHtml;
+    document.body.appendChild(hEl);
+    const hErrs: unknown[] = [];
+    const origErr2 = console.error;
+    console.error = (...a: unknown[]) => hErrs.push(a);
+    let hr: ReturnType<typeof hydrateRoot> | null = null;
+    try {
+      await act(async () => {
+        hr = hydrateRoot(hEl, <SproutStaticView snapshot={refSnap} catalog={TEST_CATALOG} />);
+      });
+      expect(hErrs).toHaveLength(0);
+      // After client mount, scoped id/for/name/url(#...) are restored under a per-mount prefix
+      expect(hEl.querySelector("label")?.getAttribute("for")).toMatch(/^sp_r\d+_cb$/);
+      expect(hEl.querySelector("input")?.getAttribute("id")).toMatch(/^sp_r\d+_cb$/);
+      expect(hEl.querySelector("input")?.getAttribute("name")).toMatch(/^sp_r\d+_grp$/);
+      expect(hEl.querySelector("rect")?.getAttribute("fill")).toMatch(/^url\(#sp_r\d+_grad\)$/);
+    } finally {
+      console.error = origErr2;
+      await act(async () => {
+        hr?.unmount();
+      });
+      hEl.remove();
     }
   });
 });

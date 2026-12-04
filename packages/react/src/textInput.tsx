@@ -108,7 +108,6 @@ export function GuardedTextInput({ tag, attributes, onChange, onInput }: Guarded
   if (guard.composing) props["data-sprout-composing"] = "";
   if (guard.unsent) {
     props["data-sprout-unsent"] = "";
-    props["aria-invalid"] = true;
   }
   return createElement(tag, props);
 }

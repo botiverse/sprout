@@ -11,24 +11,33 @@ export interface SproutViewContextValue extends SproutSurfaceContextValue {
   readonly locale: SproutLocale;
   readonly offlineReadOnly: boolean;
   readonly reducedMotion: boolean;
+  /** Per-mount root scope class (`.${scopePrefix}root`) for portal content containers such as `[data-sprout-popover-body]`. */
+  readonly scopeClass?: string;
   readonly sourceName?: string;
   readonly sourceIcon?: ReactNode;
   readonly pendingStates: ReadonlySet<string>;
   readonly pendingNodeIds: ReadonlySet<string>;
   readonly stagePendingNodeIds: ReadonlySet<string>;
   readonly lockedStates: ReadonlySet<string>;
+  readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
 }
 
 export interface SproutNodeContextValue {
   readonly nodeId: string;
   readonly pending: boolean;
   readonly stagePending: boolean;
+  readonly conflict: boolean;
+  /** Out-of-box host conflict row element ID referenced via `aria-describedby`. */
+  readonly conflictDescribedBy?: string;
+  /** Preserved user draft text retained in the conflicting text input (never rolled back on conflict). */
+  readonly conflictDraft?: string;
 }
 
-const DEFAULT_NODE_STATE: SproutNodeContextValue = {
+export const DEFAULT_NODE_STATE: SproutNodeContextValue = {
   nodeId: "",
   pending: false,
   stagePending: false,
+  conflict: false,
 };
 
 // Share context singletons via `Symbol.for` so `@sprout/react/view`, `@sprout/react/static`,

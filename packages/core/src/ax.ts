@@ -21,9 +21,10 @@ Write one self-contained React component with \`export default function Name()\`
 
 export const CONTRACT_V2_B0 = `## Sprout V2 Interactive UI Runtime
 Write one self-contained React component with \`export default function Name()\`.
-- No \`import\` statements. React hooks (\`useState\`, \`useReducer\`, \`useMemo\`, \`useCallback\`, \`useRef\`, \`useEffect\`), \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered catalog components are globals.
-- Put all static declarations (\`export const shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\`) as plain JSON literals at the very top of the file before any runtime statements or components (only comments and \`type\`/\`interface\` may precede them; exports placed later are ignored by the server).
-- Use ONLY registered catalog components and controlled inline SVG (no raw HTML tags, \`<style>\`, \`<script>\`, \`<iframe>\`, network calls, or external URLs).`;
+- No \`import\` statements. React hooks, \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered catalog components are globals.
+- Put static declarations (\`export const shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\`) as JSON literals at the very top of the file (only comments/\`type\`/\`interface\` above).
+- Use standard HTML, CSS (\`<style>\`, inline \`style\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline SVG, inline PNG/JPEG/WebP, and catalog components (prefer them when they fit). Keep \`id\` unique per card (suffix in loops).
+- Never use \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or remote image/CSS URLs (\`<a href="https://...">\` links are allowed).`;
 
 export const CONTRACT_V2_B2 = `## Shared State & Host Actions (User Events Only)
 Call \`useShared(name)\` methods (\`set\`, \`clear\`, \`add\`, \`remove\`, \`append\`, \`update\`, \`move\`, \`advance\`) and \`host.*\` (\`host.chat.draft(text)\`, \`host.openLink(url)\`) ONLY inside user event handlers (\`onClick\`, \`onSubmit\`, \`onChange\`) — never during render, \`useEffect\`, or timers.
@@ -33,8 +34,8 @@ Call \`useShared(name)\` methods (\`set\`, \`clear\`, \`add\`, \`remove\`, \`app
 
 export const CONTRACT_V2_B3 = `## Interaction & Host-Owned UI States
 - Make controls live with \`useState\`/\`useShared\`; never output static mockups or dead buttons.
-- Do NOT hand-build pending spinners, rejection banners, conflict resolvers, or lock notices — the host draws pending/rejected/conflict/locked states uniformly around controls.
-- Use semantic theme variables (\`var(--sprout-*)\`) in controlled SVG so light/dark theme switches never re-run the sandbox; design responsively from 320px width.`;
+- Never hand-build pending spinners, rejection banners, conflict UI, or lock notices — the host renders them outside the card frame.
+- Use theme vars (\`--sprout-fg\`, \`--sprout-bg\`, \`--sprout-border\`, \`--sprout-accent\`, \`--sprout-accent-fg\`, \`--sprout-success\`, \`--sprout-warning\`, \`--sprout-danger\`); design responsively from 320px.`;
 
 export const CONTRACT_B1 = `## When to Render UI vs Plain Text
 Render a Sprout UI ONLY when direct manipulation, live calculation, multi-step input, visual exploration, or group interaction beats prose (calculators/sliders, filterable comparisons, polls/checklists, live diagrams, structured forms).
@@ -108,7 +109,9 @@ export function buildV2AuthoringContract(options: AuthoringContractOptions = {})
   if (options.componentNames && options.componentNames.length > 0) {
     const cleaned = options.componentNames.map((n) => n.trim()).filter(Boolean);
     if (cleaned.length > 0) {
-      sections.push(`## Registered Catalog Components (Globals, No Imports)\n${cleaned.join(", ")}.`);
+      sections.push(
+        `## Registered Catalog Components (Globals, No Imports)\n${cleaned.join(", ")}.\nPrefer these when they fit for native theme & accessibility; freely combine them with standard HTML, CSS, and inline SVG.`,
+      );
     }
   }
   if (options.example && options.example.trim()) {
@@ -354,6 +357,9 @@ function formatSingleDiagnostic(entry: RawDiagEntry, options: FormatDiagnosticsO
     }
 
     case "PROP_DROPPED": {
+      if (/duplicate element id/i.test(msg)) {
+        return `- [PROP_DROPPED] ${singleLine(msg)}.\n  Fix: make every \`id\` unique across the card (add a suffix inside loops).`;
+      }
       const sanitizeMatch = /"([^"]+)"\s+on\s+<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       const fnPropMatch = /<([A-Za-z][A-Za-z0-9]*)>:\s*function prop "([^"]+)"/.exec(msg);
       const prop = sanitizeMatch ? sanitizeMatch[1]! : fnPropMatch ? fnPropMatch[2]! : "prop";

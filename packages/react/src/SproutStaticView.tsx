@@ -2,22 +2,21 @@
  * Zero-QuickJS static renderer (`<SproutStaticView>`) for Path A cached snapshots,
  * historical cards, and read-only previews. Never imports `@sprout/core` or QuickJS.
  */
-import { useMemo } from "react";
-import type { CSSProperties, ReactNode } from "react";
-import { isPlainObject as isPlainRecord, isSafeHttpUrl } from "@sprout/protocol/vnode";
+import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from "react";
+import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
 } from "@sprout/protocol";
-import { SproutViewContext } from "./context";
+import { SproutViewContext, nextSvgScopePrefix } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
 import type { RenderStaticTreeOptions } from "./renderStaticTree";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
-import { SproutErrorBoundary, SproutFrame } from "./SproutFrame";
+import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type {
-  HostConflictNotice,
-  HostDelayedRemoveItem,
+  ConflictFieldMeta,
   HostStageHeaderBadge,
   SproutCatalog,
   SproutLocale,
@@ -47,19 +46,22 @@ export interface SproutStaticViewProps {
   readonly offlineReadOnly?: boolean;
   readonly linksHeld?: boolean;
   readonly reducedMotion?: boolean;
+  /** Optional explicit host allowlist of `http(s)://origin` strings permitted on `<img src>`. */
+  readonly allowedImageOrigins?: readonly string[];
   /** Host-owned card sender/app name displayed in card overlay `sourceFooter`. */
   readonly sourceName?: string;
   /** Optional host-owned app icon displayed in card overlay `sourceFooter`. */
   readonly sourceIcon?: ReactNode;
+  /** Optional deterministic per-card scope seed (e.g. `messageId`) to prevent multi-root SSR ID/CSS collisions. */
+  readonly scopeSeed?: string;
   readonly pendingStates?: ReadonlySet<string>;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  readonly conflictNodeIds?: ReadonlySet<string>;
+  readonly conflictDescribedBy?: Readonly<Record<string, string>>;
+  readonly conflictFields?: Readonly<Record<string, ConflictFieldMeta>>;
+  readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
   readonly lockedStates?: ReadonlySet<string>;
-  readonly inlineDelayedRemoves?: readonly HostDelayedRemoveItem[];
-  readonly renderInlineRemoved?: (item: HostDelayedRemoveItem) => ReactNode;
-  readonly inlineConflict?: HostConflictNotice | null;
-  readonly inlineConflicts?: readonly HostConflictNotice[];
-  readonly renderInlineConflict?: (conflict: HostConflictNotice) => ReactNode;
   readonly fallbackText?: string;
   readonly onUpdateApp?: () => void;
   readonly locale?: SproutLocale;
@@ -78,16 +80,11 @@ export interface SproutStaticViewProps {
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
-
-function readOwnData(obj: object | null, key: PropertyKey): unknown {
-  if (!obj) return undefined;
-  try {
-    const d = Object.getOwnPropertyDescriptor(obj, key);
-    return d && "value" in d ? d.value : undefined;
-  } catch {
-    return undefined;
-  }
-}
+const NOOP = () => {};
+const useIsoLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : NOOP;
+const SUB = () => NOOP;
+const T = () => true;
+const F = () => false;
 
 /** Mounted INSIDE `<SproutErrorBoundary>` so any walker/renderer error stays strictly isolated from host siblings. */
 function StaticTreeBody({
@@ -99,69 +96,75 @@ function StaticTreeBody({
   readonly options: RenderStaticTreeOptions;
   readonly fadeIn: boolean;
 }): ReactNode {
-  const elements = renderStaticTree(rootNodes, options);
-  return <div data-sprout-hydrated-fade={fadeIn ? "" : undefined}>{elements}</div>;
+  const rootRef = useRef<HTMLDivElement>(null);
+  useIsoLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const stop = (e: Event) => e.preventDefault();
+    el.addEventListener("submit", stop, true);
+    return () => el.removeEventListener("submit", stop, true);
+  }, []);
+  const onAnchor = (ev: MouseEvent<HTMLDivElement>) => {
+    const href = (ev.target as Element | null)?.closest?.("a[href]")?.getAttribute("href");
+    if (!href?.startsWith("#")) return;
+    if (ev.type === "auxclick") {
+      if (ev.button === 1) ev.preventDefault();
+      return;
+    }
+    ev.preventDefault();
+    const t = href.length > 1 ? document.getElementById(href.slice(1)) : null;
+    if (t && ev.currentTarget.contains(t)) t.scrollIntoView?.({ block: "nearest" });
+  };
+  return (
+    <div
+      ref={rootRef}
+      data-sprout-root=""
+      className={options.scopePrefix ? `${options.scopePrefix}root` : undefined}
+      data-sprout-hydrated-fade={fadeIn ? "" : undefined}
+      onKeyDown={(ev: KeyboardEvent<HTMLDivElement>) => {
+        const t = ev.target as Element | null;
+        if (ev.key === "Enter" && t?.tagName === "INPUT" && !t.closest("[data-sprout-root] form")) {
+          ev.preventDefault();
+        }
+      }}
+      onClick={onAnchor}
+      onAuxClick={onAnchor}
+    >
+      {renderStaticTree(rootNodes, options)}
+    </div>
+  );
 }
 
-export function SproutStaticView({
-  snapshot,
-  frame,
-  catalog,
-  dispatch,
-  readOnly,
-  offlineReadOnly = false,
-  linksHeld = false,
-  reducedMotion = false,
-  sourceName,
-  sourceIcon,
-  pendingStates,
-  pendingNodeIds,
-  stagePendingNodeIds,
-  lockedStates,
-  inlineDelayedRemoves,
-  renderInlineRemoved,
-  inlineConflict,
-  inlineConflicts,
-  renderInlineConflict,
-  fallbackText,
-  onUpdateApp,
-  locale = "en",
-  framed = true,
-  fadeIn = false,
-  errorResetKey,
-  status,
-  ...frameProps
-}: SproutStaticViewProps): ReactNode {
+export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
+  const {
+    snapshot,
+    frame,
+    catalog,
+    dispatch,
+    readOnly,
+    offlineReadOnly = false,
+    linksHeld = false,
+    reducedMotion = false,
+    locale = "en",
+    framed = true,
+    fadeIn = false,
+  } = props;
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
+  const isClient = useSyncExternalStore(SUB, T, F);
+  const reactId = useId();
+  const inspected = useMemo(
+    () => inspectStaticFrameInput(frame, snapshot, reactId, props.scopeSeed),
+    [frame, snapshot, reactId, props.scopeSeed],
+  );
+  const { rootNodes, catalogVersion, malformedCatalogVersion, hasScopeSeed, baseScopePrefix } = inspected;
 
-  // Defensively validate outer frame/snapshot shapes via data-only reads (malformed/getter input never crashes host).
-  const safeFrame = isPlainRecord(frame) ? (frame as Record<string, unknown>) : null;
-  const safeSnapshot = isPlainRecord(snapshot) ? (snapshot as Record<string, unknown>) : null;
-  const rawCatalogVersion =
-    readOwnData(safeFrame, "catalogVersion") ?? readOwnData(safeSnapshot, "catalogVersion");
-  const malformedCatalogVersion =
-    rawCatalogVersion !== undefined && typeof rawCatalogVersion !== "string";
-  const catalogVersion = typeof rawCatalogVersion === "string" ? rawCatalogVersion : undefined;
-
-  const rawLocked = readOwnData(safeFrame, "lockedStates");
-  const resolvedLocked = useMemo(() => {
-    if (lockedStates) return lockedStates;
-    const out = new Set<string>();
-    try {
-      if (!Array.isArray(rawLocked)) return EMPTY_SET;
-      const lim = Math.min(rawLocked.length, 256);
-      for (let i = 0; i < lim; i++) {
-        const v = readOwnData(rawLocked, i);
-        if (typeof v === "string") out.add(v);
-      }
-    } catch {
-      // Ignore hostile proxy traps on untrusted array length/indices.
-    }
-    return out.size > 0 ? out : EMPTY_SET;
-  }, [lockedStates, rawLocked]);
-  const resolvedPendingStates = pendingStates ?? EMPTY_SET;
-  const resolvedPendingNodes = pendingNodeIds ?? EMPTY_SET;
-  const resolvedStagePendingNodes = stagePendingNodeIds ?? EMPTY_SET;
+  const [clientPrefix] = useState(nextSvgScopePrefix);
+  const [dedup, setDedup] = useState(false);
+  const scopePrefix = !isClient || (hasScopeSeed && !dedup) ? baseScopePrefix : clientPrefix;
+  const resolvedLocked = props.lockedStates ?? inspected.lockedStates;
+  const pStates = props.pendingStates ?? EMPTY_SET;
+  const pNodes = props.pendingNodeIds ?? EMPTY_SET;
+  const spNodes = props.stagePendingNodeIds ?? EMPTY_SET;
 
   const ctxValue = useMemo(
     () => ({
@@ -169,12 +172,14 @@ export function SproutStaticView({
       readOnly: effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
-      sourceName,
-      sourceIcon,
-      pendingStates: resolvedPendingStates,
-      pendingNodeIds: resolvedPendingNodes,
-      stagePendingNodeIds: resolvedStagePendingNodes,
+      scopeClass: `${scopePrefix}root`,
+      sourceName: props.sourceName,
+      sourceIcon: props.sourceIcon,
+      pendingStates: pStates,
+      pendingNodeIds: pNodes,
+      stagePendingNodeIds: spNodes,
       lockedStates: resolvedLocked,
+      onConflictDraftChange: props.onConflictDraftChange,
       linkProps: (href: string, target = "_blank") =>
         effectiveReadOnly || linksHeld || !isSafeHttpUrl(href)
           ? {}
@@ -185,27 +190,33 @@ export function SproutStaticView({
       effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
-      sourceName,
-      sourceIcon,
-      resolvedPendingStates,
-      resolvedPendingNodes,
-      resolvedStagePendingNodes,
+      scopePrefix,
+      props.sourceName,
+      props.sourceIcon,
+      pStates,
+      pNodes,
+      spNodes,
       resolvedLocked,
+      props.onConflictDraftChange,
       linksHeld,
     ],
   );
 
-  // Unknown or malformed catalog version downgrade: NEVER render broken partial UI; fall back cleanly.
+  useIsoLayoutEffect(() => {
+    if (hasScopeSeed && !dedup && document.querySelectorAll(`.${baseScopePrefix}root`).length > 1) {
+      setDedup(true);
+    }
+  }, [hasScopeSeed, baseScopePrefix, dedup]);
+
   const catalogCmp =
     catalogVersion !== undefined ? compareCatalogVersions(catalogVersion, catalog.version) : "match";
   if (malformedCatalogVersion || catalogCmp !== "match") {
     return (
       <SproutFallbackView
-        {...frameProps}
-        fallbackText={fallbackText}
+        {...props}
         unknownCatalogVersion={!malformedCatalogVersion}
         catalogMismatchKind={catalogCmp === "match" ? undefined : catalogCmp}
-        onUpdateApp={malformedCatalogVersion ? undefined : onUpdateApp}
+        onUpdateApp={malformedCatalogVersion ? undefined : props.onUpdateApp}
         locale={locale}
         reducedMotion={reducedMotion}
         framed={framed}
@@ -213,56 +224,34 @@ export function SproutStaticView({
     );
   }
 
-  const frameRoot = readOwnData(safeFrame, "root");
-  const snapshotRoot = readOwnData(safeSnapshot, "root");
-  let rootNodes: readonly ProtocolVNode[] = [];
-  try {
-    if (safeFrame) {
-      if (Array.isArray(frameRoot)) rootNodes = frameRoot as readonly ProtocolVNode[];
-    } else if (safeSnapshot && (typeof snapshotRoot === "string" || isPlainRecord(snapshotRoot))) {
-      rootNodes = [snapshotRoot as ProtocolVNode];
-    }
-  } catch {
-    rootNodes = [];
-  }
-
-  const treeOptions: RenderStaticTreeOptions = {
-    catalog,
-    dispatch,
-    readOnly: effectiveReadOnly,
-    linksHeld,
-    pendingNodeIds: resolvedPendingNodes,
-    stagePendingNodeIds: resolvedStagePendingNodes,
-    inlineDelayedRemoves,
-    renderInlineRemoved,
-    inlineConflict,
-    inlineConflicts,
-    renderInlineConflict,
-  };
-
-  const resetKey = errorResetKey ?? safeFrame ?? safeSnapshot;
+  const resetKey = props.errorResetKey ?? frame ?? snapshot;
   const body = (
     <SproutViewContext.Provider value={ctxValue}>
-      <StaticTreeBody rootNodes={rootNodes} options={treeOptions} fadeIn={fadeIn} />
+      <StaticTreeBody
+        rootNodes={rootNodes}
+        options={{ ...props, readOnly: effectiveReadOnly, linksHeld, scopePrefix, dropAuthorStyle: !hasScopeSeed && !isClient }}
+        fadeIn={fadeIn}
+      />
     </SproutViewContext.Provider>
   );
 
   if (!framed) {
-    return (
-      <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={resetKey}>
+    const inner = (
+      <SproutErrorBoundary fallbackText={props.fallbackText} locale={locale} resetKey={resetKey}>
         {body}
       </SproutErrorBoundary>
     );
+    return reducedMotion ? (
+      <div data-sprout-reduced-motion="">
+        <style>{REDUCED_MOTION_CSS}</style>
+        {inner}
+      </div>
+    ) : (
+      inner
+    );
   }
   return (
-    <SproutFrame
-      {...frameProps}
-      status={status}
-      reducedMotion={reducedMotion}
-      fallbackText={fallbackText}
-      locale={locale}
-      errorResetKey={resetKey}
-    >
+    <SproutFrame {...props} reducedMotion={reducedMotion} locale={locale} errorResetKey={resetKey}>
       {body}
     </SproutFrame>
   );

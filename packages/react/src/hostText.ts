@@ -5,8 +5,26 @@
 import type { SproutLocale } from "./staticTypes";
 
 export const MAX_HOST_NAME_CHARS = 40;
+export const MAX_HOST_BUTTON_NAME_CHARS = 16;
 export const MAX_STAGE_NAME_CHARS = 48;
 export const MAX_HOST_VALUE_CHARS = 200;
+
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (GRAPHEME_SEGMENTER) {
+    const out: string[] = [];
+    for (const seg of GRAPHEME_SEGMENTER.segment(text)) {
+      out.push(seg.segment);
+    }
+    return out;
+  }
+  return [...text];
+}
 
 const MAX_UNBOUNDED_CHARS = 10_000;
 const MAX_COMBINING_MARKS_PER_BASE = 5;
@@ -26,7 +44,7 @@ const EMOJI_MODIFIER_RE = /\p{Emoji_Modifier}/u;
 // Malayalam, Sinhala, Myanmar, Khmer, Tibetan, Thai, Lao, Javanese, Balinese, Sundanese, etc.).
 // Latin/Greek/Cyrillic/CJK/etc. are excluded so invisible joiner homographs (e.g. `clo\u200csed`) are stripped.
 const JOINER_SCRIPT_RE =
-  /[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}\p{Script=Mandaic}\p{Script=Mongolian}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Phags_Pa}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}\p{Script=Myanmar}\p{Script=Khmer}\p{Script=Tibetan}\p{Script=Thai}\p{Script=Lao}\p{Script=Javanese}\p{Script=Balinese}\p{Script=Sundanese}\p{Script=Chakma}\p{Script=Grantha}\p{Script=Newa}\p{Script=Sharada}\p{Script=Siddham}\p{Script=Modi}\p{Script=Tirhuta}\p{Script=Kaithi}\p{Script=Saurashtra}\p{Script=Syloti_Nagri}\p{Script=Meetei_Mayek}\p{Script=Limbu}\p{Script=Lepcha}\p{Script=Tai_Tham}]/u;
+  /[\p{scx=Arabic}\p{scx=Syriac}\p{scx=Nko}\p{scx=Mandaic}\p{scx=Mongolian}\p{scx=Adlam}\p{scx=Hanifi_Rohingya}\p{scx=Phags_Pa}\p{scx=Devanagari}\p{scx=Bengali}\p{scx=Gurmukhi}\p{scx=Gujarati}\p{scx=Oriya}\p{scx=Tamil}\p{scx=Telugu}\p{scx=Kannada}\p{scx=Malayalam}\p{scx=Sinhala}\p{scx=Myanmar}\p{scx=Khmer}\p{scx=Tibetan}\p{scx=Thai}\p{scx=Lao}\p{scx=Javanese}\p{scx=Balinese}\p{scx=Sundanese}\p{scx=Chakma}\p{scx=Grantha}\p{scx=Newa}\p{scx=Sharada}\p{scx=Siddham}\p{scx=Modi}\p{scx=Tirhuta}\p{scx=Kaithi}\p{scx=Saurashtra}\p{scx=Syloti_Nagri}\p{scx=Meetei_Mayek}\p{scx=Limbu}\p{scx=Lepcha}\p{scx=Tai_Tham}]/u;
 
 function isBlankFillerCodePoint(cp: number): boolean {
   return (
@@ -68,6 +86,11 @@ function isAlwaysStrippedCodePoint(cp: number): boolean {
     (cp >= 0xfe00 && cp <= 0xfe0e) ||
     cp === 0xfeff ||
     (cp >= 0xfff9 && cp <= 0xffff) ||
+    cp === 0x13430 ||
+    (cp >= 0x13431 && cp <= 0x1343f) ||
+    cp === 0x16fe4 ||
+    (cp >= 0x1bca0 && cp <= 0x1bca3) ||
+    cp === 0x1d159 ||
     (cp >= 0x1d173 && cp <= 0x1d17a) ||
     (cp >= 0xe0000 && cp <= 0xe007f) ||
     (cp >= 0xe0100 && cp <= 0xe01ef) ||
@@ -330,30 +353,101 @@ export function sanitizeHostDisplayText(
   return out;
 }
 
-/** Host-generated confirmation title (`进入「{stage}」？` / `Move to "{stage}"?`), never card text. */
-export function formatStageConfirmTitle(targetStage: string, locale: SproutLocale = "en"): string {
-  const stage = sanitizeHostDisplayText(targetStage, MAX_STAGE_NAME_CHARS);
-  if (locale === "zh") {
-    return stage ? `进入「${stage}」？` : "进入下一阶段？";
+/**
+ * Sanitizes an untrusted host-chrome token (item name, person name, stage name, or remote value)
+ * via `sanitizeHostDisplayText` and truncates by BOTH Unicode grapheme clusters (never splitting
+ * regional-indicator flags or ZWJ family emoji) AND a bounded code-point cap (`max(2×graphemes, 16)`)
+ * so single mega-graphemes (e.g. 600× Hangul Jamo / Thai SARA AM / emoji ZWJ chains) can never blow
+ * out host buttons or chrome width. Appends `…` inside the token when truncated. Per `raft-design#1618`,
+ * callers render this inside a styled `<bdi>` chip (or clamped `<bdi>` inside buttons) rather than
+ * wrapping or stripping quote punctuation.
+ */
+export function formatHostToken(
+  raw: string | null | undefined,
+  maxGraphemes: number = MAX_STAGE_NAME_CHARS,
+  ellipsis = true,
+): string {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  const limit = Number.isFinite(maxGraphemes) ? Math.floor(maxGraphemes) : 0;
+  if (limit <= 0) return "";
+  const maxCodePoints = Math.min(MAX_UNBOUNDED_CHARS, Math.max(limit * 2, 16));
+  // Scan 2 code points past `maxCodePoints` so pending space/joiner pairs past the cap still register as truncated.
+  const clean = sanitizeHostDisplayText(raw, Math.min(MAX_UNBOUNDED_CHARS, maxCodePoints + 2));
+  if (!clean) return "";
+  const cleanCpLen = [...clean].length;
+  const graphemes = splitGraphemes(clean);
+  if (graphemes.length <= limit && cleanCpLen <= maxCodePoints) return clean;
+
+  const graphemeBudget = ellipsis && limit > 1 ? limit - 1 : limit;
+  const cpBudget = ellipsis && maxCodePoints > 1 ? maxCodePoints - 1 : maxCodePoints;
+  const kept: string[] = [];
+  let usedCps = 0;
+  for (const g of graphemes) {
+    if (kept.length >= graphemeBudget) break;
+    const gLen = [...g].length;
+    if (usedCps + gLen > cpBudget) break;
+    kept.push(g);
+    usedCps += gLen;
   }
-  return stage ? `Move to "${stage}"?` : "Move to next stage?";
+
+  let head: string;
+  if (kept.length > 0) {
+    head = kept.join("").trimEnd();
+  } else {
+    // First grapheme cluster itself exceeded `cpBudget` (e.g. 600× Jamo/SARA AM/ZWJ chain):
+    // slice cleanly by code points and trim any dangling joiner or VS16 before appending `…`.
+    const slice = [...graphemes[0]!].slice(0, Math.max(1, cpBudget));
+    while (
+      slice.length > 1 &&
+      (slice[slice.length - 1] === "\u200d" ||
+        slice[slice.length - 1] === "\u200c" ||
+        slice[slice.length - 1] === "\ufe0f")
+    ) {
+      slice.pop();
+    }
+    head = slice.join("").trimEnd();
+  }
+  if (!ellipsis || limit <= 1) return head;
+  return head ? `${head}…` : `${[...graphemes[0]!][0]!}…`;
 }
 
-/** Host-generated confirmation primary button (`进入「{stage}」` / `Move to "{stage}"`), never card text. */
+/**
+ * Legacy helper alias retained for API compatibility; delegates to `formatHostToken`
+ * without adding or stripping quote punctuation (boundary is now a styled `<bdi>` chip).
+ */
+export function quoteHostToken(
+  raw: string | null | undefined,
+  maxChars: number = MAX_STAGE_NAME_CHARS,
+  _locale: SproutLocale = "en",
+  ellipsis = true,
+): string {
+  return formatHostToken(raw, maxChars, ellipsis);
+}
+
+/** Host-generated confirmation title (`进入 {stage}？` / `Move to {stage}?`), never card text. */
+export function formatStageConfirmTitle(targetStage: string, locale: SproutLocale = "en"): string {
+  const stage = formatHostToken(targetStage, MAX_STAGE_NAME_CHARS, true);
+  if (locale === "zh") {
+    return stage ? `进入 ${stage}？` : "进入下一阶段？";
+  }
+  return stage ? `Move to ${stage}?` : "Move to next stage?";
+}
+
+/** Host-generated confirmation primary button (`进入 {stage}` / `Move to {stage}`), never card text. */
 export function formatStageFallbackAction(
   targetStage: string,
   locale: SproutLocale = "en",
 ): string {
-  const stage = sanitizeHostDisplayText(targetStage, MAX_STAGE_NAME_CHARS);
+  const stage = formatHostToken(targetStage, MAX_STAGE_NAME_CHARS, true);
   if (locale === "zh") {
-    return stage ? `进入「${stage}」` : "进入下一阶段";
+    return stage ? `进入 ${stage}` : "进入下一阶段";
   }
-  return stage ? `Move to "${stage}"` : "Move to next stage";
+  return stage ? `Move to ${stage}` : "Move to next stage";
 }
 
 /**
  * Per security review r3 #2 & Kirby msg=59b0aa45: the irreversible-stage confirmation primary
- * button ALWAYS uses host-generated copy (`进入「{stage}」` / `Move to "{stage}"`) so card
+ * button ALWAYS uses host-generated copy (`进入 {stage}` / `Move to {stage}`) so card
  * labels can never visually spoof "Cancel" via Unicode confusables, synonyms, or modifiers.
  */
 export function resolveStageActionLabel(

@@ -23,65 +23,24 @@ export interface SproutTheme {
   radius?: string;
 }
 
-export const LIGHT_THEME: Required<SproutTheme> = {
-  mode: "light",
-  fg: "#0f172a",
-  fgMuted: "#475569",
-  bg: "#ffffff",
-  bgRaised: "#f8fafc",
-  border: "#e2e8f0",
-  accent: "#2563eb",
-  accentFg: "#ffffff",
-  success: "#047857",
-  warning: "#b45309",
-  danger: "#dc2626",
-  radius: "10px",
-};
+const THEME_KEYS = "mode fg fgMuted bg bgRaised border accent accentFg success warning danger radius".split(" ");
+const mkTheme = (vals: string): Required<SproutTheme> =>
+  Object.fromEntries(vals.split(" ").map((v, i) => [THEME_KEYS[i]!, v])) as Required<SproutTheme>;
 
-export const DARK_THEME: Required<SproutTheme> = {
-  mode: "dark",
-  fg: "#f1f5f9",
-  fgMuted: "#94a3b8",
-  bg: "#0f172a",
-  bgRaised: "#1e293b",
-  border: "#334155",
-  accent: "#60a5fa",
-  accentFg: "#0f172a",
-  success: "#34d399",
-  warning: "#fbbf24",
-  danger: "#f87171",
-  radius: "10px",
-};
-
-const THEME_KEYS: readonly Exclude<keyof SproutTheme, "mode">[] = [
-  "fg",
-  "fgMuted",
-  "bg",
-  "bgRaised",
-  "border",
-  "accent",
-  "accentFg",
-  "success",
-  "warning",
-  "danger",
-  "radius",
-];
+export const LIGHT_THEME = mkTheme("light #0f172a #475569 #ffffff #f8fafc #e2e8f0 #2563eb #ffffff #047857 #b45309 #dc2626 10px");
+export const DARK_THEME = mkTheme("dark #f1f5f9 #94a3b8 #0f172a #1e293b #334155 #60a5fa #0f172a #34d399 #fbbf24 #f87171 10px");
 
 export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSProperties {
   const dark = theme === "dark" || (typeof theme === "object" && theme?.mode === "dark");
-  const m =
-    typeof theme === "object" && theme
-      ? { ...(dark ? DARK_THEME : LIGHT_THEME), ...theme }
-      : dark
-        ? DARK_THEME
-        : LIGHT_THEME;
+  const base = dark ? DARK_THEME : LIGHT_THEME;
+  const m = typeof theme === "object" && theme ? { ...base, ...theme } : base;
   const out: Record<string, string> = {
     colorScheme: m.mode,
     color: "var(--sprout-fg)",
     backgroundColor: "var(--sprout-bg)",
   };
-  for (const k of THEME_KEYS) {
-    out[`--sprout-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`] = m[k];
+  for (const [k, v] of Object.entries(m)) {
+    if (k !== "mode") out[`--sprout-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`] = v;
   }
   return out as CSSProperties;
 }
@@ -170,18 +129,21 @@ export const FRAME_WALL: CSSProperties = {
 };
 
 const FRAME_BASE_CSS =
-  `[data-sprout-frame]{--_b:var(--sprout-border,rgba(128,128,128,.28));--_m:var(--sprout-fg-muted,#475569);border:1px solid var(--_b);border-radius:var(--sprout-radius,10px);overflow:hidden;min-width:0}` +
-  `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-unknown-catalog]{padding:6px 12px;font-size:12px;color:var(--_m)}` +
+  `[data-sprout-frame]{--_b:var(--sprout-border,rgba(128,128,128,.28));--_m:var(--sprout-fg-muted,#475569);--_r:var(--sprout-bg-raised,rgba(128,128,128,.06));border:1px solid var(--_b);border-radius:var(--sprout-radius,10px);overflow:hidden;min-width:0}` +
+  `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-unknown-catalog]{padding:6px 12px;font-size:12px;color:var(--_m);overflow-wrap:anywhere}` +
   `[data-sprout-frame-label],[data-sprout-unknown-catalog]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}` +
-  `[data-sprout-frame-label]{background:var(--sprout-bg-raised,rgba(128,128,128,.06));border-bottom:1px solid var(--_b)}` +
-  `[data-sprout-frame-status],[data-sprout-unknown-catalog]{border-top:1px solid var(--_b);overflow-wrap:anywhere}` +
-  `[data-sprout-stage-badge]{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--sprout-bg,#fff);color:var(--_m);border:1px solid var(--_b)}` +
-  `[data-sprout-stage-badge][data-tone="success"]{color:var(--sprout-success,#047857);border-color:var(--sprout-success,#047857)}` +
+  `[data-sprout-frame-label]{background:var(--_r);border-bottom:1px solid var(--_b)}` +
+  `[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog]{background:var(--_r);border-top:1px solid var(--_b);overflow-wrap:anywhere}` +
+  `[data-sprout-frame-footer]>*+*{border-top:1px solid var(--_b)}[data-sprout-frame-footer]>[data-sprout-stage-confirm]+*{border-top:0}` +
+  `[data-sprout-stage-badge]{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--sprout-bg,#fff);color:var(--_m);border:1px solid var(--_b)}` +
+  `[data-sprout-stage-badge][data-tone="success"]{color:var(--sprout-success,#047857);border-color:currentColor}` +
   `[data-sprout-body]{padding:12px;min-width:0}` +
   `[data-sprout-unknown-catalog] button{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid var(--_b);background:none;color:inherit}` +
   `[data-sprout-fallback] p{margin:0;font-size:13.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}` +
   `[data-sprout-skeleton]{display:grid;gap:8px}[data-sprout-skeleton]>div{height:12px;border-radius:6px;background:var(--_b)}` +
-  `[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1}` +
+  `[data-sprout-content] ::placeholder{color:var(--_m);opacity:1}` +
+  `[data-sprout-pending]{opacity:.65}[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}` +
+  `[data-sprout-notice]{display:inline-block;border:1px dashed;border-radius:4px;padding:1px 6px;font-size:12px;opacity:.72}` +
   `@container sprout-card (max-width:320px){[data-sprout-row-stack="xs"]{flex-direction:column!important;align-items:stretch!important}}` +
   `@container sprout-card (max-width:400px){[data-sprout-row-stack="sm"]{flex-direction:column!important;align-items:stretch!important}}` +
   `@container sprout-card (max-width:480px){[data-sprout-row-stack="md"]{flex-direction:column!important;align-items:stretch!important}}` +
@@ -193,33 +155,18 @@ export const REDUCED_MOTION_CSS =
   `@layer sprout-host,sprout-guest;@layer sprout-host{` +
   `[data-sprout-reduced-motion],[data-sprout-reduced-motion] *,[data-sprout-reduced-motion] *::before,[data-sprout-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
-export function SproutFrame({
-  label,
-  stageBadge,
-  status,
-  footer,
-  transparency,
-  fallbackText,
-  locale,
-  errorResetKey,
-  maxHeight,
-  theme,
-  className,
-  style,
-  reducedMotion,
-  children,
-}: SproutFrameProps): ReactNode {
-  const showHeader = label !== null || Boolean(stageBadge);
+export function SproutFrame(p: SproutFrameProps): ReactNode {
+  const { label, stageBadge, reducedMotion, theme, style, maxHeight } = p;
   return (
     <section
       data-sprout-frame=""
       data-sprout-reduced-motion={reducedMotion ? "" : undefined}
-      className={className}
+      className={p.className}
       style={theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined}
     >
       <style>{FRAME_BASE_CSS}</style>
       {reducedMotion ? <style>{REDUCED_MOTION_CSS}</style> : null}
-      {showHeader ? (
+      {label !== null || stageBadge ? (
         <header data-sprout-frame-label="">
           <span>{label !== null ? (label ?? "Interactive UI") : null}</span>
           {stageBadge ? (
@@ -234,14 +181,14 @@ export function SproutFrame({
           data-sprout-content=""
           style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflowY: "auto" }}
         >
-          <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={errorResetKey}>
-            {children}
+          <SproutErrorBoundary fallbackText={p.fallbackText} locale={p.locale} resetKey={p.errorResetKey}>
+            {p.children}
           </SproutErrorBoundary>
         </div>
       </div>
-      {status ? <div data-sprout-frame-status="">{status}</div> : null}
-      {footer ? <div data-sprout-frame-footer="">{footer}</div> : null}
-      {transparency ? <div data-sprout-transparency="">{transparency}</div> : null}
+      {p.status ? <div data-sprout-frame-status="">{p.status}</div> : null}
+      {p.footer ? <div data-sprout-frame-footer="">{p.footer}</div> : null}
+      {p.transparency ? <div data-sprout-transparency="">{p.transparency}</div> : null}
     </section>
   );
 }

@@ -1030,8 +1030,32 @@ export function installGuestRuntime(G: GuestGlobal): void {
         } else {
           note("PROP_DROPPED", "<" + tag + '>: non-primitive array prop "' + k + '" dropped', nodeId);
         }
+      } else if (k === "style" && v && t === "object" && !v.$el && !isArray(v)) {
+        const sKeys = ownKeys(v);
+        if (sKeys.length > 256) {
+          note("PROP_DROPPED", "<" + tag + '>: style prop exceeded 256 keys and was dropped', nodeId);
+          continue;
+        }
+        const cleanStyle = createNullObj();
+        let keptStyle = 0;
+        for (let si = 0; si < sKeys.length; si++) {
+          const sk = sKeys[si]!;
+          if (sk === "__proto__" || sk === "constructor" || sk === "prototype") continue;
+          const sv = v[sk];
+          if (typeof sv === "string") {
+            cleanStyle[sk] = sv;
+            keptStyle++;
+          } else if (typeof sv === "number" && isFiniteNum(sv)) {
+            cleanStyle[sk] = sv;
+            keptStyle++;
+          }
+        }
+        if (keptStyle > 0) {
+          if (p === null) p = createNullObj();
+          p.style = cleanStyle;
+        }
       } else {
-        note("PROP_DROPPED", "<" + tag + '>: object prop "' + k + '" is not a valid Tier 1 prop', nodeId);
+        note("PROP_DROPPED", "<" + tag + '>: object prop "' + k + '" is not a valid V2 prop', nodeId);
       }
     }
 

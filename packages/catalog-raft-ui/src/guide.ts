@@ -137,9 +137,10 @@ export default function Checklist() {
 }
 `;
 
-const V2_OVERLAY_NOTES = `## Native Overlay Slots (${RAFT_UI_CATALOG_VERSION})
+const V2_OVERLAY_NOTES = `## HTML/CSS/SVG & Native Overlays (${RAFT_UI_CATALOG_VERSION})
+- Standard HTML (\`div\`, \`table\`, \`form\`, \`input\`, \`button\`, etc.), scoped \`<style>\`, inline \`style={{ ... }}\`, and SVG are supported alongside \`raft-ui@1\` components (optional \`className\`/\`style\` allowed on catalog components too). All card content renders inside a clipped paint boundary (\`contain: layout style paint\`); host status/transparency rows remain strictly outside.
 - \`<Tooltip trigger={...} content="..." />\`: plain-text hover hint only (clamped to 2 lines; never put controls in a tooltip or rely on it on mobile).
-- \`<Popover trigger={<Button>Details</Button>} title="..." content={<Stack>...</Stack>} />\`: anchored item popover (max 400px wide, 50vh tall, host-attributed). Cards cannot open modal dialogs or password inputs.`;
+- \`<Popover trigger={<Button>Details</Button>} title="..." content={<Stack>...</Stack>} />\`: anchored item popover (max 400px wide, 50vh tall, host-attributed). Cards cannot open modal dialogs (\`<dialog>\`), \`popover\`, or \`<input type="password">\`.`;
 
 export function buildV2AgentGuide(options: GuideOptions = {}): string {
   const notes = options.hostNotes

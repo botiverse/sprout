@@ -58,9 +58,10 @@ import type {
 } from "@sprout/protocol";
 import { getDefaultSandboxPool } from "./pool";
 import type { SandboxPool } from "./pool";
+import type { ResourcePolicy } from "./resources";
 import { SandboxError, createSandbox } from "./sandbox";
 import type { GuestSharedOpIntent, RawGuestFrame, Sandbox, ScheduleInfo } from "./sandbox";
-import type { Diagnostic } from "./types";
+import type { Diagnostic, ResolveResource } from "./types";
 import { isSafeHttpUrl } from "./types";
 import { sanitizeV2Frame, toStaticTreeSnapshot } from "./vnodeSanitize";
 import type { V2SurfaceFrame } from "./vnodeSanitize";
@@ -127,6 +128,9 @@ export interface SproutRuntimeOptions {
   isolated?: boolean;
   budgetMs?: number;
   now?: () => number;
+  /** Optional host resolver for remote http(s) images (default: only bounded inline PNG/JPEG/WebP). */
+  resolveResource?: ResolveResource;
+  resourcePolicy?: ResourcePolicy;
   /** Optional custom opId generator for deterministic testing. */
   nextOpId?: () => string;
   /** Max `useShared` op attempts (accepted or locally rejected) allowed in a single user event dispatch (default 16). */
@@ -255,6 +259,8 @@ export class SproutRuntime {
   private readonly maxDraftsPerDispatch: number;
   private readonly delayedRemoveMs: number;
   private readonly sandboxOpts: { isolated?: boolean; budgetMs?: number };
+  private readonly resolveResource?: ResolveResource;
+  private readonly resourcePolicy?: ResourcePolicy;
   private readonly limits: {
     maxNodes?: number;
     maxDepth?: number;
@@ -332,6 +338,8 @@ export class SproutRuntime {
     this.maxDraftsPerDispatch = options.maxDraftsPerDispatch ?? DEFAULT_MAX_DRAFTS_PER_DISPATCH;
     this.delayedRemoveMs = Math.max(0, options.delayedRemoveMs ?? 0);
     this.sandboxOpts = { isolated: options.isolated, budgetMs: options.budgetMs };
+    this.resolveResource = options.resolveResource;
+    this.resourcePolicy = options.resourcePolicy;
     this.limits = {
       maxNodes: options.maxNodes,
       maxDepth: options.maxDepth,
@@ -1944,6 +1952,8 @@ export class SproutRuntime {
         scopeId: this.scopeId,
         messageId: this.messageId,
         ...(this.strictSource !== undefined ? { sourceHash: computeSourceHash(this.strictSource) } : {}),
+        resolveResource: this.resolveResource,
+        resourcePolicy: this.resourcePolicy,
         pendingStates: this.projection.pendingStates,
         pendingNodeIds: this.projection.pendingNodeIds,
         lockedStates: this.projection.snapshot.lockedStates,

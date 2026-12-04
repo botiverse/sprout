@@ -4,8 +4,10 @@
  *
  * Security & UX invariants:
  * - Rejection copy comes exclusively from the closed `SproutOpRejectCode` enum (never card-authored).
- * - `conflict` NEVER renders in the rejection row; it renders inline under the conflicting input.
- * - Delayed `list.remove` renders `"Removed · Undo"` / `"已移除 · 撤销"` in place inside the list.
+ * - `conflict` NEVER renders in the rejection row; it renders outside `[data-sprout-content]` on a
+ *   full-bleed raised host row (linked via `aria-describedby` from the conflicting field).
+ * - Delayed `list.remove` renders `"Removed … · Undo"` / `"已移除… · 撤销"` outside `[data-sprout-content]`
+ *   on a full-bleed raised host row; items disappear passively inside the card.
  * - Irreversible `stage.advance` confirmation renders as a modal dialog with human consequence text
  *   (zero raw schema keys) and the exact action label on a neutral primary button (never red).
  * - Transparency lines come exclusively from statically extracted `SproutDeclaration` + host `anonymityMode`;
@@ -581,6 +583,7 @@ export function DefaultInlineConflict({
       onClick={(e) => e.stopPropagation()}
     >
       <button
+        id={conflict.descriptionId}
         type="button"
         data-sprout-conflict-value=""
         aria-expanded={expanded}

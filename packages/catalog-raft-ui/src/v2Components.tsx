@@ -7,8 +7,9 @@
  * - Native host overlays (`Tooltip`, `Popover`) mount via Base UI Portals using `slots`,
  *   bounded to card attribution rules (no card modal `Dialog`, `Popover` <= 400px / 50vh with
  *   host-owned `sourceFooter`, `Tooltip` plain-text-only clamped to 2 lines).
- * - Host-owned node pending states (`useSproutNodeState`): renders inline `<Spinner>` for active
- *   stage transitions and locale-aware `"Saving…"` / `"保存中…"` hints for ops pending > 1s.
+ * - Host-owned node states (`useSproutNodeState`): renders passive pending opacity (`data-sprout-pending`),
+ *   inline `<Spinner>` on stage-pending buttons, and passive neutral conflict outline + `aria-describedby`
+ *   (`data-sprout-conflict-field`, never red `data-invalid` or `aria-invalid`, zero host text/buttons inside).
  * - Read-only / locked / offline >5s mode replaces interactive controls with clean read-only results
  *   (check/empty marks, selected `"Your choice"` / `"你的选择"` indicator, plain text values) —
  *   NEVER renders dead `disabled` buttons or dimmed gray forms.
@@ -753,7 +754,7 @@ const V2Input = ({
       className={className}
       style={style}
       aria-label={ariaLabel}
-      data-invalid={nodeState.conflict || undefined}
+      aria-describedby={nodeState.conflictDescribedBy || undefined}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
       data-sprout-conflict-field={nodeState.conflict ? "" : undefined}
@@ -847,7 +848,7 @@ const V2Textarea = ({
       className={className}
       style={style}
       aria-label={ariaLabel}
-      data-invalid={nodeState.conflict || undefined}
+      aria-describedby={nodeState.conflictDescribedBy || undefined}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
       data-sprout-conflict-field={nodeState.conflict ? "" : undefined}

@@ -594,6 +594,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           locale="zh"
           pendingNodeIds={new Set(["btn_1"])}
           conflictNodeIds={new Set(["in_1"])}
+          conflictDescribedBy={{ in_1: "sp_cf_test_0" }}
         />,
       );
     });
@@ -601,7 +602,9 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(mountNode.querySelector("button[data-sprout-pending]")).not.toBeNull();
     const conflictIn = mountNode.querySelector("input[data-sprout-conflict-field]");
     expect(conflictIn).not.toBeNull();
-    expect(conflictIn?.getAttribute("aria-invalid")).toBe("true");
+    expect(conflictIn?.getAttribute("data-invalid")).toBeNull();
+    expect(conflictIn?.getAttribute("aria-invalid")).toBeNull();
+    expect(conflictIn?.getAttribute("aria-describedby")).toBe("sp_cf_test_0");
 
     // 3. RaftUiHostChrome: sourceFooter ONLY on dialog attribution; readOnly removes buttons; unnamed conflict copy
     const hostProps = {

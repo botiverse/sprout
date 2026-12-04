@@ -47,16 +47,17 @@ export function SproutFallbackView({
 }: SproutFallbackViewProps): ReactNode {
   // Per raft-design#1608 & review #9: NEVER render untrusted `catalogVersion` strings into host chrome;
   // only show "Update App" when the declared version is strictly newer than the host catalog.
+  const zh = locale === "zh";
   const mismatchCopy =
     catalogMismatchKind === "newer"
-      ? locale === "zh"
+      ? zh
         ? "更新 App 后才能使用这张卡片。"
         : "Update the app to use this card."
       : catalogMismatchKind === "older"
-        ? locale === "zh"
+        ? zh
           ? "这张卡片的格式过旧，已不再支持。"
           : "This card uses an older format that isn't supported anymore."
-        : locale === "zh"
+        : zh
           ? "当前版本不支持显示这张卡片。"
           : "This card format isn't supported here.";
 
@@ -65,7 +66,7 @@ export function SproutFallbackView({
       <span>{mismatchCopy}</span>
       {catalogMismatchKind === "newer" && onUpdateApp ? (
         <button type="button" onClick={onUpdateApp}>
-          {locale === "zh" ? "更新 App" : "Update App"}
+          {zh ? "更新 App" : "Update App"}
         </button>
       ) : null}
     </div>

@@ -165,6 +165,7 @@ export function RaftUiInlineConflict({
       onClick={(e) => e.stopPropagation()}
     >
       <button
+        id={conflict.descriptionId}
         type="button"
         data-sprout-conflict-value=""
         aria-expanded={expanded}

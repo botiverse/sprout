@@ -114,7 +114,7 @@ const TestInput = ({
       data-sprout-unsent={guard.unsent ? "" : undefined}
       data-sprout-pending={node.pending ? "" : undefined}
       data-sprout-conflict-field={node.conflict ? "" : undefined}
-      aria-invalid={node.conflict || undefined}
+      aria-describedby={node.conflictDescribedBy || undefined}
       value={guard.value ?? ""}
       disabled={readOnly}
       onChange={readOnly ? undefined : guard.onChange}
@@ -3710,11 +3710,13 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         });
         await flushMicrotasks();
 
-        // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog
+        // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog AND neutral conflict outline (no warning/error color)
         const frameCss = el.querySelector("[data-sprout-frame] > style")?.textContent ?? "";
         expect(frameCss).toContain(
           "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog]{background:var(--_r);border-top:1px solid var(--_b)",
         );
+        expect(frameCss).toContain("[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}");
+        expect(frameCss).not.toContain("--sprout-warning");
 
         // Trigger field write -> after >1s pending, out-of-box status strip shows quoted state name, passive pending inside
         const inp = el.querySelector('[data-testid="k-input"]') as HTMLInputElement;
@@ -3746,10 +3748,15 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         expect(contentWall.querySelector("[data-sprout-conflict]")).toBeNull();
         expect(contentWall.querySelector("[data-sprout-conflict-mine]")).toBeNull();
         expect(inp.hasAttribute("data-sprout-conflict-field")).toBe(true);
+        expect(inp.getAttribute("aria-invalid")).toBeNull();
+        expect(inp.getAttribute("data-invalid")).toBeNull();
         const footerWall = el.querySelector("[data-sprout-frame-footer]")!;
         expect(contentWall.contains(footerWall)).toBe(false);
         const conflictRow = footerWall.querySelector("[data-sprout-conflict]")!;
         expect(conflictRow).not.toBeNull();
+        const conflictDescEl = conflictRow.querySelector("[data-sprout-conflict-value]")!;
+        expect(conflictDescEl.id).not.toBe("");
+        expect(inp.getAttribute("aria-describedby")).toBe(conflictDescEl.id);
         expect(conflictRow.textContent).toContain('"title": "Martin" just changed this to "Friday"');
         expect(conflictRow.textContent).not.toContain("\u202e");
         expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe('Use "Martin"\'s');
@@ -3824,22 +3831,15 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       const { root, el } = makeMount();
       await act(async () => {
         root.render(
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              hostFormSubmitted = true;
-            }}
-          >
-            <SproutView
-              messageId="msg_r12_sec_r2"
-              source={secSrc}
-              catalog={TEST_CATALOG}
-              actor={AUTHOR}
-              pool={null}
-              hydrateMode="eager"
-              loadCore={async () => sproutCore}
-            />
-          </form>,
+          <SproutView
+            messageId="msg_r12_sec_r2"
+            source={secSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
         );
       });
       await flushMicrotasks();
@@ -3869,17 +3869,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(radA.getAttribute("autocomplete")).toBe("off");
       expect(el.querySelector('[data-testid="det-a"]')?.getAttribute("name")).toMatch(/^sp_[A-Za-z0-9_]+_acc$/);
 
-      // Pressing Enter in an orphan input outside author <form> prevents default and never submits host <form>
-      const orphanInp = el.querySelector('[data-testid="orphan-inp"]') as HTMLInputElement;
-      let enterPrevented = false;
-      await act(async () => {
-        const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
-        orphanInp.dispatchEvent(ev);
-        enterPrevented = ev.defaultPrevented;
-      });
-      expect(enterPrevented).toBe(true);
-      expect(hostFormSubmitted).toBe(false);
-
       // Local `#id` anchor click calls preventDefault() without mutating window.location.hash
       const hashBefore = window.location.hash;
       const localA = el.querySelector('[data-testid="local-anchor"]') as HTMLAnchorElement;
@@ -3894,6 +3883,43 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
       // Must-Fix #4: nested `<use>` pruned so bomb cannot expand
       expect(el.querySelector('[data-testid="nested-use"]')).toBeNull();
+
+      // Pressing Enter in an orphan input inside a card enclosed by a host <form> prevents default and never submits host <form>
+      const orphanFormSnap: StaticTreeSnapshot = {
+        protocolVersion: 2,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        root: {
+          id: "ow",
+          tag: "div",
+          children: [
+            { id: "oi", tag: "input", props: { type: "text", "data-testid": "orphan-inp" } },
+            { id: "ob", tag: "button", props: { type: "submit", "data-testid": "orphan-sub2" }, children: ["Go"] },
+          ],
+        },
+      };
+      await act(async () => {
+        root.render(
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              hostFormSubmitted = true;
+            }}
+          >
+            <SproutStaticView snapshot={orphanFormSnap} catalog={TEST_CATALOG} dispatch={() => true} />
+          </form>,
+        );
+      });
+      expect((el.querySelector('[data-testid="orphan-sub2"]') as HTMLButtonElement).type).toBe("button");
+      const orphanInp = el.querySelector('[data-testid="orphan-inp"]') as HTMLInputElement;
+      let enterPrevented = false;
+      await act(async () => {
+        const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        orphanInp.dispatchEvent(ev);
+        enterPrevented = ev.defaultPrevented;
+      });
+      expect(enterPrevented).toBe(true);
+      expect(hostFormSubmitted).toBe(false);
 
       // Defense-in-depth: direct `<SproutStaticView>` with poisoned raw VNode also drops nested `<use>`
       const rawPoison: StaticTreeSnapshot = {

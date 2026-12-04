@@ -2141,15 +2141,15 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
 export function snapshotVNodeList(
   rawNodes: unknown,
   limits: VNodeLimits = {},
-): { readonly nodes: VNode[]; readonly keyframes: string[] } {
+): { readonly nodes: VNode[]; readonly keyframes: string[]; readonly unsafeSvgUses: WeakSet<object> } {
   const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
   const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
   let len = 0;
   try {
-    if (!Array.isArray(rawNodes)) return { nodes: [], keyframes: [] };
+    if (!Array.isArray(rawNodes)) return { nodes: [], keyframes: [], unsafeSvgUses: new WeakSet() };
     len = Math.min(rawNodes.length, maxNodes);
   } catch {
-    return { nodes: [], keyframes: [] };
+    return { nodes: [], keyframes: [], unsafeSvgUses: new WeakSet() };
   }
   const state = { nodes: 0, maxDepth, maxNodes, limits };
   const out: VNode[] = [];
@@ -2159,7 +2159,11 @@ export function snapshotVNodeList(
     const cloned = snapshotVNodeWithState(entry.value, state);
     if (cloned !== null) out.push(cloned);
   }
-  return { nodes: out, keyframes: collectVNodeStyleKeyframes(out) };
+  return {
+    nodes: out,
+    keyframes: collectVNodeStyleKeyframes(out),
+    unsafeSvgUses: findUnsafeSvgUseNodes(out).unsafe,
+  };
 }
 
 export interface StaticEventLike {

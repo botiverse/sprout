@@ -26,6 +26,8 @@ export interface SproutNodeContextValue {
   readonly pending: boolean;
   readonly stagePending: boolean;
   readonly conflict: boolean;
+  /** Out-of-box host conflict row element ID referenced via `aria-describedby`. */
+  readonly conflictDescribedBy?: string;
 }
 
 export const DEFAULT_NODE_STATE: SproutNodeContextValue = {

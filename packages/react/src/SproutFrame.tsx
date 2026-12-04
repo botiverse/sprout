@@ -165,7 +165,7 @@ const FRAME_BASE_CSS =
   `[data-sprout-fallback] p{margin:0;font-size:13.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}` +
   `[data-sprout-skeleton]{display:grid;gap:8px}[data-sprout-skeleton]>div{height:12px;border-radius:6px;background:var(--_b)}` +
   `[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1}` +
-  `[data-sprout-pending]{opacity:.65}[data-sprout-conflict-field]{outline:2px solid var(--sprout-warning,#b45309);outline-offset:-1px}` +
+  `[data-sprout-pending]{opacity:.65}[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}` +
   `[data-sprout-notice]{display:inline-block;border:1px dashed;border-radius:4px;padding:1px 6px;font-size:12px;opacity:.72}` +
   `@container sprout-card (max-width:320px){[data-sprout-row-stack="xs"]{flex-direction:column!important;align-items:stretch!important}}` +
   `@container sprout-card (max-width:400px){[data-sprout-row-stack="sm"]{flex-direction:column!important;align-items:stretch!important}}` +

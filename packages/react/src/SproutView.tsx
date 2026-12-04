@@ -8,15 +8,18 @@
  * - Path B (cold cache): renders `<SproutFallbackView>` plain text (no premature spinner),
  *   hydrates only when intersecting the viewport, shows a subtle skeleton only if cold start > 1s,
  *   then fades in live UI once and emits `onStaticSnapshot` for local caching.
- * - Host-owned UX timers & status rows (`raft-design#1608`): 1s pending threshold, 5s in-place
- *   `Removed · Undo` list placeholders, modal irreversible stage confirmation with action-named
- *   primary button, inline under-input `ifSeq` conflict resolution, rule vs transport rejection
- *   separation, offline >5s read-only result mode, and unforgeable transparency row.
+ * - Host-owned UX timers & status rows (`raft-design#1616`): 1s pending threshold (faint passive
+ *   state inside the card, out-of-box status row outside), 5s delayed `list.remove` Undo rows
+ *   outside `[data-sprout-content]`, modal irreversible stage confirmation with action-named
+ *   primary button, out-of-box `ifSeq` conflict rows linked via `aria-describedby`, rule vs
+ *   transport rejection separation, >3 row folding, offline >5s read-only result mode, and
+ *   unforgeable transparency row.
  */
 import {
   forwardRef,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -603,6 +606,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 ): ReactNode {
   const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
   const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
+  const hostIdBase = useId().replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0";
   const sourceHash = useMemo(() => computeSourceHash(source), [source]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -2337,15 +2341,39 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
   // Per raft-design#1616: ALL host actions (conflicts, delayed removes, rejections, retries)
   // render strictly outside `[data-sprout-content]` in `[data-sprout-frame-footer]`. Inside the
-  // card we pass only passive `conflictNodeIds` so conflicting inputs keep user text + outline.
-  const conflictNodeIds = useMemo<ReadonlySet<string>>(() => {
-    if (effectiveConflictNotices.length === 0) return new Set();
-    const out = new Set<string>();
-    for (const c of effectiveConflictNotices) {
-      if (c.anchorNodeId) out.add(c.anchorNodeId);
+  // card we pass only passive `conflictNodeIds` + `conflictDescribedBy` (neutral outline +
+  // `aria-describedby` pointing to the out-of-box conflict explanation, never `aria-invalid`).
+  const addressedConflicts = useMemo<readonly HostConflictNotice[]>(
+    () =>
+      effectiveConflictNotices.map((c, idx) =>
+        c.descriptionId ? c : { ...c, descriptionId: `sp_cf_${hostIdBase}_${idx}` },
+      ),
+    [effectiveConflictNotices, hostIdBase],
+  );
+  const { conflictNodeIds, conflictDescribedBy } = useMemo(() => {
+    if (addressedConflicts.length === 0) {
+      return {
+        conflictNodeIds: new Set<string>() as ReadonlySet<string>,
+        conflictDescribedBy: undefined as Readonly<Record<string, string>> | undefined,
+      };
     }
-    return out;
-  }, [effectiveConflictNotices]);
+    const ids = new Set<string>();
+    const descMap: Record<string, string> = {};
+    for (const c of addressedConflicts) {
+      if (c.anchorNodeId) {
+        ids.add(c.anchorNodeId);
+        if (c.descriptionId) {
+          descMap[c.anchorNodeId] = descMap[c.anchorNodeId]
+            ? `${descMap[c.anchorNodeId]} ${c.descriptionId}`
+            : c.descriptionId;
+        }
+      }
+    }
+    return {
+      conflictNodeIds: ids as ReadonlySet<string>,
+      conflictDescribedBy: Object.keys(descMap).length > 0 ? descMap : undefined,
+    };
+  }, [addressedConflicts]);
 
   const effectiveDeclaration = effectiveDeclarationState ?? propDeclaration ?? null;
   const matchedLiveRuntime =
@@ -2391,8 +2419,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     rejection: primaryRejection,
     ruleRejection: effectiveRuleRejection,
     transportFailures: effectiveTransportFailures,
-    conflict: effectiveConflictNotices[0] ?? null,
-    conflicts: effectiveConflictNotices,
+    conflict: addressedConflicts[0] ?? null,
+    conflicts: addressedConflicts,
     delayedRemoves: effectiveDelayedRemoves,
     pendingStageConfirm: effectivePendingStageConfirm,
     transparency,
@@ -2527,6 +2555,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         pendingNodeIds={visiblePendingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
         conflictNodeIds={conflictNodeIds}
+        conflictDescribedBy={conflictDescribedBy}
         fallbackText={fallbackText || computedFallbackRef.current || undefined}
         onUpdateApp={onUpdateApp}
         locale={locale}

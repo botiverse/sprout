@@ -55,6 +55,7 @@ export interface SproutStaticViewProps {
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
   readonly conflictNodeIds?: ReadonlySet<string>;
+  readonly conflictDescribedBy?: Readonly<Record<string, string>>;
   readonly lockedStates?: ReadonlySet<string>;
   readonly fallbackText?: string;
   readonly onUpdateApp?: () => void;
@@ -134,6 +135,7 @@ export function SproutStaticView({
   pendingNodeIds = EMPTY_SET,
   stagePendingNodeIds = EMPTY_SET,
   conflictNodeIds,
+  conflictDescribedBy,
   lockedStates,
   fallbackText,
   onUpdateApp,
@@ -247,6 +249,7 @@ export function SproutStaticView({
     pendingNodeIds,
     stagePendingNodeIds,
     conflictNodeIds,
+    conflictDescribedBy,
   };
 
   const resetKey = errorResetKey ?? safeFrame ?? safeSnapshot;

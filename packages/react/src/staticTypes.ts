@@ -78,6 +78,8 @@ export interface HostConflictNotice {
   readonly state: string;
   /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
   readonly itemLabel?: string;
+  /** Stable host DOM ID on the out-of-box conflict explanation text for `aria-describedby`. */
+  readonly descriptionId?: string;
   readonly conflict: OpConflictDetail;
   readonly originalOp: SharedOpRequest;
   readonly sourceNodeId?: string;

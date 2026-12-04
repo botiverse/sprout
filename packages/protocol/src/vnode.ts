@@ -3,8 +3,15 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
 } from "./constants.js";
-import type { SchemaDiagnostic, SchemaValidationResult, VElement, VNode } from "./types.js";
-import { isPlainObject } from "./value.js";
+import type {
+  SchemaDiagnostic,
+  SchemaValidationResult,
+  VElement,
+  VNode,
+  VNodeCatalogPolicy,
+  VNodePropSchema,
+} from "./types.js";
+import { compareCodePoints, isPlainObject } from "./value.js";
 
 /** Controlled SVG tags permitted in Tier 1 VNode trees (no script/foreignObject/use/SMIL/image). */
 export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -77,7 +84,7 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "aria-hidden",
 ]);
 
-/** Props forbidden everywhere in Tier 1 VNode trees (top-level or nested). */
+/** Defense-in-depth prop names forbidden everywhere even if misconfigured in a catalog. */
 export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "dangerouslysetinnerhtml",
   "innerhtml",
@@ -90,28 +97,20 @@ export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "autofocus",
 ]);
 
-const URL_PROP_KEYS: ReadonlySet<string> = new Set([
-  "href",
-  "src",
-  "url",
-  "to",
-  "poster",
-  "xlinkhref",
-  "xlink:href",
-  "background",
-  "cite",
-  "data",
-  "manifest",
-]);
-
 const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 const SAFE_PROP_KEY_RE = /^(?:[a-zA-Z][a-zA-Z0-9]{0,47}|aria-[a-z][a-z0-9-]{0,31}|data-testid)$/;
 const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
 const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
-const SAFE_SVG_PAINT_RE =
-  /^(?:none|transparent|currentColor|#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s/+-]+\)|var\(--sprout-[a-z0-9-]{1,48}(?:,\s*[#a-zA-Z0-9(),.\s%-]+)?\)|[a-z]{3,20})$/;
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SAFE_NAMED_COLOR_RE = /^[a-z]{3,20}$/;
+const SAFE_COLOR_FUNC_BODY_RE = /^[0-9.,% /+-]{1,96}$/;
+const SAFE_TOKEN_NAME_RE = /^--sprout-[a-z0-9-]{1,48}$/;
+
+const MAX_SVG_PAINT_LENGTH = 128;
+const MAX_VNODE_STRING_PROP_LENGTH = 4_096;
+const MAX_VNODE_ARRAY_PROP_LENGTH = 256;
 
 const ALLOWED_VNODE_ELEMENT_KEYS: ReadonlySet<string> = new Set([
   "id",
@@ -122,16 +121,24 @@ const ALLOWED_VNODE_ELEMENT_KEYS: ReadonlySet<string> = new Set([
   "children",
 ]);
 
-const MAX_PROP_NESTING_DEPTH = 6;
-
 export function isSafeHttpUrl(raw: string): boolean {
-  // Reject control characters and leading/trailing tricks before inspecting scheme.
+  if (raw.length === 0 || raw.length > 2_048) return false;
   for (let i = 0; i < raw.length; i++) {
     const code = raw.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return false;
+    if (
+      code <= 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x061c ||
+      code === 0x200e ||
+      code === 0x200f ||
+      (code >= 0x2028 && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      return false;
+    }
   }
   const lower = raw.toLowerCase();
-  return (lower.startsWith("https://") || lower.startsWith("http://")) && raw.length <= 2_048;
+  return lower.startsWith("https://") || lower.startsWith("http://");
 }
 
 export function isSafeVNodePropKey(key: string): boolean {
@@ -144,11 +151,40 @@ export function isSafeVNodePropKey(key: string): boolean {
   return true;
 }
 
+/**
+ * Strictly O(n) zero-backtracking validator for SVG paint values (`fill`, `stroke`, `stopColor`).
+ * Enforces `length <= 128` before inspection to prevent ReDoS.
+ */
+export function isSafeSvgPaintValue(raw: string, allowVarAndUrl = true): boolean {
+  if (raw.length === 0 || raw.length > MAX_SVG_PAINT_LENGTH) return false;
+  if (raw === "none" || raw === "transparent" || raw === "currentColor") return true;
+  if (allowVarAndUrl && SAFE_LOCAL_URL_REF_RE.test(raw)) return true;
+  if (SAFE_HEX_COLOR_RE.test(raw) || SAFE_NAMED_COLOR_RE.test(raw)) return true;
+
+  for (const prefix of ["rgb(", "rgba(", "hsl(", "hsla("]) {
+    if (raw.startsWith(prefix) && raw.endsWith(")")) {
+      const inner = raw.slice(prefix.length, -1);
+      return SAFE_COLOR_FUNC_BODY_RE.test(inner);
+    }
+  }
+
+  if (allowVarAndUrl && raw.startsWith("var(") && raw.endsWith(")")) {
+    const inner = raw.slice(4, -1);
+    const comma = inner.indexOf(",");
+    if (comma === -1) {
+      return SAFE_TOKEN_NAME_RE.test(inner);
+    }
+    const token = inner.slice(0, comma).trim();
+    const fallback = inner.slice(comma + 1).trim();
+    return SAFE_TOKEN_NAME_RE.test(token) && isSafeSvgPaintValue(fallback, false);
+  }
+
+  return false;
+}
+
 export interface VNodeLimits {
   readonly maxDepth?: number;
   readonly maxNodes?: number;
-  /** Optional explicit catalog whitelist of allowed PascalCase host component names. */
-  readonly allowedComponents?: ReadonlySet<string>;
 }
 
 function isSafeSvgPropValue(key: string, value: unknown): boolean {
@@ -158,101 +194,152 @@ function isSafeSvgPropValue(key: string, value: unknown): boolean {
   if (value.length > 8_192) return false;
 
   if (key === "clipPath") {
-    return SAFE_LOCAL_URL_REF_RE.test(value);
+    return value.length <= MAX_SVG_PAINT_LENGTH && SAFE_LOCAL_URL_REF_RE.test(value);
   }
   if (key === "fill" || key === "stroke" || key === "stopColor") {
-    return SAFE_LOCAL_URL_REF_RE.test(value) || SAFE_SVG_PAINT_RE.test(value);
+    return isSafeSvgPaintValue(value, true);
   }
   if (key === "id") {
     return SAFE_ID_RE.test(value);
   }
-  // Reject any `url(...)` outside explicit local-fragment props (blocks external SVG resource fetches).
+  // Reject any `url(...)` or `javascript:` outside explicit local-fragment props.
   if (/url\s*\(/i.test(value) || /javascript\s*:/i.test(value)) {
     return false;
   }
   return true;
 }
 
-function validatePropValue(
+function validateCatalogPropValue(
   key: string,
   value: unknown,
+  propSchema: VNodePropSchema,
   path: string,
-  depth: number,
   diagnostics: SchemaDiagnostic[],
 ): void {
-  if (diagnostics.length >= 20) return;
-  if (depth > MAX_PROP_NESTING_DEPTH) {
-    diagnostics.push({
-      path,
-      code: "VNODE_PROP_TOO_DEEP",
-      message: `Prop value nesting exceeds max depth ${MAX_PROP_NESTING_DEPTH}.`,
-    });
-    return;
-  }
-
-  if (value === null || typeof value === "boolean") return;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
+  if (propSchema === "string") {
+    if (typeof value !== "string" || value.length > MAX_VNODE_STRING_PROP_LENGTH) {
       diagnostics.push({
         path,
         code: "INVALID_VNODE_PROP_VALUE",
-        message: "Numeric prop values must be finite.",
+        message: `Prop "${key}" must be a string (<= ${MAX_VNODE_STRING_PROP_LENGTH} chars).`,
       });
     }
     return;
   }
 
-  if (typeof value === "string") {
-    if (URL_PROP_KEYS.has(key.toLowerCase()) && !isSafeHttpUrl(value)) {
+  if (propSchema === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      diagnostics.push({
+        path,
+        code: "INVALID_VNODE_PROP_VALUE",
+        message: `Prop "${key}" must be a finite number.`,
+      });
+    }
+    return;
+  }
+
+  if (propSchema === "boolean") {
+    if (typeof value !== "boolean") {
+      diagnostics.push({
+        path,
+        code: "INVALID_VNODE_PROP_VALUE",
+        message: `Prop "${key}" must be a boolean.`,
+      });
+    }
+    return;
+  }
+
+  if (propSchema === "url") {
+    if (typeof value !== "string" || !isSafeHttpUrl(value)) {
       diagnostics.push({
         path,
         code: "UNSAFE_VNODE_URL",
-        message: `Prop "${key}" requires a safe http(s) URL.`,
+        message: `Prop "${key}" requires a safe http(s) URL string.`,
       });
     }
     return;
   }
 
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      validatePropValue(key, value[i], `${path}[${i}]`, depth + 1, diagnostics);
+  if (isPlainObject(propSchema) && "enum" in propSchema && Array.isArray(propSchema.enum)) {
+    if (typeof value !== "string" || !propSchema.enum.includes(value)) {
+      diagnostics.push({
+        path,
+        code: "INVALID_VNODE_PROP_VALUE",
+        message: `Prop "${key}" must be one of the declared enum values.`,
+      });
     }
     return;
   }
 
-  if (isPlainObject(value)) {
-    for (const [subKey, subVal] of Object.entries(value)) {
-      if (!isSafeVNodePropKey(subKey)) {
+  if (isPlainObject(propSchema) && "arrayOf" in propSchema && typeof propSchema.arrayOf === "string") {
+    const elemType = propSchema.arrayOf;
+    if (
+      !Array.isArray(value) ||
+      value.length > MAX_VNODE_ARRAY_PROP_LENGTH ||
+      (elemType !== "string" && elemType !== "number" && elemType !== "boolean")
+    ) {
+      diagnostics.push({
+        path,
+        code: "INVALID_VNODE_PROP_VALUE",
+        message: `Prop "${key}" must be an array of ${elemType} values.`,
+      });
+      return;
+    }
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const valid =
+        elemType === "string"
+          ? typeof item === "string" && item.length <= MAX_VNODE_STRING_PROP_LENGTH
+          : elemType === "number"
+            ? typeof item === "number" && Number.isFinite(item)
+            : typeof item === "boolean";
+      if (!valid) {
         diagnostics.push({
-          path: `${path}.${subKey}`,
-          code: "FORBIDDEN_VNODE_PROP",
-          message: `Nested prop key "${subKey}" is forbidden in VElement props.`,
+          path: `${path}[${i}]`,
+          code: "INVALID_VNODE_PROP_VALUE",
+          message: `Prop "${key}[${i}]" must be a valid ${elemType}.`,
         });
-        continue;
+        if (diagnostics.length >= 20) return;
       }
-      validatePropValue(subKey, subVal, `${path}.${subKey}`, depth + 1, diagnostics);
     }
     return;
   }
 
   diagnostics.push({
     path,
-    code: "INVALID_VNODE_PROP_VALUE",
-    message: "VElement props must contain only JSON-serializable primitives, arrays, or plain objects.",
+    code: "INVALID_VNODE_CATALOG",
+    message: `Catalog prop schema for "${key}" is invalid.`,
   });
 }
 
 /**
- * Strict whitelist validator for Tier 1 VNode trees (including recursive named `slots`,
- * controlled SVG attributes, safe URL checks, and recursive prop-value checks).
+ * Strict fail-closed whitelist validator for Tier 1 VNode trees.
+ *
+ * Requires an explicit `catalog` mapping every allowed PascalCase component name to its
+ * declared prop whitelist (`VNodePropSchema`). Any unregistered tag, undeclared prop
+ * (e.g. `style`, `srcSet`, `html`, `as`), unsafe URL (`data:`, `javascript:`, objects),
+ * or forbidden SVG attribute is rejected.
  */
 export function validateVNodeTree(
   root: unknown,
+  catalog: VNodeCatalogPolicy,
   limits: VNodeLimits = {},
 ): SchemaValidationResult {
+  if (!isPlainObject(catalog)) {
+    return {
+      ok: false,
+      diagnostics: [
+        {
+          path: "$",
+          code: "MISSING_VNODE_CATALOG",
+          message: "An explicit component `catalog` policy is required to validate VNode trees.",
+        },
+      ],
+    };
+  }
+
   const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
   const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
-  const allowedComponents = limits.allowedComponents;
   const diagnostics: SchemaDiagnostic[] = [];
   let nodeCount = 0;
 
@@ -307,6 +394,8 @@ export function validateVNodeTree(
     }
 
     let isSvgTag = false;
+    let componentPropWhitelist: Readonly<Record<string, VNodePropSchema>> | null = null;
+
     if (typeof node.tag !== "string" || node.tag.length === 0) {
       diagnostics.push({
         path: `${path}.tag`,
@@ -316,12 +405,14 @@ export function validateVNodeTree(
     } else if (CONTROLLED_SVG_TAGS.has(node.tag)) {
       isSvgTag = true;
     } else if (PASCAL_TAG_RE.test(node.tag) && !FORBIDDEN_IDENTIFIER_NAMES.has(node.tag)) {
-      if (allowedComponents && !allowedComponents.has(node.tag)) {
+      if (!Object.hasOwn(catalog, node.tag) || !isPlainObject(catalog[node.tag])) {
         diagnostics.push({
           path: `${path}.tag`,
           code: "UNREGISTERED_VNODE_TAG",
           message: `Component "${node.tag}" is not registered in the active catalog.`,
         });
+      } else {
+        componentPropWhitelist = catalog[node.tag]!;
       }
     } else {
       diagnostics.push({
@@ -340,6 +431,7 @@ export function validateVNodeTree(
         });
       } else {
         for (const [key, val] of Object.entries(node.props)) {
+          if (diagnostics.length >= 20) break;
           if (isSvgTag) {
             if (!ALLOWED_SVG_PROPS.has(key)) {
               diagnostics.push({
@@ -365,7 +457,24 @@ export function validateVNodeTree(
               });
               continue;
             }
-            validatePropValue(key, val, `${path}.props.${key}`, 0, diagnostics);
+            if (!componentPropWhitelist) {
+              continue;
+            }
+            if (!Object.hasOwn(componentPropWhitelist, key)) {
+              diagnostics.push({
+                path: `${path}.props.${key}`,
+                code: "UNDECLARED_VNODE_PROP",
+                message: `Prop "${key}" is not declared in catalog schema for "${String(node.tag)}".`,
+              });
+              continue;
+            }
+            validateCatalogPropValue(
+              key,
+              val,
+              componentPropWhitelist[key]!,
+              `${path}.props.${key}`,
+              diagnostics,
+            );
           }
         }
       }
@@ -447,9 +556,7 @@ export function validateVNodeTree(
 }
 
 export function extractSlotNames(element: VElement): string[] {
-  return element.slots
-    ? Object.keys(element.slots).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    : [];
+  return element.slots ? Object.keys(element.slots).sort(compareCodePoints) : [];
 }
 
 export function collectVNodeIds(root: VNode): string[] {
@@ -458,7 +565,7 @@ export function collectVNodeIds(root: VNode): string[] {
     if (typeof node === "string") return;
     ids.push(node.id);
     if (node.slots) {
-      for (const slotName of Object.keys(node.slots).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      for (const slotName of Object.keys(node.slots).sort(compareCodePoints)) {
         for (const child of node.slots[slotName]!) walk(child);
       }
     }

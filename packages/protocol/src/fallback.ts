@@ -1,4 +1,5 @@
 import type {
+  JsonPrimitive,
   SharedSchema,
   ViewerPerUserState,
   ViewerSnapshot,
@@ -6,6 +7,9 @@ import type {
 } from "./types.js";
 import {
   canonicalJsonStringify,
+  compareCodePoints,
+  encodeCanonicalJsonString,
+  escapeCanonicalChars,
   formatCanonicalNumber,
   formatCanonicalPrimitive,
   truncateByCodePoints,
@@ -18,31 +22,24 @@ export interface FallbackOptions {
   readonly maxLineLength?: number;
 }
 
-function asciiCompare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+/**
+ * Escapes backslashes, C0/DEL/C1 controls (including `\n`, `\r`, `\t`, `U+0085` NEL),
+ * Unicode line/paragraph separators (`U+2028`, `U+2029`), bidi controls, and lone UTF-16
+ * surrogates so user-submitted text can NEVER break single-line layout or spoof another line.
+ */
+export function escapeSingleLineText(raw: string): string {
+  return escapeCanonicalChars(raw, false);
 }
 
 /**
- * Escapes control characters, backslashes, and all line separators (`\n`, `\r`, `\u2028`, `\u2029`)
- * so user-submitted text can NEVER inject a fake line or spoof another state (e.g. `phase: closed`).
+ * Formats a primitive value safely for plain-text fallback:
+ * - Strings are JSON-quoted via `encodeCanonicalJsonString` (`"..."`) so values like
+ *   `x [locked]` or `yes=100, no` can NEVER spoof inline protocol markers or separators.
+ * - Safe integers and booleans are formatted canonically without quotes.
  */
-export function escapeSingleLineText(raw: string): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code === 92) out += "\\\\";
-    else if (code === 10) out += "\\n";
-    else if (code === 13) out += "\\r";
-    else if (code === 9) out += "\\t";
-    else if (code === 0x2028) out += "\\u2028";
-    else if (code === 0x2029) out += "\\u2029";
-    else if (code < 0x20 || code === 0x7f) {
-      out += `\\u${code.toString(16).padStart(4, "0")}`;
-    } else {
-      out += raw[i]!;
-    }
-  }
-  return out;
+function formatQuotedPrimitive(val: JsonPrimitive): string {
+  if (typeof val === "string") return encodeCanonicalJsonString(val);
+  return formatCanonicalPrimitive(val);
 }
 
 function formatStateSummary(
@@ -55,8 +52,7 @@ function formatStateSummary(
   switch (val.kind) {
     case "field": {
       if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
-      const rendered =
-        val.value === null ? "(empty)" : escapeSingleLineText(formatCanonicalPrimitive(val.value));
+      const rendered = val.value === null ? "(empty)" : formatQuotedPrimitive(val.value);
       return `${stateName}: ${rendered}${lockSuffix}`;
     }
 
@@ -65,15 +61,15 @@ function formatStateSummary(
       const parts: string[] = [`${formatCanonicalNumber(pu.total)} responses`];
       if (pu.counts) {
         const sortedCounts = Object.keys(pu.counts)
-          .sort(asciiCompare)
-          .map((k) => `${escapeSingleLineText(k)}=${formatCanonicalNumber(pu.counts![k]!)}`)
+          .sort(compareCodePoints)
+          .map((k) => `${encodeCanonicalJsonString(k)}=${formatCanonicalNumber(pu.counts![k]!)}`)
           .join(", ");
         if (sortedCounts) parts.push(sortedCounts);
       } else {
         parts.push("results hidden");
       }
       if (pu.mine !== null) {
-        parts.push(`yours=${escapeSingleLineText(formatCanonicalPrimitive(pu.mine))}`);
+        parts.push(`yours=${formatQuotedPrimitive(pu.mine)}`);
       }
       return `${stateName}: ${parts.join(" · ")}${lockSuffix}`;
     }
@@ -81,9 +77,7 @@ function formatStateSummary(
     case "set": {
       if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
       const joined =
-        val.items.length > 0
-          ? val.items.map((v) => escapeSingleLineText(formatCanonicalPrimitive(v))).join(", ")
-          : "(empty)";
+        val.items.length > 0 ? val.items.map((v) => formatQuotedPrimitive(v)).join(", ") : "(empty)";
       return `${stateName}: ${joined}${lockSuffix}`;
     }
 
@@ -96,10 +90,10 @@ function formatStateSummary(
           const primary = Object.hasOwn(it.value, "text")
             ? formatCanonicalPrimitive(it.value.text!)
             : Object.keys(it.value)
-                .sort(asciiCompare)
+                .sort(compareCodePoints)
                 .map((k) => formatCanonicalPrimitive(it.value[k]!))
                 .join(" ");
-          return escapeSingleLineText(primary);
+          return encodeCanonicalJsonString(primary);
         })
         .join("; ");
       const more = val.items.length > 5 ? ` (+${val.items.length - 5} more)` : "";
@@ -123,19 +117,19 @@ function formatStateInlineValue(val: ViewerStateValue): string {
         ? "(hidden)"
         : val.value === null
           ? ""
-          : escapeSingleLineText(formatCanonicalPrimitive(val.value));
+          : formatQuotedPrimitive(val.value);
     case "perUser": {
       if (!val.counts) return `${formatCanonicalNumber(val.total)} responses`;
       const counts = Object.keys(val.counts)
-        .sort(asciiCompare)
-        .map((k) => `${escapeSingleLineText(k)}: ${formatCanonicalNumber(val.counts![k]!)}`)
+        .sort(compareCodePoints)
+        .map((k) => `${encodeCanonicalJsonString(k)}: ${formatCanonicalNumber(val.counts![k]!)}`)
         .join(", ");
       return counts ? `${formatCanonicalNumber(val.total)} (${counts})` : formatCanonicalNumber(val.total);
     }
     case "set":
       return val.redacted
         ? "(hidden)"
-        : val.items.map((v) => escapeSingleLineText(formatCanonicalPrimitive(v))).join(", ");
+        : val.items.map((v) => formatQuotedPrimitive(v)).join(", ");
     case "list":
       return val.redacted ? "(hidden)" : `${val.items.length} items`;
     case "counter":
@@ -150,8 +144,10 @@ function formatStateInlineValue(val: ViewerStateValue): string {
  * `ViewerSnapshot`.
  *
  * Cross-language invariants:
- * - State lines are sorted by state key in strict ASCII code-point order.
- * - All user-controlled values are single-line escaped so no value can spoof a state line.
+ * - State lines and count keys are sorted in Unicode code-point order (`compareCodePoints`, = UTF-8 byte order).
+ * - All user-controlled strings and count keys are JSON-quoted via `encodeCanonicalJsonString` so no
+ *   value can inject a line break (incl. `U+0085`/`U+2028`/`U+2029`), bidi override, lone surrogate,
+ *   or spoof inline tokens like `[locked]` or `yes=100, no`.
  * - Truncation uses Unicode code points (never splitting emoji surrogate pairs).
  */
 export function renderPlainTextFallback(
@@ -171,7 +167,7 @@ export function renderPlainTextFallback(
 
   const locked = new Set(viewerSnapshot.lockedStates);
   const lines: string[] = [];
-  for (const key of Object.keys(schema).sort(asciiCompare)) {
+  for (const key of Object.keys(schema).sort(compareCodePoints)) {
     const val = Object.hasOwn(viewerSnapshot.states, key) ? viewerSnapshot.states[key] : undefined;
     if (!val) continue;
     lines.push(truncateByCodePoints(formatStateSummary(key, val, locked.has(key)), maxLineLength));
@@ -180,9 +176,10 @@ export function renderPlainTextFallback(
 }
 
 /**
- * Formats a visibility-filtered Sprout state snapshot for agent consumption as a
- * single-line canonical JSON object so user-submitted content (even strings containing
- * newlines or fake delimiter tokens) can NEVER break out of the untrusted-data boundary.
+ * Formats a visibility-filtered Sprout state snapshot for agent consumption as a strict
+ * 2-line envelope: a fixed header line followed by a single-line canonical JSON object
+ * (`canonicalJsonStringify`) containing ZERO Unicode line breaks (`\n`, `\r`, `U+0085`,
+ * `U+2028`, `U+2029`), bidi overrides, or lone surrogates.
  */
 export function formatSharedStateForAgent(
   schema: SharedSchema,

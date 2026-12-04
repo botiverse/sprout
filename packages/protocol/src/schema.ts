@@ -20,6 +20,7 @@ import type {
 } from "./types.js";
 import {
   checkAllowedKeys,
+  compareCodePoints,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -552,6 +553,14 @@ export function validateWakeRules(
     return { ok: true, diagnostics: [] };
   }
   const diagnostics: SchemaDiagnostic[] = [];
+  if (!isPlainObject(schema)) {
+    return {
+      ok: false,
+      diagnostics: [
+        { path: "shared", code: "INVALID_SCHEMA_ROOT", message: "Schema must be a plain object." },
+      ],
+    };
+  }
   if (!Array.isArray(rawWake)) {
     return {
       ok: false,
@@ -679,7 +688,13 @@ function createInitialStateValue(spec: SharedStateSpec): StoredStateValue {
     case "perUser":
       return { kind: "perUser", entries: {}, seq: 0 };
     case "set":
-      return { kind: "set", items: spec.initial ? [...spec.initial] : [], seq: 0 };
+      return {
+        kind: "set",
+        items: spec.initial
+          ? spec.initial.map((v) => (typeof v === "number" && Object.is(v, -0) ? 0 : v))
+          : [],
+        seq: 0,
+      };
     case "list":
       return { kind: "list", items: [], seq: 0 };
     case "counter": {
@@ -697,7 +712,7 @@ function createInitialStateValue(spec: SharedStateSpec): StoredStateValue {
 }
 
 /**
- * Returns the ASCII-sorted list of state keys currently locked by any stage state in `snapshot`.
+ * Returns the Unicode code-point sorted list of state keys currently locked by any stage state in `snapshot`.
  */
 export function getLockedStates(schema: SharedSchema, snapshot: SharedSnapshot): string[] {
   const locked = new Set<string>();
@@ -712,7 +727,7 @@ export function getLockedStates(schema: SharedSchema, snapshot: SharedSnapshot):
       locked.add(target);
     }
   }
-  return Array.from(locked).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return Array.from(locked).sort(compareCodePoints);
 }
 
 /**

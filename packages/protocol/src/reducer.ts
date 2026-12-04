@@ -6,11 +6,18 @@ import {
   MIN_SAFE_INT,
   PROTOCOL_VERSION,
 } from "./constants.js";
-import { compareOrderKeys, generateOrderKey, validateOrderKey } from "./fractionalIndex.js";
+import {
+  compareOrderKeys,
+  generateOrderKey,
+  generateSequentialOrderKeys,
+  validateOrderKey,
+} from "./fractionalIndex.js";
 import { getLockedStates, resolveAdvanceWakeState } from "./schema.js";
 import type {
+  ActorIdentity,
   ApplyOpResult,
   LocalPendingOp,
+  SharedOpAction,
   SharedOpContext,
   SharedOpRequest,
   SharedSchema,
@@ -29,41 +36,166 @@ import type {
 } from "./types.js";
 import {
   canonicalJsonStringify,
+  compareCodePoints,
+  isPlainObject,
   isSafeInt,
+  isSafeRecordKey,
   isValidScalarValue,
   setOwnProp,
   utf8ByteLength,
   validateObjectValue,
 } from "./value.js";
 
+const WIRE_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  "messageId",
+  "state",
+  "op",
+  "opId",
+  "ifSeq",
+]);
+
+const LOCAL_PENDING_OP_KEYS: ReadonlySet<string> = new Set([
+  "messageId",
+  "state",
+  "op",
+  "opId",
+  "ifSeq",
+  "sourceNodeId",
+  "enqueuedAt",
+  "delayedRemove",
+  "provisionalItemId",
+]);
+
+const OP_KEYS_SET_VALUE: ReadonlySet<string> = new Set(["type", "value"]);
+const OP_KEYS_CLEAR: ReadonlySet<string> = new Set(["type"]);
+const OP_KEYS_LIST_APPEND: ReadonlySet<string> = new Set(["type", "item", "afterId", "beforeId"]);
+const OP_KEYS_LIST_UPDATE: ReadonlySet<string> = new Set(["type", "id", "item"]);
+const OP_KEYS_LIST_REMOVE: ReadonlySet<string> = new Set(["type", "id"]);
+const OP_KEYS_LIST_MOVE: ReadonlySet<string> = new Set(["type", "id", "afterId", "beforeId"]);
+const OP_KEYS_COUNTER_ADD: ReadonlySet<string> = new Set(["type", "delta"]);
+const OP_KEYS_STAGE_ADVANCE: ReadonlySet<string> = new Set(["type", "to"]);
+
+export function hasOnlyAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): boolean {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+function isNonEmptyId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
+}
+
+function isValidAnchor(value: unknown): value is string | null | undefined {
+  if (value === undefined || value === null) return true;
+  return isNonEmptyId(value);
+}
+
+export type EnvelopeValidationResult =
+  | {
+      readonly ok: true;
+      readonly messageId: string;
+      readonly state: string;
+      readonly opId: string;
+      readonly ifSeq: number | undefined;
+      readonly rawOp: Record<string, unknown>;
+      readonly opType: string;
+      readonly sourceNodeId: string | undefined;
+      readonly provisionalItemId: string | undefined;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
+/**
+ * Strictly validates the wire (or local pending) request envelope before any state lookup.
+ * Prevents type-coercion attacks (e.g. `state: ["vote"]` bypassing `Set.has` stage locks),
+ * null/missing `op` crashes, invalid `ifSeq`, and oversized unknown top-level fields.
+ */
+export function validateRequestEnvelope(
+  raw: unknown,
+  allowLocalFields: boolean,
+): EnvelopeValidationResult {
+  if (!isPlainObject(raw)) {
+    return { ok: false, message: "Operation request must be a plain object." };
+  }
+  const allowed = allowLocalFields ? LOCAL_PENDING_OP_KEYS : WIRE_REQUEST_KEYS;
+  if (!hasOnlyAllowedKeys(raw, allowed)) {
+    return { ok: false, message: "Operation request contains unknown properties." };
+  }
+  if (!isNonEmptyId(raw.messageId)) {
+    return { ok: false, message: "`messageId` must be a non-empty string (<= 128 chars)." };
+  }
+  if (!isNonEmptyId(raw.opId)) {
+    return { ok: false, message: "`opId` must be a non-empty string (<= 128 chars)." };
+  }
+  if (typeof raw.state !== "string" || raw.state.length === 0 || !isSafeRecordKey(raw.state)) {
+    return { ok: false, message: "`state` must be a valid state name string." };
+  }
+  if (raw.ifSeq !== undefined && (!isSafeInt(raw.ifSeq) || raw.ifSeq < 0)) {
+    return { ok: false, message: "`ifSeq` must be a non-negative safe integer when provided." };
+  }
+  if (!isPlainObject(raw.op) || typeof raw.op.type !== "string" || raw.op.type.length === 0) {
+    return { ok: false, message: "`op` must be a plain object with a string `type`." };
+  }
+  if (allowLocalFields) {
+    if (raw.sourceNodeId !== undefined && typeof raw.sourceNodeId !== "string") {
+      return { ok: false, message: "`sourceNodeId` must be a string when provided." };
+    }
+    if (raw.enqueuedAt !== undefined && (!isSafeInt(raw.enqueuedAt) || raw.enqueuedAt < 0)) {
+      return { ok: false, message: "`enqueuedAt` must be a non-negative safe integer." };
+    }
+    if (raw.delayedRemove !== undefined && typeof raw.delayedRemove !== "boolean") {
+      return { ok: false, message: "`delayedRemove` must be a boolean when provided." };
+    }
+    if (raw.provisionalItemId !== undefined && !isNonEmptyId(raw.provisionalItemId)) {
+      return { ok: false, message: "`provisionalItemId` must be a non-empty string when provided." };
+    }
+  }
+
+  return {
+    ok: true,
+    messageId: raw.messageId,
+    state: raw.state,
+    opId: raw.opId,
+    ifSeq: raw.ifSeq as number | undefined,
+    rawOp: raw.op,
+    opType: raw.op.type,
+    sourceNodeId: allowLocalFields ? (raw.sourceNodeId as string | undefined) : undefined,
+    provisionalItemId: allowLocalFields ? (raw.provisionalItemId as string | undefined) : undefined,
+  };
+}
+
 /**
  * Strips all client-local fields (`sourceNodeId`, `enqueuedAt`, `delayedRemove`,
  * `provisionalItemId`) so only the canonical wire fields leave the client.
  */
 export function toWireOp(local: LocalPendingOp): SharedOpRequest {
-  const wire: SharedOpRequest =
-    local.ifSeq !== undefined
-      ? {
-          messageId: local.messageId,
-          state: local.state,
-          op: local.op,
-          opId: local.opId,
-          ifSeq: local.ifSeq,
-        }
-      : {
-          messageId: local.messageId,
-          state: local.state,
-          op: local.op,
-          opId: local.opId,
-        };
-  return wire;
+  return local.ifSeq !== undefined
+    ? {
+        messageId: local.messageId,
+        state: local.state,
+        op: local.op,
+        opId: local.opId,
+        ifSeq: local.ifSeq,
+      }
+    : {
+        messageId: local.messageId,
+        state: local.state,
+        op: local.op,
+        opId: local.opId,
+      };
 }
 
-export function canWrite(rule: WriteRule, ctx: SharedOpContext): boolean {
-  if (rule === "author") return ctx.isAuthor;
-  if (rule === "channelMembers") return ctx.isChannelMember;
-  if (rule === "agent") return ctx.isAgent && ctx.isAuthor;
-  return rule.users.includes(ctx.actorId);
+export function canWrite(rule: WriteRule, actor: ActorIdentity): boolean {
+  if (rule === "author") return actor.isAuthor === true;
+  if (rule === "channelMembers") return actor.isChannelMember === true;
+  if (rule === "agent") return actor.isAgent === true && actor.isAuthor === true;
+  return isPlainObject(rule) && Array.isArray(rule.users) && rule.users.includes(actor.actorId);
 }
 
 function matchWakeRules(
@@ -73,7 +205,7 @@ function matchWakeRules(
   opType: string,
   advancedTo?: string,
 ): WakeRule[] {
-  if (!wakeRules || wakeRules.length === 0) return [];
+  if (!Array.isArray(wakeRules) || wakeRules.length === 0) return [];
   const matched: WakeRule[] = [];
   for (const rule of wakeRules) {
     if (rule.on === "advance" && advancedTo !== undefined) {
@@ -89,45 +221,56 @@ function matchWakeRules(
   return matched;
 }
 
-export type OrderKeyResolution =
-  | { readonly ok: true; readonly orderKey: string }
+export type OrderedListPlacement =
+  | {
+      readonly ok: true;
+      readonly items: readonly StoredListItem[];
+      readonly rebalanced: boolean;
+    }
   | {
       readonly ok: false;
-      readonly code: "not_found" | "validation_failed" | "order_key_overflow";
+      readonly code: "not_found" | "validation_failed";
       readonly message: string;
     };
 
 /**
- * Computes a strictly unique fractional-index order key for `list.append` / `list.move`.
+ * Deterministic ordered-list insertion/move with automatic key rebalancing.
  *
- * Concurrency & safety invariants:
- * - Never throws on any input (validates neighbor keys & catches edge cases cleanly).
- * - When both `afterId` and `beforeId` are provided but are no longer adjacent (due to a
- *   concurrent insertion between them), uses `(afterId, actualNextOf(afterId))` so the new
- *   key NEVER duplicates an intervening item's key.
- * - Rejects keys exceeding `MAX_ORDER_KEY_LENGTH` (128 ASCII chars) with `order_key_overflow`.
+ * Concurrency & DoS-resistance invariants:
+ * - Never throws on any input.
+ * - Stale non-adjacent `(afterId, beforeId)` anchors use `(afterId, actualNextOf(afterId))`
+ *   so keys NEVER collide with concurrently inserted intervening items.
+ * - When a generated fractional key exceeds `MAX_ORDER_KEY_LENGTH` (128 ASCII chars) or
+ *   hits fractional bounds overflow/underflow (e.g. repeated alternating moves by a malicious
+ *   member), deterministically rebalances ALL items in the list to minimal sequential keys
+ *   (`a0`, `a1`, `a2`, ...) while preserving sibling items' `seq`/`owner`/`updatedBy`.
  */
-export function resolveListInsertOrderKey(
+export function applyOrderedListPlacement(
   items: readonly StoredListItem[],
+  buildTargetItem: (orderKey: string) => StoredListItem,
   afterId: string | null | undefined,
   beforeId: string | null | undefined,
   excludeId?: string,
-): OrderKeyResolution {
+): OrderedListPlacement {
   const others = (excludeId ? items.filter((item) => item.id !== excludeId) : items)
     .slice()
-    .sort((a, b) => compareOrderKeys(a.orderKey ?? "", b.orderKey ?? ""));
+    .sort(
+      (a, b) =>
+        compareOrderKeys(a.orderKey ?? "", b.orderKey ?? "") || compareCodePoints(a.id, b.id),
+    );
+
+  let insertIndex = 0;
+  let beforeKey: string | null = null;
+  let afterKey: string | null = null;
 
   if (others.length === 0) {
     if (typeof afterId === "string" || typeof beforeId === "string") {
       return { ok: false, code: "not_found", message: "Anchor item not found." };
     }
-    return { ok: true, orderKey: generateOrderKey(null, null) };
-  }
-
-  let beforeKey: string | null = null;
-  let afterKey: string | null = null;
-
-  if (typeof afterId === "string" && typeof beforeId === "string") {
+    insertIndex = 0;
+    beforeKey = null;
+    afterKey = null;
+  } else if (typeof afterId === "string" && typeof beforeId === "string") {
     const afterIdx = others.findIndex((it) => it.id === afterId);
     const beforeIdx = others.findIndex((it) => it.id === beforeId);
     if (afterIdx === -1 || beforeIdx === -1) {
@@ -140,8 +283,7 @@ export function resolveListInsertOrderKey(
         message: "Invalid anchor order: afterId must precede beforeId.",
       };
     }
-    // Always bound by `afterId`'s actual immediate neighbor so stale non-adjacent
-    // anchors can never produce a key colliding with an item inserted in between.
+    insertIndex = afterIdx + 1;
     beforeKey = others[afterIdx]!.orderKey ?? null;
     afterKey = others[afterIdx + 1]!.orderKey ?? null;
   } else if (typeof afterId === "string") {
@@ -149,6 +291,7 @@ export function resolveListInsertOrderKey(
     if (idx === -1) {
       return { ok: false, code: "not_found", message: `Item "${afterId}" not found.` };
     }
+    insertIndex = idx + 1;
     beforeKey = others[idx]!.orderKey ?? null;
     afterKey = others[idx + 1]?.orderKey ?? null;
   } else if (typeof beforeId === "string") {
@@ -156,12 +299,15 @@ export function resolveListInsertOrderKey(
     if (idx === -1) {
       return { ok: false, code: "not_found", message: `Item "${beforeId}" not found.` };
     }
+    insertIndex = idx;
     beforeKey = others[idx - 1]?.orderKey ?? null;
     afterKey = others[idx]!.orderKey ?? null;
   } else if (afterId === null) {
+    insertIndex = 0;
     beforeKey = null;
     afterKey = others[0]!.orderKey ?? null;
   } else {
+    insertIndex = others.length;
     beforeKey = others[others.length - 1]!.orderKey ?? null;
     afterKey = null;
   }
@@ -176,22 +322,37 @@ export function resolveListInsertOrderKey(
     return { ok: false, code: "validation_failed", message: "Corrupt neighbor order bounds." };
   }
 
-  let orderKey: string;
+  let orderKey: string | null = null;
   try {
-    orderKey = generateOrderKey(beforeKey, afterKey);
+    const candidate = generateOrderKey(beforeKey, afterKey);
+    if (candidate.length <= MAX_ORDER_KEY_LENGTH) {
+      orderKey = candidate;
+    }
   } catch {
-    return { ok: false, code: "order_key_overflow", message: "Failed to allocate order key within bounds." };
+    orderKey = null;
   }
 
-  if (orderKey.length > MAX_ORDER_KEY_LENGTH) {
-    return {
-      ok: false,
-      code: "order_key_overflow",
-      message: `Order key length (${orderKey.length}) exceeds limit (${MAX_ORDER_KEY_LENGTH}).`,
-    };
+  if (orderKey !== null) {
+    const nextItems = [
+      ...others.slice(0, insertIndex),
+      buildTargetItem(orderKey),
+      ...others.slice(insertIndex),
+    ];
+    return { ok: true, items: nextItems, rebalanced: false };
   }
 
-  return { ok: true, orderKey };
+  // Deterministic rebalance: compact all keys to `a0`, `a1`, ... without touching sibling seq/updatedBy.
+  const ordered = [
+    ...others.slice(0, insertIndex),
+    buildTargetItem("a0"),
+    ...others.slice(insertIndex),
+  ];
+  const freshKeys = generateSequentialOrderKeys(ordered.length);
+  const rebalancedItems = ordered.map((it, idx) => ({
+    ...it,
+    orderKey: freshKeys[idx]!,
+  }));
+  return { ok: true, items: rebalancedItems, rebalanced: true };
 }
 
 function normalizeZero<T>(v: T): T {
@@ -202,11 +363,13 @@ function normalizeZero<T>(v: T): T {
  * Pure, deterministic, never-throwing authoritative reducer for Sprout V2 shared state.
  *
  * Validation order is fixed across all implementations (Web, Server, Android, iOS):
+ * 0. Strict wire request envelope validation (`state`, `opId`, `messageId`, `ifSeq`, `op` shape)
  * 1. `opId` idempotency check
  * 2. State existence
  * 3. Stage lock check (`stage_locked`)
  * 4. Permission check (`not_writer`)
- * 5. Kind-specific op, value, bounds, item existence, `ifSeq` `conflict`, `order_key_overflow`
+ * 5. Kind-specific op-key whitelist, value/bounds, item existence/ownership, `ifSeq` `conflict`,
+ *    and deterministic ordered-list placement (with automatic rebalance if key length > 128)
  * 6. Canonical UTF-8 snapshot byte-budget check (`snapshot_too_large` <= 64 KiB)
  */
 export function applySharedOp(
@@ -215,7 +378,30 @@ export function applySharedOp(
   request: SharedOpRequest,
   ctx: SharedOpContext,
 ): ApplyOpResult {
-  if (ctx.seenOpIds?.has(request.opId)) {
+  if (
+    !isPlainObject(schema) ||
+    !isPlainObject(snapshot) ||
+    !isPlainObject(snapshot.states) ||
+    !isSafeInt(snapshot.seq) ||
+    snapshot.seq < 0 ||
+    !isPlainObject(ctx) ||
+    typeof ctx.actorId !== "string" ||
+    ctx.actorId.length === 0 ||
+    !isSafeInt(ctx.timestamp)
+  ) {
+    return {
+      ok: false,
+      code: "validation_failed",
+      message: "Invalid reducer schema, snapshot, or context arguments.",
+    };
+  }
+
+  const env = validateRequestEnvelope(request, false);
+  if (!env.ok) {
+    return { ok: false, code: "validation_failed", message: env.message };
+  }
+
+  if (ctx.seenOpIds?.has(env.opId)) {
     return {
       ok: true,
       snapshot,
@@ -227,39 +413,41 @@ export function applySharedOp(
     };
   }
 
-  if (!Object.hasOwn(schema, request.state)) {
+  if (!Object.hasOwn(schema, env.state)) {
     return {
       ok: false,
       code: "validation_failed",
-      message: `Unknown shared state "${request.state}".`,
+      message: `Unknown shared state "${env.state}".`,
     };
   }
 
-  const spec = schema[request.state]!;
+  const spec = schema[env.state]!;
   const prevLocked = new Set(getLockedStates(schema, snapshot));
-  if (prevLocked.has(request.state)) {
+  if (prevLocked.has(env.state)) {
     return {
       ok: false,
       code: "stage_locked",
-      message: `State "${request.state}" is locked by the current stage.`,
+      message: `State "${env.state}" is locked by the current stage.`,
     };
   }
 
-  const currentStored = Object.hasOwn(snapshot.states, request.state)
-    ? snapshot.states[request.state]
+  const currentStored = Object.hasOwn(snapshot.states, env.state)
+    ? snapshot.states[env.state]
     : undefined;
   if (!currentStored || currentStored.kind !== spec.kind) {
     return {
       ok: false,
       code: "validation_failed",
-      message: `Snapshot state "${request.state}" does not match schema kind "${spec.kind}".`,
+      message: `Snapshot state "${env.state}" does not match schema kind "${spec.kind}".`,
     };
   }
 
   const nextSeq = snapshot.seq + 1;
   let nextStateValue: StoredStateValue;
+  let cleanOp: SharedOpAction;
   let advancedTo: string | undefined;
   let generatedItemId: string | undefined;
+  let rebalanced = false;
   let anonymousTarget = false;
 
   switch (spec.kind) {
@@ -267,15 +455,15 @@ export function applySharedOp(
       if (!canWrite(spec.write, ctx)) {
         return { ok: false, code: "not_writer", message: "Actor is not permitted to write this field." };
       }
-      if (request.op.type !== "set") {
-        return { ok: false, code: "validation_failed", message: `Unsupported op "${request.op.type}" for field.` };
+      if (env.opType !== "set" || !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) || !Object.hasOwn(env.rawOp, "value")) {
+        return { ok: false, code: "validation_failed", message: "Field requires `{ type: \"set\", value }` with no extra keys." };
       }
       const prev = currentStored as StoredFieldState;
-      if (request.ifSeq !== undefined && request.ifSeq !== prev.seq) {
+      if (env.ifSeq !== undefined && env.ifSeq !== prev.seq) {
         return {
           ok: false,
           code: "conflict",
-          message: `Field "${request.state}" was modified at seq ${prev.seq} (expected ${request.ifSeq}).`,
+          message: `Field "${env.state}" was modified at seq ${prev.seq} (expected ${env.ifSeq}).`,
           conflict: {
             currentSeq: prev.seq,
             currentValue: prev.value,
@@ -283,12 +471,15 @@ export function applySharedOp(
           },
         };
       }
-      if (request.op.value !== null && !isValidScalarValue(spec.value, request.op.value)) {
+      const rawVal = env.rawOp.value;
+      if (rawVal !== null && !isValidScalarValue(spec.value, rawVal)) {
         return { ok: false, code: "validation_failed", message: "Field value fails schema validation." };
       }
+      const cleanVal = rawVal === null ? null : normalizeZero(rawVal);
+      cleanOp = { type: "set", value: cleanVal };
       nextStateValue = {
         kind: "field",
-        value: normalizeZero(request.op.value),
+        value: cleanVal,
         seq: nextSeq,
         updatedBy: ctx.actorId,
       };
@@ -301,11 +492,11 @@ export function applySharedOp(
       }
       anonymousTarget = spec.anonymous === true;
       const entryKey = anonymousTarget ? ctx.actorKey : ctx.actorId;
-      if (!entryKey) {
+      if (!entryKey || typeof entryKey !== "string" || !isSafeRecordKey(entryKey)) {
         return {
           ok: false,
           code: "validation_failed",
-          message: "Anonymous perUser op requires server-derived `actorKey`.",
+          message: "Anonymous perUser op requires a valid server-derived `actorKey`.",
         };
       }
       const prev = currentStored as StoredPerUserState;
@@ -314,19 +505,28 @@ export function applySharedOp(
         setOwnProp(entries, k, v);
       }
 
-      if (request.op.type === "set") {
-        if (!isValidScalarValue(spec.value, request.op.value)) {
+      if (env.opType === "set") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) || !Object.hasOwn(env.rawOp, "value")) {
+          return { ok: false, code: "validation_failed", message: "perUser `set` requires only `{ type, value }`." };
+        }
+        if (!isValidScalarValue(spec.value, env.rawOp.value)) {
           return { ok: false, code: "validation_failed", message: "perUser value fails schema validation." };
         }
+        const cleanVal = normalizeZero(env.rawOp.value);
+        cleanOp = { type: "set", value: cleanVal };
         setOwnProp(entries, entryKey, {
-          value: normalizeZero(request.op.value),
+          value: cleanVal,
           seq: nextSeq,
           updatedAt: ctx.timestamp,
         });
-      } else if (request.op.type === "clear") {
+      } else if (env.opType === "clear") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_CLEAR)) {
+          return { ok: false, code: "validation_failed", message: "perUser `clear` accepts no extra keys." };
+        }
+        cleanOp = { type: "clear" };
         delete entries[entryKey];
       } else {
-        return { ok: false, code: "validation_failed", message: `Unsupported op "${request.op.type}" for perUser.` };
+        return { ok: false, code: "validation_failed", message: `Unsupported op "${env.opType}" for perUser.` };
       }
 
       nextStateValue = {
@@ -343,31 +543,39 @@ export function applySharedOp(
       }
       const prev = currentStored as StoredSetState;
       const max = spec.max ?? DEFAULT_MAX_COLLECTION_ITEMS;
-      if (request.op.type === "add" && "value" in request.op) {
-        const val = normalizeZero(request.op.value);
-        if (!isValidScalarValue(spec.value, val)) {
+      if (env.opType === "add") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) || !Object.hasOwn(env.rawOp, "value")) {
+          return { ok: false, code: "validation_failed", message: "Set `add` requires only `{ type, value }`." };
+        }
+        if (!isValidScalarValue(spec.value, env.rawOp.value)) {
           return { ok: false, code: "validation_failed", message: "Set element fails schema validation." };
         }
+        const val = normalizeZero(env.rawOp.value);
+        cleanOp = { type: "add", value: val };
         if (prev.items.includes(val)) {
           nextStateValue = { kind: "set", items: [...prev.items], seq: nextSeq };
         } else {
           if (prev.items.length >= max) {
-            return { ok: false, code: "over_max", message: `Set "${request.state}" reached max size ${max}.` };
+            return { ok: false, code: "over_max", message: `Set "${env.state}" reached max size ${max}.` };
           }
           nextStateValue = { kind: "set", items: [...prev.items, val], seq: nextSeq };
         }
-      } else if (request.op.type === "remove" && "value" in request.op) {
-        const removeVal = normalizeZero(request.op.value);
-        if (!isValidScalarValue(spec.value, removeVal)) {
+      } else if (env.opType === "remove") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) || !Object.hasOwn(env.rawOp, "value")) {
+          return { ok: false, code: "validation_failed", message: "Set `remove` requires only `{ type, value }`." };
+        }
+        if (!isValidScalarValue(spec.value, env.rawOp.value)) {
           return { ok: false, code: "validation_failed", message: "Set element fails schema validation." };
         }
+        const removeVal = normalizeZero(env.rawOp.value);
+        cleanOp = { type: "remove", value: removeVal };
         nextStateValue = {
           kind: "set",
           items: prev.items.filter((item) => item !== removeVal),
           seq: nextSeq,
         };
       } else {
-        return { ok: false, code: "validation_failed", message: `Unsupported op "${request.op.type}" for set.` };
+        return { ok: false, code: "validation_failed", message: `Unsupported op "${env.opType}" for set.` };
       }
       break;
     }
@@ -379,40 +587,61 @@ export function applySharedOp(
       const prev = currentStored as StoredListState;
       const max = spec.max ?? DEFAULT_MAX_COLLECTION_ITEMS;
 
-      if (request.op.type === "append") {
-        if (prev.items.length >= max) {
-          return { ok: false, code: "over_max", message: `List "${request.state}" reached max length ${max}.` };
+      if (env.opType === "append") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_APPEND)) {
+          return { ok: false, code: "validation_failed", message: "List `append` contains unknown keys." };
         }
-        const validatedItem = validateObjectValue(spec.item, request.op.item);
+        if (!isValidAnchor(env.rawOp.afterId) || !isValidAnchor(env.rawOp.beforeId)) {
+          return { ok: false, code: "validation_failed", message: "List anchor `afterId`/`beforeId` must be a non-empty string or null." };
+        }
+        const afterId = env.rawOp.afterId;
+        const beforeId = env.rawOp.beforeId;
+
+        if (prev.items.length >= max) {
+          return { ok: false, code: "over_max", message: `List "${env.state}" reached max length ${max}.` };
+        }
+        const validatedItem = validateObjectValue(spec.item, env.rawOp.item);
         if (!validatedItem) {
           return { ok: false, code: "validation_failed", message: "List item fails schema validation." };
         }
         const itemId = ctx.generatedItemId ?? `item_${nextSeq}`;
+        if (!isNonEmptyId(itemId)) {
+          return { ok: false, code: "validation_failed", message: "Invalid `generatedItemId`." };
+        }
         generatedItemId = itemId;
 
+        cleanOp = {
+          type: "append",
+          item: validatedItem,
+          ...(afterId !== undefined ? { afterId } : {}),
+          ...(beforeId !== undefined ? { beforeId } : {}),
+        };
+
         if (spec.order) {
-          const pos = resolveListInsertOrderKey(prev.items, request.op.afterId, request.op.beforeId);
-          if (!pos.ok) {
-            return { ok: false, code: pos.code, message: pos.message };
-          }
-          const newItem: StoredListItem = {
-            id: itemId,
-            value: validatedItem,
-            owner: ctx.actorId,
-            seq: nextSeq,
-            updatedBy: ctx.actorId,
-            orderKey: pos.orderKey,
-          };
-          const items = [...prev.items, newItem].sort((a, b) =>
-            compareOrderKeys(a.orderKey ?? "", b.orderKey ?? ""),
+          const placed = applyOrderedListPlacement(
+            prev.items,
+            (orderKey): StoredListItem => ({
+              id: itemId,
+              value: validatedItem,
+              owner: ctx.actorId,
+              seq: nextSeq,
+              updatedBy: ctx.actorId,
+              orderKey,
+            }),
+            afterId,
+            beforeId,
           );
-          nextStateValue = { kind: "list", items, seq: nextSeq };
+          if (!placed.ok) {
+            return { ok: false, code: placed.code, message: placed.message };
+          }
+          rebalanced = placed.rebalanced;
+          nextStateValue = { kind: "list", items: placed.items, seq: nextSeq };
         } else {
-          if (request.op.afterId !== undefined || request.op.beforeId !== undefined) {
+          if (afterId !== undefined || beforeId !== undefined) {
             return {
               ok: false,
               code: "validation_failed",
-              message: `List "${request.state}" does not enable ordering; positional anchors are not allowed.`,
+              message: `List "${env.state}" does not enable ordering; positional anchors are not allowed.`,
             };
           }
           const newItem: StoredListItem = {
@@ -424,8 +653,11 @@ export function applySharedOp(
           };
           nextStateValue = { kind: "list", items: [...prev.items, newItem], seq: nextSeq };
         }
-      } else if (request.op.type === "update") {
-        const targetId = request.op.id;
+      } else if (env.opType === "update") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_UPDATE) || !isNonEmptyId(env.rawOp.id)) {
+          return { ok: false, code: "validation_failed", message: "List `update` requires only `{ type, id, item }`." };
+        }
+        const targetId = env.rawOp.id;
         const idx = prev.items.findIndex((it) => it.id === targetId);
         if (idx === -1) {
           return { ok: false, code: "not_found", message: `List item "${targetId}" not found.` };
@@ -442,11 +674,11 @@ export function applySharedOp(
             message: "Only the item creator or message author can update this item.",
           };
         }
-        if (request.ifSeq !== undefined && request.ifSeq !== existing.seq) {
+        if (env.ifSeq !== undefined && env.ifSeq !== existing.seq) {
           return {
             ok: false,
             code: "conflict",
-            message: `List item "${existing.id}" was modified at seq ${existing.seq} (expected ${request.ifSeq}).`,
+            message: `List item "${existing.id}" was modified at seq ${existing.seq} (expected ${env.ifSeq}).`,
             conflict: {
               currentSeq: existing.seq,
               currentValue: existing.value,
@@ -454,10 +686,11 @@ export function applySharedOp(
             },
           };
         }
-        const validatedItem = validateObjectValue(spec.item, request.op.item);
+        const validatedItem = validateObjectValue(spec.item, env.rawOp.item);
         if (!validatedItem) {
           return { ok: false, code: "validation_failed", message: "List item update fails schema validation." };
         }
+        cleanOp = { type: "update", id: targetId, item: validatedItem };
         const items = prev.items.slice();
         items[idx] = {
           ...existing,
@@ -466,8 +699,11 @@ export function applySharedOp(
           updatedBy: ctx.actorId,
         };
         nextStateValue = { kind: "list", items, seq: nextSeq };
-      } else if (request.op.type === "remove" && "id" in request.op) {
-        const targetId = request.op.id;
+      } else if (env.opType === "remove") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_REMOVE) || !isNonEmptyId(env.rawOp.id)) {
+          return { ok: false, code: "validation_failed", message: "List `remove` requires only `{ type, id }`." };
+        }
+        const targetId = env.rawOp.id;
         const existing = prev.items.find((it) => it.id === targetId);
         if (!existing) {
           return { ok: false, code: "not_found", message: `List item "${targetId}" not found.` };
@@ -483,39 +719,54 @@ export function applySharedOp(
             message: "Only the item creator or message author can remove this item.",
           };
         }
+        cleanOp = { type: "remove", id: targetId };
         nextStateValue = {
           kind: "list",
           items: prev.items.filter((it) => it.id !== targetId),
           seq: nextSeq,
         };
-      } else if (request.op.type === "move") {
-        if (!spec.order) {
-          return { ok: false, code: "validation_failed", message: `List "${request.state}" does not enable ordering.` };
+      } else if (env.opType === "move") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_MOVE) || !isNonEmptyId(env.rawOp.id)) {
+          return { ok: false, code: "validation_failed", message: "List `move` requires `{ type, id, afterId?, beforeId? }`." };
         }
-        const targetId = request.op.id;
+        if (!isValidAnchor(env.rawOp.afterId) || !isValidAnchor(env.rawOp.beforeId)) {
+          return { ok: false, code: "validation_failed", message: "List anchor `afterId`/`beforeId` must be a non-empty string or null." };
+        }
+        if (!spec.order) {
+          return { ok: false, code: "validation_failed", message: `List "${env.state}" does not enable ordering.` };
+        }
+        const targetId = env.rawOp.id;
         const existing = prev.items.find((it) => it.id === targetId);
         if (!existing) {
           return { ok: false, code: "not_found", message: `List item "${targetId}" not found.` };
         }
-        const pos = resolveListInsertOrderKey(
+        const afterId = env.rawOp.afterId;
+        const beforeId = env.rawOp.beforeId;
+        const placed = applyOrderedListPlacement(
           prev.items,
-          request.op.afterId,
-          request.op.beforeId,
+          (orderKey): StoredListItem => ({
+            ...existing,
+            orderKey,
+            seq: nextSeq,
+            updatedBy: ctx.actorId,
+          }),
+          afterId,
+          beforeId,
           existing.id,
         );
-        if (!pos.ok) {
-          return { ok: false, code: pos.code, message: pos.message };
+        if (!placed.ok) {
+          return { ok: false, code: placed.code, message: placed.message };
         }
-        const items = prev.items
-          .map((it) =>
-            it.id === existing.id
-              ? { ...it, orderKey: pos.orderKey, seq: nextSeq, updatedBy: ctx.actorId }
-              : it,
-          )
-          .sort((a, b) => compareOrderKeys(a.orderKey ?? "", b.orderKey ?? ""));
-        nextStateValue = { kind: "list", items, seq: nextSeq };
+        rebalanced = placed.rebalanced;
+        cleanOp = {
+          type: "move",
+          id: targetId,
+          ...(afterId !== undefined ? { afterId } : {}),
+          ...(beforeId !== undefined ? { beforeId } : {}),
+        };
+        nextStateValue = { kind: "list", items: placed.items, seq: nextSeq };
       } else {
-        return { ok: false, code: "validation_failed", message: `Unsupported op "${request.op.type}" for list.` };
+        return { ok: false, code: "validation_failed", message: `Unsupported op "${env.opType}" for list.` };
       }
       break;
     }
@@ -524,29 +775,41 @@ export function applySharedOp(
       if (!canWrite(spec.write, ctx)) {
         return { ok: false, code: "not_writer", message: "Actor is not permitted to update this counter." };
       }
-      if (request.op.type !== "add" || !("delta" in request.op) || !isSafeInt(request.op.delta)) {
-        return { ok: false, code: "validation_failed", message: "Counter `add` requires a safe integer `delta`." };
+      if (
+        env.opType !== "add" ||
+        !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_COUNTER_ADD) ||
+        !isSafeInt(env.rawOp.delta)
+      ) {
+        return { ok: false, code: "validation_failed", message: "Counter `add` requires only `{ type: \"add\", delta: safeInt }`." };
       }
+      const delta = normalizeZero(env.rawOp.delta);
       const prev = currentStored as StoredCounterState;
-      const nextValue = prev.value + request.op.delta;
+      const nextValue = prev.value + delta;
       const effectiveMax = spec.max !== undefined ? Math.min(spec.max, MAX_SAFE_INT) : MAX_SAFE_INT;
       const effectiveMin = spec.min !== undefined ? Math.max(spec.min, MIN_SAFE_INT) : MIN_SAFE_INT;
       if (nextValue > effectiveMax) {
-        return { ok: false, code: "over_max", message: `Counter "${request.state}" would exceed max ${effectiveMax}.` };
+        return { ok: false, code: "over_max", message: `Counter "${env.state}" would exceed max ${effectiveMax}.` };
       }
       if (nextValue < effectiveMin) {
-        return { ok: false, code: "under_min", message: `Counter "${request.state}" would drop below min ${effectiveMin}.` };
+        return { ok: false, code: "under_min", message: `Counter "${env.state}" would drop below min ${effectiveMin}.` };
       }
+      cleanOp = { type: "add", delta };
       nextStateValue = { kind: "counter", value: normalizeZero(nextValue), seq: nextSeq };
       break;
     }
 
     case "stage": {
-      if (request.op.type !== "advance") {
-        return { ok: false, code: "validation_failed", message: `Unsupported op "${request.op.type}" for stage.` };
+      if (
+        env.opType !== "advance" ||
+        !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_STAGE_ADVANCE) ||
+        typeof env.rawOp.to !== "string" ||
+        env.rawOp.to.length === 0
+      ) {
+        return { ok: false, code: "validation_failed", message: "Stage requires only `{ type: \"advance\", to: string }`." };
       }
       const prev = currentStored as StoredStageState;
-      const edge = `${prev.current}->${request.op.to}`;
+      const to = env.rawOp.to;
+      const edge = `${prev.current}->${to}`;
       if (!Object.hasOwn(spec.advance, edge)) {
         return {
           ok: false,
@@ -559,13 +822,14 @@ export function applySharedOp(
         return {
           ok: false,
           code: "not_writer",
-          message: `Actor is not permitted to advance stage "${request.state}" along "${edge}".`,
+          message: `Actor is not permitted to advance stage "${env.state}" along "${edge}".`,
         };
       }
-      advancedTo = request.op.to;
+      advancedTo = to;
+      cleanOp = { type: "advance", to };
       nextStateValue = {
         kind: "stage",
-        current: request.op.to,
+        current: to,
         seq: nextSeq,
         updatedBy: ctx.actorId,
       };
@@ -577,7 +841,7 @@ export function applySharedOp(
   for (const [k, v] of Object.entries(snapshot.states)) {
     setOwnProp(nextStates, k, v);
   }
-  setOwnProp(nextStates, request.state, nextStateValue);
+  setOwnProp(nextStates, env.state, nextStateValue);
 
   const nextSnapshot: SharedSnapshot = {
     protocolVersion: PROTOCOL_VERSION,
@@ -607,8 +871,8 @@ export function applySharedOp(
   const triggeredWakes = matchWakeRules(
     schema,
     ctx.wakeRules,
-    request.state,
-    request.op.type,
+    env.state,
+    cleanOp.type,
     advancedTo,
   );
 
@@ -619,15 +883,17 @@ export function applySharedOp(
     idempotent: false,
     event: {
       seq: nextSeq,
-      opId: request.opId,
+      opId: env.opId,
       timestamp: ctx.timestamp,
       actorId: anonymousTarget ? null : ctx.actorId,
-      state: request.state,
-      op: request.op,
+      state: env.state,
+      op: cleanOp,
       ...(generatedItemId !== undefined ? { generatedItemId } : {}),
+      ...(rebalanced ? { rebalanced: true } : {}),
     },
     newlyLockedStates,
     destroyAnonymousKeysFor,
     triggeredWakes,
+    ...(rebalanced ? { rebalanced: true } : {}),
   };
 }

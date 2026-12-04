@@ -3,7 +3,7 @@ import type { SproutOpRejectCode } from "./constants.js";
 export type JsonPrimitive = string | number | boolean;
 
 /* -------------------------------------------------------------------------- */
-/* Value Schemas                                                              */
+/* Value Schemas (V1 numbers are lossless safe integers ±(2^53 - 1))          */
 /* -------------------------------------------------------------------------- */
 
 export type StringShorthand = `string<=${number}`;
@@ -15,11 +15,12 @@ export interface StringValueSpec {
   readonly optional?: boolean;
 }
 
+/** V1 shared-state numbers are strictly lossless safe integers (`[-2^53+1, 2^53-1]`). */
 export interface NumberValueSpec {
   readonly type: "number";
   readonly min?: number;
   readonly max?: number;
-  readonly integer?: boolean;
+  readonly integer?: true;
   readonly optional?: boolean;
 }
 
@@ -56,12 +57,6 @@ export type WriteRule =
 
 export type ReadRule = "all" | "own" | "author" | "afterClose";
 
-/**
- * Server anonymity mode for `anonymous: true` `perUser` states:
- * - `hmac_until_lock`: per-Sprout HMAC allows editing while open; secret destroyed on stage lock (recommended default)
- * - `hmac_persistent`: per-Sprout HMAC retained (UI MUST say "voters not shown", never "anonymous")
- * - `one_way`: key discarded immediately after deduplication token computed (no editing / no cross-device `mine`)
- */
 export type AnonymityMode = "hmac_until_lock" | "hmac_persistent" | "one_way";
 
 export type WakeRule =
@@ -87,7 +82,6 @@ export interface FieldStateSpec {
   readonly initial?: JsonPrimitive | null;
   readonly write: WriteRule;
   readonly read?: ReadRule;
-  /** Default `ifSeq` for forms, `lww` for toggles. */
   readonly conflictMode?: "ifSeq" | "lww";
 }
 
@@ -117,7 +111,7 @@ export interface ListStateSpec {
   readonly order?: boolean;
   /** Controls who may `append` and (when `order: true`) `move` items in the shared list. */
   readonly write: WriteRule;
-  /** Controls who may `update` / `remove` an item. Default `"ownerOrAuthor"` (creator or message author). */
+  /** Controls who may `update` / `remove` an item. Default `"ownerOrAuthor"`. */
   readonly itemWrite?: "ownerOrAuthor" | "writers";
   readonly read?: ReadRule;
 }
@@ -135,11 +129,8 @@ export interface StageStateSpec {
   readonly kind: "stage";
   readonly stages: readonly string[];
   readonly initial?: string;
-  /** Map of `"fromStage->toStage"` to who may perform that transition. */
   readonly advance: Readonly<Record<string, WriteRule>>;
-  /** Map of stage name to list of shared state keys locked while in that stage. */
   readonly locks?: Readonly<Record<string, readonly string[]>>;
-  /** Optional explicit positive terminal stage names for host header status tone. */
   readonly successStages?: readonly string[];
 }
 
@@ -179,7 +170,6 @@ export interface StoredPerUserEntry {
 
 export interface StoredPerUserState {
   readonly kind: "perUser";
-  /** Keyed by `userId` when non-anonymous, or opaque `anonToken` when `anonymous: true`. */
   readonly entries: Readonly<Record<string, StoredPerUserEntry>>;
   readonly seq: number;
 }
@@ -308,20 +298,19 @@ export interface ViewerSnapshot {
 
 /**
  * Per-recipient filtered real-time broadcast event produced by `projectEventForViewer`.
- * Ensures hidden or anonymous operation payloads NEVER leak over real-time channels.
+ * Anonymous states NEVER broadcast individual `op` events to other viewers (only `summary`).
  */
 export type ViewerOpEvent =
   | {
       readonly kind: "op";
       readonly seq: number;
+      readonly opId: string;
+      readonly timestamp: number;
       readonly state: string;
       readonly actorId: string | null;
       readonly op: SharedOpAction;
-      /** Omitted for anonymous states when delivered to non-self viewers. */
-      readonly opId?: string;
-      /** Omitted for anonymous states to prevent timing correlation. */
-      readonly timestamp?: number;
       readonly generatedItemId?: string;
+      readonly rebalanced?: boolean;
     }
   | {
       readonly kind: "self_confirmed";
@@ -386,10 +375,6 @@ export type SharedOpAction =
   | CounterOpAction
   | StageOpAction;
 
-/**
- * Wire payload sent from client to server.
- * Note: `sourceNodeId` MUST NEVER appear on the wire.
- */
 export interface SharedOpRequest {
   readonly messageId: string;
   readonly state: string;
@@ -398,39 +383,31 @@ export interface SharedOpRequest {
   readonly ifSeq?: number;
 }
 
-/**
- * Client-local operation envelope that associates an operation with the
- * triggering VNode (`sourceNodeId`) for local pending / error UI decoration.
- */
 export interface LocalPendingOp extends SharedOpRequest {
   readonly sourceNodeId?: string;
   readonly enqueuedAt: number;
   readonly delayedRemove?: boolean;
-  /** Client-local provisional item ID used only for optimistic `list.append`. */
   readonly provisionalItemId?: string;
 }
 
-export interface SharedOpContext {
-  /** Authoritative authenticated actor ID (used for permissions & non-anonymous states). */
+export interface ActorIdentity {
   readonly actorId: string;
-  /**
-   * Storage key for `perUser` states.
-   * For non-anonymous states, equals `actorId`.
-   * For `anonymous: true` states, MUST be the server-derived opaque deduplication token
-   * (e.g. `anon:<hmac>`), never the raw `actorId`.
-   */
-  readonly actorKey?: string;
   readonly isAuthor: boolean;
   readonly isChannelMember: boolean;
   readonly isAgent: boolean;
+}
+
+export interface SharedOpContext extends ActorIdentity {
+  /**
+   * Storage key for `perUser` states.
+   * For non-anonymous states, equals `actorId`.
+   * For `anonymous: true` states, MUST be the server-derived opaque deduplication token.
+   */
+  readonly actorKey?: string;
   readonly timestamp: number;
-  /** Deterministic item ID provided by the server/caller for `list.append`. */
   readonly generatedItemId?: string;
-  /** Already-committed `opId`s for idempotent deduplication. */
   readonly seenOpIds?: ReadonlySet<string>;
-  /** Optional wake rules declared on this Sprout message. */
   readonly wakeRules?: readonly WakeRule[];
-  /** Server anonymity policy (defaults to `"hmac_until_lock"`). */
   readonly anonymityMode?: AnonymityMode;
 }
 
@@ -443,6 +420,8 @@ export interface SharedOpLogEntry {
   readonly state: string;
   readonly op: SharedOpAction;
   readonly generatedItemId?: string;
+  /** True when list fractional order keys were deterministically compacted during this op. */
+  readonly rebalanced?: boolean;
 }
 
 export interface OpConflictDetail {
@@ -461,6 +440,7 @@ export type ApplyOpResult =
       readonly newlyLockedStates: readonly string[];
       readonly destroyAnonymousKeysFor: readonly string[];
       readonly triggeredWakes: readonly WakeRule[];
+      readonly rebalanced?: boolean;
     }
   | {
       readonly ok: false;
@@ -471,7 +451,6 @@ export type ApplyOpResult =
 
 export interface ViewerContext {
   readonly viewerId: string;
-  /** Map from anonymous `perUser` state name -> viewer's opaque dedup token (absent if key destroyed or one-way). */
   readonly viewerAnonKeys?: Readonly<Record<string, string>>;
   readonly isAuthor: boolean;
   readonly isAgent: boolean;
@@ -488,14 +467,11 @@ export type SchemaValidationResult =
   | { readonly ok: false; readonly diagnostics: readonly SchemaDiagnostic[] };
 
 /* -------------------------------------------------------------------------- */
-/* Tier 1 VNode Wire Protocol (with Named Slots & Click Replay Handlers)      */
+/* Tier 1 VNode Wire Protocol & Mandatory Catalog Prop Schema                 */
 /* -------------------------------------------------------------------------- */
 
 export type VPropPrimitive = string | number | boolean | null;
-export type VPropValue =
-  | VPropPrimitive
-  | readonly VPropValue[]
-  | { readonly [key: string]: VPropValue };
+export type VPropValue = VPropPrimitive | readonly VPropPrimitive[];
 
 export type VNode = string | VElement;
 
@@ -509,6 +485,17 @@ export interface VElement {
   readonly events?: Readonly<Record<string, string>>;
   readonly children?: readonly VNode[];
 }
+
+export type VNodePropSchema =
+  | "string"
+  | "number"
+  | "boolean"
+  | "url"
+  | { readonly enum: readonly string[] }
+  | { readonly arrayOf: "string" | "number" | "boolean" };
+
+/** Mandatory component catalog declaration mapping ComponentName -> allowed prop schemas. */
+export type VNodeCatalogPolicy = Readonly<Record<string, Readonly<Record<string, VNodePropSchema>>>>;
 
 export interface StaticTreeSnapshot {
   readonly protocolVersion: 2;

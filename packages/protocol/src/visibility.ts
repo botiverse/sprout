@@ -19,11 +19,12 @@ import type {
   ViewerSnapshot,
   ViewerStateValue,
 } from "./types.js";
-import { formatCanonicalPrimitive, setOwnProp } from "./value.js";
-
-function asciiCompare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+import {
+  compareCodePoints,
+  formatCanonicalPrimitive,
+  isPlainObject,
+  setOwnProp,
+} from "./value.js";
 
 /**
  * Returns `true` when the Sprout contains viewer-specific state (`perUser` `mine`
@@ -48,7 +49,7 @@ function buildPerUserCounts(stored: StoredPerUserState): Record<string, number> 
     countsMap.set(bucket, (countsMap.get(bucket) ?? 0) + 1);
   }
   const counts: Record<string, number> = {};
-  for (const k of Array.from(countsMap.keys()).sort(asciiCompare)) {
+  for (const k of Array.from(countsMap.keys()).sort(compareCodePoints)) {
     setOwnProp(counts, k, countsMap.get(k)!);
   }
   return counts;
@@ -78,7 +79,9 @@ function projectPerUserState(
   const entryPairs = Object.entries(stored.entries);
   const total = entryPairs.length;
 
-  // For `afterClose` (blind poll), counts remain hidden until the stage locks.
+  // `read: "author"` intentionally exposes aggregate counts to everyone when `aggregate: "count"`
+  // while hiding individual entries from non-authors (declare `aggregate: "none"` to hide counts too).
+  // `read: "afterClose"` (blind poll) hides counts until the stage locks.
   const canSeeCounts =
     aggregate === "count" &&
     (read === "all" || read === "own" || read === "author" || (read === "afterClose" && isLocked));
@@ -94,8 +97,8 @@ function projectPerUserState(
   let entries: ViewerPerUserEntry[] | undefined;
   if (canSeeEntries) {
     if (anonymous) {
-      // Strip userId, seq, and updatedAt completely; sort by canonical value so
-      // chronological submission order cannot be correlated with the channel timeline.
+      // Strip userId, seq, and updatedAt completely; sort by canonical value in Unicode
+      // code-point order so chronological submission order cannot be correlated with timeline.
       const slice =
         entriesMode === "recent"
           ? entryPairs
@@ -107,7 +110,7 @@ function projectPerUserState(
       entries = slice
         .map(([, entry]): ViewerPerUserEntry => ({ value: entry.value }))
         .sort((a, b) =>
-          asciiCompare(formatCanonicalPrimitive(a.value), formatCanonicalPrimitive(b.value)),
+          compareCodePoints(formatCanonicalPrimitive(a.value), formatCanonicalPrimitive(b.value)),
         );
     } else {
       const sorted = entryPairs
@@ -117,7 +120,9 @@ function projectPerUserState(
           seq: entry.seq,
           updatedAt: entry.updatedAt,
         }))
-        .sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0) || asciiCompare(a.userId ?? "", b.userId ?? ""));
+        .sort(
+          (a, b) => (b.seq ?? 0) - (a.seq ?? 0) || compareCodePoints(a.userId ?? "", b.userId ?? ""),
+        );
 
       entries = entriesMode === "recent" ? sorted.slice(0, MAX_RECENT_ENTRIES) : sorted;
     }
@@ -154,7 +159,7 @@ export function projectSnapshotForViewer(
   const lockedSet = new Set(lockedStates);
   const states: Record<string, ViewerStateValue> = {};
 
-  for (const key of Object.keys(schema).sort(asciiCompare)) {
+  for (const key of Object.keys(schema).sort(compareCodePoints)) {
     const spec = schema[key]!;
     const stored = Object.hasOwn(snapshot.states, key) ? snapshot.states[key] : undefined;
     if (!stored || stored.kind !== spec.kind) continue;
@@ -249,8 +254,15 @@ export function projectSnapshotForViewer(
 
 /**
  * Per-recipient server broadcast filter for committed `SharedOpLogEntry` events.
- * Guarantees that real-time broadcasts NEVER leak hidden (`own` / `author` / `afterClose`),
- * `entries: "none"`, or `anonymous: true` vote payloads or actor identities.
+ *
+ * Privacy invariants:
+ * - Hidden (`own` / `author` / `afterClose` open / `entries: "none"`) states never leak op payloads.
+ * - `anonymous: true` states NEVER broadcast individual `op` events to other viewers (even when
+ *   `entries !== "none"`): non-self viewers receive ONLY `summary` (`total` + optional `counts`),
+ *   so live broadcasts never defeat snapshot value-sorting anonymization.
+ *   Note: when `anonymous: true` is paired with `read: "all"` and `aggregate: "count"`, live
+ *   count deltas still reflect real-time tallies; pair with `read: "afterClose"` for blind voting
+ *   resistant to real-time observation.
  *
  * @param eventActorKey Server-only opaque dedup key for anonymous `perUser` ops (used only to
  *   recognize the sender for `self_confirmed`; never included in the returned event).
@@ -262,8 +274,19 @@ export function projectEventForViewer(
   viewer: ViewerContext,
   eventActorKey?: string,
 ): ViewerOpEvent {
-  if (!Object.hasOwn(schema, event.state)) {
-    return { kind: "redacted", seq: event.seq, state: event.state };
+  if (
+    !isPlainObject(schema) ||
+    !isPlainObject(snapshotAfter) ||
+    !isPlainObject(event) ||
+    !isPlainObject(viewer) ||
+    typeof event.state !== "string" ||
+    !Object.hasOwn(schema, event.state)
+  ) {
+    return {
+      kind: "redacted",
+      seq: isPlainObject(event) && typeof event.seq === "number" ? event.seq : 0,
+      state: isPlainObject(event) && typeof event.state === "string" ? event.state : "",
+    };
   }
 
   const spec = schema[event.state]!;
@@ -296,6 +319,7 @@ export function projectEventForViewer(
       actorId: event.actorId,
       op: event.op,
       ...(event.generatedItemId !== undefined ? { generatedItemId: event.generatedItemId } : {}),
+      ...(event.rebalanced === true ? { rebalanced: true } : {}),
     };
   }
 
@@ -322,12 +346,6 @@ export function projectEventForViewer(
     (read === "all" || read === "own" || read === "author" || (read === "afterClose" && isLocked));
   const counts = canSeeCounts && stored ? buildPerUserCounts(stored) : undefined;
 
-  const canSeeIndividualOps =
-    entriesMode !== "none" &&
-    (read === "all" ||
-      (read === "author" && viewer.isAuthor) ||
-      (read === "afterClose" && isLocked));
-
   if (isSelf) {
     return {
       kind: "self_confirmed",
@@ -340,30 +358,28 @@ export function projectEventForViewer(
     };
   }
 
-  if (canSeeIndividualOps) {
-    if (anonymous) {
-      // Never leak actorId, opId, or timestamp on anonymous events to other viewers.
+  // Anonymous states NEVER emit individual `op` events to other viewers.
+  if (!anonymous) {
+    const canSeeIndividualOps =
+      entriesMode !== "none" &&
+      (read === "all" ||
+        (read === "author" && viewer.isAuthor) ||
+        (read === "afterClose" && isLocked));
+    if (canSeeIndividualOps) {
       return {
         kind: "op",
         seq: event.seq,
+        opId: event.opId,
+        timestamp: event.timestamp,
         state: event.state,
-        actorId: null,
+        actorId: event.actorId,
         op: event.op,
       };
     }
-    return {
-      kind: "op",
-      seq: event.seq,
-      opId: event.opId,
-      timestamp: event.timestamp,
-      state: event.state,
-      actorId: event.actorId,
-      op: event.op,
-    };
   }
 
-  // Hidden (`own` / `afterClose` open / non-author `author` / `entries: "none"`):
-  // emit ONLY aggregate summary (never the actor's op or vote value).
+  // Anonymous or restricted (`own` / `afterClose` open / non-author `author` / `entries: "none"`):
+  // emit ONLY aggregate summary (never the actor's op or individual submission payload).
   return {
     kind: "summary",
     seq: event.seq,

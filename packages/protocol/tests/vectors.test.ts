@@ -23,6 +23,7 @@ import {
   validateWakeRules,
 } from "../src/index.js";
 import type {
+  ActorIdentity,
   LocalPendingOp,
   SharedOpContext,
   SharedOpLogEntry,
@@ -31,12 +32,9 @@ import type {
   SharedSnapshot,
   StageStateSpec,
   StoredListState,
+  VNodeCatalogPolicy,
   ViewerContext,
-  ViewerCounterState,
-  ViewerListState,
-  ViewerPerUserState,
   ViewerSnapshot,
-  ViewerStageState,
   WakeRule,
 } from "../src/index.js";
 
@@ -46,15 +44,70 @@ function loadVector<T>(filename: string): T {
   return JSON.parse(readFileSync(join(vectorsDir, filename), "utf8")) as T;
 }
 
+/**
+ * Fails immediately if a JSON vector object contains any unrecognized key,
+ * preventing typos in expectation keys from being silently ignored.
+ */
+function assertOnlyKnownKeys(obj: object, allowed: readonly string[], label: string): void {
+  const allowedSet = new Set(allowed);
+  const unknown = Object.keys(obj).filter((k) => !allowedSet.has(k));
+  expect(unknown, `${label} contains unknown vector keys: ${unknown.join(", ")}`).toEqual([]);
+}
+
+/**
+ * Splits a string using the exact Unicode line-boundary set of Python `str.splitlines()`
+ * (`\n`, `\r`, `\r\n`, `\v`, `\f`, `\x1c`, `\x1d`, `\x1e`, `\x85`, `\u2028`, `\u2029`).
+ */
+function unicodeSplitLines(str: string): string[] {
+  const lines: string[] = [];
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    const isBreak =
+      c === 0x0a ||
+      c === 0x0b ||
+      c === 0x0c ||
+      c === 0x0d ||
+      c === 0x1c ||
+      c === 0x1d ||
+      c === 0x1e ||
+      c === 0x85 ||
+      c === 0x2028 ||
+      c === 0x2029;
+    if (isBreak) {
+      lines.push(str.slice(start, i));
+      if (c === 0x0d && i + 1 < str.length && str.charCodeAt(i + 1) === 0x0a) {
+        i++;
+      }
+      start = i + 1;
+    }
+  }
+  lines.push(str.slice(start));
+  return lines;
+}
+
 describe("cross-platform JSON vectors: fractional-index", () => {
   interface FiVectors {
+    protocolVersion: number;
+    suite: string;
+    alphabet: string;
     generate: Array<{ id: string; before: string | null; after: string | null; expected: string }>;
     invalid: Array<{ id: string; before: string | null; after: string | null }>;
   }
   const vec = loadVector<FiVectors>("fractional-index.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(
+      vec,
+      ["protocolVersion", "suite", "alphabet", "generate", "invalid"],
+      "fractional-index",
+    );
+    expect(vec.alphabet).toBe("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+  });
+
   for (const c of vec.generate) {
     it(c.id, () => {
+      assertOnlyKnownKeys(c, ["id", "before", "after", "expected"], c.id);
       const actual = generateOrderKey(c.before, c.after);
       expect(actual).toBe(c.expected);
       expect(validateOrderKey(actual)).toBe(true);
@@ -65,6 +118,7 @@ describe("cross-platform JSON vectors: fractional-index", () => {
 
   for (const c of vec.invalid) {
     it(c.id, () => {
+      assertOnlyKnownKeys(c, ["id", "before", "after"], c.id);
       expect(() => generateOrderKey(c.before, c.after)).toThrow();
     });
   }
@@ -72,6 +126,8 @@ describe("cross-platform JSON vectors: fractional-index", () => {
 
 describe("cross-platform JSON vectors: schema-validation", () => {
   interface SvVectors {
+    protocolVersion: number;
+    suite: string;
     schemas: Array<{ id: string; schema: unknown; expectOk: boolean; expectCodes?: string[] }>;
     wakeRules: Array<{
       id: string;
@@ -82,8 +138,10 @@ describe("cross-platform JSON vectors: schema-validation", () => {
     }>;
     upgrades: Array<{
       id: string;
-      prev: SharedSchema;
-      next: SharedSchema;
+      prev: unknown;
+      next: unknown;
+      prevWake?: unknown;
+      nextWake?: unknown;
       expectOk: boolean;
       expectCodes?: string[];
     }>;
@@ -97,8 +155,17 @@ describe("cross-platform JSON vectors: schema-validation", () => {
   }
   const vec = loadVector<SvVectors>("schema-validation.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(
+      vec,
+      ["protocolVersion", "suite", "schemas", "wakeRules", "upgrades", "irreversible"],
+      "schema-validation",
+    );
+  });
+
   for (const c of vec.schemas) {
     it(c.id, () => {
+      assertOnlyKnownKeys(c, ["id", "schema", "expectOk", "expectCodes"], c.id);
       const res = validateSharedSchema(c.schema);
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
@@ -110,6 +177,7 @@ describe("cross-platform JSON vectors: schema-validation", () => {
 
   for (const c of vec.wakeRules) {
     it(c.id, () => {
+      assertOnlyKnownKeys(c, ["id", "schema", "wake", "expectOk", "expectCodes"], c.id);
       const res = validateWakeRules(c.schema, c.wake);
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
@@ -121,7 +189,12 @@ describe("cross-platform JSON vectors: schema-validation", () => {
 
   for (const c of vec.upgrades) {
     it(c.id, () => {
-      const res = validateSchemaUpgrade(c.prev, c.next);
+      assertOnlyKnownKeys(
+        c,
+        ["id", "prev", "next", "prevWake", "nextWake", "expectOk", "expectCodes"],
+        c.id,
+      );
+      const res = validateSchemaUpgrade(c.prev, c.next, c.prevWake, c.nextWake);
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
         const codes = res.diagnostics.map((d) => d.code);
@@ -132,6 +205,7 @@ describe("cross-platform JSON vectors: schema-validation", () => {
 
   for (const c of vec.irreversible) {
     it(c.id, () => {
+      assertOnlyKnownKeys(c, ["id", "spec", "from", "to", "expected"], c.id);
       expect(isTransitionIrreversible(c.spec, c.from, c.to)).toBe(c.expected);
     });
   }
@@ -139,6 +213,8 @@ describe("cross-platform JSON vectors: schema-validation", () => {
 
 describe("cross-platform JSON vectors: reducer-ops", () => {
   interface ReducerVectors {
+    protocolVersion: number;
+    suite: string;
     scenarios: Array<{
       id: string;
       schema: SharedSchema;
@@ -146,12 +222,13 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
       wakeRules?: WakeRule[];
       steps: Array<{
         name: string;
-        request: SharedOpRequest;
+        request: unknown;
         ctx: Omit<SharedOpContext, "seenOpIds" | "wakeRules">;
         expectOk: boolean;
         expectSeq?: number;
         expectCode?: string;
         expectIdempotent?: boolean;
+        expectRebalanced?: boolean;
         expectState?: unknown;
         expectConflict?: unknown;
         expectEventActorId?: string | null;
@@ -161,7 +238,7 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
         expectDestroyAnonKeys?: string[];
         expectTriggeredWakeCount?: number;
       }>;
-      expectFinalSnapshot?: SharedSnapshot;
+      expectFinalSnapshot: SharedSnapshot;
     }>;
     snapshotTooLarge: {
       id: string;
@@ -174,8 +251,22 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
   }
   const vec = loadVector<ReducerVectors>("reducer-ops.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(
+      vec,
+      ["protocolVersion", "suite", "scenarios", "snapshotTooLarge"],
+      "reducer-ops",
+    );
+  });
+
   for (const scenario of vec.scenarios) {
     it(scenario.id, () => {
+      assertOnlyKnownKeys(
+        scenario,
+        ["id", "schema", "initialSnapshot", "wakeRules", "steps", "expectFinalSnapshot"],
+        scenario.id,
+      );
+      expect(scenario.expectFinalSnapshot, `${scenario.id} must specify expectFinalSnapshot`).toBeDefined();
       expect(validateSharedSchema(scenario.schema).ok).toBe(true);
       if (scenario.wakeRules) {
         expect(validateWakeRules(scenario.schema, scenario.wakeRules).ok).toBe(true);
@@ -184,7 +275,29 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
       const seenOpIds = new Set<string>();
 
       for (const step of scenario.steps) {
-        const res = applySharedOp(scenario.schema, snapshot, step.request, {
+        assertOnlyKnownKeys(
+          step,
+          [
+            "name",
+            "request",
+            "ctx",
+            "expectOk",
+            "expectSeq",
+            "expectCode",
+            "expectIdempotent",
+            "expectRebalanced",
+            "expectState",
+            "expectConflict",
+            "expectEventActorId",
+            "expectListOrder",
+            "expectOrderKeys",
+            "expectNewlyLocked",
+            "expectDestroyAnonKeys",
+            "expectTriggeredWakeCount",
+          ],
+          `${scenario.id}/${step.name}`,
+        );
+        const res = applySharedOp(scenario.schema, snapshot, step.request as SharedOpRequest, {
           ...step.ctx,
           seenOpIds,
           wakeRules: scenario.wakeRules,
@@ -192,22 +305,27 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
 
         expect(res.ok, `step failed: ${step.name}`).toBe(step.expectOk);
         if (res.ok) {
+          const req = step.request as SharedOpRequest;
           snapshot = res.snapshot;
-          if (!res.idempotent) seenOpIds.add(step.request.opId);
+          if (!res.idempotent) seenOpIds.add(req.opId);
           if (step.expectSeq !== undefined) expect(res.seq).toBe(step.expectSeq);
           if (step.expectIdempotent !== undefined) expect(res.idempotent).toBe(step.expectIdempotent);
+          if (step.expectRebalanced !== undefined) {
+            expect(Boolean(res.rebalanced)).toBe(step.expectRebalanced);
+            expect(Boolean(res.event?.rebalanced)).toBe(step.expectRebalanced);
+          }
           if (step.expectState !== undefined) {
-            expect(snapshot.states[step.request.state]).toEqual(step.expectState);
+            expect(snapshot.states[req.state]).toEqual(step.expectState);
           }
           if (step.expectEventActorId !== undefined) {
             expect(res.event?.actorId).toBe(step.expectEventActorId);
           }
           if (step.expectListOrder !== undefined) {
-            const list = snapshot.states[step.request.state] as StoredListState;
+            const list = snapshot.states[req.state] as StoredListState;
             expect(list.items.map((it) => it.id)).toEqual(step.expectListOrder);
           }
           if (step.expectOrderKeys !== undefined) {
-            const list = snapshot.states[step.request.state] as StoredListState;
+            const list = snapshot.states[req.state] as StoredListState;
             expect(list.items.map((it) => it.orderKey)).toEqual(step.expectOrderKeys);
           }
           if (step.expectNewlyLocked !== undefined) {
@@ -225,14 +343,18 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
         }
       }
 
-      if (scenario.expectFinalSnapshot !== undefined) {
-        expect(snapshot).toEqual(scenario.expectFinalSnapshot);
-      }
+      // Every reducer scenario MUST assert exact full final snapshot equality.
+      expect(snapshot).toEqual(scenario.expectFinalSnapshot);
     });
   }
 
   it(vec.snapshotTooLarge.id, () => {
     const cfg = vec.snapshotTooLarge;
+    assertOnlyKnownKeys(
+      cfg,
+      ["id", "schema", "itemChar", "itemCharCount", "expectRejectOnAppendNumber", "expectCode"],
+      cfg.id,
+    );
     let snap = createInitialSnapshot(cfg.schema);
     const text = cfg.itemChar.repeat(cfg.itemCharCount);
     for (let n = 1; n <= cfg.expectRejectOnAppendNumber; n++) {
@@ -255,6 +377,8 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
 
 describe("cross-platform JSON vectors: visibility-and-fallback", () => {
   interface VisVectors {
+    protocolVersion: number;
+    suite: string;
     schema: SharedSchema;
     expectPersonalized: boolean;
     openSnapshot: SharedSnapshot;
@@ -263,20 +387,8 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
       id: string;
       snapshotKey: "openSnapshot" | "closedSnapshot";
       viewer: ViewerContext;
-      expect: Record<
-        string,
-        {
-          mine: unknown;
-          total: number;
-          counts?: Record<string, number>;
-          hasCounts?: boolean;
-          hasEntries?: boolean;
-          entryCount?: number;
-          entriesHaveUserId?: boolean;
-          exactEntries?: unknown[];
-        }
-      >;
-      expectFallback?: string;
+      expectSnapshot: ViewerSnapshot;
+      expectFallback: string;
     }>;
     eventProjection: Array<{
       id: string;
@@ -311,42 +423,47 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
   }
   const vec = loadVector<VisVectors>("visibility-and-fallback.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(
+      vec,
+      [
+        "protocolVersion",
+        "suite",
+        "schema",
+        "expectPersonalized",
+        "openSnapshot",
+        "closedSnapshot",
+        "cases",
+        "eventProjection",
+        "truncation",
+        "canonicalJson",
+        "agentFormatting",
+      ],
+      "visibility-and-fallback",
+    );
+  });
+
   it("hasPersonalizedVisibility matches vector", () => {
     expect(hasPersonalizedVisibility(vec.schema)).toBe(vec.expectPersonalized);
   });
 
   for (const c of vec.cases) {
     it(c.id, () => {
+      assertOnlyKnownKeys(
+        c,
+        ["id", "snapshotKey", "viewer", "expectSnapshot", "expectFallback"],
+        c.id,
+      );
       const snap = vec[c.snapshotKey];
       const projected = projectSnapshotForViewer(vec.schema, snap, c.viewer);
 
-      for (const [stateName, exp] of Object.entries(c.expect)) {
-        const actual = projected.states[stateName] as ViewerPerUserState;
-        expect(actual.mine).toBe(exp.mine);
-        expect(actual.total).toBe(exp.total);
-        if (exp.counts !== undefined) expect(actual.counts).toEqual(exp.counts);
-        if (exp.hasCounts === false) expect(actual.counts).toBeUndefined();
-        if (exp.hasEntries === false) expect(actual.entries).toBeUndefined();
-        if (exp.hasEntries === true) {
-          expect(actual.entries).toBeDefined();
-          if (exp.entryCount !== undefined) expect(actual.entries?.length).toBe(exp.entryCount);
-          if (exp.entriesHaveUserId === true) {
-            expect(actual.entries?.every((e) => typeof e.userId === "string")).toBe(true);
-          }
-          if (exp.exactEntries !== undefined) {
-            expect(actual.entries).toEqual(exp.exactEntries);
-          }
-        }
-      }
+      // Every visibility case MUST assert exact full ViewerSnapshot equality.
+      expect(projected).toEqual(c.expectSnapshot);
+      expect(renderPlainTextFallback(vec.schema, projected)).toBe(c.expectFallback);
 
-      if (c.expectFallback !== undefined) {
-        expect(renderPlainTextFallback(vec.schema, projected)).toBe(c.expectFallback);
-      }
-
-      // Agent output MUST always stay a 2-line envelope (header + single-line JSON),
-      // even when user fields contain newlines and fake delimiter strings.
+      // Agent output MUST stay strictly 2 lines even under full Unicode splitlines().
       const agentOut = formatSharedStateForAgent(vec.schema, projected, { messageId: "m_vis" });
-      const lines = agentOut.split("\n");
+      const lines = unicodeSplitLines(agentOut);
       expect(lines.length).toBe(2);
       const parsed = JSON.parse(lines[1]!) as { kind: string; snapshot: ViewerSnapshot };
       expect(parsed.kind).toBe("sprout_shared_state_untrusted_data");
@@ -356,6 +473,11 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
 
   for (const ev of vec.eventProjection) {
     it(ev.id, () => {
+      assertOnlyKnownKeys(
+        ev,
+        ["id", "snapshotKey", "event", "eventActorKey", "viewer", "expect"],
+        ev.id,
+      );
       const snap = vec[ev.snapshotKey];
       const out = projectEventForViewer(vec.schema, snap, ev.event, ev.viewer, ev.eventActorKey);
       expect(out).toEqual(ev.expect);
@@ -364,23 +486,40 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
 
   for (const tr of vec.truncation) {
     it(tr.id, () => {
+      assertOnlyKnownKeys(tr, ["id", "input", "maxCodePoints", "expected"], tr.id);
       expect(truncateByCodePoints(tr.input, tr.maxCodePoints)).toBe(tr.expected);
     });
   }
 
   for (const cj of vec.canonicalJson) {
     it(cj.id, () => {
+      assertOnlyKnownKeys(cj, ["id", "input", "expectedJson", "expectedUtf8Bytes"], cj.id);
       const encoded = canonicalJsonStringify(cj.input);
       expect(encoded).toBe(cj.expectedJson);
       expect(utf8ByteLength(encoded)).toBe(cj.expectedUtf8Bytes);
+      expect(unicodeSplitLines(encoded).length).toBe(1);
     });
   }
 
   it(vec.agentFormatting.id, () => {
     const af = vec.agentFormatting;
+    assertOnlyKnownKeys(
+      af,
+      [
+        "id",
+        "snapshotKey",
+        "messageId",
+        "viewer",
+        "expectLineCount",
+        "expectHeader",
+        "expectPayloadKind",
+        "expectEscapedSubstring",
+      ],
+      af.id,
+    );
     const projected = projectSnapshotForViewer(vec.schema, vec[af.snapshotKey], af.viewer);
     const out = formatSharedStateForAgent(vec.schema, projected, { messageId: af.messageId });
-    const lines = out.split("\n");
+    const lines = unicodeSplitLines(out);
     expect(lines.length).toBe(af.expectLineCount);
     expect(lines[0]).toBe(af.expectHeader);
     expect(lines[1]).toContain(af.expectEscapedSubstring);
@@ -392,70 +531,66 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
 
 describe("cross-platform JSON vectors: optimistic", () => {
   interface OptVectors {
+    protocolVersion: number;
+    suite: string;
     schema: SharedSchema;
     cases: Array<{
       id: string;
-      viewerId: string;
+      actor: ActorIdentity;
       confirmed: ViewerSnapshot;
-      pendingOps: LocalPendingOp[];
-      expectCounterValue?: number;
-      expectVoteMine?: unknown;
-      expectVoteCounts?: Record<string, number>;
-      expectListOrder?: string[];
-      expectOrderKeys?: string[];
-      expectStageCurrent?: string;
-      expectPendingStageCount?: number;
-      expectRejected?: Array<{ opId: string; state: string; code: string }>;
-      expectPendingNodeIds?: string[];
+      pendingOps: unknown[];
+      expectProjection: {
+        snapshot: ViewerSnapshot;
+        pendingStates: string[];
+        pendingNodeIds: string[];
+        pendingStageOpIds: string[];
+        rejectedLocalOps: Array<{ opId: string; state: string; code: string }>;
+      };
     }>;
   }
   const vec = loadVector<OptVectors>("optimistic.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(vec, ["protocolVersion", "suite", "schema", "cases"], "optimistic");
+  });
+
   for (const c of vec.cases) {
     it(c.id, () => {
-      const proj = projectOptimisticSnapshot(vec.schema, c.confirmed, c.pendingOps, c.viewerId);
-      if (c.expectCounterValue !== undefined) {
-        expect((proj.snapshot.states.spots as ViewerCounterState).value).toBe(c.expectCounterValue);
-      }
-      if (c.expectVoteMine !== undefined) {
-        expect((proj.snapshot.states.vote as ViewerPerUserState).mine).toBe(c.expectVoteMine);
-      }
-      if (c.expectVoteCounts !== undefined) {
-        expect((proj.snapshot.states.vote as ViewerPerUserState).counts).toEqual(c.expectVoteCounts);
-      }
-      if (c.expectListOrder !== undefined) {
-        expect((proj.snapshot.states.items as ViewerListState).items.map((it) => it.id)).toEqual(
-          c.expectListOrder,
-        );
-      }
-      if (c.expectOrderKeys !== undefined) {
-        expect(
-          (proj.snapshot.states.items as ViewerListState).items.map((it) => it.orderKey),
-        ).toEqual(c.expectOrderKeys);
-      }
-      if (c.expectStageCurrent !== undefined) {
-        expect((proj.snapshot.states.phase as ViewerStageState).current).toBe(c.expectStageCurrent);
-      }
-      if (c.expectPendingStageCount !== undefined) {
-        expect(proj.pendingStageOps.length).toBe(c.expectPendingStageCount);
-      }
-      if (c.expectRejected !== undefined) {
-        expect(
-          proj.rejectedLocalOps.map((r) => ({ opId: r.opId, state: r.state, code: r.code })),
-        ).toEqual(c.expectRejected);
-      }
-      if (c.expectPendingNodeIds !== undefined) {
-        expect(proj.pendingNodeIds).toEqual(c.expectPendingNodeIds);
-      }
+      assertOnlyKnownKeys(c, ["id", "actor", "confirmed", "pendingOps", "expectProjection"], c.id);
+      assertOnlyKnownKeys(
+        c.expectProjection,
+        ["snapshot", "pendingStates", "pendingNodeIds", "pendingStageOpIds", "rejectedLocalOps"],
+        `${c.id}.expectProjection`,
+      );
+      const proj = projectOptimisticSnapshot(
+        vec.schema,
+        c.confirmed,
+        c.pendingOps as LocalPendingOp[],
+        c.actor,
+      );
+      expect({
+        snapshot: proj.snapshot,
+        pendingStates: proj.pendingStates,
+        pendingNodeIds: proj.pendingNodeIds,
+        pendingStageOpIds: proj.pendingStageOps.map((p) => p.opId),
+        rejectedLocalOps: proj.rejectedLocalOps.map((r) => ({
+          opId: r.opId,
+          state: r.state,
+          code: r.code,
+        })),
+      }).toEqual(c.expectProjection);
     });
   }
 });
 
 describe("cross-platform JSON vectors: vnode", () => {
   interface VNodeVectors {
+    protocolVersion: number;
+    suite: string;
+    defaultCatalog: VNodeCatalogPolicy;
     cases: Array<{
       id: string;
-      allowedComponents?: string[];
+      catalog?: VNodeCatalogPolicy | null;
       tree: unknown;
       expectOk: boolean;
       expectCodes?: string[];
@@ -463,11 +598,21 @@ describe("cross-platform JSON vectors: vnode", () => {
   }
   const vec = loadVector<VNodeVectors>("vnode.vectors.json");
 
+  it("vector root contains only known keys", () => {
+    assertOnlyKnownKeys(
+      vec,
+      ["protocolVersion", "suite", "defaultCatalog", "cases"],
+      "vnode",
+    );
+  });
+
   for (const c of vec.cases) {
     it(c.id, () => {
-      const res = validateVNodeTree(c.tree, {
-        ...(c.allowedComponents ? { allowedComponents: new Set(c.allowedComponents) } : {}),
-      });
+      assertOnlyKnownKeys(c, ["id", "catalog", "tree", "expectOk", "expectCodes"], c.id);
+      const catalog = Object.hasOwn(c, "catalog")
+        ? (c.catalog as unknown as VNodeCatalogPolicy)
+        : vec.defaultCatalog;
+      const res = validateVNodeTree(c.tree, catalog);
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
         const codes = res.diagnostics.map((d) => d.code);

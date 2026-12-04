@@ -3,11 +3,15 @@ export * from "./types.js";
 export {
   compareOrderKeys,
   generateOrderKey,
+  generateSequentialOrderKeys,
   validateOrderKey,
 } from "./fractionalIndex.js";
 export {
   canonicalJsonStringify,
+  compareCodePoints,
   countCodePoints,
+  encodeCanonicalJsonString,
+  escapeCanonicalChars,
   formatCanonicalNumber,
   formatCanonicalPrimitive,
   isSafeInt,
@@ -25,12 +29,16 @@ export {
   validateWakeRules,
 } from "./schema.js";
 export { validateSchemaUpgrade } from "./upgrade.js";
-export { applySharedOp, canWrite, toWireOp } from "./reducer.js";
 export {
-  projectOptimisticSnapshot,
-  type OptimisticProjection,
-  type RejectedLocalOp,
-} from "./optimistic.js";
+  applyOrderedListPlacement,
+  applySharedOp,
+  canWrite,
+  toWireOp,
+  validateRequestEnvelope,
+} from "./reducer.js";
+export type { EnvelopeValidationResult, OrderedListPlacement } from "./reducer.js";
+export { projectOptimisticSnapshot } from "./optimistic.js";
+export type { OptimisticProjection, RejectedLocalOp } from "./optimistic.js";
 export {
   hasPersonalizedVisibility,
   projectEventForViewer,
@@ -40,8 +48,8 @@ export {
   escapeSingleLineText,
   formatSharedStateForAgent,
   renderPlainTextFallback,
-  type FallbackOptions,
 } from "./fallback.js";
+export type { FallbackOptions } from "./fallback.js";
 export {
   ALLOWED_SVG_PROPS,
   CONTROLLED_SVG_TAGS,
@@ -49,7 +57,8 @@ export {
   collectVNodeIds,
   extractSlotNames,
   isSafeHttpUrl,
+  isSafeSvgPaintValue,
   isSafeVNodePropKey,
   validateVNodeTree,
-  type VNodeLimits,
 } from "./vnode.js";
+export type { VNodeLimits } from "./vnode.js";

@@ -5,31 +5,72 @@ Language-agnostic JSON test vectors shared across **Web (TypeScript)**, **Server
 Every platform implementing `@sprout/protocol` MUST execute these six suites and pass 100% of cases with zero divergence:
 
 1. `fractional-index.vectors.json` — Deterministic base-62 ASCII-ordered list order keys (`0-9 < A-Z < a-z`).
-2. `schema-validation.vectors.json` — Declarative `export const shared` validation (including strict unknown-key rejection & prototype-name blocking), `wake` rules (including single-stage shorthand), stage irreversibility, and `validateSchemaUpgrade`.
-3. `reducer-ops.vectors.json` — Authoritative 6-kind reducer, exact final snapshots, exact fractional order keys, non-adjacent stale anchors, `order_key_overflow`, `wake` matching, safe integer bounds, and 64 KiB `snapshot_too_large`.
-4. `visibility-and-fallback.vectors.json` — `projectSnapshotForViewer`, `projectEventForViewer`, anonymous entry metadata stripping & value sorting, newline-spoofing defense in `renderPlainTextFallback`, emoji code-point truncation, and unbreakable canonical-JSON `formatSharedStateForAgent`.
-5. `optimistic.vectors.json` — `projectOptimisticSnapshot` (enforcing the exact same bounds/schema validation as `applySharedOp`, non-optimistic `stage.advance`, lock cancellation of delayed `list.remove`) and `toWireOp` hygiene.
-6. `vnode.vectors.json` — Strict Tier 1 VNode whitelist (catalog components, named `slots`, controlled SVG, safe URLs, recursive nested-prop checks, depth & node budgets).
+2. `schema-validation.vectors.json` — Declarative `export const shared` validation (strict unknown-key rejection, prototype-name blocking, safe-integer-only numbers), `wake` rules (including single-stage shorthand), stage irreversibility, and `validateSchemaUpgrade` (including `entries`/`aggregate` visibility locks, lock-escape & reachability preservation, `prev = null` safety, and wake-rule upgrades).
+3. `reducer-ops.vectors.json` — Authoritative 6-kind reducer with **full final snapshot equality** on every scenario, wire-envelope & op-key whitelist validation, non-adjacent stale anchors, deterministic list rebalancing on order-key overflow, `wake` matching, safe integer bounds, and 64 KiB `snapshot_too_large`.
+4. `visibility-and-fallback.vectors.json` — `projectSnapshotForViewer` (**full projected snapshot equality**), `projectEventForViewer` (including summary-only anonymous broadcasts), canonical JSON determinism (code-point key order, full escape table), anti-spoofing quoted `renderPlainTextFallback`, emoji code-point truncation, and strict 2-line `formatSharedStateForAgent`.
+5. `optimistic.vectors.json` — `projectOptimisticSnapshot` with `ActorIdentity` (**full projection equality**, enforcing write permissions, `itemWrite` ownership, `ifSeq`, envelope/shape validation, non-optimistic `stage.advance`, lock cancellation, and deterministic list rebalancing).
+6. `vnode.vectors.json` — Fail-closed Tier 1 VNode whitelist with mandatory `catalog` prop schema policy, controlled SVG attributes, linear $O(n)$ SVG paint validation, safe URLs, and depth/node budgets.
 
-## Cross-Language Determinism Rules
+## Cross-Language Determinism Specification
 
-1. **Canonical JSON & 64 KiB Snapshot Budget (`MAX_SNAPSHOT_BYTES = 65_536`)**
-   - `canonicalJsonStringify` produces compact RFC 8259 JSON with object keys recursively sorted in strict ASCII / UTF-16 code-point order (`a < b`), `-0` normalized to `0`, and raw UTF-8 characters unescaped (only JSON-required control escapes).
-   - Snapshot byte budget is computed as `utf8ByteLength(canonicalJsonStringify(nextSnapshot)) <= 65_536`. The server is authoritative for `snapshot_too_large`; clients do not reject locally on 64 KiB.
-2. **Lossless Safe Integer Range**
-   - Counters and integer `number` schemas are bounded to `[MIN_SAFE_INT, MAX_SAFE_INT] = [-9007199254740991, 9007199254740991]` (`±(2^53 - 1)`), which is lossless in JS `number`, Go `int64`, Kotlin `Long`, and Swift `Int64`.
-3. **Canonical Number Formatting**
-   - `-0` is always normalized to `0` (`"0"`).
-   - Safe integers format as plain base-10 digits with no decimal point (`42` -> `"42"`).
-4. **Deterministic Ordering**
-   - All map/record keys emitted in fallback lines, locked state lists, `counts` maps, and canonical JSON are sorted in strict ASCII code-point order (`a < b ? -1 : a > b ? 1 : 0`), never language-specific map insertion order.
-   - Anonymous `perUser` `entries` omit `userId`, `seq`, and `updatedAt` completely and are sorted by canonical string value ascending so submission order cannot be correlated with the event timeline.
-5. **Unicode Code-Point Length & Truncation**
-   - String length constraints (`string<=N`) and fallback line truncation count Unicode scalar values (code points), never UTF-16 code units, so surrogate pairs (emoji) are never split.
-6. **List Ordering & Ownership Semantics**
-   - `list.move` uses `spec.write` (shared prioritization by any writer), while `list.update` and `list.remove` default to `itemWrite: "ownerOrAuthor"`.
-   - Fractional order keys are capped at `MAX_ORDER_KEY_LENGTH = 128` ASCII chars (`order_key_overflow`). Non-adjacent stale `(afterId, beforeId)` anchors resolve against `afterId`'s actual immediate neighbor so duplicate keys never occur. Reducers never throw.
-7. **Blind Poll `afterClose` Semantics**
-   - Before a stage locks an `afterClose` `perUser` state, only `mine` and `total` (participation count) are exposed — `counts` and `entries` remain hidden until lock.
-8. **VNode Whitelist Rules**
-   - Tier 1 VNodes allow only registered PascalCase host components and `CONTROLLED_SVG_TAGS`. Any prop key starting with `on` (case-insensitive) is forbidden at any nesting depth; interactive handlers MUST travel via the `events` handler-ID map.
+Any implementation in TypeScript, Go, Kotlin, or Swift MUST follow these exact rules so canonical JSON, UTF-8 byte counts, snapshots, events, and fallback text match byte-for-byte:
+
+### 1. String & Key Ordering — Unicode Code-Point Order (= UTF-8 Byte Order)
+- All sorted string sequences and map keys (canonical JSON object keys, `lockedStates`, `counts` keys, anonymized `perUser` `entries`, fallback state lines, `pendingStates`, `pendingNodeIds`, VNode slot names) MUST be sorted by **Unicode scalar value (code-point) order**.
+- Unicode code-point order is identical to **UTF-8 lexicographical byte order** (native `<` in Go, Rust, Python, and Swift `unicodeScalars`).
+- **UTF-16 languages (JS/TS, Kotlin/JVM) MUST NOT use raw UTF-16 code-unit `<`**, because supplementary characters (`U+10000..U+10FFFF`, encoded as `0xD800..0xDFFF` surrogate pairs) sort BEFORE `U+E000..U+FFFF` in UTF-16 but AFTER `U+E000..U+FFFF` in Unicode code-point / UTF-8 order. Vector `cj-02` verifies `"\uE000"` sorts before `"🚀"` (`U+1F680`).
+
+### 2. Numbers — V1 Lossless Safe Integers Only
+- V1 shared-state numbers (`field`, `perUser`, `set`, `list.item`, `counter`) MUST be **IEEE-754 safe integers** in `[-9007199254740991, 9007199254740991]` (`±(2^53 - 1)`), lossless in JS `number`, Go `int64`, Kotlin `Long`, and Swift `Int64`.
+- Floating-point numbers (e.g. `0.3`, `1.5`, `1e+21`), unsafe integers (`9007199254740992`), `NaN`, `Infinity`, and schema `integer: false` MUST be rejected by schema validation, `applySharedOp`, and `projectOptimisticSnapshot`.
+- Canonical formatting: `-0` normalizes to `0` (`"0"`); all other safe integers format as optional `-` followed by plain base-10 ASCII digits with no leading zeros, decimal point, or exponent.
+
+### 3. Canonical JSON String Escaping Table (Strict Single-Line Guarantee)
+`canonicalJsonStringify` produces compact RFC 8259 JSON (no whitespace outside strings, keys recursively sorted by rule 1, numbers formatted by rule 2). Every JSON string literal MUST escape characters using this exact table (lowercase hex for `\uXXXX`):
+
+| Input Character(s) | Canonical Output | Reason |
+| --- | --- | --- |
+| `"` (`U+0022`) | `\"` | RFC 8259 string delimiter |
+| `\` (`U+005C`) | `\\` | RFC 8259 escape |
+| `U+0008`, `U+0009`, `U+000A`, `U+000C`, `U+000D` | `\b`, `\t`, `\n`, `\f`, `\r` | Standard short JSON escapes |
+| Other C0 controls (`U+0000..U+001F`) | `\u00xx` | Includes `\v`, `\x1c..1e` (Python `splitlines()`) |
+| DEL & C1 controls (`U+007F..U+009F`) | `\u00xx` | Escapes `U+0085` (NEL, split by Python `splitlines()`) and C1 terminal escapes |
+| `U+2028`, `U+2029` | `\u2028`, `\u2029` | Unicode Line/Paragraph Separator (JS & Python `splitlines()`) |
+| Bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) | `\uxxxx` | Blocks visual spoofing / Trojan Source reordering |
+| Lone UTF-16 surrogates (`U+D800..U+DFFF`, UTF-16 hosts only) | `\uxxxx` | Strict UTF-8 JSON decoders reject lone surrogates on parse; UTF-16 hosts escape them |
+| All other valid Unicode scalar values | Verbatim UTF-8 | Preserves CJK, emoji, and ASCII readability |
+
+This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Unicode line-break characters (even under Python `str.splitlines()`), zero bidi overrides, and zero lone surrogates.
+
+### 4. 64 KiB Snapshot Budget (`MAX_SNAPSHOT_BYTES = 65_536`)
+- Computed as `utf8ByteLength(canonicalJsonStringify(nextSnapshot)) <= 65_536`.
+- The server is strictly authoritative for `snapshot_too_large`; clients do not enforce the 64 KiB budget locally because they hold only a visibility-filtered `ViewerSnapshot`.
+
+### 5. Plain-Text Fallback Anti-Spoofing & Code-Point Truncation
+- `renderPlainTextFallback` formats all user-controlled strings and `perUser` `counts` keys as canonical JSON string literals (`"..."`, using the rule 3 escape table), preventing inline spoofing of `[locked]`, `(empty)`, `(hidden)`, or fake counts like `yes=100, no`.
+- String length limits (`string<=N`) and fallback line truncation count Unicode scalar values (code points), never UTF-16 code units, so surrogate pairs (emoji) are never split.
+
+### 6. Wire Validation Order, List Ownership & Deterministic Rebalancing
+- `applySharedOp` and `projectOptimisticSnapshot` NEVER throw on malformed inputs (`null`, arrays in `state`, missing `op`, unknown extra keys, invalid anchors).
+- Fixed authoritative validation order:
+  0. Strict envelope validation (plain object, allowed wire keys only, non-empty string `messageId`/`opId`/`state`, non-negative safe-int `ifSeq`, plain-object `op` with string `type`).
+  1. `opId` idempotency check.
+  2. State existence (`validation_failed`).
+  3. Stage lock check (`stage_locked`).
+  4. Write permission check (`not_writer`).
+  5. Strict op-key whitelist (reconstructing a clean canonical `op` so unknown keys NEVER enter events), value/bounds validation, item existence & `itemWrite` ownership, `ifSeq` (`conflict`), and ordered-list placement.
+  6. 64 KiB canonical snapshot byte budget (`snapshot_too_large`).
+- `list.move` uses `spec.write` (collaborative prioritization), while `list.update`/`list.remove` default to `itemWrite: "ownerOrAuthor"`.
+- Non-adjacent stale `(afterId, beforeId)` anchors resolve against `(afterId, actualNextOf(afterId))` so duplicate order keys never occur.
+- Whenever a generated fractional key exceeds `MAX_ORDER_KEY_LENGTH = 128` ASCII chars (or overflows fractional bounds), both server and optimistic projection **deterministically rebalance** all items in the list to sequential minimal keys (`a0`, `a1`, `a2`, ...) while preserving sibling items' `seq`, `owner`, and `updatedBy` (setting `rebalanced: true`). Repeated alternating moves can never brick a list.
+
+### 7. Visibility, Anonymity & Live-Event Privacy Model
+- `read: "author"` intentionally exposes aggregate `counts` to everyone when `aggregate: "count"`, while restricting individual `entries` to the author. Declare `aggregate: "none"` to hide counts from non-authors as well.
+- `read: "afterClose"` (blind poll) hides BOTH `counts` and `entries` until the locking stage is entered; only `mine` and `total` are exposed while open.
+- `anonymous: true` strips `userId`, `seq`, and `updatedAt` from snapshot `entries` (sorted by canonical value in Unicode code-point order) AND **never** broadcasts individual `op` events to other viewers (non-self viewers receive ONLY `summary`).
+- **Live-observation threat note**: combining `anonymous: true` with `read: "all"` and `aggregate: "count"` still updates live `counts` totals in real time as votes arrive. For protection against live timing observation, pair `anonymous: true` with `read: "afterClose"` (only `total` is emitted in live `summary` events until lock).
+
+### 8. Tier 1 VNode Mandatory Catalog Whitelist
+- `validateVNodeTree(root, catalog, limits?)` fails closed when `catalog` is omitted (`MISSING_VNODE_CATALOG`).
+- Every non-SVG tag MUST be registered in `catalog`, and every component prop MUST be declared in `catalog[tag]` and match its `VNodePropSchema` (`"string"`, `"number"`, `"boolean"`, `"url"`, `{ enum }`, `{ arrayOf }`). Undeclared props (`style`, `srcSet`, `as`, `html`) and non-`http(s)` URLs (`data:`, `javascript:`, objects) are rejected.
+- Controlled SVG tags allow only `ALLOWED_SVG_PROPS`; SVG paint values are capped at 128 chars and validated in strict $O(n)$ time with zero regex backtracking.

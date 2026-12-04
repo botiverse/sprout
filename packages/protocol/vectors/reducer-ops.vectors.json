@@ -253,10 +253,27 @@
           "expectListOrder": ["i1", "i4", "i5", "i2", "i3"],
           "expectOrderKeys": ["a0", "a0V", "a0k", "a1", "a2"]
         }
-      ]
+      ],
+      "expectFinalSnapshot": {
+        "protocolVersion": 2,
+        "seq": 5,
+        "states": {
+          "items": {
+            "kind": "list",
+            "seq": 5,
+            "items": [
+              { "id": "i1", "value": { "text": "A" }, "owner": "u1", "seq": 1, "updatedBy": "u1", "orderKey": "a0" },
+              { "id": "i4", "value": { "text": "D" }, "owner": "u2", "seq": 4, "updatedBy": "u2", "orderKey": "a0V" },
+              { "id": "i5", "value": { "text": "E" }, "owner": "u2", "seq": 5, "updatedBy": "u2", "orderKey": "a0k" },
+              { "id": "i2", "value": { "text": "B" }, "owner": "u1", "seq": 2, "updatedBy": "u1", "orderKey": "a1" },
+              { "id": "i3", "value": { "text": "C" }, "owner": "u1", "seq": 3, "updatedBy": "u1", "orderKey": "a2" }
+            ]
+          }
+        }
+      }
     },
     {
-      "id": "red-03-order-key-overflow-and-safe-int-counter",
+      "id": "red-03-order-key-rebalance-and-safe-int-counter",
       "schema": {
         "items": { "kind": "list", "item": { "text": "string<=40" }, "max": 10, "order": true, "write": "channelMembers" },
         "big": { "kind": "counter", "initial": 9007199254740990, "write": "channelMembers" }
@@ -292,24 +309,149 @@
       },
       "steps": [
         {
-          "name": "inserting between 128-char key and a1 hits order_key_overflow cleanly without throwing",
-          "request": { "messageId": "m3", "state": "items", "op": { "type": "append", "item": { "text": "TooDeep" }, "afterId": "i1", "beforeId": "i2" }, "opId": "ov-1" },
-          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1, "generatedItemId": "i3" },
-          "expectOk": false,
-          "expectCode": "order_key_overflow"
+          "name": "inserting between 128-char key and a1 deterministically rebalances to [a0, a1, a2] without bumping sibling seq",
+          "request": { "messageId": "m3", "state": "items", "op": { "type": "append", "item": { "text": "Mid" }, "afterId": "i1", "beforeId": "i2" }, "opId": "rb-1" },
+          "ctx": { "actorId": "u2", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1, "generatedItemId": "i3" },
+          "expectOk": true,
+          "expectSeq": 3,
+          "expectRebalanced": true,
+          "expectListOrder": ["i1", "i3", "i2"],
+          "expectOrderKeys": ["a0", "a1", "a2"]
         },
         {
           "name": "counter exceeding MAX_SAFE_INT rejected with over_max",
-          "request": { "messageId": "m3", "state": "big", "op": { "type": "add", "delta": 5 }, "opId": "ov-2" },
+          "request": { "messageId": "m3", "state": "big", "op": { "type": "add", "delta": 5 }, "opId": "rb-2" },
           "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 2 },
           "expectOk": false,
           "expectCode": "over_max"
         }
-      ]
+      ],
+      "expectFinalSnapshot": {
+        "protocolVersion": 2,
+        "seq": 3,
+        "states": {
+          "items": {
+            "kind": "list",
+            "seq": 3,
+            "items": [
+              { "id": "i1", "value": { "text": "L" }, "owner": "u1", "seq": 1, "updatedBy": "u1", "orderKey": "a0" },
+              { "id": "i3", "value": { "text": "Mid" }, "owner": "u2", "seq": 3, "updatedBy": "u2", "orderKey": "a1" },
+              { "id": "i2", "value": { "text": "R" }, "owner": "u1", "seq": 2, "updatedBy": "u1", "orderKey": "a2" }
+            ]
+          },
+          "big": { "kind": "counter", "value": 9007199254740990, "seq": 0 }
+        }
+      }
+    },
+    {
+      "id": "red-04-adversarial-wire-shape-lock-bypass-and-float-rejection",
+      "schema": {
+        "vote": { "kind": "perUser", "value": { "enum": ["yes", "no"] }, "write": "channelMembers" },
+        "score": { "kind": "field", "value": "number", "initial": 0, "write": "channelMembers" },
+        "items": { "kind": "list", "item": { "text": "string<=40" }, "max": 5, "order": true, "write": "channelMembers" },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": "author" },
+          "locks": { "closed": ["vote"] }
+        }
+      },
+      "initialSnapshot": {
+        "protocolVersion": 2,
+        "seq": 1,
+        "states": {
+          "vote": { "kind": "perUser", "entries": {}, "seq": 0 },
+          "score": { "kind": "field", "value": 0, "seq": 0, "updatedBy": null },
+          "items": { "kind": "list", "items": [], "seq": 0 },
+          "phase": { "kind": "stage", "current": "closed", "seq": 1, "updatedBy": "u_alice" }
+        }
+      },
+      "steps": [
+        {
+          "name": "array state coercion [\"vote\"] cannot bypass stage_locked",
+          "request": { "messageId": "m4", "state": ["vote"], "op": { "type": "set", "value": "yes" }, "opId": "adv-1" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "op: null returns validation_failed without throwing",
+          "request": { "messageId": "m4", "state": "score", "op": null, "opId": "adv-2" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 2 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "missing op returns validation_failed without throwing",
+          "request": { "messageId": "m4", "state": "score", "opId": "adv-3" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 3 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "extra unknown key inside op is rejected so huge bloat never enters broadcast events",
+          "request": { "messageId": "m4", "state": "score", "op": { "type": "set", "value": 1, "extraBloat": "padding" }, "opId": "adv-4" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 4 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "extra unknown top-level request key rejected",
+          "request": { "messageId": "m4", "state": "score", "op": { "type": "set", "value": 1 }, "opId": "adv-5", "extra": true },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 5 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "object afterId anchor rejected",
+          "request": { "messageId": "m4", "state": "items", "op": { "type": "append", "item": { "text": "x" }, "afterId": {} }, "opId": "adv-6" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 6 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "numeric beforeId anchor rejected",
+          "request": { "messageId": "m4", "state": "items", "op": { "type": "append", "item": { "text": "x" }, "beforeId": 123 }, "opId": "adv-7" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 7 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "float value 0.3 rejected on V1 safe-integer number field",
+          "request": { "messageId": "m4", "state": "score", "op": { "type": "set", "value": 0.3 }, "opId": "adv-8" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 8 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "unsafe integer 9007199254740992 rejected on number field",
+          "request": { "messageId": "m4", "state": "score", "op": { "type": "set", "value": 9007199254740992 }, "opId": "adv-9" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 9 },
+          "expectOk": false,
+          "expectCode": "validation_failed"
+        },
+        {
+          "name": "valid safe integer 42 accepted cleanly",
+          "request": { "messageId": "m4", "state": "score", "op": { "type": "set", "value": 42 }, "opId": "adv-10" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 10 },
+          "expectOk": true,
+          "expectSeq": 2
+        }
+      ],
+      "expectFinalSnapshot": {
+        "protocolVersion": 2,
+        "seq": 2,
+        "states": {
+          "vote": { "kind": "perUser", "entries": {}, "seq": 0 },
+          "score": { "kind": "field", "value": 42, "seq": 2, "updatedBy": "u_bob" },
+          "items": { "kind": "list", "items": [], "seq": 0 },
+          "phase": { "kind": "stage", "current": "closed", "seq": 1, "updatedBy": "u_alice" }
+        }
+      }
     }
   ],
   "snapshotTooLarge": {
-    "id": "red-04-canonical-64kib-snapshot-too-large",
+    "id": "red-05-canonical-64kib-snapshot-too-large",
     "schema": {
       "items": { "kind": "list", "item": { "text": "string<=4000" }, "max": 50, "write": "channelMembers" }
     },

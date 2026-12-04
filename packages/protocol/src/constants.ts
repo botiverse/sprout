@@ -21,7 +21,10 @@ export const MAX_OPS_PER_MINUTE_PER_ACTOR = 60;
 /** Log entries threshold after which the server compacts history into the snapshot. */
 export const MAX_LOG_ENTRIES_BEFORE_COMPACT = 10_000;
 
-/** Maximum ASCII length of a fractional-index order key before rejecting with `order_key_overflow`. */
+/**
+ * Maximum ASCII length of a fractional-index order key before automatic
+ * deterministic list rebalancing compacts all keys back to minimal sequential keys.
+ */
 export const MAX_ORDER_KEY_LENGTH = 128;
 
 /** Lossless cross-language integer bounds (IEEE-754 safe integer, exact in JS/Go/Kotlin/Swift). */
@@ -57,7 +60,10 @@ export const PENDING_INDICATOR_DELAY_MS = 1_000;
 export const LIST_REMOVE_UNDO_DELAY_MS = 5_000;
 export const OFFLINE_READONLY_DELAY_MS = 5_000;
 
-/** Closed set of rule/protocol rejection codes returned by the authoritative reducer. */
+/**
+ * Closed set of rule/protocol rejection codes returned by the authoritative reducer.
+ * Aligned with raft-design (`cards-in-messages.md`).
+ */
 export const SPROUT_OP_REJECT_CODES = [
   "stage_locked",
   "not_writer",
@@ -65,7 +71,6 @@ export const SPROUT_OP_REJECT_CODES = [
   "under_min",
   "conflict",
   "not_found",
-  "order_key_overflow",
   "validation_failed",
   "rate_limited",
   "snapshot_too_large",

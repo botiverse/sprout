@@ -196,6 +196,21 @@ export function generateOrderKey(before: string | null, after: string | null): s
 }
 
 /**
+ * Generates `count` deterministic minimal sequential order keys (`a0`, `a1`, ..., `az`, `b00`, ...).
+ * Used for deterministic list rebalancing whenever fractional keys exceed `MAX_ORDER_KEY_LENGTH`.
+ */
+export function generateSequentialOrderKeys(count: number): string[] {
+  const keys: string[] = [];
+  let prev: string | null = null;
+  for (let i = 0; i < count; i++) {
+    const next = generateOrderKey(prev, null);
+    keys.push(next);
+    prev = next;
+  }
+  return keys;
+}
+
+/**
  * ASCII code-point comparator (matches SQL C-locale, Go, Kotlin, Swift `<`).
  */
 export function compareOrderKeys(a: string, b: string): number {

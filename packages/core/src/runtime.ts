@@ -72,6 +72,19 @@ export interface LocalOpMeta {
 
 export type DelayedRemoveCancelReason = "stage_locked" | "undone" | "schema_changed";
 
+export type HostOpSubmitResult =
+  | {
+      readonly ok: true;
+      readonly wireOp: SharedOpRequest;
+      readonly meta: LocalOpMeta;
+      readonly frame: V2SurfaceFrame | null;
+    }
+  | {
+      readonly ok: false;
+      readonly rejection: RejectedLocalOp;
+      readonly frame: V2SurfaceFrame | null;
+    };
+
 export interface SproutRuntimeCallbacks {
   /** Called with a protocol-clean wire op (never contains `sourceNodeId` or local metadata). */
   onSharedOp?(wireOp: SharedOpRequest, meta: LocalOpMeta): void;
@@ -900,6 +913,176 @@ export class SproutRuntime {
       return null;
     }
     return this.syncSharedToSandboxAndRender();
+  }
+
+  /**
+   * Cancels an unconfirmed pending operation cleanly WITHOUT recording a rule rejection error.
+   * Used when the user cancels an irreversible `stage.advance` confirmation prompt or when a
+   * transport/network failure rolls back optimistic state while the host shows a Retry bar.
+   */
+  cancelPendingOp(opId: string): V2SurfaceFrame | null {
+    if (this.disposed) return null;
+    const existed = this.pendingOps.some((op) => op.opId === opId);
+    if (!existed) return null;
+    this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
+    this.delayedRemoveOpIds.delete(opId);
+    this.recomputeProjection();
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+      return null;
+    }
+    return this.syncSharedToSandboxAndRender();
+  }
+
+  /** Clears recorded `lastError` and `conflict` feedback for a state (e.g. "Use theirs" dismissal). */
+  clearStateFeedback(state: string): V2SurfaceFrame | null {
+    if (this.disposed) return null;
+    const hadError = Object.hasOwn(this.lastErrors, state);
+    const hadConflict = Object.hasOwn(this.conflicts, state);
+    if (!hadError && !hadConflict) return null;
+    delete this.lastErrors[state];
+    delete this.conflicts[state];
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+      return null;
+    }
+    return this.syncSharedToSandboxAndRender();
+  }
+
+  /**
+   * Host-only submission path for retrying a transport-failed op (preserving its original `opId`)
+   * or resolving an `ifSeq` conflict ("Keep mine" with a fresh `opId` and updated `ifSeq`).
+   * Validates strictly through `@sprout/protocol`'s `projectOptimisticSnapshot` against the
+   * current authoritative snapshot and locks; never exposed to guest code.
+   */
+  submitHostOp(
+    request: SharedOpRequest,
+    opts: { sourceNodeId?: string; opId?: string } = {},
+  ): HostOpSubmitResult {
+    const stateName = typeof request.state === "string" ? request.state : "";
+    if (this.disposed || this.streaming || this.sandboxDepth > 0) {
+      return {
+        ok: false,
+        rejection: {
+          opId: opts.opId ?? request.opId,
+          state: stateName,
+          code: "validation_failed",
+          message: "Host op submission is unavailable while disposed, streaming, or executing.",
+        },
+        frame: this.lastFrame,
+      };
+    }
+
+    const schema = this.currentDeclaration.shared;
+    if (!Object.hasOwn(schema, stateName)) {
+      return {
+        ok: false,
+        rejection: {
+          opId: opts.opId ?? request.opId,
+          state: stateName,
+          code: "validation_failed",
+          message: `Unknown shared state "${stateName}".`,
+        },
+        frame: this.lastFrame,
+      };
+    }
+
+    const spec = schema[stateName]!;
+    const opId = opts.opId ?? request.opId ?? this.opIdGen();
+    const isListAppend = spec.kind === "list" && request.op.type === "append";
+
+    const localOp: LocalPendingOp = {
+      messageId: this.messageId,
+      state: stateName,
+      op: request.op,
+      opId,
+      ...(request.ifSeq !== undefined ? { ifSeq: request.ifSeq } : {}),
+      ...(opts.sourceNodeId ? { sourceNodeId: opts.sourceNodeId } : {}),
+      enqueuedAt: this.now(),
+      ...(isListAppend ? { provisionalItemId: `pending_${opId}` } : {}),
+    };
+
+    // If the host is resolving a server-reported conflict (`Keep mine` with `ifSeq === conflict.currentSeq`)
+    // before the corresponding WebSocket snapshot has caught up to `conflict.currentSeq`, validate schema,
+    // locks, and permissions locally without falsely rejecting `ifSeq` against the older cached seq — while
+    // STILL sending the exact `ifSeq` over the wire and STILL rejecting if `confirmedSnapshot` already moved past it.
+    const confirmedState = this.confirmedSnapshot.states[stateName];
+    const confirmedSeq =
+      confirmedState && "seq" in confirmedState && typeof confirmedState.seq === "number"
+        ? confirmedState.seq
+        : 0;
+    const resolvingAheadConflict =
+      request.ifSeq !== undefined &&
+      this.conflicts[stateName]?.currentSeq === request.ifSeq &&
+      confirmedSeq < request.ifSeq;
+
+    const projectionOp: LocalPendingOp = resolvingAheadConflict
+      ? {
+          messageId: localOp.messageId,
+          state: localOp.state,
+          op: localOp.op,
+          opId: localOp.opId,
+          ...(localOp.sourceNodeId ? { sourceNodeId: localOp.sourceNodeId } : {}),
+          enqueuedAt: localOp.enqueuedAt,
+          ...(localOp.provisionalItemId ? { provisionalItemId: localOp.provisionalItemId } : {}),
+        }
+      : localOp;
+
+    const nextPending = [...this.pendingOps.filter((p) => p.opId !== opId), localOp];
+    const nextProj = projectOptimisticSnapshot(
+      schema,
+      this.confirmedSnapshot,
+      [...this.pendingOps.filter((p) => p.opId !== opId), projectionOp],
+      this.actor,
+    );
+    const localRejection = nextProj.rejectedLocalOps.find((r) => r.opId === opId);
+    if (localRejection) {
+      this.lastErrors[stateName] = localRejection.code;
+      const frame =
+        this.hydrated && this.flushCallbackDepth === 0
+          ? this.syncSharedToSandboxAndRender()
+          : ((this.staleWhileEvicted = !this.hydrated || this.staleWhileEvicted),
+            (this.deferredSyncPending = this.hydrated || this.deferredSyncPending),
+            this.lastFrame);
+      return { ok: false, rejection: localRejection, frame };
+    }
+
+    this.pendingOps = nextPending;
+    this.projection = nextProj;
+    delete this.lastErrors[stateName];
+    delete this.conflicts[stateName];
+
+    let isIrreversible = false;
+    if (spec.kind === "stage" && request.op.type === "advance") {
+      const stageState = this.confirmedSnapshot.states[stateName] as ViewerStageState | undefined;
+      const currentStage = stageState?.current ?? spec.initial ?? spec.stages[0] ?? "";
+      isIrreversible = isTransitionIrreversible(spec, currentStage, request.op.to);
+    }
+
+    let frame: V2SurfaceFrame | null = null;
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+    } else if (this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+    } else {
+      frame = this.syncSharedToSandboxAndRender();
+    }
+
+    const wireOp = toWireOp(localOp);
+    const meta: LocalOpMeta = {
+      localOp,
+      isIrreversibleStageTransition: isIrreversible,
+      delayedRemove: false,
+    };
+    return { ok: true, wireOp, meta, frame };
   }
 
   /**

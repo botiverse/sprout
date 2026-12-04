@@ -8,6 +8,7 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./policy": { "types": "./dist/policy.d.ts", "default": "./dist/policy.js" },
     "./guide": { "types": "./dist/guide.d.ts", "default": "./dist/guide.js" }
   },
   "files": ["dist"],
@@ -19,6 +20,7 @@
   "dependencies": {
     "@botiverse/raft-ui": "0.102.2",
     "@sprout/core": "workspace:*",
+    "@sprout/protocol": "workspace:*",
     "@sprout/react": "workspace:*"
   },
   "peerDependencies": {
@@ -26,6 +28,7 @@
     "react-dom": "^19"
   },
   "devDependencies": {
+    "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "esbuild": "^0.28.2",

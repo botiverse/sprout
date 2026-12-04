@@ -7,9 +7,11 @@ import type { ComponentType, ReactNode, SyntheticEvent } from "react";
 import { EVENT_FIELD_TYPES, VOID_ELEMENTS, isSafeHttpUrl } from "@sprout/core/types";
 import type { EventArgument, EventFields, SurfaceFrame, VNode } from "@sprout/core/types";
 import { SproutSurfaceContext } from "./context";
-import { SproutFrame } from "./SproutFrame";
+import { REDUCED_MOTION_CSS, SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import { GuardedTextInput } from "./textInput";
+
+export { REDUCED_MOTION_CSS };
 
 // oxlint-disable-next-line typescript/no-explicit-any -- Host components accept arbitrary validated props.
 export type ComponentMap = Readonly<Record<string, ComponentType<any>>>;
@@ -24,15 +26,6 @@ export interface RenderTreeOptions {
   reducedMotion?: boolean;
   renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
 }
-
-export const REDUCED_MOTION_CSS = `@layer sprout-host, sprout-guest;
-@layer sprout-host {
-[data-sprout-reduced-motion], [data-sprout-reduced-motion] *, [data-sprout-reduced-motion] *::before, [data-sprout-reduced-motion] *::after {
-  animation: none !important;
-  transition: none !important;
-  scroll-behavior: auto !important;
-}
-}`;
 
 const NEVER_TAGS = new Set(["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base", "portal"]);
 const SAFE_TAG_RE = /^[a-z][A-Za-z0-9]*$/;

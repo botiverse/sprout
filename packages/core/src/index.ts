@@ -25,6 +25,7 @@ export { SproutRuntime } from "./runtime";
 export type {
   DelayedRemoveCancelReason,
   DispatchOptions,
+  HostOpSubmitResult,
   LocalOpMeta,
   SproutRuntimeCallbacks,
   SproutRuntimeOptions,

@@ -1,8 +1,10 @@
 /**
  * Trusted host frame & reactive CSS theme variables.
- * Theme changes resolve purely via CSS custom properties — zero QuickJS reruns.
+ * - Declares `container-type: inline-size` (`sprout-card`) so card layouts respond to card width, not viewport.
+ * - Theme changes resolve purely via CSS custom properties — zero QuickJS reruns.
  */
 import type { CSSProperties, ReactNode } from "react";
+import type { HostStageHeaderBadge } from "./staticTypes";
 
 export interface SproutTheme {
   mode?: "light" | "dark";
@@ -50,31 +52,45 @@ export const DARK_THEME: Required<SproutTheme> = {
   radius: "10px",
 };
 
+const VAR_KEYS: ReadonlyArray<readonly [Exclude<keyof SproutTheme, "mode">, string]> = [
+  ["fg", "--sprout-fg"],
+  ["fgMuted", "--sprout-fg-muted"],
+  ["bg", "--sprout-bg"],
+  ["bgRaised", "--sprout-bg-raised"],
+  ["border", "--sprout-border"],
+  ["accent", "--sprout-accent"],
+  ["accentFg", "--sprout-accent-fg"],
+  ["success", "--sprout-success"],
+  ["warning", "--sprout-warning"],
+  ["danger", "--sprout-danger"],
+  ["radius", "--sprout-radius"],
+];
+
 export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSProperties {
-  const base = theme === "dark" || (typeof theme === "object" && theme?.mode === "dark") ? DARK_THEME : LIGHT_THEME;
-  const merged = typeof theme === "object" && theme ? { ...base, ...theme } : base;
-  return {
-    colorScheme: merged.mode,
-    "--sprout-fg": merged.fg,
-    "--sprout-fg-muted": merged.fgMuted,
-    "--sprout-bg": merged.bg,
-    "--sprout-bg-raised": merged.bgRaised,
-    "--sprout-border": merged.border,
-    "--sprout-accent": merged.accent,
-    "--sprout-accent-fg": merged.accentFg,
-    "--sprout-success": merged.success,
-    "--sprout-warning": merged.warning,
-    "--sprout-danger": merged.danger,
-    "--sprout-radius": merged.radius,
+  const dark = theme === "dark" || (typeof theme === "object" && theme?.mode === "dark");
+  const m =
+    typeof theme === "object" && theme
+      ? { ...(dark ? DARK_THEME : LIGHT_THEME), ...theme }
+      : dark
+        ? DARK_THEME
+        : LIGHT_THEME;
+  const out: Record<string, string> = {
+    colorScheme: m.mode,
     color: "var(--sprout-fg)",
     backgroundColor: "var(--sprout-bg)",
-  } as CSSProperties;
+  };
+  for (const [k, cssVar] of VAR_KEYS) out[cssVar] = m[k];
+  return out as CSSProperties;
 }
 
 export interface SproutFrameProps {
   label?: ReactNode;
+  /** Trusted host-drawn stage status badge in header (neutral by default; success only for successStages). */
+  stageBadge?: HostStageHeaderBadge | null;
   status?: ReactNode;
   footer?: ReactNode;
+  /** Unforgeable host transparency declaration row rendered outside the sandbox wall. */
+  transparency?: ReactNode;
   maxHeight?: string | number;
   theme?: SproutTheme | "light" | "dark";
   className?: string;
@@ -84,48 +100,45 @@ export interface SproutFrameProps {
 }
 
 export const FRAME_WALL: CSSProperties = {
-  contain: "content",
+  contain: "layout style paint",
+  containerType: "inline-size",
+  containerName: "sprout-card",
   isolation: "isolate",
   overflow: "clip",
   position: "relative",
   minWidth: 0,
 };
 
-const FRAME_STYLE: CSSProperties = {
-  border: "1px solid var(--sprout-border, rgba(128,128,128,0.3))",
-  borderRadius: "var(--sprout-radius, 10px)",
-  overflow: "hidden",
-  minWidth: 0,
-};
+const FRAME_BASE_CSS =
+  `[data-sprout-frame]{--_b:var(--sprout-border,rgba(128,128,128,.28));--_m:var(--sprout-fg-muted,#475569);border:1px solid var(--_b);border-radius:var(--sprout-radius,10px);overflow:hidden;min-width:0}` +
+  `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-unknown-catalog]{padding:6px 12px;font-size:12px;color:var(--_m)}` +
+  `[data-sprout-frame-label],[data-sprout-unknown-catalog]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}` +
+  `[data-sprout-frame-label]{background:var(--sprout-bg-raised,rgba(128,128,128,.06));border-bottom:1px solid var(--_b)}` +
+  `[data-sprout-frame-status],[data-sprout-unknown-catalog]{border-top:1px solid var(--_b);overflow-wrap:anywhere}` +
+  `[data-sprout-stage-badge]{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--sprout-bg,#fff);color:var(--_m);border:1px solid var(--_b)}` +
+  `[data-sprout-stage-badge][data-tone="success"]{color:var(--sprout-success,#047857);border-color:var(--sprout-success,#047857)}` +
+  `[data-sprout-body]{padding:12px;min-width:0}` +
+  `[data-sprout-unknown-catalog] button{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid var(--_b);background:none;color:inherit}` +
+  `[data-sprout-fallback] p{margin:0;font-size:13.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}` +
+  `[data-sprout-skeleton]{display:grid;gap:8px}[data-sprout-skeleton]>div{height:12px;border-radius:6px;background:var(--_b)}` +
+  `[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1}` +
+  `@container sprout-card (max-width:320px){[data-sprout-row-stack="xs"]{flex-direction:column!important;align-items:stretch!important}}` +
+  `@container sprout-card (max-width:400px){[data-sprout-row-stack="sm"]{flex-direction:column!important;align-items:stretch!important}}` +
+  `@container sprout-card (max-width:480px){[data-sprout-row-stack="md"]{flex-direction:column!important;align-items:stretch!important}}` +
+  `@keyframes sprout-fade-in{from{opacity:0}to{opacity:1}}` +
+  `[data-sprout-hydrated-fade]{animation:sprout-fade-in 160ms ease-out}` +
+  `@media (prefers-reduced-motion:reduce){[data-sprout-hydrated-fade]{animation:none}}`;
 
-/** Ensures browser UA placeholders inherit theme-aware WCAG contrast in both light and dark modes. */
-const FRAME_BASE_CSS = "[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1;}";
-
-const HEADER_STYLE: CSSProperties = {
-  padding: "6px 12px",
-  fontSize: 12,
-  color: "var(--sprout-fg-muted, #475569)",
-  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
-  borderBottom: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: 8,
-};
-
-const BODY_STYLE: CSSProperties = { padding: 12, minWidth: 0 };
-const STATUS_STYLE: CSSProperties = {
-  padding: "6px 12px",
-  fontSize: 12,
-  color: "var(--sprout-fg-muted, #475569)",
-  borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
-  overflowWrap: "anywhere",
-};
+export const REDUCED_MOTION_CSS =
+  `@layer sprout-host,sprout-guest;@layer sprout-host{` +
+  `[data-sprout-reduced-motion],[data-sprout-reduced-motion] *,[data-sprout-reduced-motion] *::before,[data-sprout-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
 export function SproutFrame({
   label,
+  stageBadge,
   status,
   footer,
+  transparency,
   maxHeight,
   theme,
   className,
@@ -133,21 +146,27 @@ export function SproutFrame({
   reducedMotion,
   children,
 }: SproutFrameProps): ReactNode {
-  const themeVars = theme ? sproutThemeStyle(theme) : undefined;
+  const showHeader = label !== null || Boolean(stageBadge);
   return (
     <section
       data-sprout-frame=""
       data-sprout-reduced-motion={reducedMotion ? "" : undefined}
       className={className}
-      style={{ ...FRAME_STYLE, ...themeVars, ...style }}
+      style={theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined}
     >
       <style>{FRAME_BASE_CSS}</style>
-      {label !== null ? (
-        <header data-sprout-frame-label="" style={HEADER_STYLE}>
-          {label ?? "Interactive UI"}
+      {reducedMotion ? <style>{REDUCED_MOTION_CSS}</style> : null}
+      {showHeader ? (
+        <header data-sprout-frame-label="">
+          <span>{label !== null ? (label ?? "Interactive UI") : null}</span>
+          {stageBadge ? (
+            <span data-sprout-stage-badge="" data-tone={stageBadge.tone}>
+              {stageBadge.label}
+            </span>
+          ) : null}
         </header>
       ) : null}
-      <div style={BODY_STYLE}>
+      <div data-sprout-body="">
         <div
           data-sprout-content=""
           style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflowY: "auto" }}
@@ -155,12 +174,9 @@ export function SproutFrame({
           {children}
         </div>
       </div>
-      {status ? (
-        <div data-sprout-frame-status="" style={STATUS_STYLE}>
-          {status}
-        </div>
-      ) : null}
+      {status ? <div data-sprout-frame-status="">{status}</div> : null}
       {footer ? <div data-sprout-frame-footer="">{footer}</div> : null}
+      {transparency ? <div data-sprout-transparency="">{transparency}</div> : null}
     </section>
   );
 }

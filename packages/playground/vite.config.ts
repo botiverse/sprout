@@ -8,12 +8,18 @@ export default defineConfig({
   plugins: [tailwindcss()],
   resolve: {
     alias: {
+      "@sprout/protocol/vnode": pkg("protocol/src/vnode.ts"),
+      "@sprout/protocol": pkg("protocol/src/index.ts"),
+      "@sprout/compiler/extract": pkg("compiler/src/extract.ts"),
       "@sprout/compiler": pkg("compiler/src/index.ts"),
       "@sprout/core/ax": pkg("core/src/ax.ts"),
       "@sprout/core/types": pkg("core/src/types.ts"),
       "@sprout/core": pkg("core/src/index.ts"),
+      "@sprout/react/static": pkg("react/src/static.ts"),
+      "@sprout/react/view": pkg("react/src/view.ts"),
       "@sprout/react/tree": pkg("react/src/tree.ts"),
       "@sprout/react": pkg("react/src/index.ts"),
+      "@sprout/catalog-raft-ui/policy": pkg("catalog-raft-ui/src/policy.ts"),
       "@sprout/catalog-raft-ui/guide": pkg("catalog-raft-ui/src/guide.ts"),
       "@sprout/catalog-raft-ui": pkg("catalog-raft-ui/src/index.ts"),
     },

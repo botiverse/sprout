@@ -236,10 +236,16 @@ importers:
       '@sprout/core':
         specifier: workspace:*
         version: link:../core
+      '@sprout/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@sprout/react':
         specifier: workspace:*
         version: link:../react
     devDependencies:
+      '@types/node':
+        specifier: ^24
+        version: 24.19.2
       '@types/react':
         specifier: ^19
         version: 19.3.0
@@ -408,6 +414,9 @@ importers:
       '@sprout/core':
         specifier: workspace:*
         version: link:../core
+      '@sprout/protocol':
+        specifier: workspace:*
+        version: link:../protocol
     devDependencies:
       '@types/node':
         specifier: ^24

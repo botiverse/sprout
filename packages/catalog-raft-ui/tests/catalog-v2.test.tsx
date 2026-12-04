@@ -790,6 +790,72 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     const opts = [...(sel2Overlay?.querySelectorAll("[role=option]") ?? [])].map((o) => o.textContent);
     expect(opts).toEqual(["v1", "Option Two"]);
 
+    // Round-4 #2: `<SelectItem value="apple">Apple</SelectItem>` (plain text child) passes all 3 layers & renders "Apple",
+    // while element children like `<Text>Apple</Text>` remain blocked.
+    const textChildSelect = {
+      id: "s3",
+      tag: "Select",
+      props: { value: "apple", placeholder: "Pick", "data-testid": "text-child-sel" },
+      children: [
+        { id: "si_a", tag: "SelectItem", props: { value: "apple" }, children: ["Apple"] },
+        { id: "si_b", tag: "SelectItem", props: { value: "banana" }, children: ["Ban", "ana"] },
+      ],
+    };
+    const textChildCheck = validateVNodeTree(textChildSelect, RAFT_UI_V1_POLICY);
+    expect(textChildCheck.ok).toBe(true);
+    expect(textChildCheck.diagnostics).toEqual([]);
+    const textWrappedCheck = validateVNodeTree(
+      {
+        id: "s4",
+        tag: "Select",
+        children: [
+          { id: "si_w", tag: "SelectItem", props: { value: "apple" }, children: [{ id: "tx", tag: "Text", children: ["Apple"] }] },
+        ],
+      },
+      RAFT_UI_V1_POLICY,
+    );
+    expect(textWrappedCheck.ok).toBe(false);
+
+    const selectCardSrc = `
+      export const catalogVersion = "raft-ui@1";
+      const items = [{ v: "apple", n: "Apple" }, { v: "banana", n: "Banana" }];
+      export default function PickCard() {
+        return (
+          <Stack gap="sm">
+            <Select value="apple" data-testid="e2e-text-sel">
+              {items.map((it) => (
+                <SelectItem key={it.v} value={it.v}>{it.n}</SelectItem>
+              ))}
+            </Select>
+          </Stack>
+        );
+      }
+    `;
+    await act(async () => {
+      root.render(
+        <SproutView
+          messageId="msg_select_text_child"
+          source={selectCardSrc}
+          catalog={RAFT_UI_V1_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    const e2eTrig = mountNode.querySelector('[data-testid="e2e-text-sel"]') as HTMLElement;
+    expect(e2eTrig).not.toBeNull();
+    await act(async () => {
+      e2eTrig.focus();
+      e2eTrig.click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const e2eOverlay = document.body.querySelector('[data-sprout-card-overlay="select"]') as HTMLElement | null;
+    const e2eOpts = [...(e2eOverlay?.querySelectorAll("[role=option]") ?? [])].map((o) => o.textContent);
+    expect(e2eOpts).toEqual(["Apple", "Banana"]);
+
     await act(async () => {
       root.unmount();
     });

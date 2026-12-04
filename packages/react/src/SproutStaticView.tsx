@@ -4,7 +4,7 @@
  */
 import { useMemo } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { isSafeHttpUrl } from "@sprout/protocol/vnode";
+import { isPlainObject as isPlainRecord, isSafeHttpUrl } from "@sprout/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
@@ -79,17 +79,7 @@ export interface SproutStaticViewProps {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
-  try {
-    const p = Object.getPrototypeOf(v);
-    return p === Object.prototype || p === null;
-  } catch {
-    return false;
-  }
-}
-
-function readOwnData(obj: Record<string, unknown> | null, key: string): unknown {
+function readOwnData(obj: object | null, key: PropertyKey): unknown {
   if (!obj) return undefined;
   try {
     const d = Object.getOwnPropertyDescriptor(obj, key);
@@ -156,18 +146,16 @@ export function SproutStaticView({
   const rawLocked = readOwnData(safeFrame, "lockedStates");
   const resolvedLocked = useMemo(() => {
     if (lockedStates) return lockedStates;
-    if (!Array.isArray(rawLocked)) return EMPTY_SET;
-    const lim = Math.min(rawLocked.length, 256);
     const out = new Set<string>();
-    for (let i = 0; i < lim; i++) {
-      try {
-        const d = Object.getOwnPropertyDescriptor(rawLocked, i);
-        if (d && "value" in d && typeof d.value === "string") {
-          out.add(d.value);
-        }
-      } catch {
-        // Ignore hostile proxy traps on untrusted array indices.
+    try {
+      if (!Array.isArray(rawLocked)) return EMPTY_SET;
+      const lim = Math.min(rawLocked.length, 256);
+      for (let i = 0; i < lim; i++) {
+        const v = readOwnData(rawLocked, i);
+        if (typeof v === "string") out.add(v);
       }
+    } catch {
+      // Ignore hostile proxy traps on untrusted array length/indices.
     }
     return out.size > 0 ? out : EMPTY_SET;
   }, [lockedStates, rawLocked]);
@@ -207,29 +195,17 @@ export function SproutStaticView({
     ],
   );
 
-  if (malformedCatalogVersion) {
-    return (
-      <SproutFallbackView
-        {...frameProps}
-        fallbackText={fallbackText}
-        locale={locale}
-        reducedMotion={reducedMotion}
-        framed={framed}
-      />
-    );
-  }
-
-  // Unknown catalog version downgrade: NEVER render broken partial UI; fall back cleanly.
+  // Unknown or malformed catalog version downgrade: NEVER render broken partial UI; fall back cleanly.
   const catalogCmp =
     catalogVersion !== undefined ? compareCatalogVersions(catalogVersion, catalog.version) : "match";
-  if (catalogCmp !== "match") {
+  if (malformedCatalogVersion || catalogCmp !== "match") {
     return (
       <SproutFallbackView
         {...frameProps}
         fallbackText={fallbackText}
-        unknownCatalogVersion
-        catalogMismatchKind={catalogCmp}
-        onUpdateApp={onUpdateApp}
+        unknownCatalogVersion={!malformedCatalogVersion}
+        catalogMismatchKind={catalogCmp === "match" ? undefined : catalogCmp}
+        onUpdateApp={malformedCatalogVersion ? undefined : onUpdateApp}
         locale={locale}
         reducedMotion={reducedMotion}
         framed={framed}
@@ -239,13 +215,16 @@ export function SproutStaticView({
 
   const frameRoot = readOwnData(safeFrame, "root");
   const snapshotRoot = readOwnData(safeSnapshot, "root");
-  const rootNodes: readonly ProtocolVNode[] = safeFrame
-    ? Array.isArray(frameRoot)
-      ? (frameRoot as readonly ProtocolVNode[])
-      : []
-    : safeSnapshot && (typeof snapshotRoot === "string" || isPlainRecord(snapshotRoot))
-      ? [snapshotRoot as ProtocolVNode]
-      : [];
+  let rootNodes: readonly ProtocolVNode[] = [];
+  try {
+    if (safeFrame) {
+      if (Array.isArray(frameRoot)) rootNodes = frameRoot as readonly ProtocolVNode[];
+    } else if (safeSnapshot && (typeof snapshotRoot === "string" || isPlainRecord(snapshotRoot))) {
+      rootNodes = [snapshotRoot as ProtocolVNode];
+    }
+  } catch {
+    rootNodes = [];
+  }
 
   const treeOptions: RenderStaticTreeOptions = {
     catalog,

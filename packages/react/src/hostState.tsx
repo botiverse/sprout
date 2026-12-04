@@ -18,9 +18,7 @@ import type {
   SharedStateSpec,
   SproutDeclaration,
   SproutOpRejectCode,
-  StageStateSpec,
   ViewerSnapshot,
-  ViewerStageState,
 } from "@sprout/protocol";
 import type {
   HostChromeRenderProps,
@@ -34,18 +32,37 @@ import type {
 import {
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
+  MAX_STAGE_NAME_CHARS,
   formatStageConfirmTitle,
   formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "./hostText";
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  if (typeof v !== "object" || v === null) return false;
   try {
+    if (Array.isArray(v)) return false;
     const p = Object.getPrototypeOf(v);
     return p === Object.prototype || p === null;
   } catch {
     return false;
+  }
+}
+
+function safeIsArray(v: unknown): v is readonly unknown[] {
+  try {
+    return Array.isArray(v);
+  } catch {
+    return false;
+  }
+}
+
+function readSafeProp(obj: Record<string, unknown>, key: string): unknown {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    return desc && "value" in desc ? desc.value : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -164,22 +181,53 @@ export function deriveHostTransparency(
   declaration: SproutDeclaration | null | undefined,
   options: DeriveTransparencyOptions = {},
 ): HostTransparencyInfo {
-  const locale = options.locale ?? "en";
+  const safeOpts = isPlainRecord(options) ? options : {};
+  const rawLocale = readSafeProp(safeOpts, "locale");
+  const locale: SproutLocale = rawLocale === "zh" ? "zh" : "en";
   // Conservative default (weakest claim): never claim "Anonymous / untraceable" unless host explicitly sets it.
-  const anonymityMode = options.anonymityMode ?? "hmac_persistent";
-  const safeSource = sanitizeHostDisplayText(options.sourceName, MAX_HOST_NAME_CHARS);
-  const author = sanitizeHostDisplayText(options.authorName, MAX_HOST_NAME_CHARS) || safeSource;
-  const agent = sanitizeHostDisplayText(options.agentName, MAX_HOST_NAME_CHARS) || safeSource;
-  const wakeLogs = Array.isArray(options.wakeLogs)
-    ? options.wakeLogs
-        .filter((log): log is HostWakeLogEntry => isPlainRecord(log))
-        .map((log) => ({
-          agentName: sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS),
-          time: sanitizeHostDisplayText(log.time, 24),
-        }))
-    : [];
+  const anonymityMode = readSafeProp(safeOpts, "anonymityMode") ?? "hmac_persistent";
+  const safeSource = sanitizeHostDisplayText(
+    readSafeProp(safeOpts, "sourceName") as string | undefined,
+    MAX_HOST_NAME_CHARS,
+  );
+  const author =
+    sanitizeHostDisplayText(
+      readSafeProp(safeOpts, "authorName") as string | undefined,
+      MAX_HOST_NAME_CHARS,
+    ) || safeSource;
+  const agent =
+    sanitizeHostDisplayText(
+      readSafeProp(safeOpts, "agentName") as string | undefined,
+      MAX_HOST_NAME_CHARS,
+    ) || safeSource;
 
-  if (!isPlainRecord(declaration) || !isPlainRecord(declaration.shared)) {
+  const wakeLogs: HostWakeLogEntry[] = [];
+  const rawWakeLogs = readSafeProp(safeOpts, "wakeLogs");
+  if (safeIsArray(rawWakeLogs)) {
+    try {
+      const lim = Math.min(rawWakeLogs.length, 64);
+      for (let i = 0; i < lim; i++) {
+        const d = Object.getOwnPropertyDescriptor(rawWakeLogs, i);
+        const log = d && "value" in d ? d.value : undefined;
+        if (!isPlainRecord(log)) continue;
+        wakeLogs.push({
+          agentName: sanitizeHostDisplayText(
+            readSafeProp(log, "agentName") as string | undefined,
+            MAX_HOST_NAME_CHARS,
+          ),
+          time: sanitizeHostDisplayText(readSafeProp(log, "time") as string | undefined, 24),
+        });
+      }
+    } catch {
+      // Ignore hostile proxy traps on wakeLogs.
+    }
+  }
+
+  if (!isPlainRecord(declaration)) {
+    return { visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs };
+  }
+  const sharedObj = readSafeProp(declaration, "shared");
+  if (!isPlainRecord(sharedObj)) {
     return { visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs };
   }
 
@@ -187,31 +235,37 @@ export function deriveHostTransparency(
   const visibilityLines: string[] = [];
   let hasAnonymous = false;
 
-  for (const spec of Object.values(declaration.shared)) {
-    if (!isPlainRecord(spec)) continue;
-    if (typeof spec.read === "string") {
-      let line: string | null = null;
-      if (spec.read === "afterClose") {
-        line = locale === "zh" ? "截止后公布结果" : "Results are shown after the poll closes";
-      } else if (spec.read === "own") {
-        line = locale === "zh" ? "每人只看得到自己的" : "Everyone sees only their own entry";
-      } else if (spec.read === "author") {
-        line = author
-          ? locale === "zh"
-            ? `只有 ${author} 看得到每个人的选择`
-            : `Only ${author} can see individual choices`
-          : locale === "zh"
-            ? "发这张卡片的人能看到每个人的选择"
-            : "Whoever sent this card sees each person's choice";
+  try {
+    for (const key of Object.keys(sharedObj)) {
+      const spec = readSafeProp(sharedObj, key);
+      if (!isPlainRecord(spec)) continue;
+      const specRead = readSafeProp(spec, "read");
+      if (typeof specRead === "string") {
+        let line: string | null = null;
+        if (specRead === "afterClose") {
+          line = locale === "zh" ? "截止后公布结果" : "Results are shown after the poll closes";
+        } else if (specRead === "own") {
+          line = locale === "zh" ? "每人只看得到自己的" : "Everyone sees only their own entry";
+        } else if (specRead === "author") {
+          line = author
+            ? locale === "zh"
+              ? `只有 ${author} 看得到每个人的选择`
+              : `Only ${author} can see individual choices`
+            : locale === "zh"
+              ? "发这张卡片的人能看到每个人的选择"
+              : "Whoever sent this card sees each person's choice";
+        }
+        if (line && !visSeen.has(line)) {
+          visSeen.add(line);
+          visibilityLines.push(line);
+        }
       }
-      if (line && !visSeen.has(line)) {
-        visSeen.add(line);
-        visibilityLines.push(line);
+      if (readSafeProp(spec, "kind") === "perUser" && readSafeProp(spec, "anonymous") === true) {
+        hasAnonymous = true;
       }
     }
-    if (spec.kind === "perUser" && spec.anonymous === true) {
-      hasAnonymous = true;
-    }
+  } catch {
+    return { visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs };
   }
 
   let anonymityLine: string | null = null;
@@ -234,63 +288,101 @@ export function deriveHostTransparency(
 
   const wakeSeen = new Set<string>();
   const wakeLines: string[] = [];
-  if (Array.isArray(declaration.wake)) {
-    for (const rule of declaration.wake) {
-      if (!isPlainRecord(rule)) continue;
-      const line =
-        rule.on === "advance"
-          ? agent
-            ? locale === "zh"
-              ? `截止时会通知 ${agent}`
-              : `Notifies ${agent} when closed`
-            : locale === "zh"
-              ? "截止时会通知发这张卡片的 agent"
-              : "Notifies the agent that sent this card when closed"
-          : agent
-            ? locale === "zh"
-              ? `你提交后 ${agent} 会接着处理`
-              : `${agent} continues once you submit`
-            : locale === "zh"
-              ? "你提交后，发这张卡片的 agent 会接着处理"
-              : "The agent that sent this card continues once you submit";
-      if (!wakeSeen.has(line)) {
-        wakeSeen.add(line);
-        wakeLines.push(line);
+  const rawWake = readSafeProp(declaration, "wake");
+  if (safeIsArray(rawWake)) {
+    try {
+      const lim = Math.min(rawWake.length, 64);
+      for (let i = 0; i < lim; i++) {
+        const d = Object.getOwnPropertyDescriptor(rawWake, i);
+        const rule = d && "value" in d ? d.value : undefined;
+        if (!isPlainRecord(rule)) continue;
+        const line =
+          readSafeProp(rule, "on") === "advance"
+            ? agent
+              ? locale === "zh"
+                ? `截止时会通知 ${agent}`
+                : `Notifies ${agent} when closed`
+              : locale === "zh"
+                ? "截止时会通知发这张卡片的 agent"
+                : "Notifies the agent that sent this card when closed"
+            : agent
+              ? locale === "zh"
+                ? `你提交后 ${agent} 会接着处理`
+                : `${agent} continues once you submit`
+              : locale === "zh"
+                ? "你提交后，发这张卡片的 agent 会接着处理"
+                : "The agent that sent this card continues once you submit";
+        if (!wakeSeen.has(line)) {
+          wakeSeen.add(line);
+          wakeLines.push(line);
+        }
       }
+    } catch {
+      // Ignore hostile proxy traps on wake rules.
     }
   }
 
   return { visibilityLines, anonymityLine, wakeLines, wakeLogs };
 }
 
+function readStringArraySafe(raw: unknown): string[] | null {
+  if (!safeIsArray(raw)) return null;
+  try {
+    const lim = Math.min(raw.length, 64);
+    const out: string[] = [];
+    for (let i = 0; i < lim; i++) {
+      const d = Object.getOwnPropertyDescriptor(raw, i);
+      if (d && "value" in d && typeof d.value === "string") {
+        out.push(d.value);
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export function deriveStageBadge(
   declaration: SproutDeclaration | null | undefined,
   snapshot: ViewerSnapshot | null | undefined,
 ): HostStageHeaderBadge | null {
-  if (!isPlainRecord(declaration) || !isPlainRecord(declaration.shared)) return null;
-  const statesMap =
-    isPlainRecord(snapshot) && isPlainRecord(snapshot.states) ? snapshot.states : null;
-  for (const [name, spec] of Object.entries(declaration.shared)) {
-    if (!isPlainRecord(spec) || spec.kind !== "stage") continue;
-    const stageSpec = spec as unknown as StageStateSpec;
-    const st = statesMap && isPlainRecord(statesMap[name])
-      ? (statesMap[name] as unknown as ViewerStageState)
-      : undefined;
-    const rawCurrent =
-      typeof st?.current === "string"
-        ? st.current
-        : typeof stageSpec.initial === "string"
-          ? stageSpec.initial
-          : Array.isArray(stageSpec.stages) && typeof stageSpec.stages[0] === "string"
-            ? stageSpec.stages[0]
-            : undefined;
-    const current = sanitizeHostDisplayText(rawCurrent, MAX_HOST_NAME_CHARS);
-    if (!current) continue;
-    const isSuccess =
-      Array.isArray(stageSpec.successStages) &&
-      rawCurrent !== undefined &&
-      stageSpec.successStages.includes(rawCurrent);
-    return { label: current, tone: isSuccess ? "success" : "neutral" };
+  if (!isPlainRecord(declaration)) return null;
+  const sharedObj = readSafeProp(declaration, "shared");
+  if (!isPlainRecord(sharedObj)) return null;
+  const statesRaw = isPlainRecord(snapshot) ? readSafeProp(snapshot, "states") : null;
+  const statesMap = isPlainRecord(statesRaw) ? statesRaw : null;
+
+  try {
+    for (const name of Object.keys(sharedObj)) {
+      const spec = readSafeProp(sharedObj, name);
+      if (!isPlainRecord(spec) || readSafeProp(spec, "kind") !== "stage") continue;
+      const declaredStages = readStringArraySafe(readSafeProp(spec, "stages"));
+      const rawSt = statesMap ? readSafeProp(statesMap, name) : undefined;
+      const stCurrent =
+        isPlainRecord(rawSt) && typeof readSafeProp(rawSt, "current") === "string"
+          ? (readSafeProp(rawSt, "current") as string)
+          : undefined;
+      const validStCurrent =
+        stCurrent !== undefined &&
+        (!declaredStages || declaredStages.length === 0 || declaredStages.includes(stCurrent))
+          ? stCurrent
+          : undefined;
+      const specInitial = readSafeProp(spec, "initial");
+      const rawCurrent =
+        validStCurrent ??
+        (typeof specInitial === "string" ? specInitial : undefined) ??
+        declaredStages?.[0];
+      const current = sanitizeHostDisplayText(rawCurrent, MAX_STAGE_NAME_CHARS);
+      if (!current) continue;
+      const successStages = readStringArraySafe(readSafeProp(spec, "successStages"));
+      const isSuccess =
+        successStages !== null &&
+        rawCurrent !== undefined &&
+        successStages.includes(rawCurrent);
+      return { label: current, tone: isSuccess ? "success" : "neutral" };
+    }
+  } catch {
+    return null;
   }
   return null;
 }

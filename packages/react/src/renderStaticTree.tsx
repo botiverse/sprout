@@ -9,6 +9,7 @@ import {
   ALLOWED_SVG_PROPS,
   CONTROLLED_SVG_TAGS,
   computeSourceHash,
+  isPlainObject as isPlain,
   isSafeHttpUrl,
   isSafeVNodePropKey,
   snapshotVNodeTree,
@@ -96,17 +97,15 @@ function toSandboxArgs(args: readonly unknown[]): unknown[] {
   );
 }
 
-function isPlain(v: unknown): v is Record<string, unknown> {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
-  const p = Object.getPrototypeOf(v);
-  return p === Object.prototype || p === null;
-}
+const BAD_INDEX = Symbol();
 
-function readDataIndex(arr: readonly unknown[], idx: number): { ok: true; value: unknown } | { ok: false } {
-  const d = Object.getOwnPropertyDescriptor(arr, idx);
-  if (!d) return { ok: true, value: undefined };
-  if (!("value" in d)) return { ok: false };
-  return { ok: true, value: d.value };
+function readDataIndex(arr: readonly unknown[], idx: number): unknown {
+  try {
+    const d = Object.getOwnPropertyDescriptor(arr, idx);
+    return !d ? undefined : "value" in d ? d.value : BAD_INDEX;
+  } catch {
+    return BAD_INDEX;
+  }
 }
 
 function scopeStaticSvgId(prefix: string, rawId: string): string | null {
@@ -299,6 +298,7 @@ function renderNodeInternal(
 
   const nextAncestors = [...ancestors, tag];
   const allowedChildren = Array.isArray(schemaMap.$children) ? schemaMap.$children : null;
+  const allowText = allowedChildren?.includes("$text") === true;
   const rawKids = Array.isArray(el.children) ? el.children : undefined;
   let kids: ReactNode[] = [];
   const renderedIds: string[] = [];
@@ -307,7 +307,9 @@ function renderNodeInternal(
       if (st.count >= st.maxNodes) break;
       const rawChild = rawKids[i]!;
       if (allowedChildren !== null) {
-        if (!isPlain(rawChild) || typeof rawChild.tag !== "string" || !allowedChildren.includes(rawChild.tag)) {
+        if (typeof rawChild === "string") {
+          if (!allowText) continue;
+        } else if (!isPlain(rawChild) || typeof rawChild.tag !== "string" || !allowedChildren.includes(rawChild.tag)) {
           continue;
         }
       }
@@ -458,15 +460,21 @@ export function renderStaticTree(
   nodes: readonly ProtocolVNode[],
   options: RenderStaticTreeOptions,
 ): ReactNode[] {
-  if (!Array.isArray(nodes)) return [];
+  let len = 0;
+  try {
+    if (!Array.isArray(nodes)) return [];
+    len = Math.min(nodes.length, options.maxNodes ?? 2_000);
+  } catch {
+    return [];
+  }
   const st = makeWalkState(options);
   const out: ReactNode[] = [];
-  for (let i = 0; i < nodes.length; i++) {
+  for (let i = 0; i < len; i++) {
     if (st.count >= st.maxNodes) break;
     const entry = readDataIndex(nodes, i);
-    if (!entry.ok) continue;
+    if (entry === BAD_INDEX) continue;
     const remaining = st.maxNodes - st.count;
-    const cloned = snapshotVNodeTree(entry.value, { maxDepth: st.maxDepth, maxNodes: remaining });
+    const cloned = snapshotVNodeTree(entry, { maxDepth: st.maxDepth, maxNodes: remaining });
     if (cloned === null) continue;
     const ok = validateVNodeTree(cloned, st.policy, { maxDepth: st.maxDepth, maxNodes: remaining }).ok;
     out.push(renderNodeInternal(cloned, 0, st, ok, false, null, []));

@@ -13,6 +13,7 @@ import type {
   VNodePropSchema,
 } from "./types.js";
 import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
+export { isPlainObject };
 
 /** Controlled SVG tags permitted in Tier 1 VNode trees (no script/foreignObject/use/SMIL/image). */
 export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -222,6 +223,7 @@ export function isSafeSvgPaintValue(raw: string, allowVarAndUrl = true): boolean
 export interface VNodeLimits {
   readonly maxDepth?: number;
   readonly maxNodes?: number;
+  readonly onTruncated?: (kind: "props" | "events" | "slots", count: number, limit: number) => void;
 }
 
 const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
@@ -554,17 +556,26 @@ export function validateVNodeTree(
           message: "`props` must be a plain object.",
         });
       } else {
-        const badPropAccessor = hasAnyOwnAccessor(node.props);
-        if (badPropAccessor !== null) {
+        const propKeys = Object.getOwnPropertyNames(node.props);
+        if (propKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
           diagnostics.push({
-            path: `${path}.props.${badPropAccessor}`,
+            path: `${path}.props`,
             code: "INVALID_VNODE_PROPS",
-            message: `Prop "${badPropAccessor}" must be a plain data property.`,
+            message: `Props exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
           });
         }
-        for (const key of Object.getOwnPropertyNames(node.props)) {
+        const propLimit = Math.min(propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let pi = 0; pi < propLimit; pi++) {
           if (diagnostics.length >= 20) break;
-          if (hasOwnAccessor(node.props, key)) continue;
+          const key = propKeys[pi]!;
+          if (hasOwnAccessor(node.props, key)) {
+            diagnostics.push({
+              path: `${path}.props.${key}`,
+              code: "INVALID_VNODE_PROPS",
+              message: `Prop "${key}" must be a plain data property.`,
+            });
+            continue;
+          }
           const val = node.props[key];
           if (isSvgTag) {
             if (!ALLOWED_SVG_PROPS.has(key) || (node.tag === "svg" && key === "transform")) {
@@ -631,8 +642,18 @@ export function validateVNodeTree(
           message: "`events` must be a plain map of eventName -> handlerId.",
         });
       } else {
-        for (const evKey of Object.getOwnPropertyNames(node.events)) {
+        const evKeys = Object.getOwnPropertyNames(node.events);
+        if (evKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+          diagnostics.push({
+            path: `${path}.events`,
+            code: "INVALID_VNODE_EVENTS",
+            message: `Events exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
+          });
+        }
+        const evLimit = Math.min(evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let ei = 0; ei < evLimit; ei++) {
           if (diagnostics.length >= 20) break;
+          const evKey = evKeys[ei]!;
           if (hasOwnAccessor(node.events, evKey)) {
             diagnostics.push({
               path: `${path}.events.${evKey}`,
@@ -671,8 +692,18 @@ export function validateVNodeTree(
         });
       } else {
         const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
-        for (const slotName of Object.getOwnPropertyNames(node.slots)) {
+        const slotKeys = Object.getOwnPropertyNames(node.slots);
+        if (slotKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+          diagnostics.push({
+            path: `${path}.slots`,
+            code: "INVALID_VNODE_SLOTS",
+            message: `Slots exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
+          });
+        }
+        const slotLimit = Math.min(slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let si = 0; si < slotLimit; si++) {
           if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          const slotName = slotKeys[si]!;
           if (hasOwnAccessor(node.slots, slotName)) {
             diagnostics.push({
               path: `${path}.slots.${slotName}`,
@@ -741,7 +772,17 @@ export function validateVNodeTree(
           }
           const child = node.children[i];
           if (allowedChildren !== null) {
-            if (
+            const allowText = allowedChildren.includes("$text");
+            if (typeof child === "string") {
+              if (!allowText) {
+                diagnostics.push({
+                  path: `${path}.children[${i}]`,
+                  code: "FORBIDDEN_VNODE_CHILD",
+                  message: `Text child is not allowed inside <${String(node.tag)}>.`,
+                });
+                continue;
+              }
+            } else if (
               !isPlainObject(child) ||
               hasAnyOwnAccessor(child) !== null ||
               typeof child.tag !== "string" ||
@@ -788,10 +829,11 @@ export function compareCatalogVersions(
   required: string,
   current: string,
 ): CatalogVersionComparison {
-  if (required === current) return "match";
+  if (typeof required !== "string" || typeof current !== "string") return "incompatible";
   const reqM = CATALOG_VERSION_RE.exec(required);
   const curM = CATALOG_VERSION_RE.exec(current);
   if (!reqM || !curM || reqM[1]!.toLowerCase() !== curM[1]!.toLowerCase()) return "incompatible";
+  if (required === current) return "match";
   const reqMaj = Number(reqM[2]);
   const curMaj = Number(curM[2]);
   if (reqMaj > curMaj) return "newer";
@@ -862,6 +904,9 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawProps)) return null;
         const props: Record<string, unknown> = {};
         const propKeys = Object.getOwnPropertyNames(rawProps);
+        if (propKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+          limits.onTruncated?.("props", propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        }
         const propLim = Math.min(propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
         for (let i = 0; i < propLim; i++) {
           const k = propKeys[i]!;
@@ -884,6 +929,9 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawEvents)) return null;
         const events: Record<string, string> = {};
         const evKeys = Object.getOwnPropertyNames(rawEvents);
+        if (evKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+          limits.onTruncated?.("events", evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        }
         const evLim = Math.min(evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
         for (let i = 0; i < evLim; i++) {
           const k = evKeys[i]!;
@@ -901,6 +949,9 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawSlots)) return null;
         const slots: Record<string, VNode[]> = {};
         const slotKeys = Object.getOwnPropertyNames(rawSlots);
+        if (slotKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+          limits.onTruncated?.("slots", slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        }
         const slotLim = Math.min(slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
         for (let s = 0; s < slotLim; s++) {
           if (nodes >= maxNodes) break;
@@ -911,10 +962,14 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
           const list = desc.value;
           if (!Array.isArray(list)) continue;
           const clonedList: VNode[] = [];
-          for (let i = 0; i < list.length; i++) {
+          const listLim = Math.min(list.length, maxNodes);
+          for (let i = 0; i < listLim; i++) {
             if (nodes >= maxNodes) break;
             const entry = readPlainArrayItem(list, i);
-            if (!entry.ok) continue;
+            if (!entry.ok) {
+              nodes++;
+              continue;
+            }
             const c = clone(entry.value, depth + 1);
             if (c !== null) clonedList.push(c);
           }
@@ -926,10 +981,14 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
       const rawChildren = node.children;
       if (rawChildren !== undefined && Array.isArray(rawChildren)) {
         const clonedKids: VNode[] = [];
-        for (let i = 0; i < rawChildren.length; i++) {
+        const kidLim = Math.min(rawChildren.length, maxNodes);
+        for (let i = 0; i < kidLim; i++) {
           if (nodes >= maxNodes) break;
           const entry = readPlainArrayItem(rawChildren, i);
-          if (!entry.ok) continue;
+          if (!entry.ok) {
+            nodes++;
+            continue;
+          }
           const c = clone(entry.value, depth + 1);
           if (c !== null) clonedKids.push(c);
         }

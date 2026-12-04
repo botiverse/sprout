@@ -542,7 +542,17 @@ export function sanitizeV2Frame(
       for (const child of node.children) {
         if (nodes > maxNodes) break;
         if (allowedChildren !== null) {
-          if (!isPlainRecord(child) || typeof child.tag !== "string" || !allowedChildren.includes(child.tag)) {
+          const allowText = allowedChildren.includes("$text");
+          if (typeof child === "string") {
+            if (!allowText) {
+              addDiag(
+                "TAG_BLOCKED",
+                `Blocked disallowed text child inside <${rawTag}> (only ${allowedChildren.join(", ") || "no children"} allowed)`,
+                rawId,
+              );
+              continue;
+            }
+          } else if (!isPlainRecord(child) || typeof child.tag !== "string" || !allowedChildren.includes(child.tag)) {
             addDiag(
               "TAG_BLOCKED",
               `Blocked disallowed child inside <${rawTag}> (only ${allowedChildren.join(", ") || "no children"} allowed)`,

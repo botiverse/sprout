@@ -53,18 +53,18 @@ export const DARK_THEME: Required<SproutTheme> = {
   radius: "10px",
 };
 
-const VAR_KEYS: ReadonlyArray<readonly [Exclude<keyof SproutTheme, "mode">, string]> = [
-  ["fg", "--sprout-fg"],
-  ["fgMuted", "--sprout-fg-muted"],
-  ["bg", "--sprout-bg"],
-  ["bgRaised", "--sprout-bg-raised"],
-  ["border", "--sprout-border"],
-  ["accent", "--sprout-accent"],
-  ["accentFg", "--sprout-accent-fg"],
-  ["success", "--sprout-success"],
-  ["warning", "--sprout-warning"],
-  ["danger", "--sprout-danger"],
-  ["radius", "--sprout-radius"],
+const THEME_KEYS: readonly Exclude<keyof SproutTheme, "mode">[] = [
+  "fg",
+  "fgMuted",
+  "bg",
+  "bgRaised",
+  "border",
+  "accent",
+  "accentFg",
+  "success",
+  "warning",
+  "danger",
+  "radius",
 ];
 
 export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSProperties {
@@ -80,7 +80,9 @@ export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSPro
     color: "var(--sprout-fg)",
     backgroundColor: "var(--sprout-bg)",
   };
-  for (const [k, cssVar] of VAR_KEYS) out[cssVar] = m[k];
+  for (const k of THEME_KEYS) {
+    out[`--sprout-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`] = m[k];
+  }
   return out as CSSProperties;
 }
 

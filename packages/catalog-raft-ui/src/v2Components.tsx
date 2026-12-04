@@ -1212,7 +1212,7 @@ const V2Select = ({
 
   const control = (
     <Select
-      value={value ?? null}
+      value={typeof value === "string" ? value : null}
       disabled={disabled}
       onValueChange={
         !onValueChange
@@ -1270,6 +1270,16 @@ const V2Select = ({
   );
 };
 
+function extractPlainTextChildren(children: ReactNode): string {
+  if (typeof children === "string") return children;
+  if (!Array.isArray(children)) return "";
+  let out = "";
+  for (const item of children) {
+    if (typeof item === "string") out += item;
+  }
+  return out;
+}
+
 const V2SelectItem = ({
   value = "",
   label,
@@ -1279,11 +1289,12 @@ const V2SelectItem = ({
   const insideSelect = useContext(InsideSelectContext);
   if (!insideSelect) return null;
   const safeValue = typeof value === "string" ? value : "";
+  const childText = extractPlainTextChildren(children);
   const textLabel =
     typeof label === "string" && label.length > 0
       ? label
-      : typeof children === "string" && children.length > 0
-        ? children
+      : childText.length > 0
+        ? childText
         : safeValue;
   return (
     <SelectItem value={safeValue} disabled={disabled}>

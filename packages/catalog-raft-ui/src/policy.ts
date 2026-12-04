@@ -281,7 +281,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
   SelectItem: {
     $parent: ["Select"],
     $ancestor: ["Select"],
-    $children: [],
+    $children: ["$text"],
     $slots: [],
     value: "string",
     label: "string",

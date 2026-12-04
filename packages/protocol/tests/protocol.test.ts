@@ -604,5 +604,90 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       },
     });
     expect(snapshotVNodeTree(throwingProtoProxy)).toBeNull();
+
+    // Round-4 hardening: `$children: ["$text"]`, strict `compareCatalogVersions`, 256-key diagnostics,
+    // revoked Proxy safety, bounded all-accessor children array, and malformed `renderPlainTextFallback`
+    const textOnlyChildPolicy: VNodeCatalogPolicy = {
+      Select: { $children: ["SelectItem"], $slots: [] },
+      SelectItem: { $parent: ["Select"], $children: ["$text"], $slots: [], value: "string" },
+      Text: {},
+    };
+    expect(
+      validateVNodeTree(
+        { id: "s1", tag: "Select", children: [{ id: "i1", tag: "SelectItem", props: { value: "a" }, children: ["Apple"] }] },
+        textOnlyChildPolicy,
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateVNodeTree(
+        {
+          id: "s2",
+          tag: "Select",
+          children: [
+            { id: "i2", tag: "SelectItem", props: { value: "a" }, children: [{ id: "t1", tag: "Text", children: ["Apple"] }] },
+          ],
+        },
+        textOnlyChildPolicy,
+      ).ok,
+    ).toBe(false);
+
+    expect(compareCatalogVersions("raft-ui@1.2", "RAFT-UI@1.2")).toBe("match");
+    expect(compareCatalogVersions("x", "x")).toBe("incompatible");
+    expect(compareCatalogVersions("garbage\u202e", "garbage\u202e")).toBe("incompatible");
+    expect(compareCatalogVersions(["raft-ui@1.2"] as unknown as string, "raft-ui@1.2")).toBe("incompatible");
+    expect(compareCatalogVersions(new String("raft-ui@1.2") as unknown as string, "raft-ui@1.2")).toBe("incompatible");
+    expect(compareCatalogVersions({ toString: () => "raft-ui@1.2" } as unknown as string, "raft-ui@1.2")).toBe("incompatible");
+    expect(compareCatalogVersions("raft-ui@1.2", 5 as unknown as string)).toBe("incompatible");
+
+    const bigProps: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) bigProps[`k${i}`] = "v";
+    const bigPropsCheck = validateVNodeTree({ id: "bp", tag: "Text", props: bigProps }, TEST_CATALOG);
+    expect(bigPropsCheck.ok).toBe(false);
+    expect(bigPropsCheck.diagnostics.some((d) => d.code === "INVALID_VNODE_PROPS")).toBe(true);
+    let truncatedCount = 0;
+    snapshotVNodeTree(
+      { id: "bp", tag: "Text", props: bigProps },
+      {
+        onTruncated: () => {
+          truncatedCount++;
+        },
+      },
+    );
+    expect(truncatedCount).toBe(1);
+
+    const revoked = Proxy.revocable({ id: "r", tag: "Text" }, {});
+    revoked.revoke();
+    expect(snapshotVNodeTree(revoked.proxy)).toBeNull();
+    expect(validateVNodeTree(revoked.proxy, TEST_CATALOG).ok).toBe(false);
+
+    const hugeAccessorKids = new Proxy([] as unknown[], {
+      get(t, k) {
+        if (k === "length") return 3_000_000;
+        return Reflect.get(t, k);
+      },
+      getOwnPropertyDescriptor(_t, k) {
+        if (k === "length") return { value: 3_000_000, writable: true, enumerable: false, configurable: false };
+        return { get: () => ({ id: "x", tag: "Text" }), enumerable: true, configurable: true };
+      },
+    });
+    const tStart = performance.now();
+    const clonedHuge = snapshotVNodeTree({ id: "a", tag: "Text", children: hugeAccessorKids }) as Record<string, unknown> | null;
+    expect(performance.now() - tStart).toBeLessThan(1000);
+    expect(clonedHuge?.children).toEqual([]);
+
+    const malformedSnapshots = [
+      {},
+      { states: { vote: 5 } },
+      { states: { phase: null }, lockedStates: null },
+      { states: null, lockedStates: "bad" },
+    ];
+    const testSchema: SharedSchema = {
+      vote: { kind: "perUser", value: "string<=40", read: "all", write: "channelMembers" },
+      phase: { kind: "stage", stages: ["open", "closed"], advance: { "open->closed": "author" } },
+    };
+    for (const badSnap of malformedSnapshots) {
+      const text = renderPlainTextFallback(testSchema, badSnap as never);
+      expect(typeof text).toBe("string");
+    }
   });
 });

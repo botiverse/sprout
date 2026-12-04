@@ -17,7 +17,7 @@ import type {
 } from "@sprout/protocol";
 import * as sproutCore from "@sprout/core";
 import { computeSourceHash } from "@sprout/protocol/vnode";
-import { sanitizeHostDisplayText } from "../src/hostText";
+import { formatStageConfirmTitle, sanitizeHostDisplayText } from "../src/hostText";
 import {
   SproutStaticView,
   useSproutNodeState,
@@ -30,7 +30,7 @@ import type {
   SproutCatalog,
   SproutViewHandle,
 } from "../src/view";
-import { SproutView, deriveHostTransparency } from "../src/view";
+import { SproutView, deriveHostTransparency, deriveStageBadge } from "../src/view";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2709,7 +2709,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(sanitizeHostDisplayText("\u2800\u2800")).toBe("");
     expect(sanitizeHostDisplayText("\u{E0020}")).toBe("");
     expect(sanitizeHostDisplayText("\uFE0F")).toBe("");
-    expect(sanitizeHostDisplayText("a" + "\u0301".repeat(40)).length).toBe(3);
+    expect(sanitizeHostDisplayText("a" + "\u0301".repeat(40)).length).toBe(6);
     const transInvisible = deriveHostTransparency(
       { shared: { v: { kind: "perUser", value: "string<=40", read: "author", write: "channelMembers" } } },
       { locale: "en", authorName: "\u3164" },
@@ -2815,6 +2815,356 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         );
       });
       expect(el.textContent).toContain("更新 App 后才能使用这张卡片。");
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
+
+  it("R10: round-4 review regressions (#1 frame bleed, #3 timer clock, #4 i18n text & 48-char stage, #5 edit sync, #6 same-identity recreate, #7 malformed/revoked boundaries)", async () => {
+    await sproutCore.initEngine();
+    const listSrc = (title: string) => `
+      export const catalogVersion = "raft-ui@1";
+      export const shared = {
+        vote: { kind: "perUser", value: "string<=40", aggregate: "count", write: "channelMembers" },
+        tasks: { kind: "list", item: { text: "string<=80" }, max: 10, write: "channelMembers" },
+      };
+      export default function CardR10() {
+        const v = useShared("vote");
+        const t = useShared("tasks");
+        return (
+          <Card title=${JSON.stringify(title)}>
+            <Text data-testid="val">{v.mine ?? "none"}|{v.total}|n={t.value.length}</Text>
+            <Button data-testid="vote-a" onClick={() => v.set("A")}>Vote A</Button>
+          </Card>
+        );
+      }
+    `;
+    const listSnap = (voteMine?: string, total = 0): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq: 1,
+      lockedStates: [],
+      states: {
+        vote: { kind: "perUser", mine: voteMine ?? null, counts: voteMine ? { [voteMine]: total || 1 } : {}, total, seq: 1 },
+        tasks: {
+          kind: "list",
+          items: [{ id: "item_1", value: { text: "Milk" }, owner: "u_author", seq: 1, updatedBy: "u_author" }],
+          seq: 1,
+        },
+      },
+    });
+
+    // #1 (P7): rAF-animating Card A switched without key to Card B with slow render never leaks A's frames into B
+    {
+      const tickSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function Ticker() {
+          const [n, setN] = useState(0);
+          useEffect(() => {
+            let alive = true;
+            const step = () => {
+              if (!alive) return;
+              setN((x) => x + 1);
+              requestAnimationFrame(step);
+            };
+            const id = requestAnimationFrame(step);
+            return () => { alive = false; cancelAnimationFrame(id); };
+          }, []);
+          return <Card title="TICKING_CARD_A"><Text data-testid="val">secretA-{n}</Text></Card>;
+        }
+      `;
+      const bFrames: string[] = [];
+      const bStatics: string[] = [];
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r10_A"
+            source={tickSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(el.querySelector("h3")?.textContent).toBe("TICKING_CARD_A");
+
+      const SlowSibling = () => {
+        const end = Date.now() + 80;
+        while (Date.now() < end) {
+          /* simulate slow render window */
+        }
+        return null;
+      };
+      await act(async () => {
+        root.render(
+          <>
+            <SproutView
+              messageId="msg_r10_B"
+              source={listSrc("CARD_B")}
+              catalog={TEST_CATALOG}
+              actor={AUTHOR}
+              pool={null}
+              snapshot={listSnap()}
+              hydrateMode="auto"
+              loadCore={async () => {
+                await new Promise((r) => setTimeout(r, 40));
+                return sproutCore;
+              }}
+              onFrame={(f) => bFrames.push(JSON.stringify(f.root))}
+              onStaticSnapshot={(s) => bStatics.push(JSON.stringify(s.root))}
+            />
+            <SlowSibling />
+          </>,
+        );
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      await flushMicrotasks();
+      expect(bFrames.some((s) => s.includes("secretA") || s.includes("TICKING_CARD_A"))).toBe(false);
+      expect(bStatics.some((s) => s.includes("secretA") || s.includes("TICKING_CARD_A"))).toBe(false);
+      expect(el.querySelector("h3")?.textContent).toBe("CARD_B");
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // #3 (P8): guest `setInterval` ticks cleanly under `SproutView` with zero `>2^31` overflow timers
+    {
+      const timerSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function Clock() {
+          const [n, setN] = useState(0);
+          useEffect(() => {
+            const id = setInterval(() => setN((x) => x + 1), 40);
+            return () => clearInterval(id);
+          }, []);
+          return <Card title="Timer"><Text data-testid="val">n={n}</Text></Card>;
+        }
+      `;
+      let overflowTimers = 0;
+      const origSetTimeout = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (typeof delay === "number" && delay > 2_147_483_647) overflowTimers++;
+        return origSetTimeout(fn, delay, ...args);
+      }) as typeof globalThis.setTimeout);
+      const { root, el } = makeMount();
+      try {
+        await act(async () => {
+          root.render(
+            <SproutView
+              messageId="msg_r10_timer"
+              source={timerSrc}
+              catalog={TEST_CATALOG}
+              actor={AUTHOR}
+              pool={null}
+              hydrateMode="eager"
+              loadCore={async () => sproutCore}
+            />,
+          );
+        });
+        await new Promise((r) => setTimeout(r, 260));
+        await flushMicrotasks();
+        const match = /^n=(\d+)$/.exec(el.querySelector('[data-testid="val"]')?.textContent ?? "");
+        expect(match).not.toBeNull();
+        expect(Number(match![1])).toBeGreaterThanOrEqual(2);
+        expect(overflowTimers).toBe(0);
+      } finally {
+        spy.mockRestore();
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    }
+
+    // #4 & Kirby msg=bfe08847: legitimate complex scripts & emoji preserved identically; 48-char stage name intact
+    for (const legit of [
+      "ကျော်",
+      "အောင်ဆန်းစုကြည်",
+      "སྒྲོལ་མ",
+      "שַׁבָּת",
+      "שָּׁלוֹם",
+      "علی‌رضا",
+      "ශ්‍රීලාල්",
+      "র‍্যাব",
+      "ರ‍್ಯಾ",
+      "กิ๊ฟท์",
+      "❤️",
+      "1️⃣",
+      "👨‍👩‍👧",
+      "🏳️‍🌈",
+      "👩🏾‍💻",
+    ]) {
+      expect(sanitizeHostDisplayText(legit), `must preserve ${legit}`).toBe(legit);
+    }
+    const stage48 = "a".repeat(48);
+    expect(formatStageConfirmTitle(stage48, "en")).toBe(`Move to "${stage48}"?`);
+    expect(
+      deriveStageBadge(
+        { shared: { phase: { kind: "stage", stages: [stage48, "done"], advance: { [`${stage48}->done`]: "author" } } } },
+        { protocolVersion: 2, seq: 1, states: { phase: { kind: "stage", current: stage48, seq: 1, updatedBy: "u_author" } }, lockedStates: [] },
+      )?.label,
+    ).toBe(stage48);
+
+    // #5 (P2): `on-interaction` non-streaming edit after stream finalize re-renders & replays 1st click
+    {
+      const emitted: SharedOpRequest[] = [];
+      const { root, el } = makeMount();
+      const renderP2 = (src: string, streaming: boolean) => (
+        <SproutView
+          messageId="msg_r10_p2"
+          source={src}
+          streaming={streaming}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          snapshot={listSnap()}
+          hydrateMode="on-interaction"
+          loadCore={async () => sproutCore}
+          onSharedOp={(w) => {
+            emitted.push(w);
+          }}
+        />
+      );
+      await act(async () => {
+        root.render(renderP2(listSrc("partial"), true));
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        root.render(renderP2(listSrc("FINAL"), false));
+      });
+      await flushMicrotasks();
+      expect(el.querySelector("h3")?.textContent).toBe("FINAL");
+      await act(async () => {
+        root.render(renderP2(listSrc("EDITED"), false));
+      });
+      await flushMicrotasks();
+      expect(el.querySelector("h3")?.textContent).toBe("EDITED");
+      await act(async () => {
+        (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
+      });
+      await flushMicrotasks();
+      expect(emitted).toHaveLength(1);
+      expect(el.querySelector('[data-testid="val"]')?.textContent).toBe("A|1|n=1");
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // #6 (P1): same-identity `pool` swap outside `act` preserves clicks & snapshot updates via monotonic `runtimeGen`
+    {
+      const emitted: SharedOpRequest[] = [];
+      const { root, el } = makeMount();
+      const renderP1 = (pool: sproutCore.SandboxPool | null, snap: ViewerSnapshot) => (
+        <SproutView
+          messageId="msg_r10_p1"
+          source={listSrc("P1")}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          pool={pool}
+          snapshot={snap}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          onSharedOp={(w) => {
+            emitted.push(w);
+          }}
+        />
+      );
+      await act(async () => {
+        root.render(renderP1(null, listSnap()));
+      });
+      await flushMicrotasks();
+
+      const prevAct = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+      (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = false;
+      const pool2 = new sproutCore.SandboxPool({ maxActive: 2 });
+      try {
+        root.render(renderP1(pool2, listSnap()));
+        await new Promise((r) => setTimeout(r, 120));
+      } finally {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevAct;
+      }
+
+      await act(async () => {
+        (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
+      });
+      await flushMicrotasks();
+      expect(emitted).toHaveLength(1);
+      expect(el.querySelector('[data-testid="val"]')?.textContent).toBe("A|1|n=1");
+
+      await act(async () => {
+        root.render(renderP1(pool2, listSnap("A", 5)));
+      });
+      await flushMicrotasks();
+      expect(el.querySelector('[data-testid="val"]')?.textContent).toBe("A|5|n=1");
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // #7 (N1/E2/E3): malformed `snapshot`, revoked Proxy props, and undeclared stage badge spoof never crash host
+    {
+      const stageDecl: SproutDeclaration = {
+        shared: {
+          vote: { kind: "perUser", value: "string<=40", read: "all", write: "channelMembers" },
+          phase: { kind: "stage", stages: ["open", "closed"], advance: { "open->closed": "author" } },
+        },
+      };
+      const revoked = Proxy.revocable({} as Record<string, unknown>, {});
+      revoked.revoke();
+
+      // Undeclared stage value in snapshot falls back to declared initial stage ("open")
+      expect(
+        deriveStageBadge(stageDecl, {
+          protocolVersion: 2,
+          seq: 1,
+          states: { phase: { kind: "stage", current: "HACKED_STAGE", seq: 1, updatedBy: "u_author" } },
+          lockedStates: [],
+        })?.label,
+      ).toBe("open");
+
+      const { root, el } = makeMount();
+      for (const badSnap of [
+        {},
+        { seq: 1, states: { vote: 5 }, lockedStates: [] },
+        { seq: 1, states: { phase: null }, lockedStates: null },
+        revoked.proxy,
+      ]) {
+        await act(async () => {
+          root.render(
+            <div>
+              <p data-testid="host-alive">HOST</p>
+              <SproutView
+                messageId="msg_r10_bad_snap"
+                source={listSrc("SAFE")}
+                declaration={stageDecl}
+                catalog={TEST_CATALOG}
+                actor={AUTHOR}
+                pool={null}
+                snapshot={badSnap as unknown as ViewerSnapshot}
+                hydrateMode="eager"
+                loadCore={async () => sproutCore}
+              />
+            </div>,
+          );
+        });
+        await flushMicrotasks();
+        expect(el.querySelector('[data-testid="host-alive"]')?.textContent).toBe("HOST");
+      }
+
+      // Revoked Proxy frame & snapshot in SproutStaticView never crash host
+      await act(async () => {
+        root.render(
+          <div>
+            <p data-testid="host-static-alive">HOST</p>
+            <SproutStaticView catalog={TEST_CATALOG} frame={revoked.proxy as never} />
+            <SproutStaticView catalog={TEST_CATALOG} snapshot={revoked.proxy as never} />
+          </div>,
+        );
+      });
+      expect(el.querySelector('[data-testid="host-static-alive"]')?.textContent).toBe("HOST");
       await act(async () => {
         root.unmount();
       });

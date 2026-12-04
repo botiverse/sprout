@@ -33,18 +33,17 @@ export interface SproutFallbackViewProps {
   readonly style?: CSSProperties;
 }
 
-export function SproutFallbackView({
-  fallbackText,
-  unknownCatalogVersion = false,
-  catalogMismatchKind = "newer",
-  requiredCatalogVersion: _requiredCatalogVersion,
-  onUpdateApp,
-  showSkeleton = false,
-  locale = "en",
-  footer,
-  framed = true,
-  ...frameProps
-}: SproutFallbackViewProps): ReactNode {
+export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
+  const {
+    fallbackText,
+    unknownCatalogVersion = false,
+    catalogMismatchKind = "newer",
+    onUpdateApp,
+    showSkeleton = false,
+    locale = "en",
+    footer,
+    framed = true,
+  } = props;
   // Per raft-design#1608 & review #9: NEVER render untrusted `catalogVersion` strings into host chrome;
   // only show "Update App" when the declared version is strictly newer than the host catalog.
   const zh = locale === "zh";
@@ -94,14 +93,14 @@ export function SproutFallbackView({
         {content}
         {upgrade}
         {footer}
-        {frameProps.transparency}
+        {props.transparency}
       </>
     );
   }
 
   return (
     <SproutFrame
-      {...frameProps}
+      {...props}
       footer={
         upgrade || footer ? (
           <>

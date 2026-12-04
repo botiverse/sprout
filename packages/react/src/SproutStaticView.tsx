@@ -2,7 +2,7 @@
  * Zero-QuickJS static renderer (`<SproutStaticView>`) for Path A cached snapshots,
  * historical cards, and read-only previews. Never imports `@sprout/core` or QuickJS.
  */
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout/protocol/vnode";
 import type {
@@ -80,7 +80,11 @@ export interface SproutStaticViewProps {
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
-const useIsoLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : () => {};
+const NOOP = () => {};
+const useIsoLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : NOOP;
+const SUB = () => NOOP;
+const T = () => true;
+const F = () => false;
 
 /** Mounted INSIDE `<SproutErrorBoundary>` so any walker/renderer error stays strictly isolated from host siblings. */
 function StaticTreeBody({
@@ -108,8 +112,8 @@ function StaticTreeBody({
       return;
     }
     ev.preventDefault();
-    const id = href.slice(1);
-    if (id) ev.currentTarget.querySelector(`[id="${id.replace(/["\\]/g, "\\$&")}"]`)?.scrollIntoView?.({ block: "nearest" });
+    const t = href.length > 1 ? document.getElementById(href.slice(1)) : null;
+    if (t && ev.currentTarget.contains(t)) t.scrollIntoView?.({ block: "nearest" });
   };
   return (
     <div
@@ -141,34 +145,26 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     offlineReadOnly = false,
     linksHeld = false,
     reducedMotion = false,
-    sourceName,
-    sourceIcon,
-    scopeSeed,
-    pendingStates = EMPTY_SET,
-    pendingNodeIds = EMPTY_SET,
-    stagePendingNodeIds = EMPTY_SET,
-    onConflictDraftChange,
-    lockedStates,
-    fallbackText,
-    onUpdateApp,
     locale = "en",
     framed = true,
     fadeIn = false,
-    errorResetKey,
-    status,
-    ...frameProps
   } = props;
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
+  const isClient = useSyncExternalStore(SUB, T, F);
   const reactId = useId();
   const inspected = useMemo(
-    () => inspectStaticFrameInput(frame, snapshot, reactId, scopeSeed),
-    [frame, snapshot, reactId, scopeSeed],
+    () => inspectStaticFrameInput(frame, snapshot, reactId, props.scopeSeed),
+    [frame, snapshot, reactId, props.scopeSeed],
   );
-  const { rootNodes, catalogVersion, malformedCatalogVersion, baseScopePrefix } = inspected;
+  const { rootNodes, catalogVersion, malformedCatalogVersion, hasScopeSeed, baseScopePrefix } = inspected;
 
-  const [dedupPrefix, setDedupPrefix] = useState("");
-  const scopePrefix = dedupPrefix || baseScopePrefix;
-  const resolvedLocked = lockedStates ?? inspected.lockedStates;
+  const [clientPrefix] = useState(nextSvgScopePrefix);
+  const [dedup, setDedup] = useState(false);
+  const scopePrefix = !isClient || (hasScopeSeed && !dedup) ? baseScopePrefix : clientPrefix;
+  const resolvedLocked = props.lockedStates ?? inspected.lockedStates;
+  const pStates = props.pendingStates ?? EMPTY_SET;
+  const pNodes = props.pendingNodeIds ?? EMPTY_SET;
+  const spNodes = props.stagePendingNodeIds ?? EMPTY_SET;
 
   const ctxValue = useMemo(
     () => ({
@@ -177,13 +173,13 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
       offlineReadOnly,
       reducedMotion,
       scopeClass: `${scopePrefix}root`,
-      sourceName,
-      sourceIcon,
-      pendingStates,
-      pendingNodeIds,
-      stagePendingNodeIds,
+      sourceName: props.sourceName,
+      sourceIcon: props.sourceIcon,
+      pendingStates: pStates,
+      pendingNodeIds: pNodes,
+      stagePendingNodeIds: spNodes,
       lockedStates: resolvedLocked,
-      onConflictDraftChange,
+      onConflictDraftChange: props.onConflictDraftChange,
       linkProps: (href: string, target = "_blank") =>
         effectiveReadOnly || linksHeld || !isSafeHttpUrl(href)
           ? {}
@@ -195,33 +191,32 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
       offlineReadOnly,
       reducedMotion,
       scopePrefix,
-      sourceName,
-      sourceIcon,
-      pendingStates,
-      pendingNodeIds,
-      stagePendingNodeIds,
+      props.sourceName,
+      props.sourceIcon,
+      pStates,
+      pNodes,
+      spNodes,
       resolvedLocked,
-      onConflictDraftChange,
+      props.onConflictDraftChange,
       linksHeld,
     ],
   );
 
   useIsoLayoutEffect(() => {
-    if (!dedupPrefix && document.querySelectorAll(`.${baseScopePrefix}root`).length > 1) {
-      setDedupPrefix(nextSvgScopePrefix());
+    if (hasScopeSeed && !dedup && document.querySelectorAll(`.${baseScopePrefix}root`).length > 1) {
+      setDedup(true);
     }
-  }, [baseScopePrefix, dedupPrefix]);
+  }, [hasScopeSeed, baseScopePrefix, dedup]);
 
   const catalogCmp =
     catalogVersion !== undefined ? compareCatalogVersions(catalogVersion, catalog.version) : "match";
   if (malformedCatalogVersion || catalogCmp !== "match") {
     return (
       <SproutFallbackView
-        {...frameProps}
-        fallbackText={fallbackText}
+        {...props}
         unknownCatalogVersion={!malformedCatalogVersion}
         catalogMismatchKind={catalogCmp === "match" ? undefined : catalogCmp}
-        onUpdateApp={malformedCatalogVersion ? undefined : onUpdateApp}
+        onUpdateApp={malformedCatalogVersion ? undefined : props.onUpdateApp}
         locale={locale}
         reducedMotion={reducedMotion}
         framed={framed}
@@ -229,12 +224,12 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     );
   }
 
-  const resetKey = errorResetKey ?? frame ?? snapshot;
+  const resetKey = props.errorResetKey ?? frame ?? snapshot;
   const body = (
     <SproutViewContext.Provider value={ctxValue}>
       <StaticTreeBody
         rootNodes={rootNodes}
-        options={{ ...props, readOnly: effectiveReadOnly, linksHeld, scopePrefix }}
+        options={{ ...props, readOnly: effectiveReadOnly, linksHeld, scopePrefix, dropAuthorStyle: !hasScopeSeed && !isClient }}
         fadeIn={fadeIn}
       />
     </SproutViewContext.Provider>
@@ -242,7 +237,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
 
   if (!framed) {
     const inner = (
-      <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={resetKey}>
+      <SproutErrorBoundary fallbackText={props.fallbackText} locale={locale} resetKey={resetKey}>
         {body}
       </SproutErrorBoundary>
     );
@@ -256,14 +251,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     );
   }
   return (
-    <SproutFrame
-      {...frameProps}
-      status={status}
-      reducedMotion={reducedMotion}
-      fallbackText={fallbackText}
-      locale={locale}
-      errorResetKey={resetKey}
-    >
+    <SproutFrame {...props} reducedMotion={reducedMotion} locale={locale} errorResetKey={resetKey}>
       {body}
     </SproutFrame>
   );

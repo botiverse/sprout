@@ -302,8 +302,12 @@ export const NAME_SCOPED_HTML_TAGS: ReadonlySet<string> = new Set([
   "details",
 ]);
 
-/** Max total expanded DOM instances permitted from SVG `<use>` references inside a single card. */
+/** Max total expanded geometry/node cost permitted from SVG `<use>` and `clipPath` references inside a single card. */
 export const MAX_SVG_USE_EXPANDED = 4_000;
+/** Max length of SVG `<path d>` and `<polygon>/<polyline points>` geometry attributes. */
+export const MAX_SVG_PATH_D_CHARS = 4_096;
+/** Max length of a final prefixed DOM element `id` (prefix + raw author id; zero hashing). */
+export const MAX_SCOPED_ELEMENT_ID_CHARS = 128;
 
 export const ID_LIST_HTML_ATTRS: ReadonlySet<string> = new Set([
   "htmlFor",
@@ -318,7 +322,7 @@ export const ID_LIST_HTML_ATTRS: ReadonlySet<string> = new Set([
   "headers",
 ]);
 
-/** Controlled SVG tags permitted in V2 VNode trees (no script/foreignObject/SMIL/image/feImage). */
+/** Controlled SVG tags permitted in V2 VNode trees (no script/foreignObject/SMIL/image/feImage/pattern/mask/marker). */
 export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
   "svg",
   "g",
@@ -326,9 +330,6 @@ export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
   "symbol",
   "use",
   "clipPath",
-  "mask",
-  "pattern",
-  "marker",
   "linearGradient",
   "radialGradient",
   "stop",
@@ -351,7 +352,6 @@ export const SVG_FRAGMENT_REF_TAGS: ReadonlySet<string> = new Set([
   "use",
   "linearGradient",
   "radialGradient",
-  "pattern",
   "textPath",
 ]);
 
@@ -397,17 +397,6 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "fillRule",
   "clipRule",
   "clipPath",
-  "mask",
-  "markerStart",
-  "markerMid",
-  "markerEnd",
-  "patternUnits",
-  "patternContentUnits",
-  "markerWidth",
-  "markerHeight",
-  "refX",
-  "refY",
-  "orient",
   "startOffset",
   "transform",
   "textAnchor",
@@ -452,8 +441,6 @@ const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
 const SAFE_ELEMENT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-/** Reserved for internal `scopeElementId` long-ID hashes (`${prefix}h_<16hex>`). Author IDs matching this are forbidden. */
-const FORGED_HASH_ID_RE = /^h_[0-9a-f]{16}$/i;
 const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
 const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const SAFE_NAMED_COLOR_RE = /^[a-z]{3,20}$/;
@@ -573,6 +560,10 @@ export interface VNodeLimits {
   readonly maxNodes?: number;
   /** Allow `https://` image `src` URLs in addition to bounded inline PNG/JPEG/WebP data URLs (default `false`). */
   readonly allowExternalImageUrls?: boolean;
+  /** Skip per-root `analyzeSvgRefGraph` when the caller already analyzed the full root list together. */
+  readonly skipSvgRefGraph?: boolean;
+  /** Optional DOM ID scope prefix applied by the renderer, so uniqueness is verified on final DOM IDs. */
+  readonly scopePrefix?: string;
   readonly onTruncated?: (kind: "props" | "events" | "slots", count: number, limit: number) => void;
 }
 
@@ -603,7 +594,7 @@ export function isSafeHtmlAttrKey(key: string): boolean {
 }
 
 export function isSafeElementId(raw: string): boolean {
-  return typeof raw === "string" && SAFE_ELEMENT_ID_RE.test(raw) && !FORGED_HASH_ID_RE.test(raw);
+  return typeof raw === "string" && SAFE_ELEMENT_ID_RE.test(raw);
 }
 
 export function isSafeLocalHashRef(raw: string): boolean {
@@ -623,15 +614,26 @@ export function sanitizeClassName(
   return classOf ? tokens.map(classOf).join(" ") : tokens.join(" ");
 }
 
-export function scopeElementId(prefix: string, rawId: string): string | null {
+/**
+ * Strictly injective per-mount element ID prefixing (zero hashing — prevents birthday/FNV
+ * collisions between distinct author IDs). Rejects IDs whose prefixed form exceeds `maxScopedLen`.
+ */
+export function scopeElementId(
+  prefix: string,
+  rawId: string,
+  maxScopedLen = MAX_SCOPED_ELEMENT_ID_CHARS,
+): string | null {
   if (!isSafeElementId(rawId)) return null;
-  if (!prefix) return rawId;
+  if (!prefix) return rawId.length <= maxScopedLen ? rawId : null;
   const scoped = `${prefix}${rawId}`;
-  if (scoped.length <= 64 && SAFE_ELEMENT_ID_RE.test(scoped)) return scoped;
-  return `${prefix}h_${computeSourceHash(rawId)}`;
+  return scoped.length <= maxScopedLen ? scoped : null;
 }
 
-export function scopeIdList(raw: string, prefix: string): string {
+export function scopeIdList(
+  raw: string,
+  prefix: string,
+  maxScopedLen = MAX_SCOPED_ELEMENT_ID_CHARS,
+): string {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 1_024 || hasLoneSurrogate(raw)) {
     return "";
   }
@@ -640,7 +642,7 @@ export function scopeIdList(raw: string, prefix: string): string {
   const out: string[] = [];
   let len = 0;
   for (const id of ids) {
-    const mapped = prefix ? scopeElementId(prefix, id) : id;
+    const mapped = prefix ? scopeElementId(prefix, id, maxScopedLen) : id;
     if (!mapped) continue;
     const extra = (out.length > 0 ? 1 : 0) + mapped.length;
     if (len + extra > 1_024) break;
@@ -659,13 +661,11 @@ const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "className",
   "href",
   "clipPath",
-  "mask",
-  "markerStart",
-  "markerMid",
-  "markerEnd",
   "fill",
   "stroke",
   "stopColor",
+  "d",
+  "points",
 ]);
 
 function isSafeSvgPropValue(key: string, value: unknown, tag?: string): boolean {
@@ -679,16 +679,13 @@ function isSafeSvgPropValue(key: string, value: unknown, tag?: string): boolean 
   if (typeof value !== "string") return false;
   if (value.length > 8_192 || hasLoneSurrogate(value)) return false;
 
+  if (key === "d" || key === "points") {
+    return value.length <= MAX_SVG_PATH_D_CHARS && !/url\s*\(/i.test(value) && !hasDangerousScheme(value);
+  }
   if (key === "href") {
     return Boolean(tag && SVG_FRAGMENT_REF_TAGS.has(tag)) && isSafeLocalHashRef(value.trim());
   }
-  if (
-    key === "clipPath" ||
-    key === "mask" ||
-    key === "markerStart" ||
-    key === "markerMid" ||
-    key === "markerEnd"
-  ) {
+  if (key === "clipPath") {
     if (value.length > MAX_SVG_PAINT_LENGTH) return false;
     const m = SAFE_LOCAL_URL_REF_RE.exec(value.trim());
     return Boolean(m && isSafeElementId(m[1]!));
@@ -968,24 +965,9 @@ export function prepareHtmlRenderProps(
   };
 }
 
-const SVG_CONTAINER_TAGS: ReadonlySet<string> = new Set([
-  "marker",
-  "mask",
-  "pattern",
-  "clipPath",
-]);
+const SVG_CONTAINER_TAGS: ReadonlySet<string> = new Set(["clipPath"]);
 const SVG_GRADIENT_TAGS: ReadonlySet<string> = new Set(["linearGradient", "radialGradient"]);
-const SVG_REF_ATTR_NAMES: readonly string[] = [
-  "clipPath",
-  "mask",
-  "markerStart",
-  "markerMid",
-  "markerEnd",
-  "fill",
-  "stroke",
-  "stopColor",
-  "filter",
-];
+const SVG_PAINT_ATTR_NAMES: readonly string[] = ["fill", "stroke", "stopColor"];
 
 export interface SvgRefAnalysis {
   readonly duplicateIds: ReadonlySet<string>;
@@ -999,27 +981,41 @@ export interface SvgRefAnalysis {
   readonly hasUnsafeSvgRef: boolean;
 }
 
+function nodeGeometryCost(props: Record<string, unknown> | null): number {
+  let cost = 1;
+  if (!props) return cost;
+  if (typeof props.d === "string") cost += Math.ceil(props.d.length / 32);
+  if (typeof props.points === "string") cost += Math.ceil(props.points.length / 32);
+  return cost;
+}
+
+function isClipPathStyleKey(styleKey: string): boolean {
+  const lower = styleKey.toLowerCase();
+  return lower === "clippath" || lower === "clip-path" || lower === "-webkit-clip-path" || lower === "webkitclippath";
+}
+
 /**
  * Unified SVG reference graph & duplicate-ID analyzer across an entire card tree (HTML, SVG,
  * catalog components, slots, inline `style`, and `<style>` blocks).
  *
- * Enforces:
- * 1. Unique element `id`s across the entire card (both raw and scoped); any duplicated or
- *    forged (`h_<16-hex>`) ID is stripped from every owner and removed from resolution.
- * 2. Unresolved SVG fragment references (`use href`, `marker*`, `mask`, `clipPath`, `fill`,
- *    `stroke`, `stopColor`, `filter`, `<pattern href>`, `<textPath href>`, gradient `href`,
- *    inline `style` `url(#...)`, `<style>` `url(#...)`) are dropped rather than skipped.
- * 3. Depth-1 container invariant: inside any SVG container (`marker`, `mask`, `pattern`,
- *    `clipPath`, or any subtree targeted by `<use>`), neither `<use>` nor any reference to a
- *    container is permitted (only acyclic `<linearGradient>`/`<radialGradient>` refs).
- * 4. `<style>` `url(#...)` may only reference acyclic SVG gradients (never containers, because
- *    stylesheet rules can match elements inside containers).
- * 5. Linear `<use>` expansion budget capped at `maxUseExpanded` (default `MAX_SVG_USE_EXPANDED`).
+ * Enforces (after removing inherited container tags `pattern`/`mask`/`marker`):
+ * 1. Unique element `id`s on the final prefixed DOM ID (zero hashing): keeps the FIRST owner
+ *    in document order and strips duplicate `id`s from later owners (safe against decoy bombs
+ *    while preserving legitimate repeated SVGO/Figma `<linearGradient id="paint0">` icons).
+ * 2. `fill` / `stroke` / `stopColor` `url(#...)` may ONLY point to safe acyclic SVG gradients.
+ * 3. `clipPath` / inline `style.clipPath` `url(#...)` may ONLY point to a leaf `<clipPath>`
+ *    (no `<use>`, no nested `<clipPath>` or clip-path refs inside it).
+ * 4. `<use href="#...">` targets may NOT contain `<use>`; they MAY reference safe gradients
+ *    and safe leaf `<clipPath>` (or embed a leaf `<clipPath>`), with full geometry cost charged.
+ * 5. `<style>` `url(#...)` may ONLY target safe acyclic SVG gradients.
+ * 6. Combined expanded geometry/node cost across ALL `<use>` and `clipPath` references is capped
+ *    at `maxUseExpanded` (default `MAX_SVG_USE_EXPANDED = 4,000`).
  */
 export function analyzeSvgRefGraph(
   roots: unknown,
   scopePrefix = "",
   maxUseExpanded = MAX_SVG_USE_EXPANDED,
+  maxScopedIdLen = MAX_SCOPED_ELEMENT_ID_CHARS,
 ): SvgRefAnalysis {
   const duplicateIds = new Set<string>();
   const duplicateIdNodes = new WeakSet<object>();
@@ -1036,7 +1032,7 @@ export function analyzeSvgRefGraph(
     readonly el: Record<string, unknown>;
     readonly tag: string;
     readonly inSvg: boolean;
-    readonly inContainer: boolean;
+    readonly inClipPath: boolean;
     readonly parentEl: Record<string, unknown> | null;
     readonly props: Record<string, unknown> | null;
   }
@@ -1044,49 +1040,50 @@ export function analyzeSvgRefGraph(
   const entries: IndexedNode[] = [];
   const entryByEl = new WeakMap<object, IndexedNode>();
   const styleEntries: Array<{ readonly el: Record<string, unknown>; readonly css: string }> = [];
-  const rawIdOwners = new Map<string, IndexedNode[]>();
-  const scopedIdOwners = new Map<string, IndexedNode[]>();
+  const byId = new Map<string, IndexedNode>();
+  const seenScopedIds = new Set<string>();
+  const gradientHref = new Map<string, string>();
 
   let visited = 0;
   const indexTree = (
     node: unknown,
     depth: number,
     inSvg: boolean,
-    inContainer: boolean,
+    inClipPath: boolean,
     parentEl: Record<string, unknown> | null,
   ): void => {
     if (depth > MAX_VNODE_DEPTH || ++visited > MAX_VNODE_COUNT * 2 || !isPlainObject(node)) return;
     if (hasAnyOwnAccessor(node) !== null) return;
     const tag = typeof node.tag === "string" ? node.tag : "";
     const nowSvg = inSvg || tag === "svg";
-    const nowContainer = inContainer || (nowSvg && SVG_CONTAINER_TAGS.has(tag));
+    const nowClipPath = inClipPath || (nowSvg && SVG_CONTAINER_TAGS.has(tag));
     const props = isPlainObject(node.props) && hasAnyOwnAccessor(node.props) === null ? node.props : null;
 
-    const entry: IndexedNode = { el: node, tag, inSvg: nowSvg, inContainer: nowContainer, parentEl, props };
+    const entry: IndexedNode = { el: node, tag, inSvg: nowSvg, inClipPath: nowClipPath, parentEl, props };
     entries.push(entry);
     entryByEl.set(node, entry);
 
     if (props && typeof props.id === "string") {
       const rawId = props.id;
-      if (!isSafeElementId(rawId)) {
+      const scoped = scopeElementId(scopePrefix, rawId, maxScopedIdLen);
+      if (!scoped) {
         duplicateIdNodes.add(node);
         issueCount++;
         hasUnsafeSvgRef = true;
+      } else if (byId.has(rawId) || seenScopedIds.has(scoped)) {
+        // Keep FIRST occurrence in document order; strip duplicate `id` from later elements.
+        duplicateIds.add(rawId);
+        duplicateIdNodes.add(node);
+        hasDuplicateId = true;
+        issueCount++;
       } else {
-        let rList = rawIdOwners.get(rawId);
-        if (!rList) {
-          rList = [];
-          rawIdOwners.set(rawId, rList);
-        }
-        rList.push(entry);
-        const scoped = scopePrefix ? scopeElementId(scopePrefix, rawId) : rawId;
-        if (scoped) {
-          let sList = scopedIdOwners.get(scoped);
-          if (!sList) {
-            sList = [];
-            scopedIdOwners.set(scoped, sList);
+        byId.set(rawId, entry);
+        seenScopedIds.add(scoped);
+        if (nowSvg && SVG_GRADIENT_TAGS.has(tag) && typeof props.href === "string") {
+          const m = SAFE_LOCAL_HASH_RE.exec(props.href.trim());
+          if (m && isSafeElementId(m[1]!)) {
+            gradientHref.set(rawId, m[1]!);
           }
-          sList.push(entry);
         }
       }
     }
@@ -1111,7 +1108,7 @@ export function analyzeSvgRefGraph(
       const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
       for (let i = 0; i < lim; i++) {
         if (!hasArrayIndexAccessor(node.children, i)) {
-          indexTree(node.children[i], depth + 1, nowSvg, nowContainer, node);
+          indexTree(node.children[i], depth + 1, nowSvg, nowClipPath, node);
         }
       }
     }
@@ -1136,41 +1133,6 @@ export function analyzeSvgRefGraph(
     }
   } else {
     indexTree(roots, 0, false, false, null);
-  }
-
-  // Pass 2: strip duplicated raw or scoped IDs from ALL owners and exclude them from `byId`.
-  for (const [rawId, owners] of rawIdOwners) {
-    if (owners.length > 1) {
-      duplicateIds.add(rawId);
-      hasDuplicateId = true;
-      issueCount++;
-      for (const o of owners) duplicateIdNodes.add(o.el);
-    }
-  }
-  for (const [, owners] of scopedIdOwners) {
-    if (owners.length > 1) {
-      hasDuplicateId = true;
-      issueCount++;
-      for (const o of owners) {
-        duplicateIdNodes.add(o.el);
-        if (o.props && typeof o.props.id === "string") duplicateIds.add(o.props.id);
-      }
-    }
-  }
-
-  const byId = new Map<string, IndexedNode>();
-  const gradientHref = new Map<string, string>();
-  for (const [rawId, owners] of rawIdOwners) {
-    if (owners.length !== 1) continue;
-    const only = owners[0]!;
-    if (duplicateIdNodes.has(only.el)) continue;
-    byId.set(rawId, only);
-    if (only.inSvg && SVG_GRADIENT_TAGS.has(only.tag) && only.props && typeof only.props.href === "string") {
-      const m = SAFE_LOCAL_HASH_RE.exec(only.props.href.trim());
-      if (m && isSafeElementId(m[1]!)) {
-        gradientHref.set(rawId, m[1]!);
-      }
-    }
   }
 
   const markProp = (el: object, key: string) => {
@@ -1243,53 +1205,134 @@ export function analyzeSvgRefGraph(
     return ok;
   };
 
-  const useTargetCache = new Map<string, { readonly safe: boolean; readonly size: number }>();
-  const inspectUseTarget = (
+  /** Inspects a `<clipPath>` subtree to verify it is a pure leaf clipPath (no `<use>`, no clipPath refs). */
+  const inspectLeafClipSubtree = (
     node: Record<string, unknown>,
     depth: number,
-  ): { readonly safe: boolean; readonly size: number } => {
-    if (depth > MAX_VNODE_DEPTH) return { safe: false, size: maxUseExpanded + 1 };
+    isRootClip: boolean,
+  ): { readonly safe: boolean; readonly cost: number } => {
+    if (depth > MAX_VNODE_DEPTH) return { safe: false, cost: maxUseExpanded + 1 };
     const tag = typeof node.tag === "string" ? node.tag : "";
-    if (tag === "use" || SVG_CONTAINER_TAGS.has(tag)) {
-      return { safe: false, size: 1 };
+    if (tag === "use" || (!isRootClip && SVG_CONTAINER_TAGS.has(tag))) {
+      return { safe: false, cost: 1 };
     }
     const props = isPlainObject(node.props) && hasAnyOwnAccessor(node.props) === null ? node.props : null;
     if (props) {
-      // Any `href` inside a `<use>` target (except safe gradient-to-gradient) is forbidden.
       if (typeof props.href === "string") {
         const m = SAFE_LOCAL_HASH_RE.exec(props.href.trim());
-        if (
-          !SVG_GRADIENT_TAGS.has(tag) ||
-          !m ||
-          !isSafeElementId(m[1]!) ||
-          !isGradientChainSafe(m[1]!)
-        ) {
-          return { safe: false, size: 1 };
+        if (!SVG_GRADIENT_TAGS.has(tag) || !m || !isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!)) {
+          return { safe: false, cost: 1 };
         }
       }
-      // Any SVG reference prop inside a `<use>` target MUST target a safe gradient (never a container/unresolved!).
-      for (const attr of SVG_REF_ATTR_NAMES) {
+      if (typeof props.clipPath === "string") return { safe: false, cost: 1 };
+      for (const attr of SVG_PAINT_ATTR_NAMES) {
         const raw = props[attr];
         if (typeof raw !== "string") continue;
         const m = SAFE_LOCAL_URL_REF_RE.exec(raw.trim());
-        if (!m) continue;
-        if (!isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!)) {
-          return { safe: false, size: 1 };
+        if (m && (!isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!))) {
+          return { safe: false, cost: 1 };
         }
       }
-      // Any inline `style` `url(#...)` inside a `<use>` target MUST target a safe gradient.
       if (isPlainObject(props.style) && hasAnyOwnAccessor(props.style) === null) {
         for (const sv of Object.values(props.style)) {
           if (typeof sv !== "string") continue;
           for (const refId of extractLocalCssUrlIds(sv)) {
-            if (!isGradientChainSafe(refId)) {
-              return { safe: false, size: 1 };
+            if (!isGradientChainSafe(refId)) return { safe: false, cost: 1 };
+          }
+        }
+      }
+    }
+    let cost = nodeGeometryCost(props);
+    if (cost > maxUseExpanded) return { safe: false, cost };
+    if (Array.isArray(node.children)) {
+      const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
+      for (let i = 0; i < lim; i++) {
+        if (hasArrayIndexAccessor(node.children, i)) continue;
+        const c = node.children[i];
+        if (!isPlainObject(c)) continue;
+        const sub = inspectLeafClipSubtree(c, depth + 1, false);
+        if (!sub.safe) return { safe: false, cost };
+        cost += sub.cost;
+        if (cost > maxUseExpanded) return { safe: false, cost };
+      }
+    }
+    return { safe: true, cost };
+  };
+
+  const clipPathCache = new Map<string, { readonly safe: boolean; readonly cost: number }>();
+  const inspectClipPathById = (clipId: string): { readonly safe: boolean; readonly cost: number } => {
+    const cached = clipPathCache.get(clipId);
+    if (cached) return cached;
+    const t = byId.get(clipId);
+    const res =
+      !t || !t.inSvg || t.tag !== "clipPath"
+        ? { safe: false, cost: 1 }
+        : inspectLeafClipSubtree(t.el, 0, true);
+    clipPathCache.set(clipId, res);
+    return res;
+  };
+
+  const useTargetCache = new Map<string, { readonly safe: boolean; readonly cost: number }>();
+  const inspectUseTarget = (
+    node: Record<string, unknown>,
+    depth: number,
+  ): { readonly safe: boolean; readonly cost: number } => {
+    if (depth > MAX_VNODE_DEPTH) return { safe: false, cost: maxUseExpanded + 1 };
+    const tag = typeof node.tag === "string" ? node.tag : "";
+    if (tag === "use") return { safe: false, cost: 1 };
+    // Inline `<clipPath>` inside a `<use>` target (common in SVGO/Figma exports) is allowed if leaf-only.
+    if (tag === "clipPath") return inspectLeafClipSubtree(node, depth, true);
+
+    const props = isPlainObject(node.props) && hasAnyOwnAccessor(node.props) === null ? node.props : null;
+    let cost = nodeGeometryCost(props);
+    if (cost > maxUseExpanded) return { safe: false, cost };
+
+    if (props) {
+      if (typeof props.href === "string") {
+        const m = SAFE_LOCAL_HASH_RE.exec(props.href.trim());
+        if (!SVG_GRADIENT_TAGS.has(tag) || !m || !isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!)) {
+          return { safe: false, cost: 1 };
+        }
+      }
+      if (typeof props.clipPath === "string") {
+        const m = SAFE_LOCAL_URL_REF_RE.exec(props.clipPath.trim());
+        if (!m || !isSafeElementId(m[1]!)) return { safe: false, cost: 1 };
+        const cpTarget = byId.get(m[1]!);
+        const cpInfo = inspectClipPathById(m[1]!);
+        if (!cpTarget || !cpInfo.safe || isAncestor(cpTarget.el, node)) {
+          return { safe: false, cost: 1 };
+        }
+        cost += cpInfo.cost;
+        if (cost > maxUseExpanded) return { safe: false, cost };
+      }
+      for (const attr of SVG_PAINT_ATTR_NAMES) {
+        const raw = props[attr];
+        if (typeof raw !== "string") continue;
+        const m = SAFE_LOCAL_URL_REF_RE.exec(raw.trim());
+        if (m && (!isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!))) {
+          return { safe: false, cost: 1 };
+        }
+      }
+      if (isPlainObject(props.style) && hasAnyOwnAccessor(props.style) === null) {
+        for (const [sk, sv] of Object.entries(props.style)) {
+          if (typeof sv !== "string") continue;
+          const isClip = isClipPathStyleKey(sk);
+          for (const refId of extractLocalCssUrlIds(sv)) {
+            if (isClip) {
+              const cpTarget = byId.get(refId);
+              const cpInfo = inspectClipPathById(refId);
+              if (!cpTarget || !cpInfo.safe || isAncestor(cpTarget.el, node)) {
+                return { safe: false, cost: 1 };
+              }
+              cost += cpInfo.cost;
+              if (cost > maxUseExpanded) return { safe: false, cost };
+            } else if (!isGradientChainSafe(refId)) {
+              return { safe: false, cost: 1 };
             }
           }
         }
       }
     }
-    let size = 1;
     if (Array.isArray(node.children)) {
       const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
       for (let i = 0; i < lim; i++) {
@@ -1297,24 +1340,25 @@ export function analyzeSvgRefGraph(
         const c = node.children[i];
         if (!isPlainObject(c)) continue;
         const sub = inspectUseTarget(c, depth + 1);
-        if (!sub.safe) return { safe: false, size };
-        size += sub.size;
-        if (size > maxUseExpanded) return { safe: false, size };
+        if (!sub.safe) return { safe: false, cost };
+        cost += sub.cost;
+        if (cost > maxUseExpanded) return { safe: false, cost };
       }
     }
-    return { safe: true, size };
+    return { safe: true, cost };
   };
 
-  // Pass 3: validate `<use>`, SVG fragment refs, SVG paint/container attrs, inline `style`, and `<style>`.
-  let totalUseExpanded = 0;
+  // Pass 2: validate `<use>`, SVG fragment refs, `clipPath`, paint attrs, inline `style`, and `<style>`.
+  let totalExpandedCost = 0;
   for (const entry of entries) {
-    const { el, tag, inSvg, inContainer, props } = entry;
+    const { el, tag, inSvg, inClipPath, props } = entry;
 
     if (inSvg && tag === "use") {
-      if (inContainer) {
+      if (inClipPath) {
         unsafeUseNodes.add(el);
         issueCount++;
         hasUnsafeSvgRef = true;
+        continue;
       } else {
         const rawHref = props && typeof props.href === "string" ? props.href.trim() : "";
         const m = SAFE_LOCAL_HASH_RE.exec(rawHref);
@@ -1324,29 +1368,31 @@ export function analyzeSvgRefGraph(
           unsafeUseNodes.add(el);
           issueCount++;
           hasUnsafeSvgRef = true;
+          continue;
         } else {
           let info = useTargetCache.get(targetId);
           if (!info) {
             info = inspectUseTarget(target.el, 0);
             useTargetCache.set(targetId, info);
           }
-          if (!info.safe || totalUseExpanded + info.size > maxUseExpanded) {
+          if (!info.safe || totalExpandedCost + info.cost > maxUseExpanded) {
             unsafeUseNodes.add(el);
             issueCount++;
             hasUnsafeSvgRef = true;
+            continue;
           } else {
-            totalUseExpanded += info.size;
+            totalExpandedCost += info.cost;
           }
         }
       }
-      continue;
+      // Fall through so safe `<use>` elements still have their own `clipPath`, paint attrs, and `style` checked.
     }
 
     if (!props) continue;
 
     if (inSvg) {
-      // Non-`<use>` fragment `href` (`pattern`, `textPath`, `linearGradient`, `radialGradient`)
-      if (typeof props.href === "string" && SVG_FRAGMENT_REF_TAGS.has(tag)) {
+      // Non-`<use>` fragment `href` (`textPath`, `linearGradient`, `radialGradient`)
+      if (tag !== "use" && typeof props.href === "string" && SVG_FRAGMENT_REF_TAGS.has(tag)) {
         const m = SAFE_LOCAL_HASH_RE.exec(props.href.trim());
         const targetId = m && isSafeElementId(m[1]!) ? m[1]! : null;
         const target = targetId ? byId.get(targetId) : undefined;
@@ -1355,27 +1401,39 @@ export function analyzeSvgRefGraph(
         } else if (SVG_GRADIENT_TAGS.has(tag)) {
           if (!isGradientChainSafe(targetId)) markProp(el, "href");
         } else if (tag === "textPath") {
-          if (inContainer || target.tag !== "path") markProp(el, "href");
+          if (inClipPath || target.tag !== "path") markProp(el, "href");
         } else {
-          // `<pattern href="#...">` — `<pattern>` is a container, so referencing another pattern is depth > 1.
           markProp(el, "href");
         }
       }
 
-      // SVG container & paint `url(#...)` attributes
-      for (const attr of SVG_REF_ATTR_NAMES) {
+      // `clipPath="url(#...)"` — must target a safe leaf `<clipPath>` within card ref budget
+      if (typeof props.clipPath === "string") {
+        const m = SAFE_LOCAL_URL_REF_RE.exec(props.clipPath.trim());
+        const targetId = m && isSafeElementId(m[1]!) ? m[1]! : null;
+        const target = targetId ? byId.get(targetId) : undefined;
+        const cpInfo = targetId ? inspectClipPathById(targetId) : null;
+        if (
+          inClipPath ||
+          !targetId ||
+          !target ||
+          !cpInfo?.safe ||
+          isAncestor(target.el, el) ||
+          totalExpandedCost + cpInfo.cost > maxUseExpanded
+        ) {
+          markProp(el, "clipPath");
+        } else {
+          totalExpandedCost += cpInfo.cost;
+        }
+      }
+
+      // `fill` / `stroke` / `stopColor` `url(#...)` — strictly acyclic SVG gradients only
+      for (const attr of SVG_PAINT_ATTR_NAMES) {
         const raw = props[attr];
         if (typeof raw !== "string") continue;
         const m = SAFE_LOCAL_URL_REF_RE.exec(raw.trim());
         if (!m) continue;
-        const targetId = m[1]!;
-        const target = isSafeElementId(targetId) ? byId.get(targetId) : undefined;
-        if (!target || !target.inSvg) {
-          markProp(el, attr);
-        } else if (SVG_GRADIENT_TAGS.has(target.tag)) {
-          if (!isGradientChainSafe(targetId)) markProp(el, attr);
-        } else if (inContainer || isAncestor(target.el, el)) {
-          // Container-in-container (`marker`/`mask`/`pattern`/`clipPath` referencing another container) -> forbidden!
+        if (!isSafeElementId(m[1]!) || !isGradientChainSafe(m[1]!)) {
           markProp(el, attr);
         }
       }
@@ -1386,18 +1444,24 @@ export function analyzeSvgRefGraph(
       for (const [sk, sv] of Object.entries(props.style)) {
         if (typeof sv !== "string") continue;
         const ids = extractLocalCssUrlIds(sv);
+        if (ids.length === 0) continue;
+        const isClip = isClipPathStyleKey(sk);
         for (const targetId of ids) {
-          const target = byId.get(targetId);
-          if (!target || !target.inSvg) {
-            markStyleProp(el, sk);
-            break;
-          }
-          if (SVG_GRADIENT_TAGS.has(target.tag)) {
-            if (!isGradientChainSafe(targetId)) {
+          if (isClip) {
+            const target = byId.get(targetId);
+            const cpInfo = inspectClipPathById(targetId);
+            if (
+              inClipPath ||
+              !target ||
+              !cpInfo.safe ||
+              isAncestor(target.el, el) ||
+              totalExpandedCost + cpInfo.cost > maxUseExpanded
+            ) {
               markStyleProp(el, sk);
               break;
             }
-          } else if (inContainer || isAncestor(target.el, el)) {
+            totalExpandedCost += cpInfo.cost;
+          } else if (!isGradientChainSafe(targetId)) {
             markStyleProp(el, sk);
             break;
           }
@@ -1406,7 +1470,7 @@ export function analyzeSvgRefGraph(
     }
   }
 
-  // Pass 4: `<style>` `url(#...)` rules — may ONLY target acyclic SVG gradients (never containers or unresolved IDs).
+  // Pass 3: `<style>` `url(#...)` rules — strictly acyclic SVG gradients only.
   for (const st of styleEntries) {
     for (const targetId of extractLocalCssUrlIds(st.css)) {
       if (!isGradientChainSafe(targetId)) {
@@ -1551,76 +1615,6 @@ export function scopeStyleChildren(
   return `@layer sprout-host,sprout-guest;\n@layer sprout-guest{\n${scoped.css}\n}`;
 }
 
-/**
- * Derives a deterministic, SSR-hydration-safe per-mount scope prefix (`sp_<hash>_<id>_`)
- * combining explicit `scopeSeed` / `messageId` / `sourceHash` or a data-only (zero-getter)
- * structural fingerprint of `rootNodes` with React's `useId()` output.
- */
-export function deriveVNodeScopePrefix(
-  rawReactId: string,
-  scopeSeed: string | undefined,
-  safeFrame: Record<string, unknown> | null,
-  safeSnapshot: Record<string, unknown> | null,
-  rootNodes: readonly VNode[],
-): string {
-  const cleanId = rawReactId.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0";
-  const shortId = cleanId.length > 12 ? computeSourceHash(cleanId).slice(0, 8) : cleanId;
-  const readStr = (obj: Record<string, unknown> | null, key: string): string => {
-    if (!obj) return "";
-    try {
-      const d = Object.getOwnPropertyDescriptor(obj, key);
-      return d && "value" in d && typeof d.value === "string" ? d.value : "";
-    } catch {
-      return "";
-    }
-  };
-  let seed =
-    scopeSeed ||
-    readStr(safeFrame, "messageId") ||
-    readStr(safeSnapshot, "messageId") ||
-    readStr(safeFrame, "sourceHash") ||
-    readStr(safeSnapshot, "sourceHash");
-  if (!seed && rootNodes.length > 0) {
-    let fp = "";
-    let left = 24;
-    const walk = (list: readonly unknown[]): void => {
-      for (let i = 0; i < list.length && left > 0; i++) {
-        const d = Object.getOwnPropertyDescriptor(list, i);
-        const n = d && "value" in d ? d.value : undefined;
-        if (typeof n === "string") {
-          fp += n.slice(0, 48);
-          continue;
-        }
-        if (!isPlainObject(n)) continue;
-        left--;
-        const tag = readStr(n, "tag");
-        const id = readStr(n, "id");
-        if (tag) fp += `|${tag}`;
-        if (id) fp += `:${id}`;
-        const kd = Object.getOwnPropertyDescriptor(n, "children");
-        const kids = kd && "value" in kd ? kd.value : undefined;
-        if (Array.isArray(kids)) {
-          fp += `[${kids.length}`;
-          if (tag === "style") {
-            const c0 = Object.getOwnPropertyDescriptor(kids, 0);
-            if (c0 && "value" in c0 && typeof c0.value === "string") fp += c0.value.slice(0, 128);
-          } else {
-            walk(kids);
-          }
-          fp += "]";
-        }
-      }
-    };
-    try {
-      walk(rootNodes);
-    } catch {
-      // Ignore hostile proxies.
-    }
-    seed = fp;
-  }
-  return seed ? `sp_${computeSourceHash(seed).slice(0, 8)}_${shortId}_` : `sp_${shortId}_`;
-}
-
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 export interface InspectedStaticFrameInput {
@@ -1628,12 +1622,16 @@ export interface InspectedStaticFrameInput {
   readonly catalogVersion: string | undefined;
   readonly malformedCatalogVersion: boolean;
   readonly lockedStates: ReadonlySet<string>;
+  /** True when an explicit `scopeSeed` / `messageId` / `sourceHash` seed is present (required for SSR `<style>`). */
+  readonly hasScopeSeed: boolean;
+  /** Deterministic SSR-hydration-safe prefix derived strictly from explicit seed + `useId()` (never tree content). */
   readonly baseScopePrefix: string;
 }
 
 /**
  * Defensively inspects untrusted `frame`/`snapshot` props using own data descriptors only
- * (zero getter invocations) and derives a deterministic SSR-hydration-safe `baseScopePrefix`.
+ * (zero getter invocations) and derives a deterministic SSR-hydration-safe `baseScopePrefix`
+ * strictly from explicit `scopeSeed` / `messageId` / `sourceHash` + React `useId()`.
  */
 export function inspectStaticFrameInput(
   frame: unknown,
@@ -1649,6 +1647,10 @@ export function inspectStaticFrameInput(
     } catch {
       return undefined;
     }
+  };
+  const readStr = (obj: Record<string, unknown> | null, key: string): string => {
+    const v = readOwn(obj, key);
+    return typeof v === "string" ? v : "";
   };
   const safeFrame = isPlainObject(frame) ? frame : null;
   const safeSnapshot = isPlainObject(snapshot) ? snapshot : null;
@@ -1682,18 +1684,25 @@ export function inspectStaticFrameInput(
     // Ignore hostile proxy traps on untrusted array length/indices.
   }
 
-  const baseScopePrefix = deriveVNodeScopePrefix(
-    rawReactId,
-    scopeSeed,
-    safeFrame,
-    safeSnapshot,
-    rootNodes,
-  );
+  const cleanId = rawReactId.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0";
+  const shortId = cleanId.length > 12 ? computeSourceHash(cleanId).slice(0, 8) : cleanId;
+  const seed =
+    scopeSeed ||
+    readStr(safeFrame, "messageId") ||
+    readStr(safeSnapshot, "messageId") ||
+    readStr(safeFrame, "sourceHash") ||
+    readStr(safeSnapshot, "sourceHash");
+  const hasScopeSeed = seed.length > 0;
+  const baseScopePrefix = hasScopeSeed
+    ? `sp_${computeSourceHash(seed).slice(0, 12)}_${shortId}_`
+    : `sp_u_${shortId}_`;
+
   return {
     rootNodes,
     catalogVersion,
     malformedCatalogVersion,
     lockedStates: lockedSet ?? EMPTY_STRING_SET,
+    hasScopeSeed,
     baseScopePrefix,
   };
 }
@@ -1703,10 +1712,6 @@ const SVG_URL_PROPS_SET: ReadonlySet<string> = new Set([
   "stroke",
   "stopColor",
   "clipPath",
-  "mask",
-  "markerStart",
-  "markerMid",
-  "markerEnd",
 ]);
 
 export interface PrepareSvgPropsOptions {
@@ -1743,6 +1748,9 @@ export function prepareSvgRenderProps(
     if (!ALLOWED_SVG_PROPS.has(k) || (tag === "svg" && k === "transform")) continue;
     if (k === "id" && dropId) continue;
     if (dropPropKeys?.has(k)) continue;
+    if ((k === "d" || k === "points") && (typeof rawVal !== "string" || rawVal.length > MAX_SVG_PATH_D_CHARS)) {
+      continue;
+    }
     if (k === "style") {
       const res = sanitizeStyleObject(rawVal, {
         scopePrefix: prefix,
@@ -2517,7 +2525,7 @@ export function validateVNodeTree(
 
   try {
     visit(root, "$", 0, false, false, null, []);
-    if (diagnostics.length < 20) {
+    if (diagnostics.length < 20 && !limits.skipSvgRefGraph) {
       const svgGraph = analyzeSvgRefGraph(root);
       if (svgGraph.hasDuplicateId) {
         diagnostics.push({
@@ -2530,7 +2538,7 @@ export function validateVNodeTree(
         diagnostics.push({
           path: "$",
           code: "VNODE_MAX_NODES",
-          message: `SVG tree contains unresolved, cyclic, or nested container/<use> references (max ${MAX_SVG_USE_EXPANDED} expanded nodes).`,
+          message: `SVG tree contains unresolved, cyclic, or oversized SVG <use>/clipPath references (max ${MAX_SVG_USE_EXPANDED} expanded cost).`,
         });
       }
     }
@@ -2613,7 +2621,7 @@ function snapshotVNodeWithState(
 ): VNode | null {
   function clone(node: unknown, depth: number): VNode | null {
     if (depth > state.maxDepth || ++state.nodes > state.maxNodes) return null;
-    if (typeof node === "string") return node;
+    if (typeof node === "string") return hasLoneSurrogate(node) ? null : node;
     if (!isPlainObject(node)) return null;
     try {
       if (hasAnyOwnAccessor(node) !== null) return null;
@@ -2769,11 +2777,13 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
 export function snapshotVNodeList(
   rawNodes: unknown,
   limits: VNodeLimits = {},
+  catalog?: VNodeCatalogPolicy,
 ): {
   readonly nodes: VNode[];
   readonly keyframes: string[];
   readonly unsafeSvgUses: WeakSet<object>;
   readonly svgRefs: SvgRefAnalysis;
+  readonly prevalidated: boolean[];
 } {
   const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
   const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
@@ -2781,12 +2791,12 @@ export function snapshotVNodeList(
   try {
     if (!Array.isArray(rawNodes)) {
       const empty = analyzeSvgRefGraph([]);
-      return { nodes: [], keyframes: [], unsafeSvgUses: empty.unsafeUseNodes, svgRefs: empty };
+      return { nodes: [], keyframes: [], unsafeSvgUses: empty.unsafeUseNodes, svgRefs: empty, prevalidated: [] };
     }
     len = Math.min(rawNodes.length, maxNodes);
   } catch {
     const empty = analyzeSvgRefGraph([]);
-    return { nodes: [], keyframes: [], unsafeSvgUses: empty.unsafeUseNodes, svgRefs: empty };
+    return { nodes: [], keyframes: [], unsafeSvgUses: empty.unsafeUseNodes, svgRefs: empty, prevalidated: [] };
   }
   const state = { nodes: 0, maxDepth, maxNodes, limits };
   const out: VNode[] = [];
@@ -2796,12 +2806,24 @@ export function snapshotVNodeList(
     const cloned = snapshotVNodeWithState(entry.value, state);
     if (cloned !== null) out.push(cloned);
   }
-  const svgRefs = analyzeSvgRefGraph(out);
+  const svgRefs = analyzeSvgRefGraph(out, limits.scopePrefix ?? "");
+  const prevalidated = catalog
+    ? out.map(
+        (n) =>
+          validateVNodeTree(n, catalog, {
+            maxDepth,
+            maxNodes,
+            allowExternalImageUrls: limits.allowExternalImageUrls,
+            skipSvgRefGraph: true,
+          }).ok,
+      )
+    : [];
   return {
     nodes: out,
     keyframes: collectVNodeStyleKeyframes(out),
     unsafeSvgUses: svgRefs.unsafeUseNodes,
     svgRefs,
+    prevalidated,
   };
 }
 

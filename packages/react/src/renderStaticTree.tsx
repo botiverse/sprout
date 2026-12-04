@@ -17,7 +17,6 @@ import {
   prepareSvgRenderProps,
   scopeStyleChildren,
   snapshotVNodeList,
-  validateVNodeTree,
 } from "@sprout/protocol/vnode";
 import type {
   VElement as ProtocolVElement,
@@ -43,6 +42,8 @@ export interface RenderStaticTreeOptions {
   readonly linksHeld?: boolean;
   /** Per-mount unique scope prefix matching the card root wrapper `.${scopePrefix}root`. */
   readonly scopePrefix?: string;
+  /** Drop author `<style>` blocks (used during unseeded SSR to prevent cross-card CSS collision). */
+  readonly dropAuthorStyle?: boolean;
   /** Optional explicit host allowlist of `http(s)://origin` strings permitted on `<img src>`. */
   readonly allowedImageOrigins?: readonly string[];
   readonly pendingNodeIds?: ReadonlySet<string>;
@@ -66,9 +67,9 @@ const SAFE_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const MAX_TEXT_NODE_CHARS = 16_384;
 const MAX_FRAME_TEXT_CHARS = 131_072;
 
-export function extractStaticEventArgument(event: StaticEventLike): StaticEventArgument {
-  return extractVNodeEventArgument(event) as StaticEventArgument;
-}
+export const extractStaticEventArgument = extractVNodeEventArgument as (
+  event: StaticEventLike,
+) => StaticEventArgument;
 
 interface WalkState {
   n: number;
@@ -118,16 +119,13 @@ function readNodeMeta(id: string, st: WalkState) {
   const fm = conflictFields?.[id];
   const conflictDescribedBy = fm?.describedBy ?? cd?.[id];
   const conflict = conflictNodeIds?.has(id) === true || fm !== undefined || Boolean(conflictDescribedBy);
-  return { nodeId: id, pending, stagePending, conflict, conflictDescribedBy, conflictDraft: fm?.draft };
+  return pending || stagePending || conflict
+    ? { nodeId: id, pending, stagePending, conflict, conflictDescribedBy, conflictDraft: fm?.draft }
+    : DEFAULT_NODE_STATE;
 }
 
 function wrapMeta(element: ReactNode, id: string, st: WalkState): ReactNode {
-  const m = readNodeMeta(id, st);
-  return createElement(
-    SproutNodeContext.Provider,
-    { key: id, value: m.pending || m.stagePending || m.conflict ? m : DEFAULT_NODE_STATE },
-    element,
-  );
+  return createElement(SproutNodeContext.Provider, { key: id, value: readNodeMeta(id, st) }, element);
 }
 
 function renderKids(
@@ -170,7 +168,6 @@ function renderNode(
 ): ReactNode {
   if (depth > st.md || ++st.n > st.mn) return null;
   if (typeof node === "string") {
-    if (!prevalidated && !validateVNodeTree(node, st.pol).ok) return null;
     return takeText(node, MAX_TEXT_NODE_CHARS, st) || null;
   }
   if (!isPlain(node)) return null;
@@ -199,6 +196,7 @@ function renderNode(
     const inForm = ancestors.includes("form");
     if (tag === "form" && inForm) return null;
     if (tag === "style") {
+      if (st.o.dropAuthorStyle) return null;
       const css = scopeStyleChildren(rawKids, st.bo.scopePrefix, st.sr.blockedStyleUrlIds.get(el));
       if (!css || st.tc + css.length > MAX_FRAME_TEXT_CHARS) return null;
       st.tc += css.length;
@@ -319,14 +317,19 @@ export function renderStaticTree(
 ): ReactNode[] {
   const maxNodes = options.maxNodes ?? 2_000;
   const maxDepth = options.maxDepth ?? 32;
-  const { nodes: clonedList, keyframes, svgRefs } = snapshotVNodeList(nodes, { maxDepth, maxNodes });
+  const scopePrefix = options.scopePrefix ?? nextSvgScopePrefix();
+  const { nodes: clonedList, keyframes, svgRefs, prevalidated } = snapshotVNodeList(
+    nodes,
+    { maxDepth, maxNodes, allowExternalImageUrls: Boolean(options.allowedImageOrigins?.length), scopePrefix },
+    options.catalog.policy,
+  );
   if (clonedList.length === 0) return [];
   const st: WalkState = {
     n: 0,
     tc: 0,
     pc: 0,
     sr: svgRefs,
-    bo: { scopePrefix: options.scopePrefix ?? nextSvgScopePrefix(), keyframes, svgRefs },
+    bo: { scopePrefix, keyframes, svgRefs },
     mn: maxNodes,
     md: maxDepth,
     pol: options.catalog.policy,
@@ -335,16 +338,9 @@ export function renderStaticTree(
     lb: options.readOnly === true || options.linksHeld === true,
     o: options,
   };
-  const allowExternalImageUrls = Boolean(options.allowedImageOrigins?.length);
   const out: ReactNode[] = [];
   for (let i = 0; i < clonedList.length && st.n < st.mn; i++) {
-    const cloned = clonedList[i]!;
-    const ok = validateVNodeTree(cloned, st.pol, {
-      maxDepth: st.md,
-      maxNodes: st.mn - st.n,
-      allowExternalImageUrls,
-    }).ok;
-    out.push(renderNode(cloned, 0, st, ok, false, null, []));
+    out.push(renderNode(clonedList[i]!, 0, st, prevalidated[i] === true, false, null, []));
   }
   return out;
 }

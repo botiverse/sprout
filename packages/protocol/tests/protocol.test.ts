@@ -4,6 +4,8 @@ import {
   ALLOWED_INPUT_TYPES,
   MAX_ORDER_KEY_LENGTH,
   MAX_SNAPSHOT_BYTES,
+  MAX_SVG_PATH_D_CHARS,
+  analyzeSvgRefGraph,
   applySharedOp,
   canonicalJsonStringify,
   collectVNodeIds,
@@ -21,6 +23,7 @@ import {
   hasLoneSurrogate,
   hasPersonalizedVisibility,
   inlineImage,
+  isForbiddenCssProperty,
   isSafeSvgPaintValue,
   prepareHtmlRenderProps,
   projectEventForViewer,
@@ -28,6 +31,7 @@ import {
   renderPlainTextFallback,
   sanitizeStyleObject,
   scopeCss,
+  scopeElementId,
   scopeStyleChildren,
   snapshotVNodeList,
   snapshotVNodeTree,
@@ -1013,9 +1017,14 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     };
     expect(validateVNodeTree(decoyBomb, TEST_CATALOG).ok).toBe(false);
 
-    // Forged `h_<16-hex>` ID rejected everywhere
+    // Unresolved `<use>` rejected everywhere; zero-hash injective `scopeElementId` rejects overlong IDs cleanly
     expect(validateVNodeTree({ id: "s", tag: "svg", children: [{ id: "u", tag: "use", props: { href: "#h_0123456789abcdef" } }] }, TEST_CATALOG).ok).toBe(false);
-    expect(validateVNodeTree({ id: "d", tag: "div", props: { id: "h_0123456789abcdef" } }, TEST_CATALOG).ok).toBe(false);
+    const fnvA = `${"a".repeat(52)}XF_QJqIVclK`;
+    const fnvB = `${"a".repeat(52)}pFkD2alFtyM`;
+    expect(scopeElementId("sp_", fnvA)).toBe(`sp_${fnvA}`);
+    expect(scopeElementId("sp_", fnvB)).toBe(`sp_${fnvB}`);
+    expect(scopeElementId("sp_", fnvA)).not.toBe(scopeElementId("sp_", fnvB));
+    expect(scopeElementId("spv2_1_", fnvA, 64)).toBeNull();
 
     // Unresolved `<use>` and depth>1 marker/mask/pattern/clipPath/usemarker all rejected
     const markerChain = {
@@ -1103,5 +1112,184 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       children: [{ id: "p1", tag: "p", children: [{ id: "f2", tag: "form", children: [{ id: "i1", tag: "input", props: { type: "text" } }] }] }],
     };
     expect(validateVNodeTree(nestedForm, TEST_CATALOG).ok).toBe(false);
+  });
+
+  it("enforces Round-3 CSS/SVG security & ergonomics fixes (inline trim, mixed-case SSR keys, pattern/mask/marker removal, injective IDs, SVG ref budgets, CSS round-trips)", () => {
+    // R3 Must-Fix #1: Unicode whitespace/format chars stripped by JS `.trim()` rejected in inline `style`, `<style>`, & validator
+    for (const badVal of [
+      '\u00A0url("http://evil.test/x")',
+      '\uFEFFurl("http://evil.test/x")',
+      '\u3000url("http://evil.test/x")',
+      '\u2028url("http://evil.test/x")',
+      '\u2029url("http://evil.test/x")',
+      "\u3000base-select",
+    ]) {
+      const res = sanitizeStyleObject({ backgroundImage: badVal, appearance: badVal });
+      expect(res?.style.backgroundImage).toBeUndefined();
+      expect(res?.style.appearance).toBeUndefined();
+      expect(
+        validateVNodeTree({ id: "d", tag: "div", props: { style: { backgroundImage: badVal } } }, TEST_CATALOG).ok,
+      ).toBe(false);
+    }
+    const nbspCss = scopeCss(`.a{background-image:\u00A0url("http://evil.test/x");color:red}`, "sp_r", "sp_");
+    expect(nbspCss.css).not.toContain("evil.test");
+    expect(nbspCss.css).toContain("color:red");
+
+    // R3 Must-Fix #2: mixed hyphen + uppercase inline style keys rejected
+    for (const badKey of ["view-transitionName", "-webkit-textSecurity", "background-Image", "clip-Path"]) {
+      expect(isForbiddenCssProperty(badKey)).toBe(true);
+      const res = sanitizeStyleObject({ [badKey]: "none", color: "red" });
+      expect(res?.style[badKey]).toBeUndefined();
+      expect(res?.style.color).toBe("red");
+      expect(
+        validateVNodeTree({ id: "d", tag: "div", props: { style: { [badKey]: "none" } } }, TEST_CATALOG).ok,
+      ).toBe(false);
+    }
+
+    // R3 Should-Fix #4: whitespace-only custom properties (`--tw-ring-inset: ;`) pass
+    const emptyVarCss = scopeCss(".a{--tw-ring-inset: ;color:red}", "sp_r", "sp_");
+    expect(emptyVarCss.css).toContain("--tw-ring-inset:");
+    expect(emptyVarCss.droppedCount).toBe(0);
+    const emptyVarInline = sanitizeStyleObject({ "--tw-ring-inset": " ", color: "red" });
+    expect(emptyVarInline?.style["--tw-ring-inset"]).toBe(" ");
+    expect(
+      validateVNodeTree({ id: "d", tag: "div", props: { style: { "--tw-ring-inset": " " } } }, TEST_CATALOG),
+    ).toEqual({ ok: true, diagnostics: [] });
+
+    // R3 Should-Fix #5: CSS serialization round-trip shapes (`1\65 3`, `\-`, interleaved `a:nth-child([(]))`)
+    const dimCss = scopeCss(".a{--x:1\\65 3;width:10px}", "sp_r", "sp_");
+    expect(dimCss.css).not.toContain("1e3");
+    expect(dimCss.css).toContain("1\\65 3");
+    const loneHyphen = scopeCss(".a{--x:\\-;color:red}", "sp_r", "sp_");
+    expect(loneHyphen.css).toContain("\\-");
+    const interleaved = scopeCss("a:nth-child([(])){color:red}.ok{color:blue}", "sp_r", "sp_");
+    expect(interleaved.css).not.toContain("nth-child");
+    expect(interleaved.css).toContain("color:blue");
+
+    // R3 Must-Fix #3: `pattern`, `mask`, `marker` tags & props completely removed (blocks inherited `<g fill="url(#p2)">` bombs)
+    for (const bannedTag of ["pattern", "mask", "marker"] as const) {
+      expect(
+        validateVNodeTree(
+          { id: "s", tag: "svg", children: [{ id: "b", tag: bannedTag, props: { id: "x" } }] },
+          TEST_CATALOG,
+        ).ok,
+      ).toBe(false);
+    }
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "r", tag: "rect", props: { mask: "url(#m)" } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+
+    // R3 Should-Fix #6: `analyzeSvgRefGraph` keeps FIRST duplicate `id` and marks later duplicates in `duplicateIdNodes`
+    const firstGrad = { id: "lg1", tag: "linearGradient", props: { id: "paint0" }, children: [{ id: "st1", tag: "stop", props: { offset: "0", stopColor: "red" } }] };
+    const secondGrad = { id: "lg2", tag: "linearGradient", props: { id: "paint0" }, children: [{ id: "st2", tag: "stop", props: { offset: "0", stopColor: "blue" } }] };
+    const dupGraph = analyzeSvgRefGraph({
+      id: "w",
+      tag: "div",
+      children: [
+        { id: "s1", tag: "svg", children: [{ id: "d1", tag: "defs", children: [firstGrad] }, { id: "r1", tag: "rect", props: { fill: "url(#paint0)" } }] },
+        { id: "s2", tag: "svg", children: [{ id: "d2", tag: "defs", children: [secondGrad] }, { id: "r2", tag: "rect", props: { fill: "url(#paint0)" } }] },
+      ],
+    });
+    expect(dupGraph.hasDuplicateId).toBe(true);
+    expect(dupGraph.duplicateIdNodes.has(firstGrad)).toBe(false);
+    expect(dupGraph.duplicateIdNodes.has(secondGrad)).toBe(true);
+
+    // R3 Should-Fix #7: `<path d>` cap (`MAX_SVG_PATH_D_CHARS = 4096`) + unified `<use>` & `clipPath` fan-out budget (`<= 4000`)
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: `M0 0 ${"L1 1 ".repeat(900)}` } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+    expect(MAX_SVG_PATH_D_CHARS).toBe(4_096);
+
+    const heavyPath = `M0 0 ${"L1 1 ".repeat(640)}`; // ~3205 chars -> geometry cost ~102
+    const fanoutUse = {
+      id: "s",
+      tag: "svg",
+      children: [
+        { id: "df", tag: "defs", children: [{ id: "p0", tag: "path", props: { id: "hp", d: heavyPath } }] },
+        ...Array.from({ length: 60 }, (_, i) => ({ id: `u_${i}`, tag: "use", props: { href: "#hp" } })),
+      ],
+    };
+    expect(validateVNodeTree(fanoutUse, TEST_CATALOG).ok).toBe(false);
+
+    const heavyClip = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            {
+              id: "cp",
+              tag: "clipPath",
+              props: { id: "bigcp" },
+              children: Array.from({ length: 200 }, (_, i) => ({ id: `rc_${i}`, tag: "rect", props: { width: 1, height: 1 } })),
+            },
+          ],
+        },
+        ...Array.from({ length: 30 }, (_, i) => ({ id: `g_${i}`, tag: "rect", props: { clipPath: "url(#bigcp)" } })),
+      ],
+    };
+    expect(validateVNodeTree(heavyClip, TEST_CATALOG).ok).toBe(false);
+
+    // `<use>` carrying its own `clipPath="url(#bigcp)"` is also checked & bounded!
+    const useWithHeavyClip = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            { id: "t0", tag: "rect", props: { id: "tiny", width: 2, height: 2 } },
+            {
+              id: "cp",
+              tag: "clipPath",
+              props: { id: "bigcp" },
+              children: Array.from({ length: 200 }, (_, i) => ({ id: `rc_${i}`, tag: "rect", props: { width: 1, height: 1 } })),
+            },
+          ],
+        },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          id: `u_${i}`,
+          tag: "use",
+          props: { href: "#tiny", clipPath: "url(#bigcp)" },
+        })),
+      ],
+    };
+    expect(validateVNodeTree(useWithHeavyClip, TEST_CATALOG).ok).toBe(false);
+
+    // R3 Should-Fix #8: `<use>` referencing a `<g>` that uses or embeds a leaf `<clipPath>` PASSES cleanly
+    const useWithLeafClip = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            { id: "cp", tag: "clipPath", props: { id: "c1" }, children: [{ id: "rc", tag: "rect", props: { width: 10, height: 10 } }] },
+            { id: "ic", tag: "g", props: { id: "icon" }, children: [{ id: "cc", tag: "circle", props: { r: 4, clipPath: "url(#c1)" } }] },
+          ],
+        },
+        { id: "u0", tag: "use", props: { href: "#icon" } },
+      ],
+    };
+    expect(validateVNodeTree(useWithLeafClip, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+
+    // R3 Recorded: cross-root SVG sprite (`[svgDefs, svgUse]`) validates cleanly via `snapshotVNodeList`
+    const spriteRoots = [
+      { id: "s1", tag: "svg", children: [{ id: "df", tag: "defs", children: [{ id: "ic", tag: "g", props: { id: "spIcon" }, children: [{ id: "c", tag: "circle", props: { r: 4 } }] }] }] },
+      { id: "s2", tag: "svg", children: [{ id: "u", tag: "use", props: { href: "#spIcon" } }] },
+    ];
+    const snapSprite = snapshotVNodeList(spriteRoots, {}, TEST_CATALOG);
+    expect(snapSprite.prevalidated).toEqual([true, true]);
+    expect(snapSprite.svgRefs.hasUnsafeSvgRef).toBe(false);
   });
 });

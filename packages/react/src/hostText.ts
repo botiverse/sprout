@@ -9,7 +9,22 @@ export const MAX_HOST_BUTTON_NAME_CHARS = 16;
 export const MAX_STAGE_NAME_CHARS = 48;
 export const MAX_HOST_VALUE_CHARS = 200;
 
-const HOST_QUOTE_STRIP_RE = /["“”「」『』]/g;
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (GRAPHEME_SEGMENTER) {
+    const out: string[] = [];
+    for (const seg of GRAPHEME_SEGMENTER.segment(text)) {
+      out.push(seg.segment);
+    }
+    return out;
+  }
+  return [...text];
+}
 
 const MAX_UNBOUNDED_CHARS = 10_000;
 const MAX_COMBINING_MARKS_PER_BASE = 5;
@@ -334,58 +349,71 @@ export function sanitizeHostDisplayText(
 }
 
 /**
- * Strips quote delimiters (`"`, `“”`, `「」`, `『』`), sanitizes, truncates (with optional `…`),
- * and wraps an untrusted value (item name, person name, stage name, or remote field value) in
- * locale quotes (`「…」` / `"…"`) so untrusted text can never close host quotes and impersonate
- * host phrasing.
+ * Sanitizes an untrusted host-chrome token (item name, person name, stage name, or remote value)
+ * via `sanitizeHostDisplayText` and truncates strictly by Unicode grapheme clusters (never
+ * splitting regional-indicator flags or ZWJ family emoji), appending `…` inside the token when
+ * truncated. Per `raft-design#1618`, callers render this inside a styled `<bdi>` chip (or plain
+ * `<bdi>` inside buttons) rather than wrapping or stripping quote punctuation.
+ */
+export function formatHostToken(
+  raw: string | null | undefined,
+  maxGraphemes: number = MAX_STAGE_NAME_CHARS,
+  ellipsis = true,
+): string {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  const limit = Number.isFinite(maxGraphemes) ? Math.floor(maxGraphemes) : 0;
+  if (limit <= 0) return "";
+  // Bounded code-point scan (12 code points per grapheme easily covers ZWJ family emoji, flags,
+  // and 5 combining marks while keeping multi-MB payloads O(n) and sub-millisecond).
+  const codePointCap = Math.min(MAX_UNBOUNDED_CHARS, Math.max(limit * 12, limit + 32));
+  const clean = sanitizeHostDisplayText(raw, codePointCap);
+  if (!clean) return "";
+  const graphemes = splitGraphemes(clean);
+  if (graphemes.length <= limit) return clean;
+  if (!ellipsis || limit <= 1) {
+    return graphemes.slice(0, limit).join("").trimEnd();
+  }
+  const head = graphemes.slice(0, limit - 1).join("").trimEnd();
+  return head ? `${head}…` : `${graphemes[0]!}…`;
+}
+
+/**
+ * Legacy helper alias retained for API compatibility; delegates to `formatHostToken`
+ * without adding or stripping quote punctuation (boundary is now a styled `<bdi>` chip).
  */
 export function quoteHostToken(
   raw: string | null | undefined,
   maxChars: number = MAX_STAGE_NAME_CHARS,
-  locale: SproutLocale = "en",
-  ellipsis = false,
+  _locale: SproutLocale = "en",
+  ellipsis = true,
 ): string {
-  if (typeof raw !== "string" || raw.length === 0) return "";
-  const stripped = raw.replace(HOST_QUOTE_STRIP_RE, "");
-  if (!stripped) return "";
-  let clean: string;
-  if (ellipsis && Number.isFinite(maxChars) && maxChars > 1) {
-    const probe = sanitizeHostDisplayText(stripped, maxChars + 2);
-    if (!probe) return "";
-    clean = [...probe].length > maxChars
-      ? `${sanitizeHostDisplayText(stripped, maxChars - 1)}…`
-      : probe;
-  } else {
-    clean = sanitizeHostDisplayText(stripped, maxChars);
-  }
-  if (!clean) return "";
-  return locale === "zh" ? `「${clean}」` : `"${clean}"`;
+  return formatHostToken(raw, maxChars, ellipsis);
 }
 
-/** Host-generated confirmation title (`进入「{stage}」？` / `Move to "{stage}"?`), never card text. */
+/** Host-generated confirmation title (`进入 {stage}？` / `Move to {stage}?`), never card text. */
 export function formatStageConfirmTitle(targetStage: string, locale: SproutLocale = "en"): string {
-  const stageQ = quoteHostToken(targetStage, MAX_STAGE_NAME_CHARS, locale);
+  const stage = formatHostToken(targetStage, MAX_STAGE_NAME_CHARS, true);
   if (locale === "zh") {
-    return stageQ ? `进入${stageQ}？` : "进入下一阶段？";
+    return stage ? `进入 ${stage}？` : "进入下一阶段？";
   }
-  return stageQ ? `Move to ${stageQ}?` : "Move to next stage?";
+  return stage ? `Move to ${stage}?` : "Move to next stage?";
 }
 
-/** Host-generated confirmation primary button (`进入「{stage}」` / `Move to "{stage}"`), never card text. */
+/** Host-generated confirmation primary button (`进入 {stage}` / `Move to {stage}`), never card text. */
 export function formatStageFallbackAction(
   targetStage: string,
   locale: SproutLocale = "en",
 ): string {
-  const stageQ = quoteHostToken(targetStage, MAX_STAGE_NAME_CHARS, locale);
+  const stage = formatHostToken(targetStage, MAX_STAGE_NAME_CHARS, true);
   if (locale === "zh") {
-    return stageQ ? `进入${stageQ}` : "进入下一阶段";
+    return stage ? `进入 ${stage}` : "进入下一阶段";
   }
-  return stageQ ? `Move to ${stageQ}` : "Move to next stage";
+  return stage ? `Move to ${stage}` : "Move to next stage";
 }
 
 /**
  * Per security review r3 #2 & Kirby msg=59b0aa45: the irreversible-stage confirmation primary
- * button ALWAYS uses host-generated copy (`进入「{stage}」` / `Move to "{stage}"`) so card
+ * button ALWAYS uses host-generated copy (`进入 {stage}` / `Move to {stage}`) so card
  * labels can never visually spoof "Cancel" via Unicode confusables, synonyms, or modifiers.
  */
 export function resolveStageActionLabel(

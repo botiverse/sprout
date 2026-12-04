@@ -4,7 +4,7 @@
  * implementing `raft-design#1616` (`cards-in-messages.md`) with zero hardcoded px/hex styles.
  */
 import { useState } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,9 +24,7 @@ import {
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
   MAX_STAGE_NAME_CHARS,
-  formatStageConfirmTitle,
-  formatStageFallbackAction,
-  quoteHostToken,
+  formatHostToken,
   sanitizeHostDisplayText,
 } from "@sprout/react/host-text";
 import type {
@@ -38,6 +36,27 @@ import type {
 
 const cardRecipe = messageCard();
 const MAX_VISIBLE_HOST_ROWS = 3;
+
+/**
+ * Inline `<bdi>` chip matching raft-ui "Chips in running text" (`raft-design#1618`):
+ * 2px shorter than line height (never stretches row), `fill-muted` fill, `radius-sticker` corners,
+ * same font as the row (not monospace), `foreground` ink, and `box-decoration-break: clone`
+ * so wrapped long values paint every line segment.
+ */
+const HOST_CHIP_CLASS =
+  "inline rounded-sticker bg-fill-muted px-1.5 py-0 align-baseline font-inherit text-foreground [line-height:var(--chip-line-height,calc(1em+2px))] box-decoration-clone";
+const HOST_CHIP_STYLE: CSSProperties = {
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+};
+
+function RaftHostTokenChip({ children }: { readonly children: string }): ReactNode {
+  return (
+    <bdi data-sprout-host-token="" className={HOST_CHIP_CLASS} style={HOST_CHIP_STYLE}>
+      {children}
+    </bdi>
+  );
+}
 
 function formatRemoteValue(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -52,7 +71,7 @@ function formatRemoteValue(value: unknown): string {
       return "";
     }
   }
-  return sanitizeHostDisplayText(raw, MAX_HOST_VALUE_CHARS);
+  return formatHostToken(raw, MAX_HOST_VALUE_CHARS, true);
 }
 
 /**
@@ -70,14 +89,22 @@ export function RaftUiInlineRemoved({
   readonly readOnly?: boolean;
   readonly onUndo: (opId: string) => void;
 }): ReactNode {
-  const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
-  const label = itemQ
-    ? locale === "zh"
-      ? `已移除${itemQ}`
-      : `Removed ${itemQ}`
-    : locale === "zh"
-      ? "已移除一项"
-      : "Removed an item";
+  const itemText = formatHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, true);
+  const label: ReactNode = itemText ? (
+    locale === "zh" ? (
+      <>
+        已移除 <RaftHostTokenChip>{itemText}</RaftHostTokenChip>
+      </>
+    ) : (
+      <>
+        Removed <RaftHostTokenChip>{itemText}</RaftHostTokenChip>
+      </>
+    )
+  ) : locale === "zh" ? (
+    "已移除一项"
+  ) : (
+    "Removed an item"
+  );
 
   return (
     <div
@@ -87,7 +114,7 @@ export function RaftUiInlineRemoved({
       className={cn(cardRecipe.actions(), "justify-between")}
       onClick={(e) => e.stopPropagation()}
     >
-      <MessageActionCardActionsNote className="basis-auto flex-1">
+      <MessageActionCardActionsNote className="basis-auto flex-1 text-foreground-hint">
         {label}
       </MessageActionCardActionsNote>
       {!readOnly ? (
@@ -112,8 +139,10 @@ export function RaftUiInlineRemoved({
 
 /**
  * Full-bleed out-of-box `ifSeq` conflict row rendered strictly outside `[data-sprout-content]`
- * inside `[data-sprout-frame-footer]`. Sanitizes, truncates, and quotes item name (<= 48),
- * other person's name (<= 40), and remote value (<= 200).
+ * inside `[data-sprout-frame-footer]`. Per `raft-design#1618`, untrusted item name (<= 48),
+ * other person's name (<= 40), and remote value (<= 200) render in isolated `<bdi>` chips
+ * (`fill-muted` + `radius-sticker`), while the button renders a plain `<bdi>` truncated to 16
+ * graphemes with `…` (button border is the boundary).
  */
 export function RaftUiInlineConflict({
   conflict,
@@ -131,39 +160,67 @@ export function RaftUiInlineConflict({
   const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
-  const itemQ = quoteHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, locale);
-  const remoteClean = formatRemoteValue(conflict.conflict.currentValue);
-  const remoteQ =
-    quoteHostToken(remoteClean, MAX_HOST_VALUE_CHARS, locale) ||
-    (locale === "zh" ? "「」" : '""');
-  const otherQ = quoteHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, locale);
-  const otherBtnQ = quoteHostToken(
+  const itemText = formatHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, true);
+  const remoteText = formatRemoteValue(conflict.conflict.currentValue);
+  const otherText = formatHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, true);
+  const otherBtnText = formatHostToken(
     conflict.conflict.updatedBy,
     MAX_HOST_BUTTON_NAME_CHARS,
-    locale,
     true,
   );
 
-  const changePhrase = otherQ
-    ? locale === "zh"
-      ? `${otherQ}刚改成${remoteQ}`
-      : `${otherQ} just changed this to ${remoteQ}`
-    : locale === "zh"
-      ? `刚被改成${remoteQ}`
-      : `Just changed to ${remoteQ}`;
-  const summary = itemQ
-    ? locale === "zh"
-      ? `${itemQ}：${changePhrase}`
-      : `${itemQ}: ${changePhrase}`
-    : changePhrase;
+  const remoteNode: ReactNode = remoteText ? (
+    <RaftHostTokenChip>{remoteText}</RaftHostTokenChip>
+  ) : locale === "zh" ? (
+    "空"
+  ) : (
+    "empty"
+  );
+  const changePhrase: ReactNode = otherText ? (
+    locale === "zh" ? (
+      <>
+        <RaftHostTokenChip>{otherText}</RaftHostTokenChip> 刚改成 {remoteNode}
+      </>
+    ) : (
+      <>
+        <RaftHostTokenChip>{otherText}</RaftHostTokenChip> just changed this to {remoteNode}
+      </>
+    )
+  ) : locale === "zh" ? (
+    <>刚被改成 {remoteNode}</>
+  ) : (
+    <>Just changed to {remoteNode}</>
+  );
+  const summary: ReactNode = itemText ? (
+    locale === "zh" ? (
+      <>
+        <RaftHostTokenChip>{itemText}</RaftHostTokenChip>：{changePhrase}
+      </>
+    ) : (
+      <>
+        <RaftHostTokenChip>{itemText}</RaftHostTokenChip>: {changePhrase}
+      </>
+    )
+  ) : (
+    changePhrase
+  );
+  const plainTitle = `${itemText ? `${itemText}: ` : ""}${otherText ? `${otherText} -> ` : ""}${remoteText}`;
 
-  const theirsLabel = otherBtnQ
-    ? locale === "zh"
-      ? `用${otherBtnQ}的`
-      : `Use ${otherBtnQ}'s`
-    : locale === "zh"
-      ? "用新的"
-      : "Use the new one";
+  const theirsLabel: ReactNode = otherBtnText ? (
+    locale === "zh" ? (
+      <>
+        用 <bdi>{otherBtnText}</bdi> 的
+      </>
+    ) : (
+      <>
+        Use <bdi>{otherBtnText}</bdi>&apos;s
+      </>
+    )
+  ) : locale === "zh" ? (
+    "用新的"
+  ) : (
+    "Use the new one"
+  );
 
   return (
     <div
@@ -182,11 +239,11 @@ export function RaftUiInlineConflict({
           e.stopPropagation();
           setExpandedKey((k) => (k === conflictKey ? "" : conflictKey));
         }}
-        className="flex-1 cursor-pointer border-0 bg-transparent p-0 text-left font-inherit text-foreground-muted"
+        className="flex-1 cursor-pointer border-0 bg-transparent p-0 text-left font-inherit text-foreground-hint"
       >
         <span
           data-label-value=""
-          title={summary}
+          title={plainTitle}
           className={cn(
             "block",
             expanded ? "whitespace-normal break-words" : "truncate",
@@ -288,14 +345,45 @@ export function RaftUiHostChrome({
   }
 
   const dialogSourceLabel =
-    sanitizeHostDisplayText(sourceName, MAX_HOST_NAME_CHARS) ||
+    formatHostToken(sourceName, MAX_HOST_NAME_CHARS, true) ||
     (locale === "zh" ? "互动卡片" : "Interactive card");
-  const confirmTitle = activeStageConfirm
-    ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
+  const confirmStageToken = activeStageConfirm
+    ? formatHostToken(activeStageConfirm.targetStage, MAX_STAGE_NAME_CHARS, true)
     : "";
-  const confirmActionLabel = activeStageConfirm
-    ? formatStageFallbackAction(activeStageConfirm.targetStage, locale)
-    : "";
+  const confirmTitleNode: ReactNode = activeStageConfirm ? (
+    confirmStageToken ? (
+      locale === "zh" ? (
+        <>
+          进入 <RaftHostTokenChip>{confirmStageToken}</RaftHostTokenChip>？
+        </>
+      ) : (
+        <>
+          Move to <RaftHostTokenChip>{confirmStageToken}</RaftHostTokenChip>?
+        </>
+      )
+    ) : locale === "zh" ? (
+      "进入下一阶段？"
+    ) : (
+      "Move to next stage?"
+    )
+  ) : null;
+  const confirmActionNode: ReactNode = activeStageConfirm ? (
+    confirmStageToken ? (
+      locale === "zh" ? (
+        <>
+          进入 <bdi>{confirmStageToken}</bdi>
+        </>
+      ) : (
+        <>
+          Move to <bdi>{confirmStageToken}</bdi>
+        </>
+      )
+    ) : locale === "zh" ? (
+      "进入下一阶段"
+    ) : (
+      "Move to next stage"
+    )
+  ) : null;
 
   const statusRows: ReactNode[] = [];
   for (const item of delayedRemoves) {
@@ -322,12 +410,45 @@ export function RaftUiHostChrome({
     );
   }
   if (resolvedRule) {
-    const itemQ = quoteHostToken(resolvedRule.itemLabel || resolvedRule.state, MAX_STAGE_NAME_CHARS, locale);
-    const ruleText = itemQ
-      ? locale === "zh"
-        ? `${itemQ}：${resolvedRule.message}`
-        : `${itemQ}: ${resolvedRule.message}`
-      : resolvedRule.message;
+    const itemText = formatHostToken(
+      resolvedRule.itemLabel || resolvedRule.state,
+      MAX_STAGE_NAME_CHARS,
+      true,
+    );
+    const closedByText =
+      resolvedRule.code === "stage_locked"
+        ? formatHostToken(resolvedRule.closedBy, MAX_HOST_NAME_CHARS, true)
+        : "";
+    const ruleMsgNode: ReactNode = closedByText ? (
+      locale === "zh" ? (
+        <>
+          <RaftHostTokenChip>{closedByText}</RaftHostTokenChip>
+          {resolvedRule.isPoll ? " 截止了投票，你的选择没有计入。" : " 已截止，你的更改没有计入。"}
+        </>
+      ) : (
+        <>
+          <RaftHostTokenChip>{closedByText}</RaftHostTokenChip>
+          {resolvedRule.isPoll
+            ? " closed the poll; your choice wasn't counted."
+            : " closed this; your change wasn't saved."}
+        </>
+      )
+    ) : (
+      resolvedRule.message
+    );
+    const ruleNode: ReactNode = itemText ? (
+      locale === "zh" ? (
+        <>
+          <RaftHostTokenChip>{itemText}</RaftHostTokenChip>：{ruleMsgNode}
+        </>
+      ) : (
+        <>
+          <RaftHostTokenChip>{itemText}</RaftHostTokenChip>: {ruleMsgNode}
+        </>
+      )
+    ) : (
+      ruleMsgNode
+    );
     statusRows.push(
       <div
         key={`rule_${resolvedRule.code}_${resolvedRule.state}`}
@@ -337,19 +458,27 @@ export function RaftUiHostChrome({
         role="status"
         className={cn(cardRecipe.actions(), "justify-between")}
       >
-        <MessageActionCardActionsNote className="basis-auto flex-1">
-          {ruleText}
+        <MessageActionCardActionsNote className="basis-auto flex-1 text-foreground-hint">
+          {ruleNode}
         </MessageActionCardActionsNote>
       </div>,
     );
   }
   for (const item of resolvedTransports) {
-    const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
-    const transportText = itemQ
-      ? locale === "zh"
-        ? `${itemQ}：${item.message}`
-        : `${itemQ}: ${item.message}`
-      : item.message;
+    const itemText = formatHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, true);
+    const transportNode: ReactNode = itemText ? (
+      locale === "zh" ? (
+        <>
+          <RaftHostTokenChip>{itemText}</RaftHostTokenChip>：{item.message}
+        </>
+      ) : (
+        <>
+          <RaftHostTokenChip>{itemText}</RaftHostTokenChip>: {item.message}
+        </>
+      )
+    ) : (
+      item.message
+    );
     statusRows.push(
       <div
         key={`tr_${item.retryOp.opId}`}
@@ -360,7 +489,7 @@ export function RaftUiHostChrome({
         className={cn(cardRecipe.actions(), "justify-between")}
       >
         <MessageActionCardActionsNote className="basis-auto flex-1 text-warning-strong">
-          {transportText}
+          {transportNode}
         </MessageActionCardActionsNote>
         {!readOnly ? (
           <div className={cardRecipe.actionGroup()}>
@@ -395,7 +524,7 @@ export function RaftUiHostChrome({
         {activeStageConfirm ? (
           <AlertDialogContent data-sprout-stage-confirm="">
             <AlertDialogHeader>
-              <AlertDialogTitle className="line-clamp-2">{confirmTitle}</AlertDialogTitle>
+              <AlertDialogTitle className="line-clamp-2">{confirmTitleNode}</AlertDialogTitle>
               <AlertDialogDescription>{activeStageConfirm.consequence}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -407,7 +536,7 @@ export function RaftUiHostChrome({
                 data-sprout-stage-confirm-btn=""
                 onClick={onConfirmStage}
               >
-                {confirmActionLabel}
+                {confirmActionNode}
               </AlertDialogAction>
             </AlertDialogFooter>
             <div
@@ -415,7 +544,7 @@ export function RaftUiHostChrome({
               className={cn(cardRecipe.sourceFooter(), "flex items-center gap-1.5")}
             >
               {sourceIcon ? <span className={cardRecipe.sourceIcon()}>{sourceIcon}</span> : null}
-              <span className={cardRecipe.sourceName()}>{dialogSourceLabel}</span>
+              <bdi className={cardRecipe.sourceName()}>{dialogSourceLabel}</bdi>
             </div>
           </AlertDialogContent>
         ) : null}
@@ -459,15 +588,23 @@ export function RaftUiHostChrome({
             <span key={line}>{line}</span>
           ))}
           {transparency.wakeLogs.map((log, idx) => {
-            const cleanName = sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS);
+            const cleanName = formatHostToken(log.agentName, MAX_HOST_NAME_CHARS, true);
             const cleanTime = sanitizeHostDisplayText(log.time, 24);
-            const label = cleanName
-              ? locale === "zh"
-                ? `已告诉 ${cleanName} · ${cleanTime}`
-                : `Told ${cleanName} · ${cleanTime}`
-              : locale === "zh"
-                ? `已告诉 agent · ${cleanTime}`
-                : `Told the agent · ${cleanTime}`;
+            const label: ReactNode = cleanName ? (
+              locale === "zh" ? (
+                <>
+                  已告诉 <RaftHostTokenChip>{cleanName}</RaftHostTokenChip> · {cleanTime}
+                </>
+              ) : (
+                <>
+                  Told <RaftHostTokenChip>{cleanName}</RaftHostTokenChip> · {cleanTime}
+                </>
+              )
+            ) : locale === "zh" ? (
+              `已告诉 agent · ${cleanTime}`
+            ) : (
+              `Told the agent · ${cleanTime}`
+            );
             return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
           })}
         </div>

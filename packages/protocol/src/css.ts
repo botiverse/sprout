@@ -22,42 +22,51 @@ const MAX_CSS_TOKENS = 24_000;
 const MAX_PAREN_DEPTH = 32;
 
 const SAFE_ELEMENT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-const FORGED_HASH_ID_RE = /^h_[0-9a-f]{16}$/i;
 const SAFE_LOCAL_HASH_RE = /^#([A-Za-z_][A-Za-z0-9_-]{0,63})$/;
-const SIMPLE_IDENT_RE = /^(?:-?[A-Za-z_][A-Za-z0-9_-]*|--[A-Za-z0-9_-]+)$/;
+const SIMPLE_IDENT_RE = /^(?:-?[A-Za-z_][A-Za-z0-9_-]*|--[A-Za-z0-9_-]*)$/;
 const SIMPLE_HASH_RE = /^[A-Za-z0-9_-]+$/;
 const CLASS_TOKEN_RE = /^[A-Za-z_-][A-Za-z0-9_-]{0,63}$/;
-const INLINE_PROP_KEY_RE = /^(?:--[A-Za-z0-9_-]{1,64}|-?[A-Za-z][A-Za-z0-9-]{0,63})$/;
+// Rejects mixed hyphen + uppercase keys (`view-transitionName`, `-webkit-textSecurity`) that React SSR
+// hyphenates differently from lowercase-only lookup; allows custom properties `--*`, pure camelCase, or pure lowercase kebab-case.
+const INLINE_PROP_KEY_RE = /^(?:--[A-Za-z0-9_-]{1,64}|[A-Za-z][A-Za-z0-9]{0,63}|-?[a-z][a-z0-9-]{0,63})$/;
 const STYLE_PROP_NAME_RE = /^(?:--[A-Za-z0-9_-]{1,64}|-?[a-z][a-z0-9-]{0,63})$/;
 const KEYFRAME_KEYWORDS = new Set(["none", "initial", "inherit", "unset", "revert", "revert-layer"]);
+// Non-ASCII chars stripped by ECMAScript `String.prototype.trim()` or Unicode whitespace/format/control chars
+// (U+00A0, U+FEFF, U+3000, U+2028, U+2029, U+200B, etc.) that CSS treats as ident code points.
+const UNSAFE_CSS_NON_ASCII_RE = /[\s\p{White_Space}\p{Z}\p{Cf}\p{Cc}\uFEFF\u180E]/u;
 
-/* -------------------------------------------------------------------------- */
-/* Shared Element ID Validation & Hashing                                     */
-/* -------------------------------------------------------------------------- */
-
-function hashId64(raw: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 ^= (c + i) & 0xffff;
-    h2 = Math.imul(h2, 0x01000193) >>> 0;
-  }
-  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+function isUnsafeCssNonAsciiChar(ch: string): boolean {
+  return ch.trim() === "" || UNSAFE_CSS_NON_ASCII_RE.test(ch);
 }
 
+function hasUnsafeIdentChar(v: string): boolean {
+  for (let i = 0; i < v.length; ) {
+    const cp = v.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp >= 0x80) {
+      const ch = step === 2 ? v.slice(i, i + 2) : v[i]!;
+      if (isUnsafeCssNonAsciiChar(ch)) return true;
+    }
+    i += step;
+  }
+  return false;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared Element ID Validation & Injective Prefixing (Zero Hashing)          */
+/* -------------------------------------------------------------------------- */
+
+const MAX_SCOPED_ELEMENT_ID_CHARS = 128;
+
 function isValidElementId(raw: string): boolean {
-  return SAFE_ELEMENT_ID_RE.test(raw) && !FORGED_HASH_ID_RE.test(raw);
+  return SAFE_ELEMENT_ID_RE.test(raw);
 }
 
 function defaultScopeId(prefix: string, rawId: string): string | null {
   if (!isValidElementId(rawId)) return null;
   if (!prefix) return rawId;
   const scoped = `${prefix}${rawId}`;
-  if (scoped.length <= 64 && SAFE_ELEMENT_ID_RE.test(scoped)) return scoped;
-  return `${prefix}h_${hashId64(rawId)}`;
+  return scoped.length <= MAX_SCOPED_ELEMENT_ID_CHARS ? scoped : null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -509,60 +518,51 @@ function escapeCharHex(cp: number): string {
   return `\\${cp.toString(16)} `;
 }
 
-function serializeIdent(v: string): string {
-  if (SIMPLE_IDENT_RE.test(v)) return v;
+function serializeIdentBody(v: string): string {
   let out = "";
-  for (let i = 0; i < v.length; i++) {
-    const c = v.charCodeAt(i);
-    if (c === 0x00 || c <= 0x1f || c === 0x7f) {
-      out += escapeCharHex(c || 0xfffd);
-      continue;
-    }
-    if (i === 0 && isDigit(c)) {
-      out += escapeCharHex(c);
-      continue;
-    }
-    if (i === 1 && v.charCodeAt(0) === 0x2d && isDigit(c)) {
-      out += escapeCharHex(c);
-      continue;
-    }
-    if (
-      (c >= 0x41 && c <= 0x5a) ||
-      (c >= 0x61 && c <= 0x7a) ||
-      (c >= 0x30 && c <= 0x39) ||
-      c === 0x5f ||
-      c === 0x2d ||
-      c >= 0x80
+  for (let i = 0; i < v.length; ) {
+    const cp = v.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp === 0x00 || cp <= 0x1f || cp === 0x7f) {
+      out += escapeCharHex(cp || 0xfffd);
+    } else if (
+      (cp >= 0x41 && cp <= 0x5a) ||
+      (cp >= 0x61 && cp <= 0x7a) ||
+      (cp >= 0x30 && cp <= 0x39) ||
+      cp === 0x5f ||
+      cp === 0x2d
     ) {
       out += v[i]!;
+    } else if (cp >= 0x80) {
+      const ch = step === 2 ? v.slice(i, i + 2) : v[i]!;
+      out += isUnsafeCssNonAsciiChar(ch) ? escapeCharHex(cp) : ch;
     } else {
       // Escape `<`, `>`, `"`, `'`, `\`, `/`, `*`, `;`, `{`, `}`, `:`, etc. as hex so neither
       // HTML `<style>` end-tags nor CSS comment/block tokens can ever be synthesized.
-      out += escapeCharHex(c);
+      out += escapeCharHex(cp);
     }
+    i += step;
   }
   return out;
 }
 
+function serializeIdent(v: string): string {
+  if (SIMPLE_IDENT_RE.test(v)) return v;
+  if (v === "-") return "\\-";
+  if (v.length === 0) return "";
+  const c0 = v.charCodeAt(0);
+  if (isDigit(c0)) {
+    return `${escapeCharHex(c0)}${serializeIdentBody(v.slice(1))}`;
+  }
+  if (c0 === 0x2d && v.length >= 2 && isDigit(v.charCodeAt(1))) {
+    return `-${escapeCharHex(v.charCodeAt(1))}${serializeIdentBody(v.slice(2))}`;
+  }
+  return serializeIdentBody(v);
+}
+
 function serializeHashValue(v: string): string {
   if (SIMPLE_HASH_RE.test(v)) return `#${v}`;
-  let out = "#";
-  for (let i = 0; i < v.length; i++) {
-    const c = v.charCodeAt(i);
-    if (
-      (c >= 0x41 && c <= 0x5a) ||
-      (c >= 0x61 && c <= 0x7a) ||
-      (c >= 0x30 && c <= 0x39) ||
-      c === 0x5f ||
-      c === 0x2d ||
-      c >= 0x80
-    ) {
-      out += v[i]!;
-    } else {
-      out += escapeCharHex(c || 0xfffd);
-    }
-  }
-  return out;
+  return `#${serializeIdentBody(v)}`;
 }
 
 function serializeString(v: string): string {
@@ -609,8 +609,13 @@ function serializeSingleToken(tok: CssToken): string {
       return tok.v;
     case "percentage":
       return `${tok.v}%`;
-    case "dimension":
-      return `${tok.v}${serializeIdent(tok.unit)}`;
+    case "dimension": {
+      // Prevent `1` + unit `e3` / `e-2` / `E+4` from re-tokenizing as a scientific-notation number.
+      const unit = /^[eE][+-]?[0-9]/.test(tok.unit)
+        ? `${escapeCharHex(tok.unit.charCodeAt(0))}${serializeIdentBody(tok.unit.slice(1))}`
+        : serializeIdent(tok.unit);
+      return `${tok.v}${unit}`;
+    }
     case "delim":
       return tok.v;
     case "ws":
@@ -925,6 +930,9 @@ function normalizeCssPropName(prop: string, allowCamelCase: boolean): string {
 }
 
 export function isForbiddenCssProperty(prop: string, allowCamelCase = true): boolean {
+  if (allowCamelCase && !prop.startsWith("--") && prop.includes("-") && /[A-Z]/.test(prop)) {
+    return true;
+  }
   const lower = normalizeCssPropName(prop, allowCamelCase);
   if (lower.startsWith("--")) return false;
   const base = stripVendorPrefix(lower);
@@ -1092,15 +1100,19 @@ export interface CssResources {
 }
 
 function findMatchingParen(tokens: readonly CssToken[], openIdx: number): number {
-  let depth = 1;
+  const stack: Array<"(" | "[" | "{"> = ["("];
   for (let i = openIdx + 1; i < tokens.length; i++) {
     const t = tokens[i]!.t;
     if (t === "(" || t === "function") {
-      depth++;
-      if (depth > MAX_PAREN_DEPTH) return -1;
-    } else if (t === ")") {
-      depth--;
-      if (depth === 0) return i;
+      if (stack.length >= MAX_PAREN_DEPTH) return -1;
+      stack.push("(");
+    } else if (t === "[" || t === "{") {
+      if (stack.length >= MAX_PAREN_DEPTH) return -1;
+      stack.push(t);
+    } else if (t === ")" || t === "]" || t === "}") {
+      const expected = t === ")" ? "(" : t === "]" ? "[" : "{";
+      if (stack.pop() !== expected) return -1;
+      if (stack.length === 0) return i;
     }
   }
   return -1;
@@ -1223,6 +1235,7 @@ function validateAndRewriteValueTokens(
 
     // Function token `<name>(`
     if (tok.t === "function") {
+      if (hasUnsafeIdentChar(tok.v)) return { ok: false, tokens: [], localIds: [] };
       const fnLower = tok.v.toLowerCase();
       if (isForbiddenCssFunction(fnLower) || (fnLower !== "url" && stripVendorPrefix(fnLower) === "url")) {
         return { ok: false, tokens: [], localIds: [] };
@@ -1277,6 +1290,7 @@ function validateAndRewriteValueTokens(
 
     // Ident token checks
     if (tok.t === "ident") {
+      if (hasUnsafeIdentChar(tok.v)) return { ok: false, tokens: [], localIds: [] };
       const lower = tok.v.toLowerCase();
       if (attrDepth > 0 && (lower === "url" || lower === "image")) {
         return { ok: false, tokens: [], localIds: [] };
@@ -1299,6 +1313,13 @@ function validateAndRewriteValueTokens(
       }
       out.push(tok);
       continue;
+    }
+
+    if (tok.t === "dimension" && hasUnsafeIdentChar(tok.unit)) {
+      return { ok: false, tokens: [], localIds: [] };
+    }
+    if (tok.t === "hash" && hasUnsafeIdentChar(tok.v)) {
+      return { ok: false, tokens: [], localIds: [] };
     }
 
     out.push(tok);
@@ -1351,6 +1372,11 @@ export function cssResources(text: string): CssResources {
       continue;
     }
     if (tok.t === "function") {
+      if (hasUnsafeIdentChar(tok.v)) {
+        resourceFunction = true;
+        if (pStack.length < MAX_PAREN_DEPTH) pStack.push("(");
+        continue;
+      }
       const lower = tok.v.toLowerCase();
       if (isForbiddenCssFunction(lower) || (lower !== "url" && stripVendorPrefix(lower) === "url")) {
         resourceFunction = true;
@@ -1393,6 +1419,7 @@ export function cssResources(text: string): CssResources {
       continue;
     }
     if (tok.t === "ident") {
+      if (hasUnsafeIdentChar(tok.v)) forbiddenValue = true;
       const lower = tok.v.toLowerCase();
       if (attrDepth > 0 && (lower === "url" || lower === "image")) resourceFunction = true;
       if (FORBIDDEN_CSS_IDENT_VALUES.has(lower)) forbiddenValue = true;
@@ -1582,8 +1609,28 @@ export function sanitizeStyleObject(
       dropped.push(key);
       continue;
     }
-    // Always emit canonically re-serialized token output — never raw author input
-    out[key] = serializeTokens(rewritten.tokens);
+    // Always emit canonically re-serialized token output — never raw author input.
+    // Assert `valStr === valStr.trim()` so React's inline `.trim()` is strictly a no-op.
+    const valStr = serializeTokens(rewritten.tokens);
+    if (key.startsWith("--")) {
+      if (valStr === "") {
+        out[key] = " ";
+        kept++;
+        continue;
+      }
+      if (valStr !== valStr.trim()) {
+        dropped.push(key);
+        continue;
+      }
+      out[key] = valStr;
+      kept++;
+      continue;
+    }
+    if (!valStr || valStr !== valStr.trim()) {
+      dropped.push(key);
+      continue;
+    }
+    out[key] = valStr;
     kept++;
   }
 
@@ -1608,15 +1655,19 @@ function findMatchingClose(
   openIdx: number,
   openKind: "{" | "(" | "[",
 ): number {
-  const closeKind = openKind === "{" ? "}" : openKind === "(" ? ")" : "]";
-  let depth = 1;
+  const stack: Array<"{" | "(" | "["> = [openKind];
   for (let i = openIdx + 1; i < tokens.length; i++) {
     const t = tokens[i]!.t;
-    if (t === openKind || (openKind === "(" && t === "function")) {
-      depth++;
-    } else if (t === closeKind) {
-      depth--;
-      if (depth === 0) return i;
+    if (t === "{" || t === "(" || t === "[") {
+      if (stack.length >= MAX_PAREN_DEPTH) return -1;
+      stack.push(t);
+    } else if (t === "function") {
+      if (stack.length >= MAX_PAREN_DEPTH) return -1;
+      stack.push("(");
+    } else if (t === "}" || t === ")" || t === "]") {
+      const expected = t === "}" ? "{" : t === ")" ? "(" : "[";
+      if (stack.pop() !== expected) return -1;
+      if (stack.length === 0) return i;
     }
   }
   return -1;
@@ -1628,17 +1679,14 @@ function splitTopLevelTokens(
 ): CssToken[][] {
   const parts: CssToken[][] = [];
   let cur: CssToken[] = [];
-  let pDepth = 0;
-  let bDepth = 0;
-  let cDepth = 0;
+  const stack: Array<"(" | "[" | "{"> = [];
   for (const tok of tokens) {
-    if (tok.t === "(" || tok.t === "function") pDepth++;
-    else if (tok.t === ")") pDepth = Math.max(0, pDepth - 1);
-    else if (tok.t === "[") bDepth++;
-    else if (tok.t === "]") bDepth = Math.max(0, bDepth - 1);
-    else if (tok.t === "{") cDepth++;
-    else if (tok.t === "}") cDepth = Math.max(0, cDepth - 1);
-    else if (tok.t === sep && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+    if (tok.t === "(" || tok.t === "function") stack.push("(");
+    else if (tok.t === "[" || tok.t === "{") stack.push(tok.t);
+    else if (tok.t === ")" || tok.t === "]" || tok.t === "}") {
+      const expected = tok.t === ")" ? "(" : tok.t === "]" ? "[" : "{";
+      if (stack.length > 0 && stack[stack.length - 1] === expected) stack.pop();
+    } else if (tok.t === sep && stack.length === 0) {
       parts.push(cur);
       cur = [];
       continue;
@@ -1681,6 +1729,13 @@ function rewriteSelectorFragment(
     }
     if (tok.t === "delim" && (tok.v === "&" || tok.v === "\\")) return null;
     if (tok.t === "delim" && tok.v === "<") return null;
+    if (
+      (tok.t === "ident" && hasUnsafeIdentChar(tok.v)) ||
+      (tok.t === "hash" && hasUnsafeIdentChar(tok.v)) ||
+      (tok.t === "dimension" && hasUnsafeIdentChar(tok.unit))
+    ) {
+      return null;
+    }
 
     // Attribute selector `[...]` — rewrite exact `=` matches on `name`, `id`, `for`, `href="#..."`
     if (tok.t === "[") {
@@ -1710,6 +1765,7 @@ function rewriteSelectorFragment(
         continue;
       }
       if (next.t === "ident") {
+        if (hasUnsafeIdentChar(next.v)) return null;
         const lower = next.v.toLowerCase();
         if (FORBIDDEN_PSEUDO_CLASSES.has(lower) || lower.startsWith("view-transition")) {
           return null;
@@ -1719,6 +1775,7 @@ function rewriteSelectorFragment(
         continue;
       }
       if (next.t === "function") {
+        if (hasUnsafeIdentChar(next.v)) return null;
         const fnLower = next.v.toLowerCase();
         if (FORBIDDEN_PSEUDO_CLASSES.has(fnLower) || isForbiddenCssFunction(fnLower)) return null;
         const closeIdx = findMatchingClose(tokens, i + 1, "(");
@@ -1759,7 +1816,10 @@ function rewriteSelectorFragment(
               it.t === "at-keyword" ||
               (it.t === "delim" && (it.v === "<" || it.v === "\\" || it.v === "&")) ||
               (it.t === "colon" && inner[k + 1]?.t === "colon") ||
-              (it.t === "function" && isForbiddenCssFunction(it.v))
+              (it.t === "function" && (hasUnsafeIdentChar(it.v) || isForbiddenCssFunction(it.v))) ||
+              (it.t === "ident" && hasUnsafeIdentChar(it.v)) ||
+              (it.t === "hash" && hasUnsafeIdentChar(it.v)) ||
+              (it.t === "dimension" && hasUnsafeIdentChar(it.unit))
             ) {
               return null;
             }
@@ -1820,7 +1880,11 @@ function rewriteAttrSelectorTokens(
       tok.t === "}" ||
       tok.t === "semicolon" ||
       tok.t === "at-keyword" ||
-      (tok.t === "delim" && (tok.v === "<" || tok.v === "\\"))
+      (tok.t === "delim" && (tok.v === "<" || tok.v === "\\")) ||
+      (tok.t === "ident" && hasUnsafeIdentChar(tok.v)) ||
+      (tok.t === "function" && hasUnsafeIdentChar(tok.v)) ||
+      (tok.t === "hash" && hasUnsafeIdentChar(tok.v)) ||
+      (tok.t === "dimension" && hasUnsafeIdentChar(tok.unit))
     ) {
       return null;
     }
@@ -2025,6 +2089,7 @@ function parseAndEmitDeclarations(
     }
 
     const valTokens = decl.slice(cIdx + 1, e);
+    const isCustom = normProp.startsWith("--");
     const baseProp = stripVendorPrefix(normProp);
     const isAnim = baseProp === "animation" || baseProp === "animation-name";
     const rewritten = validateAndRewriteValueTokens(valTokens, {
@@ -2035,13 +2100,17 @@ function parseAndEmitDeclarations(
       animationKeyframes: isAnim ? kfSet : undefined,
       keyframePrefix: idPrefix,
     });
-    if (!rewritten.ok || rewritten.tokens.length === 0) {
+    if (!rewritten.ok || (!isCustom && rewritten.tokens.length === 0)) {
       counters.dropped++;
       continue;
     }
 
     const valStr = serializeTokens(rewritten.tokens);
     if (!valStr) {
+      if (isCustom) {
+        emitted.push(`${serializeIdent(normProp)}: `);
+        continue;
+      }
       counters.dropped++;
       continue;
     }

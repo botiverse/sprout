@@ -57,19 +57,26 @@ export interface HostRuleRejectionNotice {
   readonly kind: "rule";
   readonly code: SproutOpRejectCode;
   readonly state: string;
-  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  /** Author-declared item/field label for out-of-box host row attribution (rendered in a `<bdi>` chip). */
   readonly itemLabel?: string;
   readonly message: string;
+  /** Optional stage-locker name for `stage_locked` rejections (rendered in a `<bdi>` chip). */
+  readonly closedBy?: string | null;
+  readonly isPoll?: boolean;
 }
 
 export interface HostTransportFailureNotice {
   readonly kind: "transport";
   readonly state: string;
-  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  /** Author-declared item/field label for out-of-box host row attribution (rendered in a `<bdi>` chip). */
   readonly itemLabel?: string;
   readonly message: string;
   readonly retryOp: SharedOpRequest;
   readonly sourceNodeId?: string;
+  readonly bindsInput?: boolean;
+  readonly draftText?: string;
+  readonly draftKind?: "string" | "number";
+  readonly fromInputMismatch?: boolean;
 }
 
 export type HostRejectionNotice = HostRuleRejectionNotice | HostTransportFailureNotice;
@@ -81,12 +88,14 @@ export interface ConflictFieldMeta {
 
 export interface HostConflictNotice {
   readonly state: string;
-  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  /** Author-declared item/field label for out-of-box host row attribution (rendered in a `<bdi>` chip). */
   readonly itemLabel?: string;
   /** Stable host DOM ID on the out-of-box conflict explanation text for `aria-describedby`. */
   readonly descriptionId?: string;
   /** User's live draft value retained in the conflicting input so it never rolls back on conflict. */
   readonly draftValue?: string;
+  /** Value coercion kind when user edits the conflicting input (`"number"` parses finite numbers on `"Use mine"`). */
+  readonly draftKind?: "string" | "number";
   readonly conflict: OpConflictDetail;
   readonly originalOp: SharedOpRequest;
   readonly sourceNodeId?: string;

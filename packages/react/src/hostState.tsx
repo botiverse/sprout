@@ -36,9 +36,8 @@ import {
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
   MAX_STAGE_NAME_CHARS,
+  formatHostToken,
   formatStageConfirmTitle,
-  formatStageFallbackAction,
-  quoteHostToken,
   sanitizeHostDisplayText,
 } from "./hostText";
 
@@ -105,12 +104,12 @@ export function formatRejectCodeMessage(
   ctx: RejectMessageContext = {},
 ): string {
   if (code === "stage_locked") {
-    const who = quoteHostToken(ctx.closedBy, MAX_HOST_NAME_CHARS, locale);
+    const who = formatHostToken(ctx.closedBy, MAX_HOST_NAME_CHARS, true);
     if (locale === "zh") {
       if (who) {
         return ctx.isPoll
-          ? `${who}截止了投票，你的选择没有计入。`
-          : `${who}已截止，你的更改没有计入。`;
+          ? `${who} 截止了投票，你的选择没有计入。`
+          : `${who} 已截止，你的更改没有计入。`;
       }
       return ctx.isPoll ? "投票已截止，你的选择没有计入。" : "已截止，你的更改没有计入。";
     }
@@ -168,7 +167,7 @@ export function formatConflictValue(value: unknown): string {
       return "";
     }
   }
-  return sanitizeHostDisplayText(raw, MAX_HOST_VALUE_CHARS);
+  return formatHostToken(raw, MAX_HOST_VALUE_CHARS, true);
 }
 
 export interface DeriveTransparencyOptions {
@@ -399,15 +398,41 @@ const ROW_BASE: CSSProperties = {
   gap: 8,
   padding: "8px 12px",
   fontSize: 12,
-  lineHeight: 1.4,
+  lineHeight: 1.5,
   borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
 };
 
 const NEUTRAL_ROW: CSSProperties = {
   ...ROW_BASE,
-  color: "var(--sprout-fg-muted, #475569)",
+  color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
   backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.05))",
 };
+
+/**
+ * Inline `<bdi>` chip style for untrusted author/user tokens inside host chrome rows and dialog
+ * titles (`raft-design#1618` "Words that aren't the host's"): 2px shorter than row line height,
+ * subtle fill over `--sprout-bg-raised`, `4px`/`--radius-sticker` corners, same font as the row
+ * (never monospace), `foreground` ink, and `box-decoration-break: clone` for wrapped long values.
+ */
+export const HOST_TOKEN_CHIP_STYLE: CSSProperties = {
+  display: "inline",
+  padding: "1px 6px",
+  borderRadius: "var(--radius-sticker, 4px)",
+  backgroundColor: "var(--fill-muted, rgba(128, 128, 128, 0.14))",
+  color: "var(--foreground, var(--sprout-fg, inherit))",
+  font: "inherit",
+  lineHeight: "calc(1em + 2px)",
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+};
+
+function HostTokenChip({ children }: { readonly children: string }): ReactNode {
+  return (
+    <bdi data-sprout-host-token="" style={HOST_TOKEN_CHIP_STYLE}>
+      {children}
+    </bdi>
+  );
+}
 
 const TRANSPORT_ROW: CSSProperties = {
   ...ROW_BASE,
@@ -482,7 +507,7 @@ const DIALOG_PANEL: CSSProperties = {
   boxShadow: "0 12px 32px rgba(0,0,0,0.2)",
 };
 
-/** Full-bleed out-of-box host row for delayed `list.remove` (`已移除「项名」· 撤销`). */
+/** Full-bleed out-of-box host row for delayed `list.remove` (`已移除 [项名] · 撤销`). */
 export function DefaultInlineRemoved({
   item,
   locale,
@@ -494,14 +519,22 @@ export function DefaultInlineRemoved({
   readonly readOnly?: boolean;
   readonly onUndo: (opId: string) => void;
 }): ReactNode {
-  const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
-  const label = itemQ
-    ? locale === "zh"
-      ? `已移除${itemQ}`
-      : `Removed ${itemQ}`
-    : locale === "zh"
-      ? "已移除一项"
-      : "Removed an item";
+  const itemText = formatHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, true);
+  const label: ReactNode = itemText ? (
+    locale === "zh" ? (
+      <>
+        已移除 <HostTokenChip>{itemText}</HostTokenChip>
+      </>
+    ) : (
+      <>
+        Removed <HostTokenChip>{itemText}</HostTokenChip>
+      </>
+    )
+  ) : locale === "zh" ? (
+    "已移除一项"
+  ) : (
+    "Removed an item"
+  );
   return (
     <div
       key={`rm_${item.opId}`}
@@ -510,7 +543,7 @@ export function DefaultInlineRemoved({
       style={{ ...NEUTRAL_ROW, borderTop: "none" }}
       onClick={(e) => e.stopPropagation()}
     >
-      <span>{label}</span>
+      <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
       {!readOnly ? (
         <button
           type="button"
@@ -530,8 +563,9 @@ export function DefaultInlineRemoved({
 
 /**
  * Full-bleed out-of-box host conflict row rendered strictly outside `[data-sprout-content]`.
- * Sanitizes, truncates, and quotes item name (<= 48), other person's name (<= 40), and remote
- * value (<= 200) so untrusted content can never impersonate host phrasing.
+ * Per `raft-design#1618`, untrusted item name (<= 48), other person's name (<= 40), and remote
+ * value (<= 200) render in isolated `<bdi>` chips (no quote punctuation); the button uses a
+ * plain `<bdi>` truncated to 16 graphemes with `…` so the button border itself is the boundary.
  */
 export function DefaultInlineConflict({
   conflict,
@@ -549,39 +583,66 @@ export function DefaultInlineConflict({
   const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
-  const itemQ = quoteHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, locale);
-  const remoteClean = formatConflictValue(conflict.conflict.currentValue);
-  const remoteQ =
-    quoteHostToken(remoteClean, MAX_HOST_VALUE_CHARS, locale) ||
-    (locale === "zh" ? "「」" : '""');
-  const otherQ = quoteHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, locale);
-  const otherBtnQ = quoteHostToken(
+  const itemText = formatHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, true);
+  const remoteText = formatConflictValue(conflict.conflict.currentValue);
+  const otherText = formatHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, true);
+  const otherBtnText = formatHostToken(
     conflict.conflict.updatedBy,
     MAX_HOST_BUTTON_NAME_CHARS,
-    locale,
     true,
   );
 
-  const changePhrase = otherQ
-    ? locale === "zh"
-      ? `${otherQ}刚改成${remoteQ}`
-      : `${otherQ} just changed this to ${remoteQ}`
-    : locale === "zh"
-      ? `刚被改成${remoteQ}`
-      : `Just changed to ${remoteQ}`;
-  const summary = itemQ
-    ? locale === "zh"
-      ? `${itemQ}：${changePhrase}`
-      : `${itemQ}: ${changePhrase}`
-    : changePhrase;
+  const remoteNode: ReactNode = remoteText ? (
+    <HostTokenChip>{remoteText}</HostTokenChip>
+  ) : locale === "zh" ? (
+    "空"
+  ) : (
+    "empty"
+  );
+  const changePhrase: ReactNode = otherText ? (
+    locale === "zh" ? (
+      <>
+        <HostTokenChip>{otherText}</HostTokenChip> 刚改成 {remoteNode}
+      </>
+    ) : (
+      <>
+        <HostTokenChip>{otherText}</HostTokenChip> just changed this to {remoteNode}
+      </>
+    )
+  ) : locale === "zh" ? (
+    <>刚被改成 {remoteNode}</>
+  ) : (
+    <>Just changed to {remoteNode}</>
+  );
+  const summary: ReactNode = itemText ? (
+    locale === "zh" ? (
+      <>
+        <HostTokenChip>{itemText}</HostTokenChip>：{changePhrase}
+      </>
+    ) : (
+      <>
+        <HostTokenChip>{itemText}</HostTokenChip>: {changePhrase}
+      </>
+    )
+  ) : (
+    changePhrase
+  );
 
-  const theirsLabel = otherBtnQ
-    ? locale === "zh"
-      ? `用${otherBtnQ}的`
-      : `Use ${otherBtnQ}'s`
-    : locale === "zh"
-      ? "用新的"
-      : "Use the new one";
+  const theirsLabel: ReactNode = otherBtnText ? (
+    locale === "zh" ? (
+      <>
+        用 <bdi>{otherBtnText}</bdi> 的
+      </>
+    ) : (
+      <>
+        Use <bdi>{otherBtnText}</bdi>&apos;s
+      </>
+    )
+  ) : locale === "zh" ? (
+    "用新的"
+  ) : (
+    "Use the new one"
+  );
 
   return (
     <div
@@ -711,14 +772,48 @@ export function DefaultHostChrome({
   }
 
   const dialogSourceLabel =
-    sanitizeHostDisplayText(sourceName, MAX_HOST_NAME_CHARS) ||
+    formatHostToken(sourceName, MAX_HOST_NAME_CHARS, true) ||
     (locale === "zh" ? "互动卡片" : "Interactive card");
-  const confirmTitle = activeStageConfirm
+  const confirmTitleText = activeStageConfirm
     ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
     : "";
-  const confirmActionLabel = activeStageConfirm
-    ? formatStageFallbackAction(activeStageConfirm.targetStage, locale)
+  const confirmStageToken = activeStageConfirm
+    ? formatHostToken(activeStageConfirm.targetStage, MAX_STAGE_NAME_CHARS, true)
     : "";
+  const confirmTitleNode: ReactNode = activeStageConfirm ? (
+    confirmStageToken ? (
+      locale === "zh" ? (
+        <>
+          进入 <HostTokenChip>{confirmStageToken}</HostTokenChip>？
+        </>
+      ) : (
+        <>
+          Move to <HostTokenChip>{confirmStageToken}</HostTokenChip>?
+        </>
+      )
+    ) : locale === "zh" ? (
+      "进入下一阶段？"
+    ) : (
+      "Move to next stage?"
+    )
+  ) : null;
+  const confirmActionNode: ReactNode = activeStageConfirm ? (
+    confirmStageToken ? (
+      locale === "zh" ? (
+        <>
+          进入 <bdi>{confirmStageToken}</bdi>
+        </>
+      ) : (
+        <>
+          Move to <bdi>{confirmStageToken}</bdi>
+        </>
+      )
+    ) : locale === "zh" ? (
+      "进入下一阶段"
+    ) : (
+      "Move to next stage"
+    )
+  ) : null;
 
   const statusRows: ReactNode[] = [];
   for (const item of delayedRemoves) {
@@ -745,12 +840,45 @@ export function DefaultHostChrome({
     );
   }
   if (resolvedRule) {
-    const itemQ = quoteHostToken(resolvedRule.itemLabel || resolvedRule.state, MAX_STAGE_NAME_CHARS, locale);
-    const ruleText = itemQ
-      ? locale === "zh"
-        ? `${itemQ}：${resolvedRule.message}`
-        : `${itemQ}: ${resolvedRule.message}`
-      : resolvedRule.message;
+    const itemText = formatHostToken(
+      resolvedRule.itemLabel || resolvedRule.state,
+      MAX_STAGE_NAME_CHARS,
+      true,
+    );
+    const closedByText =
+      resolvedRule.code === "stage_locked"
+        ? formatHostToken(resolvedRule.closedBy, MAX_HOST_NAME_CHARS, true)
+        : "";
+    const ruleMsgNode: ReactNode = closedByText ? (
+      locale === "zh" ? (
+        <>
+          <HostTokenChip>{closedByText}</HostTokenChip>
+          {resolvedRule.isPoll ? " 截止了投票，你的选择没有计入。" : " 已截止，你的更改没有计入。"}
+        </>
+      ) : (
+        <>
+          <HostTokenChip>{closedByText}</HostTokenChip>
+          {resolvedRule.isPoll
+            ? " closed the poll; your choice wasn't counted."
+            : " closed this; your change wasn't saved."}
+        </>
+      )
+    ) : (
+      resolvedRule.message
+    );
+    const ruleNode: ReactNode = itemText ? (
+      locale === "zh" ? (
+        <>
+          <HostTokenChip>{itemText}</HostTokenChip>：{ruleMsgNode}
+        </>
+      ) : (
+        <>
+          <HostTokenChip>{itemText}</HostTokenChip>: {ruleMsgNode}
+        </>
+      )
+    ) : (
+      ruleMsgNode
+    );
     statusRows.push(
       <div
         key={`rule_${resolvedRule.code}_${resolvedRule.state}`}
@@ -760,17 +888,25 @@ export function DefaultHostChrome({
         role="status"
         style={{ ...NEUTRAL_ROW, borderTop: "none" }}
       >
-        <span>{ruleText}</span>
+        <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{ruleNode}</span>
       </div>,
     );
   }
   for (const item of resolvedTransports) {
-    const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
-    const transportText = itemQ
-      ? locale === "zh"
-        ? `${itemQ}：${item.message}`
-        : `${itemQ}: ${item.message}`
-      : item.message;
+    const itemText = formatHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, true);
+    const transportNode: ReactNode = itemText ? (
+      locale === "zh" ? (
+        <>
+          <HostTokenChip>{itemText}</HostTokenChip>：{item.message}
+        </>
+      ) : (
+        <>
+          <HostTokenChip>{itemText}</HostTokenChip>: {item.message}
+        </>
+      )
+    ) : (
+      item.message
+    );
     statusRows.push(
       <div
         key={`tr_${item.retryOp.opId}`}
@@ -780,7 +916,7 @@ export function DefaultHostChrome({
         role="status"
         style={{ ...TRANSPORT_ROW, borderTop: "none" }}
       >
-        <span>{transportText}</span>
+        <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{transportNode}</span>
         {!readOnly ? (
           <button
             type="button"
@@ -807,7 +943,7 @@ export function DefaultHostChrome({
           data-sprout-stage-confirm=""
           role="alertdialog"
           aria-modal="true"
-          aria-label={confirmTitle}
+          aria-label={confirmTitleText}
           style={DIALOG_BACKDROP}
         >
           <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
@@ -816,6 +952,7 @@ export function DefaultHostChrome({
                 style={{
                   fontSize: 14,
                   fontWeight: 700,
+                  lineHeight: 1.5,
                   marginBottom: 6,
                   display: "-webkit-box",
                   WebkitLineClamp: 2,
@@ -823,7 +960,7 @@ export function DefaultHostChrome({
                   overflow: "hidden",
                 }}
               >
-                {confirmTitle}
+                {confirmTitleNode}
               </div>
               <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
                 {activeStageConfirm.consequence}
@@ -838,7 +975,7 @@ export function DefaultHostChrome({
                   style={BTN_PRIMARY}
                   onClick={onConfirmStage}
                 >
-                  {confirmActionLabel}
+                  {confirmActionNode}
                 </button>
               </div>
             </div>
@@ -856,7 +993,7 @@ export function DefaultHostChrome({
               }}
             >
               {sourceIcon ? <span style={{ display: "inline-flex", width: 16, height: 16 }}>{sourceIcon}</span> : null}
-              <span style={{ fontWeight: 600 }}>{dialogSourceLabel}</span>
+              <bdi style={{ fontWeight: 600 }}>{dialogSourceLabel}</bdi>
             </div>
           </div>
         </div>
@@ -896,15 +1033,23 @@ export function DefaultHostChrome({
             <span key={line}>{line}</span>
           ))}
           {transparency.wakeLogs.map((log, idx) => {
-            const cleanName = sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS);
+            const cleanName = formatHostToken(log.agentName, MAX_HOST_NAME_CHARS, true);
             const cleanTime = sanitizeHostDisplayText(log.time, 24);
-            const label = cleanName
-              ? locale === "zh"
-                ? `已告诉 ${cleanName} · ${cleanTime}`
-                : `Told ${cleanName} · ${cleanTime}`
-              : locale === "zh"
-                ? `已告诉 agent · ${cleanTime}`
-                : `Told the agent · ${cleanTime}`;
+            const label: ReactNode = cleanName ? (
+              locale === "zh" ? (
+                <>
+                  已告诉 <HostTokenChip>{cleanName}</HostTokenChip> · {cleanTime}
+                </>
+              ) : (
+                <>
+                  Told <HostTokenChip>{cleanName}</HostTokenChip> · {cleanTime}
+                </>
+              )
+            ) : locale === "zh" ? (
+              `已告诉 agent · ${cleanTime}`
+            ) : (
+              `Told the agent · ${cleanTime}`
+            );
             return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
           })}
         </div>

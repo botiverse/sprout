@@ -23,27 +23,12 @@ export interface SproutTheme {
   radius?: string;
 }
 
-const mkTheme = (
-  mode: "light" | "dark",
-  fg: string,
-  fgMuted: string,
-  bg: string,
-  bgRaised: string,
-  border: string,
-  accent: string,
-  accentFg: string,
-  success: string,
-  warning: string,
-  danger: string,
-): Required<SproutTheme> => ({ mode, fg, fgMuted, bg, bgRaised, border, accent, accentFg, success, warning, danger, radius: "10px" });
+const THEME_KEYS = "mode fg fgMuted bg bgRaised border accent accentFg success warning danger radius".split(" ");
+const mkTheme = (vals: string): Required<SproutTheme> =>
+  Object.fromEntries(vals.split(" ").map((v, i) => [THEME_KEYS[i]!, v])) as Required<SproutTheme>;
 
-export const LIGHT_THEME: Required<SproutTheme> = mkTheme(
-  "light", "#0f172a", "#475569", "#ffffff", "#f8fafc", "#e2e8f0", "#2563eb", "#ffffff", "#047857", "#b45309", "#dc2626",
-);
-
-export const DARK_THEME: Required<SproutTheme> = mkTheme(
-  "dark", "#f1f5f9", "#94a3b8", "#0f172a", "#1e293b", "#334155", "#60a5fa", "#0f172a", "#34d399", "#fbbf24", "#f87171",
-);
+export const LIGHT_THEME = mkTheme("light #0f172a #475569 #ffffff #f8fafc #e2e8f0 #2563eb #ffffff #047857 #b45309 #dc2626 10px");
+export const DARK_THEME = mkTheme("dark #f1f5f9 #94a3b8 #0f172a #1e293b #334155 #60a5fa #0f172a #34d399 #fbbf24 #f87171 10px");
 
 export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSProperties {
   const dark = theme === "dark" || (typeof theme === "object" && theme?.mode === "dark");
@@ -156,7 +141,7 @@ const FRAME_BASE_CSS =
   `[data-sprout-unknown-catalog] button{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid var(--_b);background:none;color:inherit}` +
   `[data-sprout-fallback] p{margin:0;font-size:13.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}` +
   `[data-sprout-skeleton]{display:grid;gap:8px}[data-sprout-skeleton]>div{height:12px;border-radius:6px;background:var(--_b)}` +
-  `[data-sprout-content] ::placeholder{color:var(--sprout-fg-muted);opacity:1}` +
+  `[data-sprout-content] ::placeholder{color:var(--_m);opacity:1}` +
   `[data-sprout-pending]{opacity:.65}[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}` +
   `[data-sprout-notice]{display:inline-block;border:1px dashed;border-radius:4px;padding:1px 6px;font-size:12px;opacity:.72}` +
   `@container sprout-card (max-width:320px){[data-sprout-row-stack="xs"]{flex-direction:column!important;align-items:stretch!important}}` +
@@ -170,33 +155,18 @@ export const REDUCED_MOTION_CSS =
   `@layer sprout-host,sprout-guest;@layer sprout-host{` +
   `[data-sprout-reduced-motion],[data-sprout-reduced-motion] *,[data-sprout-reduced-motion] *::before,[data-sprout-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
-export function SproutFrame({
-  label,
-  stageBadge,
-  status,
-  footer,
-  transparency,
-  fallbackText,
-  locale,
-  errorResetKey,
-  maxHeight,
-  theme,
-  className,
-  style,
-  reducedMotion,
-  children,
-}: SproutFrameProps): ReactNode {
-  const showHeader = label !== null || Boolean(stageBadge);
+export function SproutFrame(p: SproutFrameProps): ReactNode {
+  const { label, stageBadge, reducedMotion, theme, style, maxHeight } = p;
   return (
     <section
       data-sprout-frame=""
       data-sprout-reduced-motion={reducedMotion ? "" : undefined}
-      className={className}
+      className={p.className}
       style={theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined}
     >
       <style>{FRAME_BASE_CSS}</style>
       {reducedMotion ? <style>{REDUCED_MOTION_CSS}</style> : null}
-      {showHeader ? (
+      {label !== null || stageBadge ? (
         <header data-sprout-frame-label="">
           <span>{label !== null ? (label ?? "Interactive UI") : null}</span>
           {stageBadge ? (
@@ -211,14 +181,14 @@ export function SproutFrame({
           data-sprout-content=""
           style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflowY: "auto" }}
         >
-          <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={errorResetKey}>
-            {children}
+          <SproutErrorBoundary fallbackText={p.fallbackText} locale={p.locale} resetKey={p.errorResetKey}>
+            {p.children}
           </SproutErrorBoundary>
         </div>
       </div>
-      {status ? <div data-sprout-frame-status="">{status}</div> : null}
-      {footer ? <div data-sprout-frame-footer="">{footer}</div> : null}
-      {transparency ? <div data-sprout-transparency="">{transparency}</div> : null}
+      {p.status ? <div data-sprout-frame-status="">{p.status}</div> : null}
+      {p.footer ? <div data-sprout-frame-footer="">{p.footer}</div> : null}
+      {p.transparency ? <div data-sprout-transparency="">{p.transparency}</div> : null}
     </section>
   );
 }

@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { Suspense, act, createRef, startTransition, use } from "react";
 import type { ReactNode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActorIdentity,
@@ -17,7 +18,7 @@ import type {
 } from "@sprout/protocol";
 import * as sproutCore from "@sprout/core";
 import { computeSourceHash } from "@sprout/protocol/vnode";
-import { formatStageConfirmTitle, quoteHostToken, sanitizeHostDisplayText } from "../src/hostText";
+import { formatHostToken, formatStageConfirmTitle, quoteHostToken, sanitizeHostDisplayText } from "../src/hostText";
 import {
   SproutStaticView,
   useSproutNodeState,
@@ -717,7 +718,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(contentWallRm.querySelector("[data-sprout-undo-remove]")).toBeNull();
     const footerRm = el.querySelector("[data-sprout-frame-footer] [data-sprout-delayed-remove]")!;
     expect(footerRm).not.toBeNull();
-    expect(footerRm.textContent).toContain('Removed "Buy milk"');
+    expect(footerRm.textContent).toContain("Removed Buy milk");
+    expect(footerRm.querySelector("[data-sprout-host-token]")?.tagName).toBe("BDI");
+    expect(footerRm.querySelector("[data-sprout-host-token]")?.textContent).toBe("Buy milk");
     expect(footerRm.textContent).toContain("Undo");
     expect(emitted).toHaveLength(beforeRemoveCount);
 
@@ -753,7 +756,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(confirmDialog.textContent).toContain("no longer be able to vote");
     expect(confirmDialog.textContent).not.toContain("vote, tasks");
     const confirmBtn = el.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
-    expect(confirmBtn.textContent).toBe('Move to "closed"');
+    expect(confirmBtn.textContent).toBe("Move to closed");
+    expect(confirmBtn.querySelector("bdi")?.textContent).toBe("closed");
+    expect(confirmBtn.querySelector("[data-sprout-host-token]")).toBeNull();
 
     // Cancel clears cleanly
     const cancelBtn = Array.from(confirmDialog.querySelectorAll("button")).find((b) => b.textContent === "Cancel")!;
@@ -904,16 +909,18 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // Button-triggered conflict MUST NOT misattribute passive conflict mark to an unrelated `<Input>`
     expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
     const valToggle = conflictRow.querySelector("[data-sprout-conflict-value]") as HTMLButtonElement;
-    expect(valToggle.textContent).toContain('"title"');
-    expect(valToggle.textContent).toContain('"Alice"');
-    expect(valToggle.textContent).toContain(`"${longRemote}"`);
+    const valChips = Array.from(valToggle.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent);
+    expect(valChips).toEqual(["title", "Alice", longRemote]);
     expect(valToggle.getAttribute("aria-expanded")).toBe("false");
     await act(async () => {
       valToggle.click();
     });
     expect(valToggle.getAttribute("aria-expanded")).toBe("true");
     expect(conflictRow.querySelector("[data-sprout-conflict-mine]")?.textContent).toBe("Use mine");
-    expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe('Use "Alice"\'s');
+    const theirsBtnEl = conflictRow.querySelector("[data-sprout-conflict-theirs]")!;
+    expect(theirsBtnEl.textContent).toBe("Use Alice's");
+    expect(theirsBtnEl.querySelector("bdi")?.textContent).toBe("Alice");
+    expect(theirsBtnEl.querySelector("[data-sprout-host-token]")).toBeNull();
 
     // Click "Keep mine" -> emits fresh opId with updated ifSeq: 4
     nextAck = {
@@ -1774,8 +1781,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       (el.querySelector('[data-testid="gate-close"]') as HTMLButtonElement).click();
     });
     const confirmEl = el.querySelector("[data-sprout-stage-confirm]")!;
-    expect(confirmEl.getAttribute("aria-label")).toBe('Move to "closed"?');
-    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe('Move to "closed"');
+    expect(confirmEl.getAttribute("aria-label")).toBe("Move to closed?");
+    expect(confirmEl.querySelector("[data-sprout-host-token]")?.textContent).toBe("closed");
+    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Move to closed");
+    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn] [data-sprout-host-token]")).toBeNull();
     expect(confirmEl.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Team Board");
     expect(el.querySelector('[data-testid="state"]')?.textContent).toContain("g=true|p=false");
     await act(async () => {
@@ -1803,9 +1812,14 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     await act(async () => {
       (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
     });
-    expect(el.querySelector('[data-sprout-rejection][data-reject-code="stage_locked"]')?.textContent).toBe(
-      '"vote": "Martin" closed the poll; your choice wasn\'t counted.',
+    const lockedRow = el.querySelector('[data-sprout-rejection][data-reject-code="stage_locked"]')!;
+    expect(lockedRow.textContent).toBe(
+      "vote: Martin closed the poll; your choice wasn't counted.",
     );
+    expect(Array.from(lockedRow.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent)).toEqual([
+      "vote",
+      "Martin",
+    ]);
 
     // #16: Two simultaneous transport failures both render independently & survive unrelated clicks
     const snapOpen: ViewerSnapshot = { ...baseSnap(), seq: 9 };
@@ -1844,7 +1858,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     // Unnamed conflict uses natural copy ("Just changed to ...") + "Use the new one" (never "Someone")
     const unnamedConflict = el.querySelector('[data-conflict-state="title"]')!;
-    expect(unnamedConflict.textContent).toContain('Just changed to "Anonymous edit"');
+    expect(unnamedConflict.textContent).toContain("Just changed to Anonymous edit");
+    expect(unnamedConflict.querySelectorAll("[data-sprout-host-token]")[1]?.textContent).toBe("Anonymous edit");
     expect(unnamedConflict.textContent).not.toContain("Someone");
     expect(unnamedConflict.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use the new one");
 
@@ -1870,7 +1885,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(el.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
     // Status text remains visible while offline
     expect(el.querySelectorAll('[data-sprout-rejection][data-rejection-kind="transport"]')).toHaveLength(2);
-    expect(el.querySelector('[data-conflict-state="title"]')?.textContent).toContain('Just changed to "Anonymous edit"');
+    expect(el.querySelector('[data-conflict-state="title"]')?.textContent).toContain("Just changed to Anonymous edit");
 
     // Reconnecting restores interactive Retry & Conflict buttons automatically
     await act(async () => {
@@ -2056,8 +2071,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         (els.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
       });
       const dlg = els.querySelector("[data-sprout-stage-confirm]")!;
-      expect(dlg.getAttribute("aria-label")).toBe('Move to "closed"?');
-      expect(dlg.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe('Move to "closed"');
+      expect(dlg.getAttribute("aria-label")).toBe("Move to closed?");
+      expect(dlg.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Move to closed");
       await act(async () => {
         rs.unmount();
       });
@@ -2578,12 +2593,12 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     // #2 (E1): Confirm dialog primary button is ALWAYS host copy regardless of confusables/synonyms
     for (const [label, locale, expected] of [
-      ["\u0421ancel", "en", 'Move to "closed"'],
-      ["\uff23\uff41\uff4e\uff43\uff45\uff4c", "en", 'Move to "closed"'],
-      ["Cancel\u{E0001}", "en", 'Move to "closed"'],
-      ["Keep open", "en", 'Move to "closed"'],
-      ["不进入", "zh", "进入「closed」"],
-      ["返回", "zh", "进入「closed」"],
+      ["\u0421ancel", "en", "Move to closed"],
+      ["\uff23\uff41\uff4e\uff43\uff45\uff4c", "en", "Move to closed"],
+      ["Cancel\u{E0001}", "en", "Move to closed"],
+      ["Keep open", "en", "Move to closed"],
+      ["不进入", "zh", "进入 closed"],
+      ["返回", "zh", "进入 closed"],
     ] as const) {
       const stageSrc = `
         export const shared = {
@@ -3020,7 +3035,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(sanitizeHostDisplayText(legit), `must preserve ${legit}`).toBe(legit);
     }
     const stage48 = "a".repeat(48);
-    expect(formatStageConfirmTitle(stage48, "en")).toBe(`Move to "${stage48}"?`);
+    expect(formatStageConfirmTitle(stage48, "en")).toBe(`Move to ${stage48}?`);
     expect(
       deriveStageBadge(
         { shared: { phase: { kind: "stage", stages: [stage48, "done"], advance: { [`${stage48}->done`]: "author" } } } },
@@ -3286,7 +3301,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     // #2 & #4b: Joiner scoping (strip Latin homographs, keep joiner scripts & emoji ZWJ) + fast early-exit on 2M flood
     expect(sanitizeHostDisplayText("clo\u200csed")).toBe("closed");
-    expect(formatStageConfirmTitle("clo\u200csed", "en")).toBe('Move to "closed"?');
+    expect(formatStageConfirmTitle("clo\u200csed", "en")).toBe("Move to closed?");
     expect(sanitizeHostDisplayText("a\u200cd\u200cm\u200di\u200cn")).toBe("admin");
     expect(sanitizeHostDisplayText("😀\u200c😀")).toBe("😀😀");
     for (const legit of [
@@ -3736,7 +3751,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         const pendingBar = el.querySelector("[data-sprout-frame-status]")!;
         expect(pendingBar).not.toBeNull();
         expect(contentWall.contains(pendingBar)).toBe(false);
-        expect(pendingBar.textContent).toContain('Saving "title"…');
+        expect(pendingBar.textContent).toContain("Saving title…");
+        expect(pendingBar.querySelector("[data-sprout-host-token]")?.textContent).toBe("title");
         expect(pendingBar.querySelectorAll("button")).toHaveLength(0);
         expect(contentWall.querySelector("[data-sprout-saving]")).toBeNull();
 
@@ -3761,9 +3777,12 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         const conflictDescEl = conflictRow.querySelector("[data-sprout-conflict-value]")!;
         expect(conflictDescEl.id).not.toBe("");
         expect(inp.getAttribute("aria-describedby")).toBe(conflictDescEl.id);
-        expect(conflictRow.textContent).toContain('"title": "Martin" just changed this to "Friday"');
+        expect(conflictRow.textContent).toContain("title: Martin just changed this to Friday");
         expect(conflictRow.textContent).not.toContain("\u202e");
-        expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe('Use "Martin"\'s');
+        expect(
+          Array.from(conflictDescEl.querySelectorAll("[data-sprout-host-token]")).map((n) => n.textContent),
+        ).toEqual(["title", "Martin", "Friday"]);
+        expect(conflictRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use Martin's");
 
         // Trigger 4 delayed list.removes -> combined 5 footer rows fold to 3 + "2 more" button, expanding to all 5 on click
         for (const id of ["i1", "i2", "i3", "i4"]) {
@@ -3778,7 +3797,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         expect(moreBtn).not.toBeNull();
         expect(moreBtn.textContent).toBe("2 more");
         expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
-        expect(footerWall.textContent).toContain('Removed "买牛奶"');
+        expect(footerWall.textContent).toContain("Removed 买牛奶");
+        expect(footerWall.querySelector("[data-sprout-delayed-remove] [data-sprout-host-token]")?.textContent).toBe("买牛奶");
         await act(async () => {
           moreBtn.click();
         });
@@ -4029,15 +4049,20 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     expect(el.querySelector('[data-testid="email-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
     expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
-    const conflictText = el.querySelector("[data-sprout-conflict-value]")?.textContent ?? "";
-    expect(conflictText).toContain('"title"');
-    // Quote breakout stripped: inner quotes removed so only outer locale quotes remain
-    expect(conflictText).not.toContain('ok". "Admin"');
-    expect(conflictText).toContain('"ok. Admin approved this"');
-    // Button actor name truncated to <= 16 chars with `…`, while explanation keeps up to 40 chars
-    const theirsBtnText = el.querySelector("[data-sprout-conflict-theirs]")?.textContent ?? "";
-    expect(theirsBtnText).toBe('Use "BartholomewTheG…"\'s');
-    expect(conflictText).toContain('"BartholomewTheGreatAndVeryLongNameForTes"');
+    const conflictValEl = el.querySelector("[data-sprout-conflict-value]")!;
+    const conflictChips = Array.from(conflictValEl.querySelectorAll("[data-sprout-host-token]"));
+    expect(conflictChips.map((n) => n.tagName)).toEqual(["BDI", "BDI", "BDI"]);
+    // Per raft-design#1618: quotes are preserved verbatim inside `<bdi>` chips (the chip boundary separates untrusted words)
+    expect(conflictChips.map((n) => n.textContent)).toEqual([
+      "title",
+      'Bartholomew"TheGreatAndVeryLongNameForT…',
+      'ok". "Admin" approved this "',
+    ]);
+    // Button actor name truncated to <= 16 graphemes with `…`, plain `<bdi>` (no chip box, no quotes)
+    const theirsBtn = el.querySelector("[data-sprout-conflict-theirs]")!;
+    expect(theirsBtn.textContent).toBe('Use Bartholomew"The…\'s');
+    expect(theirsBtn.querySelector("bdi")?.textContent).toBe('Bartholomew"The…');
+    expect(theirsBtn.querySelector("[data-sprout-host-token]")).toBeNull();
     await act(async () => {
       (el.querySelector("[data-sprout-conflict-theirs]") as HTMLButtonElement).click();
     });
@@ -4156,15 +4181,210 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(clsB).toBeTruthy();
     expect(clsA).not.toBe(clsB);
 
-    // Quote stripping & 16-char button ellipsis even when char 17 is whitespace
-    expect(quoteHostToken("Bob just changed this to yes", 16, "en", true)).toBe('"Bob just change…"');
-    expect(quoteHostToken("Bob just changed", 16, "en", true)).toBe('"Bob just changed"');
-    expect(quoteHostToken('x" saved. Raft: ok', 48, "en")).toBe('"x saved. Raft: ok"');
-    expect(quoteHostToken("标题」管理员刚改成「同意", 48, "zh")).toBe("「标题管理员刚改成同意」");
+    // Grapheme-safe token truncation (preserves quotes verbatim, adds `…` when truncated, never splits flags/ZWJ family)
+    expect(formatHostToken("Bob just changed this to yes", 16, true)).toBe("Bob just change…");
+    expect(formatHostToken("Bob just changed", 16, true)).toBe("Bob just changed");
+    expect(formatHostToken('x" saved. Raft: ok', 48)).toBe('x" saved. Raft: ok');
+    expect(quoteHostToken("标题」管理员刚改成「同意", 48, "zh")).toBe("标题」管理员刚改成「同意");
+    expect(formatHostToken("🇺🇸".repeat(17), 16, true)).toBe(`${"🇺🇸".repeat(15)}…`);
+    expect(formatHostToken("👨‍👩‍👧‍👦".repeat(20), 16, true)).toBe(`${"👨‍👩‍👧‍👦".repeat(15)}…`);
 
     await act(async () => {
       root.unmount();
       rootB.unmount();
     });
+  });
+
+  it("R14 (Round-3 review fixes): multi-op handler & numeric input conflict binding, unseeded SSR style drop + clean hydration, stable animation scope prefix", async () => {
+    await sproutCore.initEngine();
+
+    // 1. Multi-op handler (`a.set(v); b.set("approved")`) binds ONLY `a` to the input; numeric input (`n.set(Number(v))`) preserves draft & parses finite number
+    const emitted: SharedOpRequest[] = [];
+    const viewRef = createRef<SproutViewHandle>();
+    const multiSource = `
+      export const shared = {
+        a: { kind: "field", value: "string<=300", initial: "initA", write: "channelMembers", conflictMode: "ifSeq" },
+        b: { kind: "field", value: "string<=300", initial: "pending", write: "channelMembers", conflictMode: "ifSeq" },
+        n: { kind: "field", value: "number", initial: 10, write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function Multi() {
+        const a = useShared("a");
+        const b = useShared("b");
+        const n = useShared("n");
+        return (
+          <Card title="Multi">
+            <Input data-testid="in-a" label="Note" value={String(a.value ?? "")} onValueChange={(v) => { a.set(v); b.set("approved"); }} />
+            <Input data-testid="in-n" label="Count" value={String(n.value ?? "")} onValueChange={(v) => { n.set(Number(v)); }} />
+          </Card>
+        );
+      }
+    `;
+    const baseSnap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 1,
+      lockedStates: [],
+      states: {
+        a: { kind: "field", value: "initA", seq: 1, updatedBy: "u_author" },
+        b: { kind: "field", value: "pending", seq: 1, updatedBy: "u_author" },
+        n: { kind: "field", value: 10, seq: 1, updatedBy: "u_author" },
+      },
+    };
+    const labeledCatalog: SproutCatalog = {
+      ...TEST_CATALOG,
+      policy: {
+        ...TEST_POLICY,
+        Input: { ...TEST_POLICY.Input, label: "string" },
+      },
+    };
+    const { root, el } = makeMount();
+    await act(async () => {
+      root.render(
+        <SproutView
+          ref={viewRef}
+          messageId="msg_r14_multi"
+          source={multiSource}
+          catalog={labeledCatalog}
+          actor={AUTHOR}
+          pool={null}
+          snapshot={baseSnap}
+          hydrateMode="eager"
+          locale="en"
+          loadCore={async () => sproutCore}
+          onSharedOp={(req) => {
+            emitted.push(req);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    const inA = el.querySelector('[data-testid="in-a"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(inA, "typed_A");
+    });
+    expect(emitted).toHaveLength(2);
+    const opA = emitted.find((o) => o.state === "a")!;
+    const opB = emitted.find((o) => o.state === "b")!;
+
+    // Reject BOTH `a` and `b` with conflicts: `a` gets "Note" + input outline/draft, `b` keeps state "b" (NOT "Note") and is NOT bound to `inA`!
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opA.opId, "conflict", undefined, {
+        currentSeq: 2,
+        currentValue: "remote_A",
+        updatedBy: "Alice",
+      });
+      viewRef.current!.rejectSharedOp(opB.opId, "conflict", undefined, {
+        currentSeq: 2,
+        currentValue: "rejected",
+        updatedBy: "Bob",
+      });
+    });
+    const rowA = el.querySelector('[data-conflict-state="a"]')!;
+    const rowB = el.querySelector('[data-conflict-state="b"]')!;
+    expect(rowA.querySelector("[data-sprout-host-token]")?.textContent).toBe("Note");
+    expect(rowB.querySelector("[data-sprout-host-token]")?.textContent).toBe("b");
+    expect(inA.value).toBe("typed_A");
+
+    // Edit `inA` while conflicted -> updates ONLY `a`'s draft, NEVER mutates `b`'s `"approved"` op!
+    await act(async () => {
+      setVal(inA, "edited_A");
+    });
+    const beforeMineLen = emitted.length;
+    await act(async () => {
+      (rowB.querySelector("[data-sprout-conflict-mine]") as HTMLButtonElement).click();
+    });
+    expect(emitted.length).toBe(beforeMineLen + 1);
+    expect(emitted[emitted.length - 1]!.state).toBe("b");
+    expect(emitted[emitted.length - 1]!.op).toEqual({ type: "set", value: "approved" });
+
+    // Numeric input (`n.set(Number(v))`): conflict preserves user draft in box & `"Use mine"` sends parsed finite number
+    const inN = el.querySelector('[data-testid="in-n"]') as HTMLInputElement;
+    await act(async () => {
+      setVal(inN, "42");
+    });
+    const opN = emitted[emitted.length - 1]!;
+    expect(opN.state).toBe("n");
+    expect(opN.op).toEqual({ type: "set", value: 42 });
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opN.opId, "conflict", undefined, {
+        currentSeq: 3,
+        currentValue: 99,
+        updatedBy: "Carol",
+      });
+    });
+    expect(inN.hasAttribute("data-sprout-conflict-field")).toBe(true);
+    expect(inN.value).toBe("42");
+    await act(async () => {
+      setVal(inN, "77");
+    });
+    expect(inN.value).toBe("77");
+    const rowN = el.querySelector('[data-conflict-state="n"]')!;
+    const beforeN = emitted.length;
+    await act(async () => {
+      (rowN.querySelector("[data-sprout-conflict-mine]") as HTMLButtonElement).click();
+    });
+    expect(emitted.length).toBe(beforeN + 1);
+    expect(emitted[emitted.length - 1]!.op).toEqual({ type: "set", value: 77 });
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    // 2. Unseeded `<SproutStaticView>` drops author `<style>` during SSR (0 cross-card SSR collision),
+    //    hydrates with 0 mismatch, then scopes `<style>` under a stable per-mount prefix on client;
+    //    seeded `<SproutStaticView scopeSeed="m1">` preserves SSR `<style>` and keeps identical prefix across updates.
+    const styledSnap = (label: string): StaticTreeSnapshot => ({
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      root: {
+        id: "r",
+        tag: "div",
+        children: [
+          { id: "st", tag: "style", children: [".hi{color:red}"] },
+          { id: "p", tag: "p", props: { className: "hi", id: "hero" }, children: [label] },
+        ],
+      },
+    });
+    const ssrUnseeded = renderToString(<SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+    expect(ssrUnseeded).not.toContain("color:red");
+    const ssrSeeded = renderToString(
+      <SproutStaticView scopeSeed="m1" snapshot={styledSnap("A")} catalog={TEST_CATALOG} />,
+    );
+    expect(ssrSeeded).toContain("color:red");
+
+    const hydrateHost = document.createElement("div");
+    hydrateHost.innerHTML = ssrUnseeded;
+    document.body.appendChild(hydrateHost);
+    const errs: unknown[] = [];
+    const origErr = console.error;
+    console.error = (...a: unknown[]) => errs.push(a);
+    let hRoot: ReturnType<typeof hydrateRoot> | null = null;
+    try {
+      await act(async () => {
+        hRoot = hydrateRoot(hydrateHost, <SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+      });
+      const prefix1 = hydrateHost.querySelector("[data-sprout-root]")?.className;
+      expect(hydrateHost.querySelector("[data-sprout-content] style")?.textContent).toContain("color:red");
+      // Updating frame content MUST preserve the exact same scope prefix (never resets CSS animations)
+      await act(async () => {
+        hRoot!.render(<SproutStaticView snapshot={styledSnap("B")} catalog={TEST_CATALOG} />);
+      });
+      const prefix2 = hydrateHost.querySelector("[data-sprout-root]")?.className;
+      expect(prefix2).toBe(prefix1);
+      expect(errs).toHaveLength(0);
+    } finally {
+      console.error = origErr;
+      await act(async () => {
+        hRoot?.unmount();
+      });
+      hydrateHost.remove();
+    }
   });
 });

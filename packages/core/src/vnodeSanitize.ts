@@ -19,6 +19,7 @@ import {
   FORBIDDEN_IDENTIFIER_NAMES,
   ID_LIST_HTML_ATTRS,
   MAX_STYLE_TEXT,
+  MAX_SVG_PATH_D_CHARS,
   MAX_SVG_USE_EXPANDED,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
@@ -157,14 +158,13 @@ const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "className",
   "href",
   "clipPath",
-  "mask",
-  "markerStart",
-  "markerMid",
-  "markerEnd",
   "fill",
   "stroke",
   "stopColor",
+  "d",
+  "points",
 ]);
+const MAX_SANITIZED_ID_CHARS = 64;
 
 function fnvHashHex(input: string): string {
   let h1 = 0x811c9dc5;
@@ -188,7 +188,7 @@ function sanitizeScopePrefix(raw: string): string {
 }
 
 function scopeSvgId(prefix: string, rawId: string): string | null {
-  return scopeElementId(prefix, rawId);
+  return scopeElementId(prefix, rawId, MAX_SANITIZED_ID_CHARS);
 }
 
 function sanitizeCatalogPropValue(
@@ -288,7 +288,7 @@ function sanitizeSvgPropValue(
   addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
 ): VPropValue | undefined {
   if (key === "style") {
-    const idScope = (id: string) => scopeElementId(scopePrefix, id);
+    const idScope = (id: string) => scopeSvgId(scopePrefix, id);
     const res = sanitizeStyleObject(val, { idScope });
     if (!res || res.truncated) {
       addDiag("STYLE_DROPPED", `Dropped invalid style object on <${tag}>`, nodeId);
@@ -299,7 +299,7 @@ function sanitizeSvgPropValue(
     }
     return Object.keys(res.style).length > 0 ? res.style : undefined;
   }
-  // ID, href, clipPath, mask, marker*, and paint attributes MUST be strings so non-string values
+  // ID, href, clipPath, geometry, and paint attributes MUST be strings so non-string values
   // can never bypass per-surface ID prefixing or paint URL validation.
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof val !== "string") {
     addDiag("PROP_DROPPED", `Dropped non-string SVG prop "${key}" on <${tag}>`, nodeId);
@@ -312,6 +312,10 @@ function sanitizeSvgPropValue(
   if (typeof val === "boolean") return val;
   if (typeof val !== "string" || val.length > 8_192 || hasLoneSurrogate(val)) {
     addDiag("PROP_DROPPED", `Dropped unsafe SVG prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+  if ((key === "d" || key === "points") && val.length > MAX_SVG_PATH_D_CHARS) {
+    addDiag("PROP_DROPPED", `Dropped oversized SVG ${key} attribute (max ${MAX_SVG_PATH_D_CHARS} chars) on <${tag}>`, nodeId);
     return undefined;
   }
 
@@ -342,13 +346,7 @@ function sanitizeSvgPropValue(
     return `#${scoped}`;
   }
 
-  if (
-    key === "clipPath" ||
-    key === "mask" ||
-    key === "markerStart" ||
-    key === "markerMid" ||
-    key === "markerEnd"
-  ) {
+  if (key === "clipPath") {
     const m = SAFE_LOCAL_URL_REF_RE.exec(val.trim());
     if (!m) {
       addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG ${key} on <${tag}>`, nodeId);
@@ -580,7 +578,7 @@ export function sanitizeV2Frame(
           if (rawCss.length > MAX_STYLE_TEXT) break;
         }
       }
-      const idScope = (id: string) => scopeElementId(scopePrefix, id);
+      const idScope = (id: string) => scopeSvgId(scopePrefix, id);
       const cleaned = scopeCss(rawCss, "", "", undefined, idScope);
       if (cleaned.droppedCount > 0) {
         addDiag("STYLE_DROPPED", `Dropped unsafe or forbidden CSS rule in "<style>"`, rawId);
@@ -647,7 +645,7 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "style") {
-            const idScope = (id: string) => scopeElementId(scopePrefix, id);
+            const idScope = (id: string) => scopeSvgId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
@@ -669,11 +667,11 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "id") {
-            const scoped = typeof v === "string" ? scopeElementId(scopePrefix, v) : null;
+            const scoped = typeof v === "string" ? scopeSvgId(scopePrefix, v) : null;
             if (scoped) {
               setCleanProp("id", scoped);
             } else {
-              addDiag("PROP_DROPPED", `Dropped invalid id on <${rawTag}>`, rawId);
+              addDiag("PROP_DROPPED", `Dropped invalid or overlong id on <${rawTag}>`, rawId);
             }
             continue;
           }
@@ -682,17 +680,17 @@ export function sanitizeV2Frame(
               addDiag("PROP_DROPPED", `Dropped disallowed name attribute on <${rawTag}>`, rawId);
               continue;
             }
-            const scoped = typeof v === "string" ? scopeElementId(scopePrefix, v) : null;
+            const scoped = typeof v === "string" ? scopeSvgId(scopePrefix, v) : null;
             if (scoped) {
               setCleanProp("name", scoped);
             } else {
-              addDiag("PROP_DROPPED", `Dropped invalid name on <${rawTag}>`, rawId);
+              addDiag("PROP_DROPPED", `Dropped invalid or overlong name on <${rawTag}>`, rawId);
             }
             continue;
           }
           if (ID_LIST_HTML_ATTRS.has(k)) {
             if (typeof v === "string") {
-              const cleanIds = scopeIdList(v, scopePrefix);
+              const cleanIds = scopeIdList(v, scopePrefix, MAX_SANITIZED_ID_CHARS);
               if (cleanIds) setCleanProp(k, cleanIds);
             }
             continue;
@@ -706,7 +704,7 @@ export function sanitizeV2Frame(
             if (typeof v === "string" && isProtocolSafeHttpUrl(v) && isCoreSafeHttpUrl(v)) {
               setCleanProp("href", v);
             } else if (typeof v === "string" && isSafeLocalHashRef(v)) {
-              const scoped = scopeElementId(scopePrefix, v.slice(1));
+              const scoped = scopeSvgId(scopePrefix, v.slice(1));
               if (scoped) setCleanProp("href", `#${scoped}`);
               else addDiag("RESOURCE_BLOCKED", `Blocked unsafe link URL on <a href>`, rawId);
             } else {
@@ -763,7 +761,7 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
-            const idScope = (id: string) => scopeElementId(scopePrefix, id);
+            const idScope = (id: string) => scopeSvgId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
@@ -989,21 +987,22 @@ export function sanitizeV2Frame(
     if (clean !== null) root.push(clean);
   }
 
-  // Unified SVG reference graph & duplicate-ID cleanup across the entire card so emitted frames
-  // defeat decoy duplicate IDs, forged hash IDs, unresolved refs, and container/<use> recursion
-  // bombs (marker/mask/pattern/clipPath/use) and always pass `validateVNodeTree`.
-  const svgGraph = analyzeSvgRefGraph(root);
+  // Unified SVG reference graph & duplicate-ID cleanup across the entire card (keep first
+  // duplicate `id`, strip later duplicates; enforce safe gradient/clipPath/<use> ref rules and
+  // expanded geometry cost cap) so emitted frames always pass `validateVNodeTree`.
+  const svgGraph = analyzeSvgRefGraph(root, "", MAX_SVG_USE_EXPANDED, MAX_SANITIZED_ID_CHARS);
   if (svgGraph.issueCount > 0) {
     if (svgGraph.hasDuplicateId) {
+      const sample = [...svgGraph.duplicateIds].slice(0, 3).join(", ");
       addDiag(
         "PROP_DROPPED",
-        `Stripped duplicate element id attribute(s) across card (${svgGraph.duplicateIds.size} duplicate id(s))`,
+        `Stripped duplicate element id attribute(s) (kept first occurrence): ${sample}`,
       );
     }
     if (svgGraph.hasUnsafeSvgRef) {
       addDiag(
         "TREE_LIMIT",
-        `Pruned unsafe, unresolved, or nested SVG container/<use> reference(s) (max depth 1, ${MAX_SVG_USE_EXPANDED} expanded nodes)`,
+        `Pruned unsafe, unresolved, or oversized SVG <use>/clipPath reference(s) (max ${MAX_SVG_USE_EXPANDED} expanded cost)`,
       );
     }
     const cleanSvgGraph = (list: ProtocolVNode[]): ProtocolVNode[] => {

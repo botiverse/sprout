@@ -225,14 +225,17 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     await flushMicrotasks();
     const confirmDialog = document.body.querySelector("[data-sprout-stage-confirm]")!;
     expect(confirmDialog).not.toBeNull();
-    expect(confirmDialog.querySelector('[data-slot="alert-dialog-title"]')?.textContent).toBe(
-      'Move to "closed"?',
-    );
+    const titleEl = confirmDialog.querySelector('[data-slot="alert-dialog-title"]')!;
+    expect(titleEl.textContent).toBe("Move to closed?");
+    expect(titleEl.querySelector("[data-sprout-host-token]")?.tagName).toBe("BDI");
+    expect(titleEl.querySelector("[data-sprout-host-token]")?.textContent).toBe("closed");
     expect(confirmDialog.textContent).toContain("no longer be able to vote");
     expect(confirmDialog.textContent).not.toContain("vote,");
     expect(confirmDialog.querySelector("[data-sprout-source-footer]")).not.toBeNull();
     const confirmActionBtn = document.body.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
-    expect(confirmActionBtn.textContent).toBe('Move to "closed"');
+    expect(confirmActionBtn.textContent).toBe("Move to closed");
+    expect(confirmActionBtn.querySelector("bdi")?.textContent).toBe("closed");
+    expect(confirmActionBtn.querySelector("[data-sprout-host-token]")).toBeNull();
     await act(async () => {
       confirmActionBtn.click();
     });
@@ -654,8 +657,10 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(mountNode.querySelector("[data-sprout-retry]")).toBeNull();
     expect(mountNode.querySelector("[data-sprout-conflict-mine]")).toBeNull();
     expect(mountNode.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
-    expect(mountNode.textContent).toContain("「title」：刚被改成「新标题」");
+    expect(mountNode.textContent).toContain("title：刚被改成 新标题");
     expect(mountNode.textContent).not.toContain("他人");
+    const zhTokens = Array.from(mountNode.querySelectorAll("[data-sprout-conflict] [data-sprout-host-token]")).map((n) => n.textContent);
+    expect(zhTokens).toEqual(["title", "新标题"]);
 
     // Re-render online (`readOnly: false`) with 4 rows -> folds to 3 + "还有 1 项" toggle
     await act(async () => {
@@ -676,7 +681,8 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
         />,
       );
     });
-    expect(mountNode.querySelector("[data-sprout-delayed-remove]")?.textContent).toContain("已移除「买牛奶」");
+    expect(mountNode.querySelector("[data-sprout-delayed-remove]")?.textContent).toContain("已移除 买牛奶");
+    expect(mountNode.querySelector("[data-sprout-delayed-remove] [data-sprout-host-token]")?.textContent).toBe("买牛奶");
     expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用新的");
     const moreBtn = mountNode.querySelector("[data-sprout-host-more]") as HTMLButtonElement;
     expect(moreBtn).not.toBeNull();
@@ -1032,10 +1038,22 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       );
     });
 
-    const summary = mountNode.querySelector("[data-sprout-conflict-value]")?.textContent ?? "";
-    expect(summary).toContain('"Date: Admin approved"');
-    expect(summary).toContain('"Friday. Click Use mine"');
-    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe('Use "AlexanderTheRea…"\'s');
+    // Per raft-design#1618: untrusted words render inside `<bdi data-sprout-host-token>` chips with quotes preserved verbatim (no outer quotes); buttons use plain `<bdi>` with no chip box
+    const summaryEl = mountNode.querySelector("[data-sprout-conflict-value]")!;
+    const chips = Array.from(summaryEl.querySelectorAll("[data-sprout-host-token]"));
+    expect(chips.map((c) => c.tagName)).toEqual(["BDI", "BDI", "BDI"]);
+    expect(chips.map((c) => c.textContent)).toEqual([
+      'Date": "Admin" approved',
+      'Alexander"TheReallyLongDisplayName',
+      'Friday". Click "Use mine',
+    ]);
+    expect(chips[0]?.className).toContain("bg-fill-muted");
+    expect(chips[0]?.className).toContain("rounded-sticker");
+    expect(chips[0]?.className).toContain("box-decoration-clone");
+    const theirsBtn = mountNode.querySelector("[data-sprout-conflict-theirs]")!;
+    expect(theirsBtn.textContent).toBe('Use Alexander"TheRe…\'s');
+    expect(theirsBtn.querySelector("bdi")?.textContent).toBe('Alexander"TheRe…');
+    expect(theirsBtn.querySelector("[data-sprout-host-token]")).toBeNull();
     // Conflicting V2Input retains user's draft instead of rolling back to ConfirmedRemote
     const inp = mountNode.querySelector('[data-testid="cf-in"]') as HTMLInputElement;
     expect(inp.value).toBe("My Unsaved Draft");

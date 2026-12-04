@@ -3013,12 +3013,77 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(validateVNodeTree(r2Res.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
     expect((r2Res.frame!.root[0] as ProtocolVElement).props?.cite).toBeUndefined();
     expect(collectV2ByTag(r2Res.frame!.root, "form")).toHaveLength(1);
-    expect(collectV2ByTag(r2Res.frame!.root, "use")).toHaveLength(0);
+    // Keep-first duplicate `id`: first `<g id="k_dup">` stays, second `<g>` has its `id` stripped so decoy bomb cannot resolve to it; `<marker>` removed
+    expect(collectV2ByTag(r2Res.frame!.root, "marker")).toHaveLength(0);
+    const gs = collectV2ByTag(r2Res.frame!.root, "g");
+    expect(gs.filter((g) => g.props?.id === "k_dup")).toHaveLength(1);
+    expect(gs[1]?.props?.id).toBeUndefined();
     const r2Style = textContent(findV2ByTag(r2Res.frame!.root, "style")!);
     expect(r2Style).toContain('input[name="k_plan"]');
     expect(r2Style).toContain("#k_q");
     expect(r2Style).toContain("label[for=k_q]");
     expect(r2Style).toContain('a[href="#k_q"]');
     rtR2.dispose();
+  });
+
+  it("Round-3 sanitizer regressions: rejects FNV-colliding overlong IDs without hashing, keeps first duplicate Figma gradient, drops pattern/mask/marker & inline trim bypasses, caps path/fan-out", async () => {
+    await initEngine();
+    const fnvA = `${"a".repeat(52)}XF_QJqIVclK`;
+    const fnvB = `${"a".repeat(52)}pFkD2alFtyM`;
+    const rtR3 = new SproutRuntime({
+      messageId: "r3_sec",
+      catalog: TEST_CATALOG,
+      catalogVersion: "raft-ui@1",
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      scopeId: "spv2_1_",
+    });
+    const r3Res = rtR3.updateSource(`
+      export default function R3Sec() {
+        const longPath = "M0 0 " + "L1 1 ".repeat(900);
+        return (
+          <div style={{ backgroundImage: "\\u00A0url(\\"http://evil.test/x\\")", ["view-transitionName"]: "hero", "--tw-ring-inset": " ", color: "red" }}>
+            <svg viewBox="0 0 24 24">
+              <defs>
+                <linearGradient id="paint0"><stop offset="0" stopColor="red" /></linearGradient>
+                <g id="${fnvA}"><circle r="1" /></g>
+                <g id="${fnvB}"><circle r="2" /></g>
+                <pattern id="pat"><rect width="2" height="2" /></pattern>
+                <mask id="msk"><rect width="2" height="2" /></mask>
+              </defs>
+              <rect fill="url(#paint0)" />
+              <use href="#${fnvB}" />
+              <path d={longPath} />
+            </svg>
+            <svg viewBox="0 0 24 24">
+              <defs>
+                <linearGradient id="paint0"><stop offset="0" stopColor="blue" /></linearGradient>
+              </defs>
+              <rect fill="url(#paint0)" />
+            </svg>
+          </div>
+        );
+      }
+    `);
+    expect(r3Res.error).toBeUndefined();
+    expect(validateVNodeTree(r3Res.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    const rootStyle = (r3Res.frame!.root[0] as ProtocolVElement).props?.style as Record<string, unknown>;
+    expect(rootStyle.backgroundImage).toBeUndefined();
+    expect(rootStyle["view-transitionName"]).toBeUndefined();
+    expect(rootStyle["--tw-ring-inset"]).toBe(" ");
+    expect(rootStyle.color).toBe("red");
+    // Overlong IDs (`spv2_1_` + 63 > 64) dropped with zero hashing; `<use>` referencing them dropped
+    expect(collectV2ByTag(r3Res.frame!.root, "use")).toHaveLength(0);
+    expect(collectV2ByTag(r3Res.frame!.root, "pattern")).toHaveLength(0);
+    expect(collectV2ByTag(r3Res.frame!.root, "mask")).toHaveLength(0);
+    // Overlong `<path d>` dropped
+    expect(collectV2ByTag(r3Res.frame!.root, "path")[0]?.props?.d).toBeUndefined();
+    // Dual Figma icons: first `<linearGradient id="spv2_1_paint0">` kept, second stripped; both `<rect fill="url(#spv2_1_paint0)">` kept
+    const grads = collectV2ByTag(r3Res.frame!.root, "linearGradient");
+    expect(grads).toHaveLength(2);
+    expect(grads[0]?.props?.id).toBe("spv2_1_paint0");
+    expect(grads[1]?.props?.id).toBeUndefined();
+    expect(collectV2ByTag(r3Res.frame!.root, "rect").filter((r) => r.props?.fill === "url(#spv2_1_paint0)")).toHaveLength(2);
+    rtR3.dispose();
   });
 });

@@ -645,7 +645,7 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(bigPropsCheck.ok).toBe(false);
     expect(bigPropsCheck.diagnostics.some((d) => d.code === "INVALID_VNODE_PROPS")).toBe(true);
     let truncatedCount = 0;
-    snapshotVNodeTree(
+    const snapBig = snapshotVNodeTree(
       { id: "bp", tag: "Text", props: bigProps },
       {
         onTruncated: () => {
@@ -654,11 +654,18 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       },
     );
     expect(truncatedCount).toBe(1);
+    expect(snapBig).toBeNull();
 
     const revoked = Proxy.revocable({ id: "r", tag: "Text" }, {});
     revoked.revoke();
+    const revokedArr = Proxy.revocable([] as unknown[], {});
+    revokedArr.revoke();
     expect(snapshotVNodeTree(revoked.proxy)).toBeNull();
     expect(validateVNodeTree(revoked.proxy, TEST_CATALOG).ok).toBe(false);
+    expect(validateVNodeTree({ id: "a", tag: "Text", children: revokedArr.proxy }, TEST_CATALOG).ok).toBe(false);
+    expect(
+      validateVNodeTree({ id: "a", tag: "Text", slots: { s: revokedArr.proxy } }, TEST_CATALOG).ok,
+    ).toBe(false);
 
     const hugeAccessorKids = new Proxy([] as unknown[], {
       get(t, k) {

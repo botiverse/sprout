@@ -56,6 +56,7 @@ export {
   CONTROLLED_SVG_CHILD_TAGS,
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_VNODE_PROPS,
+  MAX_VNODE_KEYS_PER_MAP,
   collectVNodeIds,
   compareCatalogVersions,
   computeSourceHash,

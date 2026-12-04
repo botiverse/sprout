@@ -847,6 +847,9 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     await flushMicrotasks();
     const e2eTrig = mountNode.querySelector('[data-testid="e2e-text-sel"]') as HTMLElement;
     expect(e2eTrig).not.toBeNull();
+    // Round-5 #4d: collapsed Select displays the selected item's resolved label ("Apple"), not raw value ("apple").
+    expect(e2eTrig.textContent).toContain("Apple");
+    expect(e2eTrig.textContent).not.toContain("apple");
     await act(async () => {
       e2eTrig.focus();
       e2eTrig.click();
@@ -855,6 +858,23 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     const e2eOverlay = document.body.querySelector('[data-sprout-card-overlay="select"]') as HTMLElement | null;
     const e2eOpts = [...(e2eOverlay?.querySelectorAll("[role=option]") ?? [])].map((o) => o.textContent);
     expect(e2eOpts).toEqual(["Apple", "Banana"]);
+
+    // Read-only Select also displays resolved label ("Apple") instead of raw value ("apple")
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          catalog={RAFT_UI_V1_CATALOG}
+          readOnly
+          snapshot={{
+            protocolVersion: 2,
+            catalogVersion: "raft-ui@1",
+            stateSeq: 0,
+            root: textChildSelect as never,
+          }}
+        />,
+      );
+    });
+    expect(mountNode.querySelector('[data-sprout-readonly-control="select"]')?.textContent).toContain("Apple");
 
     await act(async () => {
       root.unmount();

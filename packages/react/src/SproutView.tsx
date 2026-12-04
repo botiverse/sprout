@@ -558,6 +558,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const runtimeGenRef = useRef(0);
   const tickEpochRef = useRef(0);
   const tickCancelRef = useRef<(() => void) | null>(null);
+  const tickArmRef = useRef<(() => void) | null>(null);
   const committedIdentityRef = useRef(cardIdentityKey);
   const isUnmountingRef = useRef(false);
   const toStaticSnapshotRef = useRef<SproutCoreModule["toStaticTreeSnapshot"] | null>(null);
@@ -629,8 +630,14 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const [hydrationFailed, setHydrationFailed] = useState(false);
   const [compileFailed, setCompileFailed] = useState(false);
   const [runtimeGen, setRuntimeGen] = useState(0);
-  const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
-  const [evictedSnapshot, setEvictedSnapshot] = useState<StaticTreeSnapshot | null>(null);
+  const [frame, setFrame] = useState<{
+    readonly identityKey: string;
+    readonly frame: V2SurfaceFrame;
+  } | null>(null);
+  const [evictedSnapshot, setEvictedSnapshot] = useState<{
+    readonly identityKey: string;
+    readonly snapshot: StaticTreeSnapshot;
+  } | null>(null);
   const [declaration, setDeclaration] = useState<SproutDeclaration | null>(propDeclaration ?? null);
   const [hostNotice, setHostNotice] = useState<string | null>(null);
   const [showColdSkeleton, setShowColdSkeleton] = useState(false);
@@ -716,8 +723,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     activeSource !== source &&
     typeof declCatalogVersion === "string" &&
     compareCatalogVersions(declCatalogVersion, catalog.version) !== "match";
-  const effectiveFrame = switchingCards ? null : frame;
-  const effectiveEvictedSnapshot = switchingCards ? null : evictedSnapshot;
+  const effectiveFrame =
+    !switchingCards && frame && frame.identityKey === cardIdentityKey ? frame.frame : null;
+  const effectiveEvictedSnapshot =
+    !switchingCards && evictedSnapshot && evictedSnapshot.identityKey === cardIdentityKey
+      ? evictedSnapshot.snapshot
+      : null;
   const effectiveDeclarationState =
     switchingCards || sourceChangedAfterMismatch ? (propDeclaration ?? null) : declaration;
   const effectivePendingStageConfirm = switchingCards ? null : pendingStageConfirm;
@@ -852,6 +863,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       tickEpochRef.current += 1;
       tickCancelRef.current?.();
       tickCancelRef.current = null;
+      tickArmRef.current = null;
       if (delayedTimersRef.current.size > 0) {
         for (const [opId, timer] of delayedTimersRef.current.entries()) {
           clearTimeout(timer);
@@ -967,7 +979,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setShowColdSkeleton(false);
       setCompileFailed(false);
       setEvictedSnapshot(null);
-      setFrame(nextFrame);
+      setFrame({ identityKey: binding.identityKey, frame: nextFrame });
       binding.onFrame?.(nextFrame);
       emitStaticSnapshotIfChanged(rt, nextFrame);
     },
@@ -1092,10 +1104,17 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         );
         setTransportFailures(transportFailuresRef.current);
       }
-      const next = rt.confirmSharedOp(opId, nextConfirmedSnapshot);
+      const normalizedSnapshot =
+        nextConfirmedSnapshot !== undefined ? normalizeSnapshotProp(nextConfirmedSnapshot) : undefined;
+      let next: V2SurfaceFrame | null = null;
+      try {
+        next = rt.confirmSharedOp(opId, normalizedSnapshot);
+      } catch {
+        return;
+      }
       applyRuntimeMutationFrame(rt, next);
-      if (nextConfirmedSnapshot) {
-        reconcileHostStateWithSnapshot(rt, nextConfirmedSnapshot);
+      if (normalizedSnapshot) {
+        reconcileHostStateWithSnapshot(rt, normalizedSnapshot);
       }
     },
     [
@@ -1415,6 +1434,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             applyFrameUpdate(rt, refreshed);
           }
         }
+        // Per review r5 #3: resume guest rAF/interval tick loop when card scrolls back into view.
+        tickArmRef.current?.();
       }
     });
     io.observe(el);
@@ -1469,12 +1490,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     void (async () => {
       try {
         const mod = await cbRef.current.loadCore();
-        if (cancelled) return;
+        if (cancelled || committedIdentityRef.current !== capturedIdentityKey) return;
         toStaticSnapshotRef.current = mod.toStaticTreeSnapshot;
         if (!mod.getEngine()) {
           await mod.initEngine();
         }
-        if (cancelled) return;
+        if (cancelled || committedIdentityRef.current !== capturedIdentityKey) return;
 
         const rt = new mod.SproutRuntime({
           messageId,
@@ -1637,7 +1658,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               if (hasUnconfirmedHostState(rt, lastFrame)) return;
               const snap = mod.toStaticTreeSnapshot(lastFrame);
               if (snap) {
-                setEvictedSnapshot(snap);
+                setEvictedSnapshot({ identityKey: capturedIdentityKey, snapshot: snap });
                 emitStaticSnapshotIfChanged(rt, lastFrame);
               }
             },
@@ -1657,7 +1678,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         runtimeGenRef.current += 1;
         setRuntimeGen(runtimeGenRef.current);
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && committedIdentityRef.current === capturedIdentityKey) {
           pendingActivationRef.current = null;
           setNeedsSourceSync(false);
           setShowColdSkeleton(false);
@@ -1870,6 +1891,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
     const arm = () => {
       if (!isStillLive()) return;
+      if (rafId !== 0 || timerId !== null) return;
       if (typeof document !== "undefined" && document.hidden) return;
       if (!inViewportRef.current) return;
       const sched = rt.schedule();
@@ -1896,6 +1918,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       }
     };
 
+    tickArmRef.current = arm;
     arm();
     const onVisibility = () => {
       if (!document.hidden && isStillLive()) arm();
@@ -1906,6 +1929,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     return () => {
       cancelAll();
       if (tickCancelRef.current === cancelAll) tickCancelRef.current = null;
+      if (tickArmRef.current === arm) tickArmRef.current = null;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
       }

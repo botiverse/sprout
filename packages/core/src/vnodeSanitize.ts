@@ -16,6 +16,7 @@ import {
   FORBIDDEN_IDENTIFIER_NAMES,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
+  MAX_VNODE_KEYS_PER_MAP,
   hasLoneSurrogate,
   isSafeHttpUrl as isProtocolSafeHttpUrl,
   isSafeSvgPaintValue,
@@ -82,9 +83,42 @@ export interface V2SurfaceFrame {
 }
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
-  const proto = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
+  if (typeof v !== "object" || v === null) return false;
+  try {
+    if (Array.isArray(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function safeIsArray(v: unknown): v is readonly unknown[] {
+  try {
+    return Array.isArray(v);
+  } catch {
+    return false;
+  }
+}
+
+const BAD_DATA_PROP = Symbol();
+
+function readOwnDataProp(obj: object, key: PropertyKey): unknown {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc) return undefined;
+    return "value" in desc ? desc.value : BAD_DATA_PROP;
+  } catch {
+    return BAD_DATA_PROP;
+  }
+}
+
+function safeOwnKeys(obj: object): string[] | null {
+  try {
+    return Object.getOwnPropertyNames(obj);
+  } catch {
+    return null;
+  }
 }
 
 const ALLOWED_INBOUND_DIAG_CODES: ReadonlySet<Diagnostic["code"]> = new Set([
@@ -179,13 +213,25 @@ function sanitizeCatalogPropValue(
 
   if ("arrayOf" in schema) {
     const elemType = schema.arrayOf;
-    if (!Array.isArray(val) || val.length > MAX_VNODE_ARRAY_PROP_LENGTH) {
+    let len = -1;
+    if (safeIsArray(val)) {
+      try {
+        len = val.length;
+      } catch {
+        len = -1;
+      }
+    }
+    if (len < 0 || len > MAX_VNODE_ARRAY_PROP_LENGTH) {
       addDiag("PROP_DROPPED", `Dropped invalid array prop "${key}" on <${tag}>`, nodeId);
       return undefined;
     }
     const out: VPropPrimitive[] = [];
-    for (let i = 0; i < val.length; i++) {
-      const item = val[i];
+    for (let i = 0; i < len; i++) {
+      const item = readOwnDataProp(val as readonly unknown[], i);
+      if (item === BAD_DATA_PROP) {
+        addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
+        return undefined;
+      }
       const ok =
         elemType === "string"
           ? typeof item === "string" &&
@@ -375,8 +421,11 @@ export function sanitizeV2Frame(
 
     if (!isPlainRecord(node)) return null;
 
-    const rawId = typeof node.id === "string" && SAFE_ID_RE.test(node.id) ? node.id : `n_fallback_${nodes}`;
-    const rawTag = typeof node.tag === "string" ? node.tag : "";
+    const rawIdVal = readOwnDataProp(node, "id");
+    const rawTagVal = readOwnDataProp(node, "tag");
+    if (rawIdVal === BAD_DATA_PROP || rawTagVal === BAD_DATA_PROP) return null;
+    const rawId = typeof rawIdVal === "string" && SAFE_ID_RE.test(rawIdVal) ? rawIdVal : `n_fallback_${nodes}`;
+    const rawTag = typeof rawTagVal === "string" ? rawTagVal : "";
 
     let isSvg = false;
     let componentPolicy: VNodeComponentPolicy | null = null;
@@ -431,9 +480,24 @@ export function sanitizeV2Frame(
       return null;
     }
 
+    const rawPropsVal = readOwnDataProp(node, "props");
+    if (rawPropsVal === BAD_DATA_PROP) return null;
     let cleanProps: Record<string, VPropValue> | undefined;
-    if (isPlainRecord(node.props)) {
-      for (const [k, v] of Object.entries(node.props)) {
+    if (isPlainRecord(rawPropsVal)) {
+      const propKeys = safeOwnKeys(rawPropsVal);
+      if (!propKeys) return null;
+      if (propKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+        addDiag(
+          "TREE_LIMIT",
+          `Props on <${rawTag}> exceeded key limit (${MAX_VNODE_KEYS_PER_MAP})`,
+          rawId,
+        );
+        return null;
+      }
+      for (let pi = 0; pi < propKeys.length; pi++) {
+        const k = propKeys[pi]!;
+        const v = readOwnDataProp(rawPropsVal, k);
+        if (v === BAD_DATA_PROP) continue;
         if (isSvg) {
           if (!ALLOWED_SVG_PROPS.has(k) || (rawTag === "svg" && k === "transform")) {
             addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${k}" on <${rawTag}>`, rawId);
@@ -477,9 +541,24 @@ export function sanitizeV2Frame(
       }
     }
 
+    const rawEventsVal = readOwnDataProp(node, "events");
+    if (rawEventsVal === BAD_DATA_PROP) return null;
     let cleanEvents: Record<string, string> | undefined;
-    if (isPlainRecord(node.events)) {
-      for (const [evKey, handlerId] of Object.entries(node.events)) {
+    if (isPlainRecord(rawEventsVal)) {
+      const evKeys = safeOwnKeys(rawEventsVal);
+      if (!evKeys) return null;
+      if (evKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+        addDiag(
+          "TREE_LIMIT",
+          `Events on <${rawTag}> exceeded key limit (${MAX_VNODE_KEYS_PER_MAP})`,
+          rawId,
+        );
+        return null;
+      }
+      for (let ei = 0; ei < evKeys.length; ei++) {
+        const evKey = evKeys[ei]!;
+        const handlerId = readOwnDataProp(rawEventsVal, evKey);
+        if (handlerId === BAD_DATA_PROP) continue;
         if (
           SAFE_EVENT_KEY_RE.test(evKey) &&
           !FORBIDDEN_IDENTIFIER_NAMES.has(evKey) &&
@@ -501,23 +580,49 @@ export function sanitizeV2Frame(
     const nextParentTag = isSvg ? null : rawTag;
     const nextAncestors = isSvg ? ancestors : [...ancestors, rawTag];
 
+    const rawSlotsVal = readOwnDataProp(node, "slots");
+    if (rawSlotsVal === BAD_DATA_PROP) return null;
     let cleanSlots: Record<string, ProtocolVNode[]> | undefined;
-    if (!isSvg && isPlainRecord(node.slots)) {
+    if (!isSvg && isPlainRecord(rawSlotsVal)) {
+      const slotKeys = safeOwnKeys(rawSlotsVal);
+      if (!slotKeys) return null;
+      if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+        addDiag(
+          "TREE_LIMIT",
+          `Slots on <${rawTag}> exceeded key limit (${MAX_VNODE_KEYS_PER_MAP})`,
+          rawId,
+        );
+        return null;
+      }
       const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
-      for (const [slotName, slotItems] of Object.entries(node.slots)) {
+      for (let si = 0; si < slotKeys.length; si++) {
         if (nodes > maxNodes) break;
+        const slotName = slotKeys[si]!;
+        const slotItems = readOwnDataProp(rawSlotsVal, slotName);
         if (
+          slotItems === BAD_DATA_PROP ||
           !SAFE_SLOT_KEY_RE.test(slotName) ||
           FORBIDDEN_IDENTIFIER_NAMES.has(slotName) ||
-          !Array.isArray(slotItems) ||
+          !safeIsArray(slotItems) ||
           (allowedSlots !== null && !allowedSlots.includes(slotName))
         ) {
           addDiag("PROP_DROPPED", `Dropped invalid slot "${slotName}" on <${rawTag}>`, rawId);
           continue;
         }
         const sanitizedSlot: ProtocolVNode[] = [];
-        for (const item of slotItems) {
+        let slotLen = 0;
+        try {
+          slotLen = Math.min(slotItems.length, maxNodes);
+        } catch {
+          slotLen = 0;
+        }
+        for (let idx = 0; idx < slotLen; idx++) {
           if (nodes > maxNodes) break;
+          const item = readOwnDataProp(slotItems, idx);
+          if (item === BAD_DATA_PROP) {
+            nodes++;
+            continue;
+          }
           const clean = walk(item, depth + 1, false, nextParentTag, nextAncestors);
           if (clean !== null) sanitizedSlot.push(clean);
         }
@@ -533,16 +638,29 @@ export function sanitizeV2Frame(
       }
     }
 
+    const rawChildrenVal = readOwnDataProp(node, "children");
+    if (rawChildrenVal === BAD_DATA_PROP) return null;
     let cleanChildren: ProtocolVNode[] | undefined;
-    if (Array.isArray(node.children)) {
+    if (safeIsArray(rawChildrenVal)) {
       const allowedChildren = Array.isArray(componentPolicy?.$children)
         ? componentPolicy.$children
         : null;
+      const allowText = allowedChildren?.includes("$text") === true;
       const kids: ProtocolVNode[] = [];
-      for (const child of node.children) {
+      let kidLen = 0;
+      try {
+        kidLen = Math.min(rawChildrenVal.length, maxNodes);
+      } catch {
+        kidLen = 0;
+      }
+      for (let ci = 0; ci < kidLen; ci++) {
         if (nodes > maxNodes) break;
+        const child = readOwnDataProp(rawChildrenVal, ci);
+        if (child === BAD_DATA_PROP) {
+          nodes++;
+          continue;
+        }
         if (allowedChildren !== null) {
-          const allowText = allowedChildren.includes("$text");
           if (typeof child === "string") {
             if (!allowText) {
               addDiag(
@@ -552,13 +670,16 @@ export function sanitizeV2Frame(
               );
               continue;
             }
-          } else if (!isPlainRecord(child) || typeof child.tag !== "string" || !allowedChildren.includes(child.tag)) {
-            addDiag(
-              "TAG_BLOCKED",
-              `Blocked disallowed child inside <${rawTag}> (only ${allowedChildren.join(", ") || "no children"} allowed)`,
-              rawId,
-            );
-            continue;
+          } else {
+            const childTag = isPlainRecord(child) ? readOwnDataProp(child, "tag") : undefined;
+            if (typeof childTag !== "string" || !allowedChildren.includes(childTag)) {
+              addDiag(
+                "TAG_BLOCKED",
+                `Blocked disallowed child inside <${rawTag}> (only ${allowedChildren.join(", ") || "no children"} allowed)`,
+                rawId,
+              );
+              continue;
+            }
           }
         }
         const clean = walk(child, depth + 1, nextInSvg, nextParentTag, nextAncestors);
@@ -579,9 +700,20 @@ export function sanitizeV2Frame(
   };
 
   const root: ProtocolVNode[] = [];
-  const rawRoot = Array.isArray(raw.root) ? raw.root : [];
-  for (const item of rawRoot) {
+  const rawRoot = safeIsArray(raw.root) ? raw.root : [];
+  let rootLen = 0;
+  try {
+    rootLen = Math.min(rawRoot.length, maxNodes);
+  } catch {
+    rootLen = 0;
+  }
+  for (let ri = 0; ri < rootLen; ri++) {
     if (nodes > maxNodes) break;
+    const item = readOwnDataProp(rawRoot, ri);
+    if (item === BAD_DATA_PROP) {
+      nodes++;
+      continue;
+    }
     const clean = walk(item, 0, false, null, []);
     if (clean !== null) root.push(clean);
   }

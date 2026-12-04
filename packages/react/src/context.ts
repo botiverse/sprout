@@ -1,12 +1,77 @@
 import { createContext, useContext } from "react";
+import type { Context, ReactNode } from "react";
+import type { SproutLocale } from "./staticTypes";
 
 export interface SproutSurfaceContextValue {
   readOnly: boolean;
   linkProps(href: string, target?: string): Record<string, unknown>;
 }
 
-export const SproutSurfaceContext = createContext<SproutSurfaceContextValue | null>(null);
+export interface SproutViewContextValue extends SproutSurfaceContextValue {
+  readonly locale: SproutLocale;
+  readonly offlineReadOnly: boolean;
+  readonly reducedMotion: boolean;
+  readonly sourceName?: string;
+  readonly sourceIcon?: ReactNode;
+  readonly pendingStates: ReadonlySet<string>;
+  readonly pendingNodeIds: ReadonlySet<string>;
+  readonly stagePendingNodeIds: ReadonlySet<string>;
+  readonly lockedStates: ReadonlySet<string>;
+}
 
+export interface SproutNodeContextValue {
+  readonly nodeId: string;
+  readonly pending: boolean;
+  readonly stagePending: boolean;
+}
+
+const DEFAULT_NODE_STATE: SproutNodeContextValue = {
+  nodeId: "",
+  pending: false,
+  stagePending: false,
+};
+
+// Share context singletons via `Symbol.for` so `@sprout/react/view`, `@sprout/react/static`,
+// and external catalog packages always resolve the exact same React Context instances even when
+// bundled separately.
+const CTX_SINGLETON_KEY = Symbol.for("@sprout/react/contexts/v2");
+interface SproutContextSingletons {
+  readonly surface: Context<SproutSurfaceContextValue | null>;
+  readonly view: Context<SproutViewContextValue | null>;
+  readonly node: Context<SproutNodeContextValue>;
+  svgSeq: number;
+}
+const globalRegistry = globalThis as unknown as Record<symbol, SproutContextSingletons | undefined>;
+const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
+  surface: createContext<SproutSurfaceContextValue | null>(null),
+  view: createContext<SproutViewContextValue | null>(null),
+  node: createContext<SproutNodeContextValue>(DEFAULT_NODE_STATE),
+  svgSeq: 0,
+});
+
+export function nextSvgScopePrefix(): string {
+  singletons.svgSeq = (singletons.svgSeq || 0) + 1;
+  return `sp_r${singletons.svgSeq}_`;
+}
+
+export const SproutSurfaceContext = singletons.surface;
+export const SproutViewContext = singletons.view;
+export const SproutNodeContext = singletons.node;
+
+export function useSproutView(): SproutViewContextValue | null {
+  return useContext(SproutViewContext);
+}
+
+export function useSproutNodeState(): SproutNodeContextValue {
+  return useContext(SproutNodeContext);
+}
+
+/**
+ * Returns the nearest Sprout surface context (supports both V2 `<SproutView>` / `<SproutStaticView>`
+ * and legacy V1 `<Sprout>` / `<SproutTree>`).
+ */
 export function useSproutSurface(): SproutSurfaceContextValue | null {
-  return useContext(SproutSurfaceContext);
+  const v2 = useContext(SproutViewContext);
+  const v1 = useContext(SproutSurfaceContext);
+  return v2 ?? v1;
 }

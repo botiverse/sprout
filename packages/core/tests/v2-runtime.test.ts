@@ -2634,4 +2634,101 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(textContent(findV2ByTag(r5Next.frame!.root, "Text")!)).toBe("1|settled");
     pool5.disposeAll();
   });
+
+  it("supports cancelPendingOp, clearStateFeedback, and host-only submitHostOp for retries and conflicts", () => {
+    const emitted: SharedOpRequest[] = [];
+    const rt = new SproutRuntime({
+      messageId: "msg_host_helpers",
+      scopeId: "host_helpers_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      callbacks: {
+        onSharedOp: (wire) => emitted.push(wire),
+      },
+    });
+    const init = rt.updateSource(`
+      export const shared = {
+        title: { kind: "field", value: "string<=80", initial: "Draft", write: "channelMembers", conflictMode: "ifSeq" },
+        phase: { kind: "stage", stages: ["open", "closed"], initial: "open", advance: { "open->closed": "author" }, locks: { closed: ["title"] } }
+      };
+      export default function App() {
+        const t = useShared("title");
+        const p = useShared("phase");
+        return (
+          <Card title="H">
+            <Text>{t.value}|{t.pending ? "P" : "S"}|{t.lastError ?? "none"}|{t.conflict ? "C" : "ok"}|{p.pending ? "SP" : "SS"}</Text>
+            <Button onClick={() => t.set("Updated")}>Edit</Button>
+            <Button onClick={() => p.advance("closed")}>Close</Button>
+          </Card>
+        );
+      }
+    `);
+
+    const btns = (init.frame!.root[0] as { children?: unknown[] }).children!.filter(
+      (n): n is { tag: string; events?: Record<string, string> } =>
+        typeof n === "object" && n !== null && (n as { tag?: string }).tag === "Button",
+    );
+    const editBtn = btns[0]!;
+    const closeBtn = btns[1]!;
+
+    // 1. Cancel irreversible stage op cleanly with zero lastError
+    const closeDisp = rt.dispatch(closeBtn.events!.click!);
+    expect(textContent(findV2ByTag(closeDisp.frame!.root, "Text")!)).toBe("Draft|S|none|ok|SP");
+    const cancelledFrame = rt.cancelPendingOp(emitted[0]!.opId);
+    expect(cancelledFrame).not.toBeNull();
+    expect(textContent(findV2ByTag(cancelledFrame!.root, "Text")!)).toBe("Draft|S|none|ok|SS");
+    expect(rt.getPendingOps()).toHaveLength(0);
+
+    // 2. Field conflict -> clearStateFeedback ("Use theirs") and submitHostOp ("Keep mine")
+    const editDisp = rt.dispatch(editBtn.events!.click!);
+    expect(textContent(findV2ByTag(editDisp.frame!.root, "Text")!)).toBe("Updated|P|none|ok|SS");
+    const editOp = emitted[1]!;
+
+    const rejected = rt.rejectSharedOp(editOp.opId, "conflict", undefined, {
+      currentSeq: 2,
+      currentValue: "Alice Edit",
+      updatedBy: "alice",
+    });
+    expect(textContent(findV2ByTag(rejected!.root, "Text")!)).toBe("Draft|S|conflict|C|SS");
+
+    const cleared = rt.clearStateFeedback("title");
+    expect(textContent(findV2ByTag(cleared!.root, "Text")!)).toBe("Draft|S|none|ok|SS");
+
+    // Advance confirmed snapshot to seq 2, then resubmit "Keep mine" via submitHostOp with ifSeq=2
+    rt.setViewerSnapshot({
+      protocolVersion: 2,
+      seq: 2,
+      lockedStates: [],
+      states: {
+        title: { kind: "field", value: "Alice Edit", seq: 2, updatedBy: "alice" },
+        phase: { kind: "stage", current: "open", seq: 0, updatedBy: null },
+      },
+    });
+    const retryRes = rt.submitHostOp({ ...editOp, opId: "retry_keep_mine", ifSeq: 2 });
+    expect(retryRes.ok).toBe(true);
+    if (retryRes.ok) {
+      expect(retryRes.wireOp.opId).toBe("retry_keep_mine");
+      expect(retryRes.wireOp.ifSeq).toBe(2);
+      expect(textContent(findV2ByTag(retryRes.frame!.root, "Text")!)).toBe("Updated|P|none|ok|SS");
+    }
+
+    // Locking the stage rejects any subsequent host retry via protocol validation
+    rt.cancelPendingOp("retry_keep_mine");
+    rt.setViewerSnapshot({
+      protocolVersion: 2,
+      seq: 3,
+      lockedStates: ["title"],
+      states: {
+        title: { kind: "field", value: "Alice Edit", seq: 2, updatedBy: "alice" },
+        phase: { kind: "stage", current: "closed", seq: 3, updatedBy: "author" },
+      },
+    });
+    const lockedRetry = rt.submitHostOp({ ...editOp, opId: "retry_after_lock", ifSeq: 2 });
+    expect(lockedRetry.ok).toBe(false);
+    if (!lockedRetry.ok) {
+      expect(lockedRetry.rejection.code).toBe("stage_locked");
+    }
+    rt.dispose();
+  });
 });

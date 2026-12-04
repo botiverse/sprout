@@ -9,7 +9,11 @@ const external = [
   "react/jsx-runtime",
   "@botiverse/raft-ui",
   "@sprout/core/ax",
+  "@sprout/protocol",
+  "@sprout/protocol/vnode",
   "@sprout/react",
+  "@sprout/react/static",
+  "@sprout/react/host-text",
   "@sprout/react/tree",
 ];
 
@@ -23,6 +27,17 @@ await Promise.all([
     jsx: "automatic",
     external,
     outfile: join(root, "dist/index.js"),
+    logLevel: "warning",
+  }),
+  // Zero-React / zero-DOM policy subpath (`@sprout/catalog-raft-ui/policy`)
+  build({
+    entryPoints: [join(root, "src/policy.ts")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    external: ["@sprout/protocol"],
+    outfile: join(root, "dist/policy.js"),
     logLevel: "warning",
   }),
   build({

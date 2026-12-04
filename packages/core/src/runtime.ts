@@ -31,6 +31,7 @@ import {
 import {
   PROTOCOL_VERSION,
   canWrite,
+  computeSourceHash,
   createInitialSnapshot,
   isTransitionIrreversible,
   projectOptimisticSnapshot,
@@ -71,6 +72,19 @@ export interface LocalOpMeta {
 }
 
 export type DelayedRemoveCancelReason = "stage_locked" | "undone" | "schema_changed";
+
+export type HostOpSubmitResult =
+  | {
+      readonly ok: true;
+      readonly wireOp: SharedOpRequest;
+      readonly meta: LocalOpMeta;
+      readonly frame: V2SurfaceFrame | null;
+    }
+  | {
+      readonly ok: false;
+      readonly rejection: RejectedLocalOp;
+      readonly frame: V2SurfaceFrame | null;
+    };
 
 export interface SproutRuntimeCallbacks {
   /** Called with a protocol-clean wire op (never contains `sourceNodeId` or local metadata). */
@@ -210,8 +224,10 @@ function safeErrorMessage(err: unknown): string {
 interface SharedHostSnapshot {
   pendingOps: LocalPendingOp[];
   delayedRemoveOpIds: Set<string>;
+  aheadConflictOpIds: Set<string>;
   lastErrors: Record<string, SproutOpRejectCode>;
   conflicts: Record<string, OpConflictDetail>;
+  knownConflictSeqs: Record<string, number>;
   projection: OptimisticProjection;
 }
 
@@ -268,8 +284,10 @@ export class SproutRuntime {
   private confirmedSnapshot: ViewerSnapshot;
   private pendingOps: LocalPendingOp[] = [];
   private readonly delayedRemoveOpIds = new Set<string>();
+  private readonly aheadConflictOpIds = new Set<string>();
   private lastErrors: Record<string, SproutOpRejectCode> = Object.create(null);
   private conflicts: Record<string, OpConflictDetail> = Object.create(null);
+  private knownConflictSeqs: Record<string, number> = Object.create(null);
   private projection: OptimisticProjection;
 
   private chatContext: string | null;
@@ -279,6 +297,7 @@ export class SproutRuntime {
   private hadTouchedLocalState = false;
   private sandboxRanAfterInitialRender = false;
   private staleWhileEvicted = false;
+  private frameStaleAfterRenderError = false;
   private lastFrameFingerprint: string | null = null;
   private hostRevision = 0;
 
@@ -354,12 +373,69 @@ export class SproutRuntime {
     return this.projection.snapshot;
   }
 
+  /** Latest server-confirmed `ViewerSnapshot` (without optimistic pending overlays). */
+  get confirmedViewerSnapshot(): ViewerSnapshot {
+    return this.confirmedSnapshot;
+  }
+
+  /** True when the latest rendered frame is stale (evicted after state/theme mutation or failed sync re-render). */
+  get frameStale(): boolean {
+    return this.staleWhileEvicted || this.frameStaleAfterRenderError;
+  }
+
+  /** True when a synchronous re-render failed after a state mutation/rollback, leaving `frame` stale. */
+  get renderErrorStale(): boolean {
+    return this.frameStaleAfterRenderError;
+  }
+
   getPendingOps(): readonly LocalPendingOp[] {
     return [...this.pendingOps];
   }
 
   getStaticSnapshot(): StaticTreeSnapshot | null {
+    if (
+      this.streaming ||
+      this.staleWhileEvicted ||
+      this.frameStaleAfterRenderError ||
+      this.pendingOps.length > 0 ||
+      this.delayedRemoveOpIds.size > 0
+    ) {
+      return null;
+    }
     return this.lastFrame ? toStaticTreeSnapshot(this.lastFrame) : null;
+  }
+
+  /**
+   * Re-hydrates an evicted surface (or refreshes a stale frame) so an on-screen card reflects
+   * authoritative server state updates immediately without waiting for a click.
+   */
+  refresh(): V2SurfaceFrame | null {
+    if (this.disposed || !this.compiledCode || this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      return null;
+    }
+    if (this.hydrated && !this.staleWhileEvicted) {
+      return this.lastFrame;
+    }
+    try {
+      let didRehydrateNow = false;
+      const frame = this.withActiveSandbox((sandbox, didRehydrate) => {
+        didRehydrateNow = didRehydrate;
+        if (!didRehydrate) {
+          sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), false);
+        }
+        return this.finalizeFrame(sandbox.render());
+      });
+      this.staleWhileEvicted = false;
+      if (didRehydrateNow) {
+        this.sandboxRanAfterInitialRender = false;
+        this.hadTouchedLocalState = false;
+      }
+      return frame;
+    } catch (err) {
+      this.frameStaleAfterRenderError = true;
+      this.handleUnguardedSandboxError(err);
+      return null;
+    }
   }
 
   renderPlainTextFallback(opts?: FallbackOptions): string {
@@ -849,6 +925,7 @@ export class SproutRuntime {
     if (this.disposed) return null;
     this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
     this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
     let cancelEffects: Array<() => void> = [];
     if (nextConfirmedSnapshot) {
       this.hasExternalSnapshot = true;
@@ -882,11 +959,16 @@ export class SproutRuntime {
     const target = this.pendingOps.find((op) => op.opId === opId);
     this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
     this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
     if (target) {
       this.lastErrors[target.state] = code;
       this.activeDispatchRollback?.touchedErrorStates.delete(target.state);
       if (conflict) {
         this.conflicts[target.state] = conflict;
+        this.knownConflictSeqs[target.state] = Math.max(
+          this.knownConflictSeqs[target.state] ?? 0,
+          conflict.currentSeq,
+        );
         this.activeDispatchRollback?.touchedConflictStates.delete(target.state);
       }
     }
@@ -900,6 +982,172 @@ export class SproutRuntime {
       return null;
     }
     return this.syncSharedToSandboxAndRender();
+  }
+
+  /**
+   * Cancels an unconfirmed pending operation cleanly WITHOUT recording a rule rejection error.
+   * Used when the user cancels an irreversible `stage.advance` confirmation prompt or when a
+   * transport/network failure rolls back optimistic state while the host shows a Retry bar.
+   */
+  cancelPendingOp(opId: string): V2SurfaceFrame | null {
+    if (this.disposed) return null;
+    const existed = this.pendingOps.some((op) => op.opId === opId);
+    if (!existed) return null;
+    this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
+    this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
+    this.recomputeProjection();
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+      return null;
+    }
+    return this.syncSharedToSandboxAndRender();
+  }
+
+  /** Clears recorded `lastError` and `conflict` feedback for a state (e.g. "Use theirs" dismissal). */
+  clearStateFeedback(state: string): V2SurfaceFrame | null {
+    if (this.disposed) return null;
+    const hadError = Object.hasOwn(this.lastErrors, state);
+    const hadConflict = Object.hasOwn(this.conflicts, state);
+    delete this.knownConflictSeqs[state];
+    if (!hadError && !hadConflict) return null;
+    delete this.lastErrors[state];
+    delete this.conflicts[state];
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+      return null;
+    }
+    return this.syncSharedToSandboxAndRender();
+  }
+
+  /**
+   * Host-only submission path for retrying a transport-failed op (preserving its original `opId`)
+   * or resolving an `ifSeq` conflict ("Keep mine" with a fresh `opId` and updated `ifSeq`).
+   * Validates strictly through `@sprout/protocol`'s `projectOptimisticSnapshot` against the
+   * current authoritative snapshot and locks; never exposed to guest code.
+   */
+  submitHostOp(
+    request: SharedOpRequest,
+    opts: { sourceNodeId?: string; opId?: string } = {},
+  ): HostOpSubmitResult {
+    const stateName = typeof request.state === "string" ? request.state : "";
+    if (this.disposed || this.streaming || this.sandboxDepth > 0) {
+      return {
+        ok: false,
+        rejection: {
+          opId: opts.opId ?? request.opId,
+          state: stateName,
+          code: "validation_failed",
+          message: "Host op submission is unavailable while disposed, streaming, or executing.",
+        },
+        frame: this.lastFrame,
+      };
+    }
+
+    const schema = this.currentDeclaration.shared;
+    if (!Object.hasOwn(schema, stateName)) {
+      return {
+        ok: false,
+        rejection: {
+          opId: opts.opId ?? request.opId,
+          state: stateName,
+          code: "validation_failed",
+          message: `Unknown shared state "${stateName}".`,
+        },
+        frame: this.lastFrame,
+      };
+    }
+
+    const spec = schema[stateName]!;
+    const opId = opts.opId ?? request.opId ?? this.opIdGen();
+    const isListAppend = spec.kind === "list" && request.op.type === "append";
+
+    const localOp: LocalPendingOp = {
+      messageId: this.messageId,
+      state: stateName,
+      op: request.op,
+      opId,
+      ...(request.ifSeq !== undefined ? { ifSeq: request.ifSeq } : {}),
+      ...(opts.sourceNodeId ? { sourceNodeId: opts.sourceNodeId } : {}),
+      enqueuedAt: this.now(),
+      ...(isListAppend ? { provisionalItemId: `pending_${opId}` } : {}),
+    };
+
+    // If the host is resolving a server-reported conflict (`Keep mine` with `ifSeq === conflict.currentSeq`)
+    // before the corresponding WebSocket snapshot has caught up to `conflict.currentSeq`, validate schema,
+    // locks, and permissions locally without falsely rejecting `ifSeq` against the older cached seq — while
+    // STILL sending the exact `ifSeq` over the wire and STILL rejecting if `confirmedSnapshot` already moved past it.
+    const confirmedState = this.confirmedSnapshot.states[stateName];
+    const confirmedSeq =
+      confirmedState && "seq" in confirmedState && typeof confirmedState.seq === "number"
+        ? confirmedState.seq
+        : 0;
+    const resolvingAheadConflict =
+      request.ifSeq !== undefined &&
+      (this.conflicts[stateName]?.currentSeq === request.ifSeq ||
+        this.knownConflictSeqs[stateName] === request.ifSeq) &&
+      confirmedSeq < request.ifSeq;
+
+    const nextPending = [...this.pendingOps.filter((p) => p.opId !== opId), localOp];
+    const nextProj = projectOptimisticSnapshot(
+      schema,
+      this.confirmedSnapshot,
+      this.toProjectionOps(nextPending, resolvingAheadConflict ? opId : undefined),
+      this.actor,
+    );
+    const localRejection = nextProj.rejectedLocalOps.find((r) => r.opId === opId);
+    if (localRejection) {
+      this.lastErrors[stateName] = localRejection.code;
+      const frame =
+        this.hydrated && this.flushCallbackDepth === 0
+          ? this.syncSharedToSandboxAndRender()
+          : ((this.staleWhileEvicted = !this.hydrated || this.staleWhileEvicted),
+            (this.deferredSyncPending = this.hydrated || this.deferredSyncPending),
+            this.lastFrame);
+      return { ok: false, rejection: localRejection, frame };
+    }
+
+    this.pendingOps = nextPending;
+    if (resolvingAheadConflict) {
+      this.aheadConflictOpIds.add(opId);
+    } else {
+      this.aheadConflictOpIds.delete(opId);
+    }
+    this.projection = nextProj;
+    delete this.lastErrors[stateName];
+    delete this.conflicts[stateName];
+
+    let isIrreversible = false;
+    if (spec.kind === "stage" && request.op.type === "advance") {
+      const stageState = this.confirmedSnapshot.states[stateName] as ViewerStageState | undefined;
+      const currentStage = stageState?.current ?? spec.initial ?? spec.stages[0] ?? "";
+      isIrreversible = isTransitionIrreversible(spec, currentStage, request.op.to);
+    }
+
+    let frame: V2SurfaceFrame | null = null;
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+    } else if (this.flushCallbackDepth > 0) {
+      this.deferredSyncPending = true;
+    } else {
+      frame = this.syncSharedToSandboxAndRender();
+    }
+
+    const wireOp = toWireOp(localOp);
+    const meta: LocalOpMeta = {
+      localOp,
+      isIrreversibleStageTransition: isIrreversible,
+      delayedRemove: false,
+    };
+    return { ok: true, wireOp, meta, frame };
   }
 
   /**
@@ -1084,8 +1332,10 @@ export class SproutRuntime {
     return {
       pendingOps: [...this.pendingOps],
       delayedRemoveOpIds: new Set(this.delayedRemoveOpIds),
+      aheadConflictOpIds: new Set(this.aheadConflictOpIds),
       lastErrors: cloneNullMap(this.lastErrors),
       conflicts: cloneNullMap(this.conflicts),
+      knownConflictSeqs: cloneNullMap(this.knownConflictSeqs),
       projection: this.projection,
     };
   }
@@ -1094,8 +1344,11 @@ export class SproutRuntime {
     this.pendingOps = snap.pendingOps;
     this.delayedRemoveOpIds.clear();
     for (const id of snap.delayedRemoveOpIds) this.delayedRemoveOpIds.add(id);
+    this.aheadConflictOpIds.clear();
+    for (const id of snap.aheadConflictOpIds) this.aheadConflictOpIds.add(id);
     this.lastErrors = snap.lastErrors;
     this.conflicts = snap.conflicts;
+    this.knownConflictSeqs = snap.knownConflictSeqs;
     this.projection = snap.projection;
   }
 
@@ -1161,8 +1414,10 @@ export class SproutRuntime {
       this.confirmedSnapshot = buildInitialViewerSnapshot(declaration, this.actor);
       this.pendingOps = [];
       this.delayedRemoveOpIds.clear();
+      this.aheadConflictOpIds.clear();
       this.lastErrors = Object.create(null);
       this.conflicts = Object.create(null);
+      this.knownConflictSeqs = Object.create(null);
     } else if (schemaChanged && this.delayedRemoveOpIds.size > 0) {
       const kept: LocalPendingOp[] = [];
       for (const op of this.pendingOps) {
@@ -1200,15 +1455,52 @@ export class SproutRuntime {
       this.pendingOps = kept;
     }
 
+    if (this.aheadConflictOpIds.size > 0) {
+      for (const op of this.pendingOps) {
+        if (!this.aheadConflictOpIds.has(op.opId) || op.ifSeq === undefined) continue;
+        const st = nextSnapshot.states[op.state];
+        const confirmedSeq = st && "seq" in st && typeof st.seq === "number" ? st.seq : 0;
+        if (confirmedSeq >= op.ifSeq) {
+          this.aheadConflictOpIds.delete(op.opId);
+        }
+      }
+    }
+
+    for (const stateName of Object.keys(this.knownConflictSeqs)) {
+      const st = nextSnapshot.states[stateName];
+      const confirmedSeq = st && "seq" in st && typeof st.seq === "number" ? st.seq : 0;
+      if (confirmedSeq >= this.knownConflictSeqs[stateName]! || locked.has(stateName)) {
+        delete this.knownConflictSeqs[stateName];
+      }
+    }
+
     this.recomputeProjection();
     return cancelEffects;
+  }
+
+  private toProjectionOps(ops: readonly LocalPendingOp[], extraAheadOpId?: string): LocalPendingOp[] {
+    if (this.aheadConflictOpIds.size === 0 && !extraAheadOpId) return [...ops];
+    return ops.map((op) => {
+      if (op.ifSeq === undefined) return op;
+      if (!this.aheadConflictOpIds.has(op.opId) && op.opId !== extraAheadOpId) return op;
+      const confirmedState = this.confirmedSnapshot.states[op.state];
+      const confirmedSeq =
+        confirmedState && "seq" in confirmedState && typeof confirmedState.seq === "number"
+          ? confirmedState.seq
+          : 0;
+      if (confirmedSeq < op.ifSeq) {
+        const { ifSeq: _omitted, ...withoutIfSeq } = op;
+        return withoutIfSeq;
+      }
+      return op;
+    });
   }
 
   private recomputeProjection(): void {
     this.projection = projectOptimisticSnapshot(
       this.currentDeclaration.shared,
       this.confirmedSnapshot,
-      this.pendingOps,
+      this.toProjectionOps(this.pendingOps),
       this.actor,
     );
   }
@@ -1353,7 +1645,7 @@ export class SproutRuntime {
     const nextProj = projectOptimisticSnapshot(
       schema,
       this.confirmedSnapshot,
-      nextPending,
+      this.toProjectionOps(nextPending),
       this.actor,
     );
 
@@ -1559,7 +1851,7 @@ export class SproutRuntime {
           if (this.deferredSyncPending) {
             this.staleWhileEvicted = true;
           }
-          this.callbacks.onEvict?.(this.lastFrame);
+          this.callbacks.onEvict?.(this.frameStaleAfterRenderError ? null : this.lastFrame);
         },
         (sb, rehydrated) => run(sb, rehydrated),
       );
@@ -1598,6 +1890,7 @@ export class SproutRuntime {
       const raw = this.withActiveSandbox((sandbox) => fn(sandbox));
       return raw ? this.finalizeFrame(raw, preflushedDiags) : null;
     } catch (err) {
+      this.frameStaleAfterRenderError = true;
       this.handleUnguardedSandboxError(err);
       return null;
     }
@@ -1645,24 +1938,28 @@ export class SproutRuntime {
     const frame = sanitizeV2Frame(
       { ...raw, revision: nextRevision },
       {
-      catalog: this.catalog,
-      catalogVersion: this.currentDeclaration.catalogVersion ?? this.catalogVersion,
-      stateSeq: this.projection.snapshot.seq,
-      scopeId: this.scopeId,
-      pendingStates: this.projection.pendingStates,
-      pendingNodeIds: this.projection.pendingNodeIds,
-      lockedStates: this.projection.snapshot.lockedStates,
-      maxNodes: this.limits.maxNodes,
-      maxDepth: this.limits.maxDepth,
-      maxTextLength: this.limits.maxTextLength,
-      maxFrameTextChars: this.limits.maxFrameTextChars,
-    });
+        catalog: this.catalog,
+        catalogVersion: this.currentDeclaration.catalogVersion ?? this.catalogVersion,
+        stateSeq: this.projection.snapshot.seq,
+        scopeId: this.scopeId,
+        messageId: this.messageId,
+        ...(this.strictSource !== undefined ? { sourceHash: computeSourceHash(this.strictSource) } : {}),
+        pendingStates: this.projection.pendingStates,
+        pendingNodeIds: this.projection.pendingNodeIds,
+        lockedStates: this.projection.snapshot.lockedStates,
+        maxNodes: this.limits.maxNodes,
+        maxDepth: this.limits.maxDepth,
+        maxTextLength: this.limits.maxTextLength,
+        maxFrameTextChars: this.limits.maxFrameTextChars,
+      },
+    );
 
     const mergedDiagnostics =
       extra.length > 0 ? [...extra, ...(frame.diagnostics ?? [])] : frame.diagnostics;
     const finalFrame: V2SurfaceFrame = mergedDiagnostics
       ? { ...frame, diagnostics: mergedDiagnostics }
       : frame;
+    this.frameStaleAfterRenderError = false;
     this.lastFrame = finalFrame;
     this.lastFrameFingerprint = frameFingerprint(finalFrame);
     return finalFrame;

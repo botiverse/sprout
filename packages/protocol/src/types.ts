@@ -494,12 +494,33 @@ export type VNodePropSchema =
   | { readonly enum: readonly string[] }
   | { readonly arrayOf: "string" | "number" | "boolean" };
 
-/** Mandatory component catalog declaration mapping ComponentName -> allowed prop schemas. */
-export type VNodeCatalogPolicy = Readonly<Record<string, Readonly<Record<string, VNodePropSchema>>>>;
+/** Optional structural rules placed on a catalog component policy (`$`-prefixed so they never collide with prop names). */
+export interface VNodeComponentRules {
+  /** Allowed immediate parent component tags; component is rejected unless direct parent matches. */
+  readonly $parent?: readonly string[];
+  /** Allowed ancestor component tags; component is rejected unless a valid ancestor matches. */
+  readonly $ancestor?: readonly string[];
+  /** Allowed named slots on this component; when present, undeclared slot names are rejected. */
+  readonly $slots?: readonly string[];
+  /** Allowed direct child component tags; when present, text nodes and unlisted tags are rejected. */
+  readonly $children?: readonly string[];
+}
+
+export type VNodeComponentPolicy = Readonly<
+  Record<string, VNodePropSchema | readonly string[] | undefined>
+> &
+  VNodeComponentRules;
+
+/** Mandatory component catalog declaration mapping ComponentName -> allowed prop schemas & structural rules. */
+export type VNodeCatalogPolicy = Readonly<Record<string, VNodeComponentPolicy>>;
 
 export interface StaticTreeSnapshot {
   readonly protocolVersion: 2;
   readonly catalogVersion: string;
   readonly stateSeq: number;
   readonly root: VElement;
+  /** Optional binding to the message ID that produced this snapshot (rejects cross-card cache reuse). */
+  readonly messageId?: string;
+  /** Optional deterministic hash of the card source that produced this snapshot (rejects stale-source cache reuse). */
+  readonly sourceHash?: string;
 }

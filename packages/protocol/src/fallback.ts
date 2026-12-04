@@ -12,6 +12,7 @@ import {
   escapeCanonicalChars,
   formatCanonicalNumber,
   formatCanonicalPrimitive,
+  isPlainObject,
   truncateByCodePoints,
 } from "./value.js";
 
@@ -44,30 +45,43 @@ function formatQuotedPrimitive(val: JsonPrimitive): string {
 
 const LOCK_SUFFIX = " [locked]";
 
+function isJsonPrimitive(v: unknown): v is JsonPrimitive {
+  return (
+    v === null ||
+    typeof v === "string" ||
+    typeof v === "boolean" ||
+    (typeof v === "number" && Number.isFinite(v))
+  );
+}
+
 function formatStateSummaryBody(
   stateName: string,
   val: ViewerStateValue,
-): string {
+): string | null {
+  if (!isPlainObject(val) || typeof val.kind !== "string") return null;
   switch (val.kind) {
     case "field": {
       if (val.redacted) return `${stateName}: (hidden)`;
-      const rendered = val.value === null ? "(empty)" : formatQuotedPrimitive(val.value);
-      return `${stateName}: ${rendered}`;
+      if (val.value === null || val.value === undefined) return `${stateName}: (empty)`;
+      if (!isJsonPrimitive(val.value)) return `${stateName}: (empty)`;
+      return `${stateName}: ${formatQuotedPrimitive(val.value)}`;
     }
 
     case "perUser": {
       const pu = val as ViewerPerUserState;
-      const parts: string[] = [`${formatCanonicalNumber(pu.total)} responses`];
-      if (pu.counts) {
+      const total = typeof pu.total === "number" && Number.isFinite(pu.total) ? pu.total : 0;
+      const parts: string[] = [`${formatCanonicalNumber(total)} responses`];
+      if (isPlainObject(pu.counts)) {
         const sortedCounts = Object.keys(pu.counts)
           .sort(compareCodePoints)
+          .filter((k) => typeof pu.counts![k] === "number" && Number.isFinite(pu.counts![k]))
           .map((k) => `${encodeCanonicalJsonString(k)}=${formatCanonicalNumber(pu.counts![k]!)}`)
           .join(", ");
         if (sortedCounts) parts.push(sortedCounts);
       } else {
         parts.push("results hidden");
       }
-      if (pu.mine !== null) {
+      if (pu.mine !== null && pu.mine !== undefined && isJsonPrimitive(pu.mine)) {
         parts.push(`yours=${formatQuotedPrimitive(pu.mine)}`);
       }
       return `${stateName}: ${parts.join(" · ")}`;
@@ -75,66 +89,88 @@ function formatStateSummaryBody(
 
     case "set": {
       if (val.redacted) return `${stateName}: (hidden)`;
+      const items = Array.isArray(val.items) ? val.items.filter(isJsonPrimitive) : [];
       const joined =
-        val.items.length > 0 ? val.items.map((v) => formatQuotedPrimitive(v)).join(", ") : "(empty)";
+        items.length > 0 ? items.map((v) => formatQuotedPrimitive(v)).join(", ") : "(empty)";
       return `${stateName}: ${joined}`;
     }
 
     case "list": {
       if (val.redacted) return `${stateName}: (hidden)`;
-      if (val.items.length === 0) return `${stateName}: (0 items)`;
-      const preview = val.items
+      const items = Array.isArray(val.items) ? val.items : [];
+      if (items.length === 0) return `${stateName}: (0 items)`;
+      const preview = items
         .slice(0, 5)
         .map((it) => {
-          const primary = Object.hasOwn(it.value, "text")
-            ? formatCanonicalPrimitive(it.value.text!)
-            : Object.keys(it.value)
-                .sort(compareCodePoints)
-                .map((k) => formatCanonicalPrimitive(it.value[k]!))
-                .join(" ");
+          const itemVal = isPlainObject(it) && isPlainObject(it.value) ? it.value : {};
+          const primary =
+            Object.hasOwn(itemVal, "text") && isJsonPrimitive(itemVal.text)
+              ? formatCanonicalPrimitive(itemVal.text)
+              : Object.keys(itemVal)
+                  .sort(compareCodePoints)
+                  .filter((k) => isJsonPrimitive(itemVal[k]))
+                  .map((k) => formatCanonicalPrimitive(itemVal[k] as JsonPrimitive))
+                  .join(" ");
           return encodeCanonicalJsonString(primary);
         })
         .join("; ");
-      const more = val.items.length > 5 ? ` (+${val.items.length - 5} more)` : "";
-      return `${stateName}: ${val.items.length} items — ${preview}${more}`;
+      const more = items.length > 5 ? ` (+${items.length - 5} more)` : "";
+      return `${stateName}: ${items.length} items — ${preview}${more}`;
     }
 
     case "counter": {
       if (val.redacted) return `${stateName}: (hidden)`;
-      return `${stateName}: ${formatCanonicalNumber(val.value)}`;
+      const num = typeof val.value === "number" && Number.isFinite(val.value) ? val.value : 0;
+      return `${stateName}: ${formatCanonicalNumber(num)}`;
     }
 
     case "stage":
-      return `${stateName}: ${escapeSingleLineText(val.current)}`;
+      return typeof val.current === "string"
+        ? `${stateName}: ${escapeSingleLineText(val.current)}`
+        : null;
+
+    default:
+      return null;
   }
 }
 
 function formatStateInlineValue(val: ViewerStateValue): string {
+  if (!isPlainObject(val) || typeof val.kind !== "string") return "";
   switch (val.kind) {
     case "field":
       return val.redacted
         ? "(hidden)"
-        : val.value === null
+        : val.value === null || val.value === undefined || !isJsonPrimitive(val.value)
           ? ""
           : formatQuotedPrimitive(val.value);
     case "perUser": {
-      if (!val.counts) return `${formatCanonicalNumber(val.total)} responses`;
+      const total = typeof val.total === "number" && Number.isFinite(val.total) ? val.total : 0;
+      if (!isPlainObject(val.counts)) return `${formatCanonicalNumber(total)} responses`;
       const counts = Object.keys(val.counts)
         .sort(compareCodePoints)
+        .filter((k) => typeof val.counts![k] === "number" && Number.isFinite(val.counts![k]))
         .map((k) => `${encodeCanonicalJsonString(k)}: ${formatCanonicalNumber(val.counts![k]!)}`)
         .join(", ");
-      return counts ? `${formatCanonicalNumber(val.total)} (${counts})` : formatCanonicalNumber(val.total);
+      return counts ? `${formatCanonicalNumber(total)} (${counts})` : formatCanonicalNumber(total);
     }
     case "set":
       return val.redacted
         ? "(hidden)"
-        : val.items.map((v) => formatQuotedPrimitive(v)).join(", ");
+        : Array.isArray(val.items)
+          ? val.items.filter(isJsonPrimitive).map((v) => formatQuotedPrimitive(v)).join(", ")
+          : "";
     case "list":
-      return val.redacted ? "(hidden)" : `${val.items.length} items`;
+      return val.redacted ? "(hidden)" : `${Array.isArray(val.items) ? val.items.length : 0} items`;
     case "counter":
-      return val.redacted ? "(hidden)" : formatCanonicalNumber(val.value);
+      return val.redacted
+        ? "(hidden)"
+        : formatCanonicalNumber(
+            typeof val.value === "number" && Number.isFinite(val.value) ? val.value : 0,
+          );
     case "stage":
-      return escapeSingleLineText(val.current);
+      return typeof val.current === "string" ? escapeSingleLineText(val.current) : "";
+    default:
+      return "";
   }
 }
 
@@ -155,22 +191,32 @@ export function renderPlainTextFallback(
   options: FallbackOptions = {},
 ): string {
   const maxLineLength = options.maxLineLength ?? 240;
+  const statesObj =
+    isPlainObject(viewerSnapshot) && isPlainObject(viewerSnapshot.states)
+      ? viewerSnapshot.states
+      : {};
 
   if (options.template && options.template.trim().length > 0) {
     const rendered = options.template.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_m, key: string) => {
-      if (!Object.hasOwn(viewerSnapshot.states, key)) return "";
-      return truncateByCodePoints(formatStateInlineValue(viewerSnapshot.states[key]!), maxLineLength);
+      if (!Object.hasOwn(statesObj, key)) return "";
+      return truncateByCodePoints(formatStateInlineValue(statesObj[key] as ViewerStateValue), maxLineLength);
     });
     return rendered.trim();
   }
 
-  const locked = new Set(viewerSnapshot.lockedStates);
+  const locked = new Set(
+    isPlainObject(viewerSnapshot) && Array.isArray(viewerSnapshot.lockedStates)
+      ? viewerSnapshot.lockedStates.filter((s): s is string => typeof s === "string")
+      : [],
+  );
+  if (!isPlainObject(schema)) return "";
   const lines: string[] = [];
   for (const key of Object.keys(schema).sort(compareCodePoints)) {
-    const val = Object.hasOwn(viewerSnapshot.states, key) ? viewerSnapshot.states[key] : undefined;
+    const val = Object.hasOwn(statesObj, key) ? (statesObj[key] as ViewerStateValue) : undefined;
     if (!val) continue;
     const body = formatStateSummaryBody(key, val);
-    if (locked.has(key) && val.kind !== "stage") {
+    if (!body) continue;
+    if (locked.has(key) && isPlainObject(val) && val.kind !== "stage") {
       lines.push(
         maxLineLength > LOCK_SUFFIX.length
           ? `${truncateByCodePoints(body, maxLineLength - LOCK_SUFFIX.length)}${LOCK_SUFFIX}`

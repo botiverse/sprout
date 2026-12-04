@@ -37,7 +37,7 @@ await Promise.all([
     outfile: join(root, "dist/view.js"),
     logLevel: "warning",
   }),
-  // Zero-QuickJS V2 static subpath (`@sprout/react/static`, target <= 4 KB min+gz):
+  // Zero-QuickJS V2 static subpath (`@sprout/react/static`, budget <= 6 KB br / 6.8 KB gz):
   // MUST NEVER import `@sprout/core` or `@sprout/compiler`.
   build({
     entryPoints: [join(root, "src/static.ts")],

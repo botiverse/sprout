@@ -35,9 +35,19 @@ import {
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
   formatStageConfirmTitle,
-  resolveStageActionLabel,
+  formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "./hostText";
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  try {
+    const p = Object.getPrototypeOf(v);
+    return p === Object.prototype || p === null;
+  } catch {
+    return false;
+  }
+}
 
 export interface RejectMessageContext {
   readonly closedBy?: string | null;
@@ -128,10 +138,11 @@ export function formatConflictValue(value: unknown): string {
   if (value === null || value === undefined) return "";
   let raw = "";
   if (typeof value === "string") raw = value;
-  else if (typeof value === "number" || typeof value === "boolean") raw = String(value);
-  else {
+  else if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    raw = String(value);
+  } else {
     try {
-      raw = JSON.stringify(value);
+      raw = JSON.stringify(value) ?? "";
     } catch {
       return "";
     }
@@ -156,14 +167,19 @@ export function deriveHostTransparency(
   const locale = options.locale ?? "en";
   // Conservative default (weakest claim): never claim "Anonymous / untraceable" unless host explicitly sets it.
   const anonymityMode = options.anonymityMode ?? "hmac_persistent";
-  const author = sanitizeHostDisplayText(options.authorName ?? options.sourceName, MAX_HOST_NAME_CHARS);
-  const agent = sanitizeHostDisplayText(options.agentName ?? options.sourceName, MAX_HOST_NAME_CHARS);
-  const wakeLogs = (options.wakeLogs ?? []).map((log) => ({
-    agentName: sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS),
-    time: sanitizeHostDisplayText(log.time, 24),
-  }));
+  const safeSource = sanitizeHostDisplayText(options.sourceName, MAX_HOST_NAME_CHARS);
+  const author = sanitizeHostDisplayText(options.authorName, MAX_HOST_NAME_CHARS) || safeSource;
+  const agent = sanitizeHostDisplayText(options.agentName, MAX_HOST_NAME_CHARS) || safeSource;
+  const wakeLogs = Array.isArray(options.wakeLogs)
+    ? options.wakeLogs
+        .filter((log): log is HostWakeLogEntry => isPlainRecord(log))
+        .map((log) => ({
+          agentName: sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS),
+          time: sanitizeHostDisplayText(log.time, 24),
+        }))
+    : [];
 
-  if (!declaration) {
+  if (!isPlainRecord(declaration) || !isPlainRecord(declaration.shared)) {
     return { visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs };
   }
 
@@ -172,7 +188,8 @@ export function deriveHostTransparency(
   let hasAnonymous = false;
 
   for (const spec of Object.values(declaration.shared)) {
-    if ("read" in spec && spec.read) {
+    if (!isPlainRecord(spec)) continue;
+    if (typeof spec.read === "string") {
       let line: string | null = null;
       if (spec.read === "afterClose") {
         line = locale === "zh" ? "截止后公布结果" : "Results are shown after the poll closes";
@@ -217,26 +234,29 @@ export function deriveHostTransparency(
 
   const wakeSeen = new Set<string>();
   const wakeLines: string[] = [];
-  for (const rule of declaration.wake ?? []) {
-    const line =
-      rule.on === "advance"
-        ? agent
-          ? locale === "zh"
-            ? `截止时会通知 ${agent}`
-            : `Notifies ${agent} when closed`
-          : locale === "zh"
-            ? "截止时会通知发这张卡片的 agent"
-            : "Notifies the agent that sent this card when closed"
-        : agent
-          ? locale === "zh"
-            ? `你提交后 ${agent} 会接着处理`
-            : `${agent} continues once you submit`
-          : locale === "zh"
-            ? "你提交后，发这张卡片的 agent 会接着处理"
-            : "The agent that sent this card continues once you submit";
-    if (!wakeSeen.has(line)) {
-      wakeSeen.add(line);
-      wakeLines.push(line);
+  if (Array.isArray(declaration.wake)) {
+    for (const rule of declaration.wake) {
+      if (!isPlainRecord(rule)) continue;
+      const line =
+        rule.on === "advance"
+          ? agent
+            ? locale === "zh"
+              ? `截止时会通知 ${agent}`
+              : `Notifies ${agent} when closed`
+            : locale === "zh"
+              ? "截止时会通知发这张卡片的 agent"
+              : "Notifies the agent that sent this card when closed"
+          : agent
+            ? locale === "zh"
+              ? `你提交后 ${agent} 会接着处理`
+              : `${agent} continues once you submit`
+            : locale === "zh"
+              ? "你提交后，发这张卡片的 agent 会接着处理"
+              : "The agent that sent this card continues once you submit";
+      if (!wakeSeen.has(line)) {
+        wakeSeen.add(line);
+        wakeLines.push(line);
+      }
     }
   }
 
@@ -247,12 +267,23 @@ export function deriveStageBadge(
   declaration: SproutDeclaration | null | undefined,
   snapshot: ViewerSnapshot | null | undefined,
 ): HostStageHeaderBadge | null {
-  if (!declaration) return null;
+  if (!isPlainRecord(declaration) || !isPlainRecord(declaration.shared)) return null;
+  const statesMap =
+    isPlainRecord(snapshot) && isPlainRecord(snapshot.states) ? snapshot.states : null;
   for (const [name, spec] of Object.entries(declaration.shared)) {
-    if (spec.kind !== "stage") continue;
-    const stageSpec = spec as StageStateSpec;
-    const st = snapshot?.states[name] as ViewerStageState | undefined;
-    const rawCurrent = st?.current ?? stageSpec.initial ?? stageSpec.stages[0];
+    if (!isPlainRecord(spec) || spec.kind !== "stage") continue;
+    const stageSpec = spec as unknown as StageStateSpec;
+    const st = statesMap && isPlainRecord(statesMap[name])
+      ? (statesMap[name] as unknown as ViewerStageState)
+      : undefined;
+    const rawCurrent =
+      typeof st?.current === "string"
+        ? st.current
+        : typeof stageSpec.initial === "string"
+          ? stageSpec.initial
+          : Array.isArray(stageSpec.stages) && typeof stageSpec.stages[0] === "string"
+            ? stageSpec.stages[0]
+            : undefined;
     const current = sanitizeHostDisplayText(rawCurrent, MAX_HOST_NAME_CHARS);
     if (!current) continue;
     const isSuccess =
@@ -598,7 +629,7 @@ export function DefaultHostChrome({
     ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
     : "";
   const confirmActionLabel = activeStageConfirm
-    ? resolveStageActionLabel(activeStageConfirm.actionLabel, activeStageConfirm.targetStage, locale)
+    ? formatStageFallbackAction(activeStageConfirm.targetStage, locale)
     : "";
 
   return (

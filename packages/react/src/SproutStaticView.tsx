@@ -81,14 +81,22 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
-  const p = Object.getPrototypeOf(v);
-  return p === Object.prototype || p === null;
+  try {
+    const p = Object.getPrototypeOf(v);
+    return p === Object.prototype || p === null;
+  } catch {
+    return false;
+  }
 }
 
 function readOwnData(obj: Record<string, unknown> | null, key: string): unknown {
   if (!obj) return undefined;
-  const d = Object.getOwnPropertyDescriptor(obj, key);
-  return d && "value" in d ? d.value : undefined;
+  try {
+    const d = Object.getOwnPropertyDescriptor(obj, key);
+    return d && "value" in d ? d.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Mounted INSIDE `<SproutErrorBoundary>` so any walker/renderer error stays strictly isolated from host siblings. */
@@ -149,8 +157,19 @@ export function SproutStaticView({
   const resolvedLocked = useMemo(() => {
     if (lockedStates) return lockedStates;
     if (!Array.isArray(rawLocked)) return EMPTY_SET;
-    const clean = rawLocked.filter((s): s is string => typeof s === "string");
-    return clean.length > 0 ? new Set(clean) : EMPTY_SET;
+    const lim = Math.min(rawLocked.length, 256);
+    const out = new Set<string>();
+    for (let i = 0; i < lim; i++) {
+      try {
+        const d = Object.getOwnPropertyDescriptor(rawLocked, i);
+        if (d && "value" in d && typeof d.value === "string") {
+          out.add(d.value);
+        }
+      } catch {
+        // Ignore hostile proxy traps on untrusted array indices.
+      }
+    }
+    return out.size > 0 ? out : EMPTY_SET;
   }, [lockedStates, rawLocked]);
   const resolvedPendingStates = pendingStates ?? EMPTY_SET;
   const resolvedPendingNodes = pendingNodeIds ?? EMPTY_SET;

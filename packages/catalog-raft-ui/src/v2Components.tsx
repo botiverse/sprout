@@ -14,7 +14,7 @@
  *   NEVER renders dead `disabled` buttons or dimmed gray forms.
  * - Text fields (`Input`, `Textarea`) enforce CJK IME protection and draft retention via `useTextInputGuard`.
  */
-import { Children, createContext, isValidElement, useContext, useId } from "react";
+import { Children, Fragment, createContext, isValidElement, useContext, useId } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   Avatar,
@@ -98,6 +98,7 @@ import {
   sanitizeHostDisplayText,
 } from "@sprout/react/host-text";
 import {
+  SproutNodeContext,
   useSproutNodeState,
   useSproutSurface,
   useSproutView,
@@ -1184,13 +1185,26 @@ const V2Select = ({
     ? Array.from(new Set(options.filter((o): o is string => typeof o === "string")))
     : undefined;
 
-  // Per raft-design#1612 & review #5: Select portal ONLY permits `SelectItem` children (never arbitrary
-  // Banner/Input/Button/Popover), caps height at 50vh, and ALWAYS appends host `sourceFooter`.
-  const safeChildren = uniqueOptions
-    ? undefined
-    : Children.toArray(children).filter(
-        (child) => isValidElement(child) && child.type === V2SelectItem,
-      );
+  // Per raft-design#1612 & review #3/#5: Select portal ONLY permits `SelectItem` children
+  // (or a single `SelectItem` wrapped in host `SproutNodeContext.Provider` while pending — never
+  // arbitrary Banner/Input/Button/Popover/conflict rows), caps height at 50vh, and ALWAYS
+  // appends host `sourceFooter`.
+  const collectSafeSelectItems = (nodes: ReactNode): ReactNode[] => {
+    const out: ReactNode[] = [];
+    for (const child of Children.toArray(nodes)) {
+      if (!isValidElement(child)) continue;
+      if (child.type === V2SelectItem) {
+        out.push(child);
+      } else if (child.type === SproutNodeContext.Provider) {
+        const inner = (child.props as { children?: ReactNode }).children;
+        if (isValidElement(inner) && inner.type === V2SelectItem) out.push(child);
+      } else if (child.type === Fragment) {
+        out.push(...collectSafeSelectItems((child.props as { children?: ReactNode }).children));
+      }
+    }
+    return out;
+  };
+  const safeChildren = uniqueOptions ? undefined : collectSafeSelectItems(children);
 
   const sourceLabel =
     sanitizeHostDisplayText(view?.sourceName, MAX_HOST_NAME_CHARS) ||
@@ -1264,9 +1278,16 @@ const V2SelectItem = ({
 }: BaseProps & { value?: string; label?: string; disabled?: boolean }) => {
   const insideSelect = useContext(InsideSelectContext);
   if (!insideSelect) return null;
+  const safeValue = typeof value === "string" ? value : "";
+  const textLabel =
+    typeof label === "string" && label.length > 0
+      ? label
+      : typeof children === "string" && children.length > 0
+        ? children
+        : safeValue;
   return (
-    <SelectItem value={value} disabled={disabled}>
-      <SelectItemText>{label ?? children ?? value}</SelectItemText>
+    <SelectItem value={safeValue} disabled={disabled}>
+      <SelectItemText>{textLabel}</SelectItemText>
     </SelectItem>
   );
 };

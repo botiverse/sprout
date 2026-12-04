@@ -20,7 +20,7 @@ import type {
   VNodeCatalogPolicy,
   VNodeComponentPolicy,
 } from "@sprout/protocol";
-import { SproutNodeContext } from "./context";
+import { SproutNodeContext, nextSvgScopePrefix } from "./context";
 import type {
   HostConflictNotice,
   HostDelayedRemoveItem,
@@ -61,8 +61,6 @@ const MAX_FRAME_PROP_CHARS = 262_144;
 const STR_EV = ["key", "code"] as const;
 const BOOL_EV = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] as const;
 const NUM_EV = ["button", "clientX", "clientY"] as const;
-
-let svgScopeSeq = 0;
 
 interface SyntheticEventLike {
   type?: unknown;
@@ -434,7 +432,7 @@ function makeWalkState(o: RenderStaticTreeOptions): WalkState {
     count: 0,
     textChars: 0,
     propChars: 0,
-    svgPrefix: `sp_r${++svgScopeSeq}_`,
+    svgPrefix: nextSvgScopePrefix(),
     maxNodes: o.maxNodes ?? 2_000,
     maxDepth: o.maxDepth ?? 32,
     policy: o.catalog.policy,

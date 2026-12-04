@@ -571,9 +571,38 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(snapshotVNodeTree(nonEnumNode)).toBeNull();
 
     expect(compareCatalogVersions("raft-ui@1", "raft-ui@1")).toBe("match");
+    expect(compareCatalogVersions("raft-ui@1.2", "raft-ui@1.5")).toBe("match");
+    expect(compareCatalogVersions("raft-ui@1.5", "raft-ui@1.2")).toBe("newer");
     expect(compareCatalogVersions("raft-ui@2", "raft-ui@1")).toBe("newer");
     expect(compareCatalogVersions("raft-ui@0", "raft-ui@1")).toBe("older");
+    expect(compareCatalogVersions("raft-ui@01", "raft-ui@1")).toBe("incompatible");
+    expect(compareCatalogVersions(" raft-ui@1 ", "raft-ui@1")).toBe("incompatible");
     expect(compareCatalogVersions("other@2", "raft-ui@1")).toBe("incompatible");
     expect(computeSourceHash("export default () => null")).toMatch(/^[0-9a-f]{16}$/);
+
+    // Single-read Proxy protection & throwing `getPrototypeOf` in `snapshotVNodeTree`
+    let proxyIdReads = 0;
+    const doubleReadProxy = new Proxy(
+      { id: "a", tag: "Text" } as Record<string, unknown>,
+      {
+        get(t, k) {
+          if (k === "id") {
+            proxyIdReads++;
+            return proxyIdReads === 1 ? "a" : { toString() { throw new Error("boom"); } };
+          }
+          return t[k as string];
+        },
+      },
+    );
+    const clonedProxy = snapshotVNodeTree(doubleReadProxy) as Record<string, unknown> | null;
+    expect(proxyIdReads).toBe(1);
+    expect(clonedProxy?.id).toBe("a");
+
+    const throwingProtoProxy = new Proxy({}, {
+      getPrototypeOf() {
+        throw new Error("boom-proto");
+      },
+    });
+    expect(snapshotVNodeTree(throwingProtoProxy)).toBeNull();
   });
 });

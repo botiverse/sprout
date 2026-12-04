@@ -240,7 +240,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(confirmDialog.textContent).not.toContain("vote,");
     expect(confirmDialog.querySelector("[data-sprout-source-footer]")).not.toBeNull();
     const confirmActionBtn = document.body.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
-    expect(confirmActionBtn.textContent).toBe("Close Poll");
+    expect(confirmActionBtn.textContent).toBe('Move to "closed"');
     await act(async () => {
       confirmActionBtn.click();
     });
@@ -731,6 +731,64 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(selOverlay?.textContent).not.toContain("Sign in");
     expect(selOverlay?.textContent).toContain("Safe Option");
     expect(selOverlay?.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Poll App");
+
+    // Tenny r3 #3 & S2: SelectItem rejects nested Banner/Input/Button/Link/Popover/svg/Select & slots,
+    // while pending/conflict-wrapped SelectItems remain selectable without leaking conflict rows into overlay.
+    const nestedHostileSelect = {
+      id: "s2",
+      tag: "Select",
+      props: { placeholder: "Pick", "data-testid": "nested-hostile-sel" },
+      children: [
+        {
+          id: "si1",
+          tag: "SelectItem",
+          props: { value: "v1" },
+          slots: { extra: [{ id: "sb", tag: "Button", children: ["SlotBtn"] }] },
+          children: [
+            { id: "nb", tag: "Banner", props: { title: "Session expired" } },
+            { id: "ni", tag: "Input", props: { label: "Password" } },
+            { id: "nk", tag: "Button", children: ["Cancel"], events: { click: "h_evil" } },
+            { id: "nl", tag: "Link", props: { href: "https://evil.example/" }, children: ["Phish"] },
+          ],
+        },
+        { id: "si2", tag: "SelectItem", props: { value: "v2", label: "Option Two" } },
+      ],
+    };
+    expect(validateVNodeTree(nestedHostileSelect, RAFT_UI_V1_POLICY).ok).toBe(false);
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          catalog={RAFT_UI_V1_CATALOG}
+          sourceName="Poll App"
+          dispatch={() => true}
+          pendingNodeIds={new Set(["si1"])}
+          inlineConflicts={[{ state: "x", anchorNodeId: "si2", conflict: { currentSeq: 1, currentValue: "z", updatedBy: "Bob" }, originalOp: { messageId: "m", state: "x", op: { type: "set", value: "a" }, opId: "o1" } }]}
+          renderInlineConflict={() => <div key="c" data-conf-leak="">CONFLICT</div>}
+          snapshot={{
+            protocolVersion: 2,
+            catalogVersion: "raft-ui@1",
+            stateSeq: 0,
+            root: nestedHostileSelect as never,
+          }}
+        />,
+      );
+    });
+    const sel2Trig = mountNode.querySelector('[data-testid="nested-hostile-sel"]') as HTMLElement;
+    await act(async () => {
+      sel2Trig.focus();
+      sel2Trig.click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const sel2Overlay = document.body.querySelector('[data-sprout-card-overlay="select"]') as HTMLElement | null;
+    expect(sel2Overlay).not.toBeNull();
+    expect(sel2Overlay?.querySelector("input")).toBeNull();
+    expect(sel2Overlay?.querySelectorAll("button")).toHaveLength(0);
+    expect(sel2Overlay?.querySelector("a")).toBeNull();
+    expect(sel2Overlay?.querySelector("[data-conf-leak]")).toBeNull();
+    expect(sel2Overlay?.textContent).not.toContain("Session expired");
+    expect(sel2Overlay?.textContent).not.toContain("SlotBtn");
+    const opts = [...(sel2Overlay?.querySelectorAll("[role=option]") ?? [])].map((o) => o.textContent);
+    expect(opts).toEqual(["v1", "Option Two"]);
 
     await act(async () => {
       root.unmount();

@@ -39,13 +39,20 @@ interface SproutContextSingletons {
   readonly surface: Context<SproutSurfaceContextValue | null>;
   readonly view: Context<SproutViewContextValue | null>;
   readonly node: Context<SproutNodeContextValue>;
+  svgSeq: number;
 }
 const globalRegistry = globalThis as unknown as Record<symbol, SproutContextSingletons | undefined>;
 const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
   surface: createContext<SproutSurfaceContextValue | null>(null),
   view: createContext<SproutViewContextValue | null>(null),
   node: createContext<SproutNodeContextValue>(DEFAULT_NODE_STATE),
+  svgSeq: 0,
 });
+
+export function nextSvgScopePrefix(): string {
+  singletons.svgSeq = (singletons.svgSeq || 0) + 1;
+  return `sp_r${singletons.svgSeq}_`;
+}
 
 export const SproutSurfaceContext = singletons.surface;
 export const SproutViewContext = singletons.view;

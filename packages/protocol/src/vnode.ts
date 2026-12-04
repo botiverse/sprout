@@ -777,24 +777,32 @@ export function validateVNodeTree(
 
 export type CatalogVersionComparison = "match" | "newer" | "older" | "incompatible";
 
-const CATALOG_VERSION_RE = /^([a-z0-9][a-z0-9._-]{0,47})@(\d+)(?:\.(\d+))?(?:\.(\d+))?$/i;
+const CATALOG_VERSION_RE =
+  /^([a-z0-9][a-z0-9._-]{0,47})@(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?(?:\.(0|[1-9]\d{0,5}))?$/i;
 
-/** Compares a declared `catalogVersion` against the active host catalog (`name@major[.minor[.patch]]`). */
+/**
+ * Compares a declared `catalogVersion` against the active host catalog (`name@major[.minor[.patch]]`).
+ * Within the same major version, older or equal minor/patch versions are backwards-compatible (`"match"`).
+ */
 export function compareCatalogVersions(
   required: string,
   current: string,
 ): CatalogVersionComparison {
   if (required === current) return "match";
-  const reqM = CATALOG_VERSION_RE.exec(required.trim());
-  const curM = CATALOG_VERSION_RE.exec(current.trim());
+  const reqM = CATALOG_VERSION_RE.exec(required);
+  const curM = CATALOG_VERSION_RE.exec(current);
   if (!reqM || !curM || reqM[1]!.toLowerCase() !== curM[1]!.toLowerCase()) return "incompatible";
-  for (let i = 2; i <= 4; i++) {
-    const a = Number(reqM[i] ?? 0);
-    const b = Number(curM[i] ?? 0);
-    if (a > b) return "newer";
-    if (a < b) return "older";
-  }
-  return "match";
+  const reqMaj = Number(reqM[2]);
+  const curMaj = Number(curM[2]);
+  if (reqMaj > curMaj) return "newer";
+  if (reqMaj < curMaj) return "older";
+  const reqMin = Number(reqM[3] ?? 0);
+  const curMin = Number(curM[3] ?? 0);
+  if (reqMin > curMin) return "newer";
+  if (reqMin < curMin) return "match";
+  const reqPat = Number(reqM[4] ?? 0);
+  const curPat = Number(curM[4] ?? 0);
+  return reqPat > curPat ? "newer" : "match";
 }
 
 export function extractSlotNames(element: VElement): string[] {
@@ -824,6 +832,8 @@ function clonePlainPrimitiveArray(raw: readonly unknown[]): unknown[] | null {
   return out;
 }
 
+const MAX_SNAPSHOT_KEYS_PER_MAP = 256;
+
 /**
  * Single-pass bounded snapshot clone that converts untrusted/live JS objects into fresh plain
  * data structures, reading every property and array index at most once and rejecting any
@@ -837,73 +847,99 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
   function clone(node: unknown, depth: number): VNode | null {
     if (depth > maxDepth || ++nodes > maxNodes) return null;
     if (typeof node === "string") return node;
-    if (!isPlainObject(node) || hasAnyOwnAccessor(node) !== null) return null;
+    if (!isPlainObject(node)) return null;
+    try {
+      if (hasAnyOwnAccessor(node) !== null) return null;
 
-    const out: Record<string, unknown> = {};
-    if (typeof node.id === "string") out.id = node.id;
-    if (typeof node.tag === "string") out.tag = node.tag;
+      const out: Record<string, unknown> = {};
+      const rawId = node.id;
+      if (typeof rawId === "string") out.id = rawId;
+      const rawTag = node.tag;
+      if (typeof rawTag === "string") out.tag = rawTag;
 
-    if (node.props !== undefined) {
-      if (!isPlainObject(node.props) || hasAnyOwnAccessor(node.props) !== null) return null;
-      const props: Record<string, unknown> = {};
-      for (const k of Object.getOwnPropertyNames(node.props)) {
-        if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
-        const v = node.props[k];
-        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
-          props[k] = v;
-        } else if (Array.isArray(v)) {
-          const clonedArr = clonePlainPrimitiveArray(v);
-          if (clonedArr !== null) props[k] = clonedArr;
+      const rawProps = node.props;
+      if (rawProps !== undefined) {
+        if (!isPlainObject(rawProps)) return null;
+        const props: Record<string, unknown> = {};
+        const propKeys = Object.getOwnPropertyNames(rawProps);
+        const propLim = Math.min(propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let i = 0; i < propLim; i++) {
+          const k = propKeys[i]!;
+          const desc = Object.getOwnPropertyDescriptor(rawProps, k);
+          if (!desc || !("value" in desc)) return null;
+          if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
+          const v = desc.value;
+          if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+            props[k] = v;
+          } else if (Array.isArray(v)) {
+            const clonedArr = clonePlainPrimitiveArray(v);
+            if (clonedArr !== null) props[k] = clonedArr;
+          }
         }
+        out.props = props;
       }
-      out.props = props;
-    }
 
-    if (node.events !== undefined) {
-      if (!isPlainObject(node.events) || hasAnyOwnAccessor(node.events) !== null) return null;
-      const events: Record<string, string> = {};
-      for (const k of Object.getOwnPropertyNames(node.events)) {
-        if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
-        const v = node.events[k];
-        if (typeof v === "string") events[k] = v;
+      const rawEvents = node.events;
+      if (rawEvents !== undefined) {
+        if (!isPlainObject(rawEvents)) return null;
+        const events: Record<string, string> = {};
+        const evKeys = Object.getOwnPropertyNames(rawEvents);
+        const evLim = Math.min(evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let i = 0; i < evLim; i++) {
+          const k = evKeys[i]!;
+          const desc = Object.getOwnPropertyDescriptor(rawEvents, k);
+          if (!desc || !("value" in desc)) return null;
+          if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
+          const v = desc.value;
+          if (typeof v === "string") events[k] = v;
+        }
+        out.events = events;
       }
-      out.events = events;
-    }
 
-    if (node.slots !== undefined) {
-      if (!isPlainObject(node.slots) || hasAnyOwnAccessor(node.slots) !== null) return null;
-      const slots: Record<string, VNode[]> = {};
-      for (const slotName of Object.getOwnPropertyNames(node.slots)) {
-        if (nodes >= maxNodes) break;
-        if (FORBIDDEN_IDENTIFIER_NAMES.has(slotName)) continue;
-        const list = node.slots[slotName];
-        if (!Array.isArray(list)) continue;
-        const clonedList: VNode[] = [];
-        for (let i = 0; i < list.length; i++) {
+      const rawSlots = node.slots;
+      if (rawSlots !== undefined) {
+        if (!isPlainObject(rawSlots)) return null;
+        const slots: Record<string, VNode[]> = {};
+        const slotKeys = Object.getOwnPropertyNames(rawSlots);
+        const slotLim = Math.min(slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        for (let s = 0; s < slotLim; s++) {
           if (nodes >= maxNodes) break;
-          const entry = readPlainArrayItem(list, i);
+          const slotName = slotKeys[s]!;
+          const desc = Object.getOwnPropertyDescriptor(rawSlots, slotName);
+          if (!desc || !("value" in desc)) return null;
+          if (FORBIDDEN_IDENTIFIER_NAMES.has(slotName)) continue;
+          const list = desc.value;
+          if (!Array.isArray(list)) continue;
+          const clonedList: VNode[] = [];
+          for (let i = 0; i < list.length; i++) {
+            if (nodes >= maxNodes) break;
+            const entry = readPlainArrayItem(list, i);
+            if (!entry.ok) continue;
+            const c = clone(entry.value, depth + 1);
+            if (c !== null) clonedList.push(c);
+          }
+          slots[slotName] = clonedList;
+        }
+        out.slots = slots;
+      }
+
+      const rawChildren = node.children;
+      if (rawChildren !== undefined && Array.isArray(rawChildren)) {
+        const clonedKids: VNode[] = [];
+        for (let i = 0; i < rawChildren.length; i++) {
+          if (nodes >= maxNodes) break;
+          const entry = readPlainArrayItem(rawChildren, i);
           if (!entry.ok) continue;
           const c = clone(entry.value, depth + 1);
-          if (c !== null) clonedList.push(c);
+          if (c !== null) clonedKids.push(c);
         }
-        slots[slotName] = clonedList;
+        out.children = clonedKids;
       }
-      out.slots = slots;
-    }
 
-    if (node.children !== undefined && Array.isArray(node.children)) {
-      const clonedKids: VNode[] = [];
-      for (let i = 0; i < node.children.length; i++) {
-        if (nodes >= maxNodes) break;
-        const entry = readPlainArrayItem(node.children, i);
-        if (!entry.ok) continue;
-        const c = clone(entry.value, depth + 1);
-        if (c !== null) clonedKids.push(c);
-      }
-      out.children = clonedKids;
+      return out as unknown as VNode;
+    } catch {
+      return null;
     }
-
-    return out as unknown as VNode;
   }
 
   return clone(raw, 0);

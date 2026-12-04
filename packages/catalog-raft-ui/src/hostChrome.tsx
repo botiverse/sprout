@@ -23,7 +23,7 @@ import {
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
   formatStageConfirmTitle,
-  resolveStageActionLabel,
+  formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "@sprout/react/host-text";
 import type {
@@ -39,10 +39,11 @@ function formatRemoteValue(value: unknown): string {
   if (value === null || value === undefined) return "";
   let raw = "";
   if (typeof value === "string") raw = value;
-  else if (typeof value === "number" || typeof value === "boolean") raw = String(value);
-  else {
+  else if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    raw = String(value);
+  } else {
     try {
-      raw = JSON.stringify(value);
+      raw = JSON.stringify(value) ?? "";
     } catch {
       return "";
     }
@@ -267,14 +268,15 @@ export function RaftUiHostChrome({
     ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
     : "";
   const confirmActionLabel = activeStageConfirm
-    ? resolveStageActionLabel(activeStageConfirm.actionLabel, activeStageConfirm.targetStage, locale)
+    ? formatStageFallbackAction(activeStageConfirm.targetStage, locale)
     : "";
 
   return (
     <>
-      {/* Per raft-design#1608 & Kirby msg=483b3d9a: irreversible stage transition uses a modal dialog,
-          host-generated question title ("Move to {stage}?" / "进入「{stage}」？"), plain consequence,
-          sanitized action-named primary button (never red), and host sourceFooter attribution. */}
+      {/* Per raft-design#1608, Tenny r3 #2 & Kirby msg=59b0aa45: irreversible stage transition uses
+          host-generated question title ("Move to "{stage}"?" / "进入「{stage}」？"), plain consequence,
+          host-only primary button ("Move to "{stage}"" / "进入「{stage}」", never card button copy),
+          and host sourceFooter attribution. */}
       <AlertDialog
         open={Boolean(activeStageConfirm)}
         onOpenChange={(open) => {

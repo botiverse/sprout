@@ -50,8 +50,8 @@ export function SproutFallbackView({
   const mismatchCopy =
     catalogMismatchKind === "newer"
       ? locale === "zh"
-        ? "这张卡片需要更新 App 才能操作。"
-        : "This card requires a newer version of the app to interact."
+        ? "更新 App 后才能使用这张卡片。"
+        : "Update the app to use this card."
       : catalogMismatchKind === "older"
         ? locale === "zh"
           ? "这张卡片的格式过旧，已不再支持。"

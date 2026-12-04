@@ -86,6 +86,11 @@ function isAlwaysStrippedCodePoint(cp: number): boolean {
     (cp >= 0xfe00 && cp <= 0xfe0e) ||
     cp === 0xfeff ||
     (cp >= 0xfff9 && cp <= 0xffff) ||
+    cp === 0x13430 ||
+    (cp >= 0x13431 && cp <= 0x1343f) ||
+    cp === 0x16fe4 ||
+    (cp >= 0x1bca0 && cp <= 0x1bca3) ||
+    cp === 0x1d159 ||
     (cp >= 0x1d173 && cp <= 0x1d17a) ||
     (cp >= 0xe0000 && cp <= 0xe007f) ||
     (cp >= 0xe0100 && cp <= 0xe01ef) ||
@@ -350,10 +355,12 @@ export function sanitizeHostDisplayText(
 
 /**
  * Sanitizes an untrusted host-chrome token (item name, person name, stage name, or remote value)
- * via `sanitizeHostDisplayText` and truncates strictly by Unicode grapheme clusters (never
- * splitting regional-indicator flags or ZWJ family emoji), appending `…` inside the token when
- * truncated. Per `raft-design#1618`, callers render this inside a styled `<bdi>` chip (or plain
- * `<bdi>` inside buttons) rather than wrapping or stripping quote punctuation.
+ * via `sanitizeHostDisplayText` and truncates by BOTH Unicode grapheme clusters (never splitting
+ * regional-indicator flags or ZWJ family emoji) AND a bounded code-point cap (`max(2×graphemes, 16)`)
+ * so single mega-graphemes (e.g. 600× Hangul Jamo / Thai SARA AM / emoji ZWJ chains) can never blow
+ * out host buttons or chrome width. Appends `…` inside the token when truncated. Per `raft-design#1618`,
+ * callers render this inside a styled `<bdi>` chip (or clamped `<bdi>` inside buttons) rather than
+ * wrapping or stripping quote punctuation.
  */
 export function formatHostToken(
   raw: string | null | undefined,
@@ -363,18 +370,45 @@ export function formatHostToken(
   if (typeof raw !== "string" || raw.length === 0) return "";
   const limit = Number.isFinite(maxGraphemes) ? Math.floor(maxGraphemes) : 0;
   if (limit <= 0) return "";
-  // Bounded code-point scan (12 code points per grapheme easily covers ZWJ family emoji, flags,
-  // and 5 combining marks while keeping multi-MB payloads O(n) and sub-millisecond).
-  const codePointCap = Math.min(MAX_UNBOUNDED_CHARS, Math.max(limit * 12, limit + 32));
-  const clean = sanitizeHostDisplayText(raw, codePointCap);
+  const maxCodePoints = Math.min(MAX_UNBOUNDED_CHARS, Math.max(limit * 2, 16));
+  // Scan 2 code points past `maxCodePoints` so pending space/joiner pairs past the cap still register as truncated.
+  const clean = sanitizeHostDisplayText(raw, Math.min(MAX_UNBOUNDED_CHARS, maxCodePoints + 2));
   if (!clean) return "";
+  const cleanCpLen = [...clean].length;
   const graphemes = splitGraphemes(clean);
-  if (graphemes.length <= limit) return clean;
-  if (!ellipsis || limit <= 1) {
-    return graphemes.slice(0, limit).join("").trimEnd();
+  if (graphemes.length <= limit && cleanCpLen <= maxCodePoints) return clean;
+
+  const graphemeBudget = ellipsis && limit > 1 ? limit - 1 : limit;
+  const cpBudget = ellipsis && maxCodePoints > 1 ? maxCodePoints - 1 : maxCodePoints;
+  const kept: string[] = [];
+  let usedCps = 0;
+  for (const g of graphemes) {
+    if (kept.length >= graphemeBudget) break;
+    const gLen = [...g].length;
+    if (usedCps + gLen > cpBudget) break;
+    kept.push(g);
+    usedCps += gLen;
   }
-  const head = graphemes.slice(0, limit - 1).join("").trimEnd();
-  return head ? `${head}…` : `${graphemes[0]!}…`;
+
+  let head: string;
+  if (kept.length > 0) {
+    head = kept.join("").trimEnd();
+  } else {
+    // First grapheme cluster itself exceeded `cpBudget` (e.g. 600× Jamo/SARA AM/ZWJ chain):
+    // slice cleanly by code points and trim any dangling joiner or VS16 before appending `…`.
+    const slice = [...graphemes[0]!].slice(0, Math.max(1, cpBudget));
+    while (
+      slice.length > 1 &&
+      (slice[slice.length - 1] === "\u200d" ||
+        slice[slice.length - 1] === "\u200c" ||
+        slice[slice.length - 1] === "\ufe0f")
+    ) {
+      slice.pop();
+    }
+    head = slice.join("").trimEnd();
+  }
+  if (!ellipsis || limit <= 1) return head;
+  return head ? `${head}…` : `${[...graphemes[0]!][0]!}…`;
 }
 
 /**

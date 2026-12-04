@@ -29,12 +29,14 @@ import {
   TEXT_ONLY_HTML_TAGS,
   VOID_HTML_TAGS,
   analyzeSvgRefGraph,
+  canonicalizeInlineStyleKey,
   hasLoneSurrogate,
   inlineImage,
   isSafeHtmlAttrKey,
   isSafeHtmlPropValue,
   isSafeHttpUrl as isProtocolSafeHttpUrl,
   isSafeLocalHashRef,
+  isSafeStrokeDasharrayValue,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
   sanitizeClassName,
@@ -305,17 +307,23 @@ function sanitizeSvgPropValue(
     addDiag("PROP_DROPPED", `Dropped non-string SVG prop "${key}" on <${tag}>`, nodeId);
     return undefined;
   }
+  if (key === "strokeDasharray") {
+    if (typeof val === "number") {
+      if (Number.isFinite(val) && isSafeStrokeDasharrayValue(String(val))) return val;
+    } else if (typeof val === "string" && isSafeStrokeDasharrayValue(val)) {
+      return val;
+    }
+    addDiag("PROP_DROPPED", `Dropped unsafe SVG strokeDasharray on <${tag}> (min dash 0.5)`, nodeId);
+    return undefined;
+  }
   if (typeof val === "number") {
     if (Number.isFinite(val)) return val;
     return undefined;
   }
   if (typeof val === "boolean") return val;
-  if (typeof val !== "string" || val.length > 8_192 || hasLoneSurrogate(val)) {
-    addDiag("PROP_DROPPED", `Dropped unsafe SVG prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-  if ((key === "d" || key === "points") && val.length > MAX_SVG_PATH_D_CHARS) {
-    addDiag("PROP_DROPPED", `Dropped oversized SVG ${key} attribute (max ${MAX_SVG_PATH_D_CHARS} chars) on <${tag}>`, nodeId);
+  const maxLen = key === "d" || key === "points" ? MAX_SVG_PATH_D_CHARS : 8_192;
+  if (typeof val !== "string" || val.length > maxLen || hasLoneSurrogate(val)) {
+    addDiag("PROP_DROPPED", `Dropped unsafe or oversized SVG prop "${key}" on <${tag}>`, nodeId);
     return undefined;
   }
 
@@ -1054,7 +1062,8 @@ export function sanitizeV2Frame(
               const nextStyle: Record<string, string | number> = {};
               let styleChanged = false;
               for (const [sk, sv] of Object.entries(pv)) {
-                if (dropStyleProps.has(sk)) {
+                const ck = canonicalizeInlineStyleKey(sk)?.outKey;
+                if (dropStyleProps.has(sk) || (ck !== undefined && dropStyleProps.has(ck))) {
                   styleChanged = true;
                   continue;
                 }

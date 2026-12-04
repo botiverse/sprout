@@ -13,6 +13,8 @@
 export const MAX_STYLE_TEXT = 20_000;
 export const MAX_STYLE_VALUE_CHARS = 4_096;
 export const MAX_STYLE_PROPS = 256;
+export const MAX_CSS_SHAPE_CHARS = 256;
+export const MAX_CSS_SHAPE_TOTAL_CHARS = 1_024;
 export const MAX_DATA_IMAGE_CHARS = 8_000;
 export const MAX_INLINE_IMAGE_SIDE = 2_048;
 export const MAX_INLINE_IMAGE_PIXELS = 1_048_576;
@@ -848,16 +850,59 @@ export const CSS_RESOURCE_FUNCTIONS: readonly string[] = [
   "expression",
   "anchor",
   "anchor-size",
+  "ident",
 ];
 
 const FORBIDDEN_CSS_FUNCTION_SET: ReadonlySet<string> = new Set(CSS_RESOURCE_FUNCTIONS);
 
 const FORBIDDEN_CSS_IDENT_VALUES: ReadonlySet<string> = new Set(["base-select"]);
 
+const SAFE_ATTR_TYPES: ReadonlySet<string> = new Set([
+  "string",
+  "raw-string",
+  "number",
+  "integer",
+  "length",
+  "percentage",
+  "angle",
+  "time",
+  "color",
+]);
+
+const CSS_SHAPE_FUNCTIONS: ReadonlySet<string> = new Set(["path", "polygon", "shape"]);
+
+const ALLOWED_VENDOR_PROP_RE = /^-(?:webkit|moz|ms|o|epub)-/;
+const MISSING_DASH_VENDOR_PROP_RE = /^(?:webkit|moz|ms|o|epub|khtml|apple|internal)-/;
+
+/** Non-CSS `CSSStyleDeclaration` / `Object.prototype` properties rejected as inline style keys. */
+const FORBIDDEN_INLINE_DOM_KEYS: ReadonlySet<string> = new Set([
+  "length",
+  "parentRule",
+  "cssText",
+  "cssRules",
+  "ownerNode",
+  "cssPriority",
+  "item",
+  "getPropertyValue",
+  "getPropertyPriority",
+  "setProperty",
+  "removeProperty",
+  "constructor",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__proto__",
+  "prototype",
+]);
+
 /**
  * CSS properties forbidden in both inline `style` and `<style>` blocks (checked case-insensitively
- * AND after stripping any vendor prefix so `-webkit-app-region`, `webkitAppRegion`,
- * `-webkit-text-security`, `-webkit-user-modify`, `View-Transition-Name`, etc. are all blocked).
+ * AND after stripping any vendor prefix so `-webkit-app-region`, `webkitAppRegion`, `webkit-app-region`,
+ * `-webkit-text-security`, `webkit-text-security`, `-webkit-user-modify`, `View-Transition-Name`, `d`, etc.
+ * are all blocked).
  */
 export const FORBIDDEN_CSS_PROPERTIES: ReadonlySet<string> = new Set([
   "view-transition-name",
@@ -884,6 +929,7 @@ export const FORBIDDEN_CSS_PROPERTIES: ReadonlySet<string> = new Set([
   "-moz-binding",
   "binding",
   "css-text",
+  "d",
 ]);
 
 /** Strict pseudo-element allowlist (`::picker(select)`, `::view-transition*`, `::backdrop`, etc. are all rejected). */
@@ -923,10 +969,54 @@ const ALLOWED_AT_RULES: ReadonlySet<string> = new Set([
 
 function normalizeCssPropName(prop: string, allowCamelCase: boolean): string {
   if (prop.startsWith("--")) return prop;
-  if (!allowCamelCase || prop.includes("-")) return prop.toLowerCase();
-  let kebab = prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-  if (/^(?:webkit|moz|ms|o)-/.test(kebab)) kebab = `-${kebab}`;
-  return kebab.toLowerCase();
+  let kebab: string;
+  if (!allowCamelCase || prop.includes("-")) {
+    kebab = prop.toLowerCase();
+  } else {
+    kebab = prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).replace(/^-/, "");
+  }
+  if (MISSING_DASH_VENDOR_PROP_RE.test(kebab)) kebab = `-${kebab}`;
+  return kebab;
+}
+
+/**
+ * Canonicalizes an inline React `style` key into its unique CSS kebab name (for all security &
+ * rewrite checks) and its unique canonical React style key (for output), rejecting non-CSS DOM
+ * properties (`length`, `parentRule`, `cssText`, etc.), mixed hyphen+uppercase keys, missing-dash
+ * vendor bypasses (`webkit-text-security`), and unknown leading-dash prefixes.
+ */
+export function canonicalizeInlineStyleKey(
+  rawKey: string,
+): { readonly kebab: string; readonly outKey: string } | null {
+  if (rawKey.startsWith("--")) {
+    return /^--[A-Za-z0-9_-]{1,64}$/.test(rawKey) ? { kebab: rawKey, outKey: rawKey } : null;
+  }
+  if (rawKey === "cssFloat") return { kebab: "float", outKey: "float" };
+  if (
+    FORBIDDEN_INLINE_DOM_KEYS.has(rawKey) ||
+    /^(?:css|pixel|pos)[A-Z]/.test(rawKey) ||
+    rawKey.startsWith("css-")
+  ) {
+    return null;
+  }
+  if (!INLINE_PROP_KEY_RE.test(rawKey)) return null;
+  if (rawKey.includes("-") && /[A-Z]/.test(rawKey)) return null;
+  if (rawKey.endsWith("-") || rawKey.includes("--")) return null;
+
+  const kebab = normalizeCssPropName(rawKey, true);
+  if (kebab.endsWith("-") || kebab.includes("--") || !STYLE_PROP_NAME_RE.test(kebab)) return null;
+  if (kebab.startsWith("-") && !ALLOWED_VENDOR_PROP_RE.test(kebab)) return null;
+  if (isForbiddenCssProperty(kebab, false)) return null;
+
+  let outKey: string;
+  if (kebab.startsWith("-ms-")) {
+    outKey = `ms${kebab.slice(4).replace(/(^|-)([a-z0-9])/g, (_, _d: string, c: string) => c.toUpperCase())}`;
+  } else if (kebab.startsWith("-")) {
+    outKey = kebab.slice(1).replace(/(^|-)([a-z0-9])/g, (_, _d: string, c: string) => c.toUpperCase());
+  } else {
+    outKey = kebab.replace(/-([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+  }
+  return { kebab, outKey };
 }
 
 export function isForbiddenCssProperty(prop: string, allowCamelCase = true): boolean {
@@ -935,10 +1025,97 @@ export function isForbiddenCssProperty(prop: string, allowCamelCase = true): boo
   }
   const lower = normalizeCssPropName(prop, allowCamelCase);
   if (lower.startsWith("--")) return false;
+  if (lower.startsWith("-") && !ALLOWED_VENDOR_PROP_RE.test(lower)) return true;
   const base = stripVendorPrefix(lower);
   if (FORBIDDEN_CSS_PROPERTIES.has(lower) || FORBIDDEN_CSS_PROPERTIES.has(base)) return true;
   if (base.startsWith("view-transition-") || base.startsWith("position-try-")) return true;
   return false;
+}
+
+const DASH_UNIT_TO_PX: Readonly<Record<string, number>> = {
+  px: 1,
+  pt: 4 / 3,
+  pc: 16,
+  in: 96,
+  cm: 96 / 2.54,
+  mm: 96 / 25.4,
+  q: 96 / 101.6,
+  em: 12,
+  rem: 12,
+  ch: 6,
+  ex: 6,
+};
+
+const DASH_KEYWORDS: ReadonlySet<string> = new Set([
+  "none",
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "revert-layer",
+]);
+
+/**
+ * Validates SVG `strokeDasharray` / CSS `stroke-dasharray` values to block sub-pixel dash
+ * rasterization DoS (e.g. `0.001` with round linecaps). Allows `"none"`, CSS-wide keywords,
+ * or up to 32 non-negative literal dashes where every positive length is >= 0.5px and the
+ * repeating pattern period is >= 1px (no `var()`/`calc()`/`attr()` indirection).
+ */
+export function isSafeStrokeDasharrayValue(raw: string): boolean {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 256) return false;
+  const tokRes = tokenizeCss(raw);
+  if (!tokRes.ok) return false;
+  return isSafeStrokeDasharrayTokens(tokRes.tokens);
+}
+
+function isSafeStrokeDasharrayTokens(tokens: readonly CssToken[]): boolean {
+  const nonWs = tokens.filter((t) => t.t !== "ws");
+  // Strip optional trailing `!important` in `<style>` declarations
+  let end = nonWs.length;
+  if (end >= 2) {
+    const bang = nonWs[end - 2]!;
+    const imp = nonWs[end - 1]!;
+    if (bang.t === "delim" && bang.v === "!" && imp.t === "ident" && imp.v.toLowerCase() === "important") {
+      end -= 2;
+    }
+  }
+  if (end === 0) return false;
+  const first = nonWs[0]!;
+  if (end === 1 && first.t === "ident") {
+    return DASH_KEYWORDS.has(first.v.toLowerCase());
+  }
+  let count = 0;
+  let sum = 0;
+  let expectValue = true;
+  for (let i = 0; i < end; i++) {
+    const tok = nonWs[i]!;
+    if (tok.t === "comma") {
+      if (expectValue || i === end - 1) return false;
+      expectValue = true;
+      continue;
+    }
+    let px = -1;
+    if (tok.t === "number" || tok.t === "percentage") {
+      const n = Number(tok.v);
+      if (!Number.isFinite(n) || n < 0) return false;
+      px = n;
+    } else if (tok.t === "dimension") {
+      const n = Number(tok.v);
+      const scale = DASH_UNIT_TO_PX[tok.unit.toLowerCase()];
+      if (!Number.isFinite(n) || n < 0 || scale === undefined) return false;
+      px = n * scale;
+    } else {
+      return false;
+    }
+    if (px > 0 && px < 0.5) return false;
+    sum += px;
+    count++;
+    if (count > 32) return false;
+    expectValue = false;
+  }
+  if (count === 0) return false;
+  const period = count % 2 === 1 ? sum * 2 : sum;
+  return period >= 1;
 }
 
 function isForbiddenCssFunction(name: string): boolean {
@@ -1125,12 +1302,44 @@ interface RewriteValueOptions {
   readonly urlIdFilter?: (rawId: string) => boolean;
   readonly animationKeyframes?: ReadonlySet<string>;
   readonly keyframePrefix?: string;
+  readonly shapeBudget?: { used: number; readonly limit: number };
 }
 
 interface RewriteValueResult {
   readonly ok: boolean;
   readonly tokens: CssToken[];
   readonly localIds: string[];
+}
+
+/** Validates `attr(...)` tokens strictly: only classic string `attr(name)` or safe scalar `type(<...>)` allowlist. */
+function isValidAttrArgs(innerTokens: readonly CssToken[]): boolean {
+  // Split at top-level comma (fallback value validated separately by caller's normal token loop)
+  const commaIdx = innerTokens.findIndex((t) => t.t === "comma");
+  const head = (commaIdx === -1 ? innerTokens : innerTokens.slice(0, commaIdx)).filter(
+    (t) => t.t !== "ws",
+  );
+  if (head.length === 0 || head[0]!.t !== "ident" || hasUnsafeIdentChar(head[0]!.v)) return false;
+  if (head.length === 1) return true; // classic CSS2 `attr(name)` (always <string>)
+  // Optional bare type keyword: `attr(name string)` / `attr(name raw-string)` / `attr(name number)` etc.
+  if (head.length === 2 && head[1]!.t === "ident") {
+    return SAFE_ATTR_TYPES.has(head[1]!.v.toLowerCase());
+  }
+  // CSS Values 5 `attr(name type(<scalar>))` — strict scalar type allowlist only (no <custom-ident>, <url>, <image>, *, unions)
+  if (
+    head.length === 6 &&
+    head[1]!.t === "function" &&
+    head[1]!.v.toLowerCase() === "type" &&
+    head[2]!.t === "delim" &&
+    head[2]!.v === "<" &&
+    head[3]!.t === "ident" &&
+    SAFE_ATTR_TYPES.has(head[3]!.v.toLowerCase()) &&
+    head[4]!.t === "delim" &&
+    head[4]!.v === ">" &&
+    head[5]!.t === ")"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function validateAndRewriteValueTokens(
@@ -1276,11 +1485,29 @@ function validateAndRewriteValueTokens(
         }
         return { ok: false, tokens: [], localIds: [] };
       }
-      // `attr(...)` with `url` type token (CSS Values 5 `attr(x type(<url>))` / `attr(x url)`): O(1) stack-tracked
+      // `attr(...)`: strict scalar type allowlist (blocks `type(<custom-ident>)`, `type(<url>)`, `type(*)`, keyword unions)
       if (stack.length >= MAX_PAREN_DEPTH) return { ok: false, tokens: [], localIds: [] };
-      if (fnLower === "attr" || stripVendorPrefix(fnLower) === "attr") {
+      const baseFn = stripVendorPrefix(fnLower);
+      if (fnLower === "attr" || baseFn === "attr") {
+        const closeIdx = findMatchingParen(tokens, i);
+        if (closeIdx === -1 || !isValidAttrArgs(tokens.slice(i + 1, closeIdx))) {
+          return { ok: false, tokens: [], localIds: [] };
+        }
         stack.push("attr");
         attrDepth++;
+      } else if (CSS_SHAPE_FUNCTIONS.has(baseFn)) {
+        // Cap CSS geometry functions (`path()`, `polygon()`, `shape()`) per-call and per-sheet/style budget
+        const closeIdx = findMatchingParen(tokens, i);
+        if (closeIdx === -1) return { ok: false, tokens: [], localIds: [] };
+        const innerLen = serializeTokens(tokens.slice(i + 1, closeIdx)).length;
+        if (innerLen > MAX_CSS_SHAPE_CHARS) return { ok: false, tokens: [], localIds: [] };
+        if (opts.shapeBudget) {
+          opts.shapeBudget.used += innerLen;
+          if (opts.shapeBudget.used > opts.shapeBudget.limit) {
+            return { ok: false, tokens: [], localIds: [] };
+          }
+        }
+        stack.push("(");
       } else {
         stack.push("(");
       }
@@ -1406,9 +1633,20 @@ export function cssResources(text: string): CssResources {
         resourceFunction = true;
         continue;
       }
-      if (lower === "attr" || stripVendorPrefix(lower) === "attr") {
+      const baseFn = stripVendorPrefix(lower);
+      if (lower === "attr" || baseFn === "attr") {
+        const closeIdx = findMatchingParen(toks, i);
+        if (closeIdx === -1 || !isValidAttrArgs(toks.slice(i + 1, closeIdx))) {
+          resourceFunction = true;
+        }
         pStack.push("attr");
         attrDepth++;
+      } else if (CSS_SHAPE_FUNCTIONS.has(baseFn)) {
+        const closeIdx = findMatchingParen(toks, i);
+        if (closeIdx === -1 || serializeTokens(toks.slice(i + 1, closeIdx)).length > MAX_CSS_SHAPE_CHARS) {
+          forbiddenValue = true;
+        }
+        pStack.push("(");
       } else {
         pStack.push("(");
       }
@@ -1540,6 +1778,7 @@ export function sanitizeStyleObject(
   const dropped: string[] = [];
   let truncated = false;
   let kept = 0;
+  const shapeBudget = { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
 
   let keys: string[];
   try {
@@ -1566,14 +1805,18 @@ export function sanitizeStyleObject(
     }
     const rawVal = desc.value;
     if (rawVal === undefined || rawVal === null) continue;
-    if (!INLINE_PROP_KEY_RE.test(key) || isForbiddenCssProperty(key, true)) {
+    const canon = canonicalizeInlineStyleKey(key);
+    if (!canon) {
       dropped.push(key);
       continue;
     }
+    const { kebab: normProp, outKey } = canon;
+    const baseProp = stripVendorPrefix(normProp);
+    const isDash = baseProp === "stroke-dasharray";
 
     if (typeof rawVal === "number") {
-      if (Number.isFinite(rawVal)) {
-        out[key] = rawVal;
+      if (Number.isFinite(rawVal) && (!isDash || isSafeStrokeDasharrayValue(String(rawVal)))) {
+        out[outKey] = rawVal;
         kept++;
       } else {
         dropped.push(key);
@@ -1594,8 +1837,10 @@ export function sanitizeStyleObject(
       dropped.push(key);
       continue;
     }
-    const normProp = normalizeCssPropName(key, true);
-    const baseProp = stripVendorPrefix(normProp);
+    if (isDash && !isSafeStrokeDasharrayTokens(tokRes.tokens)) {
+      dropped.push(key);
+      continue;
+    }
     const isAnim = baseProp === "animation" || baseProp === "animation-name";
     const rewritten = validateAndRewriteValueTokens(tokRes.tokens, {
       allowLocalHash,
@@ -1604,17 +1849,18 @@ export function sanitizeStyleObject(
       urlIdFilter: options.urlIdFilter,
       animationKeyframes: isAnim ? kfSet : undefined,
       keyframePrefix: scopePrefix,
+      shapeBudget,
     });
     if (!rewritten.ok) {
       dropped.push(key);
       continue;
     }
-    // Always emit canonically re-serialized token output — never raw author input.
+    // Always emit canonically re-serialized token output under canonical `outKey` — never raw author input.
     // Assert `valStr === valStr.trim()` so React's inline `.trim()` is strictly a no-op.
     const valStr = serializeTokens(rewritten.tokens);
-    if (key.startsWith("--")) {
+    if (outKey.startsWith("--")) {
       if (valStr === "") {
-        out[key] = " ";
+        out[outKey] = " ";
         kept++;
         continue;
       }
@@ -1622,7 +1868,7 @@ export function sanitizeStyleObject(
         dropped.push(key);
         continue;
       }
-      out[key] = valStr;
+      out[outKey] = valStr;
       kept++;
       continue;
     }
@@ -1630,7 +1876,7 @@ export function sanitizeStyleObject(
       dropped.push(key);
       continue;
     }
-    out[key] = valStr;
+    out[outKey] = valStr;
     kept++;
   }
 
@@ -2044,7 +2290,7 @@ function parseAndEmitDeclarations(
   urlIdFilter: ((rawId: string) => boolean) | undefined,
   kfSet: ReadonlySet<string>,
   idPrefix: string,
-  counters: { dropped: number },
+  counters: { dropped: number; shapeBudget: { used: number; readonly limit: number } },
 ): string {
   const decls = splitTopLevelTokens(blockTokens, "semicolon");
   const emitted: string[] = [];
@@ -2091,6 +2337,10 @@ function parseAndEmitDeclarations(
     const valTokens = decl.slice(cIdx + 1, e);
     const isCustom = normProp.startsWith("--");
     const baseProp = stripVendorPrefix(normProp);
+    if (baseProp === "stroke-dasharray" && !isSafeStrokeDasharrayTokens(valTokens)) {
+      counters.dropped++;
+      continue;
+    }
     const isAnim = baseProp === "animation" || baseProp === "animation-name";
     const rewritten = validateAndRewriteValueTokens(valTokens, {
       allowLocalHash: true,
@@ -2099,6 +2349,7 @@ function parseAndEmitDeclarations(
       urlIdFilter,
       animationKeyframes: isAnim ? kfSet : undefined,
       keyframePrefix: idPrefix,
+      shapeBudget: counters.shapeBudget,
     });
     if (!rewritten.ok || (!isCustom && rewritten.tokens.length === 0)) {
       counters.dropped++;
@@ -2218,7 +2469,7 @@ function scopeRuleListTokens(
   classMapper: (rawClass: string) => string,
   kfSet: ReadonlySet<string>,
   depth: number,
-  counters: { dropped: number },
+  counters: { dropped: number; shapeBudget: { used: number; readonly limit: number } },
 ): string[] {
   if (depth > MAX_AT_RULE_DEPTH) {
     counters.dropped++;
@@ -2409,7 +2660,8 @@ function scopeRuleListTokens(
 /** Extracts `@keyframes` names declared in a stylesheet without executing any regex over strings. */
 export function extractStyleKeyframes(text: string): string[] {
   if (typeof text !== "string" || text.length === 0 || text.length > MAX_STYLE_TEXT) return [];
-  const tokRes = tokenizeCss(text);
+  const input = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const tokRes = tokenizeCss(input);
   if (!tokRes.ok) return [];
   return collectKeyframesFromTokens(tokRes.tokens);
 }
@@ -2441,7 +2693,9 @@ export function scopeCss(
     return { css: "", keyframes: [], droppedCount: 1 };
   }
 
-  const tokRes = tokenizeCss(text);
+  // Strip a single leading UTF-8 BOM (U+FEFF) per CSS Syntax L3 §3.3 (stylesheets only; never inline values).
+  const input = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const tokRes = tokenizeCss(input);
   if (!tokRes.ok) {
     return { css: "", keyframes: [], droppedCount: 1 };
   }
@@ -2450,7 +2704,7 @@ export function scopeCss(
   const effectiveIdScope = idScope ?? ((rawId: string) => defaultScopeId(idPrefix, rawId));
   const keyframes = collectKeyframesFromTokens(tokRes.tokens);
   const kfSet = new Set(keyframes);
-  const counters = { dropped: 0 };
+  const counters = { dropped: 0, shapeBudget: { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS } };
 
   const rules = scopeRuleListTokens(
     tokRes.tokens,

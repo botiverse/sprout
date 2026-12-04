@@ -76,6 +76,9 @@ export interface HostTransportFailureNotice {
   readonly bindsInput?: boolean;
   readonly draftText?: string;
   readonly draftKind?: "string" | "number";
+  readonly draftHandlerId?: string;
+  readonly draftEventKey?: string;
+  readonly draftArgsKind?: "string" | "event" | "value-obj";
   readonly fromInputMismatch?: boolean;
 }
 
@@ -94,8 +97,14 @@ export interface HostConflictNotice {
   readonly descriptionId?: string;
   /** User's live draft value retained in the conflicting input so it never rolls back on conflict. */
   readonly draftValue?: string;
-  /** Value coercion kind when user edits the conflicting input (`"number"` parses finite numbers on `"Use mine"`). */
+  /** Value coercion kind when user edits the conflicting input. */
   readonly draftKind?: "string" | "number";
+  /** True when the card's input handler refused/emitted no op for the user's current draft (`raft-design` r4). */
+  readonly draftUnaccepted?: boolean;
+  /** Original input handler metadata used to re-run the card's handler on `"Use mine"`. */
+  readonly draftHandlerId?: string;
+  readonly draftEventKey?: string;
+  readonly draftArgsKind?: "string" | "event" | "value-obj";
   readonly conflict: OpConflictDetail;
   readonly originalOp: SharedOpRequest;
   readonly sourceNodeId?: string;

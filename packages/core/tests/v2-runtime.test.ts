@@ -3040,9 +3040,10 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     });
     const r3Res = rtR3.updateSource(`
       export default function R3Sec() {
-        const longPath = "M0 0 " + "L1 1 ".repeat(900);
+        const chartPath = "M0 0 " + "L1 1 ".repeat(1100);
+        const hugePath = "M0 0 " + "L1 1 ".repeat(3500);
         return (
-          <div style={{ backgroundImage: "\\u00A0url(\\"http://evil.test/x\\")", ["view-transitionName"]: "hero", "--tw-ring-inset": " ", color: "red" }}>
+          <div style={{ backgroundImage: "\\u00A0url(\\"http://evil.test/x\\")", ["view-transitionName"]: "hero", ["webkit-text-security"]: "disc", ["--tw-ring-inset"]: " ", color: "red" }}>
             <svg viewBox="0 0 24 24">
               <defs>
                 <linearGradient id="paint0"><stop offset="0" stopColor="red" /></linearGradient>
@@ -3050,10 +3051,12 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
                 <g id="${fnvB}"><circle r="2" /></g>
                 <pattern id="pat"><rect width="2" height="2" /></pattern>
                 <mask id="msk"><rect width="2" height="2" /></mask>
+                <clipPath id="badTextClip"><text>boom</text></clipPath>
               </defs>
-              <rect fill="url(#paint0)" />
+              <rect fill="url(#paint0)" clipPath="url(#badTextClip)" />
               <use href="#${fnvB}" />
-              <path d={longPath} />
+              <path d={hugePath} strokeDasharray="0.001" />
+              <path d={chartPath} strokeDasharray="4 2" />
             </svg>
             <svg viewBox="0 0 24 24">
               <defs>
@@ -3070,14 +3073,22 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rootStyle = (r3Res.frame!.root[0] as ProtocolVElement).props?.style as Record<string, unknown>;
     expect(rootStyle.backgroundImage).toBeUndefined();
     expect(rootStyle["view-transitionName"]).toBeUndefined();
+    expect(rootStyle["webkit-text-security"]).toBeUndefined();
+    expect(rootStyle.WebkitTextSecurity).toBeUndefined();
     expect(rootStyle["--tw-ring-inset"]).toBe(" ");
     expect(rootStyle.color).toBe("red");
     // Overlong IDs (`spv2_1_` + 63 > 64) dropped with zero hashing; `<use>` referencing them dropped
     expect(collectV2ByTag(r3Res.frame!.root, "use")).toHaveLength(0);
     expect(collectV2ByTag(r3Res.frame!.root, "pattern")).toHaveLength(0);
     expect(collectV2ByTag(r3Res.frame!.root, "mask")).toHaveLength(0);
-    // Overlong `<path d>` dropped
-    expect(collectV2ByTag(r3Res.frame!.root, "path")[0]?.props?.d).toBeUndefined();
+    // Overlong `<path d>` (>16 KB) & micro `strokeDasharray="0.001"` dropped; 5.5 KB chart path & valid `strokeDasharray="4 2"` preserved
+    const paths = collectV2ByTag(r3Res.frame!.root, "path");
+    expect(paths[0]?.props?.d).toBeUndefined();
+    expect(paths[0]?.props?.strokeDasharray).toBeUndefined();
+    expect(typeof paths[1]?.props?.d).toBe("string");
+    expect(paths[1]?.props?.strokeDasharray).toBe("4 2");
+    // `<clipPath>` containing `<text>` is rejected so `clipPath="url(#badTextClip)"` is stripped
+    expect(collectV2ByTag(r3Res.frame!.root, "rect")[0]?.props?.clipPath).toBeUndefined();
     // Dual Figma icons: first `<linearGradient id="spv2_1_paint0">` kept, second stripped; both `<rect fill="url(#spv2_1_paint0)">` kept
     const grads = collectV2ByTag(r3Res.frame!.root, "linearGradient");
     expect(grads).toHaveLength(2);

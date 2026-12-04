@@ -3,7 +3,7 @@
  * (`AlertDialog`, `MessageActionCardActionsNote`, `Button`, `messageCard()` recipe & tokens),
  * implementing `raft-design#1616` (`cards-in-messages.md`) with zero hardcoded px/hex styles.
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   AlertDialog,
@@ -44,10 +44,32 @@ const MAX_VISIBLE_HOST_ROWS = 3;
  * so wrapped long values paint every line segment.
  */
 const HOST_CHIP_CLASS =
-  "inline rounded-sticker bg-fill-muted px-1.5 py-0 align-baseline font-inherit text-foreground [line-height:var(--chip-line-height,calc(1em+2px))] box-decoration-clone";
+  "inline rounded-sticker bg-fill-muted px-1.5 py-0 align-baseline font-inherit text-foreground [line-height:var(--chip-line-height,calc(1em+2px))] box-decoration-clone [overflow-wrap:anywhere]";
 const HOST_CHIP_STYLE: CSSProperties = {
+  overflowWrap: "anywhere",
   boxDecorationBreak: "clone",
   WebkitBoxDecorationBreak: "clone",
+};
+const HOST_BTN_NAME_BDI_STYLE: CSSProperties = {
+  display: "inline-block",
+  maxWidth: "min(7.5rem, 40vw)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  verticalAlign: "bottom",
+};
+const HOST_BTN_STAGE_BDI_STYLE: CSSProperties = {
+  display: "inline-block",
+  maxWidth: "min(14rem, 55vw)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  verticalAlign: "bottom",
+};
+const HOST_DIALOG_CONTENT_STYLE: CSSProperties = {
+  maxWidth: "min(25rem, calc(100vw - 2rem))",
+  boxSizing: "border-box",
+  overflowWrap: "anywhere",
 };
 
 function RaftHostTokenChip({ children }: { readonly children: string }): ReactNode {
@@ -159,6 +181,7 @@ export function RaftUiInlineConflict({
 }): ReactNode {
   const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
   const [expandedKey, setExpandedKey] = useState("");
+  const valueRef = useRef<HTMLSpanElement>(null);
   const expanded = expandedKey === conflictKey;
   const itemText = formatHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, true);
   const remoteText = formatRemoteValue(conflict.conflict.currentValue);
@@ -169,6 +192,7 @@ export function RaftUiInlineConflict({
     true,
   );
 
+  const draftUnaccepted = conflict.draftUnaccepted === true;
   const remoteNode: ReactNode = remoteText ? (
     <RaftHostTokenChip>{remoteText}</RaftHostTokenChip>
   ) : locale === "zh" ? (
@@ -176,7 +200,13 @@ export function RaftUiInlineConflict({
   ) : (
     "empty"
   );
-  const changePhrase: ReactNode = otherText ? (
+  const changePhrase: ReactNode = draftUnaccepted ? (
+    locale === "zh" ? (
+      "这张卡不接受你现在写的内容"
+    ) : (
+      "This card doesn't accept what you typed"
+    )
+  ) : otherText ? (
     locale === "zh" ? (
       <>
         <RaftHostTokenChip>{otherText}</RaftHostTokenChip> 刚改成 {remoteNode}
@@ -204,16 +234,23 @@ export function RaftUiInlineConflict({
   ) : (
     changePhrase
   );
-  const plainTitle = `${itemText ? `${itemText}: ` : ""}${otherText ? `${otherText} -> ` : ""}${remoteText}`;
 
   const theirsLabel: ReactNode = otherBtnText ? (
     locale === "zh" ? (
       <>
-        用 <bdi>{otherBtnText}</bdi> 的
+        用{" "}
+        <bdi className="inline-block max-w-[min(7.5rem,40vw)] truncate align-bottom" style={HOST_BTN_NAME_BDI_STYLE}>
+          {otherBtnText}
+        </bdi>{" "}
+        的
       </>
     ) : (
       <>
-        Use <bdi>{otherBtnText}</bdi>&apos;s
+        Use{" "}
+        <bdi className="inline-block max-w-[min(7.5rem,40vw)] truncate align-bottom" style={HOST_BTN_NAME_BDI_STYLE}>
+          {otherBtnText}
+        </bdi>
+        &apos;s
       </>
     )
   ) : locale === "zh" ? (
@@ -226,6 +263,7 @@ export function RaftUiInlineConflict({
     <div
       data-sprout-conflict=""
       data-conflict-state={conflict.state}
+      data-conflict-draft-unaccepted={draftUnaccepted ? "" : undefined}
       role="status"
       className={cn(cardRecipe.actions(), "items-center justify-between")}
       onClick={(e) => e.stopPropagation()}
@@ -240,32 +278,40 @@ export function RaftUiInlineConflict({
           setExpandedKey((k) => (k === conflictKey ? "" : conflictKey));
         }}
         className="flex-1 cursor-pointer border-0 bg-transparent p-0 text-left font-inherit text-foreground-hint"
+        style={{ maxWidth: "100%", minWidth: 0, overflow: "hidden" }}
       >
         <span
+          ref={valueRef}
           data-label-value=""
-          title={plainTitle}
           className={cn(
             "block",
-            expanded ? "whitespace-normal break-words" : "truncate",
+            expanded ? "whitespace-normal break-words [overflow-wrap:anywhere]" : "truncate",
           )}
+          style={
+            expanded
+              ? { display: "block", whiteSpace: "normal", overflowWrap: "anywhere" }
+              : { display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
+          }
         >
           {summary}
         </span>
       </button>
       {!readOnly ? (
         <div className={cardRecipe.actionGroup()}>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            data-sprout-conflict-mine=""
-            onClick={(e) => {
-              e.stopPropagation();
-              onUseMine();
-            }}
-          >
-            {locale === "zh" ? "用我的" : "Use mine"}
-          </Button>
+          {!draftUnaccepted ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-sprout-conflict-mine=""
+              onClick={(e) => {
+                e.stopPropagation();
+                onUseMine();
+              }}
+            >
+              {locale === "zh" ? "用我的" : "Use mine"}
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="outline"
@@ -371,11 +417,17 @@ export function RaftUiHostChrome({
     confirmStageToken ? (
       locale === "zh" ? (
         <>
-          进入 <bdi>{confirmStageToken}</bdi>
+          进入{" "}
+          <bdi className="inline-block max-w-[min(14rem,55vw)] truncate align-bottom" style={HOST_BTN_STAGE_BDI_STYLE}>
+            {confirmStageToken}
+          </bdi>
         </>
       ) : (
         <>
-          Move to <bdi>{confirmStageToken}</bdi>
+          Move to{" "}
+          <bdi className="inline-block max-w-[min(14rem,55vw)] truncate align-bottom" style={HOST_BTN_STAGE_BDI_STYLE}>
+            {confirmStageToken}
+          </bdi>
         </>
       )
     ) : locale === "zh" ? (
@@ -522,9 +574,11 @@ export function RaftUiHostChrome({
         }}
       >
         {activeStageConfirm ? (
-          <AlertDialogContent data-sprout-stage-confirm="">
+          <AlertDialogContent data-sprout-stage-confirm="" style={HOST_DIALOG_CONTENT_STYLE}>
             <AlertDialogHeader>
-              <AlertDialogTitle className="line-clamp-2">{confirmTitleNode}</AlertDialogTitle>
+              <AlertDialogTitle className="line-clamp-2 break-words [overflow-wrap:anywhere]">
+                {confirmTitleNode}
+              </AlertDialogTitle>
               <AlertDialogDescription>{activeStageConfirm.consequence}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

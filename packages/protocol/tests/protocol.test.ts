@@ -1197,14 +1197,20 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(dupGraph.duplicateIdNodes.has(firstGrad)).toBe(false);
     expect(dupGraph.duplicateIdNodes.has(secondGrad)).toBe(true);
 
-    // R3 Should-Fix #7: `<path d>` cap (`MAX_SVG_PATH_D_CHARS = 4096`) + unified `<use>` & `clipPath` fan-out budget (`<= 4000`)
+    // R3 Should-Fix #7 + R4 Should-Fix #1: `<path d>` cap (`MAX_SVG_PATH_D_CHARS = 16384`) allows 5.5 KB charts / 6 KB logos, rejects >16 KB + card-wide >64 KB
     expect(
       validateVNodeTree(
-        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: `M0 0 ${"L1 1 ".repeat(900)}` } }] },
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: `M0 0 ${"L1 1 ".repeat(1200)}` } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: `M0 0 ${"L1 1 ".repeat(3500)}` } }] },
         TEST_CATALOG,
       ).ok,
     ).toBe(false);
-    expect(MAX_SVG_PATH_D_CHARS).toBe(4_096);
+    expect(MAX_SVG_PATH_D_CHARS).toBe(16_384);
 
     const heavyPath = `M0 0 ${"L1 1 ".repeat(640)}`; // ~3205 chars -> geometry cost ~102
     const fanoutUse = {
@@ -1291,5 +1297,117 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     const snapSprite = snapshotVNodeList(spriteRoots, {}, TEST_CATALOG);
     expect(snapSprite.prevalidated).toEqual([true, true]);
     expect(snapSprite.svgRefs.hasUnsafeSvgRef).toBe(false);
+  });
+
+  it("enforces Round-4 CSS/SVG hardening (canonical inline style keys, CSS d/shape caps, attr allowlist, BOM, strokeDasharray floor, <text> in <clipPath>/<use>)", () => {
+    // Must-Fix #1: missing-dash vendor prefixes (`webkit-text-security`, `webkit-user-modify`, `webkit-app-region`, `webkit-animation`)
+    // canonicalize to unique kebab for check AND emit canonical React camelCase keys (never raw author spelling)
+    const r4Style = sanitizeStyleObject(
+      {
+        "webkit-text-security": "disc",
+        "webkit-user-modify": "read-write",
+        "webkit-app-region": "drag",
+        "webkit-animation": "spin 1s linear",
+        "background-color": "red",
+        "-webkit-line-clamp": 2,
+        cssFloat: "left",
+        length: 9,
+        parentRule: "x",
+        cssText: "color:red",
+        d: 'path("M0 0L1 1")',
+        clipPath: `path("${"M0 0 L1 1 ".repeat(40)}")`,
+        strokeDasharray: "0.001",
+        appearance: "attr(title type(<custom-ident>))",
+        color: "blue",
+      },
+      { scopePrefix: "sp_", keyframes: ["spin"] },
+    );
+    expect(r4Style).not.toBeNull();
+    expect(r4Style!.style).toEqual({
+      WebkitAnimation: "sp_spin 1s linear",
+      backgroundColor: "red",
+      WebkitLineClamp: 2,
+      float: "left",
+      color: "blue",
+    });
+    expect(r4Style!.dropped).toEqual(
+      expect.arrayContaining([
+        "webkit-text-security",
+        "webkit-user-modify",
+        "webkit-app-region",
+        "length",
+        "parentRule",
+        "cssText",
+        "d",
+        "clipPath",
+        "strokeDasharray",
+        "appearance",
+      ]),
+    );
+
+    // Recorded: leading BOM in `<style>` stripped cleanly; CSS `d`, `ident()`, `attr(type(<custom-ident>))`,
+    // oversized `clip-path: path()`, and tiny `stroke-dasharray` rejected in `<style>`
+    const bomCss = scopeCss("\uFEFF.ok{color:green}", "sp_root", "sp_");
+    expect(bomCss.droppedCount).toBe(0);
+    expect(bomCss.css).toContain(".sp_c-ok{color:green}");
+
+    const r4Sheet = scopeCss(
+      [
+        '.badD{d:path("M0 0L10 10")}',
+        '.badClip{clip-path:path("' + "M0 0 L1 1 ".repeat(40) + '")}',
+        ".badDash{stroke-dasharray:0.001}",
+        ".badDashVar{stroke-dasharray:var(--d)}",
+        '.badAttr{appearance:attr(title type(<custom-ident>))}',
+        '.badIdent{appearance:ident("base-" "select")}',
+        ".okDash{stroke-dasharray:4 2}",
+        '.okAttr{content:attr(data-x string, "hi")}',
+        '.okClip{clip-path:polygon(0 0,100% 0,50% 100%)}',
+      ].join(""),
+      "sp_root",
+      "sp_",
+    );
+    expect(r4Sheet.css).not.toContain("badD");
+    expect(r4Sheet.css).not.toContain("badClip");
+    expect(r4Sheet.css).not.toContain("badDash");
+    expect(r4Sheet.css).not.toContain("badAttr");
+    expect(r4Sheet.css).not.toContain("badIdent");
+    expect(r4Sheet.css).toContain("stroke-dasharray:4 2");
+    expect(r4Sheet.css).toContain('content:attr(data-x string,"hi")');
+    expect(r4Sheet.css).toContain("clip-path:polygon(0 0,100% 0,50% 100%)");
+
+    // Must-Fix #4: `<text>` disallowed inside `<clipPath>` and text length charged inside `<use>` budget
+    const textInClip = {
+      id: "s",
+      tag: "svg",
+      children: [
+        { id: "df", tag: "defs", children: [{ id: "cp", tag: "clipPath", props: { id: "tc" }, children: [{ id: "tx", tag: "text", children: ["hi"] }] }] },
+        { id: "rc", tag: "rect", props: { clipPath: "url(#tc)", width: 10, height: 10 } },
+      ],
+    };
+    expect(validateVNodeTree(textInClip, TEST_CATALOG).ok).toBe(false);
+
+    const textUseBomb = {
+      id: "s",
+      tag: "svg",
+      children: [
+        { id: "df", tag: "defs", children: [{ id: "tx", tag: "text", props: { id: "bigt" }, children: ["A".repeat(1_000)] }] },
+        ...Array.from({ length: 12 }, (_, i) => ({ id: `u_${i}`, tag: "use", props: { href: "#bigt" } })),
+      ],
+    };
+    expect(validateVNodeTree(textUseBomb, TEST_CATALOG).ok).toBe(false);
+
+    // Must-Fix #5: SVG `strokeDasharray` rejects dashes < 0.5 or period < 1, allows valid dashes
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: "M0 0L10 10", strokeDasharray: "0.001" } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: "M0 0L10 10", strokeDasharray: "4 2" } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(true);
   });
 });

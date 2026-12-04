@@ -422,8 +422,27 @@ export const HOST_TOKEN_CHIP_STYLE: CSSProperties = {
   color: "var(--foreground, var(--sprout-fg, inherit))",
   font: "inherit",
   lineHeight: "calc(1em + 2px)",
+  overflowWrap: "anywhere",
   boxDecorationBreak: "clone",
   WebkitBoxDecorationBreak: "clone",
+};
+
+const BTN_NAME_BDI_STYLE: CSSProperties = {
+  display: "inline-block",
+  maxWidth: "min(7.5rem, 40vw)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  verticalAlign: "bottom",
+};
+
+const BTN_STAGE_BDI_STYLE: CSSProperties = {
+  display: "inline-block",
+  maxWidth: "min(14rem, 55vw)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  verticalAlign: "bottom",
 };
 
 function HostTokenChip({ children }: { readonly children: string }): ReactNode {
@@ -458,6 +477,7 @@ const BTN_NEUTRAL: CSSProperties = {
   fontSize: 12,
   fontWeight: 600,
   cursor: "pointer",
+  maxWidth: "100%",
   border: "1px solid var(--sprout-border, rgba(128,128,128,0.35))",
   backgroundColor: "var(--sprout-bg, #ffffff)",
   color: "var(--sprout-fg, inherit)",
@@ -469,6 +489,7 @@ const BTN_PRIMARY: CSSProperties = {
   fontSize: 12,
   fontWeight: 600,
   cursor: "pointer",
+  maxWidth: "100%",
   border: "1px solid transparent",
   backgroundColor: "var(--sprout-accent, #2563eb)",
   color: "var(--sprout-accent-fg, #ffffff)",
@@ -498,7 +519,8 @@ const DIALOG_BACKDROP: CSSProperties = {
 
 const DIALOG_PANEL: CSSProperties = {
   width: "100%",
-  maxWidth: 400,
+  maxWidth: "min(400px, calc(100vw - 32px))",
+  boxSizing: "border-box",
   borderRadius: 12,
   padding: 16,
   backgroundColor: "var(--sprout-bg, #ffffff)",
@@ -592,6 +614,7 @@ export function DefaultInlineConflict({
     true,
   );
 
+  const draftUnaccepted = conflict.draftUnaccepted === true;
   const remoteNode: ReactNode = remoteText ? (
     <HostTokenChip>{remoteText}</HostTokenChip>
   ) : locale === "zh" ? (
@@ -599,7 +622,13 @@ export function DefaultInlineConflict({
   ) : (
     "empty"
   );
-  const changePhrase: ReactNode = otherText ? (
+  const changePhrase: ReactNode = draftUnaccepted ? (
+    locale === "zh" ? (
+      "这张卡不接受你现在写的内容"
+    ) : (
+      "This card doesn't accept what you typed"
+    )
+  ) : otherText ? (
     locale === "zh" ? (
       <>
         <HostTokenChip>{otherText}</HostTokenChip> 刚改成 {remoteNode}
@@ -631,11 +660,11 @@ export function DefaultInlineConflict({
   const theirsLabel: ReactNode = otherBtnText ? (
     locale === "zh" ? (
       <>
-        用 <bdi>{otherBtnText}</bdi> 的
+        用 <bdi style={BTN_NAME_BDI_STYLE}>{otherBtnText}</bdi> 的
       </>
     ) : (
       <>
-        Use <bdi>{otherBtnText}</bdi>&apos;s
+        Use <bdi style={BTN_NAME_BDI_STYLE}>{otherBtnText}</bdi>&apos;s
       </>
     )
   ) : locale === "zh" ? (
@@ -648,6 +677,7 @@ export function DefaultInlineConflict({
     <div
       data-sprout-conflict=""
       data-conflict-state={conflict.state}
+      data-conflict-draft-unaccepted={draftUnaccepted ? "" : undefined}
       role="status"
       style={{ ...NEUTRAL_ROW, borderTop: "none" }}
       onClick={(e) => e.stopPropagation()}
@@ -679,18 +709,20 @@ export function DefaultInlineConflict({
         {summary}
       </button>
       {!readOnly ? (
-        <span style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            data-sprout-conflict-mine=""
-            style={BTN_NEUTRAL}
-            onClick={(e) => {
-              e.stopPropagation();
-              onUseMine();
-            }}
-          >
-            {locale === "zh" ? "用我的" : "Use mine"}
-          </button>
+        <span style={{ display: "inline-flex", flexWrap: "wrap", gap: 6, flexShrink: 0, maxWidth: "100%" }}>
+          {!draftUnaccepted ? (
+            <button
+              type="button"
+              data-sprout-conflict-mine=""
+              style={BTN_NEUTRAL}
+              onClick={(e) => {
+                e.stopPropagation();
+                onUseMine();
+              }}
+            >
+              {locale === "zh" ? "用我的" : "Use mine"}
+            </button>
+          ) : null}
           <button
             type="button"
             data-sprout-conflict-theirs=""
@@ -801,11 +833,11 @@ export function DefaultHostChrome({
     confirmStageToken ? (
       locale === "zh" ? (
         <>
-          进入 <bdi>{confirmStageToken}</bdi>
+          进入 <bdi style={BTN_STAGE_BDI_STYLE}>{confirmStageToken}</bdi>
         </>
       ) : (
         <>
-          Move to <bdi>{confirmStageToken}</bdi>
+          Move to <bdi style={BTN_STAGE_BDI_STYLE}>{confirmStageToken}</bdi>
         </>
       )
     ) : locale === "zh" ? (
@@ -958,6 +990,7 @@ export function DefaultHostChrome({
                   WebkitLineClamp: 2,
                   WebkitBoxOrient: "vertical",
                   overflow: "hidden",
+                  overflowWrap: "anywhere",
                 }}
               >
                 {confirmTitleNode}
@@ -965,7 +998,7 @@ export function DefaultHostChrome({
               <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
                 {activeStageConfirm.consequence}
               </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
                 <button type="button" style={BTN_GHOST} onClick={onCancelStage}>
                   {locale === "zh" ? "取消" : "Cancel"}
                 </button>

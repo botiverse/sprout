@@ -38,6 +38,7 @@ import type {
   AnonymityMode,
   LocalPendingOp,
   OpConflictDetail,
+  VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   SharedOpRequest,
   SharedStateSpec,
@@ -186,11 +187,32 @@ export interface SproutViewProps {
   readonly onUpdateApp?: () => void;
 }
 
+type InputArgsKind = "string" | "event" | "value-obj";
+
 interface InputOpBinding {
   readonly bindsInput: boolean;
   readonly draftText?: string;
   readonly draftKind?: "string" | "number";
+  readonly draftHandlerId?: string;
+  readonly draftEventKey?: string;
+  readonly draftArgsKind?: InputArgsKind;
   readonly fromInputMismatch?: boolean;
+}
+
+interface ActiveDispatchInput {
+  readonly nodeId: string;
+  readonly text: string | undefined;
+  readonly handlerId: string;
+  readonly eventKey?: string;
+  readonly argsKind?: InputArgsKind;
+  readonly isTextChange: boolean;
+}
+
+interface ConflictProbeCapture {
+  readonly targetState: string;
+  capturedOp: SharedOpRequest | null;
+  readonly probeOpIds: string[];
+  readonly probeDelayedRemoveOpIds: string[];
 }
 
 interface InFlightOpRecord extends InputOpBinding {
@@ -492,6 +514,113 @@ function resolveRemovedItemLabel(
   return sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined;
 }
 
+function findVNodeById(
+  nodes: readonly ProtocolVNode[] | undefined,
+  targetNodeId?: string,
+): ProtocolVElement | undefined {
+  if (!nodes || !targetNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): ProtocolVElement | undefined => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (n.id === targetNodeId) return n;
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const hit = walk(slotNodes);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes);
+}
+
+function findEventKeyForHandler(
+  nodes: readonly ProtocolVNode[] | undefined,
+  sourceNodeId: string | undefined,
+  handlerId: string,
+): string | undefined {
+  const el = findVNodeById(nodes, sourceNodeId);
+  if (!el || !isPlainRecord(el.events)) return undefined;
+  for (const [k, v] of Object.entries(el.events)) {
+    if (v === handlerId) return k;
+  }
+  return undefined;
+}
+
+function detectInputArgsKind(args: readonly unknown[]): InputArgsKind | undefined {
+  const first = args[0];
+  if (typeof first === "string") return "string";
+  if (isPlainRecord(first)) {
+    const direct = readOwnData(first, "value");
+    if (typeof direct === "string") return "value-obj";
+    const ev = readOwnData(first, "$event");
+    if (isPlainRecord(ev) && typeof readOwnData(ev, "value") === "string") return "event";
+  }
+  return undefined;
+}
+
+function isTextChangeEvent(args: readonly unknown[], eventKey: string | undefined): boolean {
+  if (eventKey) {
+    return eventKey === "valueChange" || eventKey === "change" || eventKey === "input";
+  }
+  const first = args[0];
+  if (typeof first === "string") return true;
+  if (isPlainRecord(first)) {
+    const ev = readOwnData(first, "$event");
+    if (isPlainRecord(ev)) {
+      const t = readOwnData(ev, "type");
+      return t === "change" || t === "input" || t === "compositionend";
+    }
+  }
+  return false;
+}
+
+function buildInputProbeArgs(
+  draftText: string,
+  argsKind: InputArgsKind | undefined,
+  eventKey: string | undefined,
+): readonly unknown[] {
+  if (argsKind === "string" || (!argsKind && eventKey === "valueChange")) {
+    return [draftText];
+  }
+  if (argsKind === "value-obj") {
+    return [{ value: draftText }];
+  }
+  return [{ $event: { type: eventKey === "input" ? "input" : "change", value: draftText } }];
+}
+
+function resolveLiveInputHandler(
+  nodes: readonly ProtocolVNode[] | undefined,
+  anchorNodeId: string,
+  preferredEventKey: string | undefined,
+):
+  | { readonly mounted: false }
+  | { readonly mounted: true; readonly handlerId?: string; readonly eventKey?: string } {
+  const el = findVNodeById(nodes, anchorNodeId);
+  if (!el || !INPUT_TAGS.has(el.tag)) return { mounted: false };
+  const events = isPlainRecord(el.events) ? el.events : null;
+  if (events) {
+    if (preferredEventKey) {
+      const preferred = readOwnData(events, preferredEventKey);
+      if (typeof preferred === "string" && preferred) {
+        return { mounted: true, handlerId: preferred, eventKey: preferredEventKey };
+      }
+    }
+    for (const key of ["valueChange", "change", "input"] as const) {
+      const hid = readOwnData(events, key);
+      if (typeof hid === "string" && hid) {
+        return { mounted: true, handlerId: hid, eventKey: key };
+      }
+    }
+  }
+  return { mounted: true };
+}
+
 function extractInputEventText(args: readonly unknown[]): string | undefined {
   const first = args[0];
   if (typeof first === "string") return first;
@@ -510,23 +639,38 @@ function extractInputEventText(args: readonly unknown[]): string | undefined {
 function matchOpToInputDraft(
   wireOp: SharedOpRequest,
   sourceNodeId: string | undefined,
-  activeInput: { readonly nodeId: string; readonly text: string | undefined } | null,
+  activeInput: ActiveDispatchInput | null,
 ): InputOpBinding {
-  if (!activeInput || activeInput.text === undefined || !sourceNodeId || activeInput.nodeId !== sourceNodeId) {
+  if (
+    !activeInput ||
+    !activeInput.isTextChange ||
+    activeInput.text === undefined ||
+    !sourceNodeId ||
+    activeInput.nodeId !== sourceNodeId
+  ) {
     return { bindsInput: false };
   }
   if (wireOp.op.type === "set") {
     const val = wireOp.op.value;
     if (typeof val === "string" && val === activeInput.text) {
-      return { bindsInput: true, draftText: activeInput.text, draftKind: "string" };
+      return {
+        bindsInput: true,
+        draftText: activeInput.text,
+        draftKind: "string",
+        draftHandlerId: activeInput.handlerId,
+        draftEventKey: activeInput.eventKey,
+        draftArgsKind: activeInput.argsKind,
+      };
     }
-    if (
-      typeof val === "number" &&
-      Number.isFinite(val) &&
-      activeInput.text.trim() !== "" &&
-      Number(activeInput.text) === val
-    ) {
-      return { bindsInput: true, draftText: activeInput.text, draftKind: "number" };
+    if (typeof val === "number" && Number.isFinite(val) && Number(activeInput.text) === val) {
+      return {
+        bindsInput: true,
+        draftText: activeInput.text,
+        draftKind: "number",
+        draftHandlerId: activeInput.handlerId,
+        draftEventKey: activeInput.eventKey,
+        draftArgsKind: activeInput.argsKind,
+      };
     }
   }
   // Same input handler emitted a side-effect op whose value != input event value (e.g. `b.set("approved")`):
@@ -668,7 +812,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const evictedNeedsRefreshRef = useRef(false);
   const onlineRef = useRef(online);
   const pendingActivationRef = useRef<PendingActivationClick | null>(null);
-  const activeDispatchInputRef = useRef<{ readonly nodeId: string; readonly text: string | undefined } | null>(null);
+  const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
+  const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
+  const conflictProbeCaptureRef = useRef<ConflictProbeCapture | null>(null);
   const inFlightOpsRef = useRef<Map<string, InFlightOpRecord>>(new Map());
   const delayedTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStageConfirmRef = useRef<ActiveStageConfirm | null>(null);
@@ -1331,6 +1477,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             itemLabel,
             draftValue,
             draftKind,
+            draftHandlerId: anchorNodeId ? rec.draftHandlerId : undefined,
+            draftEventKey: anchorNodeId ? rec.draftEventKey : undefined,
+            draftArgsKind: anchorNodeId ? rec.draftArgsKind : undefined,
             conflict: fallbackConflict,
             originalOp: rec.wireOp,
             sourceNodeId: rec.sourceNodeId,
@@ -1399,6 +1548,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         bindsInput: rec.bindsInput,
         draftText: rec.draftText,
         draftKind: rec.draftKind,
+        draftHandlerId: rec.draftHandlerId,
+        draftEventKey: rec.draftEventKey,
+        draftArgsKind: rec.draftArgsKind,
         fromInputMismatch: rec.fromInputMismatch,
       };
       const nextTransports = [
@@ -1690,6 +1842,15 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             onSharedOp: (wireOp, meta) => {
               if (committedIdentityRef.current !== capturedIdentityKey) return;
               if (!flushingOnUnmount && runtimeRef.current !== rt) return;
+              const probe = conflictProbeCaptureRef.current;
+              if (probe) {
+                probe.probeOpIds.push(wireOp.opId);
+                if (wireOp.state === probe.targetState) {
+                  probe.capturedOp = wireOp;
+                }
+                return;
+              }
+              activeDispatchEmittedOpsRef.current?.set(wireOp.state, wireOp);
               if (
                 !flushingOnUnmount &&
                 meta.isIrreversibleStageTransition &&
@@ -1736,9 +1897,22 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               if (runtimeRef.current !== rt || committedIdentityRef.current !== capturedIdentityKey) {
                 return;
               }
+              if (conflictProbeCaptureRef.current) return;
               rejectedInDispatchRef.current = true;
               if (rej.code === "conflict") {
                 setRuleRejection(null);
+                return;
+              }
+              // When the user is editing a conflicting input and the card's handler emits an invalid
+              // value for that same state, the conflict row switches to Kirby's unaccepted-draft copy
+              // instead of stacking a duplicate rule-rejection row.
+              const activeInput = activeDispatchInputRef.current;
+              if (
+                activeInput?.isTextChange &&
+                conflictNoticesRef.current.some(
+                  (c) => c.state === rej.state && c.anchorNodeId === activeInput.nodeId,
+                )
+              ) {
                 return;
               }
               // Never clear open conflict drafts or transport failures on an unrelated rule rejection.
@@ -1762,6 +1936,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                 runtimeRef.current !== rt ||
                 committedIdentityRef.current !== capturedIdentityKey
               ) {
+                return;
+              }
+              if (conflictProbeCaptureRef.current) {
+                conflictProbeCaptureRef.current.probeDelayedRemoveOpIds.push(localOp.opId);
                 return;
               }
               const itemId =
@@ -1813,11 +1991,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               setDelayedRemoves((prev) => prev.filter((d) => d.opId !== localOp.opId));
             },
             onDraft: (text) => {
+              if (conflictProbeCaptureRef.current) return;
               if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
                 binding.onDraft?.(text);
               }
             },
             onOpenLink: (url) => {
+              if (conflictProbeCaptureRef.current) return;
               if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
                 binding.onOpenLink?.(url);
               }
@@ -1976,9 +2156,18 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         const sameTree = JSON.stringify(res.frame.root) === pendingClick.seenRootJson;
         if (sameSeq && sameTree && !cbRef.current.effectiveReadOnly && !streaming) {
           preDispatchRootRef.current = res.frame.root;
+          const pendingEventKey = findEventKeyForHandler(
+            res.frame.root,
+            pendingClick.sourceNodeId,
+            pendingClick.handlerId,
+          );
           activeDispatchInputRef.current = {
             nodeId: pendingClick.sourceNodeId,
             text: extractInputEventText(pendingClick.args),
+            handlerId: pendingClick.handlerId,
+            eventKey: pendingEventKey,
+            argsKind: detectInputArgsKind(pendingClick.args),
+            isTextChange: isTextChangeEvent(pendingClick.args, pendingEventKey),
           };
           let disp: ReturnType<SproutRuntime["dispatch"]>;
           try {
@@ -2171,10 +2360,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
       preDispatchRootRef.current = effectiveFrame?.root ?? lastRenderedRootRef.current;
       rejectedInDispatchRef.current = false;
+      const eventKey = findEventKeyForHandler(preDispatchRootRef.current, sourceNodeId, handlerId);
+      const argsKind = detectInputArgsKind(args);
+      const textChange = isTextChangeEvent(args, eventKey);
+      const emittedOps = new Map<string, SharedOpRequest>();
       activeDispatchInputRef.current = {
         nodeId: sourceNodeId,
         text: extractInputEventText(args),
+        handlerId,
+        eventKey,
+        argsKind,
+        isTextChange: textChange,
       };
+      activeDispatchEmittedOpsRef.current = emittedOps;
       let res: ReturnType<SproutRuntime["dispatch"]>;
       try {
         res = rt.dispatch(handlerId, args, {
@@ -2182,6 +2380,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         });
       } finally {
         activeDispatchInputRef.current = null;
+        activeDispatchEmittedOpsRef.current = null;
       }
       if (res.frame) applyFrameUpdate(rt, res.frame);
       if (res.diagnostics.length > 0) {
@@ -2205,6 +2404,43 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             : "This card just updated — please try again.",
         );
         return false;
+      }
+      // Per review r4 #2 & Kirby msg=c930ff5b: track whether the card's input handler actually
+      // emitted an accepted op for each conflicting state bound to this input. If not, hide
+      // "Use mine" and tell the user the card doesn't accept the current draft; restore it
+      // once the draft changes to a value the handler accepts.
+      if (textChange && conflictNoticesRef.current.some((c) => c.anchorNodeId === sourceNodeId)) {
+        let changed = false;
+        const nextList = conflictNoticesRef.current.map((c) => {
+          if (c.anchorNodeId !== sourceNodeId) return c;
+          const acceptedOp = emittedOps.get(c.state);
+          const nextUnaccepted = acceptedOp === undefined;
+          const nextOp = acceptedOp ?? c.originalOp;
+          const nextEventKey = eventKey ?? c.draftEventKey;
+          const nextArgsKind = argsKind ?? c.draftArgsKind;
+          if (
+            c.draftUnaccepted !== nextUnaccepted ||
+            c.originalOp !== nextOp ||
+            c.draftHandlerId !== handlerId ||
+            c.draftEventKey !== nextEventKey ||
+            c.draftArgsKind !== nextArgsKind
+          ) {
+            changed = true;
+            return {
+              ...c,
+              draftUnaccepted: nextUnaccepted,
+              originalOp: nextOp,
+              draftHandlerId: handlerId,
+              draftEventKey: nextEventKey,
+              draftArgsKind: nextArgsKind,
+            };
+          }
+          return c;
+        });
+        if (changed) {
+          conflictNoticesRef.current = nextList;
+          setConflictNotices(nextList);
+        }
       }
       return !rejectedInDispatchRef.current;
     },
@@ -2245,6 +2481,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           bindsInput: notice.bindsInput === true,
           draftText: notice.draftText,
           draftKind: notice.draftKind,
+          draftHandlerId: notice.draftHandlerId,
+          draftEventKey: notice.draftEventKey,
+          draftArgsKind: notice.draftArgsKind,
           fromInputMismatch: notice.fromInputMismatch,
         });
       } else {
@@ -2264,6 +2503,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             itemLabel: notice.itemLabel,
             draftValue: anchorNodeId ? notice.draftText : undefined,
             draftKind: anchorNodeId ? notice.draftKind : undefined,
+            draftHandlerId: anchorNodeId ? notice.draftHandlerId : undefined,
+            draftEventKey: anchorNodeId ? notice.draftEventKey : undefined,
+            draftArgsKind: anchorNodeId ? notice.draftArgsKind : undefined,
             conflict: {
               currentSeq: latest && "seq" in latest && typeof latest.seq === "number" ? latest.seq : 0,
               currentValue: latest && "value" in latest ? latest.value : null,
@@ -2317,33 +2559,96 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (cbRef.current.effectiveReadOnly || !onlineRef.current) return;
       const list = conflictNoticesRef.current;
       const c = targetState ? list.find((item) => item.state === targetState) : list[0];
-      if (!c) return;
+      if (!c || c.draftUnaccepted) return;
       const rt = getLiveRuntime();
       if (!rt) return;
       // Synchronously remove from ref first so same-tick double clicks cannot emit two ops.
       const remaining = list.filter((item) => item.state !== c.state);
       conflictNoticesRef.current = remaining;
-      const freshOpId = `${c.originalOp.opId}_r${++retrySeqRef.current}`;
+
+      // Per review r4 #2 & Kirby msg=c930ff5b: when bound to a mounted input, re-run the input's
+      // own handler against the user's current draft in probe-capture mode and submit ONLY the op
+      // the card's handler emits for `c.state` (cancelling all probe pending ops in `finally`).
+      // Host never synthesizes or coerces a value that the card's handler wouldn't write.
+      let opToSubmit: SharedOpRequest = c.originalOp;
+      let probeFrame: V2SurfaceFrame | null = null;
+      if (c.anchorNodeId) {
+        const liveHandler = resolveLiveInputHandler(
+          lastRenderedRootRef.current,
+          c.anchorNodeId,
+          c.draftEventKey,
+        );
+        if (liveHandler.mounted) {
+          if (!liveHandler.handlerId) {
+            const restored = [...remaining, { ...c, draftUnaccepted: true }];
+            conflictNoticesRef.current = restored;
+            setConflictNotices(restored);
+            return;
+          }
+          const probeArgs = buildInputProbeArgs(
+            c.draftValue ?? "",
+            c.draftArgsKind,
+            liveHandler.eventKey ?? c.draftEventKey,
+          );
+          const probe: ConflictProbeCapture = {
+            targetState: c.state,
+            capturedOp: null,
+            probeOpIds: [],
+            probeDelayedRemoveOpIds: [],
+          };
+          conflictProbeCaptureRef.current = probe;
+          let probeError = false;
+          try {
+            const disp = rt.dispatch(liveHandler.handlerId, probeArgs);
+            if (disp.frame) probeFrame = disp.frame;
+            probeError = Boolean(disp.error);
+          } finally {
+            conflictProbeCaptureRef.current = null;
+            for (const pid of probe.probeOpIds) {
+              const f = rt.cancelPendingOp(pid);
+              if (f) probeFrame = f;
+            }
+            for (const did of probe.probeDelayedRemoveOpIds) {
+              const f = rt.undoDelayedRemove(did);
+              if (f) probeFrame = f;
+            }
+          }
+          if (probeError || !probe.capturedOp) {
+            if (probeFrame) applyRuntimeMutationFrame(rt, probeFrame);
+            const restored = [...remaining, { ...c, draftUnaccepted: true }];
+            conflictNoticesRef.current = restored;
+            setConflictNotices(restored);
+            return;
+          }
+          opToSubmit = probe.capturedOp;
+        }
+      }
+
+      const freshOpId = `${opToSubmit.opId}_r${++retrySeqRef.current}`;
       const res = rt.submitHostOp(
-        { ...c.originalOp, opId: freshOpId, ifSeq: c.conflict.currentSeq },
+        { ...opToSubmit, opId: freshOpId, ifSeq: c.conflict.currentSeq },
         { sourceNodeId: c.sourceNodeId, opId: freshOpId },
       );
       if (res.ok) {
         setConflictNotices(remaining);
-        applyRuntimeMutationFrame(rt, res.frame);
+        applyRuntimeMutationFrame(rt, res.frame ?? probeFrame);
         dispatchWireOpToHost(rt, res.wireOp, res.meta, undefined, false, {
           bindsInput: c.anchorNodeId !== undefined,
           draftText: c.draftValue,
           draftKind: c.draftKind,
+          draftHandlerId: c.draftHandlerId,
+          draftEventKey: c.draftEventKey,
+          draftArgsKind: c.draftArgsKind,
           fromInputMismatch: c.anchorNodeId === undefined && c.sourceNodeId !== undefined,
         });
       } else {
-        applyRuntimeMutationFrame(rt, res.frame);
+        applyRuntimeMutationFrame(rt, res.frame ?? probeFrame);
         if (res.rejection.code === "conflict") {
           // Preserve user's draft and refresh the conflict detail against the latest confirmed state.
           const latest = rt.confirmedViewerSnapshot.states[c.state];
           const refreshed: HostConflictNotice = {
             ...c,
+            originalOp: opToSubmit,
             conflict: {
               currentSeq:
                 latest && "seq" in latest && typeof latest.seq === "number"
@@ -2382,19 +2687,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (!list.some((c) => c.anchorNodeId === nodeId)) return;
     const nextList = list.map((c) => {
       if (c.anchorNodeId !== nodeId) return c;
-      let nextOriginalOp = c.originalOp;
-      if (c.originalOp.op.type === "set") {
-        if (c.draftKind === "number") {
-          const trimmed = nextValue.trim();
-          const parsed = trimmed !== "" ? Number(trimmed) : Number.NaN;
-          if (Number.isFinite(parsed)) {
-            nextOriginalOp = { ...c.originalOp, op: { ...c.originalOp.op, value: parsed } };
-          }
-        } else {
-          nextOriginalOp = { ...c.originalOp, op: { ...c.originalOp.op, value: nextValue } };
-        }
-      }
-      return { ...c, draftValue: nextValue, originalOp: nextOriginalOp };
+      const liveHandler = resolveLiveInputHandler(lastRenderedRootRef.current, nodeId, c.draftEventKey);
+      const inert = liveHandler.mounted && !liveHandler.handlerId;
+      return {
+        ...c,
+        draftValue: nextValue,
+        ...(inert ? { draftUnaccepted: true } : {}),
+      };
     });
     conflictNoticesRef.current = nextList;
     setConflictNotices(nextList);

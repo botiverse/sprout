@@ -1038,8 +1038,10 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       );
     });
 
-    // Per raft-design#1618: untrusted words render inside `<bdi data-sprout-host-token>` chips with quotes preserved verbatim (no outer quotes); buttons use plain `<bdi>` with no chip box
+    // Per raft-design#1618: untrusted words render inside `<bdi data-sprout-host-token>` chips with quotes preserved verbatim (no outer quotes, no unframed native `title` tooltip); buttons use plain `<bdi>` with no chip box
     const summaryEl = mountNode.querySelector("[data-sprout-conflict-value]")!;
+    expect(summaryEl.querySelector("[title]")).toBeNull();
+    expect(summaryEl.hasAttribute("title")).toBe(false);
     const chips = Array.from(summaryEl.querySelectorAll("[data-sprout-host-token]"));
     expect(chips.map((c) => c.tagName)).toEqual(["BDI", "BDI", "BDI"]);
     expect(chips.map((c) => c.textContent)).toEqual([
@@ -1053,12 +1055,46 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     const theirsBtn = mountNode.querySelector("[data-sprout-conflict-theirs]")!;
     expect(theirsBtn.textContent).toBe('Use Alexander"TheRe…\'s');
     expect(theirsBtn.querySelector("bdi")?.textContent).toBe('Alexander"TheRe…');
+    expect(theirsBtn.querySelector("bdi")?.style.textOverflow).toBe("ellipsis");
     expect(theirsBtn.querySelector("[data-sprout-host-token]")).toBeNull();
     // Conflicting V2Input retains user's draft instead of rolling back to ConfirmedRemote
     const inp = mountNode.querySelector('[data-testid="cf-in"]') as HTMLInputElement;
     expect(inp.value).toBe("My Unsaved Draft");
     expect(inp.getAttribute("aria-describedby")).toBe("sp_cf_test_quote");
     expect(inp.getAttribute("aria-invalid")).toBeNull();
+
+    // Per Kirby msg=c930ff5b: when `draftUnaccepted` is true, hide "Use mine", show Kirby's copy, keep only "Use Martin's"
+    await act(async () => {
+      root.render(
+        <RaftUiHostChrome
+          locale="zh"
+          rejection={null}
+          conflict={{
+            state: "zip",
+            itemLabel: "邮编",
+            draftValue: "DROP TABLE",
+            draftUnaccepted: true,
+            conflict: { currentSeq: 3, currentValue: "100000", updatedBy: "Martin" },
+            originalOp: { messageId: "m1", opId: "op1", state: "zip", op: { type: "set", value: "123" } },
+          }}
+          delayedRemoves={[]}
+          pendingStageConfirm={null}
+          transparency={{ visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs: [] }}
+          onRetryTransport={() => {}}
+          onDismissRejection={() => {}}
+          onConflictKeepMine={() => {}}
+          onConflictUseTheirs={() => {}}
+          onUndoDelayedRemove={() => {}}
+          onConfirmStage={() => {}}
+          onCancelStage={() => {}}
+        />,
+      );
+    });
+    expect(mountNode.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用 Martin 的");
+    expect(mountNode.querySelector("[data-sprout-conflict-value]")?.textContent).toContain(
+      "这张卡不接受你现在写的内容",
+    );
 
     await act(async () => {
       root.unmount();

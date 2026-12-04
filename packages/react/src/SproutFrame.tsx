@@ -130,12 +130,12 @@ export const FRAME_WALL: CSSProperties = {
 
 const FRAME_BASE_CSS =
   `[data-sprout-frame]{--_b:var(--sprout-border,rgba(128,128,128,.28));--_m:var(--sprout-fg-muted,#475569);--_r:var(--sprout-bg-raised,rgba(128,128,128,.06));border:1px solid var(--_b);border-radius:var(--sprout-radius,10px);overflow:hidden;min-width:0}` +
-  `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-unknown-catalog]{padding:6px 12px;font-size:12px;color:var(--_m)}` +
+  `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-unknown-catalog]{padding:6px 12px;font-size:12px;color:var(--_m);overflow-wrap:anywhere}` +
   `[data-sprout-frame-label],[data-sprout-unknown-catalog]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}` +
   `[data-sprout-frame-label]{background:var(--_r);border-bottom:1px solid var(--_b)}` +
   `[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog]{background:var(--_r);border-top:1px solid var(--_b);overflow-wrap:anywhere}` +
   `[data-sprout-frame-footer]>*+*{border-top:1px solid var(--_b)}[data-sprout-frame-footer]>[data-sprout-stage-confirm]+*{border-top:0}` +
-  `[data-sprout-stage-badge]{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--sprout-bg,#fff);color:var(--_m);border:1px solid var(--_b)}` +
+  `[data-sprout-stage-badge]{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--sprout-bg,#fff);color:var(--_m);border:1px solid var(--_b)}` +
   `[data-sprout-stage-badge][data-tone="success"]{color:var(--sprout-success,#047857);border-color:currentColor}` +
   `[data-sprout-body]{padding:12px;min-width:0}` +
   `[data-sprout-unknown-catalog] button{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid var(--_b);background:none;color:inherit}` +

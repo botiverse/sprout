@@ -18,6 +18,7 @@ import {
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_IDENTIFIER_NAMES,
   ID_LIST_HTML_ATTRS,
+  MAX_CSS_SHAPE_TOTAL_CHARS,
   MAX_STYLE_TEXT,
   MAX_SVG_PATH_D_CHARS,
   MAX_SVG_USE_EXPANDED,
@@ -45,6 +46,7 @@ import {
   scopeIdList,
 } from "@sprout/protocol";
 import type {
+  CssShapeBudget,
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
@@ -287,10 +289,11 @@ function sanitizeSvgPropValue(
   tag: string,
   nodeId: string,
   addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
+  shapeBudget: CssShapeBudget,
 ): VPropValue | undefined {
   if (key === "style") {
     const idScope = (id: string) => scopeSvgId(scopePrefix, id);
-    const res = sanitizeStyleObject(val, { idScope });
+    const res = sanitizeStyleObject(val, { idScope, shapeBudget });
     if (!res || res.truncated) {
       addDiag("STYLE_DROPPED", `Dropped invalid style object on <${tag}>`, nodeId);
       return undefined;
@@ -433,6 +436,7 @@ export function sanitizeV2Frame(
   let maxSeenDepth = 0;
   let totalTextChars = 0;
   let textLimitReported = false;
+  const shapeBudget: CssShapeBudget = { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
 
   const walk = (
     node: unknown,
@@ -577,7 +581,7 @@ export function sanitizeV2Frame(
         }
       }
       const idScope = (id: string) => scopeSvgId(scopePrefix, id);
-      const cleaned = scopeCss(rawCss, "", "", undefined, idScope);
+      const cleaned = scopeCss(rawCss, "", "", undefined, idScope, undefined, shapeBudget);
       if (cleaned.droppedCount > 0) {
         addDiag("STYLE_DROPPED", `Dropped unsafe or forbidden CSS rule in "<style>"`, rawId);
       }
@@ -626,7 +630,7 @@ export function sanitizeV2Frame(
             addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
-          const safeSvg = sanitizeSvgPropValue(k, v, scopePrefix, rawTag, rawId, addDiag);
+          const safeSvg = sanitizeSvgPropValue(k, v, scopePrefix, rawTag, rawId, addDiag, shapeBudget);
           if (safeSvg !== undefined) setCleanProp(k, safeSvg);
         } else if (isHtml) {
           const k = rawKey === "class" ? "className" : rawKey === "for" ? "htmlFor" : rawKey;
@@ -644,7 +648,7 @@ export function sanitizeV2Frame(
           }
           if (k === "style") {
             const idScope = (id: string) => scopeSvgId(scopePrefix, id);
-            const res = sanitizeStyleObject(v, { idScope });
+            const res = sanitizeStyleObject(v, { idScope, shapeBudget });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
               continue;
@@ -760,7 +764,7 @@ export function sanitizeV2Frame(
           }
           if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
             const idScope = (id: string) => scopeSvgId(scopePrefix, id);
-            const res = sanitizeStyleObject(v, { idScope });
+            const res = sanitizeStyleObject(v, { idScope, shapeBudget });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
               continue;

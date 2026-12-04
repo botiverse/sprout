@@ -3097,5 +3097,42 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(grads[1]?.props?.id).toBeUndefined();
     expect(collectV2ByTag(r3Res.frame!.root, "rect").filter((r) => r.props?.fill === "url(#spv2_1_paint0)")).toHaveLength(2);
     rtR3.dispose();
+
+    // PR 2a: card-wide 1,024-char CSS shape budget enforced across separate `<style>` blocks & inline `style` objects
+    const rtShape = new SproutRuntime({
+      messageId: "m_shape_cardwide",
+      catalog: TEST_CATALOG,
+      catalogVersion: "test@1",
+      actor: AUTHOR_ACTOR,
+      pool: null,
+    });
+    const seg200 = `M0 0${" L1 1".repeat(38)}`;
+    const shapeRes = rtShape.updateSource(`
+      export default function CardWideShapeCap() {
+        const p = 'path("${seg200}")';
+        return (
+          <div>
+            <style>{'.a{clip-path:' + p + '}'}</style>
+            <style>{'.b{clip-path:' + p + '}'}</style>
+            <style>{'.c{clip-path:' + p + '}'}</style>
+            <div style={{ clipPath: p, color: "red" }} />
+            <div style={{ clipPath: p, color: "green" }} />
+            <div style={{ clipPath: p, color: "blue" }} />
+          </div>
+        );
+      }
+    `);
+    expect(shapeRes.error).toBeUndefined();
+    expect(validateVNodeTree(shapeRes.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    // First 5 shapes fit (5 * ~197 = 985 <= 1,024); 6th exceeds card-wide budget and is dropped while `color: "blue"` survives
+    const innerDivs = (shapeRes.frame!.root[0] as ProtocolVElement).children!.filter(
+      (c): c is ProtocolVElement => typeof c !== "string" && c.tag === "div",
+    );
+    expect((innerDivs[0]?.props?.style as Record<string, unknown>)?.clipPath).toBeDefined();
+    expect((innerDivs[1]?.props?.style as Record<string, unknown>)?.clipPath).toBeDefined();
+    expect((innerDivs[2]?.props?.style as Record<string, unknown>)?.clipPath).toBeUndefined();
+    expect((innerDivs[2]?.props?.style as Record<string, unknown>)?.color).toBe("blue");
+    expect(shapeRes.diagnostics.some((d) => d.code === "STYLE_DROPPED")).toBe(true);
+    rtShape.dispose();
   });
 });

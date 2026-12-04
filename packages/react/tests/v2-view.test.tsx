@@ -30,6 +30,7 @@ import type {
   SharedOpAck,
   SproutCatalog,
   SproutViewHandle,
+  StaticRenderableFrame,
 } from "../src/view";
 import { SproutView, deriveHostTransparency, deriveStageBadge } from "../src/view";
 
@@ -198,7 +199,7 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 }
 
 describe("@sprout/react/static & @sprout/react/view V2", () => {
-  it("keeps @sprout/react/static free of QuickJS/compiler refs and compact (<= 6 KB br, < 6.8 KB gz) and @sprout/react/view lazy", () => {
+  it("keeps @sprout/react/static free of QuickJS/compiler refs and compact (<= 6.8 KB br, < 7.8 KB gz) and @sprout/react/view lazy", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const staticSrc = readFileSync(resolve(here, "../src/static.ts"), "utf8");
     expect(staticSrc).not.toMatch(/from\s+["']@sprout\/(core|compiler)/);
@@ -211,8 +212,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(text).not.toContain("@sprout/core");
       expect(text).not.toContain("@sprout/compiler");
       expect(text).not.toContain("quickjs");
-      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(6_000);
-      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(6_800);
+      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(6_800);
+      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(7_800);
     }
 
     const distView = resolve(here, "../dist/view.js");
@@ -3732,7 +3733,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog AND neutral conflict outline (no warning/error color)
         const frameCss = el.querySelector("[data-sprout-frame] > style")?.textContent ?? "";
         expect(frameCss).toContain(
-          "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog]{background:var(--_r);border-top:1px solid var(--_b)",
+          "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog],[data-sprout-slow-fallback]{background:var(--_r);border-top:1px solid var(--_b)",
         );
         expect(frameCss).toContain("[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}");
         expect(frameCss).not.toContain("--sprout-warning");
@@ -4667,6 +4668,347 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         hr?.unmount();
       });
       hEl.remove();
+    }
+  });
+
+  it("R16 (PR 2a hardening): card-wide 1,024 shape cap, out-of-box unsupported notice, empty number box != 0, and slow-card circuit breaker", async () => {
+    // 1. Card-wide 1,024-char CSS shape cap in renderStaticTree on raw frames (across separate <style> & inline styles)
+    const seg200 = `M0 0${" L1 1".repeat(38)}`;
+    const rawShapeFrame: StaticRenderableFrame = {
+      protocolVersion: 2,
+      catalogVersion: TEST_CATALOG.version,
+      stateSeq: 0,
+      root: [
+        {
+          id: "w",
+          tag: "div",
+          children: [
+            { id: "st1", tag: "style", children: [`.a{clip-path:path("${seg200}")}`] },
+            { id: "st2", tag: "style", children: [`.b{clip-path:path("${seg200}")}`] },
+            { id: "st3", tag: "style", children: [`.c{clip-path:path("${seg200}")}`] },
+            { id: "d1", tag: "div", props: { "data-testid": "sh1", style: { clipPath: `path("${seg200}")` } } },
+            { id: "d2", tag: "div", props: { "data-testid": "sh2", style: { clipPath: `path("${seg200}")` } } },
+            { id: "d3", tag: "div", props: { "data-testid": "sh3", style: { clipPath: `path("${seg200}")`, color: "blue" } } },
+          ],
+        },
+      ],
+    };
+    const shEl = document.createElement("div");
+    document.body.appendChild(shEl);
+    const shRoot = createRoot(shEl);
+    try {
+      await act(async () => {
+        shRoot.render(<SproutStaticView frame={rawShapeFrame} catalog={TEST_CATALOG} slowCardMs={0} />);
+      });
+      expect((shEl.querySelector('[data-testid="sh1"]') as HTMLElement).style.clipPath).toContain("path(");
+      expect((shEl.querySelector('[data-testid="sh2"]') as HTMLElement).style.clipPath).toContain("path(");
+      expect((shEl.querySelector('[data-testid="sh3"]') as HTMLElement).style.clipPath).toBe("");
+      expect((shEl.querySelector('[data-testid="sh3"]') as HTMLElement).style.color).toBe("blue");
+    } finally {
+      await act(async () => {
+        shRoot.unmount();
+      });
+      shEl.remove();
+    }
+
+    // 2. Out-of-box `data-sprout-notice` for unsupported PascalCase components (zero host notice inside [data-sprout-content])
+    const unsupFrame: StaticRenderableFrame = {
+      protocolVersion: 2,
+      catalogVersion: TEST_CATALOG.version,
+      stateSeq: 0,
+      root: [
+        {
+          id: "w",
+          tag: "div",
+          children: [
+            { id: "p", tag: "p", children: ["Visible text"] },
+            { id: "u", tag: "FutureSecretWidget", children: ["hidden"] },
+          ],
+        },
+      ],
+    };
+    const uEl = document.createElement("div");
+    document.body.appendChild(uEl);
+    const uRoot = createRoot(uEl);
+    try {
+      await act(async () => {
+        uRoot.render(<SproutStaticView frame={unsupFrame} catalog={TEST_CATALOG} locale="zh" slowCardMs={0} />);
+      });
+      const content = uEl.querySelector("[data-sprout-content]")!;
+      expect(content.querySelector("[data-sprout-notice]")).toBeNull();
+      expect(content.textContent).toBe("Visible text");
+      const outNotice = uEl.querySelector('[data-sprout-frame-status] [data-sprout-notice][data-code="UNSUPPORTED_COMPONENT"]');
+      expect(outNotice?.textContent).toBe("此版本暂不支持这张卡片的部分组件。");
+      expect(outNotice?.textContent).not.toContain("FutureSecretWidget");
+
+      // Unframed mode also keeps notice strictly outside `[data-sprout-root]`
+      await act(async () => {
+        uRoot.render(<SproutStaticView frame={unsupFrame} catalog={TEST_CATALOG} framed={false} locale="en" slowCardMs={0} />);
+      });
+      expect(uEl.querySelector("[data-sprout-root] [data-sprout-notice]")).toBeNull();
+      expect(uEl.querySelector('[data-sprout-notice][data-code="UNSUPPORTED_COMPONENT"]')?.textContent).toBe(
+        "Some parts of this card aren't supported here.",
+      );
+    } finally {
+      await act(async () => {
+        uRoot.unmount();
+      });
+      uEl.remove();
+    }
+
+    // 3. Empty number box != 0 (Kirby msg=e9a4b2db & Tenny msg=48ce3a73):
+    //    - Non-nullable numeric field using `Number(v)`: clearing to `""` suppresses `0`, switches to unaccepted-draft row;
+    //      typing `"0"` restores "用我的" and submits `0`.
+    //    - Clearable numeric field (`v.trim() === "" ? clr.set(null) : clr.set(Number(v))`): clearing to `""` sends `null`.
+    const numEl = document.createElement("div");
+    document.body.appendChild(numEl);
+    const numRoot = createRoot(numEl);
+    const numRef = createRef<SproutViewHandle>();
+    const numOps: SharedOpRequest[] = [];
+    const numSrc = `
+      export const shared = {
+        qty: { kind: "field", value: "number", initial: 10, write: "channelMembers", conflictMode: "ifSeq" },
+        opt: { kind: "field", value: "number", initial: 5, write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function NumConflictCard() {
+        const qty = useShared("qty");
+        const opt = useShared("opt");
+        return (
+          <div>
+            <input data-testid="qty" type="number" value={qty.value === null ? "" : String(qty.value)} onChange={(e) => qty.set(Number(e.target.value))} />
+            <input data-testid="opt" type="number" value={opt.value === null ? "" : String(opt.value)} onChange={(e) => {
+              const s = e.target.value.trim();
+              if (s === "") opt.set(null);
+              else opt.set(Number(s));
+            }} />
+          </div>
+        );
+      }
+    `;
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    try {
+      await act(async () => {
+        numRoot.render(
+          <SproutView
+            ref={numRef}
+            messageId="m_r14_num"
+            source={numSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            locale="zh"
+            slowCardMs={0}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+            onSharedOp={(op) => {
+              numOps.push(op);
+            }}
+          />,
+        );
+      });
+      await flushMicrotasks();
+
+      const qtyIn = numEl.querySelector('[data-testid="qty"]') as HTMLInputElement;
+      await act(async () => {
+        setVal(qtyIn, "42");
+      });
+      const opQty = numOps[numOps.length - 1]!;
+      await act(async () => {
+        numRef.current!.rejectSharedOp(opQty.opId, "conflict", undefined, {
+          currentSeq: 5,
+          currentValue: 99,
+          updatedBy: "Martin",
+        });
+      });
+
+      // Clear the number box to `""`: MUST NOT send `0`, must hide "用我的" and show Kirby's copy
+      const opsBeforeClear = numOps.length;
+      await act(async () => {
+        setVal(qtyIn, "");
+      });
+      expect(numOps.slice(opsBeforeClear)).toHaveLength(0);
+      expect(qtyIn.value).toBe("");
+      const qtyRow = numEl.querySelector('[data-conflict-state="qty"]')!;
+      expect(qtyRow.hasAttribute("data-conflict-draft-unaccepted")).toBe(true);
+      expect(qtyRow.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+      expect(qtyRow.querySelector("[data-sprout-conflict-value]")?.textContent).toContain("这张卡不接受你现在写的内容");
+      expect(qtyRow.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用 Martin 的");
+
+      // Typing literal `"0"` restores "用我的" and submits `0@5`
+      await act(async () => {
+        setVal(qtyIn, "0");
+      });
+      expect(qtyRow.hasAttribute("data-conflict-draft-unaccepted")).toBe(false);
+      const qtyMine = numEl.querySelector('[data-conflict-state="qty"] [data-sprout-conflict-mine]') as HTMLButtonElement;
+      expect(qtyMine).not.toBeNull();
+      const opsBeforeZero = numOps.length;
+      await act(async () => {
+        qtyMine.click();
+      });
+      expect(numOps.slice(opsBeforeZero)).toHaveLength(1);
+      expect(numOps[opsBeforeZero]!.op).toEqual({ type: "set", value: 0 });
+      expect(numOps[opsBeforeZero]!.ifSeq).toBe(5);
+
+      // Clearable numeric field: clearing to `""` emits `{ type: "set", value: null }` and stays accepted
+      const optIn = numEl.querySelector('[data-testid="opt"]') as HTMLInputElement;
+      await act(async () => {
+        setVal(optIn, "7");
+      });
+      const opOpt = numOps[numOps.length - 1]!;
+      await act(async () => {
+        numRef.current!.rejectSharedOp(opOpt.opId, "conflict", undefined, {
+          currentSeq: 6,
+          currentValue: 12,
+          updatedBy: "Martin",
+        });
+      });
+      await act(async () => {
+        setVal(optIn, "");
+      });
+      const optMine = numEl.querySelector('[data-conflict-state="opt"] [data-sprout-conflict-mine]') as HTMLButtonElement;
+      expect(optMine).not.toBeNull();
+      const opsBeforeOptClear = numOps.length;
+      await act(async () => {
+        optMine.click();
+      });
+      expect(numOps.slice(opsBeforeOptClear)).toHaveLength(1);
+      expect(numOps[opsBeforeOptClear]!.op).toEqual({ type: "set", value: null });
+      expect(numOps[opsBeforeOptClear]!.ifSeq).toBe(6);
+    } finally {
+      await act(async () => {
+        numRoot.unmount();
+      });
+      numEl.remove();
+    }
+
+    // 4. Host slow-card circuit breaker: render trip, visible paint trip, hidden-tab guard, and Retry resume
+    const slowEl = document.createElement("div");
+    document.body.appendChild(slowEl);
+    const slowRoot = createRoot(slowEl);
+    const slowEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
+    const simpleFrame: StaticRenderableFrame = {
+      protocolVersion: 2,
+      catalogVersion: TEST_CATALOG.version,
+      stateSeq: 0,
+      root: [{ id: "p", tag: "p", children: ["Card body"] }],
+    };
+    let fakeNow = 100;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const cur = fakeNow;
+      fakeNow += 2_000;
+      return cur;
+    });
+    try {
+      // 4a. Render-phase trip unmounts `[data-sprout-root]`, shows `[data-sprout-slow-fallback]` outside content + keeps fallbackText
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView
+            frame={simpleFrame}
+            catalog={TEST_CATALOG}
+            fallbackText="Plain text summary"
+            slowCardMs={1_500}
+            onSlowCard={(info) => slowEvents.push(info)}
+          />,
+        );
+      });
+      expect(slowEvents).toHaveLength(1);
+      expect(slowEvents[0]!.phase).toBe("render");
+      expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-content] [data-sprout-slow-fallback]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-fallback] p")?.textContent).toBe("Plain text summary");
+      const retryBtn = slowEl.querySelector("[data-sprout-slow-fallback] button") as HTMLButtonElement;
+      expect(retryBtn?.textContent).toBe("Retry");
+
+      // Clicking Retry when render is fast again restores the card cleanly
+      nowSpy.mockImplementation(() => 500);
+      await act(async () => {
+        retryBtn.click();
+      });
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Card body");
+
+      // 4b. Paint-phase trip via rAF -> setTimeout(0) when visible; suppressed when tab becomes hidden
+      let paintNow = 1_000;
+      nowSpy.mockImplementation(() => paintNow);
+      const origVis = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
+      let vis: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => vis });
+      const origRaf = globalThis.requestAnimationFrame;
+      let queuedRaf: FrameRequestCallback | null = null;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        queuedRaf = cb;
+        return 42;
+      }) as typeof requestAnimationFrame;
+      try {
+        const frame2: StaticRenderableFrame = {
+          ...simpleFrame,
+          root: [{ id: "p2", tag: "p", children: ["Slow paint card"] }],
+        };
+        await act(async () => {
+          slowRoot.render(
+            <SproutStaticView
+              frame={frame2}
+              catalog={TEST_CATALOG}
+              slowCardMs={1_500}
+              onSlowCard={(info) => slowEvents.push(info)}
+            />,
+          );
+        });
+        expect(queuedRaf).not.toBeNull();
+        // Tab goes hidden before paint completes -> MUST NOT trip!
+        vis = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        paintNow += 5_000;
+        await act(async () => {
+          queuedRaf?.(paintNow);
+          await new Promise((r) => setTimeout(r, 10));
+        });
+        expect(slowEvents).toHaveLength(1);
+        expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Slow paint card");
+
+        // Now with tab visible the whole time -> trips with phase: "paint"!
+        vis = "visible";
+        queuedRaf = null;
+        const frame3: StaticRenderableFrame = {
+          ...simpleFrame,
+          root: [{ id: "p3", tag: "p", children: ["Slow visible paint"] }],
+        };
+        await act(async () => {
+          slowRoot.render(
+            <SproutStaticView
+              frame={frame3}
+              catalog={TEST_CATALOG}
+              locale="zh"
+              slowCardMs={1_500}
+              onSlowCard={(info) => slowEvents.push(info)}
+            />,
+          );
+        });
+        paintNow += 2_200;
+        await act(async () => {
+          queuedRaf?.(paintNow);
+          await new Promise((r) => setTimeout(r, 10));
+        });
+        expect(slowEvents).toHaveLength(2);
+        expect(slowEvents[1]!.phase).toBe("paint");
+        expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
+        expect(slowEl.querySelector("[data-sprout-body]")).toBeNull();
+        expect(slowEl.querySelector("[data-sprout-slow-fallback]")?.textContent).toContain("这张卡片渲染耗时过长，已暂停显示。");
+      } finally {
+        globalThis.requestAnimationFrame = origRaf;
+        if (origVis) Object.defineProperty(document, "visibilityState", origVis);
+        else delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    } finally {
+      nowSpy.mockRestore();
+      await act(async () => {
+        slowRoot.unmount();
+      });
+      slowEl.remove();
     }
   });
 });

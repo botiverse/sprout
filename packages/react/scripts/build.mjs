@@ -43,6 +43,7 @@ await Promise.all([
     entryPoints: [join(root, "src/static.ts")],
     bundle: true,
     minify: true,
+    charset: "utf8",
     format: "esm",
     target: "es2022",
     platform: "neutral",

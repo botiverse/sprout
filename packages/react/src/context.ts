@@ -13,6 +13,8 @@ export interface SproutViewContextValue extends SproutSurfaceContextValue {
   readonly reducedMotion: boolean;
   /** Per-mount root scope class (`.${scopePrefix}root`) for portal content containers such as `[data-sprout-popover-body]`. */
   readonly scopeClass?: string;
+  /** Per-mount unique ID scope prefix (or `""` during unseeded SSR so controls omit colliding IDs). */
+  readonly scopePrefix?: string;
   readonly sourceName?: string;
   readonly sourceIcon?: ReactNode;
   readonly pendingStates: ReadonlySet<string>;

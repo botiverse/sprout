@@ -19,6 +19,9 @@ export interface SproutFallbackViewProps {
   readonly catalogMismatchKind?: Exclude<CatalogVersionComparison, "match">;
   readonly requiredCatalogVersion?: string;
   readonly onUpdateApp?: () => void;
+  /** True when the host slow-card circuit breaker paused rendering of the rich card. */
+  readonly slowPaused?: boolean;
+  readonly onRetrySlow?: () => void;
   readonly showSkeleton?: boolean;
   readonly locale?: SproutLocale;
   readonly label?: ReactNode;
@@ -39,6 +42,8 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
     unknownCatalogVersion = false,
     catalogMismatchKind = "newer",
     onUpdateApp,
+    slowPaused = false,
+    onRetrySlow,
     showSkeleton = false,
     locale = "en",
     footer,
@@ -69,23 +74,37 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
         </button>
       ) : null}
     </div>
-  ) : null;
-
-  const content = (
-    <div data-sprout-fallback="">
-      {fallbackText ? <p>{fallbackText}</p> : null}
-      {showSkeleton ? (
-        <div
-          data-sprout-skeleton=""
-          aria-busy="true"
-          style={fallbackText ? { marginTop: 10 } : undefined}
-        >
-          <div style={{ width: "70%" }} />
-          <div style={{ width: "48%" }} />
-        </div>
+  ) : slowPaused ? (
+    <div data-sprout-slow-fallback="" role="status">
+      <span>
+        {zh
+          ? "这张卡片渲染耗时过长，已暂停显示。"
+          : "This card took too long to render and was paused."}
+      </span>
+      {onRetrySlow ? (
+        <button type="button" onClick={onRetrySlow}>
+          {zh ? "重试" : "Retry"}
+        </button>
       ) : null}
     </div>
-  );
+  ) : null;
+
+  const content =
+    fallbackText || showSkeleton ? (
+      <div data-sprout-fallback="">
+        {fallbackText ? <p>{fallbackText}</p> : null}
+        {showSkeleton ? (
+          <div
+            data-sprout-skeleton=""
+            aria-busy="true"
+            style={fallbackText ? { marginTop: 10 } : undefined}
+          >
+            <div style={{ width: "70%" }} />
+            <div style={{ width: "48%" }} />
+          </div>
+        ) : null}
+      </div>
+    ) : null;
 
   if (!framed) {
     return (

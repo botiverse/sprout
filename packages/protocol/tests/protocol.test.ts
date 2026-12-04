@@ -1437,5 +1437,41 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         TEST_CATALOG,
       ).ok,
     ).toBe(false);
+
+    // PR 2a: card-wide 1,024-char CSS shape budget across multiple `<style>` blocks & inline `style` objects
+    const seg200 = `"M0 0${" L1 1".repeat(38)}"`; // ~197 chars inside path(...)
+    const fourShapesOk = {
+      id: "ok_card",
+      tag: "div",
+      children: [
+        { id: "st1", tag: "style", children: [`.a{clip-path:path(${seg200})}`] },
+        { id: "st2", tag: "style", children: [`.b{clip-path:path(${seg200})}`] },
+        { id: "d1", tag: "div", props: { style: { clipPath: `path(${seg200})` } } },
+        { id: "d2", tag: "div", props: { style: { clipPath: `path(${seg200})` } } },
+      ],
+    };
+    expect(validateVNodeTree(fourShapesOk, TEST_CATALOG).ok).toBe(true);
+
+    const sixShapesStyleBomb = {
+      id: "bad_styles",
+      tag: "div",
+      children: Array.from({ length: 6 }, (_, i) => ({
+        id: `st_${i}`,
+        tag: "style",
+        children: [`.c${i}{clip-path:path(${seg200})}`],
+      })),
+    };
+    expect(validateVNodeTree(sixShapesStyleBomb, TEST_CATALOG).ok).toBe(false);
+
+    const sixShapesInlineBomb = {
+      id: "bad_inline",
+      tag: "div",
+      children: Array.from({ length: 6 }, (_, i) => ({
+        id: `d_${i}`,
+        tag: "div",
+        props: { style: { clipPath: `path(${seg200})` } },
+      })),
+    };
+    expect(validateVNodeTree(sixShapesInlineBomb, TEST_CATALOG).ok).toBe(false);
   });
 });

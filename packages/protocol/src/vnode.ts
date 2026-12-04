@@ -32,6 +32,7 @@ import {
 import type {
   CssResources,
   CssShape,
+  CssShapeBudget,
   CssToken,
   SanitizeStyleOptions,
   SanitizeStyleResult,
@@ -79,6 +80,7 @@ export {
 export type {
   CssResources,
   CssShape,
+  CssShapeBudget,
   CssToken,
   SanitizeStyleOptions,
   SanitizeStyleResult,
@@ -570,6 +572,8 @@ export interface VNodeLimits {
   readonly skipSvgRefGraph?: boolean;
   /** Optional DOM ID scope prefix applied by the renderer, so uniqueness is verified on final DOM IDs. */
   readonly scopePrefix?: string;
+  /** Optional shared card-wide budget for CSS `path()`/`polygon()`/`shape()` geometry chars. */
+  readonly shapeBudget?: CssShapeBudget;
   readonly onTruncated?: (kind: "props" | "events" | "slots", count: number, limit: number) => void;
 }
 
@@ -674,9 +678,14 @@ const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "points",
 ]);
 
-function isSafeSvgPropValue(key: string, value: unknown, tag?: string): boolean {
+function isSafeSvgPropValue(
+  key: string,
+  value: unknown,
+  tag?: string,
+  shapeBudget?: CssShapeBudget,
+): boolean {
   if (key === "style") {
-    const res = sanitizeStyleObject(value);
+    const res = sanitizeStyleObject(value, shapeBudget ? { shapeBudget } : undefined);
     return res !== null && !res.truncated && res.dropped.length === 0;
   }
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof value !== "string") return false;
@@ -717,11 +726,11 @@ export function isSafeHtmlPropValue(
   tag: string,
   key: string,
   value: unknown,
-  options: { readonly allowExternalImageUrls?: boolean } = {},
+  options: { readonly allowExternalImageUrls?: boolean; readonly shapeBudget?: CssShapeBudget } = {},
 ): boolean {
   if (!isSafeHtmlAttrKey(key)) return false;
   if (key === "style") {
-    const res = sanitizeStyleObject(value);
+    const res = sanitizeStyleObject(value, options.shapeBudget ? { shapeBudget: options.shapeBudget } : undefined);
     return res !== null && !res.truncated && res.dropped.length === 0;
   }
   if (typeof value === "number") {
@@ -806,6 +815,7 @@ export interface PrepareHtmlPropsOptions {
   readonly dropStyleKeys?: ReadonlySet<string>;
   readonly svgRefs?: SvgRefAnalysis;
   readonly node?: object;
+  readonly shapeBudget?: CssShapeBudget;
 }
 
 export interface PreparedHtmlProps {
@@ -875,6 +885,7 @@ export function prepareHtmlRenderProps(
           idScope,
           keyframes: opts.keyframes,
           allowLocalHash: !unseededSsr,
+          shapeBudget: opts.shapeBudget,
         });
         if (res && !res.truncated) {
           if (dropStyleKeys) {
@@ -1639,6 +1650,7 @@ export function scopeStyleChildren(
   rawKids: readonly VNode[] | undefined,
   scopePrefix: string,
   urlIdFilterOrBlocked?: ((rawId: string) => boolean) | ReadonlySet<string>,
+  shapeBudget?: CssShapeBudget,
 ): string {
   if (!rawKids) return "";
   let rawCss = "";
@@ -1657,7 +1669,7 @@ export function scopeStyleChildren(
       : urlIdFilterOrBlocked
         ? (id: string) => !urlIdFilterOrBlocked.has(id)
         : undefined;
-  const scoped = scopeCss(rawCss, `${scopePrefix}root`, scopePrefix, classOf, idScope, urlIdFilter);
+  const scoped = scopeCss(rawCss, `${scopePrefix}root`, scopePrefix, classOf, idScope, urlIdFilter, shapeBudget);
   if (!scoped.css.trim()) return "";
   return `@layer sprout-host,sprout-guest;\n@layer sprout-guest{\n${scoped.css}\n}`;
 }
@@ -1673,6 +1685,8 @@ export interface InspectedStaticFrameInput {
   readonly hasScopeSeed: boolean;
   /** Deterministic SSR-hydration-safe prefix derived strictly from explicit seed + `useId()` (never tree content). */
   readonly baseScopePrefix: string;
+  /** True when the rendered VNode tree contains at least one PascalCase component missing from the active catalog. */
+  readonly hasUnsupportedComponent: boolean;
 }
 
 /**
@@ -1685,6 +1699,10 @@ export function inspectStaticFrameInput(
   snapshot: unknown,
   rawReactId: string,
   scopeSeed?: string,
+  catalog?: {
+    readonly policy?: VNodeCatalogPolicy;
+    readonly components?: Readonly<Record<string, unknown>>;
+  },
 ): InspectedStaticFrameInput {
   const readOwn = (obj: object | null, key: PropertyKey): unknown => {
     if (!obj) return undefined;
@@ -1744,6 +1762,70 @@ export function inspectStaticFrameInput(
     ? `sp_${computeSourceHash(seed).slice(0, 12)}_${shortId}_`
     : `sp_u_${shortId}_`;
 
+  let hasUnsupportedComponent = false;
+  const pol = catalog?.policy;
+  const cmp = catalog?.components;
+  if (pol && rootNodes.length > 0) {
+    let seen = 0;
+    const scanList = (
+      list: unknown,
+      depth: number,
+      inSvg: boolean,
+      parentTag: string | null,
+      ancestors: readonly string[],
+      allowedChildren: readonly string[] | null,
+    ): void => {
+      if (hasUnsupportedComponent || depth > MAX_VNODE_DEPTH || seen >= MAX_VNODE_COUNT) return;
+      let len = 0;
+      try {
+        if (!Array.isArray(list)) return;
+        len = Math.min(list.length, MAX_VNODE_COUNT);
+      } catch {
+        return;
+      }
+      for (let i = 0; i < len && !hasUnsupportedComponent && seen < MAX_VNODE_COUNT; i++) {
+        const node = readOwn(list, i);
+        seen++;
+        if (!isPlainObject(node)) continue;
+        const rawTag = readOwn(node, "tag");
+        if (typeof rawTag !== "string") continue;
+        if (allowedChildren !== null && !allowedChildren.includes(rawTag)) continue;
+        if (CONTROLLED_SVG_TAGS.has(rawTag)) {
+          if (rawTag !== "svg" && !inSvg) continue;
+          scanList(readOwn(node, "children"), depth + 1, true, null, ancestors, null);
+          continue;
+        }
+        if (inSvg) continue;
+        if (ALLOWED_HTML_TAGS.has(rawTag)) {
+          if (rawTag === "style" || VOID_HTML_TAGS.has(rawTag) || TEXT_ONLY_HTML_TAGS.has(rawTag)) continue;
+          if (rawTag === "form" && ancestors.includes("form")) continue;
+          scanList(readOwn(node, "children"), depth + 1, false, rawTag, [...ancestors, rawTag], null);
+          continue;
+        }
+        const schemaMap = Object.hasOwn(pol, rawTag) && isPlainObject(pol[rawTag]) ? pol[rawTag]! : null;
+        const hasComp = !cmp || Object.hasOwn(cmp, rawTag);
+        if (!schemaMap || !hasComp) {
+          if (PASCAL_TAG_RE.test(rawTag)) hasUnsupportedComponent = true;
+          continue;
+        }
+        if (!isVNodeParentAllowed(schemaMap, parentTag, ancestors)) continue;
+        const nextAnc = [...ancestors, rawTag];
+        const nextAllowed = Array.isArray(schemaMap.$children) ? schemaMap.$children : null;
+        scanList(readOwn(node, "children"), depth + 1, false, rawTag, nextAnc, nextAllowed);
+        const rawSlots = readOwn(node, "slots");
+        if (isPlainObject(rawSlots)) {
+          const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
+          for (const slotKey of Object.keys(rawSlots)) {
+            if (hasUnsupportedComponent || seen >= MAX_VNODE_COUNT) break;
+            if (allowedSlots !== null && !allowedSlots.includes(slotKey)) continue;
+            scanList(readOwn(rawSlots, slotKey), depth + 1, false, rawTag, nextAnc, null);
+          }
+        }
+      }
+    };
+    scanList(rootNodes, 0, false, null, [], null);
+  }
+
   return {
     rootNodes,
     catalogVersion,
@@ -1751,6 +1833,7 @@ export function inspectStaticFrameInput(
     lockedStates: lockedSet ?? EMPTY_STRING_SET,
     hasScopeSeed,
     baseScopePrefix,
+    hasUnsupportedComponent,
   };
 }
 
@@ -1773,6 +1856,7 @@ export interface PrepareSvgPropsOptions {
   readonly dropStyleKeys?: ReadonlySet<string>;
   readonly svgRefs?: SvgRefAnalysis;
   readonly node?: object;
+  readonly shapeBudget?: CssShapeBudget;
 }
 
 /**
@@ -1807,6 +1891,7 @@ export function prepareSvgRenderProps(
         idScope,
         keyframes: opts.keyframes,
         allowLocalHash: !unseededSsr,
+        shapeBudget: opts.shapeBudget,
       });
       if (res && !res.truncated) {
         if (dropStyleKeys) {
@@ -1859,6 +1944,7 @@ export interface PrepareCatalogPropsOptions {
   readonly dropStyleKeys?: ReadonlySet<string>;
   readonly svgRefs?: SvgRefAnalysis;
   readonly node?: object;
+  readonly shapeBudget?: CssShapeBudget;
 }
 
 /**
@@ -1888,6 +1974,7 @@ export function prepareCatalogRenderProps(
         idScope,
         keyframes: opts.keyframes,
         allowLocalHash: !unseededSsr,
+        shapeBudget: opts.shapeBudget,
       });
       if (res && !res.truncated) {
         if (dropStyleKeys) {
@@ -2071,6 +2158,7 @@ export function validateVNodeTree(
 
   const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
   const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
+  const shapeBudget: CssShapeBudget = limits.shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
   const diagnostics: SchemaDiagnostic[] = [];
   let nodeCount = 0;
 
@@ -2273,7 +2361,7 @@ export function validateVNodeTree(
               });
               continue;
             }
-            if (!isSafeSvgPropValue(key, val, String(node.tag))) {
+            if (!isSafeSvgPropValue(key, val, String(node.tag), shapeBudget)) {
               diagnostics.push({
                 path: `${path}.props.${key}`,
                 code: "INVALID_VNODE_PROP_VALUE",
@@ -2300,6 +2388,7 @@ export function validateVNodeTree(
             if (
               !isSafeHtmlPropValue(String(node.tag), key, val, {
                 allowExternalImageUrls: limits.allowExternalImageUrls,
+                shapeBudget,
               })
             ) {
               diagnostics.push({
@@ -2322,7 +2411,7 @@ export function validateVNodeTree(
             }
             // All registered catalog components may accept optional sanitized `style` and `className`.
             if (key === "style" && !Object.hasOwn(componentPolicy, "style")) {
-              const res = sanitizeStyleObject(val);
+              const res = sanitizeStyleObject(val, { shapeBudget });
               if (!res || res.truncated || res.dropped.length > 0) {
                 diagnostics.push({
                   path: `${path}.props.style`,
@@ -2525,7 +2614,10 @@ export function validateVNodeTree(
           cssCombined += child;
         }
         if (node.tag === "style") {
-          if (cssCombined.length > MAX_STYLE_TEXT || scopeCss(cssCombined, "", "").droppedCount > 0) {
+          if (
+            cssCombined.length > MAX_STYLE_TEXT ||
+            scopeCss(cssCombined, "", "", undefined, undefined, undefined, shapeBudget).droppedCount > 0
+          ) {
             diagnostics.push({
               path: `${path}.children`,
               code: "INVALID_VNODE_STYLE",
@@ -2871,6 +2963,7 @@ export function snapshotVNodeList(
     if (cloned !== null) out.push(cloned);
   }
   const svgRefs = analyzeSvgRefGraph(out, limits.scopePrefix ?? "");
+  const cardShapeBudget: CssShapeBudget = limits.shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
   const prevalidated = catalog
     ? out.map(
         (n) =>
@@ -2879,6 +2972,7 @@ export function snapshotVNodeList(
             maxNodes,
             allowExternalImageUrls: limits.allowExternalImageUrls,
             skipSvgRefGraph: true,
+            shapeBudget: cardShapeBudget,
           }).ok,
       )
     : [];

@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as sproutCore from "@sprout/core";
 import type { ActorIdentity, SharedOpRequest, ViewerSnapshot } from "@sprout/protocol";
@@ -1100,5 +1101,100 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       root.unmount();
     });
     mountNode.remove();
+  });
+
+  it("PR 2a: scopes catalog Input/Textarea/Select label-control IDs per card across separate React roots and unseeded SSR", async () => {
+    const formFrame: StaticRenderableFrame = {
+      protocolVersion: 2,
+      catalogVersion: RAFT_UI_CATALOG_VERSION,
+      stateSeq: 1,
+      root: [
+        {
+          id: "stack",
+          tag: "Stack",
+          children: [
+            { id: "in1", tag: "Input", props: { label: "Name", value: "Alice" } },
+            { id: "ta1", tag: "Textarea", props: { label: "Bio", value: "Hello" } },
+            { id: "sel1", tag: "Select", props: { label: "Role", value: "dev", options: ["dev", "ops"] } },
+          ],
+        },
+      ],
+    };
+
+    // 1. Two independent React roots must never collide on bare React `useId()` (`_R_p_`)
+    const hostA = document.createElement("div");
+    const hostB = document.createElement("div");
+    document.body.append(hostA, hostB);
+    const rootA = createRoot(hostA);
+    const rootB = createRoot(hostB);
+    try {
+      await act(async () => {
+        rootA.render(<SproutStaticView frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />);
+        rootB.render(<SproutStaticView frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />);
+      });
+      const idsA = [...hostA.querySelectorAll("label[for]")].map((l) => l.getAttribute("for")!);
+      const idsB = [...hostB.querySelectorAll("label[for]")].map((l) => l.getAttribute("for")!);
+      expect(idsA).toHaveLength(3);
+      expect(idsB).toHaveLength(3);
+      for (const id of idsA) {
+        expect(id).toMatch(/^sp_r\d+_ctl_/);
+        expect(hostA.querySelector(`[id="${id}"]`)).not.toBeNull();
+        expect(idsB).not.toContain(id);
+      }
+      for (const id of idsB) {
+        expect(id).toMatch(/^sp_r\d+_ctl_/);
+        expect(hostB.querySelector(`[id="${id}"]`)).not.toBeNull();
+      }
+    } finally {
+      await act(async () => {
+        rootA.unmount();
+        rootB.unmount();
+      });
+      hostA.remove();
+      hostB.remove();
+    }
+
+    // 2. Unseeded SSR emits zero colliding `id` / `for` attrs on catalog controls and hydrates cleanly
+    const unseededHtml = renderToString(
+      <SproutStaticView frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />,
+    );
+    expect(unseededHtml).not.toMatch(/\bfor="[^"]*"/);
+    const seededHtmlA = renderToString(
+      <SproutStaticView scopeSeed="msg_a" frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />,
+    );
+    const seededHtmlB = renderToString(
+      <SproutStaticView scopeSeed="msg_b" frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />,
+    );
+    const forsA = [...seededHtmlA.matchAll(/\bfor="([^"]+)"/g)].map((m) => m[1]!);
+    const forsB = [...seededHtmlB.matchAll(/\bfor="([^"]+)"/g)].map((m) => m[1]!);
+    expect(forsA).toHaveLength(3);
+    expect(forsB).toHaveLength(3);
+    for (const f of forsA) expect(forsB).not.toContain(f);
+
+    const hydHost = document.createElement("div");
+    hydHost.innerHTML = unseededHtml;
+    document.body.appendChild(hydHost);
+    const errs: unknown[] = [];
+    const origErr = console.error;
+    console.error = (...a: unknown[]) => errs.push(a);
+    let hr: ReturnType<typeof hydrateRoot> | null = null;
+    try {
+      await act(async () => {
+        hr = hydrateRoot(
+          hydHost,
+          <SproutStaticView frame={formFrame} catalog={RAFT_UI_V1_CATALOG} readOnly={false} dispatch={() => true} />,
+        );
+      });
+      expect(errs).toHaveLength(0);
+      const hydIds = [...hydHost.querySelectorAll("label[for]")].map((l) => l.getAttribute("for")!);
+      expect(hydIds).toHaveLength(3);
+      for (const id of hydIds) expect(id).toMatch(/^sp_r\d+_ctl_/);
+    } finally {
+      console.error = origErr;
+      await act(async () => {
+        hr?.unmount();
+      });
+      hydHost.remove();
+    }
   });
 });

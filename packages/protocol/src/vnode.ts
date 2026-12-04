@@ -557,14 +557,14 @@ export function validateVNodeTree(
         });
       } else {
         const propKeys = Object.getOwnPropertyNames(node.props);
-        if (propKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+        if (propKeys.length > MAX_VNODE_KEYS_PER_MAP) {
           diagnostics.push({
             path: `${path}.props`,
             code: "INVALID_VNODE_PROPS",
-            message: `Props exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
+            message: `Props exceed maximum key limit (${MAX_VNODE_KEYS_PER_MAP}).`,
           });
         }
-        const propLimit = Math.min(propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        const propLimit = Math.min(propKeys.length, MAX_VNODE_KEYS_PER_MAP);
         for (let pi = 0; pi < propLimit; pi++) {
           if (diagnostics.length >= 20) break;
           const key = propKeys[pi]!;
@@ -643,14 +643,14 @@ export function validateVNodeTree(
         });
       } else {
         const evKeys = Object.getOwnPropertyNames(node.events);
-        if (evKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+        if (evKeys.length > MAX_VNODE_KEYS_PER_MAP) {
           diagnostics.push({
             path: `${path}.events`,
             code: "INVALID_VNODE_EVENTS",
-            message: `Events exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
+            message: `Events exceed maximum key limit (${MAX_VNODE_KEYS_PER_MAP}).`,
           });
         }
-        const evLimit = Math.min(evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        const evLimit = Math.min(evKeys.length, MAX_VNODE_KEYS_PER_MAP);
         for (let ei = 0; ei < evLimit; ei++) {
           if (diagnostics.length >= 20) break;
           const evKey = evKeys[ei]!;
@@ -693,14 +693,14 @@ export function validateVNodeTree(
       } else {
         const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
         const slotKeys = Object.getOwnPropertyNames(node.slots);
-        if (slotKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
+        if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
           diagnostics.push({
             path: `${path}.slots`,
             code: "INVALID_VNODE_SLOTS",
-            message: `Slots exceed maximum key limit (${MAX_SNAPSHOT_KEYS_PER_MAP}).`,
+            message: `Slots exceed maximum key limit (${MAX_VNODE_KEYS_PER_MAP}).`,
           });
         }
-        const slotLimit = Math.min(slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        const slotLimit = Math.min(slotKeys.length, MAX_VNODE_KEYS_PER_MAP);
         for (let si = 0; si < slotLimit; si++) {
           if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
           const slotName = slotKeys[si]!;
@@ -809,7 +809,15 @@ export function validateVNodeTree(
     }
   }
 
-  visit(root, "$", 0, false, null, []);
+  try {
+    visit(root, "$", 0, false, null, []);
+  } catch {
+    diagnostics.push({
+      path: "$",
+      code: "INVALID_VNODE",
+      message: "VNode threw during validation.",
+    });
+  }
 
   return diagnostics.length === 0
     ? { ok: true, diagnostics: [] }
@@ -874,12 +882,13 @@ function clonePlainPrimitiveArray(raw: readonly unknown[]): unknown[] | null {
   return out;
 }
 
-const MAX_SNAPSHOT_KEYS_PER_MAP = 256;
+export const MAX_VNODE_KEYS_PER_MAP = 256;
 
 /**
  * Single-pass bounded snapshot clone that converts untrusted/live JS objects into fresh plain
  * data structures, reading every property and array index at most once and rejecting any
- * getter/accessor (enumerable or non-enumerable) to defeat validate->render TOCTOU.
+ * getter/accessor (enumerable or non-enumerable) or over-limit (>256 keys) map to defeat
+ * validate->render TOCTOU and silent key-order truncation.
  */
 export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode | null {
   const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
@@ -902,13 +911,13 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
       const rawProps = node.props;
       if (rawProps !== undefined) {
         if (!isPlainObject(rawProps)) return null;
-        const props: Record<string, unknown> = {};
         const propKeys = Object.getOwnPropertyNames(rawProps);
-        if (propKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
-          limits.onTruncated?.("props", propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        if (propKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+          limits.onTruncated?.("props", propKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          return null;
         }
-        const propLim = Math.min(propKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
-        for (let i = 0; i < propLim; i++) {
+        const props: Record<string, unknown> = {};
+        for (let i = 0; i < propKeys.length; i++) {
           const k = propKeys[i]!;
           const desc = Object.getOwnPropertyDescriptor(rawProps, k);
           if (!desc || !("value" in desc)) return null;
@@ -927,13 +936,13 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
       const rawEvents = node.events;
       if (rawEvents !== undefined) {
         if (!isPlainObject(rawEvents)) return null;
-        const events: Record<string, string> = {};
         const evKeys = Object.getOwnPropertyNames(rawEvents);
-        if (evKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
-          limits.onTruncated?.("events", evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        if (evKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+          limits.onTruncated?.("events", evKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          return null;
         }
-        const evLim = Math.min(evKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
-        for (let i = 0; i < evLim; i++) {
+        const events: Record<string, string> = {};
+        for (let i = 0; i < evKeys.length; i++) {
           const k = evKeys[i]!;
           const desc = Object.getOwnPropertyDescriptor(rawEvents, k);
           if (!desc || !("value" in desc)) return null;
@@ -947,13 +956,13 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
       const rawSlots = node.slots;
       if (rawSlots !== undefined) {
         if (!isPlainObject(rawSlots)) return null;
-        const slots: Record<string, VNode[]> = {};
         const slotKeys = Object.getOwnPropertyNames(rawSlots);
-        if (slotKeys.length > MAX_SNAPSHOT_KEYS_PER_MAP) {
-          limits.onTruncated?.("slots", slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
+        if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
+          limits.onTruncated?.("slots", slotKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          return null;
         }
-        const slotLim = Math.min(slotKeys.length, MAX_SNAPSHOT_KEYS_PER_MAP);
-        for (let s = 0; s < slotLim; s++) {
+        const slots: Record<string, VNode[]> = {};
+        for (let s = 0; s < slotKeys.length; s++) {
           if (nodes >= maxNodes) break;
           const slotName = slotKeys[s]!;
           const desc = Object.getOwnPropertyDescriptor(rawSlots, slotName);

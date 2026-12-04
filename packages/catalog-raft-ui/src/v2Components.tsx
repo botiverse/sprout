@@ -1168,19 +1168,6 @@ const V2Select = ({
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
 
-  if (readOnly) {
-    return (
-      <div
-        data-testid={testId}
-        data-sprout-readonly-control="select"
-        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
-      >
-        {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
-        <span style={READONLY_VALUE_STYLE}>{value || "—"}</span>
-      </div>
-    );
-  }
-
   const uniqueOptions = options
     ? Array.from(new Set(options.filter((o): o is string => typeof o === "string")))
     : undefined;
@@ -1188,23 +1175,62 @@ const V2Select = ({
   // Per raft-design#1612 & review #3/#5: Select portal ONLY permits `SelectItem` children
   // (or a single `SelectItem` wrapped in host `SproutNodeContext.Provider` while pending — never
   // arbitrary Banner/Input/Button/Popover/conflict rows), caps height at 50vh, and ALWAYS
-  // appends host `sourceFooter`.
+  // appends host `sourceFooter`. Also collect value -> display label so collapsed & readOnly
+  // triggers show the resolved item label (e.g. "Apple") rather than raw `value` ("apple").
+  const selectItems: Array<{ value: string; label: string }> = [];
+  const labelByValue = new Map<string, string>();
+  const recordItem = (itemValue: string, itemLabel: string) => {
+    if (!labelByValue.has(itemValue)) {
+      labelByValue.set(itemValue, itemLabel);
+      selectItems.push({ value: itemValue, label: itemLabel });
+    }
+  };
   const collectSafeSelectItems = (nodes: ReactNode): ReactNode[] => {
     const out: ReactNode[] = [];
     for (const child of Children.toArray(nodes)) {
       if (!isValidElement(child)) continue;
       if (child.type === V2SelectItem) {
+        const p = child.props as { value?: unknown; label?: unknown; children?: ReactNode };
+        if (typeof p.value === "string") {
+          recordItem(p.value, resolveSelectItemLabel(p.value, p.label, p.children));
+        }
         out.push(child);
       } else if (child.type === SproutNodeContext.Provider) {
         const inner = (child.props as { children?: ReactNode }).children;
-        if (isValidElement(inner) && inner.type === V2SelectItem) out.push(child);
+        if (isValidElement(inner) && inner.type === V2SelectItem) {
+          const p = inner.props as { value?: unknown; label?: unknown; children?: ReactNode };
+          if (typeof p.value === "string") {
+            recordItem(p.value, resolveSelectItemLabel(p.value, p.label, p.children));
+          }
+          out.push(child);
+        }
       } else if (child.type === Fragment) {
         out.push(...collectSafeSelectItems((child.props as { children?: ReactNode }).children));
       }
     }
     return out;
   };
-  const safeChildren = uniqueOptions ? undefined : collectSafeSelectItems(children);
+  let safeChildren: ReactNode[] | undefined;
+  if (uniqueOptions) {
+    for (const opt of uniqueOptions) recordItem(opt, opt);
+  } else {
+    safeChildren = collectSafeSelectItems(children);
+  }
+
+  if (readOnly) {
+    const resolvedSelected =
+      typeof value === "string" && value.length > 0 ? (labelByValue.get(value) ?? value) : "";
+    return (
+      <div
+        data-testid={testId}
+        data-sprout-readonly-control="select"
+        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
+      >
+        {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
+        <span style={READONLY_VALUE_STYLE}>{resolvedSelected || "—"}</span>
+      </div>
+    );
+  }
 
   const sourceLabel =
     sanitizeHostDisplayText(view?.sourceName, MAX_HOST_NAME_CHARS) ||
@@ -1212,6 +1238,7 @@ const V2Select = ({
 
   const control = (
     <Select
+      items={selectItems}
       value={typeof value === "string" ? value : null}
       disabled={disabled}
       onValueChange={
@@ -1280,6 +1307,16 @@ function extractPlainTextChildren(children: ReactNode): string {
   return out;
 }
 
+function resolveSelectItemLabel(value: unknown, label: unknown, children: ReactNode): string {
+  const safeValue = typeof value === "string" ? value : "";
+  const childText = extractPlainTextChildren(children);
+  return typeof label === "string" && label.length > 0
+    ? label
+    : childText.length > 0
+      ? childText
+      : safeValue;
+}
+
 const V2SelectItem = ({
   value = "",
   label,
@@ -1289,13 +1326,7 @@ const V2SelectItem = ({
   const insideSelect = useContext(InsideSelectContext);
   if (!insideSelect) return null;
   const safeValue = typeof value === "string" ? value : "";
-  const childText = extractPlainTextChildren(children);
-  const textLabel =
-    typeof label === "string" && label.length > 0
-      ? label
-      : childText.length > 0
-        ? childText
-        : safeValue;
+  const textLabel = resolveSelectItemLabel(value, label, children);
   return (
     <SelectItem value={safeValue} disabled={disabled}>
       <SelectItemText>{textLabel}</SelectItemText>

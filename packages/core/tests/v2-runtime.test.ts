@@ -2731,4 +2731,55 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     }
     rt.dispose();
   });
+
+  it("rejects >256-key maps with TREE_LIMIT diagnostics consistently with protocol validator and survives revoked/sparse proxies", () => {
+    const mkMap = (n: number, val: unknown = "v") => {
+      const o: Record<string, unknown> = {};
+      for (let i = 0; i < n; i++) o[`k${i}`] = val;
+      return o;
+    };
+    const opts = {
+      catalog: TEST_CATALOG,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      scopeId: "s_k256_",
+      pendingStates: [] as const,
+      pendingNodeIds: [] as const,
+      lockedStates: [] as const,
+    };
+
+    const propsOver = sanitizeV2Frame(
+      { revision: 1, root: [{ id: "p1", tag: "Text", props: mkMap(300), children: ["hi"] }] },
+      opts,
+    );
+    expect(propsOver.root).toEqual([]);
+    expect(propsOver.diagnostics?.some((d) => d.code === "TREE_LIMIT" && d.message.includes("256"))).toBe(true);
+
+    const eventsOver = sanitizeV2Frame(
+      { revision: 1, root: [{ id: "e1", tag: "Button", events: mkMap(300, "h1"), children: ["go"] }] },
+      opts,
+    );
+    expect(eventsOver.root).toEqual([]);
+    expect(eventsOver.diagnostics?.some((d) => d.code === "TREE_LIMIT" && d.message.includes("256"))).toBe(true);
+
+    const slotsOver = sanitizeV2Frame(
+      { revision: 1, root: [{ id: "s1", tag: "Card", slots: mkMap(300, []), children: ["body"] }] },
+      opts,
+    );
+    expect(slotsOver.root).toEqual([]);
+    expect(slotsOver.diagnostics?.some((d) => d.code === "TREE_LIMIT" && d.message.includes("256"))).toBe(true);
+
+    // Revoked proxies and 4B sparse arrays never throw or hang
+    const rev = Proxy.revocable({ id: "r", tag: "Card" }, {});
+    rev.revoke();
+    const revArr = Proxy.revocable([] as unknown[], {});
+    revArr.revoke();
+    const sparse: unknown[] = [];
+    sparse.length = 4_294_967_295;
+    expect(sanitizeV2Frame({ revision: 1, root: [rev.proxy] }, opts).root).toEqual([]);
+    expect(sanitizeV2Frame({ revision: 1, root: [{ id: "a", tag: "Card", children: revArr.proxy }] }, opts).root).toHaveLength(1);
+    const t0 = performance.now();
+    sanitizeV2Frame({ revision: 1, root: [{ id: "a", tag: "Card", children: sparse }] }, opts);
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
 });

@@ -3170,4 +3170,228 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       });
     }
   });
+
+  it("R11: round-5 follow-up fixes (sprout#36 — confirm snapshot normalization, script-scoped joiners + fast early-exit, viewport timer resume, late loadCore catch guard)", async () => {
+    await sproutCore.initEngine();
+    const listSrc = (title: string) => `
+      export const catalogVersion = "raft-ui@1";
+      export const shared = {
+        vote: { kind: "perUser", value: "string<=40", aggregate: "count", write: "channelMembers" },
+      };
+      export default function CardR11() {
+        const v = useShared("vote");
+        return (
+          <Card title=${JSON.stringify(title)}>
+            <Text data-testid="val">{v.mine ?? "none"}|{v.total}</Text>
+            <Button data-testid="vote-a" onClick={() => v.set("A")}>Vote A</Button>
+          </Card>
+        );
+      }
+    `;
+    const baseSnap = (seq = 1, mine: string | null = null, total = 0): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq,
+      lockedStates: [],
+      states: {
+        vote: { kind: "perUser", mine, counts: mine ? { [mine]: total || 1 } : {}, total, seq },
+      },
+    });
+
+    // #1 (C1): Malformed ack snapshots (`lockedStates: {}` / `5` / `true`) via handle & promise ack never throw
+    for (const badLocked of [{}, 5, true] as unknown[]) {
+      const badSnap = { protocolVersion: 2, seq: 3, lockedStates: badLocked, states: baseSnap(3, "A", 1).states };
+      for (const via of ["handle", "promise"] as const) {
+        const { root, el } = makeMount();
+        const ref = createRef<SproutViewHandle>();
+        const ops: SharedOpRequest[] = [];
+        let unhandled: unknown = null;
+        const onUnh = (e: unknown) => {
+          unhandled = e;
+        };
+        process.on("unhandledRejection", onUnh);
+        try {
+          await act(async () => {
+            root.render(
+              <SproutView
+                ref={ref}
+                messageId="msg_r11_ack"
+                source={listSrc("Ack")}
+                catalog={TEST_CATALOG}
+                actor={AUTHOR}
+                pool={null}
+                snapshot={baseSnap()}
+                hydrateMode="eager"
+                loadCore={async () => sproutCore}
+                onSharedOp={
+                  via === "handle"
+                    ? (w) => {
+                        ops.push(w);
+                      }
+                    : async (w) => {
+                        ops.push(w);
+                        return { ok: true, snapshot: badSnap as unknown as ViewerSnapshot };
+                      }
+                }
+              />,
+            );
+          });
+          await flushMicrotasks();
+          await act(async () => {
+            (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
+          });
+          await flushMicrotasks();
+          if (via === "handle") {
+            expect(() => {
+              ref.current!.confirmSharedOp(ops[0]!.opId, badSnap as unknown as ViewerSnapshot);
+            }).not.toThrow();
+          }
+          await flushMicrotasks();
+          expect(unhandled).toBeNull();
+          expect(el.querySelector('[data-testid="val"]')?.textContent).toBe("A|1");
+          // Subsequent click continues working cleanly
+          const prevCount = ops.length;
+          await act(async () => {
+            (el.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
+          });
+          await flushMicrotasks();
+          expect(ops.length).toBe(prevCount + 1);
+        } finally {
+          process.off("unhandledRejection", onUnh);
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      }
+    }
+
+    // #2 & #4b: Joiner scoping (strip Latin homographs, keep joiner scripts & emoji ZWJ) + fast early-exit on 2M flood
+    expect(sanitizeHostDisplayText("clo\u200csed")).toBe("closed");
+    expect(formatStageConfirmTitle("clo\u200csed", "en")).toBe('Move to "closed"?');
+    expect(sanitizeHostDisplayText("a\u200cd\u200cm\u200di\u200cn")).toBe("admin");
+    expect(sanitizeHostDisplayText("😀\u200c😀")).toBe("😀😀");
+    for (const legit of [
+      "خانه‌ی می‌روم کتاب‌ها",
+      "ශ්‍රී ලංකා",
+      "শ্রী র‍্যাব",
+      "ಕನ್ನಡ ರ‍್ಯಾಂಕ್ ಕ್‌ಷ",
+      "తెలుగు క్‌ష",
+      "क्षत्रिय र्‍य क्‍ष",
+      "❤️‍🔥 👨‍👩‍👧‍👦 🏳️‍🌈 👩🏾‍💻 ⛹🏽‍♂️",
+    ]) {
+      expect(sanitizeHostDisplayText(legit, 200), `preserve ${legit}`).toBe(legit);
+    }
+    const tFast = performance.now();
+    expect(sanitizeHostDisplayText("x".repeat(40) + "\u0301".repeat(2_000_000), 40)).toBe("x".repeat(40));
+    expect(sanitizeHostDisplayText("a" + "\u05b0".repeat(2_000_000), 40)).toBe("a" + "\u05b0".repeat(5));
+    expect(performance.now() - tFast).toBeLessThan(250);
+
+    // #3 (T2): Scroll offscreen pauses timers and scroll back into viewport resumes them
+    {
+      const origIO = globalThis.IntersectionObserver;
+      let ioCb: ((entries: IntersectionObserverEntry[]) => void) | null = null;
+      (globalThis as Record<string, unknown>).IntersectionObserver = class {
+        constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
+          ioCb = cb;
+        }
+        observe() {
+          ioCb!([{ isIntersecting: true } as IntersectionObserverEntry]);
+        }
+        disconnect() {}
+      };
+      const tickSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function IntervalCard() {
+          const [n, setN] = useState(0);
+          useEffect(() => {
+            const id = setInterval(() => setN((x) => x + 1), 25);
+            return () => clearInterval(id);
+          }, []);
+          return <Card title="IO"><Text data-testid="val">n={n}</Text></Card>;
+        }
+      `;
+      const { root, el } = makeMount();
+      try {
+        await act(async () => {
+          root.render(
+            <SproutView
+              messageId="msg_r11_io"
+              source={tickSrc}
+              catalog={TEST_CATALOG}
+              actor={AUTHOR}
+              pool={null}
+              hydrateMode="auto"
+              loadCore={async () => sproutCore}
+            />,
+          );
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        await flushMicrotasks();
+        // Scroll offscreen -> ticks pause
+        ioCb!([{ isIntersecting: false } as IntersectionObserverEntry]);
+        await new Promise((r) => setTimeout(r, 90));
+        const pausedVal = el.querySelector('[data-testid="val"]')?.textContent;
+        await new Promise((r) => setTimeout(r, 90));
+        expect(el.querySelector('[data-testid="val"]')?.textContent).toBe(pausedVal);
+        // Scroll back into viewport -> ticks resume automatically
+        ioCb!([{ isIntersecting: true } as IntersectionObserverEntry]);
+        await new Promise((r) => setTimeout(r, 140));
+        await flushMicrotasks();
+        const resumedVal = el.querySelector('[data-testid="val"]')?.textContent;
+        expect(resumedVal).not.toBe(pausedVal);
+      } finally {
+        (globalThis as Record<string, unknown>).IntersectionObserver = origIO;
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    }
+
+    // #4a (L1): Card A's late `loadCore` rejection after Card B commits never marks Card B failed
+    {
+      let rejectA: ((err: Error) => void) | null = null;
+      const loadA = () =>
+        new Promise<typeof sproutCore>((_res, rej) => {
+          rejectA = rej;
+        });
+      const bDiags: string[] = [];
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r11_A"
+            source={listSrc("A")}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={loadA}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r11_B"
+            source={listSrc("B")}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            fallbackText="B plain text"
+            hydrateMode="on-interaction"
+            loadCore={async () => sproutCore}
+            onDiagnostics={(d) => bDiags.push(...d.map((x) => x.code))}
+          />,
+        );
+        rejectA?.(new Error("chunk failed for A"));
+      });
+      await flushMicrotasks();
+      expect(el.textContent).toContain("B plain text");
+      expect(el.textContent).not.toContain("couldn't load");
+      expect(bDiags).toEqual([]);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
 });

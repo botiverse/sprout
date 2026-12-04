@@ -437,5 +437,25 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(validateVNodeTree(tree, TEST_CATALOG).ok).toBe(true);
     expect(extractSlotNames(tree)).toEqual(["content", "trigger"]);
     expect(collectVNodeIds(tree)).toEqual(["n0", "n2", "n1"]);
+
+    // Non-string SVG id / paint / clipPath props (e.g. `id={5}` or `id={true}`) must be rejected!
+    expect(
+      validateVNodeTree(
+        { id: "s0", tag: "svg", children: [{ id: "g0", tag: "linearGradient", props: { id: 5 } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "s0", tag: "svg", children: [{ id: "g0", tag: "linearGradient", props: { id: true } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "s0", tag: "svg", children: [{ id: "p0", tag: "path", props: { fill: 123 } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
   });
 });

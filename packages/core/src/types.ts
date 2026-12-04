@@ -35,8 +35,10 @@ export type VNode = string | VElement;
 
 export type DiagnosticCode =
   | "COMPILE_ERROR"
+  | "SHARED_SCHEMA_ERROR"
   | "RUNTIME_ERROR"
   | "INTERRUPTED"
+  | "DECLARATION_AFTER_HEADER"
   | "UNSUPPORTED_COMPONENT"
   | "TAG_BLOCKED"
   | "PROP_DROPPED"

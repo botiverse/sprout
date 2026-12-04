@@ -1,6 +1,24 @@
-import { transform } from "sucrase";
+import { transformWithBudget } from "#sucrase-budget";
 import { extractSproutDeclaration } from "./extract.js";
 import type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
+
+export interface CompileStrictOptions {
+  /** Deterministic parser backtracking limit (defaults to `max(4_000, floor(source.length / 4))`). */
+  readonly maxRestores?: number;
+  /** Deterministic parser token-work limit (defaults to `max(80_000, source.length * 4)`). */
+  readonly maxTokens?: number;
+  /** Deterministic transform-phase step limit (defaults to `max(120_000, source.length * 4)`). */
+  readonly maxTransformSteps?: number;
+  /** Deterministic compiled output-size limit in chars (defaults to `min(2_097_152, max(64_000, source.length * 6))`). */
+  readonly maxOutputChars?: number;
+}
+
+export function isCompileBudgetError(err: unknown): boolean {
+  return (
+    err instanceof RangeError &&
+    (err as { code?: unknown }).code === "COMPILE_BUDGET_EXCEEDED"
+  );
+}
 
 export interface SourcePosition {
   readonly line: number;
@@ -22,19 +40,22 @@ export interface CompileSproutResult {
 }
 
 const MAX_SOURCE_BYTES = 512_000;
+const MAX_OUTPUT_CHARS = 2_097_152;
 const SUCRASE_PREAMBLE =
   '"use strict";Object.defineProperty(exports, "__esModule", {value: true});';
 
 const DECLARATION_NAMES = ["shared", "wake", "fallbackTemplate", "catalogVersion"] as const;
 
 /**
- * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase`.
+ * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase@3.35.1`
+ * instrumented at build time with strictly deterministic, counting-only parser and transform
+ * budgets (no wall-clock gating).
  *
  * Preserves 1:1 line numbering so QuickJS stack traces map directly back to author source.
  * Emits `__h(Tag, props, ...children)` and `__F` for fragments so author variables named `h`
  * never shadow JSX creation.
  */
-export function compileStrict(source: string): string {
+export function compileStrict(source: string, opts: CompileStrictOptions = {}): string {
   if (typeof source !== "string") {
     throw new TypeError("Sprout source must be a string.");
   }
@@ -42,15 +63,45 @@ export function compileStrict(source: string): string {
     throw new RangeError(`Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`);
   }
 
-  const result = transform(source, {
-    transforms: ["typescript", "jsx", "imports"],
-    jsxRuntime: "classic",
-    jsxPragma: "__h",
-    jsxFragmentPragma: "__F",
-    production: true,
-    disableESTransforms: true,
-    keepUnusedImports: true,
-  });
+  const maxRestores =
+    typeof opts.maxRestores === "number" && Number.isFinite(opts.maxRestores) && opts.maxRestores > 0
+      ? Math.floor(opts.maxRestores)
+      : Math.max(4_000, Math.floor(source.length / 4));
+  const maxTokens =
+    typeof opts.maxTokens === "number" && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
+      ? Math.floor(opts.maxTokens)
+      : Math.max(80_000, source.length * 4);
+  const maxTransformSteps =
+    typeof opts.maxTransformSteps === "number" &&
+    Number.isFinite(opts.maxTransformSteps) &&
+    opts.maxTransformSteps > 0
+      ? Math.floor(opts.maxTransformSteps)
+      : Math.max(120_000, source.length * 4);
+  const maxOutputChars =
+    typeof opts.maxOutputChars === "number" &&
+    Number.isFinite(opts.maxOutputChars) &&
+    opts.maxOutputChars > 0
+      ? Math.floor(opts.maxOutputChars)
+      : Math.min(MAX_OUTPUT_CHARS, Math.max(64_000, source.length * 6));
+
+  const result = transformWithBudget(
+    source,
+    {
+      transforms: ["typescript", "jsx", "imports"],
+      jsxRuntime: "classic",
+      jsxPragma: "__h",
+      jsxFragmentPragma: "__F",
+      production: true,
+      disableESTransforms: true,
+      keepUnusedImports: true,
+    },
+    {
+      maxRestores,
+      maxTokens,
+      maxTransformSteps,
+      maxOutputChars,
+    },
+  );
 
   let code = result.code;
   if (code.startsWith(SUCRASE_PREAMBLE)) {

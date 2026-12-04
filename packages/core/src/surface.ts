@@ -1,10 +1,17 @@
 /**
- * SproutSurface: glues @sprout/compiler + QuickJS Sandbox + Sanitizer into one thin,
- * synchronous, host-agnostic controller.
+ * SproutSurface: legacy V1 controller retained temporarily while `@sprout/react`,
+ * `@sprout/catalog-raft-ui`, and `evals/ax` migrate to Tier 1 V2 (`SproutRuntime`).
+ *
+ * Uses the new TypeScript-compiled Guest Runtime (in `mode: "v1"`) and routes strict
+ * compilation through `compileSprout` so `DECLARATION_AFTER_HEADER` and
+ * `SHARED_SCHEMA_ERROR` diagnostics are surfaced immediately in previews.
+ *
+ * @deprecated Migrate callers to `SproutRuntime` (Tier 1 V2); legacy HTML/CSS sanitizer
+ * and V1 `SproutSurface` will be removed after Phase 1C/1D.
  */
-import { StreamCompiler, compileStrict, sourcePositionOf } from "@sprout/compiler";
+import { StreamCompiler, compileSprout, sourcePositionOf } from "@sprout/compiler";
 import { SandboxError, createSandbox } from "./sandbox";
-import type { Sandbox, ScheduleInfo } from "./sandbox";
+import type { RawLegacyGuestFrame, Sandbox, ScheduleInfo } from "./sandbox";
 import { sanitizeFrame } from "./sanitize";
 import type { ResourcePolicy } from "./resources";
 import type {
@@ -67,6 +74,7 @@ export class SproutSurface {
 
   private streaming = false;
   private sentInDispatch = false;
+  private compileDiagnostics: Diagnostic[] = [];
   private pendingDiagnostics: Diagnostic[] = [];
   private lastFrame: SurfaceFrame | null = null;
   private disposed = false;
@@ -135,6 +143,7 @@ export class SproutSurface {
         },
       },
       {
+        mode: "v1",
         now: this.now,
         isolated: options.isolated,
         budgetMs: options.budgetMs,
@@ -159,8 +168,8 @@ export class SproutSurface {
     return out;
   }
 
-  private finalizeFrame(raw: { revision: number; root: SurfaceFrame["root"]; diagnostics?: { code: string; message: string; nodeId?: string }[] }): SurfaceFrame {
-    const extra = this.flushPendingDiagnostics();
+  private finalizeFrame(raw: RawLegacyGuestFrame): SurfaceFrame {
+    const extra = [...this.compileDiagnostics, ...this.flushPendingDiagnostics()];
     const frame = sanitizeFrame(raw, {
       components: this.componentList,
       scopeId: this.scopeId,
@@ -178,49 +187,61 @@ export class SproutSurface {
   /**
    * Compile and execute JSX source.
    * When `streaming` is true, uses tolerant incremental streaming compilation (`StreamCompiler`).
-   * When `streaming` is false (default), compiles strictly and reloads the whole program cleanly.
+   * When `streaming` is false (default), compiles strictly via `compileSprout` and surfaces
+   * static header diagnostics (`DECLARATION_AFTER_HEADER`, `SHARED_SCHEMA_ERROR`).
    */
   updateSource(source: string, opts: { streaming?: boolean } = {}): SurfaceUpdateResult {
     if (this.disposed) return { frame: null, diagnostics: [] };
-    this.streaming = opts.streaming === true;
     this.pendingDiagnostics = [];
 
-    if (this.streaming) {
+    if (opts.streaming === true) {
+      this.streaming = true;
+      this.compileDiagnostics = [];
       const compiled = this.compiler.update(source);
       if (!compiled.hasDefault) return { frame: this.lastFrame, diagnostics: this.flushPendingDiagnostics() };
       try {
         this.sandbox.load(compiled.code, true);
-        const frame = this.finalizeFrame(this.sandbox.render());
+        const frame = this.finalizeFrame(this.sandbox.render() as RawLegacyGuestFrame);
         return { frame, diagnostics: frame.diagnostics ?? [] };
       } catch (err) {
-        // Mid-stream incomplete code or transient runtime error: keep last good frame on screen.
         const diag = this.errorFrom(err);
         return { frame: this.lastFrame, error: diag, diagnostics: [...this.flushPendingDiagnostics(), { code: diag.code, message: diag.message }] };
       }
     }
 
-    // Strict complete build
-    let compiledCode: string;
-    try {
-      compiledCode = compileStrict(source);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const posMatch = /\((\d+):(\d+)\)\s*$/.exec(message);
-      const error = {
-        code: "COMPILE_ERROR" as const,
-        message,
-        ...(posMatch ? { line: Number(posMatch[1]), column: Number(posMatch[2]) } : {}),
+    // Strict complete build via `compileSprout` so header diagnostics reach authors in preview.
+    // Do NOT clear `this.streaming` until strict compile + load + render succeed.
+    const compiled = compileSprout(source);
+    if (!compiled.ok || compiled.code === null) {
+      const errInfo = compiled.error ?? { code: "COMPILE_ERROR" as const, message: "Compile failed" };
+      return {
+        frame: this.lastFrame,
+        error: errInfo,
+        diagnostics: [{ code: errInfo.code, message: errInfo.message }],
       };
-      return { frame: this.lastFrame, error, diagnostics: [{ code: "COMPILE_ERROR", message }] };
     }
 
+    this.compileDiagnostics = compiled.diagnostics.map((d) => ({
+      code: d.code === "DECLARATION_AFTER_HEADER" ? "DECLARATION_AFTER_HEADER" : "SHARED_SCHEMA_ERROR",
+      message: d.message,
+    }));
+
     try {
-      this.sandbox.load(compiledCode, false);
-      const frame = this.finalizeFrame(this.sandbox.render());
+      this.sandbox.load(compiled.code, false);
+      const frame = this.finalizeFrame(this.sandbox.render() as RawLegacyGuestFrame);
+      this.streaming = false;
       return { frame, diagnostics: frame.diagnostics ?? [] };
     } catch (err) {
       const error = this.errorFrom(err, source);
-      return { frame: this.lastFrame, error, diagnostics: [...this.flushPendingDiagnostics(), { code: error.code, message: error.message }] };
+      return {
+        frame: this.lastFrame,
+        error,
+        diagnostics: [
+          ...this.compileDiagnostics,
+          ...this.flushPendingDiagnostics(),
+          { code: error.code, message: error.message },
+        ],
+      };
     }
   }
 
@@ -231,7 +252,7 @@ export class SproutSurface {
     try {
       const raw = this.sandbox.dispatch(handlerId, args);
       if (!raw) return { frame: null, diagnostics: this.flushPendingDiagnostics() };
-      const frame = this.finalizeFrame(raw);
+      const frame = this.finalizeFrame(raw as RawLegacyGuestFrame);
       return { frame, diagnostics: frame.diagnostics ?? [] };
     } catch (err) {
       const error = this.errorFrom(err);
@@ -243,27 +264,39 @@ export class SproutSurface {
 
   setSharedState(state: Record<string, JsonValue>): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setSharedState(state);
-    return raw ? this.finalizeFrame(raw) : null;
+    try {
+      const raw = this.sandbox.setSharedState(state);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   setChatContext(text: string | null): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setChatContext(text);
-    return raw ? this.finalizeFrame(raw) : null;
+    try {
+      const raw = this.sandbox.setChatContext(text);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   setReducedMotion(reduce: boolean): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setReducedMotion(reduce);
-    return raw ? this.finalizeFrame(raw) : null;
+    try {
+      const raw = this.sandbox.setReducedMotion(reduce);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   tick(nowMs: number): { frame: SurfaceFrame | null; nextAt: number | null; raf: boolean } {
     if (this.disposed) return { frame: null, nextAt: null, raf: false };
     try {
       const out = this.sandbox.tick(nowMs);
-      const frame = out.frame ? this.finalizeFrame(out.frame) : null;
+      const frame = out.frame ? this.finalizeFrame(out.frame as RawLegacyGuestFrame) : null;
       return { frame, nextAt: out.nextAt, raf: out.raf };
     } catch {
       return { frame: null, nextAt: null, raf: false };
@@ -272,7 +305,11 @@ export class SproutSurface {
 
   schedule(): ScheduleInfo {
     if (this.disposed) return { raf: false, nextAt: null, count: 0 };
-    return this.sandbox.schedule();
+    try {
+      return this.sandbox.schedule();
+    } catch {
+      return { raf: false, nextAt: null, count: 0 };
+    }
   }
 
   get frame(): SurfaceFrame | null {

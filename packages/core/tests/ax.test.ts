@@ -4,9 +4,11 @@ import {
   CONTRACT_B1,
   CONTRACT_B2,
   CONTRACT_B3,
+  CONTRACT_V2_B0,
   DEFAULT_RESUBMIT_HINT,
   buildAuthoringContract,
   buildHostCatalogDelta,
+  buildV2AuthoringContract,
   formatDiagnosticsForAgent,
   formatSurfaceInbound,
   measureContract,
@@ -47,6 +49,14 @@ describe("@sprout/core/ax: buildAuthoringContract", () => {
     const withCatalog = buildAuthoringContract({ componentNames: ["Card", "Button", "Input"] });
     expect(withCatalog).toContain(buildHostCatalogDelta(["Card", "Button", "Input"]));
     expect(withCatalog).toContain("Card, Button, Input.");
+    expect(base).toContain("very top of the file");
+
+    // V2 authoring contract explicitly instructs header-only static declarations and stays <= 650 estTokens
+    const v2 = buildV2AuthoringContract({ componentNames: ["Card", "Button", "Popover"] });
+    expect(v2).toContain(CONTRACT_V2_B0);
+    expect(v2).toContain("very top of the file");
+    expect(v2).toContain("useShared(name)");
+    expect(measureContract(buildV2AuthoringContract()).estTokens).toBeLessThanOrEqual(650);
   });
 });
 

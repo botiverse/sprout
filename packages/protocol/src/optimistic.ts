@@ -232,8 +232,10 @@ export function projectOptimisticSnapshot(
   const pendingRedactedOps: LocalPendingOp[] = [];
   const rejectedLocalOps: RejectedLocalOp[] = [];
 
-  // Track local optimistic seq progression for `field` and `list` items so two queued ops
-  // sharing the same stale `ifSeq` reject the second locally instead of letting both pass.
+  // Track local optimistic global seq progression (matching reducer's `nextSeq = snapshot.seq + 1`)
+  // for `field` and `list` items so pipelined ops use server-accurate `ifSeq` and duplicate stale
+  // `ifSeq` ops reject the second locally instead of letting both pass.
+  let localGlobalSeq = safeSeq;
   const localFieldSeq = new Map<string, number>();
   const localItemSeq = new Map<string, number>();
 
@@ -343,6 +345,7 @@ export function projectOptimisticSnapshot(
       pendingStates.add(env.state);
       if (env.sourceNodeId) pendingNodeIds.add(env.sourceNodeId);
       pendingStageOps.push(rawOpEntry);
+      localGlobalSeq += 1;
       continue;
     }
 
@@ -372,6 +375,7 @@ export function projectOptimisticSnapshot(
       pendingStates.add(env.state);
       if (env.sourceNodeId) pendingNodeIds.add(env.sourceNodeId);
       pendingRedactedOps.push(rawOpEntry);
+      if (rawOpEntry.delayedRemove !== true) localGlobalSeq += 1;
       continue;
     }
 
@@ -412,7 +416,8 @@ export function projectOptimisticSnapshot(
           continue;
         }
         const val = typeof rawVal === "number" && Object.is(rawVal, -0) ? 0 : rawVal;
-        localFieldSeq.set(env.state, effectiveSeq + 1);
+        localGlobalSeq += 1;
+        localFieldSeq.set(env.state, localGlobalSeq);
         setOwnProp(states, env.state, { ...prev, value: val, updatedBy: actor.actorId });
         break;
       }
@@ -707,7 +712,8 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
-          localItemSeq.set(itemSeqKey, effectiveItemSeq + 1);
+          localGlobalSeq += 1;
+          localItemSeq.set(itemSeqKey, localGlobalSeq);
           setOwnProp(states, env.state, {
             ...prev,
             items: prev.items.map((it) =>
@@ -808,7 +814,8 @@ export function projectOptimisticSnapshot(
             continue;
           }
           const itemSeqKey = `${env.state}\0${existing.id}`;
-          localItemSeq.set(itemSeqKey, (localItemSeq.get(itemSeqKey) ?? existing.seq) + 1);
+          localGlobalSeq += 1;
+          localItemSeq.set(itemSeqKey, localGlobalSeq);
           setOwnProp(states, env.state, { ...prev, items: placed.items });
         } else {
           rejectedLocalOps.push({
@@ -863,6 +870,13 @@ export function projectOptimisticSnapshot(
       }
     }
 
+    if (
+      spec.kind !== "field" &&
+      !(spec.kind === "list" && (env.opType === "update" || env.opType === "move")) &&
+      rawOpEntry.delayedRemove !== true
+    ) {
+      localGlobalSeq += 1;
+    }
     pendingStates.add(env.state);
     if (env.sourceNodeId) pendingNodeIds.add(env.sourceNodeId);
   }

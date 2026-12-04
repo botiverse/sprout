@@ -42,18 +42,17 @@ function formatQuotedPrimitive(val: JsonPrimitive): string {
   return formatCanonicalPrimitive(val);
 }
 
-function formatStateSummary(
+const LOCK_SUFFIX = " [locked]";
+
+function formatStateSummaryBody(
   stateName: string,
   val: ViewerStateValue,
-  isLocked: boolean,
 ): string {
-  const lockSuffix = isLocked ? " [locked]" : "";
-
   switch (val.kind) {
     case "field": {
-      if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
+      if (val.redacted) return `${stateName}: (hidden)`;
       const rendered = val.value === null ? "(empty)" : formatQuotedPrimitive(val.value);
-      return `${stateName}: ${rendered}${lockSuffix}`;
+      return `${stateName}: ${rendered}`;
     }
 
     case "perUser": {
@@ -71,19 +70,19 @@ function formatStateSummary(
       if (pu.mine !== null) {
         parts.push(`yours=${formatQuotedPrimitive(pu.mine)}`);
       }
-      return `${stateName}: ${parts.join(" · ")}${lockSuffix}`;
+      return `${stateName}: ${parts.join(" · ")}`;
     }
 
     case "set": {
-      if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
+      if (val.redacted) return `${stateName}: (hidden)`;
       const joined =
         val.items.length > 0 ? val.items.map((v) => formatQuotedPrimitive(v)).join(", ") : "(empty)";
-      return `${stateName}: ${joined}${lockSuffix}`;
+      return `${stateName}: ${joined}`;
     }
 
     case "list": {
-      if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
-      if (val.items.length === 0) return `${stateName}: (0 items)${lockSuffix}`;
+      if (val.redacted) return `${stateName}: (hidden)`;
+      if (val.items.length === 0) return `${stateName}: (0 items)`;
       const preview = val.items
         .slice(0, 5)
         .map((it) => {
@@ -97,12 +96,12 @@ function formatStateSummary(
         })
         .join("; ");
       const more = val.items.length > 5 ? ` (+${val.items.length - 5} more)` : "";
-      return `${stateName}: ${val.items.length} items — ${preview}${more}${lockSuffix}`;
+      return `${stateName}: ${val.items.length} items — ${preview}${more}`;
     }
 
     case "counter": {
-      if (val.redacted) return `${stateName}: (hidden)${lockSuffix}`;
-      return `${stateName}: ${formatCanonicalNumber(val.value)}${lockSuffix}`;
+      if (val.redacted) return `${stateName}: (hidden)`;
+      return `${stateName}: ${formatCanonicalNumber(val.value)}`;
     }
 
     case "stage":
@@ -170,7 +169,16 @@ export function renderPlainTextFallback(
   for (const key of Object.keys(schema).sort(compareCodePoints)) {
     const val = Object.hasOwn(viewerSnapshot.states, key) ? viewerSnapshot.states[key] : undefined;
     if (!val) continue;
-    lines.push(truncateByCodePoints(formatStateSummary(key, val, locked.has(key)), maxLineLength));
+    const body = formatStateSummaryBody(key, val);
+    if (locked.has(key) && val.kind !== "stage") {
+      lines.push(
+        maxLineLength > LOCK_SUFFIX.length
+          ? `${truncateByCodePoints(body, maxLineLength - LOCK_SUFFIX.length)}${LOCK_SUFFIX}`
+          : truncateByCodePoints(`${body}${LOCK_SUFFIX}`, maxLineLength),
+      );
+    } else {
+      lines.push(truncateByCodePoints(body, maxLineLength));
+    }
   }
   return lines.join("\n");
 }

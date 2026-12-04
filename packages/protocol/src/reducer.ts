@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_COLLECTION_ITEMS,
+  IDENTIFIER_PATTERN,
   MAX_ORDER_KEY_LENGTH,
   MAX_SAFE_INT,
   MAX_SNAPSHOT_BYTES,
@@ -37,6 +38,7 @@ import type {
 import {
   canonicalJsonStringify,
   compareCodePoints,
+  hasLoneSurrogate,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -86,7 +88,12 @@ export function hasOnlyAllowedKeys(
 }
 
 function isNonEmptyId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 128;
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    !hasLoneSurrogate(value)
+  );
 }
 
 function isValidAnchor(value: unknown): value is string | null | undefined {
@@ -128,23 +135,38 @@ export function validateRequestEnvelope(
     return { ok: false, message: "Operation request contains unknown properties." };
   }
   if (!isNonEmptyId(raw.messageId)) {
-    return { ok: false, message: "`messageId` must be a non-empty string (<= 128 chars)." };
+    return { ok: false, message: "`messageId` must be a valid non-empty string (<= 128 chars)." };
   }
   if (!isNonEmptyId(raw.opId)) {
-    return { ok: false, message: "`opId` must be a non-empty string (<= 128 chars)." };
+    return { ok: false, message: "`opId` must be a valid non-empty string (<= 128 chars)." };
   }
-  if (typeof raw.state !== "string" || raw.state.length === 0 || !isSafeRecordKey(raw.state)) {
-    return { ok: false, message: "`state` must be a valid state name string." };
+  if (
+    typeof raw.state !== "string" ||
+    !IDENTIFIER_PATTERN.test(raw.state) ||
+    !isSafeRecordKey(raw.state)
+  ) {
+    return { ok: false, message: "`state` must be a valid state identifier (<= 48 ASCII identifier chars)." };
   }
   if (raw.ifSeq !== undefined && (!isSafeInt(raw.ifSeq) || raw.ifSeq < 0)) {
     return { ok: false, message: "`ifSeq` must be a non-negative safe integer when provided." };
   }
-  if (!isPlainObject(raw.op) || typeof raw.op.type !== "string" || raw.op.type.length === 0) {
-    return { ok: false, message: "`op` must be a plain object with a string `type`." };
+  if (
+    !isPlainObject(raw.op) ||
+    typeof raw.op.type !== "string" ||
+    raw.op.type.length === 0 ||
+    raw.op.type.length > 32 ||
+    hasLoneSurrogate(raw.op.type)
+  ) {
+    return { ok: false, message: "`op` must be a plain object with a valid string `type`." };
   }
   if (allowLocalFields) {
-    if (raw.sourceNodeId !== undefined && typeof raw.sourceNodeId !== "string") {
-      return { ok: false, message: "`sourceNodeId` must be a string when provided." };
+    if (
+      raw.sourceNodeId !== undefined &&
+      (typeof raw.sourceNodeId !== "string" ||
+        raw.sourceNodeId.length > 128 ||
+        hasLoneSurrogate(raw.sourceNodeId))
+    ) {
+      return { ok: false, message: "`sourceNodeId` must be a valid string when provided." };
     }
     if (raw.enqueuedAt !== undefined && (!isSafeInt(raw.enqueuedAt) || raw.enqueuedAt < 0)) {
       return { ok: false, message: "`enqueuedAt` must be a non-negative safe integer." };
@@ -385,8 +407,7 @@ export function applySharedOp(
     !isSafeInt(snapshot.seq) ||
     snapshot.seq < 0 ||
     !isPlainObject(ctx) ||
-    typeof ctx.actorId !== "string" ||
-    ctx.actorId.length === 0 ||
+    !isNonEmptyId(ctx.actorId) ||
     !isSafeInt(ctx.timestamp)
   ) {
     return {
@@ -492,7 +513,7 @@ export function applySharedOp(
       }
       anonymousTarget = spec.anonymous === true;
       const entryKey = anonymousTarget ? ctx.actorKey : ctx.actorId;
-      if (!entryKey || typeof entryKey !== "string" || !isSafeRecordKey(entryKey)) {
+      if (!isNonEmptyId(entryKey) || !isSafeRecordKey(entryKey)) {
         return {
           ok: false,
           code: "validation_failed",
@@ -803,9 +824,14 @@ export function applySharedOp(
         env.opType !== "advance" ||
         !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_STAGE_ADVANCE) ||
         typeof env.rawOp.to !== "string" ||
-        env.rawOp.to.length === 0
+        !IDENTIFIER_PATTERN.test(env.rawOp.to) ||
+        !isSafeRecordKey(env.rawOp.to)
       ) {
-        return { ok: false, code: "validation_failed", message: "Stage requires only `{ type: \"advance\", to: string }`." };
+        return {
+          ok: false,
+          code: "validation_failed",
+          message: 'Stage requires only `{ type: "advance", to }` with a valid stage identifier.',
+        };
       }
       const prev = currentStored as StoredStageState;
       const to = env.rawOp.to;

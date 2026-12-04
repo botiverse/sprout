@@ -14,6 +14,7 @@ export {
   escapeCanonicalChars,
   formatCanonicalNumber,
   formatCanonicalPrimitive,
+  hasLoneSurrogate,
   isSafeInt,
   isValidScalarValue,
   truncateByCodePoints,

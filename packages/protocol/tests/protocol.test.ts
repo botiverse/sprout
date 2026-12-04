@@ -13,6 +13,7 @@ import {
   formatCanonicalNumber,
   formatSharedStateForAgent,
   generateOrderKey,
+  hasLoneSurrogate,
   hasPersonalizedVisibility,
   isSafeSvgPaintValue,
   projectEventForViewer,
@@ -201,6 +202,110 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     if (!nullReqRes.ok) expect(nullReqRes.code).toBe("validation_failed");
 
     expect(validateSchemaUpgrade(null, schema).ok).toBe(false);
+    expect(validateSchemaUpgrade(schema, schema, [null], []).ok).toBe(false);
+    expect(validateSchemaUpgrade(schema, schema, 1, []).ok).toBe(false);
+    expect(validateSchemaUpgrade(schema, schema, {}, []).ok).toBe(false);
+  });
+
+  it("rejects lone UTF-16 surrogates in all values, wire IDs, and VNodes while accepting valid emoji pairs", () => {
+    expect(hasLoneSurrogate("\uD800")).toBe(true);
+    expect(hasLoneSurrogate("\uDC00")).toBe(true);
+    expect(hasLoneSurrogate("🚀")).toBe(false);
+
+    const schema: SharedSchema = {
+      tags: { kind: "set", value: "string<=20", write: "channelMembers" },
+      note: { kind: "field", value: "string<=40", write: "channelMembers" },
+      items: { kind: "list", item: { text: "string<=40" }, order: true, write: "channelMembers" },
+    };
+    const snap = createInitialSnapshot(schema);
+    const ctx = { actorId: "u1", isAuthor: true, isChannelMember: true, isAgent: false, timestamp: 1 };
+
+    const badRequests: SharedOpRequest[] = [
+      { messageId: "m1", state: "tags", op: { type: "add", value: "\uD800" }, opId: "o1" },
+      { messageId: "m1", state: "note", op: { type: "set", value: "a\uDC00b" }, opId: "o2" },
+      { messageId: "m1", state: "items", op: { type: "append", item: { text: "\uD800" } }, opId: "o3" },
+      { messageId: "m_\uD800", state: "tags", op: { type: "add", value: "ok" }, opId: "o4" },
+      { messageId: "m1", state: "tags", op: { type: "add", value: "ok" }, opId: "op_\uD800" },
+      { messageId: "m1", state: "items", op: { type: "remove", id: "id_\uD800" }, opId: "o6" },
+      { messageId: "m1", state: "items", op: { type: "append", item: { text: "ok" }, afterId: "a_\uD800" }, opId: "o7" },
+    ];
+    for (const req of badRequests) {
+      const r = applySharedOp(schema, snap, req, ctx);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.code).toBe("validation_failed");
+    }
+
+    const badGenId = applySharedOp(
+      schema,
+      snap,
+      { messageId: "m1", state: "items", op: { type: "append", item: { text: "ok" } }, opId: "o8" },
+      { ...ctx, generatedItemId: "item_\uD800" },
+    );
+    expect(badGenId.ok).toBe(false);
+
+    const goodEmoji = applySharedOp(
+      schema,
+      snap,
+      { messageId: "m1", state: "tags", op: { type: "add", value: "🚀" }, opId: "o9" },
+      ctx,
+    );
+    expect(goodEmoji.ok).toBe(true);
+
+    expect(
+      validateVNodeTree(
+        { id: "n0", tag: "Text", children: ["bad\uD800text"] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("rejects oversized state and stage.to identifiers without echoing megabyte input in error messages", () => {
+    const schema: SharedSchema = {
+      phase: { kind: "stage", stages: ["open", "closed"], advance: { "open->closed": "author" } },
+    };
+    const snap = createInitialSnapshot(schema);
+    const ctx = { actorId: "u1", isAuthor: true, isChannelMember: true, isAgent: false, timestamp: 1 };
+    const huge = "a".repeat(1_000_000);
+
+    const r1 = applySharedOp(
+      schema,
+      snap,
+      { messageId: "m1", state: huge, op: { type: "advance", to: "closed" }, opId: "o1" },
+      ctx,
+    );
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.code).toBe("validation_failed");
+      expect(r1.message.length).toBeLessThan(200);
+    }
+
+    const r2 = applySharedOp(
+      schema,
+      snap,
+      { messageId: "m1", state: "phase", op: { type: "advance", to: huge }, opId: "o2" },
+      ctx,
+    );
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.code).toBe("validation_failed");
+      expect(r2.message.length).toBeLessThan(200);
+    }
+  });
+
+  it("reserves [locked] suffix before truncating long fallback lines", () => {
+    const schema: SharedSchema = {
+      note: { kind: "field", value: "string<=400", initial: "a".repeat(300), write: "author" },
+      phase: { kind: "stage", stages: ["open", "closed"], initial: "closed", advance: { "open->closed": "author" }, locks: { closed: ["note"] } },
+    };
+    const vs = projectSnapshotForViewer(schema, createInitialSnapshot(schema), {
+      viewerId: "u1",
+      isAuthor: true,
+      isAgent: false,
+    });
+    const fb = renderPlainTextFallback(schema, vs);
+    const noteLine = fb.split("\n")[0]!;
+    expect(countCodePoints(noteLine)).toBe(240);
+    expect(noteLine.endsWith("… [locked]")).toBe(true);
   });
 
   it("enforces 64 KiB canonical snapshot_too_large limit", () => {

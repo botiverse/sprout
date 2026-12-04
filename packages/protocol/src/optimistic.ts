@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_COLLECTION_ITEMS,
+  IDENTIFIER_PATTERN,
   MAX_SAFE_INT,
   MIN_SAFE_INT,
   PROTOCOL_VERSION,
@@ -11,10 +12,12 @@ import {
   hasOnlyAllowedKeys,
   validateRequestEnvelope,
 } from "./reducer.js";
+import type { EnvelopeValidationResult } from "./reducer.js";
 import type {
   ActorIdentity,
   LocalPendingOp,
   SharedSchema,
+  SharedStateSpec,
   StoredListItem,
   ViewerCounterState,
   ViewerFieldState,
@@ -28,8 +31,10 @@ import type {
 import {
   compareCodePoints,
   formatCanonicalPrimitive,
+  hasLoneSurrogate,
   isPlainObject,
   isSafeInt,
+  isSafeRecordKey,
   isValidScalarValue,
   setOwnProp,
   validateObjectValue,
@@ -45,7 +50,12 @@ const OP_KEYS_COUNTER_ADD: ReadonlySet<string> = new Set(["type", "delta"]);
 const OP_KEYS_STAGE_ADVANCE: ReadonlySet<string> = new Set(["type", "to"]);
 
 function isNonEmptyId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 128;
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    !hasLoneSurrogate(value)
+  );
 }
 
 function isValidAnchor(value: unknown): value is string | null | undefined {
@@ -68,6 +78,11 @@ export interface OptimisticProjection {
   readonly pendingNodeIds: readonly string[];
   /** Stage operations waiting for server confirmation (never applied optimistically). */
   readonly pendingStageOps: readonly LocalPendingOp[];
+  /**
+   * Operations targeting a `redacted: true` state that passed static shape/lock/permission checks
+   * and wait for authoritative server confirmation without computing on redacted placeholders.
+   */
+  readonly pendingRedactedOps: readonly LocalPendingOp[];
   /** Pending ops rejected immediately by local schema/permission/ownership/ifSeq/lock validation. */
   readonly rejectedLocalOps: readonly RejectedLocalOp[];
 }
@@ -85,16 +100,110 @@ function mapToOwnRecord(map: Map<string, number>): Record<string, number> {
 }
 
 /**
+ * Validates static op shape and value schema for ops targeting a `redacted: true` state,
+ * without touching redacted placeholder data (so we never produce bogus values or false `not_found`).
+ */
+function validateStaticOpForRedactedState(
+  spec: SharedStateSpec,
+  env: Extract<EnvelopeValidationResult, { ok: true }>,
+): string | null {
+  switch (spec.kind) {
+    case "field": {
+      if (
+        env.opType !== "set" ||
+        !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) ||
+        !Object.hasOwn(env.rawOp, "value")
+      ) {
+        return 'Field requires `{ type: "set", value }` with no extra keys.';
+      }
+      if (env.rawOp.value !== null && !isValidScalarValue(spec.value, env.rawOp.value)) {
+        return "Field value fails schema validation.";
+      }
+      return null;
+    }
+    case "set": {
+      if (
+        (env.opType !== "add" && env.opType !== "remove") ||
+        !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_SET_VALUE) ||
+        !Object.hasOwn(env.rawOp, "value") ||
+        !isValidScalarValue(spec.value, env.rawOp.value)
+      ) {
+        return "Set op fails schema validation.";
+      }
+      return null;
+    }
+    case "list": {
+      if (env.opType === "append") {
+        if (
+          !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_APPEND) ||
+          !isValidAnchor(env.rawOp.afterId) ||
+          !isValidAnchor(env.rawOp.beforeId)
+        ) {
+          return "Invalid list `append` shape or anchor.";
+        }
+        if (!spec.order && (env.rawOp.afterId !== undefined || env.rawOp.beforeId !== undefined)) {
+          return "Anchors require order: true.";
+        }
+        if (!validateObjectValue(spec.item, env.rawOp.item)) {
+          return "List item fails schema validation.";
+        }
+        return null;
+      }
+      if (env.opType === "update") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_UPDATE) || !isNonEmptyId(env.rawOp.id)) {
+          return "Invalid list `update` shape.";
+        }
+        if (!validateObjectValue(spec.item, env.rawOp.item)) {
+          return "List item update fails schema validation.";
+        }
+        return null;
+      }
+      if (env.opType === "remove") {
+        if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_REMOVE) || !isNonEmptyId(env.rawOp.id)) {
+          return "Invalid list `remove` shape.";
+        }
+        return null;
+      }
+      if (env.opType === "move") {
+        if (
+          !spec.order ||
+          !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_LIST_MOVE) ||
+          !isNonEmptyId(env.rawOp.id) ||
+          !isValidAnchor(env.rawOp.afterId) ||
+          !isValidAnchor(env.rawOp.beforeId)
+        ) {
+          return "Invalid list `move` shape or ordering disabled.";
+        }
+        return null;
+      }
+      return "Unsupported list op.";
+    }
+    case "counter": {
+      if (
+        env.opType !== "add" ||
+        !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_COUNTER_ADD) ||
+        !isSafeInt(env.rawOp.delta)
+      ) {
+        return 'Counter `add` requires only `{ type: "add", delta: safeInt }`.';
+      }
+      return null;
+    }
+    default:
+      return "Unsupported redacted op.";
+  }
+}
+
+/**
  * Deterministically overlays client-local pending operations onto the latest
  * server-confirmed `ViewerSnapshot`, applying the EXACT same envelope, lock,
- * permission (`write` / `itemWrite`), `ifSeq`, value, bounds, and deterministic
- * ordered-list rebalance rules as `applySharedOp`.
+ * permission (`write` / `itemWrite`), local `ifSeq` progression, value, bounds,
+ * and deterministic ordered-list rebalance rules as `applySharedOp`.
  *
- * Only the 64 KiB `snapshot_too_large` budget remains strictly server-authoritative
- * because a viewer holds only a visibility-filtered `ViewerSnapshot`.
- *
- * Per raft-design rules:
+ * Special server-authoritative cases:
  * - `stage.advance` is NEVER applied optimistically (recorded in `pendingStageOps` only).
+ * - Operations targeting `redacted: true` states NEVER mutate redacted placeholders or fail
+ *   with false `not_found`/`over_max` (recorded in `pendingRedactedOps` to wait for server).
+ * - The 64 KiB `snapshot_too_large` budget remains server-authoritative.
  * - Never throws on any input.
  */
 export function projectOptimisticSnapshot(
@@ -120,7 +229,13 @@ export function projectOptimisticSnapshot(
   const pendingStates = new Set<string>();
   const pendingNodeIds = new Set<string>();
   const pendingStageOps: LocalPendingOp[] = [];
+  const pendingRedactedOps: LocalPendingOp[] = [];
   const rejectedLocalOps: RejectedLocalOp[] = [];
+
+  // Track local optimistic seq progression for `field` and `list` items so two queued ops
+  // sharing the same stale `ifSeq` reject the second locally instead of letting both pass.
+  const localFieldSeq = new Map<string, number>();
+  const localItemSeq = new Map<string, number>();
 
   if (!isPlainObject(schema) || !Array.isArray(pendingOps) || !isPlainObject(actor)) {
     return {
@@ -133,14 +248,19 @@ export function projectOptimisticSnapshot(
       pendingStates: [],
       pendingNodeIds: [],
       pendingStageOps: [],
+      pendingRedactedOps: [],
       rejectedLocalOps: [],
     };
   }
 
   for (const rawOpEntry of pendingOps) {
     const rawObj = isPlainObject(rawOpEntry) ? rawOpEntry : null;
-    const safeOpId = rawObj && typeof rawObj.opId === "string" ? rawObj.opId : "";
-    const safeState = rawObj && typeof rawObj.state === "string" ? rawObj.state : "";
+    const safeOpId =
+      rawObj && isNonEmptyId(rawObj.opId) ? rawObj.opId : "";
+    const safeState =
+      rawObj && typeof rawObj.state === "string" && IDENTIFIER_PATTERN.test(rawObj.state)
+        ? rawObj.state
+        : "";
 
     const env = validateRequestEnvelope(rawOpEntry, true);
     if (!env.ok) {
@@ -190,13 +310,14 @@ export function projectOptimisticSnapshot(
         env.opType !== "advance" ||
         !hasOnlyAllowedKeys(env.rawOp, OP_KEYS_STAGE_ADVANCE) ||
         typeof env.rawOp.to !== "string" ||
-        env.rawOp.to.length === 0
+        !IDENTIFIER_PATTERN.test(env.rawOp.to) ||
+        !isSafeRecordKey(env.rawOp.to)
       ) {
         rejectedLocalOps.push({
           opId: env.opId,
           state: env.state,
           code: "validation_failed",
-          message: "Stage requires only `{ type: \"advance\", to: string }`.",
+          message: 'Stage requires only `{ type: "advance", to }` with a valid stage identifier.',
         });
         continue;
       }
@@ -235,6 +356,25 @@ export function projectOptimisticSnapshot(
       continue;
     }
 
+    // Never compute local optimistic values against `redacted: true` placeholder states;
+    // validate static shape/schema and wait for the authoritative server response instead.
+    if ("redacted" in current && current.redacted === true) {
+      const staticErr = validateStaticOpForRedactedState(spec, env);
+      if (staticErr !== null) {
+        rejectedLocalOps.push({
+          opId: env.opId,
+          state: env.state,
+          code: "validation_failed",
+          message: staticErr,
+        });
+        continue;
+      }
+      pendingStates.add(env.state);
+      if (env.sourceNodeId) pendingNodeIds.add(env.sourceNodeId);
+      pendingRedactedOps.push(rawOpEntry);
+      continue;
+    }
+
     switch (spec.kind) {
       case "field": {
         const prev = current as ViewerFieldState;
@@ -247,16 +387,17 @@ export function projectOptimisticSnapshot(
             opId: env.opId,
             state: env.state,
             code: "validation_failed",
-            message: "Field requires `{ type: \"set\", value }` with no extra keys.",
+            message: 'Field requires `{ type: "set", value }` with no extra keys.',
           });
           continue;
         }
-        if (env.ifSeq !== undefined && env.ifSeq !== prev.seq) {
+        const effectiveSeq = localFieldSeq.get(env.state) ?? prev.seq;
+        if (env.ifSeq !== undefined && env.ifSeq !== effectiveSeq) {
           rejectedLocalOps.push({
             opId: env.opId,
             state: env.state,
             code: "conflict",
-            message: `Field "${env.state}" is at seq ${prev.seq} (expected ${env.ifSeq}).`,
+            message: `Field "${env.state}" is at seq ${effectiveSeq} (expected ${env.ifSeq}).`,
           });
           continue;
         }
@@ -271,6 +412,7 @@ export function projectOptimisticSnapshot(
           continue;
         }
         const val = typeof rawVal === "number" && Object.is(rawVal, -0) ? 0 : rawVal;
+        localFieldSeq.set(env.state, effectiveSeq + 1);
         setOwnProp(states, env.state, { ...prev, value: val, updatedBy: actor.actorId });
         break;
       }
@@ -544,12 +686,14 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
-          if (env.ifSeq !== undefined && env.ifSeq !== existing.seq) {
+          const itemSeqKey = `${env.state}\0${existing.id}`;
+          const effectiveItemSeq = localItemSeq.get(itemSeqKey) ?? existing.seq;
+          if (env.ifSeq !== undefined && env.ifSeq !== effectiveItemSeq) {
             rejectedLocalOps.push({
               opId: env.opId,
               state: env.state,
               code: "conflict",
-              message: `List item "${existing.id}" is at seq ${existing.seq} (expected ${env.ifSeq}).`,
+              message: `List item "${existing.id}" is at seq ${effectiveItemSeq} (expected ${env.ifSeq}).`,
             });
             continue;
           }
@@ -563,6 +707,7 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
+          localItemSeq.set(itemSeqKey, effectiveItemSeq + 1);
           setOwnProp(states, env.state, {
             ...prev,
             items: prev.items.map((it) =>
@@ -662,6 +807,8 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
+          const itemSeqKey = `${env.state}\0${existing.id}`;
+          localItemSeq.set(itemSeqKey, (localItemSeq.get(itemSeqKey) ?? existing.seq) + 1);
           setOwnProp(states, env.state, { ...prev, items: placed.items });
         } else {
           rejectedLocalOps.push({
@@ -686,7 +833,7 @@ export function projectOptimisticSnapshot(
             opId: env.opId,
             state: env.state,
             code: "validation_failed",
-            message: "Counter `add` requires only `{ type: \"add\", delta: safeInt }`.",
+            message: 'Counter `add` requires only `{ type: "add", delta: safeInt }`.',
           });
           continue;
         }
@@ -730,6 +877,7 @@ export function projectOptimisticSnapshot(
     pendingStates: sortStrings(pendingStates),
     pendingNodeIds: sortStrings(pendingNodeIds),
     pendingStageOps,
+    pendingRedactedOps,
     rejectedLocalOps,
   };
 }

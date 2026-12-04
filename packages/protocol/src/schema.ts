@@ -21,6 +21,7 @@ import type {
 import {
   checkAllowedKeys,
   compareCodePoints,
+  hasLoneSurrogate,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -69,11 +70,11 @@ function validateWriteRule(
     }
     for (let i = 0; i < raw.users.length; i++) {
       const u = raw.users[i];
-      if (typeof u !== "string" || u.trim().length === 0 || u.length > 128) {
+      if (typeof u !== "string" || u.trim().length === 0 || u.length > 128 || hasLoneSurrogate(u)) {
         diagnostics.push({
           path: `${path}.users[${i}]`,
           code: "INVALID_WRITE_RULE",
-          message: "Each entry in `write.users` must be a non-empty user ID string.",
+          message: "Each entry in `write.users` must be a valid non-empty user ID string.",
         });
         return false;
       }

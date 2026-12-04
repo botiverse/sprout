@@ -33,7 +33,8 @@ const ENTRIES_VISIBILITY_RANK: Readonly<Record<"none" | "recent" | "all", number
 /**
  * Checks whether `next` permits at least every actor permitted by `prev`.
  * Widening (e.g. `author` -> `channelMembers`, `users:[a]` -> `users:[a,b]`) is allowed;
- * tightening (e.g. `channelMembers` -> `author`, removing a user) is forbidden.
+ * tightening (e.g. `channelMembers` -> `author`, `author` -> `agent`, `author` -> `{users:[...]}`,
+ * removing a user) is forbidden.
  */
 function isWriteRuleCompatibleUpgrade(prev: WriteRule, next: WriteRule): boolean {
   if (prev === next) return true;
@@ -48,19 +49,25 @@ function isWriteRuleCompatibleUpgrade(prev: WriteRule, next: WriteRule): boolean
   return false;
 }
 
-/**
- * Returns all stages strictly reachable from `start` via 1 or more edges in `spec.advance`.
- */
-function strictlyReachableStages(spec: StageStateSpec, start: string): Set<string> {
-  const adj = new Map<string, string[]>();
+function buildAdjacencyMap(spec: StageStateSpec): Map<string, Set<string>> {
+  const adj = new Map<string, Set<string>>();
+  for (const s of spec.stages) {
+    adj.set(s, new Set<string>());
+  }
   for (const edge of Object.keys(spec.advance)) {
     const [src, dst] = edge.split("->");
     if (!src || !dst) continue;
-    const list = adj.get(src);
-    if (list) list.push(dst);
-    else adj.set(src, [dst]);
+    const set = adj.get(src);
+    if (set) set.add(dst);
+    else adj.set(src, new Set([dst]));
   }
+  return adj;
+}
 
+/**
+ * Returns all stages strictly reachable from `start` via 1 or more edges in `adj`.
+ */
+function strictlyReachableStages(adj: Map<string, Set<string>>, start: string): Set<string> {
   const visited = new Set<string>();
   const queue: string[] = [];
   for (const first of adj.get(start) ?? []) {
@@ -81,9 +88,9 @@ function strictlyReachableStages(spec: StageStateSpec, start: string): Set<strin
   return visited;
 }
 
-function isTargetLockedInStage(spec: StageStateSpec, stageName: string, target: string): boolean {
-  if (!spec.locks || !Object.hasOwn(spec.locks, stageName)) return false;
-  return spec.locks[stageName]!.includes(target);
+function getStageLockSet(spec: StageStateSpec, stageName: string): Set<string> {
+  if (!spec.locks || !Object.hasOwn(spec.locks, stageName)) return new Set<string>();
+  return new Set(spec.locks[stageName]!);
 }
 
 interface NormalizedWakeTriggers {
@@ -99,7 +106,7 @@ function collectWakeTriggers(
   const advance = new Set<string>();
   const opWildcard = new Set<string>();
   const opSpecific = new Set<string>();
-  if (!rules) return { advance, opWildcard, opSpecific };
+  if (!Array.isArray(rules)) return { advance, opWildcard, opSpecific };
 
   for (const rule of rules) {
     if (rule.on === "advance") {
@@ -121,18 +128,19 @@ function collectWakeTriggers(
 }
 
 /**
- * Verifies message-edit compatibility (never throws on any input, including `null`).
+ * Verifies message-edit compatibility (never throws on any input, including `null` or malformed wake rules).
  *
  * An updated Sprout declaration may only add new states or safely relax limits/write permissions.
  * It MUST NEVER:
  * - remove existing states or change their kind
  * - change `read` visibility or relax `perUser` `entries` / `aggregate` (retroactively exposing submissions)
  * - flip `anonymous` or `list.order`
- * - tighten `write` / `itemWrite` permissions or value/size limits
- * - remove `stage.locks` targets, introduce an unlocked successor escaping a locked stage
- *   (e.g. `closed->reopened` without preserving locks), or reopen any previously irreversible
- *   stage relationship (even if the original forward edge was deleted)
- * - add new agent wake triggers not already disclosed in `prevWake`
+ * - tighten `write` / `itemWrite` / `stage.advance` permissions, or delete an existing `stage.advance` edge
+ * - modify `stage.locks` on any existing stage (neither removing nor adding locks; new stages may declare locks)
+ * - add any outgoing edge to a stage that was terminal (0 outgoing edges) in `prev`, regardless of locks
+ * - reopen any previously irreversible stage relationship or escape a locked stage to an unlocked successor
+ * - change `stage.initial`, `stage.stages[0]`, or `stage.successStages`
+ * - add or widen agent wake triggers not already disclosed in `prevWake`
  */
 export function validateSchemaUpgrade(
   prev: unknown,
@@ -368,50 +376,117 @@ export function validateSchemaUpgrade(
           }
         }
 
-        // Precompute reachability maps for prev and next.
-        const prevReachMap = new Map<string, Set<string>>();
-        const nextReachMap = new Map<string, Set<string>>();
-        for (const s of prevSpec.stages) {
-          prevReachMap.set(s, strictlyReachableStages(prevSpec, s));
-          if (n.stages.includes(s)) {
-            nextReachMap.set(s, strictlyReachableStages(n, s));
+        // 1. `initial` and `stages[0]` are immutable across edits.
+        const prevEffectiveInitial = prevSpec.initial ?? prevSpec.stages[0];
+        const nextEffectiveInitial = n.initial ?? n.stages[0];
+        if (prevSpec.stages[0] !== n.stages[0] || prevEffectiveInitial !== nextEffectiveInitial) {
+          diagnostics.push({
+            path: `${path}.initial`,
+            code: "INCOMPATIBLE_INITIAL_CHANGED",
+            message: `Cannot change \`initial\` or \`stages[0]\` on existing stage "${key}".`,
+          });
+        }
+
+        // 2. `successStages` cannot be modified or deleted.
+        const prevSuccess = new Set(prevSpec.successStages ?? []);
+        const nextSuccess = new Set(n.successStages ?? []);
+        if (
+          prevSuccess.size !== nextSuccess.size ||
+          Array.from(prevSuccess).some((s) => !nextSuccess.has(s))
+        ) {
+          diagnostics.push({
+            path: `${path}.successStages`,
+            code: "INCOMPATIBLE_SUCCESS_STAGES_CHANGED",
+            message: `Cannot modify or remove \`successStages\` on existing stage "${key}".`,
+          });
+        }
+
+        // 3. `advance[edge]`: existing edges cannot be deleted or have their write rule tightened.
+        for (const [edge, prevRule] of Object.entries(prevSpec.advance)) {
+          if (!Object.hasOwn(n.advance, edge)) {
+            diagnostics.push({
+              path: `${path}.advance.${edge}`,
+              code: "INCOMPATIBLE_ADVANCE_TIGHTENED",
+              message: `Cannot delete existing stage transition "${edge}" on "${key}".`,
+            });
+          } else if (!isWriteRuleCompatibleUpgrade(prevRule, n.advance[edge]!)) {
+            diagnostics.push({
+              path: `${path}.advance.${edge}`,
+              code: "INCOMPATIBLE_ADVANCE_TIGHTENED",
+              message: `Cannot tighten permission on existing stage transition "${edge}" on "${key}".`,
+            });
           }
         }
 
-        // 1. Existing locks must stay locked in the stage AND in every newly reachable successor stage.
-        //    Blocks removing locks, deleting `open->closed` + adding `closed->open`, AND adding an
-        //    unlocked successor `closed->reopened` after anonymous keys may already have been destroyed.
-        if (prevSpec.locks) {
-          for (const [stageName, prevLockedTargets] of Object.entries(prevSpec.locks)) {
-            const prevReach = prevReachMap.get(stageName) ?? new Set<string>();
-            const nextReach = nextReachMap.get(stageName) ?? new Set<string>();
+        const prevAdj = buildAdjacencyMap(prevSpec);
+        const nextAdj = buildAdjacencyMap(n);
+        const prevReachMap = new Map<string, Set<string>>();
+        const nextReachMap = new Map<string, Set<string>>();
+        for (const s of prevSpec.stages) {
+          prevReachMap.set(s, strictlyReachableStages(prevAdj, s));
+          if (n.stages.includes(s)) {
+            nextReachMap.set(s, strictlyReachableStages(nextAdj, s));
+          }
+        }
 
-            for (const target of prevLockedTargets) {
-              if (!isTargetLockedInStage(n, stageName, target)) {
+        // 4. Terminal stages in `prev` (0 outgoing edges) cannot gain outgoing edges in `next`
+        //    regardless of locks — finalized outcomes cannot be overturned by editing the card.
+        for (const s of prevSpec.stages) {
+          const prevOut = prevAdj.get(s)?.size ?? 0;
+          const nextOut = nextAdj.get(s)?.size ?? 0;
+          if (prevOut === 0 && nextOut > 0) {
+            diagnostics.push({
+              path: `${path}.advance`,
+              code: "INCOMPATIBLE_TERMINAL_STAGE_REOPENED",
+              message: `Terminal stage "${s}" had no outgoing edges and cannot gain new transitions.`,
+            });
+          }
+        }
+
+        // 5. Existing stages MUST keep their exact `locks` unchanged (neither removing nor adding
+        //    locks, preventing early `afterClose` disclosure or retroactive write lockouts); newly
+        //    added stages may declare locks and must preserve locks from any locked predecessor.
+        for (const stageName of prevSpec.stages) {
+          const prevLocks = getStageLockSet(prevSpec, stageName);
+          const nextLocks = getStageLockSet(n, stageName);
+          const prevReach = prevReachMap.get(stageName) ?? new Set<string>();
+          const nextReach = nextReachMap.get(stageName) ?? new Set<string>();
+
+          for (const target of prevLocks) {
+            if (!nextLocks.has(target)) {
+              diagnostics.push({
+                path: `${path}.locks.${stageName}`,
+                code: "INCOMPATIBLE_LOCK_REMOVED",
+                message: `Cannot remove lock on "${target}" in existing stage "${stageName}".`,
+              });
+            }
+
+            for (const successor of nextReach) {
+              if (getStageLockSet(n, successor).has(target)) continue;
+              const wasAlreadyUnlockedSuccessor =
+                prevReach.has(successor) && !getStageLockSet(prevSpec, successor).has(target);
+              if (!wasAlreadyUnlockedSuccessor) {
                 diagnostics.push({
-                  path: `${path}.locks.${stageName}`,
-                  code: "INCOMPATIBLE_LOCK_REMOVED",
-                  message: `Cannot remove lock on "${target}" in stage "${stageName}".`,
+                  path: `${path}.advance`,
+                  code: "INCOMPATIBLE_LOCK_ESCAPED",
+                  message: `Stage "${stageName}" locks "${target}", so newly reachable stage "${successor}" must also lock "${target}".`,
                 });
               }
+            }
+          }
 
-              for (const successor of nextReach) {
-                if (isTargetLockedInStage(n, successor, target)) continue;
-                const wasAlreadyUnlockedSuccessor =
-                  prevReach.has(successor) && !isTargetLockedInStage(prevSpec, successor, target);
-                if (!wasAlreadyUnlockedSuccessor) {
-                  diagnostics.push({
-                    path: `${path}.advance`,
-                    code: "INCOMPATIBLE_LOCK_ESCAPED",
-                    message: `Stage "${stageName}" locks "${target}", so newly reachable stage "${successor}" must also lock "${target}".`,
-                  });
-                }
-              }
+          for (const target of nextLocks) {
+            if (!prevLocks.has(target)) {
+              diagnostics.push({
+                path: `${path}.locks.${stageName}`,
+                code: "INCOMPATIBLE_LOCK_ADDED",
+                message: `Cannot add new lock on "${target}" to existing stage "${stageName}".`,
+              });
             }
           }
         }
 
-        // 2. Every previously irreversible stage relationship (a can reach b, b cannot return to a)
+        // 6. Every previously irreversible stage relationship (a can reach b, b cannot return to a)
         //    must stay non-returnable in `next` — even if `next` deleted the original `a->b` edge.
         for (const a of prevSpec.stages) {
           const prevReachA = prevReachMap.get(a)!;
@@ -432,11 +507,13 @@ export function validateSchemaUpgrade(
     }
   }
 
-  // Wake rule upgrade check: validate both sets and forbid adding new wake triggers on edit.
+  // Wake rule upgrade check: validate both sets first and NEVER inspect unvalidated arrays.
   if (prevWake !== undefined || nextWake !== undefined) {
+    let prevWakeOk = true;
     if (prevWake !== undefined) {
       const prevWakeCheck = validateWakeRules(prevSchema, prevWake);
       if (!prevWakeCheck.ok) {
+        prevWakeOk = false;
         for (const d of prevWakeCheck.diagnostics) {
           diagnostics.push({
             path: `prev.${d.path}`,
@@ -451,7 +528,7 @@ export function validateSchemaUpgrade(
       for (const d of nextWakeCheck.diagnostics) {
         diagnostics.push(d);
       }
-    } else if (nextWake !== undefined) {
+    } else if (prevWakeOk && nextWake !== undefined) {
       const prevTriggers = collectWakeTriggers(
         prevSchema,
         prevWake as readonly WakeRule[] | undefined,

@@ -11,7 +11,7 @@ import type {
   VNodeCatalogPolicy,
   VNodePropSchema,
 } from "./types.js";
-import { compareCodePoints, isPlainObject } from "./value.js";
+import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
 
 /** Controlled SVG tags permitted in Tier 1 VNode trees (no script/foreignObject/use/SMIL/image). */
 export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -122,7 +122,7 @@ const ALLOWED_VNODE_ELEMENT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export function isSafeHttpUrl(raw: string): boolean {
-  if (raw.length === 0 || raw.length > 2_048) return false;
+  if (raw.length === 0 || raw.length > 2_048 || hasLoneSurrogate(raw)) return false;
   for (let i = 0; i < raw.length; i++) {
     const code = raw.charCodeAt(i);
     if (
@@ -191,7 +191,7 @@ function isSafeSvgPropValue(key: string, value: unknown): boolean {
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value === "boolean") return true;
   if (typeof value !== "string") return false;
-  if (value.length > 8_192) return false;
+  if (value.length > 8_192 || hasLoneSurrogate(value)) return false;
 
   if (key === "clipPath") {
     return value.length <= MAX_SVG_PAINT_LENGTH && SAFE_LOCAL_URL_REF_RE.test(value);
@@ -217,11 +217,15 @@ function validateCatalogPropValue(
   diagnostics: SchemaDiagnostic[],
 ): void {
   if (propSchema === "string") {
-    if (typeof value !== "string" || value.length > MAX_VNODE_STRING_PROP_LENGTH) {
+    if (
+      typeof value !== "string" ||
+      value.length > MAX_VNODE_STRING_PROP_LENGTH ||
+      hasLoneSurrogate(value)
+    ) {
       diagnostics.push({
         path,
         code: "INVALID_VNODE_PROP_VALUE",
-        message: `Prop "${key}" must be a string (<= ${MAX_VNODE_STRING_PROP_LENGTH} chars).`,
+        message: `Prop "${key}" must be a valid Unicode string (<= ${MAX_VNODE_STRING_PROP_LENGTH} chars).`,
       });
     }
     return;
@@ -289,7 +293,9 @@ function validateCatalogPropValue(
       const item = value[i];
       const valid =
         elemType === "string"
-          ? typeof item === "string" && item.length <= MAX_VNODE_STRING_PROP_LENGTH
+          ? typeof item === "string" &&
+            item.length <= MAX_VNODE_STRING_PROP_LENGTH &&
+            !hasLoneSurrogate(item)
           : elemType === "number"
             ? typeof item === "number" && Number.isFinite(item)
             : typeof item === "boolean";
@@ -364,7 +370,16 @@ export function validateVNodeTree(
       return;
     }
 
-    if (typeof node === "string") return;
+    if (typeof node === "string") {
+      if (hasLoneSurrogate(node)) {
+        diagnostics.push({
+          path,
+          code: "INVALID_VNODE",
+          message: "Text VNode contains an unpaired UTF-16 surrogate.",
+        });
+      }
+      return;
+    }
 
     if (!isPlainObject(node)) {
       diagnostics.push({

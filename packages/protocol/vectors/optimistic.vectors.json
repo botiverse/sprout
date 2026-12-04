@@ -63,6 +63,7 @@
         "pendingStates": ["items", "phase", "vote"],
         "pendingNodeIds": ["n_close", "n_list", "n_vote"],
         "pendingStageOpIds": ["p4"],
+        "pendingRedactedOpIds": [],
         "rejectedLocalOps": [{ "opId": "p1", "state": "spots", "code": "over_max" }]
       }
     },
@@ -112,6 +113,7 @@
         "pendingStates": [],
         "pendingNodeIds": [],
         "pendingStageOpIds": [],
+        "pendingRedactedOpIds": [],
         "rejectedLocalOps": [{ "opId": "p5", "state": "items", "code": "stage_locked" }]
       }
     },
@@ -170,6 +172,7 @@
         "pendingStates": [],
         "pendingNodeIds": [],
         "pendingStageOpIds": [],
+        "pendingRedactedOpIds": [],
         "rejectedLocalOps": [
           { "opId": "e1", "state": "phase", "code": "not_writer" },
           { "opId": "e2", "state": "items", "code": "not_writer" },
@@ -238,7 +241,103 @@
         "pendingStates": ["items"],
         "pendingNodeIds": [],
         "pendingStageOpIds": [],
+        "pendingRedactedOpIds": [],
         "rejectedLocalOps": []
+      }
+    },
+    {
+      "id": "opt-05-redacted-states-wait-for-server-without-mutating-placeholders",
+      "actor": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false },
+      "confirmed": {
+        "protocolVersion": 2,
+        "seq": 5,
+        "lockedStates": [],
+        "states": {
+          "title": { "kind": "field", "value": "Poll", "seq": 0, "updatedBy": null },
+          "spots": { "kind": "counter", "value": 0, "seq": 5, "redacted": true },
+          "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+          "items": { "kind": "list", "items": [], "seq": 5, "redacted": true },
+          "phase": { "kind": "stage", "current": "open", "seq": 0, "updatedBy": null }
+        }
+      },
+      "pendingOps": [
+        { "messageId": "m1", "state": "spots", "op": { "type": "add", "delta": 2 }, "opId": "rd1", "sourceNodeId": "n_sec_cnt", "enqueuedAt": 1 },
+        { "messageId": "m1", "state": "items", "op": { "type": "update", "id": "i1", "item": { "text": "Ok" } }, "opId": "rd2", "sourceNodeId": "n_sec_list", "enqueuedAt": 2 }
+      ],
+      "expectProjection": {
+        "snapshot": {
+          "protocolVersion": 2,
+          "seq": 5,
+          "lockedStates": [],
+          "states": {
+            "title": { "kind": "field", "value": "Poll", "seq": 0, "updatedBy": null },
+            "spots": { "kind": "counter", "value": 0, "seq": 5, "redacted": true },
+            "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+            "items": { "kind": "list", "items": [], "seq": 5, "redacted": true },
+            "phase": { "kind": "stage", "current": "open", "seq": 0, "updatedBy": null }
+          }
+        },
+        "pendingStates": ["items", "spots"],
+        "pendingNodeIds": ["n_sec_cnt", "n_sec_list"],
+        "pendingStageOpIds": [],
+        "pendingRedactedOpIds": ["rd1", "rd2"],
+        "rejectedLocalOps": []
+      }
+    },
+    {
+      "id": "opt-06-two-pending-ops-with-same-ifSeq-reject-second-conflict",
+      "actor": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false },
+      "confirmed": {
+        "protocolVersion": 2,
+        "seq": 2,
+        "lockedStates": [],
+        "states": {
+          "title": { "kind": "field", "value": "Initial", "seq": 2, "updatedBy": "u_alice" },
+          "spots": { "kind": "counter", "value": 1, "seq": 0 },
+          "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+          "items": {
+            "kind": "list",
+            "seq": 2,
+            "items": [
+              { "id": "i1", "value": { "text": "A" }, "owner": "u_alice", "seq": 2, "updatedBy": "u_alice", "orderKey": "a0" }
+            ]
+          },
+          "phase": { "kind": "stage", "current": "open", "seq": 0, "updatedBy": null }
+        }
+      },
+      "pendingOps": [
+        { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "First" }, "opId": "q1", "ifSeq": 2, "enqueuedAt": 1 },
+        { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "Second" }, "opId": "q2", "ifSeq": 2, "enqueuedAt": 2 },
+        { "messageId": "m1", "state": "items", "op": { "type": "update", "id": "i1", "item": { "text": "A1" } }, "opId": "q3", "ifSeq": 2, "enqueuedAt": 3 },
+        { "messageId": "m1", "state": "items", "op": { "type": "update", "id": "i1", "item": { "text": "A2" } }, "opId": "q4", "ifSeq": 2, "enqueuedAt": 4 }
+      ],
+      "expectProjection": {
+        "snapshot": {
+          "protocolVersion": 2,
+          "seq": 2,
+          "lockedStates": [],
+          "states": {
+            "title": { "kind": "field", "value": "First", "seq": 2, "updatedBy": "u_alice" },
+            "spots": { "kind": "counter", "value": 1, "seq": 0 },
+            "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+            "items": {
+              "kind": "list",
+              "seq": 2,
+              "items": [
+                { "id": "i1", "value": { "text": "A1" }, "owner": "u_alice", "seq": 2, "updatedBy": "u_alice", "orderKey": "a0" }
+              ]
+            },
+            "phase": { "kind": "stage", "current": "open", "seq": 0, "updatedBy": null }
+          }
+        },
+        "pendingStates": ["items", "title"],
+        "pendingNodeIds": [],
+        "pendingStageOpIds": [],
+        "pendingRedactedOpIds": [],
+        "rejectedLocalOps": [
+          { "opId": "q2", "state": "title", "code": "conflict" },
+          { "opId": "q4", "state": "items", "code": "conflict" }
+        ]
       }
     }
   ]

@@ -37,8 +37,8 @@ Any implementation in TypeScript, Go, Kotlin, or Swift MUST follow these exact r
 | DEL & C1 controls (`U+007F..U+009F`) | `\u00xx` | Escapes `U+0085` (NEL, split by Python `splitlines()`) and C1 terminal escapes |
 | `U+2028`, `U+2029` | `\u2028`, `\u2029` | Unicode Line/Paragraph Separator (JS & Python `splitlines()`) |
 | Bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) | `\uxxxx` | Blocks visual spoofing / Trojan Source reordering |
-| Lone UTF-16 surrogates (`U+D800..U+DFFF`, UTF-16 hosts only) | `\uxxxx` | Strict UTF-8 JSON decoders reject lone surrogates on parse; UTF-16 hosts escape them |
-| All other valid Unicode scalar values | Verbatim UTF-8 | Preserves CJK, emoji, and ASCII readability |
+| Lone UTF-16 surrogates (`U+D800..U+DFFF`) | **Rejected** at validation (`\uxxxx` defensive fallback in serializer only) | Unpaired surrogates are invalid UTF-8 and diverge across JS, Go (`U+FFFD`), and Swift (reject). All schema, value, wire-ID (`opId`/`messageId`/`id`/`afterId`/`beforeId`), and VNode validators MUST reject lone surrogates. |
+| All other valid Unicode scalar values | Verbatim UTF-8 | Preserves CJK, emoji (valid surrogate pairs), and ASCII readability |
 
 This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Unicode line-break characters (even under Python `str.splitlines()`), zero bidi overrides, and zero lone surrogates.
 
@@ -49,28 +49,41 @@ This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Uni
 ### 5. Plain-Text Fallback Anti-Spoofing & Code-Point Truncation
 - `renderPlainTextFallback` formats all user-controlled strings and `perUser` `counts` keys as canonical JSON string literals (`"..."`, using the rule 3 escape table), preventing inline spoofing of `[locked]`, `(empty)`, `(hidden)`, or fake counts like `yes=100, no`.
 - String length limits (`string<=N`) and fallback line truncation count Unicode scalar values (code points), never UTF-16 code units, so surrogate pairs (emoji) are never split.
+- When a state is locked, `renderPlainTextFallback` reserves the 9-code-point `" [locked]"` suffix BEFORE truncating the body so long values (e.g. 300 chars) never push the `[locked]` indicator off the end of the line.
 
 ### 6. Wire Validation Order, List Ownership & Deterministic Rebalancing
-- `applySharedOp` and `projectOptimisticSnapshot` NEVER throw on malformed inputs (`null`, arrays in `state`, missing `op`, unknown extra keys, invalid anchors).
+- `applySharedOp` and `projectOptimisticSnapshot` NEVER throw on malformed inputs (`null`, arrays in `state`, missing `op`, unknown extra keys, invalid anchors, lone surrogates).
 - Fixed authoritative validation order:
-  0. Strict envelope validation (plain object, allowed wire keys only, non-empty string `messageId`/`opId`/`state`, non-negative safe-int `ifSeq`, plain-object `op` with string `type`).
+  0. Strict envelope validation (plain object, allowed wire keys only, valid Unicode `messageId`/`opId` <= 128 chars, `state` matching `IDENTIFIER_PATTERN` <= 48 chars without echoing invalid input in errors, non-negative safe-int `ifSeq`, plain-object `op` with string `type` <= 32 chars).
   1. `opId` idempotency check.
   2. State existence (`validation_failed`).
   3. Stage lock check (`stage_locked`).
   4. Write permission check (`not_writer`).
-  5. Strict op-key whitelist (reconstructing a clean canonical `op` so unknown keys NEVER enter events), value/bounds validation, item existence & `itemWrite` ownership, `ifSeq` (`conflict`), and ordered-list placement.
+  5. Strict op-key whitelist (reconstructing a clean canonical `op` so unknown keys NEVER enter events), lone-surrogate & value/bounds validation, item existence & `itemWrite` ownership, `ifSeq` (`conflict`), `stage.advance` `to` identifier check (without echoing oversized input), and ordered-list placement.
   6. 64 KiB canonical snapshot byte budget (`snapshot_too_large`).
 - `list.move` uses `spec.write` (collaborative prioritization), while `list.update`/`list.remove` default to `itemWrite: "ownerOrAuthor"`.
 - Non-adjacent stale `(afterId, beforeId)` anchors resolve against `(afterId, actualNextOf(afterId))` so duplicate order keys never occur.
 - Whenever a generated fractional key exceeds `MAX_ORDER_KEY_LENGTH = 128` ASCII chars (or overflows fractional bounds), both server and optimistic projection **deterministically rebalance** all items in the list to sequential minimal keys (`a0`, `a1`, `a2`, ...) while preserving sibling items' `seq`, `owner`, and `updatedBy` (setting `rebalanced: true`). Repeated alternating moves can never brick a list.
 
-### 7. Visibility, Anonymity & Live-Event Privacy Model
+### 7. Schema Upgrade Compatibility (`validateSchemaUpgrade`)
+- Message-edit upgrades forbid removing states, changing `kind`/`read`/`anonymous`/`list.order`, relaxing `perUser` `entries` or `aggregate`, or tightening `write`/`itemWrite`/`stage.advance` rules or deleting `advance` edges.
+- Existing stages MUST retain exact `locks` (neither removing nor adding locks on existing stages; newly added stages may declare locks), `initial`/`stages[0]`, and `successStages`. Terminal stages in `prev` (0 outgoing edges) MUST NOT gain outgoing edges in `next`, regardless of locks.
+- **Intentional widening semantics**:
+  - `itemWrite: "ownerOrAuthor" -> "writers"` is **intentionally allowed**: only the message author can edit a Sprout declaration, and the author already holds `ownerOrAuthor` rights over all items; widening opens an existing list to collaborative wiki-style editing, whereas tightening `"writers" -> "ownerOrAuthor"` is forbidden.
+  - Widening `write` or `stage.advance` permissions while leaving `wake` rules unchanged is **intentionally allowed** (does not emit `INCOMPATIBLE_WAKE_ADDED`): the card's wake trigger contract itself is unchanged even though more actors are now permitted to write/advance.
+
+### 8. Visibility, Anonymity & Live-Event Privacy Model
 - `read: "author"` intentionally exposes aggregate `counts` to everyone when `aggregate: "count"`, while restricting individual `entries` to the author. Declare `aggregate: "none"` to hide counts from non-authors as well.
 - `read: "afterClose"` (blind poll) hides BOTH `counts` and `entries` until the locking stage is entered; only `mine` and `total` are exposed while open.
 - `anonymous: true` strips `userId`, `seq`, and `updatedAt` from snapshot `entries` (sorted by canonical value in Unicode code-point order) AND **never** broadcasts individual `op` events to other viewers (non-self viewers receive ONLY `summary`).
 - **Live-observation threat note**: combining `anonymous: true` with `read: "all"` and `aggregate: "count"` still updates live `counts` totals in real time as votes arrive. For protection against live timing observation, pair `anonymous: true` with `read: "afterClose"` (only `total` is emitted in live `summary` events until lock).
 
-### 8. Tier 1 VNode Mandatory Catalog Whitelist
+### 9. Optimistic Projection Parity
+- `projectOptimisticSnapshot` requires `actor: ActorIdentity` and enforces parity with `applySharedOp` (envelope, lock, `write`, `itemWrite`, local `ifSeq` progression across queued pending ops so duplicate stale `ifSeq` ops reject the second with `conflict`, value/bounds, deterministic rebalance).
+- Operations targeting `redacted: true` states are statically shape/permission/lock validated and recorded in `pendingRedactedOps` to wait for the server without computing over redacted placeholders or emitting false `not_found`/`over_max`.
+- Only the 64 KiB `snapshot_too_large` check remains server-authoritative.
+
+### 10. Tier 1 VNode Mandatory Catalog Whitelist
 - `validateVNodeTree(root, catalog, limits?)` fails closed when `catalog` is omitted (`MISSING_VNODE_CATALOG`).
 - Every non-SVG tag MUST be registered in `catalog`, and every component prop MUST be declared in `catalog[tag]` and match its `VNodePropSchema` (`"string"`, `"number"`, `"boolean"`, `"url"`, `{ enum }`, `{ arrayOf }`). Undeclared props (`style`, `srcSet`, `as`, `html`) and non-`http(s)` URLs (`data:`, `javascript:`, objects) are rejected.
 - Controlled SVG tags allow only `ALLOWED_SVG_PROPS`; SVG paint values are capped at 128 chars and validated in strict $O(n)$ time with zero regex backtracking.

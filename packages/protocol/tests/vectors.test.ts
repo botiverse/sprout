@@ -544,6 +544,7 @@ describe("cross-platform JSON vectors: optimistic", () => {
         pendingStates: string[];
         pendingNodeIds: string[];
         pendingStageOpIds: string[];
+        pendingRedactedOpIds: string[];
         rejectedLocalOps: Array<{ opId: string; state: string; code: string }>;
       };
     }>;
@@ -559,7 +560,14 @@ describe("cross-platform JSON vectors: optimistic", () => {
       assertOnlyKnownKeys(c, ["id", "actor", "confirmed", "pendingOps", "expectProjection"], c.id);
       assertOnlyKnownKeys(
         c.expectProjection,
-        ["snapshot", "pendingStates", "pendingNodeIds", "pendingStageOpIds", "rejectedLocalOps"],
+        [
+          "snapshot",
+          "pendingStates",
+          "pendingNodeIds",
+          "pendingStageOpIds",
+          "pendingRedactedOpIds",
+          "rejectedLocalOps",
+        ],
         `${c.id}.expectProjection`,
       );
       const proj = projectOptimisticSnapshot(
@@ -573,6 +581,7 @@ describe("cross-platform JSON vectors: optimistic", () => {
         pendingStates: proj.pendingStates,
         pendingNodeIds: proj.pendingNodeIds,
         pendingStageOpIds: proj.pendingStageOps.map((p) => p.opId),
+        pendingRedactedOpIds: proj.pendingRedactedOps.map((p) => p.opId),
         rejectedLocalOps: proj.rejectedLocalOps.map((r) => ({
           opId: r.opId,
           state: r.state,

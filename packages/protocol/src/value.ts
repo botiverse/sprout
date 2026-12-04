@@ -15,6 +15,28 @@ import type {
   SchemaDiagnostic,
 } from "./types.js";
 
+/**
+ * Returns true if `str` contains any unpaired UTF-16 surrogate code unit (`0xD800..0xDFFF`).
+ * Unpaired surrogates are invalid Unicode scalar sequences (UTF-8) and diverge across JS,
+ * Go (`U+FFFD` replacement), and Swift (decode rejection); all protocol validators reject them.
+ */
+export function hasLoneSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSafeRecordKey(key: string): boolean {
   return !FORBIDDEN_IDENTIFIER_NAMES.has(key);
 }
@@ -372,11 +394,16 @@ export function normalizeScalarSpec(
     const values: string[] = [];
     for (let i = 0; i < raw.enum.length; i++) {
       const entry = raw.enum[i];
-      if (typeof entry !== "string" || entry.length === 0 || countCodePoints(entry) > 128) {
+      if (
+        typeof entry !== "string" ||
+        entry.length === 0 ||
+        hasLoneSurrogate(entry) ||
+        countCodePoints(entry) > 128
+      ) {
         diagnostics.push({
           path: `${path}.enum[${i}]`,
           code: "INVALID_ENUM_VALUE",
-          message: "Enum values must be non-empty strings of at most 128 code points.",
+          message: "Enum values must be valid Unicode non-empty strings of at most 128 code points.",
         });
         return null;
       }
@@ -549,7 +576,7 @@ export function isValidNormalizedScalar(
     case "boolean":
       return typeof value === "boolean";
     case "string": {
-      if (typeof value !== "string") return false;
+      if (typeof value !== "string" || hasLoneSurrogate(value)) return false;
       const len = countCodePoints(value);
       return len >= norm.minLength && len <= norm.maxLength;
     }
@@ -560,7 +587,7 @@ export function isValidNormalizedScalar(
       return true;
     }
     case "enum":
-      return typeof value === "string" && norm.values.includes(value);
+      return typeof value === "string" && !hasLoneSurrogate(value) && norm.values.includes(value);
   }
 }
 

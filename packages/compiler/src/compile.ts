@@ -1,7 +1,18 @@
-import { transform } from "sucrase";
-import { assertSucraseSafeComplexity } from "./complexity.js";
+import { transformWithBudget } from "#sucrase-budget";
 import { extractSproutDeclaration } from "./extract.js";
 import type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
+
+export interface CompileStrictOptions {
+  /** Wall-clock budget in ms enforced directly inside Sucrase's tokenizer/backtracker (default 80ms). */
+  readonly budgetMs?: number;
+}
+
+export function isCompileBudgetError(err: unknown): boolean {
+  return (
+    err instanceof RangeError &&
+    (err as { code?: unknown }).code === "COMPILE_BUDGET_EXCEEDED"
+  );
+}
 
 export interface SourcePosition {
   readonly line: number;
@@ -23,36 +34,50 @@ export interface CompileSproutResult {
 }
 
 const MAX_SOURCE_BYTES = 512_000;
+const DEFAULT_COMPILE_BUDGET_MS = 80;
 const SUCRASE_PREAMBLE =
   '"use strict";Object.defineProperty(exports, "__esModule", {value: true});';
 
 const DECLARATION_NAMES = ["shared", "wake", "fallbackTemplate", "catalogVersion"] as const;
 
 /**
- * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase`.
+ * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase@3.35.1`
+ * instrumented at build time with hard backtracking, token-work, and wall-clock budgets.
  *
  * Preserves 1:1 line numbering so QuickJS stack traces map directly back to author source.
  * Emits `__h(Tag, props, ...children)` and `__F` for fragments so author variables named `h`
  * never shadow JSX creation.
  */
-export function compileStrict(source: string): string {
+export function compileStrict(source: string, opts: CompileStrictOptions = {}): string {
   if (typeof source !== "string") {
     throw new TypeError("Sprout source must be a string.");
   }
   if (source.length > MAX_SOURCE_BYTES) {
     throw new RangeError(`Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`);
   }
-  assertSucraseSafeComplexity(source);
 
-  const result = transform(source, {
-    transforms: ["typescript", "jsx", "imports"],
-    jsxRuntime: "classic",
-    jsxPragma: "__h",
-    jsxFragmentPragma: "__F",
-    production: true,
-    disableESTransforms: true,
-    keepUnusedImports: true,
-  });
+  const budgetMs =
+    typeof opts.budgetMs === "number" && Number.isFinite(opts.budgetMs) && opts.budgetMs > 0
+      ? opts.budgetMs
+      : DEFAULT_COMPILE_BUDGET_MS;
+
+  const result = transformWithBudget(
+    source,
+    {
+      transforms: ["typescript", "jsx", "imports"],
+      jsxRuntime: "classic",
+      jsxPragma: "__h",
+      jsxFragmentPragma: "__F",
+      production: true,
+      disableESTransforms: true,
+      keepUnusedImports: true,
+    },
+    {
+      budgetMs,
+      maxRestores: Math.max(4_000, Math.floor(source.length / 4)),
+      maxTokens: Math.max(80_000, source.length * 4),
+    },
+  );
 
   let code = result.code;
   if (code.startsWith(SUCRASE_PREAMBLE)) {

@@ -117,6 +117,10 @@ export interface SproutRuntimeOptions {
   nextOpId?: () => string;
   /** Max `useShared` op attempts (accepted or locally rejected) allowed in a single user event dispatch (default 16). */
   maxSharedOpsPerDispatch?: number;
+  /** Max `host.openLink` calls allowed in a single user event dispatch (default 1). */
+  maxOpenLinksPerDispatch?: number;
+  /** Max `host.chat.draft` calls allowed in a single user event dispatch (default 1). */
+  maxDraftsPerDispatch?: number;
   /**
    * Local delay window (ms) for `list.remove` before wire emission (default `0` = send immediately;
    * pass `5000` in UI hosts to enable the 5s undo window + stage-lock auto-cancel).
@@ -151,6 +155,8 @@ export interface SproutRuntimeUpdateResult {
 
 const DEFAULT_CATALOG_VERSION = "raft-ui@1";
 const DEFAULT_MAX_OPS_PER_DISPATCH = 16;
+const DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH = 1;
+const DEFAULT_MAX_DRAFTS_PER_DISPATCH = 1;
 
 let nextV2ScopeNum = 1;
 
@@ -202,6 +208,8 @@ export class SproutRuntime {
   private readonly now: () => number;
   private readonly opIdGen: () => string;
   private readonly maxSharedOpsPerDispatch: number;
+  private readonly maxOpenLinksPerDispatch: number;
+  private readonly maxDraftsPerDispatch: number;
   private readonly delayedRemoveMs: number;
   private readonly sandboxOpts: { isolated?: boolean; budgetMs?: number };
   private readonly limits: {
@@ -215,6 +223,7 @@ export class SproutRuntime {
   private pendingStandaloneDispose = false;
   private sandboxDepth = 0;
   private inDispatch = false;
+  private suppressAutoDeferredSync = false;
   private deferredSyncPending = false;
   private stagedEffects: Array<() => void> | null = null;
   private deferredDisposeEffects: Array<() => void> = [];
@@ -239,13 +248,20 @@ export class SproutRuntime {
   private colorScheme: "light" | "dark";
   private usesColorScheme = false;
   private hadTouchedLocalState = false;
+  private hasDispatchedSinceLoad = false;
+  private hasFiredTimerSinceLoad = false;
   private staleWhileEvicted = false;
   private lastFrameFingerprint: string | null = null;
+  private hostRevision = 0;
 
   private compileDiagnostics: Diagnostic[] = [];
   private pendingDiagnostics: Diagnostic[] = [];
   private sharedOpsInDispatch = 0;
   private rateLimitedInDispatch = false;
+  private openLinksInDispatch = 0;
+  private openLinkRateLimitedInDispatch = false;
+  private draftsInDispatch = 0;
+  private draftRateLimitedInDispatch = false;
   private lastFrame: V2SurfaceFrame | null = null;
   private localOpCounter = 0;
 
@@ -264,6 +280,9 @@ export class SproutRuntime {
       options.nextOpId ??
       (() => `op_${++this.localOpCounter}_${Math.random().toString(36).slice(2, 8)}`);
     this.maxSharedOpsPerDispatch = options.maxSharedOpsPerDispatch ?? DEFAULT_MAX_OPS_PER_DISPATCH;
+    this.maxOpenLinksPerDispatch =
+      options.maxOpenLinksPerDispatch ?? DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH;
+    this.maxDraftsPerDispatch = options.maxDraftsPerDispatch ?? DEFAULT_MAX_DRAFTS_PER_DISPATCH;
     this.delayedRemoveMs = Math.max(0, options.delayedRemoveMs ?? 0);
     this.sandboxOpts = { isolated: options.isolated, budgetMs: options.budgetMs };
     this.limits = {
@@ -383,6 +402,8 @@ export class SproutRuntime {
           true,
         );
         this.staleWhileEvicted = false;
+        this.hasDispatchedSinceLoad = false;
+        this.hasFiredTimerSinceLoad = false;
         this.flushCallbacks(schemaCancelEffects);
         return {
           frame,
@@ -394,7 +415,9 @@ export class SproutRuntime {
         this.strictSource = prevStrictSource;
         // Keep streaming=true if the previous loaded frame was streaming, else preserve prior flag.
         this.streaming = prevCompiledCode === null ? true : prevStreaming;
-        if (err instanceof SandboxError && err.interrupted) {
+        if ((err instanceof SandboxError && err.interrupted) || !prevStreaming) {
+          // If a failed streaming load ran untrusted module code inside a previously strict sandbox,
+          // invalidate the sandbox so failed streaming side effects cannot leak into strict mode.
           this.invalidateSandbox();
         }
         const error = this.errorFrom(err);
@@ -462,6 +485,8 @@ export class SproutRuntime {
       );
       this.streaming = false;
       this.staleWhileEvicted = false;
+      this.hasDispatchedSinceLoad = false;
+      this.hasFiredTimerSinceLoad = false;
       this.flushCallbacks(schemaCancelEffects);
       return {
         frame,
@@ -556,17 +581,27 @@ export class SproutRuntime {
     const seenFingerprint = this.lastFrameFingerprint;
     const wasStaleWhileEvicted = this.staleWhileEvicted;
     const wasLocalStateTouched = this.hadTouchedLocalState;
+    const wasDispatchedSinceLoad = this.hasDispatchedSinceLoad;
+    const wasTimerFiredSinceLoad = this.hasFiredTimerSinceLoad;
+    const revBefore = this.hostRevision;
 
     const preDispatchState = this.snapshotSharedState();
     this.sharedOpsInDispatch = 0;
     this.rateLimitedInDispatch = false;
+    this.openLinksInDispatch = 0;
+    this.openLinkRateLimitedInDispatch = false;
+    this.draftsInDispatch = 0;
+    this.draftRateLimitedInDispatch = false;
     this.pendingDiagnostics = [];
     const staged: Array<() => void> = [];
     this.stagedEffects = staged;
 
     let skippedReplayFrame: V2SurfaceFrame | null = null;
+    let frame: V2SurfaceFrame | null = null;
+    let dispatchDiags: Diagnostic[] = [];
 
     try {
+      this.suppressAutoDeferredSync = true;
       const raw = this.withActiveSandbox((sandbox, didRehydrate) => {
         if (didRehydrate) {
           const rehydratedRaw = sandbox.render();
@@ -574,12 +609,21 @@ export class SproutRuntime {
           const rehydratedFp = frameFingerprint(rehydratedFrame);
           this.staleWhileEvicted = false;
           const treeMatchesSeen = seenFingerprint !== null && rehydratedFp === seenFingerprint;
-          if (wasStaleWhileEvicted || wasLocalStateTouched || !treeMatchesSeen) {
+          if (
+            wasStaleWhileEvicted ||
+            wasLocalStateTouched ||
+            wasDispatchedSinceLoad ||
+            wasTimerFiredSinceLoad ||
+            !treeMatchesSeen
+          ) {
+            this.hasDispatchedSinceLoad = false;
+            this.hasFiredTimerSinceLoad = false;
             skippedReplayFrame = rehydratedFrame;
             return null;
           }
         }
         this.inDispatch = true;
+        this.hasDispatchedSinceLoad = true;
         try {
           return sandbox.dispatch(handlerId, args);
         } finally {
@@ -587,6 +631,7 @@ export class SproutRuntime {
         }
       });
 
+      this.suppressAutoDeferredSync = false;
       this.stagedEffects = null;
 
       if (skippedReplayFrame !== null) {
@@ -600,31 +645,20 @@ export class SproutRuntime {
         };
       }
 
-      const dispatchDiags = this.flushPendingDiagnostics();
-      let frame: V2SurfaceFrame | null = null;
-      if (raw !== null) {
+      dispatchDiags = this.flushPendingDiagnostics();
+      if (this.deferredSyncPending) {
+        // A snapshot/confirm/reject arrived re-entrantly (e.g. from `onLog`) during dispatch:
+        // render the fresh authoritative state once instead of overwriting it with stale `raw`.
+        this.deferredSyncPending = false;
+        frame = this.syncSharedToSandboxAndRender(dispatchDiags);
+      } else if (raw !== null) {
         frame = this.finalizeFrame(raw, dispatchDiags);
       }
-
-      // Flush staged side-effect callbacks AFTER QuickJS has completely exited so host
-      // callbacks may safely call `confirmSharedOp`, `setViewerSnapshot`, or `dispose()`.
-      if (!this.disposed) {
-        this.flushCallbacks(staged);
-      }
-
-      // If a host callback synchronously updated `this.lastFrame` (e.g. local echo
-      // `confirmSharedOp` inside `onSharedOp`), surface the latest committed frame.
-      const finalFrame = this.disposed ? frame : (frame ? this.lastFrame : null);
-      const diagnostics = finalFrame?.diagnostics ?? dispatchDiags;
-      return {
-        frame: finalFrame,
-        declaration: this.currentDeclaration,
-        replayed: true,
-        diagnostics,
-      };
     } catch (err) {
       this.inDispatch = false;
+      this.suppressAutoDeferredSync = false;
       this.stagedEffects = null;
+      this.deferredSyncPending = false;
       // Atomic rollback: discard every staged op/effect and restore pre-dispatch host state.
       this.restoreSharedState(preDispatchState);
       if (err instanceof SandboxError && err.interrupted) {
@@ -655,10 +689,32 @@ export class SproutRuntime {
       };
     } finally {
       this.inDispatch = false;
+      this.suppressAutoDeferredSync = false;
       this.stagedEffects = null;
       this.sharedOpsInDispatch = 0;
       this.rateLimitedInDispatch = false;
+      this.openLinksInDispatch = 0;
+      this.openLinkRateLimitedInDispatch = false;
+      this.draftsInDispatch = 0;
+      this.draftRateLimitedInDispatch = false;
     }
+
+    // Flush staged side-effect callbacks OUTSIDE the rollback `try/catch` AFTER QuickJS has
+    // exited and host state is committed — if a later host callback throws after an earlier
+    // wire op was already sent, committed `pendingOps` stay intact for reconciliation.
+    if (!this.disposed) {
+      this.flushCallbacks(staged);
+    }
+
+    const frameUpdated = frame !== null || this.hostRevision !== revBefore;
+    const finalFrame = this.disposed ? frame : (frameUpdated ? this.lastFrame : null);
+    const diagnostics = finalFrame?.diagnostics ?? dispatchDiags;
+    return {
+      frame: finalFrame,
+      declaration: this.currentDeclaration,
+      replayed: true,
+      diagnostics,
+    };
   }
 
   /** Updates the authoritative server-confirmed snapshot and reconciles pending ops. */
@@ -757,9 +813,11 @@ export class SproutRuntime {
       return null;
     }
 
-    // Clear delayedRemove flag now that the op is being sent on the wire so global seq tracking includes it.
+    // Move the flushed op to the tail of `pendingOps` in actual wire transmission order so
+    // global `snapshot.seq` / auto-`ifSeq` prediction matches server execution order.
     const wireLocalOp: LocalPendingOp = { ...localOp, delayedRemove: false };
-    this.pendingOps = this.pendingOps.map((p) => (p.opId === opId ? wireLocalOp : p));
+    this.pendingOps = [...this.pendingOps.filter((p) => p.opId !== opId), wireLocalOp];
+    this.recomputeProjection();
     const wireOp = toWireOp(wireLocalOp);
     this.callbacks.onSharedOp?.(wireOp, {
       localOp: wireLocalOp,
@@ -797,21 +855,34 @@ export class SproutRuntime {
   setColorScheme(scheme: "light" | "dark"): V2SurfaceFrame | null {
     if (this.disposed || this.colorScheme === scheme) return null;
     this.colorScheme = scheme;
-    if (!this.usesColorScheme || !this.compiledCode || !this.hydrated || this.sandboxDepth > 0) return null;
+    if (!this.usesColorScheme) return null;
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (!this.compiledCode || this.sandboxDepth > 0) return null;
     return this.runGuardedRender((sandbox) => sandbox.setColorScheme(scheme));
   }
 
   setChatContext(text: string | null): V2SurfaceFrame | null {
     if (this.disposed) return null;
     this.chatContext = text;
-    if (!this.compiledCode || !this.hydrated || this.sandboxDepth > 0) return null;
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (!this.compiledCode || this.sandboxDepth > 0) return null;
     return this.runGuardedRender((sandbox) => sandbox.setChatContext(text));
   }
 
   setReducedMotion(reduce: boolean): V2SurfaceFrame | null {
     if (this.disposed) return null;
     this.reducedMotion = reduce;
-    if (!this.compiledCode || !this.hydrated || this.sandboxDepth > 0) return null;
+    if (!this.hydrated) {
+      this.staleWhileEvicted = true;
+      return null;
+    }
+    if (!this.compiledCode || this.sandboxDepth > 0) return null;
     return this.runGuardedRender((sandbox) => sandbox.setReducedMotion(reduce));
   }
 
@@ -821,6 +892,9 @@ export class SproutRuntime {
     }
     try {
       const out = this.withActiveSandbox((sandbox) => sandbox.tick(nowMs));
+      if (out.frame !== null || out.count > 0 || out.raf) {
+        this.hasFiredTimerSinceLoad = true;
+      }
       const frame = out.frame ? this.finalizeFrame(out.frame) : null;
       return { frame, nextAt: out.nextAt, raf: out.raf };
     } catch (err) {
@@ -1158,7 +1232,9 @@ export class SproutRuntime {
 
     if (isDelayedRemove) {
       this.delayedRemoveOpIds.add(opId);
-      this.stageOrInvoke(() => this.callbacks.onDelayedRemoveQueued?.(localOp));
+      this.stageOrInvoke(() => {
+        if (!this.disposed) this.callbacks.onDelayedRemoveQueued?.(localOp);
+      });
     } else {
       const wireOp = toWireOp(localOp);
       const meta: LocalOpMeta = {
@@ -1185,7 +1261,20 @@ export class SproutRuntime {
             this.pushDiag("ORIGIN_DENIED", "host.chat.draft is disabled while streaming");
             return;
           }
-          this.stageOrInvoke(() => this.callbacks.onDraft?.(text));
+          if (this.draftsInDispatch >= this.maxDraftsPerDispatch) {
+            if (!this.draftRateLimitedInDispatch) {
+              this.draftRateLimitedInDispatch = true;
+              this.pushDiag(
+                "RATE_LIMITED",
+                `At most ${this.maxDraftsPerDispatch} host.chat.draft call(s) per user event`,
+              );
+            }
+            return;
+          }
+          this.draftsInDispatch++;
+          this.stageOrInvoke(() => {
+            if (!this.disposed) this.callbacks.onDraft?.(text);
+          });
         },
         onOpenLink: (url) => {
           if (!this.inDispatch) {
@@ -1200,7 +1289,20 @@ export class SproutRuntime {
             this.pushDiag("RESOURCE_BLOCKED", "host.openLink requires a valid http(s) URL");
             return;
           }
-          this.stageOrInvoke(() => this.callbacks.onOpenLink?.(url));
+          if (this.openLinksInDispatch >= this.maxOpenLinksPerDispatch) {
+            if (!this.openLinkRateLimitedInDispatch) {
+              this.openLinkRateLimitedInDispatch = true;
+              this.pushDiag(
+                "RATE_LIMITED",
+                `At most ${this.maxOpenLinksPerDispatch} host.openLink call(s) per user event`,
+              );
+            }
+            return;
+          }
+          this.openLinksInDispatch++;
+          this.stageOrInvoke(() => {
+            if (!this.disposed) this.callbacks.onOpenLink?.(url);
+          });
         },
         onSharedOp: (intent) => this.handleGuestSharedOp(intent),
         onDenied: (what, origin, detail) => {
@@ -1270,7 +1372,12 @@ export class SproutRuntime {
             this.deferredDisposeEffects = [];
             this.flushCallbacks(effects);
           }
-          if (this.deferredSyncPending && !this.disposed && this.hydrated) {
+          if (
+            this.deferredSyncPending &&
+            !this.suppressAutoDeferredSync &&
+            !this.disposed &&
+            this.hydrated
+          ) {
             this.deferredSyncPending = false;
             this.syncSharedToSandboxAndRender();
           }
@@ -1309,20 +1416,24 @@ export class SproutRuntime {
     this.callbacks.onLog?.("error", msg);
   }
 
-  private runGuardedRender(fn: (sandbox: Sandbox) => RawGuestFrame | null): V2SurfaceFrame | null {
+  private runGuardedRender(
+    fn: (sandbox: Sandbox) => RawGuestFrame | null,
+    preflushedDiags?: Diagnostic[],
+  ): V2SurfaceFrame | null {
     try {
       const raw = this.withActiveSandbox((sandbox) => fn(sandbox));
-      return raw ? this.finalizeFrame(raw) : null;
+      return raw ? this.finalizeFrame(raw, preflushedDiags) : null;
     } catch (err) {
       this.handleUnguardedSandboxError(err);
       return null;
     }
   }
 
-  private syncSharedToSandboxAndRender(): V2SurfaceFrame | null {
+  private syncSharedToSandboxAndRender(preflushedDiags?: Diagnostic[]): V2SurfaceFrame | null {
     if (!this.compiledCode || !this.hydrated || this.disposed) return null;
-    return this.runGuardedRender((sandbox) =>
-      sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true),
+    return this.runGuardedRender(
+      (sandbox) => sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true),
+      preflushedDiags,
     );
   }
 
@@ -1345,7 +1456,12 @@ export class SproutRuntime {
       ...this.compileDiagnostics,
       ...(preflushedDiags ?? this.flushPendingDiagnostics()),
     ];
-    const frame = sanitizeV2Frame(raw, {
+    // Assign a strictly monotonic host-owned revision so re-hydration never reuses old
+    // frame numbers and guest code can never forge revision values.
+    const nextRevision = ++this.hostRevision;
+    const frame = sanitizeV2Frame(
+      { ...raw, revision: nextRevision },
+      {
       catalog: this.catalog,
       catalogVersion: this.currentDeclaration.catalogVersion ?? this.catalogVersion,
       stateSeq: this.projection.snapshot.seq,

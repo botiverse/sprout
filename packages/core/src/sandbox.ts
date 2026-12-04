@@ -299,6 +299,17 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
 
   let armedEntry: string | null = null;
   let disposed = false;
+  // Private host-owned handles for guest entry functions captured during startup before any
+  // author code runs. Guest code cannot replace or even see these via `globalThis`.
+  const entryHandles = new Map<string, QuickJSHandle>();
+  let acceptingEntries = true;
+
+  const disposeEntryHandles = () => {
+    for (const handle of entryHandles.values()) {
+      handle.dispose();
+    }
+    entryHandles.clear();
+  };
 
   // Re-entrancy-safe budget guard: saves and restores any active outer deadline,
   // never extends an outer call's remaining CPU budget, and never leaks `hit` after
@@ -342,6 +353,13 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     }
     callbacks.onDenied("entry", "guest", requested);
     return ctx.newNumber(0);
+  });
+  bindFn("__registerEntry", (nameHandle, fnHandle) => {
+    if (!acceptingEntries) return;
+    const name = ctx.getString(nameHandle);
+    if (!entryHandles.has(name) && ctx.typeof(fnHandle) === "function") {
+      entryHandles.set(name, fnHandle.dup());
+    }
   });
   bindFn("__denied", (what, orig, detail) => {
     callbacks.onDenied(ctx.getString(what), ctx.getString(orig), ctx.getString(detail));
@@ -387,9 +405,11 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
 
   // Evaluate compiled TypeScript guest runtime inside QuickJS with startup budget.
   const initRun = runWithBudget(() => ctx.evalCode(GUEST_RUNTIME_SOURCE, "sprout-runtime.js"), STARTUP_BUDGET_MS);
+  acceptingEntries = false;
   const initRes = initRun.value;
   if (initRes.error) {
     const desc = describeError(ctx, initRes.error);
+    disposeEntryHandles();
     ctx.dispose();
     if (isolated) rt.dispose();
     throw new SandboxError(`Failed to initialize guest runtime: ${desc.message}`, initRun.interrupted);
@@ -398,7 +418,10 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
 
   const callEntry = (name: string, args: (string | number)[], mapPos = false): string => {
     if (disposed) throw new SandboxError("Sandbox is disposed", false);
-    const fnHandle = ctx.getProp(ctx.global, name);
+    const fnHandle = entryHandles.get(name);
+    if (!fnHandle) {
+      throw new SandboxError(`Missing host entry point "${name}"`, false);
+    }
     const argHandles: QuickJSHandle[] = [];
     try {
       for (const a of args) {
@@ -419,7 +442,6 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       return out;
     } finally {
       armedEntry = null;
-      fnHandle.dispose();
       for (const h of argHandles) h.dispose();
     }
   };
@@ -479,6 +501,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     dispose() {
       if (disposed) return;
       disposed = true;
+      disposeEntryHandles();
       ctx.dispose();
       if (isolated) rt.dispose();
     },

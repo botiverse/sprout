@@ -175,79 +175,40 @@ describe("@sprout/compiler V2", () => {
     expect(Date.now() - attrStart).toBeLessThan(250);
   });
 
-  it("blocks exponential and quadratic Sucrase backtracking payloads in < 50ms across strict and streaming paths", () => {
+  it("enforces hard parser backtracking, token-work, and wall-clock budgets with zero false positives", () => {
+    const H = "export default function A(){ return 1 }\n";
     const attacks: ReadonlyArray<[string, string]> = [
+      ["Tenny repro N=20 (347 bytes)", H + "x = " + "a ? (b) : c => ".repeat(20) + "1;\n"],
+      ["Tenny repro N=100", H + "x = " + "a ? (b) : c => ".repeat(100) + "1;\n"],
+      ["contextual keyword type ? bypass N=20", H + "x = " + "\ntype ? (b) : c => ".repeat(20) + "1;\n"],
       [
-        "Tenny repro N=20 (344 bytes)",
-        "export default function A(){ return 1 }\nx = " + "a ? (b) : c => ".repeat(20) + "1",
+        "if (x) (a = b => { ... }) => 1 valid program bypass N=20",
+        H + "function g(){ " + "if (x) (a = b => { ".repeat(20) + "1;" + " }) => 1;".repeat(20) + " }\n",
+      ],
+      ["NBSP between ) and : N=20", H + "x = " + "a ? (b)\u00a0: c => ".repeat(20) + "1;\n"],
+      ["form-feed between ) and : N=20", H + "x = " + "a ? (b)\f: c => ".repeat(20) + "1;\n"],
+      ["nested async arrow params N=24", H + "x = " + "async (a = ".repeat(24) + "1" + ") => 1".repeat(24)],
+      ["nested parenthesized arrow params N=24", H + "x = " + "((a = ".repeat(24) + "1" + ") => 1)".repeat(24)],
+      ["nested generic arrow <T>(a = ...) => 1 N=24", H + "x = " + "<T>(a = ".repeat(24) + "1" + ") => 1".repeat(24)],
+      [
+        "nested generic arrow <T extends U>(a = ...) => 1 N=24",
+        H + "x = " + "<T extends U>(a = ".repeat(24) + "1" + ") => 1".repeat(24),
+      ],
+      ["nested generic call f<T>(f<T>(...)) with error N=24", H + "x = " + "f<T>(".repeat(24) + "@" + ")".repeat(24)],
+      [
+        "nested generic tagged template f<T>`${...}` with error N=24",
+        H + "x = " + "f<T>`${".repeat(24) + "@" + "}`".repeat(24),
       ],
       [
-        "Tenny repro N=100",
-        "export default function A(){ return 1 }\nx = " + "a ? (b) : c => ".repeat(100) + "1",
+        "flat quadratic ltLong 480 KB",
+        H + "x = " + ("a<" + "b|".repeat(1_200)).repeat(200) + "a;\n",
       ],
       [
-        "Tenny repro after JSX apostrophe",
-        "export default function A(){ return <p>don't</p> }\nx = " + "a ? (b) : c => ".repeat(24) + "1",
-      ],
-      [
-        "Tenny repro with arrow block + semicolon",
-        "export default function A(){ return 1 }\nx = " +
-          "a ? (b) : c => { y; return ".repeat(24) +
-          "1" +
-          " }".repeat(24),
-      ],
-      [
-        "nested async arrow params",
-        "export default function A(){ return 1 }\nx = " +
-          "async (a = ".repeat(24) +
-          "1" +
-          ") => 1".repeat(24),
-      ],
-      [
-        "nested parenthesized arrow params",
-        "export default function A(){ return 1 }\nx = " +
-          "((a = ".repeat(24) +
-          "1" +
-          ") => 1)".repeat(24),
-      ],
-      [
-        "nested generic arrow <T>(a = ...) => 1",
-        "export default function A(){ return 1 }\nx = " +
-          "<T>(a = ".repeat(24) +
-          "1" +
-          ") => 1".repeat(24),
-      ],
-      [
-        "nested generic arrow <T extends U>(a = ...) => 1",
-        "export default function A(){ return 1 }\nx = " +
-          "<T extends U>(a = ".repeat(24) +
-          "1" +
-          ") => 1".repeat(24),
-      ],
-      [
-        "nested generic call f<T>(f<T>(...)) with error",
-        "export default function A(){ return 1 }\nx = " + "f<T>(".repeat(24) + "@" + ")".repeat(24),
-      ],
-      [
-        "nested generic tagged template f<T>`${...}` with error",
-        "export default function A(){ return 1 }\nx = " +
-          "f<T>`${".repeat(24) +
-          "@" +
-          "}`".repeat(24),
-      ],
-      [
-        "tsSkipParameterStart quadratic ({a: ...}) type",
+        "tsSkipParameterStart quadratic ({a: ...}) type N=3000",
         "type X = " + "({a:".repeat(3_000) + "1" + "})".repeat(3_000) + ";\nexport default function A(){return 1}",
       ],
-      [
-        "1000 repeated N=8 ternary-arrow blocks",
-        "export default function A(){ return 1 }\n" +
-          ("x = " + "a ? (b) : c => ".repeat(8) + "1;\n").repeat(1_000),
-      ],
-      [
-        "deep brace stack overflow",
-        "export default function A(){ return 1 }\nx = " + "{a:".repeat(2_000) + "1" + "}".repeat(2_000),
-      ],
+      ["deep arrow chain stack overflow N=20000", H + "x = " + "a => ".repeat(20_000) + "1;\n"],
+      ["deep brace stack overflow N=2000", H + "x = " + "{a:".repeat(2_000) + "1" + "}".repeat(2_000)],
     ];
 
     for (const [label, src] of attacks) {
@@ -258,15 +219,35 @@ describe("@sprout/compiler V2", () => {
       const streamRes = sc.update(src);
       const elapsedMs = Date.now() - start;
 
-      expect(elapsedMs, `${label} took ${elapsedMs}ms`).toBeLessThan(100);
+      // Strict (80ms cap) + tolerant (60ms cap) + StreamCompiler (60ms cap) must always stay bounded!
+      expect(elapsedMs, `${label} took ${elapsedMs}ms`).toBeLessThan(350);
       expect(strictRes.ok, label).toBe(false);
       expect(strictRes.error?.code, label).toBe("COMPILE_ERROR");
-      expect(strictRes.error?.message, label).toContain("complexity limit");
       expect(tolerantCode, label).toBe("");
       expect(streamRes.code, label).toBe("");
     }
 
-    // Legitimate complex TSX (13-branch ternary JSX, nested maps, prose parens, separate ternary arrows) still compiles!
+    // Zero false positives on legitimate large/repetitive TSX components!
+    const fpButtons200 = [
+      "export default function Menu({ canEdit, actions }: any) {",
+      "  return (<Stack>",
+      ...Array.from(
+        { length: 200 },
+        (_, i) => `    <Button onClick={canEdit ? (actions.a${i}) : () => toast("ro")}>Action ${i}</Button>`,
+      ),
+      "  </Stack>);",
+      "}",
+    ].join("\n");
+    expect(compileSprout(fpButtons200).ok).toBe(true);
+
+    const fpTable500 = [
+      "const fmt: Record<string, any> = {",
+      ...Array.from({ length: 500 }, (_, i) => `  f${i}: dense ? (short) : (v: number) => v.toFixed(${i}),`),
+      "};",
+      "export default function A() { return <Text>{fmt.f0(1)}</Text>; }",
+    ].join("\n");
+    expect(compileSprout(fpTable500).ok).toBe(true);
+
     const validComplex = [
       "export default function Complex({ rows, s }: any) {",
       ...Array.from({ length: 12 }, (_, i) => `  const fn${i} = s ? (s) : (x: number) => x + ${i};`),

@@ -25,6 +25,7 @@ export interface GuestGlobal {
   __log?: (level: string, message: string) => void;
   __now?: () => number;
   __enter?: (name: string) => number;
+  __registerEntry?: (name: string, fn: (...args: any[]) => any) => void;
   __denied?: (what: string, origin: string, detail: string) => void;
   __chatDraft?: (text: string) => void;
   __chatSend?: (payloadJson: string) => void;
@@ -148,30 +149,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const reExec = (re: RegExp, s: string): RegExpExecArray | null => rApply(reExecFn, re, [s]);
   const reTest = (re: RegExp, s: string): boolean => rApply(reTestFn, re, [s]);
 
-  // Prevent untrusted guest code inside QuickJS from hijacking internal `JSON.stringify(...)`
-  // calls via `Object.prototype.toJSON = ...` or `Array.prototype.toJSON = ...`.
-  // Gated to `G === globalThis` so unit tests passing a mock global in Node don't mutate Node's realm.
-  if (G === globalThis) {
-    const lockedProtos = [
-      Object.prototype,
-      Array.prototype,
-      StringC.prototype,
-      NumberC.prototype,
-      Boolean.prototype,
-    ];
-    for (let i = 0; i < lockedProtos.length; i++) {
-      try {
-        defineProp(lockedProtos[i], "toJSON", {
-          value: undefined,
-          writable: false,
-          configurable: false,
-          enumerable: false,
-        });
-      } catch {
-        // Ignore if host environment already froze prototypes.
-      }
-    }
-  }
   const strSlice = (s: string, a: number, b?: number): string =>
     b === undefined ? rApply(sSlice, s, [a]) : rApply(sSlice, s, [a, b]);
   const strCode = (s: string, idx: number): number => rApply(sCharCodeAt, s, [idx]);
@@ -179,6 +156,37 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const strTrim = (s: string): string => rApply(sTrim, s, []);
   const strIndexOf = (s: string, sub: string): number => rApply(sIndexOf, s, [sub]);
   const strReplace = (s: string, re: RegExp, rep: string): string => rApply(sReplace, s, [re, rep]);
+
+  // Safe JSON serializer that NEVER invokes `Object.prototype.toJSON`, `Array.prototype.toJSON`,
+  // or user-defined `.toJSON()` hooks — allowing ordinary guest code to define `.toJSON()` freely
+  // while keeping all guest -> host frames, schedules, and op envelopes unforgeable.
+  function safeJsonStringify(val: any, depth = 0): string {
+    if (val === null || val === undefined) return "null";
+    const t = typeof val;
+    if (t === "string") return jsonStringify(val);
+    if (t === "boolean") return val ? "true" : "false";
+    if (t === "number") return isFiniteNum(val) ? StringC(val) : "null";
+    if (depth > 128) throw new ErrorC("Guest reply serialization depth exceeded");
+    if (isArray(val)) {
+      const parts: string[] = [];
+      for (let i = 0; i < val.length; i++) {
+        arrPush(parts, safeJsonStringify(val[i], depth + 1));
+      }
+      return "[" + arrJoin(parts, ",") + "]";
+    }
+    if (t === "object") {
+      const ks = ownKeys(val);
+      const parts: string[] = [];
+      for (let i = 0; i < ks.length; i++) {
+        const k = ks[i]!;
+        const v = val[k];
+        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+        arrPush(parts, jsonStringify(k) + ":" + safeJsonStringify(v, depth + 1));
+      }
+      return "{" + arrJoin(parts, ",") + "}";
+    }
+    return "null";
+  }
 
   const FRAGMENT = freeze({ $frag: true });
 
@@ -191,6 +199,8 @@ export function installGuestRuntime(G: GuestGlobal): void {
   delete G.__now;
   const hostEnter = G.__enter;
   delete G.__enter;
+  const hostRegisterEntry = G.__registerEntry;
+  delete G.__registerEntry;
   const hostDenied = G.__denied;
   delete G.__denied;
   const hostChatDraft = G.__chatDraft;
@@ -231,12 +241,17 @@ export function installGuestRuntime(G: GuestGlobal): void {
         activeSourceNodeId = null;
       }
     };
-    defineProp(G, name, {
-      value: guarded,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    if (typeof hostRegisterEntry === "function") {
+      // Register directly into host-owned QuickJSHandle map; never expose host entries on globalThis.
+      hostRegisterEntry(name, guarded);
+    } else {
+      defineProp(G, name, {
+        value: guarded,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
   }
 
   // ---- deterministic FNV-1a 64-bit hex (two 32-bit lanes, zero BigInt) ------
@@ -675,7 +690,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     envelope.op = safeOp;
     if (activeSourceNodeId !== null) envelope.sourceNodeId = activeSourceNodeId;
     if (ifSeq !== undefined) envelope.ifSeq = ifSeq;
-    const serialized = jsonStringify(envelope);
+    const serialized = safeJsonStringify(envelope);
     if (typeof serialized !== "string") {
       throw new ErrorC('useShared("' + stateName + '"): operation arguments must be JSON-serializable');
     }
@@ -1269,14 +1284,14 @@ export function installGuestRuntime(G: GuestGlobal): void {
       legacyShared = fresh;
       cur = null;
       dirty = false;
-      return root ? jsonStringify(renderTree()) : "";
+      return root ? safeJsonStringify(renderTree()) : "";
     });
   } else {
     entry("__setSharedV2", (json: string, shouldRender: number) => {
       if (!applySharedV2Payload(json)) return "";
       cur = null;
       dirty = false;
-      return shouldRender !== 0 && root ? jsonStringify(renderTree()) : "";
+      return shouldRender !== 0 && root ? safeJsonStringify(renderTree()) : "";
     });
   }
 
@@ -1286,7 +1301,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     chatContext = next;
     cur = null;
     dirty = false;
-    return root ? jsonStringify(renderTree()) : "";
+    return root ? safeJsonStringify(renderTree()) : "";
   });
 
   entry("__setMotion", (reduce: number) => {
@@ -1295,7 +1310,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     motionReduced = next;
     cur = null;
     dirty = false;
-    return root ? jsonStringify(renderTree()) : "";
+    return root ? safeJsonStringify(renderTree()) : "";
   });
 
   entry("__setColorScheme", (scheme: string) => {
@@ -1305,11 +1320,11 @@ export function installGuestRuntime(G: GuestGlobal): void {
     if (!colorSchemeUsed || !root) return "";
     cur = null;
     dirty = false;
-    return jsonStringify(renderTree());
+    return safeJsonStringify(renderTree());
   });
 
-  entry("__schedule", () => jsonStringify(schedule()));
-  entry("__render", () => jsonStringify(renderTree()));
+  entry("__schedule", () => safeJsonStringify(schedule()));
+  entry("__render", () => safeJsonStringify(renderTree()));
 
   entry("__tick", (nowMs: number) => {
     if (runningTimer) {
@@ -1341,7 +1356,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     const frame = dirty && root ? renderTree() : null;
     const s: Record<string, any> = schedule();
     s.frame = frame;
-    return jsonStringify(s);
+    return safeJsonStringify(s);
   });
 
   // Unknown capitalized JSX tags resolve to a host marker so sanitizer emits UNSUPPORTED_COMPONENT.
@@ -1473,7 +1488,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
       origin = "none";
       activeSourceNodeId = null;
     }
-    return dirty ? jsonStringify(renderTree()) : "";
+    return dirty ? safeJsonStringify(renderTree()) : "";
   });
 
   // ---- frozen host API ------------------------------------------------------

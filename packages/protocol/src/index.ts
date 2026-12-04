@@ -105,7 +105,6 @@ export {
   isSafeHtmlPropValue,
   isSafeHttpUrl,
   isSafeLocalHashRef,
-  isSafeStrokeDasharrayValue,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
   isVNodeParentAllowed,

@@ -23,7 +23,6 @@ import {
   hasUnsafeCssValue,
   inlineImage,
   isForbiddenCssProperty,
-  isSafeStrokeDasharrayValue,
   renameAnimations,
   sanitizeStyleObject,
   scopeCss,
@@ -71,7 +70,6 @@ export {
   inlineImage,
   isForbiddenCssProperty,
   isPlainObject,
-  isSafeStrokeDasharrayValue,
   renameAnimations,
   sanitizeStyleObject,
   scopeCss,
@@ -399,8 +397,6 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "strokeWidth",
   "strokeLinecap",
   "strokeLinejoin",
-  "strokeDasharray",
-  "strokeDashoffset",
   "opacity",
   "fillOpacity",
   "strokeOpacity",
@@ -682,12 +678,6 @@ function isSafeSvgPropValue(key: string, value: unknown, tag?: string): boolean 
   if (key === "style") {
     const res = sanitizeStyleObject(value);
     return res !== null && !res.truncated && res.dropped.length === 0;
-  }
-  if (key === "strokeDasharray") {
-    if (typeof value === "number") {
-      return Number.isFinite(value) && isSafeStrokeDasharrayValue(String(value));
-    }
-    return typeof value === "string" && isSafeStrokeDasharrayValue(value);
   }
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof value !== "string") return false;
   if (typeof value === "number") return Number.isFinite(value);
@@ -1810,13 +1800,6 @@ export function prepareSvgRenderProps(
     if (dropPropKeys?.has(k)) continue;
     if ((k === "d" || k === "points") && (typeof rawVal !== "string" || rawVal.length > MAX_SVG_PATH_D_CHARS)) {
       continue;
-    }
-    if (k === "strokeDasharray") {
-      const ok =
-        typeof rawVal === "number"
-          ? Number.isFinite(rawVal) && isSafeStrokeDasharrayValue(String(rawVal))
-          : typeof rawVal === "string" && isSafeStrokeDasharrayValue(rawVal);
-      if (!ok) continue;
     }
     if (k === "style") {
       const res = sanitizeStyleObject(rawVal, {

@@ -179,7 +179,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
             <stop offset="100%" stopColor="#8b5cf6" />
           </linearGradient>
         </defs>
-        <ellipse cx="160" cy="60" rx="110" ry="38" fill="none" stroke="var(--sprout-border)" strokeDasharray="5 5" />
+        <ellipse cx="160" cy="60" rx="110" ry="38" fill="none" stroke="var(--sprout-border)" strokeWidth="1.5" strokeOpacity="0.6" />
         <circle cx={x} cy={y} r="12" fill="url(#orb)" />
       </svg>
     </Stack>

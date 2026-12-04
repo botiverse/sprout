@@ -36,7 +36,6 @@ import {
   isSafeHtmlPropValue,
   isSafeHttpUrl as isProtocolSafeHttpUrl,
   isSafeLocalHashRef,
-  isSafeStrokeDasharrayValue,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
   sanitizeClassName,
@@ -305,15 +304,6 @@ function sanitizeSvgPropValue(
   // can never bypass per-surface ID prefixing or paint URL validation.
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof val !== "string") {
     addDiag("PROP_DROPPED", `Dropped non-string SVG prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-  if (key === "strokeDasharray") {
-    if (typeof val === "number") {
-      if (Number.isFinite(val) && isSafeStrokeDasharrayValue(String(val))) return val;
-    } else if (typeof val === "string" && isSafeStrokeDasharrayValue(val)) {
-      return val;
-    }
-    addDiag("PROP_DROPPED", `Dropped unsafe SVG strokeDasharray on <${tag}> (min dash 0.5)`, nodeId);
     return undefined;
   }
   if (typeof val === "number") {

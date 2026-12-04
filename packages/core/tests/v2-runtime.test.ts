@@ -3055,7 +3055,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
               </defs>
               <rect fill="url(#paint0)" clipPath="url(#badTextClip)" />
               <use href="#${fnvB}" />
-              <path d={hugePath} strokeDasharray="0.001" />
+              <path d={hugePath} strokeDasharray="0.001" strokeDashoffset="2" />
               <path d={chartPath} strokeDasharray="4 2" />
             </svg>
             <svg viewBox="0 0 24 24">
@@ -3081,12 +3081,13 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(collectV2ByTag(r3Res.frame!.root, "use")).toHaveLength(0);
     expect(collectV2ByTag(r3Res.frame!.root, "pattern")).toHaveLength(0);
     expect(collectV2ByTag(r3Res.frame!.root, "mask")).toHaveLength(0);
-    // Overlong `<path d>` (>16 KB) & micro `strokeDasharray="0.001"` dropped; 5.5 KB chart path & valid `strokeDasharray="4 2"` preserved
+    // Overlong `<path d>` (>16 KB) & SVG `strokeDasharray`/`strokeDashoffset` dropped; 5.5 KB chart path preserved
     const paths = collectV2ByTag(r3Res.frame!.root, "path");
     expect(paths[0]?.props?.d).toBeUndefined();
     expect(paths[0]?.props?.strokeDasharray).toBeUndefined();
+    expect(paths[0]?.props?.strokeDashoffset).toBeUndefined();
     expect(typeof paths[1]?.props?.d).toBe("string");
-    expect(paths[1]?.props?.strokeDasharray).toBe("4 2");
+    expect(paths[1]?.props?.strokeDasharray).toBeUndefined();
     // `<clipPath>` containing `<text>` is rejected so `clipPath="url(#badTextClip)"` is stripped
     expect(collectV2ByTag(r3Res.frame!.root, "rect")[0]?.props?.clipPath).toBeUndefined();
     // Dual Figma icons: first `<linearGradient id="spv2_1_paint0">` kept, second stripped; both `<rect fill="url(#spv2_1_paint0)">` kept

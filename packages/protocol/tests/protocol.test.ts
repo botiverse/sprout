@@ -1299,9 +1299,10 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(snapSprite.svgRefs.hasUnsafeSvgRef).toBe(false);
   });
 
-  it("enforces Round-4 CSS/SVG hardening (canonical inline style keys, CSS d/shape caps, attr allowlist, BOM, strokeDasharray floor, <text> in <clipPath>/<use>)", () => {
-    // Must-Fix #1: missing-dash vendor prefixes (`webkit-text-security`, `webkit-user-modify`, `webkit-app-region`, `webkit-animation`)
-    // canonicalize to unique kebab for check AND emit canonical React camelCase keys (never raw author spelling)
+  it("enforces Round-4 & Round-5 CSS/SVG hardening (canonical inline style keys, CSS d/shape/var blocks, attr allowlist, BOMs, strokeDasharray/offset removal, <text> in <clipPath>/<use>)", () => {
+    // Must-Fix #1 + R5 capitalized DOM keys: missing-dash vendor prefixes (`webkit-text-security`, `webkit-user-modify`,
+    // `webkit-app-region`, `webkit-animation`) canonicalize to unique kebab for check AND emit canonical React camelCase keys;
+    // non-CSS DOM keys (`length`/`Length`, `parentRule`/`ParentRule`, `setProperty`/`SetProperty`) are dropped.
     const r4Style = sanitizeStyleObject(
       {
         "webkit-text-security": "disc",
@@ -1312,11 +1313,17 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         "-webkit-line-clamp": 2,
         cssFloat: "left",
         length: 9,
+        Length: 9,
         parentRule: "x",
+        ParentRule: "x",
+        SetProperty: "5",
         cssText: "color:red",
         d: 'path("M0 0L1 1")',
-        clipPath: `path("${"M0 0 L1 1 ".repeat(40)}")`,
-        strokeDasharray: "0.001",
+        clipPath: "var(--p)",
+        offsetPath: "path(var(--s))",
+        shapeOutside: "polygon(var(--c))",
+        strokeDasharray: "4 2",
+        strokeDashoffset: "2",
         appearance: "attr(title type(<custom-ident>))",
         color: "blue",
       },
@@ -1336,18 +1343,25 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         "webkit-user-modify",
         "webkit-app-region",
         "length",
+        "Length",
         "parentRule",
+        "ParentRule",
+        "SetProperty",
         "cssText",
         "d",
         "clipPath",
+        "offsetPath",
+        "shapeOutside",
         "strokeDasharray",
+        "strokeDashoffset",
         "appearance",
       ]),
     );
 
-    // Recorded: leading BOM in `<style>` stripped cleanly; CSS `d`, `ident()`, `attr(type(<custom-ident>))`,
-    // oversized `clip-path: path()`, and tiny `stroke-dasharray` rejected in `<style>`
-    const bomCss = scopeCss("\uFEFF.ok{color:green}", "sp_root", "sp_");
+    // Leading BOMs (single or repeated) in `<style>` stripped cleanly; CSS `d`, `ident()`, `attr(type(<custom-ident>))`,
+    // oversized `clip-path: path()`, `var()`/`attr()`/`env()` inside shape functions or on `clip-path`/`offset-path`/`shape-outside`,
+    // and `stroke-dasharray` / `stroke-dashoffset` all rejected in `<style>`
+    const bomCss = scopeCss("\uFEFF\uFEFF.ok{color:green}", "sp_root", "sp_");
     expect(bomCss.droppedCount).toBe(0);
     expect(bomCss.css).toContain(".sp_c-ok{color:green}");
 
@@ -1355,11 +1369,18 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       [
         '.badD{d:path("M0 0L10 10")}',
         '.badClip{clip-path:path("' + "M0 0 L1 1 ".repeat(40) + '")}',
-        ".badDash{stroke-dasharray:0.001}",
-        ".badDashVar{stroke-dasharray:var(--d)}",
+        ".badPathVar{clip-path:path(var(--s))}",
+        ".badPolyVar{clip-path:polygon(var(--c))}",
+        ".badShapeAttr{clip-path:shape(from attr(data-x) 0)}",
+        ".badClipVar{clip-path:var(--cp)}",
+        ".badOffsetVar{offset-path:var(--op)}",
+        ".badShapeOutVar{shape-outside:var(--so)}",
+        ".badCustomPathVar{--p:path(var(--s))}",
+        ".badDash{stroke-dasharray:4 2}",
+        ".badDashOff{stroke-dashoffset:2}",
         '.badAttr{appearance:attr(title type(<custom-ident>))}',
         '.badIdent{appearance:ident("base-" "select")}',
-        ".okDash{stroke-dasharray:4 2}",
+        ".okBorder{border:1px dashed #999}",
         '.okAttr{content:attr(data-x string, "hi")}',
         '.okClip{clip-path:polygon(0 0,100% 0,50% 100%)}',
       ].join(""),
@@ -1368,10 +1389,17 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     );
     expect(r4Sheet.css).not.toContain("badD");
     expect(r4Sheet.css).not.toContain("badClip");
+    expect(r4Sheet.css).not.toContain("badPathVar");
+    expect(r4Sheet.css).not.toContain("badPolyVar");
+    expect(r4Sheet.css).not.toContain("badShapeAttr");
+    expect(r4Sheet.css).not.toContain("badClipVar");
+    expect(r4Sheet.css).not.toContain("badOffsetVar");
+    expect(r4Sheet.css).not.toContain("badShapeOutVar");
+    expect(r4Sheet.css).not.toContain("badCustomPathVar");
     expect(r4Sheet.css).not.toContain("badDash");
     expect(r4Sheet.css).not.toContain("badAttr");
     expect(r4Sheet.css).not.toContain("badIdent");
-    expect(r4Sheet.css).toContain("stroke-dasharray:4 2");
+    expect(r4Sheet.css).toContain("border:1px dashed #999");
     expect(r4Sheet.css).toContain('content:attr(data-x string,"hi")');
     expect(r4Sheet.css).toContain("clip-path:polygon(0 0,100% 0,50% 100%)");
 
@@ -1396,18 +1424,18 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     };
     expect(validateVNodeTree(textUseBomb, TEST_CATALOG).ok).toBe(false);
 
-    // Must-Fix #5: SVG `strokeDasharray` rejects dashes < 0.5 or period < 1, allows valid dashes
-    expect(
-      validateVNodeTree(
-        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: "M0 0L10 10", strokeDasharray: "0.001" } }] },
-        TEST_CATALOG,
-      ).ok,
-    ).toBe(false);
+    // Must-Fix #5 (R5 decision): SVG `strokeDasharray` and `strokeDashoffset` are excluded from `ALLOWED_SVG_PROPS`
     expect(
       validateVNodeTree(
         { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: "M0 0L10 10", strokeDasharray: "4 2" } }] },
         TEST_CATALOG,
       ).ok,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "s", tag: "svg", children: [{ id: "p", tag: "path", props: { d: "M0 0L10 10", strokeDashoffset: "2" } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
   });
 });

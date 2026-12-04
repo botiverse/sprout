@@ -1,8 +1,11 @@
 /**
- * @genui/compiler: the tolerant streaming JSX compiler. Pure string -> string; no
- * runtime dependencies, no DOM and no Node APIs (it also runs inside QuickJS, see
- * dist/compiler.iife.js).
+ * @sprout/compiler V2: stateless TSX compiler (upstream sucrase), zero-exec static
+ * declaration extractor (@sprout/compiler/extract), and lightweight streaming completion.
  */
-export { StreamCompiler, compileStrict, compileTolerant, sourcePositionOf } from "./streamCompiler";
-export type { CellDefinition, CellOptions, CompiledStatement, SourcePosition, StreamCompileResult } from "./streamCompiler";
-export { streamDisplayText } from "./streamText";
+export { compileSprout, compileStrict, sourcePositionOf } from "./compile.js";
+export type { CompileSproutResult, SourcePosition } from "./compile.js";
+export { extractSproutDeclaration } from "./extract.js";
+export type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
+export { StreamCompiler, compileTolerant, completeStreamingSource } from "./streaming.js";
+export type { StreamCompileResult, StreamCompletion } from "./streaming.js";
+export { streamDisplayText } from "./streamText.js";

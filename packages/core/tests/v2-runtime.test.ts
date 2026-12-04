@@ -3134,5 +3134,36 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect((innerDivs[2]?.props?.style as Record<string, unknown>)?.color).toBe("blue");
     expect(shapeRes.diagnostics.some((d) => d.code === "STYLE_DROPPED")).toBe(true);
     rtShape.dispose();
+
+    // PR 2a R2: reserved `ctl_` ID prefix stripped from author DOM & CSS while non-reserved `ctlbox` survives
+    const rtCtl = new SproutRuntime({
+      messageId: "m_ctl_reserved",
+      catalog: TEST_CATALOG,
+      catalogVersion: "test@1",
+      actor: AUTHOR_ACTOR,
+      pool: null,
+    });
+    const ctlRes = rtCtl.updateSource(`
+      export default function CtlIdCard() {
+        return (
+          <div>
+            <style>{"#ctl_R_p{color:red} #ctlbox{color:green}"}</style>
+            <div id="ctl_R_p">decoy</div>
+            <label htmlFor="ctl_R_p">lbl</label>
+            <div id="ctlbox">ok</div>
+          </div>
+        );
+      }
+    `);
+    expect(ctlRes.error).toBeUndefined();
+    expect(validateVNodeTree(ctlRes.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    const ctlDivs = collectV2ByTag(ctlRes.frame!.root, "div").filter((n) => n.children?.[0] === "decoy" || n.children?.[0] === "ok");
+    expect(ctlDivs[0]?.props?.id).toBeUndefined();
+    expect(ctlDivs[1]?.props?.id).toMatch(/^spv2_\d+_ctlbox$/);
+    expect(collectV2ByTag(ctlRes.frame!.root, "label")[0]?.props?.htmlFor).toBeUndefined();
+    const ctlStyle = collectV2ByTag(ctlRes.frame!.root, "style")[0]?.children?.[0] as string;
+    expect(ctlStyle).not.toContain("ctl_R_p");
+    expect(ctlStyle).toContain("ctlbox");
+    rtCtl.dispose();
   });
 });

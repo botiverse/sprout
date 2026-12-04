@@ -604,7 +604,7 @@ export function isSafeHtmlAttrKey(key: string): boolean {
 }
 
 export function isSafeElementId(raw: string): boolean {
-  return typeof raw === "string" && SAFE_ELEMENT_ID_RE.test(raw);
+  return typeof raw === "string" && SAFE_ELEMENT_ID_RE.test(raw) && !raw.startsWith("ctl_");
 }
 
 export function isSafeLocalHashRef(raw: string): boolean {

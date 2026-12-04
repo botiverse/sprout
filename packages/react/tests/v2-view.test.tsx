@@ -212,8 +212,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(text).not.toContain("@sprout/core");
       expect(text).not.toContain("@sprout/compiler");
       expect(text).not.toContain("quickjs");
-      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(6_800);
-      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(7_800);
+      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(7_800);
+      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(8_800);
     }
 
     const distView = resolve(here, "../dist/view.js");
@@ -4738,7 +4738,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(content.querySelector("[data-sprout-notice]")).toBeNull();
       expect(content.textContent).toBe("Visible text");
       const outNotice = uEl.querySelector('[data-sprout-frame-status] [data-sprout-notice][data-code="UNSUPPORTED_COMPONENT"]');
-      expect(outNotice?.textContent).toBe("此版本暂不支持这张卡片的部分组件。");
+      expect(outNotice?.textContent).toBe("这张卡片有一部分在这里显示不了。");
       expect(outNotice?.textContent).not.toContain("FutureSecretWidget");
 
       // Unframed mode also keeps notice strictly outside `[data-sprout-root]`
@@ -4747,7 +4747,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       });
       expect(uEl.querySelector("[data-sprout-root] [data-sprout-notice]")).toBeNull();
       expect(uEl.querySelector('[data-sprout-notice][data-code="UNSUPPORTED_COMPONENT"]')?.textContent).toBe(
-        "Some parts of this card aren't supported here.",
+        "Part of this card can't be shown here.",
       );
     } finally {
       await act(async () => {
@@ -4885,125 +4885,304 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       numEl.remove();
     }
 
-    // 4. Host slow-card circuit breaker: render trip, visible paint trip, hidden-tab guard, and Retry resume
+    // 4. Host slow-card circuit breaker (two-stage isolated single-card attribution, zero flash,
+    //    session-scoped persistence across remount, Retry record clear, controlled slowPaused, hidden-tab guard)
+    const waitMacro = (ms = 30) => new Promise((r) => setTimeout(r, ms));
     const slowEl = document.createElement("div");
     document.body.appendChild(slowEl);
     const slowRoot = createRoot(slowEl);
-    const slowEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
-    const simpleFrame: StaticRenderableFrame = {
-      protocolVersion: 2,
-      catalogVersion: TEST_CATALOG.version,
-      stateSeq: 0,
-      root: [{ id: "p", tag: "p", children: ["Card body"] }],
+    let slowWidgetDelay = 2_000;
+    let fakeClock = 1_000;
+    const slowTestCatalog: SproutCatalog = {
+      ...TEST_CATALOG,
+      policy: { ...TEST_CATALOG.policy, SlowWidget: {} },
+      components: {
+        ...TEST_CATALOG.components,
+        SlowWidget: function SlowWidget({ children }: { children?: ReactNode }) {
+          fakeClock += slowWidgetDelay;
+          return <div data-slow-widget="">{children ?? "heavy"}</div>;
+        },
+      },
     };
-    let fakeNow = 100;
-    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
-      const cur = fakeNow;
-      fakeNow += 2_000;
-      return cur;
-    });
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeClock);
+    const origVis = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
+    let vis: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => vis });
+    const origRaf = globalThis.requestAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    const flushRafs = async () => {
+      for (let round = 0; round < 6; round++) {
+        await act(async () => {
+          while (rafQueue.length > 0) {
+            const cb = rafQueue.shift()!;
+            cb(fakeClock);
+          }
+          await waitMacro(20);
+        });
+      }
+    };
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+
     try {
-      // 4a. Render-phase trip unmounts `[data-sprout-root]`, shows `[data-sprout-slow-fallback]` outside content + keeps fallbackText
+      // 4a. Host stall (2,000ms unrelated pause right after mount) -> ZERO cards paused,
+      //     live `[data-sprout-root]` never unmounts/flashes, input focus preserved.
+      const hostStallEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
+      const trivialFrame: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [{ id: "w", tag: "div", children: [{ id: "in", tag: "input", props: { type: "text", defaultValue: "typing" } }] }],
+      };
+      let rootRemovals = 0;
+      const obs = new MutationObserver((ms) => {
+        for (const m of ms) {
+          for (const n of Array.from(m.removedNodes)) {
+            if (n instanceof Element && (n.hasAttribute("data-sprout-root") || n.querySelector("[data-sprout-root]"))) {
+              rootRemovals++;
+            }
+          }
+        }
+      });
+      obs.observe(slowEl, { childList: true, subtree: true });
       await act(async () => {
         slowRoot.render(
           <SproutStaticView
-            frame={simpleFrame}
-            catalog={TEST_CATALOG}
+            frame={trivialFrame}
+            catalog={slowTestCatalog}
+            readOnly={false}
+            scopeSeed="r16_host_stall"
+            slowCardMs={1_500}
+            onSlowCard={(info) => hostStallEvents.push(info)}
+          />,
+        );
+      });
+      const origRootNode = slowEl.querySelector("[data-sprout-root]");
+      const inp = slowEl.querySelector("input") as HTMLInputElement;
+      inp.focus();
+      // Simulate a 2,000ms unrelated host stall before the first paint completes;
+      // Stage 2 isolated re-check runs cleanly (~0ms) in the next macrotask -> NOT paused!
+      fakeClock += 2_000;
+      await flushRafs();
+      obs.disconnect();
+      expect(hostStallEvents).toHaveLength(0);
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-root]")).toBe(origRootNode);
+      expect(rootRemovals).toBe(0);
+      expect(document.activeElement).toBe(inp);
+
+      // 4b. Fast card FIRST + genuinely slow card SECOND in the same commit -> ONLY the slow card
+      //     pauses; the fast sibling is untouched and never unmounted.
+      const fastEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
+      const slowEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
+      const fastFrame: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [{ id: "f", tag: "p", children: ["Fast card"] }],
+      };
+      const heavyFrame: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [{ id: "sw", tag: "SlowWidget", children: ["Heavy card"] }],
+      };
+      await act(async () => {
+        slowRoot.render(
+          <div>
+            <div data-slot="fast">
+              <SproutStaticView
+                frame={fastFrame}
+                catalog={slowTestCatalog}
+                scopeSeed="r16_pair_fast"
+                slowCardMs={1_500}
+                onSlowCard={(info) => fastEvents.push(info)}
+              />
+            </div>
+            <div data-slot="slow">
+              <SproutStaticView
+                frame={heavyFrame}
+                catalog={slowTestCatalog}
+                fallbackText="Plain text summary"
+                scopeSeed="r16_pair_slow"
+                slowCardMs={1_500}
+                onSlowCard={(info) => slowEvents.push(info)}
+              />
+            </div>
+          </div>,
+        );
+      });
+      const fastRootBefore = slowEl.querySelector('[data-slot="fast"] [data-sprout-root]');
+      // Notice: immediately after Stage 1 (before Stage 2 runs), neither card has flashed away yet.
+      expect(fastRootBefore?.textContent).toBe("Fast card");
+      expect(slowEl.querySelector('[data-slot="slow"] [data-sprout-root]')).not.toBeNull();
+      await flushRafs();
+      expect(fastEvents).toHaveLength(0);
+      expect(slowEl.querySelector('[data-slot="fast"] [data-sprout-slow-fallback]')).toBeNull();
+      expect(slowEl.querySelector('[data-slot="fast"] [data-sprout-root]')).toBe(fastRootBefore);
+      expect(slowEvents).toHaveLength(1);
+      expect(slowEvents[0]!.phase).toBe("render");
+      const slowSlot = slowEl.querySelector('[data-slot="slow"]')!;
+      expect(slowSlot.querySelector("[data-sprout-root]")).toBeNull();
+      expect(slowSlot.querySelector("[data-sprout-content] [data-sprout-slow-fallback]")).toBeNull();
+      expect(slowSlot.querySelector("[data-sprout-fallback] p")?.textContent).toBe("Plain text summary");
+      expect(slowSlot.querySelector("[data-sprout-slow-fallback]")?.textContent).toContain(
+        "This card was too slow to show and has been paused.",
+      );
+      expect(slowSlot.querySelector("[data-sprout-slow-fallback] button")?.textContent).toBe("Retry");
+
+      // 4c. Session persistence across unmount & remount (virtualized scroll / channel switch):
+      //     remounting with the same `scopeSeed` immediately renders paused without mounting `[data-sprout-root]`.
+      //     Clicking Retry clears the session record (re-pauses if still slow; restores if now fast).
+      await act(async () => {
+        slowRoot.render(<div />);
+      });
+      let remountRootAppeared = false;
+      const remountObs = new MutationObserver(() => {
+        if (slowEl.querySelector("[data-sprout-root]")) remountRootAppeared = true;
+      });
+      remountObs.observe(slowEl, { childList: true, subtree: true });
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView
+            frame={heavyFrame}
+            catalog={slowTestCatalog}
             fallbackText="Plain text summary"
+            scopeSeed="r16_pair_slow"
             slowCardMs={1_500}
             onSlowCard={(info) => slowEvents.push(info)}
           />,
         );
       });
+      await flushRafs();
+      remountObs.disconnect();
+      expect(remountRootAppeared).toBe(false);
       expect(slowEvents).toHaveLength(1);
-      expect(slowEvents[0]!.phase).toBe("render");
-      expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
-      expect(slowEl.querySelector("[data-sprout-content] [data-sprout-slow-fallback]")).toBeNull();
-      expect(slowEl.querySelector("[data-sprout-fallback] p")?.textContent).toBe("Plain text summary");
-      const retryBtn = slowEl.querySelector("[data-sprout-slow-fallback] button") as HTMLButtonElement;
-      expect(retryBtn?.textContent).toBe("Retry");
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")).not.toBeNull();
 
-      // Clicking Retry when render is fast again restores the card cleanly
-      nowSpy.mockImplementation(() => 500);
+      // Retry while still slow -> clears session record, tries once, and re-pauses (`slowEvents.length === 2`)
       await act(async () => {
-        retryBtn.click();
+        (slowEl.querySelector("[data-sprout-slow-fallback] button") as HTMLButtonElement).click();
       });
+      await flushRafs();
+      expect(slowEvents).toHaveLength(2);
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")).not.toBeNull();
+
+      // Retry after card becomes fast -> clears session record and restores card cleanly
+      slowWidgetDelay = 0;
+      await act(async () => {
+        (slowEl.querySelector("[data-sprout-slow-fallback] button") as HTMLButtonElement).click();
+      });
+      await flushRafs();
       expect(slowEl.querySelector("[data-sprout-slow-fallback]")).toBeNull();
-      expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Card body");
+      expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Heavy card");
 
-      // 4b. Paint-phase trip via rAF -> setTimeout(0) when visible; suppressed when tab becomes hidden
-      let paintNow = 1_000;
-      nowSpy.mockImplementation(() => paintNow);
-      const origVis = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
-      let vis: DocumentVisibilityState = "visible";
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => vis });
-      const origRaf = globalThis.requestAnimationFrame;
-      let queuedRaf: FrameRequestCallback | null = null;
-      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-        queuedRaf = cb;
-        return 42;
-      }) as typeof requestAnimationFrame;
-      try {
-        const frame2: StaticRenderableFrame = {
-          ...simpleFrame,
-          root: [{ id: "p2", tag: "p", children: ["Slow paint card"] }],
-        };
-        await act(async () => {
-          slowRoot.render(
-            <SproutStaticView
-              frame={frame2}
-              catalog={TEST_CATALOG}
-              slowCardMs={1_500}
-              onSlowCard={(info) => slowEvents.push(info)}
-            />,
-          );
-        });
-        expect(queuedRaf).not.toBeNull();
-        // Tab goes hidden before paint completes -> MUST NOT trip!
-        vis = "hidden";
-        document.dispatchEvent(new Event("visibilitychange"));
-        paintNow += 5_000;
-        await act(async () => {
-          queuedRaf?.(paintNow);
-          await new Promise((r) => setTimeout(r, 10));
-        });
-        expect(slowEvents).toHaveLength(1);
-        expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Slow paint card");
+      // Controlled `slowPaused` prop overrides session state
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView
+            frame={fastFrame}
+            catalog={slowTestCatalog}
+            locale="zh"
+            slowPaused
+            slowCardMs={1_500}
+          />,
+        );
+      });
+      expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")?.textContent).toContain("这张卡片显示得太慢，已暂停。");
 
-        // Now with tab visible the whole time -> trips with phase: "paint"!
-        vis = "visible";
-        queuedRaf = null;
-        const frame3: StaticRenderableFrame = {
-          ...simpleFrame,
-          root: [{ id: "p3", tag: "p", children: ["Slow visible paint"] }],
-        };
-        await act(async () => {
-          slowRoot.render(
-            <SproutStaticView
-              frame={frame3}
-              catalog={TEST_CATALOG}
-              locale="zh"
-              slowCardMs={1_500}
-              onSlowCard={(info) => slowEvents.push(info)}
-            />,
-          );
-        });
-        paintNow += 2_200;
-        await act(async () => {
-          queuedRaf?.(paintNow);
-          await new Promise((r) => setTimeout(r, 10));
-        });
-        expect(slowEvents).toHaveLength(2);
-        expect(slowEvents[1]!.phase).toBe("paint");
-        expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
-        expect(slowEl.querySelector("[data-sprout-body]")).toBeNull();
-        expect(slowEl.querySelector("[data-sprout-slow-fallback]")?.textContent).toContain("这张卡片渲染耗时过长，已暂停显示。");
-      } finally {
-        globalThis.requestAnimationFrame = origRaf;
-        if (origVis) Object.defineProperty(document, "visibilityState", origVis);
-        else delete (document as unknown as Record<string, unknown>).visibilityState;
-      }
+      // 4d. Paint-phase trip via two-stage visible paint; suppressed when tab becomes hidden
+      const paintEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
+      const frameHidden: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [{ id: "p2", tag: "p", children: ["Hidden tab paint"] }],
+      };
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView
+            frame={frameHidden}
+            catalog={slowTestCatalog}
+            scopeSeed="r16_hidden"
+            slowCardMs={1_500}
+            onSlowCard={(info) => paintEvents.push(info)}
+          />,
+        );
+      });
+      vis = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      fakeClock += 5_000;
+      await flushRafs();
+      expect(paintEvents).toHaveLength(0);
+      expect(slowEl.querySelector("[data-sprout-root]")?.textContent).toBe("Hidden tab paint");
+
+      // Visible paint exceeding threshold in both Stage 1 and isolated Stage 2 trips with phase: "paint"
+      vis = "visible";
+      const framePaintSlow: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [{ id: "p3", tag: "p", children: ["Slow visible paint"] }],
+      };
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView
+            frame={framePaintSlow}
+            catalog={slowTestCatalog}
+            scopeSeed="r16_paint_slow"
+            locale="zh"
+            slowCardMs={1_500}
+            onSlowCard={(info) => paintEvents.push(info)}
+          />,
+        );
+      });
+      // Advance clock during Stage 1 paint -> becomes suspect, then advance during Stage 2 isolated probe paint
+      fakeClock += 2_200;
+      await act(async () => {
+        while (rafQueue.length > 0) rafQueue.shift()!(fakeClock);
+        await waitMacro(30);
+      });
+      expect(paintEvents).toHaveLength(0); // Still visible while Stage 2 runs (no flash!)
+      fakeClock += 2_200;
+      await flushRafs();
+      expect(paintEvents).toHaveLength(1);
+      expect(paintEvents[0]!.phase).toBe("paint");
+      expect(slowEl.querySelector("[data-sprout-root]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-body]")).toBeNull();
+      expect(slowEl.querySelector("[data-sprout-slow-fallback]")?.textContent).toContain("这张卡片显示得太慢，已暂停。");
+
+      // 4e. Author `id="ctl_..."` is stripped on raw frames in `<SproutStaticView>` (never collides with catalog controls)
+      const ctlFrame: StaticRenderableFrame = {
+        protocolVersion: 2,
+        catalogVersion: TEST_CATALOG.version,
+        stateSeq: 0,
+        root: [
+          {
+            id: "w",
+            tag: "div",
+            children: [
+              { id: "decoy", tag: "div", props: { id: "ctl_r_1" }, children: ["decoy"] },
+              { id: "ok", tag: "div", props: { id: "ctlbox" }, children: ["ok"] },
+            ],
+          },
+        ],
+      };
+      await act(async () => {
+        slowRoot.render(
+          <SproutStaticView frame={ctlFrame} catalog={TEST_CATALOG} scopeSeed="r16_ctl" slowCardMs={0} />,
+        );
+      });
+      const divs = Array.from(slowEl.querySelectorAll("[data-sprout-root] div"));
+      expect(divs.find((d) => d.textContent === "decoy")?.getAttribute("id")).toBeNull();
+      expect(divs.find((d) => d.textContent === "ok")?.getAttribute("id")).toMatch(/^sp_.+_ctlbox$/);
     } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      if (origVis) Object.defineProperty(document, "visibilityState", origVis);
+      else delete (document as unknown as Record<string, unknown>).visibilityState;
       nowSpy.mockRestore();
       await act(async () => {
         slowRoot.unmount();

@@ -61,7 +61,7 @@ function hasUnsafeIdentChar(v: string): boolean {
 const MAX_SCOPED_ELEMENT_ID_CHARS = 128;
 
 function isValidElementId(raw: string): boolean {
-  return SAFE_ELEMENT_ID_RE.test(raw);
+  return SAFE_ELEMENT_ID_RE.test(raw) && !raw.startsWith("ctl_");
 }
 
 function defaultScopeId(prefix: string, rawId: string): string | null {

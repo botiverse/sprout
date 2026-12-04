@@ -1473,5 +1473,18 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       })),
     };
     expect(validateVNodeTree(sixShapesInlineBomb, TEST_CATALOG).ok).toBe(false);
+
+    // PR 2a R2 (Tenny Should-Fix #2): reserve `ctl_` prefix out of author element IDs so author
+    // markup can never collide with catalog `${scopePrefix}ctl_${reactId}` control IDs.
+    expect(scopeElementId("sp_1_", "ctl_R_p")).toBeNull();
+    expect(scopeElementId("sp_1_", "ctl_0")).toBeNull();
+    expect(scopeElementId("sp_1_", "ctlbox")).toBe("sp_1_ctlbox");
+    expect(validateVNodeTree({ id: "d", tag: "div", props: { id: "ctl_R_p" } }, TEST_CATALOG).ok).toBe(false);
+    expect(validateVNodeTree({ id: "l", tag: "label", props: { htmlFor: "ctl_R_p" } }, TEST_CATALOG).ok).toBe(false);
+    expect(validateVNodeTree({ id: "a", tag: "a", props: { href: "#ctl_R_p" } }, TEST_CATALOG).ok).toBe(false);
+    expect(validateVNodeTree({ id: "ok", tag: "div", props: { id: "ctlbox" } }, TEST_CATALOG).ok).toBe(true);
+    const scopedCtl = scopeCss("#ctl_R_p{color:red} #ctlbox{color:green}", "sp_1_root", "sp_1_");
+    expect(scopedCtl.css).not.toContain("ctl_R_p");
+    expect(scopedCtl.css).toContain("#sp_1_ctlbox");
   });
 });

@@ -24,6 +24,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import {
@@ -73,7 +74,7 @@ import {
   formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "./hostText";
-import { nextSvgScopePrefix } from "./context";
+import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "./context";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
@@ -188,8 +189,12 @@ export interface SproutViewProps {
   readonly onUpdateApp?: () => void;
   /** Host slow-card threshold in ms (default `1500`; `<= 0` disables). */
   readonly slowCardMs?: number;
+  /** Optional controlled slow-card pause override (defaults to session-scoped persistence per card+source). */
+  readonly slowPaused?: boolean;
   /** Invoked when the host slow-card circuit breaker pauses rendering and guest ticking. */
   readonly onSlowCard?: (info: SlowCardEvent) => void;
+  /** Invoked when the user clicks Retry on a paused slow card. */
+  readonly onSlowResume?: () => void;
 }
 
 type InputArgsKind = "string" | "event" | "value-obj";
@@ -255,6 +260,9 @@ interface RuntimeBinding {
 }
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
+const NOOP_SUB = () => () => {};
+const CLIENT_TRUE = () => true;
+const CLIENT_FALSE = () => false;
 const INPUT_TAGS = new Set(["Input", "Textarea", "input", "textarea"]);
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
 const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
@@ -844,7 +852,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     onLog,
     onUpdateApp,
     slowCardMs,
+    slowPaused,
     onSlowCard,
+    onSlowResume,
   },
   ref,
 ): ReactNode {
@@ -871,8 +881,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
   const activeDispatchSuppressedOpsRef = useRef<string[] | null>(null);
   const conflictProbeCaptureRef = useRef<ConflictProbeCapture | null>(null);
-  const slowPausedRef = useRef(false);
+  const isClient = useSyncExternalStore(NOOP_SUB, CLIENT_TRUE, CLIENT_FALSE);
+  const slowResetKey = `${cardIdentityKey}:${sourceHash}`;
+  const slowPausedRef = useRef(slowPaused ?? (isClient && isSlowKeyPaused(slowResetKey)));
   const [slowResumeSeq, setSlowResumeSeq] = useState(0);
+  const isSlowPausedView = slowPaused ?? (isClient && isSlowKeyPaused(slowResetKey));
   const inFlightOpsRef = useRef<Map<string, InFlightOpRecord>>(new Map());
   const delayedTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStageConfirmRef = useRef<ActiveStageConfirm | null>(null);
@@ -1079,7 +1092,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const isUnknownCatalogVersion = resolvedCatalogMismatch !== "match";
 
   const shouldHydrate = useMemo(() => {
-    if (isUnknownCatalogVersion) return false;
+    if (isUnknownCatalogVersion || isSlowPausedView) return false;
     // Keep runtime hydrated across `streaming: true -> false` AND subsequent non-streaming
     // source/snapshot edits on an already-rendered frame even under `hydrateMode="on-interaction"`.
     if (streaming || effectiveNeedsSourceSync || hydrateMode === "eager") return true;
@@ -1089,6 +1102,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     return inViewport;
   }, [
     isUnknownCatalogVersion,
+    isSlowPausedView,
     streaming,
     effectiveNeedsSourceSync,
     hydrateMode,
@@ -2323,8 +2337,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }, [runtimeGen, reducedMotion, getLiveRuntime, applyRuntimeMutationFrame]);
 
   useEffect(() => {
-    slowPausedRef.current = false;
-  }, [cardIdentityKey, sourceHash]);
+    slowPausedRef.current = slowPaused ?? isSlowKeyPaused(slowResetKey);
+    if (slowPausedRef.current) tickCancelRef.current?.();
+    else setSlowResumeSeq((s) => s + 1);
+  }, [slowResetKey, slowPaused]);
 
   useEffect(() => {
     const rt = getLiveRuntime();
@@ -3026,6 +3042,31 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }
 
   if (!effectiveFrame && !effectiveEvictedSnapshot && !canUseWarmCache) {
+    if (isSlowPausedView) {
+      return (
+        <div ref={containerRef}>
+          <SproutFallbackView
+            fallbackText={fallbackText || computedFallbackRef.current || undefined}
+            slowPaused
+            onRetrySlow={() => {
+              setSlowKeyPaused(slowResetKey, false);
+              slowPausedRef.current = false;
+              setSlowResumeSeq((s) => s + 1);
+              onSlowResume?.();
+            }}
+            locale={locale}
+            label={label}
+            stageBadge={stageBadge}
+            theme={theme}
+            maxHeight={maxHeight}
+            reducedMotion={reducedMotion}
+            footer={combinedFooter}
+            className={className}
+            style={style}
+          />
+        </div>
+      );
+    }
     const unavailableText =
       hydrationFailed || effectiveCompileFailed
         ? fallbackText ||
@@ -3158,15 +3199,18 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         fadeIn={didFadeRef.current}
         errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
         slowCardMs={slowCardMs}
-        slowResetKey={`${cardIdentityKey}:${sourceHash}`}
+        slowPaused={slowPaused}
+        slowResetKey={slowResetKey}
         onSlowCard={(info) => {
           slowPausedRef.current = true;
           tickCancelRef.current?.();
+          setSlowResumeSeq((s) => s + 1);
           onSlowCard?.(info);
         }}
         onSlowResume={() => {
           slowPausedRef.current = false;
           setSlowResumeSeq((s) => s + 1);
+          onSlowResume?.();
         }}
         className={className}
         style={style}

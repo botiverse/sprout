@@ -78,8 +78,8 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
     <div data-sprout-slow-fallback="" role="status">
       <span>
         {zh
-          ? "这张卡片渲染耗时过长，已暂停显示。"
-          : "This card took too long to render and was paused."}
+          ? "这张卡片显示得太慢，已暂停。"
+          : "This card was too slow to show and has been paused."}
       </span>
       {onRetrySlow ? (
         <button type="button" onClick={onRetrySlow}>

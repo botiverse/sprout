@@ -67,7 +67,8 @@ export type AnonymityMode = "hmac_until_lock" | "hmac_persistent" | "one_way";
 export type WakeRule =
   | {
       readonly on: "advance";
-      readonly state: string;
+      /** Optional when the schema declares exactly one `stage` state. */
+      readonly state?: string;
       readonly to: string | readonly string[];
     }
   | {
@@ -114,8 +115,9 @@ export interface ListStateSpec {
   readonly item: ObjectValueSpec;
   readonly max?: number;
   readonly order?: boolean;
+  /** Controls who may `append` and (when `order: true`) `move` items in the shared list. */
   readonly write: WriteRule;
-  /** Default `"ownerOrAuthor"` — only the item creator or message author can update/remove. */
+  /** Controls who may `update` / `remove` an item. Default `"ownerOrAuthor"` (creator or message author). */
   readonly itemWrite?: "ownerOrAuthor" | "writers";
   readonly read?: ReadRule;
 }
@@ -137,7 +139,7 @@ export interface StageStateSpec {
   readonly advance: Readonly<Record<string, WriteRule>>;
   /** Map of stage name to list of shared state keys locked while in that stage. */
   readonly locks?: Readonly<Record<string, readonly string[]>>;
-  /** Optional explicit terminal/positive stage names for host header status tone. */
+  /** Optional explicit positive terminal stage names for host header status tone. */
   readonly successStages?: readonly string[];
 }
 
@@ -231,7 +233,7 @@ export interface SharedSnapshot {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Viewer-Projected Snapshot (Server-Filtered Per Recipient)                  */
+/* Viewer-Projected Snapshot & Events (Server-Filtered Per Recipient)         */
 /* -------------------------------------------------------------------------- */
 
 export interface ViewerFieldState {
@@ -246,8 +248,10 @@ export interface ViewerPerUserEntry {
   /** Omitted whenever `anonymous: true`. */
   readonly userId?: string;
   readonly value: JsonPrimitive;
-  readonly seq: number;
-  readonly updatedAt: number;
+  /** Omitted whenever `anonymous: true` to prevent timeline/event correlation. */
+  readonly seq?: number;
+  /** Omitted whenever `anonymous: true` to prevent timeline/event correlation. */
+  readonly updatedAt?: number;
 }
 
 export interface ViewerPerUserState {
@@ -301,6 +305,45 @@ export interface ViewerSnapshot {
   readonly lockedStates: readonly string[];
   readonly states: Readonly<Record<string, ViewerStateValue>>;
 }
+
+/**
+ * Per-recipient filtered real-time broadcast event produced by `projectEventForViewer`.
+ * Ensures hidden or anonymous operation payloads NEVER leak over real-time channels.
+ */
+export type ViewerOpEvent =
+  | {
+      readonly kind: "op";
+      readonly seq: number;
+      readonly state: string;
+      readonly actorId: string | null;
+      readonly op: SharedOpAction;
+      /** Omitted for anonymous states when delivered to non-self viewers. */
+      readonly opId?: string;
+      /** Omitted for anonymous states to prevent timing correlation. */
+      readonly timestamp?: number;
+      readonly generatedItemId?: string;
+    }
+  | {
+      readonly kind: "self_confirmed";
+      readonly seq: number;
+      readonly opId: string;
+      readonly state: string;
+      readonly op: SharedOpAction;
+      readonly total: number;
+      readonly counts?: Readonly<Record<string, number>>;
+    }
+  | {
+      readonly kind: "summary";
+      readonly seq: number;
+      readonly state: string;
+      readonly total: number;
+      readonly counts?: Readonly<Record<string, number>>;
+    }
+  | {
+      readonly kind: "redacted";
+      readonly seq: number;
+      readonly state: string;
+    };
 
 /* -------------------------------------------------------------------------- */
 /* Wire Operations & Local Pending Envelope                                   */

@@ -19,15 +19,28 @@ import type {
   WriteRule,
 } from "./types.js";
 import {
+  checkAllowedKeys,
   isPlainObject,
+  isSafeInt,
   isSafeRecordKey,
   isValidNormalizedScalar,
   normalizeObjectSpec,
   normalizeScalarSpec,
+  setOwnProp,
 } from "./value.js";
 
 const VALID_READ_RULES = new Set<ReadRule>(["all", "own", "author", "afterClose"]);
 const VALID_WRITE_STRINGS = new Set(["author", "channelMembers", "agent"]);
+const USERS_WRITE_KEYS = new Set(["users"]);
+
+const FIELD_KEYS = new Set(["kind", "value", "initial", "write", "read", "conflictMode"]);
+const PER_USER_KEYS = new Set(["kind", "value", "aggregate", "entries", "write", "read", "anonymous"]);
+const SET_KEYS = new Set(["kind", "value", "max", "initial", "write", "read"]);
+const LIST_KEYS = new Set(["kind", "item", "max", "order", "write", "itemWrite", "read"]);
+const COUNTER_KEYS = new Set(["kind", "min", "max", "initial", "write", "read"]);
+const STAGE_KEYS = new Set(["kind", "stages", "initial", "advance", "locks", "successStages"]);
+const WAKE_ADVANCE_KEYS = new Set(["on", "state", "to"]);
+const WAKE_OP_KEYS = new Set(["on", "state", "op"]);
 
 function validateWriteRule(
   raw: unknown,
@@ -44,6 +57,7 @@ function validateWriteRule(
     return false;
   }
   if (isPlainObject(raw) && Array.isArray(raw.users)) {
+    if (!checkAllowedKeys(raw, USERS_WRITE_KEYS, path, diagnostics)) return false;
     if (raw.users.length === 0 || raw.users.length > 64) {
       diagnostics.push({
         path: `${path}.users`,
@@ -94,12 +108,7 @@ function validateCollectionMax(
   diagnostics: SchemaDiagnostic[],
 ): number {
   if (raw === undefined) return DEFAULT_MAX_COLLECTION_ITEMS;
-  if (
-    typeof raw !== "number" ||
-    !Number.isInteger(raw) ||
-    raw < 1 ||
-    raw > MAX_DECLARED_COLLECTION_ITEMS
-  ) {
+  if (!isSafeInt(raw) || raw < 1 || raw > MAX_DECLARED_COLLECTION_ITEMS) {
     diagnostics.push({
       path,
       code: "INVALID_COLLECTION_LIMIT",
@@ -141,7 +150,15 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
 
   for (const key of keys) {
     const path = `shared.${key}`;
-    if (!isSafeRecordKey(key) || !IDENTIFIER_PATTERN.test(key)) {
+    if (!isSafeRecordKey(key)) {
+      diagnostics.push({
+        path,
+        code: "FORBIDDEN_IDENTIFIER",
+        message: `State name "${key}" is a reserved prototype name and is forbidden.`,
+      });
+      continue;
+    }
+    if (!IDENTIFIER_PATTERN.test(key)) {
       diagnostics.push({
         path,
         code: "INVALID_STATE_KEY",
@@ -155,7 +172,8 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       diagnostics.push({
         path,
         code: "INVALID_STATE_SPEC",
-        message: 'Each shared state must be an object with a `kind` ("field" | "perUser" | "set" | "list" | "counter" | "stage").',
+        message:
+          'Each shared state must be an object with a `kind` ("field" | "perUser" | "set" | "list" | "counter" | "stage").',
       });
       continue;
     }
@@ -164,10 +182,15 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
 
     switch (entry.kind) {
       case "field": {
+        checkAllowedKeys(entry, FIELD_KEYS, path, diagnostics);
         validateWriteRule(entry.write, `${path}.write`, diagnostics);
         validateReadRule(entry.read, `${path}.read`, diagnostics);
         const valSpec = normalizeScalarSpec(entry.value, `${path}.value`, diagnostics);
-        if (entry.conflictMode !== undefined && entry.conflictMode !== "ifSeq" && entry.conflictMode !== "lww") {
+        if (
+          entry.conflictMode !== undefined &&
+          entry.conflictMode !== "ifSeq" &&
+          entry.conflictMode !== "lww"
+        ) {
           diagnostics.push({
             path: `${path}.conflictMode`,
             code: "INVALID_CONFLICT_MODE",
@@ -190,6 +213,7 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       }
 
       case "perUser": {
+        checkAllowedKeys(entry, PER_USER_KEYS, path, diagnostics);
         validateWriteRule(entry.write, `${path}.write`, diagnostics);
         validateReadRule(entry.read, `${path}.read`, diagnostics);
         normalizeScalarSpec(entry.value, `${path}.value`, diagnostics);
@@ -227,6 +251,7 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       }
 
       case "set": {
+        checkAllowedKeys(entry, SET_KEYS, path, diagnostics);
         validateWriteRule(entry.write, `${path}.write`, diagnostics);
         validateReadRule(entry.read, `${path}.read`, diagnostics);
         const valSpec = normalizeScalarSpec(entry.value, `${path}.value`, diagnostics);
@@ -271,6 +296,7 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       }
 
       case "list": {
+        checkAllowedKeys(entry, LIST_KEYS, path, diagnostics);
         validateWriteRule(entry.write, `${path}.write`, diagnostics);
         validateReadRule(entry.read, `${path}.read`, diagnostics);
         normalizeObjectSpec(entry.item, `${path}.item`, diagnostics);
@@ -297,23 +323,24 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       }
 
       case "counter": {
+        checkAllowedKeys(entry, COUNTER_KEYS, path, diagnostics);
         validateWriteRule(entry.write, `${path}.write`, diagnostics);
         validateReadRule(entry.read, `${path}.read`, diagnostics);
         const min = entry.min === undefined ? null : entry.min;
         const max = entry.max === undefined ? null : entry.max;
         const initial = entry.initial === undefined ? 0 : entry.initial;
-        if (min !== null && (typeof min !== "number" || !Number.isInteger(min))) {
+        if (min !== null && !isSafeInt(min)) {
           diagnostics.push({
             path: `${path}.min`,
             code: "INVALID_COUNTER_LIMIT",
-            message: "Counter `min` must be an integer.",
+            message: "Counter `min` must be a safe integer.",
           });
         }
-        if (max !== null && (typeof max !== "number" || !Number.isInteger(max))) {
+        if (max !== null && !isSafeInt(max)) {
           diagnostics.push({
             path: `${path}.max`,
             code: "INVALID_COUNTER_LIMIT",
-            message: "Counter `max` must be an integer.",
+            message: "Counter `max` must be a safe integer.",
           });
         }
         if (typeof min === "number" && typeof max === "number" && min > max) {
@@ -323,11 +350,11 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
             message: `Counter min (${min}) cannot exceed max (${max}).`,
           });
         }
-        if (typeof initial !== "number" || !Number.isInteger(initial)) {
+        if (!isSafeInt(initial)) {
           diagnostics.push({
             path: `${path}.initial`,
             code: "INVALID_INITIAL_VALUE",
-            message: "Counter `initial` must be an integer.",
+            message: "Counter `initial` must be a safe integer.",
           });
         } else {
           if (typeof min === "number" && initial < min) {
@@ -349,6 +376,7 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
       }
 
       case "stage": {
+        checkAllowedKeys(entry, STAGE_KEYS, path, diagnostics);
         stageStateKeys.add(key);
         stageSpecs.push({ key, spec: entry });
         break;
@@ -383,6 +411,12 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
           path: `${path}.stages[${i}]`,
           code: "INVALID_STAGE_NAME",
           message: `Invalid stage name "${String(s)}".`,
+        });
+      } else if (!isSafeRecordKey(s)) {
+        diagnostics.push({
+          path: `${path}.stages[${i}]`,
+          code: "FORBIDDEN_IDENTIFIER",
+          message: `Stage name "${s}" is a reserved prototype name and is forbidden.`,
         });
       } else if (stageSet.has(s)) {
         diagnostics.push({
@@ -495,6 +529,21 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
     : { ok: false, diagnostics };
 }
 
+/**
+ * Resolves the target stage state key for an `on: "advance"` wake rule.
+ * When `rule.state` is omitted, succeeds only if the schema has exactly one `stage` state.
+ */
+export function resolveAdvanceWakeState(schema: SharedSchema, explicitState?: string): string | null {
+  if (explicitState !== undefined) {
+    if (!Object.hasOwn(schema, explicitState)) return null;
+    return schema[explicitState]!.kind === "stage" ? explicitState : null;
+  }
+  const stageKeys = Object.entries(schema)
+    .filter(([, spec]) => spec.kind === "stage")
+    .map(([k]) => k);
+  return stageKeys.length === 1 ? stageKeys[0]! : null;
+}
+
 export function validateWakeRules(
   schema: SharedSchema,
   rawWake: unknown,
@@ -522,26 +571,48 @@ export function validateWakeRules(
   for (let i = 0; i < rawWake.length; i++) {
     const rule = rawWake[i];
     const path = `wake[${i}]`;
-    if (!isPlainObject(rule) || typeof rule.state !== "string" || !Object.hasOwn(schema, rule.state)) {
+    if (!isPlainObject(rule)) {
       diagnostics.push({
         path,
         code: "INVALID_WAKE_RULE",
-        message: "Wake rule must reference a declared shared state.",
+        message: "Wake rule must be a plain object.",
       });
       continue;
     }
-    const targetSpec = schema[rule.state]!;
+
     if (rule.on === "advance") {
-      if (targetSpec.kind !== "stage") {
+      checkAllowedKeys(rule, WAKE_ADVANCE_KEYS, path, diagnostics);
+      if (rule.state !== undefined && typeof rule.state !== "string") {
         diagnostics.push({
-          path,
+          path: `${path}.state`,
           code: "INVALID_WAKE_RULE",
-          message: `Wake rule \`on: "advance"\` requires "${rule.state}" to be a stage state.`,
+          message: "Wake rule `state` must be a string when specified.",
         });
         continue;
       }
-      const targets = Array.isArray(rule.to) ? rule.to : typeof rule.to === "string" ? [rule.to] : null;
-      if (!targets || targets.length === 0 || targets.some((t) => typeof t !== "string" || !targetSpec.stages.includes(t))) {
+      const stageKey = resolveAdvanceWakeState(schema, rule.state as string | undefined);
+      if (!stageKey) {
+        diagnostics.push({
+          path,
+          code: "INVALID_WAKE_RULE",
+          message:
+            rule.state !== undefined
+              ? `Wake rule \`on: "advance"\` requires "${String(rule.state)}" to be a declared stage state.`
+              : 'Wake rule `on: "advance"` without `state` requires exactly one declared stage state.',
+        });
+        continue;
+      }
+      const targetSpec = schema[stageKey] as StageStateSpec;
+      const targets = Array.isArray(rule.to)
+        ? rule.to
+        : typeof rule.to === "string"
+          ? [rule.to]
+          : null;
+      if (
+        !targets ||
+        targets.length === 0 ||
+        targets.some((t) => typeof t !== "string" || !targetSpec.stages.includes(t))
+      ) {
         diagnostics.push({
           path: `${path}.to`,
           code: "INVALID_WAKE_RULE",
@@ -549,6 +620,15 @@ export function validateWakeRules(
         });
       }
     } else if (rule.on === "op") {
+      checkAllowedKeys(rule, WAKE_OP_KEYS, path, diagnostics);
+      if (typeof rule.state !== "string" || !Object.hasOwn(schema, rule.state)) {
+        diagnostics.push({
+          path: `${path}.state`,
+          code: "INVALID_WAKE_RULE",
+          message: 'Wake rule `on: "op"` must reference a declared shared state.',
+        });
+        continue;
+      }
       if (rule.op !== undefined && typeof rule.op !== "string") {
         diagnostics.push({
           path: `${path}.op`,
@@ -577,7 +657,7 @@ export function createInitialSnapshot(schema: SharedSchema): SharedSnapshot {
   const states: Record<string, StoredStateValue> = {};
 
   for (const [key, spec] of Object.entries(schema)) {
-    states[key] = createInitialStateValue(spec);
+    setOwnProp(states, key, createInitialStateValue(spec));
   }
 
   return {
@@ -589,37 +669,23 @@ export function createInitialSnapshot(schema: SharedSchema): SharedSnapshot {
 
 function createInitialStateValue(spec: SharedStateSpec): StoredStateValue {
   switch (spec.kind) {
-    case "field":
-      return {
-        kind: "field",
-        value: spec.initial ?? null,
-        seq: 0,
-        updatedBy: null,
-      };
+    case "field": {
+      const val =
+        typeof spec.initial === "number" && Object.is(spec.initial, -0)
+          ? 0
+          : (spec.initial ?? null);
+      return { kind: "field", value: val, seq: 0, updatedBy: null };
+    }
     case "perUser":
-      return {
-        kind: "perUser",
-        entries: {},
-        seq: 0,
-      };
+      return { kind: "perUser", entries: {}, seq: 0 };
     case "set":
-      return {
-        kind: "set",
-        items: spec.initial ? [...spec.initial] : [],
-        seq: 0,
-      };
+      return { kind: "set", items: spec.initial ? [...spec.initial] : [], seq: 0 };
     case "list":
-      return {
-        kind: "list",
-        items: [],
-        seq: 0,
-      };
-    case "counter":
-      return {
-        kind: "counter",
-        value: spec.initial ?? 0,
-        seq: 0,
-      };
+      return { kind: "list", items: [], seq: 0 };
+    case "counter": {
+      const init = spec.initial ?? 0;
+      return { kind: "counter", value: Object.is(init, -0) ? 0 : init, seq: 0 };
+    }
     case "stage":
       return {
         kind: "stage",
@@ -631,21 +697,22 @@ function createInitialStateValue(spec: SharedStateSpec): StoredStateValue {
 }
 
 /**
- * Returns the sorted list of state keys currently locked by any stage state in `snapshot`.
+ * Returns the ASCII-sorted list of state keys currently locked by any stage state in `snapshot`.
  */
 export function getLockedStates(schema: SharedSchema, snapshot: SharedSnapshot): string[] {
   const locked = new Set<string>();
   for (const [key, spec] of Object.entries(schema)) {
     if (spec.kind !== "stage" || !spec.locks) continue;
-    const stored = snapshot.states[key];
+    const stored = Object.hasOwn(snapshot.states, key) ? snapshot.states[key] : undefined;
     if (!stored || stored.kind !== "stage") continue;
+    if (!Object.hasOwn(spec.locks, stored.current)) continue;
     const targets = spec.locks[stored.current];
-    if (!targets) continue;
+    if (!Array.isArray(targets)) continue;
     for (const target of targets) {
       locked.add(target);
     }
   }
-  return Array.from(locked).sort();
+  return Array.from(locked).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 /**
@@ -659,7 +726,6 @@ export function isTransitionIrreversible(
 ): boolean {
   if (!Object.hasOwn(spec.advance, `${from}->${to}`)) return true;
 
-  // Build adjacency list of declared stage transitions.
   const adj = new Map<string, string[]>();
   for (const edge of Object.keys(spec.advance)) {
     const [src, dst] = edge.split("->");
@@ -669,7 +735,6 @@ export function isTransitionIrreversible(
     else adj.set(src, [dst]);
   }
 
-  // BFS from `to` to check whether `from` is still reachable.
   const visited = new Set<string>([to]);
   const queue: string[] = [to];
   while (queue.length > 0) {

@@ -1,8 +1,11 @@
 import {
+  FORBIDDEN_IDENTIFIER_NAMES,
+  IDENTIFIER_PATTERN,
   MAX_DECLARED_STRING_LENGTH,
   MAX_ENUM_VALUES,
   MAX_OBJECT_FIELDS,
-  IDENTIFIER_PATTERN,
+  MAX_SAFE_INT,
+  MIN_SAFE_INT,
   STRING_SHORTHAND_PATTERN,
 } from "./constants.js";
 import type {
@@ -12,10 +15,17 @@ import type {
   SchemaDiagnostic,
 } from "./types.js";
 
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
 export function isSafeRecordKey(key: string): boolean {
-  return !FORBIDDEN_KEYS.has(key);
+  return !FORBIDDEN_IDENTIFIER_NAMES.has(key);
+}
+
+export function isSafeInt(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_SAFE_INT &&
+    value <= MAX_SAFE_INT
+  );
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -24,6 +34,37 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   }
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+/** Defines a data property safely without triggering prototype setters. */
+export function setOwnProp<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/** Checks that an object contains only keys in `allowed`; records `UNKNOWN_SCHEMA_KEY` otherwise. */
+export function checkAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+  diagnostics: SchemaDiagnostic[],
+): boolean {
+  let ok = true;
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      diagnostics.push({
+        path: `${path}.${key}`,
+        code: "UNKNOWN_SCHEMA_KEY",
+        message: `Unknown schema property "${key}".`,
+      });
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 /**
@@ -43,6 +84,53 @@ export function countCodePoints(str: string): number {
     count++;
   }
   return count;
+}
+
+/**
+ * Truncates `str` to at most `maxCodePoints` Unicode code points (including the trailing `…`),
+ * never splitting UTF-16 surrogate pairs (e.g. emoji).
+ */
+export function truncateByCodePoints(str: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return "";
+  if (countCodePoints(str) <= maxCodePoints) return str;
+  if (maxCodePoints === 1) return "…";
+
+  const keep = maxCodePoints - 1;
+  let seen = 0;
+  let utf16End = 0;
+  for (let i = 0; i < str.length && seen < keep; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      }
+    }
+    seen++;
+    utf16End = i + 1;
+  }
+  return `${str.slice(0, utf16End)}…`;
+}
+
+/**
+ * Canonical cross-language formatting for finite numbers:
+ * - Normalizes `-0` to `"0"`
+ * - Safe integers emit plain base-10 digits without decimal point (e.g. `"42"`)
+ * - Non-integer finite numbers emit shortest base-10 representation
+ */
+export function formatCanonicalNumber(n: number): string {
+  if (Object.is(n, -0) || n === 0) return "0";
+  if (Number.isInteger(n) && n >= MIN_SAFE_INT && n <= MAX_SAFE_INT) {
+    return n.toFixed(0);
+  }
+  return String(n);
+}
+
+/** Canonical cross-language string representation of a JsonPrimitive. */
+export function formatCanonicalPrimitive(v: JsonPrimitive): string {
+  if (typeof v === "number") return formatCanonicalNumber(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return v;
 }
 
 /**
@@ -72,6 +160,45 @@ export function utf8ByteLength(str: string): number {
   return bytes;
 }
 
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Deterministic canonical JSON serialization (RFC 8259 compact form with
+ * recursively ASCII-sorted object keys and normalized `-0` -> `0`).
+ * Used for deterministic 64 KiB snapshot byte-budget checks across all languages.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return "null";
+    return formatCanonicalNumber(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      parts.push(item === undefined ? "null" : canonicalJsonStringify(item));
+    }
+    return `[${parts.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort(asciiCompare);
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined) continue;
+      parts.push(`${JSON.stringify(k)}:${canonicalJsonStringify(v)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return "null";
+}
+
 export type NormalizedScalarSpec =
   | {
       readonly kind: "string";
@@ -95,6 +222,11 @@ export type NormalizedScalarSpec =
       readonly values: readonly string[];
       readonly optional: boolean;
     };
+
+const ENUM_SPEC_KEYS = new Set(["enum", "optional"]);
+const BOOL_SPEC_KEYS = new Set(["type", "optional"]);
+const STRING_SPEC_KEYS = new Set(["type", "maxLength", "minLength", "optional"]);
+const NUMBER_SPEC_KEYS = new Set(["type", "min", "max", "integer", "optional"]);
 
 export function normalizeScalarSpec(
   raw: unknown,
@@ -148,7 +280,8 @@ export function normalizeScalarSpec(
     return null;
   }
 
-  if ("enum" in raw) {
+  if (Object.hasOwn(raw, "enum")) {
+    if (!checkAllowedKeys(raw, ENUM_SPEC_KEYS, path, diagnostics)) return null;
     if (!Array.isArray(raw.enum) || raw.enum.length === 0 || raw.enum.length > MAX_ENUM_VALUES) {
       diagnostics.push({
         path: `${path}.enum`,
@@ -169,6 +302,14 @@ export function normalizeScalarSpec(
         });
         return null;
       }
+      if (!isSafeRecordKey(entry)) {
+        diagnostics.push({
+          path: `${path}.enum[${i}]`,
+          code: "FORBIDDEN_IDENTIFIER",
+          message: `Enum value "${entry}" is a reserved prototype name and is forbidden.`,
+        });
+        return null;
+      }
       if (seen.has(entry)) {
         diagnostics.push({
           path: `${path}.enum[${i}]`,
@@ -184,10 +325,12 @@ export function normalizeScalarSpec(
   }
 
   if (raw.type === "boolean") {
+    if (!checkAllowedKeys(raw, BOOL_SPEC_KEYS, path, diagnostics)) return null;
     return { kind: "boolean", optional };
   }
 
   if (raw.type === "string") {
+    if (!checkAllowedKeys(raw, STRING_SPEC_KEYS, path, diagnostics)) return null;
     const maxLength = raw.maxLength;
     const minLength = raw.minLength ?? 0;
     if (
@@ -220,22 +363,31 @@ export function normalizeScalarSpec(
   }
 
   if (raw.type === "number") {
+    if (!checkAllowedKeys(raw, NUMBER_SPEC_KEYS, path, diagnostics)) return null;
     const min = raw.min === undefined ? null : raw.min;
     const max = raw.max === undefined ? null : raw.max;
     const integer = raw.integer === true;
-    if (min !== null && (typeof min !== "number" || !Number.isFinite(min))) {
+    if (raw.integer !== undefined && typeof raw.integer !== "boolean") {
       diagnostics.push({
-        path: `${path}.min`,
-        code: "INVALID_NUMBER_LIMIT",
-        message: "`min` must be a finite number.",
+        path: `${path}.integer`,
+        code: "INVALID_VALUE_SPEC",
+        message: "`integer` must be a boolean.",
       });
       return null;
     }
-    if (max !== null && (typeof max !== "number" || !Number.isFinite(max))) {
+    if (min !== null && (typeof min !== "number" || !Number.isFinite(min) || (integer && !isSafeInt(min)))) {
+      diagnostics.push({
+        path: `${path}.min`,
+        code: "INVALID_NUMBER_LIMIT",
+        message: integer ? "`min` must be a safe integer." : "`min` must be a finite number.",
+      });
+      return null;
+    }
+    if (max !== null && (typeof max !== "number" || !Number.isFinite(max) || (integer && !isSafeInt(max)))) {
       diagnostics.push({
         path: `${path}.max`,
         code: "INVALID_NUMBER_LIMIT",
-        message: "`max` must be a finite number.",
+        message: integer ? "`max` must be a safe integer." : "`max` must be a finite number.",
       });
       return null;
     }
@@ -244,14 +396,6 @@ export function normalizeScalarSpec(
         path,
         code: "INVALID_NUMBER_LIMIT",
         message: `Number min (${min}) cannot exceed max (${max}).`,
-      });
-      return null;
-    }
-    if (raw.integer !== undefined && typeof raw.integer !== "boolean") {
-      diagnostics.push({
-        path: `${path}.integer`,
-        code: "INVALID_VALUE_SPEC",
-        message: "`integer` must be a boolean.",
       });
       return null;
     }
@@ -270,7 +414,7 @@ export function normalizeObjectSpec(
   raw: unknown,
   path: string,
   diagnostics: SchemaDiagnostic[],
-): Record<string, NormalizedScalarSpec> | null {
+): Map<string, NormalizedScalarSpec> | null {
   if (!isPlainObject(raw)) {
     diagnostics.push({
       path,
@@ -290,13 +434,13 @@ export function normalizeObjectSpec(
     return null;
   }
 
-  const normalized: Record<string, NormalizedScalarSpec> = Object.create(null);
+  const normalized = new Map<string, NormalizedScalarSpec>();
   let valid = true;
   for (const key of keys) {
     if (!isSafeRecordKey(key) || !IDENTIFIER_PATTERN.test(key)) {
       diagnostics.push({
         path: `${path}.${key}`,
-        code: "INVALID_FIELD_KEY",
+        code: !isSafeRecordKey(key) ? "FORBIDDEN_IDENTIFIER" : "INVALID_FIELD_KEY",
         message: `Invalid object field name "${key}".`,
       });
       valid = false;
@@ -306,7 +450,7 @@ export function normalizeObjectSpec(
     if (!spec) {
       valid = false;
     } else {
-      normalized[key] = spec;
+      normalized.set(key, spec);
     }
   }
   return valid ? normalized : null;
@@ -333,7 +477,7 @@ export function isValidNormalizedScalar(
     }
     case "number": {
       if (typeof value !== "number" || !Number.isFinite(value)) return false;
-      if (norm.integer && !Number.isInteger(value)) return false;
+      if (norm.integer && !isSafeInt(value)) return false;
       if (norm.min !== null && value < norm.min) return false;
       if (norm.max !== null && value > norm.max) return false;
       return true;
@@ -353,13 +497,13 @@ export function validateObjectValue(
   if (!normalized) return null;
 
   for (const key of Object.keys(value)) {
-    if (!isSafeRecordKey(key) || !Object.hasOwn(normalized, key)) {
+    if (!isSafeRecordKey(key) || !normalized.has(key)) {
       return null;
     }
   }
 
   const out: Record<string, JsonPrimitive> = {};
-  for (const [key, fieldSpec] of Object.entries(normalized)) {
+  for (const [key, fieldSpec] of normalized.entries()) {
     const rawField = Object.hasOwn(value, key) ? value[key] : undefined;
     if (rawField === undefined) {
       if (fieldSpec.optional) continue;
@@ -368,7 +512,8 @@ export function validateObjectValue(
     if (!isValidNormalizedScalar(fieldSpec, rawField)) {
       return null;
     }
-    out[key] = rawField;
+    const cleanVal = typeof rawField === "number" && Object.is(rawField, -0) ? 0 : rawField;
+    setOwnProp(out, key, cleanVal);
   }
   return out;
 }

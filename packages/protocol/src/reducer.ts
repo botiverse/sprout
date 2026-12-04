@@ -1,10 +1,13 @@
 import {
   DEFAULT_MAX_COLLECTION_ITEMS,
+  MAX_ORDER_KEY_LENGTH,
+  MAX_SAFE_INT,
   MAX_SNAPSHOT_BYTES,
+  MIN_SAFE_INT,
   PROTOCOL_VERSION,
 } from "./constants.js";
-import { compareOrderKeys, generateOrderKey } from "./fractionalIndex.js";
-import { getLockedStates } from "./schema.js";
+import { compareOrderKeys, generateOrderKey, validateOrderKey } from "./fractionalIndex.js";
+import { getLockedStates, resolveAdvanceWakeState } from "./schema.js";
 import type {
   ApplyOpResult,
   LocalPendingOp,
@@ -24,7 +27,14 @@ import type {
   WakeRule,
   WriteRule,
 } from "./types.js";
-import { isValidScalarValue, utf8ByteLength, validateObjectValue } from "./value.js";
+import {
+  canonicalJsonStringify,
+  isSafeInt,
+  isValidScalarValue,
+  setOwnProp,
+  utf8ByteLength,
+  validateObjectValue,
+} from "./value.js";
 
 /**
  * Strips all client-local fields (`sourceNodeId`, `enqueuedAt`, `delayedRemove`,
@@ -57,6 +67,7 @@ export function canWrite(rule: WriteRule, ctx: SharedOpContext): boolean {
 }
 
 function matchWakeRules(
+  schema: SharedSchema,
   wakeRules: readonly WakeRule[] | undefined,
   stateName: string,
   opType: string,
@@ -65,24 +76,47 @@ function matchWakeRules(
   if (!wakeRules || wakeRules.length === 0) return [];
   const matched: WakeRule[] = [];
   for (const rule of wakeRules) {
-    if (rule.state !== stateName) continue;
     if (rule.on === "advance" && advancedTo !== undefined) {
+      const targetStage = resolveAdvanceWakeState(schema, rule.state);
+      if (targetStage !== stateName) continue;
       const targets = Array.isArray(rule.to) ? rule.to : [rule.to];
       if (targets.includes(advancedTo)) matched.push(rule);
     } else if (rule.on === "op") {
+      if (rule.state !== stateName) continue;
       if (rule.op === undefined || rule.op === opType) matched.push(rule);
     }
   }
   return matched;
 }
 
+export type OrderKeyResolution =
+  | { readonly ok: true; readonly orderKey: string }
+  | {
+      readonly ok: false;
+      readonly code: "not_found" | "validation_failed" | "order_key_overflow";
+      readonly message: string;
+    };
+
+/**
+ * Computes a strictly unique fractional-index order key for `list.append` / `list.move`.
+ *
+ * Concurrency & safety invariants:
+ * - Never throws on any input (validates neighbor keys & catches edge cases cleanly).
+ * - When both `afterId` and `beforeId` are provided but are no longer adjacent (due to a
+ *   concurrent insertion between them), uses `(afterId, actualNextOf(afterId))` so the new
+ *   key NEVER duplicates an intervening item's key.
+ * - Rejects keys exceeding `MAX_ORDER_KEY_LENGTH` (128 ASCII chars) with `order_key_overflow`.
+ */
 export function resolveListInsertOrderKey(
   items: readonly StoredListItem[],
   afterId: string | null | undefined,
   beforeId: string | null | undefined,
   excludeId?: string,
-): { ok: true; orderKey: string } | { ok: false; code: "not_found" | "validation_failed"; message: string } {
-  const others = excludeId ? items.filter((item) => item.id !== excludeId) : items;
+): OrderKeyResolution {
+  const others = (excludeId ? items.filter((item) => item.id !== excludeId) : items)
+    .slice()
+    .sort((a, b) => compareOrderKeys(a.orderKey ?? "", b.orderKey ?? ""));
+
   if (others.length === 0) {
     if (typeof afterId === "string" || typeof beforeId === "string") {
       return { ok: false, code: "not_found", message: "Anchor item not found." };
@@ -94,16 +128,22 @@ export function resolveListInsertOrderKey(
   let afterKey: string | null = null;
 
   if (typeof afterId === "string" && typeof beforeId === "string") {
-    const aItem = others.find((it) => it.id === afterId);
-    const bItem = others.find((it) => it.id === beforeId);
-    if (!aItem || !bItem) {
+    const afterIdx = others.findIndex((it) => it.id === afterId);
+    const beforeIdx = others.findIndex((it) => it.id === beforeId);
+    if (afterIdx === -1 || beforeIdx === -1) {
       return { ok: false, code: "not_found", message: "Anchor item not found." };
     }
-    beforeKey = aItem.orderKey ?? null;
-    afterKey = bItem.orderKey ?? null;
-    if (!beforeKey || !afterKey || beforeKey >= afterKey) {
-      return { ok: false, code: "validation_failed", message: "Invalid anchor order: afterId must precede beforeId." };
+    if (afterIdx >= beforeIdx) {
+      return {
+        ok: false,
+        code: "validation_failed",
+        message: "Invalid anchor order: afterId must precede beforeId.",
+      };
     }
+    // Always bound by `afterId`'s actual immediate neighbor so stale non-adjacent
+    // anchors can never produce a key colliding with an item inserted in between.
+    beforeKey = others[afterIdx]!.orderKey ?? null;
+    afterKey = others[afterIdx + 1]!.orderKey ?? null;
   } else if (typeof afterId === "string") {
     const idx = others.findIndex((it) => it.id === afterId);
     if (idx === -1) {
@@ -126,19 +166,48 @@ export function resolveListInsertOrderKey(
     afterKey = null;
   }
 
-  return { ok: true, orderKey: generateOrderKey(beforeKey, afterKey) };
+  if (beforeKey !== null && !validateOrderKey(beforeKey)) {
+    return { ok: false, code: "validation_failed", message: "Corrupt neighbor order key." };
+  }
+  if (afterKey !== null && !validateOrderKey(afterKey)) {
+    return { ok: false, code: "validation_failed", message: "Corrupt neighbor order key." };
+  }
+  if (beforeKey !== null && afterKey !== null && beforeKey >= afterKey) {
+    return { ok: false, code: "validation_failed", message: "Corrupt neighbor order bounds." };
+  }
+
+  let orderKey: string;
+  try {
+    orderKey = generateOrderKey(beforeKey, afterKey);
+  } catch {
+    return { ok: false, code: "order_key_overflow", message: "Failed to allocate order key within bounds." };
+  }
+
+  if (orderKey.length > MAX_ORDER_KEY_LENGTH) {
+    return {
+      ok: false,
+      code: "order_key_overflow",
+      message: `Order key length (${orderKey.length}) exceeds limit (${MAX_ORDER_KEY_LENGTH}).`,
+    };
+  }
+
+  return { ok: true, orderKey };
+}
+
+function normalizeZero<T>(v: T): T {
+  return (typeof v === "number" && Object.is(v, -0) ? 0 : v) as T;
 }
 
 /**
- * Pure, deterministic authoritative reducer for Sprout V2 shared state operations.
+ * Pure, deterministic, never-throwing authoritative reducer for Sprout V2 shared state.
  *
  * Validation order is fixed across all implementations (Web, Server, Android, iOS):
  * 1. `opId` idempotency check
  * 2. State existence
  * 3. Stage lock check (`stage_locked`)
  * 4. Permission check (`not_writer`)
- * 5. Kind-specific operation, value, bounds, item existence, and `ifSeq` conflict checks
- * 6. Snapshot byte-budget check (`snapshot_too_large` <= 64 KiB)
+ * 5. Kind-specific op, value, bounds, item existence, `ifSeq` `conflict`, `order_key_overflow`
+ * 6. Canonical UTF-8 snapshot byte-budget check (`snapshot_too_large` <= 64 KiB)
  */
 export function applySharedOp(
   schema: SharedSchema,
@@ -176,7 +245,9 @@ export function applySharedOp(
     };
   }
 
-  const currentStored = snapshot.states[request.state];
+  const currentStored = Object.hasOwn(snapshot.states, request.state)
+    ? snapshot.states[request.state]
+    : undefined;
   if (!currentStored || currentStored.kind !== spec.kind) {
     return {
       ok: false,
@@ -217,7 +288,7 @@ export function applySharedOp(
       }
       nextStateValue = {
         kind: "field",
-        value: request.op.value,
+        value: normalizeZero(request.op.value),
         seq: nextSeq,
         updatedBy: ctx.actorId,
       };
@@ -238,17 +309,20 @@ export function applySharedOp(
         };
       }
       const prev = currentStored as StoredPerUserState;
-      const entries: Record<string, StoredPerUserEntry> = { ...prev.entries };
+      const entries: Record<string, StoredPerUserEntry> = {};
+      for (const [k, v] of Object.entries(prev.entries)) {
+        setOwnProp(entries, k, v);
+      }
 
       if (request.op.type === "set") {
         if (!isValidScalarValue(spec.value, request.op.value)) {
           return { ok: false, code: "validation_failed", message: "perUser value fails schema validation." };
         }
-        entries[entryKey] = {
-          value: request.op.value,
+        setOwnProp(entries, entryKey, {
+          value: normalizeZero(request.op.value),
           seq: nextSeq,
           updatedAt: ctx.timestamp,
-        };
+        });
       } else if (request.op.type === "clear") {
         delete entries[entryKey];
       } else {
@@ -270,19 +344,20 @@ export function applySharedOp(
       const prev = currentStored as StoredSetState;
       const max = spec.max ?? DEFAULT_MAX_COLLECTION_ITEMS;
       if (request.op.type === "add" && "value" in request.op) {
-        if (!isValidScalarValue(spec.value, request.op.value)) {
+        const val = normalizeZero(request.op.value);
+        if (!isValidScalarValue(spec.value, val)) {
           return { ok: false, code: "validation_failed", message: "Set element fails schema validation." };
         }
-        if (prev.items.includes(request.op.value)) {
+        if (prev.items.includes(val)) {
           nextStateValue = { kind: "set", items: [...prev.items], seq: nextSeq };
         } else {
           if (prev.items.length >= max) {
             return { ok: false, code: "over_max", message: `Set "${request.state}" reached max size ${max}.` };
           }
-          nextStateValue = { kind: "set", items: [...prev.items, request.op.value], seq: nextSeq };
+          nextStateValue = { kind: "set", items: [...prev.items, val], seq: nextSeq };
         }
       } else if (request.op.type === "remove" && "value" in request.op) {
-        const removeVal = request.op.value;
+        const removeVal = normalizeZero(request.op.value);
         if (!isValidScalarValue(spec.value, removeVal)) {
           return { ok: false, code: "validation_failed", message: "Set element fails schema validation." };
         }
@@ -449,23 +524,20 @@ export function applySharedOp(
       if (!canWrite(spec.write, ctx)) {
         return { ok: false, code: "not_writer", message: "Actor is not permitted to update this counter." };
       }
-      if (
-        request.op.type !== "add" ||
-        !("delta" in request.op) ||
-        typeof request.op.delta !== "number" ||
-        !Number.isInteger(request.op.delta)
-      ) {
-        return { ok: false, code: "validation_failed", message: "Counter `add` requires an integer `delta`." };
+      if (request.op.type !== "add" || !("delta" in request.op) || !isSafeInt(request.op.delta)) {
+        return { ok: false, code: "validation_failed", message: "Counter `add` requires a safe integer `delta`." };
       }
       const prev = currentStored as StoredCounterState;
       const nextValue = prev.value + request.op.delta;
-      if (spec.max !== undefined && nextValue > spec.max) {
-        return { ok: false, code: "over_max", message: `Counter "${request.state}" would exceed max ${spec.max}.` };
+      const effectiveMax = spec.max !== undefined ? Math.min(spec.max, MAX_SAFE_INT) : MAX_SAFE_INT;
+      const effectiveMin = spec.min !== undefined ? Math.max(spec.min, MIN_SAFE_INT) : MIN_SAFE_INT;
+      if (nextValue > effectiveMax) {
+        return { ok: false, code: "over_max", message: `Counter "${request.state}" would exceed max ${effectiveMax}.` };
       }
-      if (spec.min !== undefined && nextValue < spec.min) {
-        return { ok: false, code: "under_min", message: `Counter "${request.state}" would drop below min ${spec.min}.` };
+      if (nextValue < effectiveMin) {
+        return { ok: false, code: "under_min", message: `Counter "${request.state}" would drop below min ${effectiveMin}.` };
       }
-      nextStateValue = { kind: "counter", value: nextValue, seq: nextSeq };
+      nextStateValue = { kind: "counter", value: normalizeZero(nextValue), seq: nextSeq };
       break;
     }
 
@@ -501,20 +573,23 @@ export function applySharedOp(
     }
   }
 
+  const nextStates: Record<string, StoredStateValue> = {};
+  for (const [k, v] of Object.entries(snapshot.states)) {
+    setOwnProp(nextStates, k, v);
+  }
+  setOwnProp(nextStates, request.state, nextStateValue);
+
   const nextSnapshot: SharedSnapshot = {
     protocolVersion: PROTOCOL_VERSION,
     seq: nextSeq,
-    states: {
-      ...snapshot.states,
-      [request.state]: nextStateValue,
-    },
+    states: nextStates,
   };
 
-  if (utf8ByteLength(JSON.stringify(nextSnapshot)) > MAX_SNAPSHOT_BYTES) {
+  if (utf8ByteLength(canonicalJsonStringify(nextSnapshot)) > MAX_SNAPSHOT_BYTES) {
     return {
       ok: false,
       code: "snapshot_too_large",
-      message: `Snapshot would exceed ${MAX_SNAPSHOT_BYTES} bytes.`,
+      message: `Canonical snapshot exceeds ${MAX_SNAPSHOT_BYTES} bytes.`,
     };
   }
 
@@ -524,12 +599,13 @@ export function applySharedOp(
   const destroyAnonymousKeysFor =
     anonymityMode === "hmac_until_lock"
       ? newlyLockedStates.filter((k) => {
-          const target = schema[k];
+          const target = Object.hasOwn(schema, k) ? schema[k] : undefined;
           return target?.kind === "perUser" && target.anonymous === true;
         })
       : [];
 
   const triggeredWakes = matchWakeRules(
+    schema,
     ctx.wakeRules,
     request.state,
     request.op.type,

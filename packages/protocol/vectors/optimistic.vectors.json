@@ -1,0 +1,76 @@
+{
+  "protocolVersion": 2,
+  "suite": "optimistic",
+  "schema": {
+    "spots": { "kind": "counter", "min": 0, "max": 3, "initial": 1, "write": "channelMembers" },
+    "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "aggregate": "count", "write": "channelMembers" },
+    "items": { "kind": "list", "item": { "text": "string<=40" }, "max": 10, "order": true, "write": "channelMembers" },
+    "phase": { "kind": "stage", "stages": ["open", "closed"], "advance": { "open->closed": "author" }, "locks": { "closed": ["items"] } }
+  },
+  "cases": [
+    {
+      "id": "opt-01-reject-out-of-bounds-counter-and-keep-stage-non-optimistic",
+      "viewerId": "u_alice",
+      "confirmed": {
+        "protocolVersion": 2,
+        "seq": 3,
+        "lockedStates": [],
+        "states": {
+          "spots": { "kind": "counter", "value": 1, "seq": 0 },
+          "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+          "items": {
+            "kind": "list",
+            "seq": 3,
+            "items": [
+              { "id": "i1", "value": { "text": "A" }, "owner": "u_alice", "seq": 1, "updatedBy": "u_alice", "orderKey": "a0" },
+              { "id": "i2", "value": { "text": "B" }, "owner": "u_alice", "seq": 2, "updatedBy": "u_alice", "orderKey": "a1" },
+              { "id": "i3", "value": { "text": "C" }, "owner": "u_alice", "seq": 3, "updatedBy": "u_alice", "orderKey": "a2" }
+            ]
+          },
+          "phase": { "kind": "stage", "current": "open", "seq": 0, "updatedBy": null }
+        }
+      },
+      "pendingOps": [
+        { "messageId": "m1", "state": "spots", "op": { "type": "add", "delta": 5 }, "opId": "p1", "sourceNodeId": "n_cnt", "enqueuedAt": 100 },
+        { "messageId": "m1", "state": "vote", "op": { "type": "set", "value": "a" }, "opId": "p2", "sourceNodeId": "n_vote", "enqueuedAt": 101 },
+        { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "D" }, "afterId": "i1", "beforeId": "i3" }, "opId": "p3", "sourceNodeId": "n_list", "enqueuedAt": 102, "provisionalItemId": "tmp_d" },
+        { "messageId": "m1", "state": "phase", "op": { "type": "advance", "to": "closed" }, "opId": "p4", "sourceNodeId": "n_close", "enqueuedAt": 103 }
+      ],
+      "expectCounterValue": 1,
+      "expectVoteMine": "a",
+      "expectVoteCounts": { "a": 1 },
+      "expectListOrder": ["i1", "tmp_d", "i2", "i3"],
+      "expectOrderKeys": ["a0", "a0V", "a1", "a2"],
+      "expectStageCurrent": "open",
+      "expectPendingStageCount": 1,
+      "expectRejected": [{ "opId": "p1", "state": "spots", "code": "over_max" }],
+      "expectPendingNodeIds": ["n_close", "n_list", "n_vote"]
+    },
+    {
+      "id": "opt-02-locked-list-rejects-delayed-remove-and-restores-item",
+      "viewerId": "u_alice",
+      "confirmed": {
+        "protocolVersion": 2,
+        "seq": 4,
+        "lockedStates": ["items"],
+        "states": {
+          "spots": { "kind": "counter", "value": 1, "seq": 0 },
+          "vote": { "kind": "perUser", "mine": null, "counts": {}, "total": 0, "seq": 0 },
+          "items": {
+            "kind": "list",
+            "seq": 1,
+            "items": [
+              { "id": "i1", "value": { "text": "Keep" }, "owner": "u_alice", "seq": 1, "updatedBy": "u_alice", "orderKey": "a0" }
+            ]
+          },
+          "phase": { "kind": "stage", "current": "closed", "seq": 4, "updatedBy": "u_alice" }
+        }
+      },
+      "pendingOps": [
+        { "messageId": "m1", "state": "items", "op": { "type": "remove", "id": "i1" }, "opId": "p5", "enqueuedAt": 200, "delayedRemove": true }
+      ],
+      "expectListOrder": ["i1"],
+      "expectRejected": [{ "opId": "p5", "state": "items", "code": "stage_locked" }]
+    }
+  ]
+}

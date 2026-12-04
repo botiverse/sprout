@@ -3,7 +3,7 @@
   "suite": "reducer-ops",
   "scenarios": [
     {
-      "id": "red-01-full-lifecycle-and-errors",
+      "id": "red-01-full-lifecycle-exact-snapshot",
       "schema": {
         "title": { "kind": "field", "value": "string<=40", "initial": "Sprint Poll", "write": "channelMembers", "conflictMode": "ifSeq" },
         "vote": { "kind": "perUser", "value": { "enum": ["ramen", "sushi"] }, "aggregate": "count", "entries": "none", "write": "channelMembers", "read": "afterClose", "anonymous": true },
@@ -18,7 +18,8 @@
         }
       },
       "wakeRules": [
-        { "on": "advance", "state": "phase", "to": "closed" }
+        { "on": "advance", "to": "closed" },
+        { "on": "op", "state": "items", "op": "append" }
       ],
       "steps": [
         {
@@ -51,10 +52,11 @@
           "ctx": { "actorId": "u_bob", "actorKey": "anon:bob_tok", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1003 },
           "expectOk": true,
           "expectSeq": 2,
-          "expectEventActorId": null
+          "expectEventActorId": null,
+          "expectState": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 1003 } } }
         },
         {
-          "name": "set add two tags then over_max on third",
+          "name": "set add first tag",
           "request": { "messageId": "m1", "state": "tags", "op": { "type": "add", "value": "food" }, "opId": "op-4" },
           "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1004 },
           "expectOk": true,
@@ -82,18 +84,24 @@
           "expectCode": "over_max"
         },
         {
-          "name": "list append item A",
+          "name": "list append item i1 gets a0 and triggers op wake",
           "request": { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "Book table" } }, "opId": "op-8" },
           "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1008, "generatedItemId": "i1" },
           "expectOk": true,
-          "expectSeq": 6
+          "expectSeq": 6,
+          "expectListOrder": ["i1"],
+          "expectOrderKeys": ["a0"],
+          "expectTriggeredWakeCount": 1
         },
         {
-          "name": "list append item B",
+          "name": "list append item i2 gets a1",
           "request": { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "Order drinks" } }, "opId": "op-9" },
           "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1009, "generatedItemId": "i2" },
           "expectOk": true,
-          "expectSeq": 7
+          "expectSeq": 7,
+          "expectListOrder": ["i1", "i2"],
+          "expectOrderKeys": ["a0", "a1"],
+          "expectTriggeredWakeCount": 1
         },
         {
           "name": "list append third item rejected with over_max",
@@ -110,12 +118,14 @@
           "expectCode": "not_writer"
         },
         {
-          "name": "list move item B before item A via fractional index",
+          "name": "list move item i2 before i1 gets Zz",
           "request": { "messageId": "m1", "state": "items", "op": { "type": "move", "id": "i2", "beforeId": "i1" }, "opId": "op-12" },
           "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1012 },
           "expectOk": true,
           "expectSeq": 8,
-          "expectListOrder": ["i2", "i1"]
+          "expectListOrder": ["i2", "i1"],
+          "expectOrderKeys": ["Zz", "a0"],
+          "expectTriggeredWakeCount": 0
         },
         {
           "name": "list remove missing item returns not_found",
@@ -153,7 +163,7 @@
           "expectCode": "not_writer"
         },
         {
-          "name": "author closes phase -> locks vote/items/spots, signals anonymous key destruction and wake",
+          "name": "author closes phase -> locks vote/items/spots, destroys anon key, triggers shorthand advance wake",
           "request": { "messageId": "m1", "state": "phase", "op": { "type": "advance", "to": "closed" }, "opId": "op-18" },
           "ctx": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1018 },
           "expectOk": true,
@@ -176,7 +186,136 @@
           "expectOk": false,
           "expectCode": "not_writer"
         }
+      ],
+      "expectFinalSnapshot": {
+        "protocolVersion": 2,
+        "seq": 10,
+        "states": {
+          "title": { "kind": "field", "value": "Friday Lunch", "seq": 1, "updatedBy": "u_alice" },
+          "vote": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 1003 } } },
+          "tags": { "kind": "set", "items": ["food", "team"], "seq": 5 },
+          "items": {
+            "kind": "list",
+            "seq": 8,
+            "items": [
+              { "id": "i2", "value": { "text": "Order drinks" }, "owner": "u_carol", "seq": 8, "updatedBy": "u_carol", "orderKey": "Zz" },
+              { "id": "i1", "value": { "text": "Book table" }, "owner": "u_bob", "seq": 6, "updatedBy": "u_bob", "orderKey": "a0" }
+            ]
+          },
+          "spots": { "kind": "counter", "value": 3, "seq": 9 },
+          "phase": { "kind": "stage", "current": "closed", "seq": 10, "updatedBy": "u_alice" }
+        }
+      }
+    },
+    {
+      "id": "red-02-stale-non-adjacent-anchors-no-collision",
+      "schema": {
+        "items": { "kind": "list", "item": { "text": "string<=40" }, "max": 10, "order": true, "write": "channelMembers" }
+      },
+      "steps": [
+        {
+          "name": "append i1 -> a0",
+          "request": { "messageId": "m2", "state": "items", "op": { "type": "append", "item": { "text": "A" } }, "opId": "o1" },
+          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1, "generatedItemId": "i1" },
+          "expectOk": true,
+          "expectListOrder": ["i1"],
+          "expectOrderKeys": ["a0"]
+        },
+        {
+          "name": "append i2 -> a1",
+          "request": { "messageId": "m2", "state": "items", "op": { "type": "append", "item": { "text": "B" } }, "opId": "o2" },
+          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 2, "generatedItemId": "i2" },
+          "expectOk": true,
+          "expectListOrder": ["i1", "i2"],
+          "expectOrderKeys": ["a0", "a1"]
+        },
+        {
+          "name": "append i3 -> a2",
+          "request": { "messageId": "m2", "state": "items", "op": { "type": "append", "item": { "text": "C" } }, "opId": "o3" },
+          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 3, "generatedItemId": "i3" },
+          "expectOk": true,
+          "expectListOrder": ["i1", "i2", "i3"],
+          "expectOrderKeys": ["a0", "a1", "a2"]
+        },
+        {
+          "name": "stale non-adjacent anchor (afterId=i1, beforeId=i3) resolves against i1->i2 => a0V (no duplicate a1!)",
+          "request": { "messageId": "m2", "state": "items", "op": { "type": "append", "item": { "text": "D" }, "afterId": "i1", "beforeId": "i3" }, "opId": "o4" },
+          "ctx": { "actorId": "u2", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 4, "generatedItemId": "i4" },
+          "expectOk": true,
+          "expectListOrder": ["i1", "i4", "i2", "i3"],
+          "expectOrderKeys": ["a0", "a0V", "a1", "a2"]
+        },
+        {
+          "name": "subsequent append after i4 succeeds cleanly => a0k",
+          "request": { "messageId": "m2", "state": "items", "op": { "type": "append", "item": { "text": "E" }, "afterId": "i4" }, "opId": "o5" },
+          "ctx": { "actorId": "u2", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 5, "generatedItemId": "i5" },
+          "expectOk": true,
+          "expectListOrder": ["i1", "i4", "i5", "i2", "i3"],
+          "expectOrderKeys": ["a0", "a0V", "a0k", "a1", "a2"]
+        }
+      ]
+    },
+    {
+      "id": "red-03-order-key-overflow-and-safe-int-counter",
+      "schema": {
+        "items": { "kind": "list", "item": { "text": "string<=40" }, "max": 10, "order": true, "write": "channelMembers" },
+        "big": { "kind": "counter", "initial": 9007199254740990, "write": "channelMembers" }
+      },
+      "initialSnapshot": {
+        "protocolVersion": 2,
+        "seq": 2,
+        "states": {
+          "items": {
+            "kind": "list",
+            "seq": 2,
+            "items": [
+              {
+                "id": "i1",
+                "value": { "text": "L" },
+                "owner": "u1",
+                "seq": 1,
+                "updatedBy": "u1",
+                "orderKey": "a0zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+              },
+              {
+                "id": "i2",
+                "value": { "text": "R" },
+                "owner": "u1",
+                "seq": 2,
+                "updatedBy": "u1",
+                "orderKey": "a1"
+              }
+            ]
+          },
+          "big": { "kind": "counter", "value": 9007199254740990, "seq": 0 }
+        }
+      },
+      "steps": [
+        {
+          "name": "inserting between 128-char key and a1 hits order_key_overflow cleanly without throwing",
+          "request": { "messageId": "m3", "state": "items", "op": { "type": "append", "item": { "text": "TooDeep" }, "afterId": "i1", "beforeId": "i2" }, "opId": "ov-1" },
+          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1, "generatedItemId": "i3" },
+          "expectOk": false,
+          "expectCode": "order_key_overflow"
+        },
+        {
+          "name": "counter exceeding MAX_SAFE_INT rejected with over_max",
+          "request": { "messageId": "m3", "state": "big", "op": { "type": "add", "delta": 5 }, "opId": "ov-2" },
+          "ctx": { "actorId": "u1", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 2 },
+          "expectOk": false,
+          "expectCode": "over_max"
+        }
       ]
     }
-  ]
+  ],
+  "snapshotTooLarge": {
+    "id": "red-04-canonical-64kib-snapshot-too-large",
+    "schema": {
+      "items": { "kind": "list", "item": { "text": "string<=4000" }, "max": 50, "write": "channelMembers" }
+    },
+    "itemChar": "x",
+    "itemCharCount": 3800,
+    "expectRejectOnAppendNumber": 17,
+    "expectCode": "snapshot_too_large"
+  }
 }

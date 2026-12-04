@@ -118,17 +118,100 @@
       },
       "expectOk": false,
       "expectCodes": ["INVALID_LOCK_TARGET"]
+    },
+    {
+      "id": "sv-09-reject-misspelled-privacy-keys",
+      "schema": {
+        "vote": {
+          "kind": "perUser",
+          "value": { "enum": ["a", "b"] },
+          "write": "channelMembers",
+          "raed": "own",
+          "anonymus": true
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["UNKNOWN_SCHEMA_KEY"]
+    },
+    {
+      "id": "sv-10-reject-prototype-stage-name",
+      "schema": {
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "constructor"],
+          "advance": { "open->constructor": "author" }
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_IDENTIFIER"]
+    },
+    {
+      "id": "sv-11-reject-prototype-enum-value",
+      "schema": {
+        "vote": {
+          "kind": "perUser",
+          "value": { "enum": ["ok", "constructor"] },
+          "write": "channelMembers"
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_IDENTIFIER"]
+    },
+    {
+      "id": "sv-12-reject-counter-unsafe-integer",
+      "schema": {
+        "c": { "kind": "counter", "max": 9007199254740993, "write": "author" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INVALID_COUNTER_LIMIT"]
+    }
+  ],
+  "wakeRules": [
+    {
+      "id": "wk-01-valid-shorthand-single-stage",
+      "schema": {
+        "phase": { "kind": "stage", "stages": ["open", "closed"], "advance": { "open->closed": "author" } }
+      },
+      "wake": [{ "on": "advance", "to": "closed" }],
+      "expectOk": true
+    },
+    {
+      "id": "wk-02-reject-shorthand-ambiguous-two-stages",
+      "schema": {
+        "p1": { "kind": "stage", "stages": ["open", "closed"], "advance": { "open->closed": "author" } },
+        "p2": { "kind": "stage", "stages": ["draft", "closed"], "advance": { "draft->closed": "author" } }
+      },
+      "wake": [{ "on": "advance", "to": "closed" }],
+      "expectOk": false,
+      "expectCodes": ["INVALID_WAKE_RULE"]
+    },
+    {
+      "id": "wk-03-valid-op-rule",
+      "schema": {
+        "items": { "kind": "list", "item": { "text": "string<=80" }, "write": "channelMembers" }
+      },
+      "wake": [{ "on": "op", "state": "items", "op": "append" }],
+      "expectOk": true
+    },
+    {
+      "id": "wk-04-reject-unknown-wake-key",
+      "schema": {
+        "phase": { "kind": "stage", "stages": ["open", "closed"], "advance": { "open->closed": "author" } }
+      },
+      "wake": [{ "on": "advance", "to": "closed", "extra": 1 }],
+      "expectOk": false,
+      "expectCodes": ["UNKNOWN_SCHEMA_KEY"]
     }
   ],
   "upgrades": [
     {
       "id": "up-01-valid-relax-and-add-state",
       "prev": {
-        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "channelMembers" },
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "author", "read": "own" },
         "items": { "kind": "list", "item": { "text": "string<=100" }, "max": 20, "write": "channelMembers" }
       },
       "next": {
-        "vote": { "kind": "perUser", "value": { "enum": ["a", "b", "c"] }, "write": "channelMembers" },
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b", "c"] }, "write": "channelMembers", "read": "own" },
         "items": {
           "kind": "list",
           "item": { "text": "string<=200", "note": { "type": "string", "maxLength": 80, "optional": true } },
@@ -174,6 +257,62 @@
       },
       "expectOk": false,
       "expectCodes": ["INCOMPATIBLE_VALUE_TIGHTENED", "INCOMPATIBLE_REQUIRED_FIELD_ADDED"]
+    },
+    {
+      "id": "up-05-reject-read-visibility-relaxation",
+      "prev": {
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "channelMembers", "read": "own" }
+      },
+      "next": {
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "channelMembers", "read": "all" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_READ_CHANGE"]
+    },
+    {
+      "id": "up-06-reject-remove-locks-and-reopen-irreversible-stage",
+      "prev": {
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "channelMembers", "anonymous": true },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": "author" },
+          "locks": { "closed": ["vote"] }
+        }
+      },
+      "next": {
+        "vote": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "write": "channelMembers", "anonymous": true },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": "author", "closed->open": "author" },
+          "locks": {}
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_LOCK_REMOVED", "INCOMPATIBLE_IRREVERSIBLE_REOPENED"]
+    },
+    {
+      "id": "up-07-reject-enable-order-on-existing-list",
+      "prev": {
+        "items": { "kind": "list", "item": { "text": "string<=100" }, "order": false, "write": "channelMembers" }
+      },
+      "next": {
+        "items": { "kind": "list", "item": { "text": "string<=100" }, "order": true, "write": "channelMembers" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_ORDER_CHANGE"]
+    },
+    {
+      "id": "up-08-reject-tighten-write-and-itemWrite",
+      "prev": {
+        "items": { "kind": "list", "item": { "text": "string<=100" }, "write": "channelMembers", "itemWrite": "writers" }
+      },
+      "next": {
+        "items": { "kind": "list", "item": { "text": "string<=100" }, "write": "author", "itemWrite": "ownerOrAuthor" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_WRITE_TIGHTENED"]
     }
   ],
   "irreversible": [

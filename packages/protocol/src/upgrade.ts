@@ -1,15 +1,17 @@
 import { DEFAULT_MAX_COLLECTION_ITEMS } from "./constants.js";
-import { validateSharedSchema } from "./schema.js";
+import { isTransitionIrreversible, validateSharedSchema } from "./schema.js";
 import type {
   CounterStateSpec,
   FieldStateSpec,
   ListStateSpec,
   PerUserStateSpec,
+  ReadRule,
   SchemaDiagnostic,
   SchemaValidationResult,
   SetStateSpec,
   SharedSchema,
   StageStateSpec,
+  WriteRule,
 } from "./types.js";
 import {
   isScalarSpecCompatibleUpgrade,
@@ -18,9 +20,31 @@ import {
 } from "./value.js";
 
 /**
- * Verifies Tenny's message-edit compatibility rule: an updated Sprout declaration
- * may only add new states or relax limits; it may never drop existing states,
- * change their kind, flip anonymity, or tighten constraints on existing persisted state.
+ * Checks whether `next` permits at least every actor permitted by `prev`.
+ * Widening (e.g. `author` -> `channelMembers`, `users:[a]` -> `users:[a,b]`) is allowed;
+ * tightening (e.g. `channelMembers` -> `author`, removing a user) is forbidden.
+ */
+function isWriteRuleCompatibleUpgrade(prev: WriteRule, next: WriteRule): boolean {
+  if (prev === next) return true;
+  if (next === "channelMembers") {
+    // Channel members covers any human/author/specific-user cohort except agent-only.
+    return prev !== "agent";
+  }
+  if (prev === "agent") return next === "author" || next === "agent";
+  if (typeof prev === "object" && typeof next === "object") {
+    return prev.users.every((u) => next.users.includes(u));
+  }
+  return false;
+}
+
+/**
+ * Verifies message-edit compatibility: an updated Sprout declaration may only
+ * add new states or safely relax limits/write permissions. It MUST NEVER:
+ * - remove existing states or change their kind
+ * - relax `read` visibility (retroactively exposing previously private submissions)
+ * - flip `anonymous` or `list.order`
+ * - tighten `write` / `itemWrite` permissions or value/size limits
+ * - remove `stage.locks` targets or reopen a previously irreversible stage transition
  */
 export function validateSchemaUpgrade(
   prev: SharedSchema,
@@ -50,6 +74,26 @@ export function validateSchemaUpgrade(
         message: `Cannot change kind of "${key}" from "${prevSpec.kind}" to "${nextSpec.kind}".`,
       });
       continue;
+    }
+
+    if (prevSpec.kind !== "stage" && nextSpec.kind !== "stage") {
+      const prevRead: ReadRule = prevSpec.read ?? "all";
+      const nextRead: ReadRule = nextSpec.read ?? "all";
+      if (prevRead !== nextRead) {
+        diagnostics.push({
+          path: `${path}.read`,
+          code: "INCOMPATIBLE_READ_CHANGE",
+          message: `Cannot change \`read\` visibility of "${key}" from "${prevRead}" to "${nextRead}".`,
+        });
+      }
+
+      if (!isWriteRuleCompatibleUpgrade(prevSpec.write, nextSpec.write)) {
+        diagnostics.push({
+          path: `${path}.write`,
+          code: "INCOMPATIBLE_WRITE_TIGHTENED",
+          message: `Cannot tighten \`write\` permission on existing state "${key}".`,
+        });
+      }
     }
 
     switch (prevSpec.kind) {
@@ -122,18 +166,25 @@ export function validateSchemaUpgrade(
             message: `List "${key}" max cannot decrease (${pMax} -> ${nMax}).`,
           });
         }
-        if (prevSpec.order && !n.order) {
+        if (Boolean(prevSpec.order) !== Boolean(n.order)) {
           diagnostics.push({
             path: `${path}.order`,
-            code: "INCOMPATIBLE_ORDER_DISABLED",
-            message: `List "${key}" cannot disable \`order\` once enabled.`,
+            code: "INCOMPATIBLE_ORDER_CHANGE",
+            message: `List "${key}" cannot toggle \`order\` on an existing Sprout.`,
+          });
+        }
+        if ((prevSpec.itemWrite ?? "ownerOrAuthor") === "writers" && (n.itemWrite ?? "ownerOrAuthor") !== "writers") {
+          diagnostics.push({
+            path: `${path}.itemWrite`,
+            code: "INCOMPATIBLE_WRITE_TIGHTENED",
+            message: `List "${key}" cannot tighten \`itemWrite\` from "writers" to "ownerOrAuthor".`,
           });
         }
         const pObj = normalizeObjectSpec(prevSpec.item, `${path}.item`, []);
         const nObj = normalizeObjectSpec(n.item, `${path}.item`, []);
         if (pObj && nObj) {
-          for (const [fKey, pf] of Object.entries(pObj)) {
-            const nf = nObj[fKey];
+          for (const [fKey, pf] of pObj.entries()) {
+            const nf = nObj.get(fKey);
             if (!nf) {
               diagnostics.push({
                 path: `${path}.item.${fKey}`,
@@ -148,8 +199,8 @@ export function validateSchemaUpgrade(
               });
             }
           }
-          for (const [fKey, nf] of Object.entries(nObj)) {
-            if (!Object.hasOwn(pObj, fKey) && !nf.optional) {
+          for (const [fKey, nf] of nObj.entries()) {
+            if (!pObj.has(fKey) && !nf.optional) {
               diagnostics.push({
                 path: `${path}.item.${fKey}`,
                 code: "INCOMPATIBLE_REQUIRED_FIELD_ADDED",
@@ -189,6 +240,37 @@ export function validateSchemaUpgrade(
               code: "INCOMPATIBLE_STAGE_REMOVED",
               message: `Cannot remove existing stage "${s}" from "${key}".`,
             });
+          }
+        }
+        // Existing locks must never be loosened or removed.
+        if (prevSpec.locks) {
+          for (const [stageName, prevLockedTargets] of Object.entries(prevSpec.locks)) {
+            const nextLockedTargets =
+              n.locks && Object.hasOwn(n.locks, stageName) ? n.locks[stageName]! : [];
+            for (const target of prevLockedTargets) {
+              if (!nextLockedTargets.includes(target)) {
+                diagnostics.push({
+                  path: `${path}.locks.${stageName}`,
+                  code: "INCOMPATIBLE_LOCK_REMOVED",
+                  message: `Cannot remove lock on "${target}" in stage "${stageName}".`,
+                });
+              }
+            }
+          }
+        }
+        // Any previously irreversible transition must stay irreversible (prevents reopening locked/destroyed-key stages).
+        for (const edge of Object.keys(prevSpec.advance)) {
+          const [from, to] = edge.split("->");
+          if (!from || !to) continue;
+          if (isTransitionIrreversible(prevSpec, from, to)) {
+            const stillHasEdge = Object.hasOwn(n.advance, edge);
+            if (stillHasEdge && !isTransitionIrreversible(n, from, to)) {
+              diagnostics.push({
+                path: `${path}.advance`,
+                code: "INCOMPATIBLE_IRREVERSIBLE_REOPENED",
+                message: `Cannot make previously irreversible transition "${edge}" reversible.`,
+              });
+            }
           }
         }
         break;

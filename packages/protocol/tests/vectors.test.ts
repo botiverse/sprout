@@ -4,25 +4,39 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   applySharedOp,
+  canonicalJsonStringify,
   createInitialSnapshot,
+  formatSharedStateForAgent,
   generateOrderKey,
   hasPersonalizedVisibility,
   isTransitionIrreversible,
+  projectEventForViewer,
+  projectOptimisticSnapshot,
   projectSnapshotForViewer,
   renderPlainTextFallback,
+  truncateByCodePoints,
+  utf8ByteLength,
   validateOrderKey,
   validateSchemaUpgrade,
   validateSharedSchema,
+  validateVNodeTree,
+  validateWakeRules,
 } from "../src/index.js";
 import type {
+  LocalPendingOp,
   SharedOpContext,
+  SharedOpLogEntry,
   SharedOpRequest,
   SharedSchema,
   SharedSnapshot,
   StageStateSpec,
   StoredListState,
   ViewerContext,
+  ViewerCounterState,
+  ViewerListState,
   ViewerPerUserState,
+  ViewerSnapshot,
+  ViewerStageState,
   WakeRule,
 } from "../src/index.js";
 
@@ -59,6 +73,13 @@ describe("cross-platform JSON vectors: fractional-index", () => {
 describe("cross-platform JSON vectors: schema-validation", () => {
   interface SvVectors {
     schemas: Array<{ id: string; schema: unknown; expectOk: boolean; expectCodes?: string[] }>;
+    wakeRules: Array<{
+      id: string;
+      schema: SharedSchema;
+      wake: unknown;
+      expectOk: boolean;
+      expectCodes?: string[];
+    }>;
     upgrades: Array<{
       id: string;
       prev: SharedSchema;
@@ -82,9 +103,18 @@ describe("cross-platform JSON vectors: schema-validation", () => {
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
         const codes = res.diagnostics.map((d) => d.code);
-        for (const expected of c.expectCodes) {
-          expect(codes).toContain(expected);
-        }
+        for (const expected of c.expectCodes) expect(codes).toContain(expected);
+      }
+    });
+  }
+
+  for (const c of vec.wakeRules) {
+    it(c.id, () => {
+      const res = validateWakeRules(c.schema, c.wake);
+      expect(res.ok).toBe(c.expectOk);
+      if (!res.ok && c.expectCodes) {
+        const codes = res.diagnostics.map((d) => d.code);
+        for (const expected of c.expectCodes) expect(codes).toContain(expected);
       }
     });
   }
@@ -95,9 +125,7 @@ describe("cross-platform JSON vectors: schema-validation", () => {
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
         const codes = res.diagnostics.map((d) => d.code);
-        for (const expected of c.expectCodes) {
-          expect(codes).toContain(expected);
-        }
+        for (const expected of c.expectCodes) expect(codes).toContain(expected);
       }
     });
   }
@@ -114,6 +142,7 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
     scenarios: Array<{
       id: string;
       schema: SharedSchema;
+      initialSnapshot?: SharedSnapshot;
       wakeRules?: WakeRule[];
       steps: Array<{
         name: string;
@@ -127,18 +156,31 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
         expectConflict?: unknown;
         expectEventActorId?: string | null;
         expectListOrder?: string[];
+        expectOrderKeys?: string[];
         expectNewlyLocked?: string[];
         expectDestroyAnonKeys?: string[];
         expectTriggeredWakeCount?: number;
       }>;
+      expectFinalSnapshot?: SharedSnapshot;
     }>;
+    snapshotTooLarge: {
+      id: string;
+      schema: SharedSchema;
+      itemChar: string;
+      itemCharCount: number;
+      expectRejectOnAppendNumber: number;
+      expectCode: string;
+    };
   }
   const vec = loadVector<ReducerVectors>("reducer-ops.vectors.json");
 
   for (const scenario of vec.scenarios) {
     it(scenario.id, () => {
       expect(validateSharedSchema(scenario.schema).ok).toBe(true);
-      let snapshot = createInitialSnapshot(scenario.schema);
+      if (scenario.wakeRules) {
+        expect(validateWakeRules(scenario.schema, scenario.wakeRules).ok).toBe(true);
+      }
+      let snapshot = scenario.initialSnapshot ?? createInitialSnapshot(scenario.schema);
       const seenOpIds = new Set<string>();
 
       for (const step of scenario.steps) {
@@ -164,6 +206,10 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
             const list = snapshot.states[step.request.state] as StoredListState;
             expect(list.items.map((it) => it.id)).toEqual(step.expectListOrder);
           }
+          if (step.expectOrderKeys !== undefined) {
+            const list = snapshot.states[step.request.state] as StoredListState;
+            expect(list.items.map((it) => it.orderKey)).toEqual(step.expectOrderKeys);
+          }
           if (step.expectNewlyLocked !== undefined) {
             expect(res.newlyLockedStates).toEqual(step.expectNewlyLocked);
           }
@@ -178,8 +224,33 @@ describe("cross-platform JSON vectors: reducer-ops", () => {
           if (step.expectConflict !== undefined) expect(res.conflict).toEqual(step.expectConflict);
         }
       }
+
+      if (scenario.expectFinalSnapshot !== undefined) {
+        expect(snapshot).toEqual(scenario.expectFinalSnapshot);
+      }
     });
   }
+
+  it(vec.snapshotTooLarge.id, () => {
+    const cfg = vec.snapshotTooLarge;
+    let snap = createInitialSnapshot(cfg.schema);
+    const text = cfg.itemChar.repeat(cfg.itemCharCount);
+    for (let n = 1; n <= cfg.expectRejectOnAppendNumber; n++) {
+      const res = applySharedOp(
+        cfg.schema,
+        snap,
+        { messageId: "m_big", state: "items", op: { type: "append", item: { text } }, opId: `big_${n}` },
+        { actorId: "u1", isAuthor: true, isChannelMember: true, isAgent: false, timestamp: n, generatedItemId: `b_${n}` },
+      );
+      if (n < cfg.expectRejectOnAppendNumber) {
+        expect(res.ok, `append ${n} should fit under 64 KiB`).toBe(true);
+        if (res.ok) snap = res.snapshot;
+      } else {
+        expect(res.ok, `append ${n} should exceed 64 KiB`).toBe(false);
+        if (!res.ok) expect(res.code).toBe(cfg.expectCode);
+      }
+    }
+  });
 });
 
 describe("cross-platform JSON vectors: visibility-and-fallback", () => {
@@ -202,10 +273,41 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
           hasEntries?: boolean;
           entryCount?: number;
           entriesHaveUserId?: boolean;
+          exactEntries?: unknown[];
         }
       >;
       expectFallback?: string;
     }>;
+    eventProjection: Array<{
+      id: string;
+      snapshotKey: "openSnapshot" | "closedSnapshot";
+      event: SharedOpLogEntry;
+      eventActorKey?: string;
+      viewer: ViewerContext;
+      expect: unknown;
+    }>;
+    truncation: Array<{
+      id: string;
+      input: string;
+      maxCodePoints: number;
+      expected: string;
+    }>;
+    canonicalJson: Array<{
+      id: string;
+      input: unknown;
+      expectedJson: string;
+      expectedUtf8Bytes: number;
+    }>;
+    agentFormatting: {
+      id: string;
+      snapshotKey: "openSnapshot" | "closedSnapshot";
+      messageId: string;
+      viewer: ViewerContext;
+      expectLineCount: number;
+      expectHeader: string;
+      expectPayloadKind: string;
+      expectEscapedSubstring: string;
+    };
   }
   const vec = loadVector<VisVectors>("visibility-and-fallback.vectors.json");
 
@@ -231,14 +333,145 @@ describe("cross-platform JSON vectors: visibility-and-fallback", () => {
           if (exp.entriesHaveUserId === true) {
             expect(actual.entries?.every((e) => typeof e.userId === "string")).toBe(true);
           }
-          if (exp.entriesHaveUserId === false) {
-            expect(actual.entries?.every((e) => e.userId === undefined)).toBe(true);
+          if (exp.exactEntries !== undefined) {
+            expect(actual.entries).toEqual(exp.exactEntries);
           }
         }
       }
 
       if (c.expectFallback !== undefined) {
         expect(renderPlainTextFallback(vec.schema, projected)).toBe(c.expectFallback);
+      }
+
+      // Agent output MUST always stay a 2-line envelope (header + single-line JSON),
+      // even when user fields contain newlines and fake delimiter strings.
+      const agentOut = formatSharedStateForAgent(vec.schema, projected, { messageId: "m_vis" });
+      const lines = agentOut.split("\n");
+      expect(lines.length).toBe(2);
+      const parsed = JSON.parse(lines[1]!) as { kind: string; snapshot: ViewerSnapshot };
+      expect(parsed.kind).toBe("sprout_shared_state_untrusted_data");
+      expect(parsed.snapshot).toEqual(projected);
+    });
+  }
+
+  for (const ev of vec.eventProjection) {
+    it(ev.id, () => {
+      const snap = vec[ev.snapshotKey];
+      const out = projectEventForViewer(vec.schema, snap, ev.event, ev.viewer, ev.eventActorKey);
+      expect(out).toEqual(ev.expect);
+    });
+  }
+
+  for (const tr of vec.truncation) {
+    it(tr.id, () => {
+      expect(truncateByCodePoints(tr.input, tr.maxCodePoints)).toBe(tr.expected);
+    });
+  }
+
+  for (const cj of vec.canonicalJson) {
+    it(cj.id, () => {
+      const encoded = canonicalJsonStringify(cj.input);
+      expect(encoded).toBe(cj.expectedJson);
+      expect(utf8ByteLength(encoded)).toBe(cj.expectedUtf8Bytes);
+    });
+  }
+
+  it(vec.agentFormatting.id, () => {
+    const af = vec.agentFormatting;
+    const projected = projectSnapshotForViewer(vec.schema, vec[af.snapshotKey], af.viewer);
+    const out = formatSharedStateForAgent(vec.schema, projected, { messageId: af.messageId });
+    const lines = out.split("\n");
+    expect(lines.length).toBe(af.expectLineCount);
+    expect(lines[0]).toBe(af.expectHeader);
+    expect(lines[1]).toContain(af.expectEscapedSubstring);
+    const parsed = JSON.parse(lines[1]!) as { kind: string; snapshot: ViewerSnapshot };
+    expect(parsed.kind).toBe(af.expectPayloadKind);
+    expect(parsed.snapshot).toEqual(projected);
+  });
+});
+
+describe("cross-platform JSON vectors: optimistic", () => {
+  interface OptVectors {
+    schema: SharedSchema;
+    cases: Array<{
+      id: string;
+      viewerId: string;
+      confirmed: ViewerSnapshot;
+      pendingOps: LocalPendingOp[];
+      expectCounterValue?: number;
+      expectVoteMine?: unknown;
+      expectVoteCounts?: Record<string, number>;
+      expectListOrder?: string[];
+      expectOrderKeys?: string[];
+      expectStageCurrent?: string;
+      expectPendingStageCount?: number;
+      expectRejected?: Array<{ opId: string; state: string; code: string }>;
+      expectPendingNodeIds?: string[];
+    }>;
+  }
+  const vec = loadVector<OptVectors>("optimistic.vectors.json");
+
+  for (const c of vec.cases) {
+    it(c.id, () => {
+      const proj = projectOptimisticSnapshot(vec.schema, c.confirmed, c.pendingOps, c.viewerId);
+      if (c.expectCounterValue !== undefined) {
+        expect((proj.snapshot.states.spots as ViewerCounterState).value).toBe(c.expectCounterValue);
+      }
+      if (c.expectVoteMine !== undefined) {
+        expect((proj.snapshot.states.vote as ViewerPerUserState).mine).toBe(c.expectVoteMine);
+      }
+      if (c.expectVoteCounts !== undefined) {
+        expect((proj.snapshot.states.vote as ViewerPerUserState).counts).toEqual(c.expectVoteCounts);
+      }
+      if (c.expectListOrder !== undefined) {
+        expect((proj.snapshot.states.items as ViewerListState).items.map((it) => it.id)).toEqual(
+          c.expectListOrder,
+        );
+      }
+      if (c.expectOrderKeys !== undefined) {
+        expect(
+          (proj.snapshot.states.items as ViewerListState).items.map((it) => it.orderKey),
+        ).toEqual(c.expectOrderKeys);
+      }
+      if (c.expectStageCurrent !== undefined) {
+        expect((proj.snapshot.states.phase as ViewerStageState).current).toBe(c.expectStageCurrent);
+      }
+      if (c.expectPendingStageCount !== undefined) {
+        expect(proj.pendingStageOps.length).toBe(c.expectPendingStageCount);
+      }
+      if (c.expectRejected !== undefined) {
+        expect(
+          proj.rejectedLocalOps.map((r) => ({ opId: r.opId, state: r.state, code: r.code })),
+        ).toEqual(c.expectRejected);
+      }
+      if (c.expectPendingNodeIds !== undefined) {
+        expect(proj.pendingNodeIds).toEqual(c.expectPendingNodeIds);
+      }
+    });
+  }
+});
+
+describe("cross-platform JSON vectors: vnode", () => {
+  interface VNodeVectors {
+    cases: Array<{
+      id: string;
+      allowedComponents?: string[];
+      tree: unknown;
+      expectOk: boolean;
+      expectCodes?: string[];
+    }>;
+  }
+  const vec = loadVector<VNodeVectors>("vnode.vectors.json");
+
+  for (const c of vec.cases) {
+    it(c.id, () => {
+      const res = validateVNodeTree(c.tree, {
+        ...(c.allowedComponents ? { allowedComponents: new Set(c.allowedComponents) } : {}),
+      });
+      expect(res.ok).toBe(c.expectOk);
+      if (!res.ok && c.expectCodes) {
+        const codes = res.diagnostics.map((d) => d.code);
+        for (const expected of c.expectCodes) expect(codes).toContain(expected);
       }
     });
   }

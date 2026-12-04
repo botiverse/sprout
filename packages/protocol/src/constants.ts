@@ -12,7 +12,7 @@ export const DEFAULT_CATALOG_VERSION = "raft-ui@1" as const;
 /** Maximum number of declared shared states per Sprout message. */
 export const MAX_SHARED_STATES = 16;
 
-/** Maximum serialized UTF-8 byte size of a stored SharedSnapshot (64 KiB). */
+/** Maximum canonical UTF-8 JSON byte size of a stored SharedSnapshot (64 KiB). */
 export const MAX_SNAPSHOT_BYTES = 65_536;
 
 /** Rate-limit ceiling enforced by the server layer (ops / minute / actor / message). */
@@ -21,7 +21,14 @@ export const MAX_OPS_PER_MINUTE_PER_ACTOR = 60;
 /** Log entries threshold after which the server compacts history into the snapshot. */
 export const MAX_LOG_ENTRIES_BEFORE_COMPACT = 10_000;
 
-/** Default & maximum string lengths allowed in schema declarations. */
+/** Maximum ASCII length of a fractional-index order key before rejecting with `order_key_overflow`. */
+export const MAX_ORDER_KEY_LENGTH = 128;
+
+/** Lossless cross-language integer bounds (IEEE-754 safe integer, exact in JS/Go/Kotlin/Swift). */
+export const MIN_SAFE_INT = -9_007_199_254_740_991;
+export const MAX_SAFE_INT = 9_007_199_254_740_991;
+
+/** Default & maximum string lengths (Unicode code points) allowed in schema declarations. */
 export const DEFAULT_MAX_STRING_LENGTH = 2_000;
 export const MAX_DECLARED_STRING_LENGTH = 4_000;
 
@@ -58,6 +65,7 @@ export const SPROUT_OP_REJECT_CODES = [
   "under_min",
   "conflict",
   "not_found",
+  "order_key_overflow",
   "validation_failed",
   "rate_limited",
   "snapshot_too_large",
@@ -70,3 +78,16 @@ export const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,47}$/;
 
 /** Shorthand string type pattern, e.g. `string<=80` or `string<=200`. */
 export const STRING_SHORTHAND_PATTERN = /^string<=(\d+)$/;
+
+/** Reserved Object.prototype / prototype-pollution names forbidden as keys, stages, or enum values. */
+export const FORBIDDEN_IDENTIFIER_NAMES: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+]);

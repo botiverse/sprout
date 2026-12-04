@@ -1,0 +1,89 @@
+{
+  "protocolVersion": 2,
+  "suite": "vnode",
+  "cases": [
+    {
+      "id": "vn-01-valid-catalog-slots-and-controlled-svg",
+      "allowedComponents": ["Card", "Popover", "Button", "Text"],
+      "tree": {
+        "id": "n0",
+        "tag": "Card",
+        "props": { "singleLine": true, "href": "https://raft.build/docs" },
+        "children": [
+          {
+            "id": "n1",
+            "tag": "Popover",
+            "slots": {
+              "trigger": [{ "id": "n2", "tag": "Button", "events": { "click": "h_1" }, "children": ["Info"] }],
+              "content": [{ "id": "n3", "tag": "Text", "children": ["Details"] }]
+            }
+          },
+          {
+            "id": "n4",
+            "tag": "svg",
+            "props": { "viewBox": "0 0 24 24", "width": 24, "height": 24, "role": "img", "aria-label": "Dot" },
+            "children": [
+              { "id": "n5", "tag": "circle", "props": { "cx": 12, "cy": 12, "r": 6, "fill": "var(--sprout-accent)" } }
+            ]
+          }
+        ]
+      },
+      "expectOk": true
+    },
+    {
+      "id": "vn-02-reject-javascript-url",
+      "tree": { "id": "n0", "tag": "Link", "props": { "href": "javascript:alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-03-reject-control-char-obfuscated-url",
+      "tree": { "id": "n0", "tag": "Link", "props": { "href": "java\tscript:alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-04-reject-svg-onbegin",
+      "tree": { "id": "n0", "tag": "svg", "props": { "onbegin": "alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_PROP"]
+    },
+    {
+      "id": "vn-05-reject-nested-onclick-prop",
+      "tree": { "id": "n0", "tag": "Card", "props": { "meta": { "onClick": "evil()" } } },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_PROP"]
+    },
+    {
+      "id": "vn-06-reject-tag-with-spaces",
+      "tree": { "id": "n0", "tag": "Card evil" },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_TAG"]
+    },
+    {
+      "id": "vn-07-reject-svg-foreignObject",
+      "tree": { "id": "n0", "tag": "svg", "children": [{ "id": "n1", "tag": "foreignObject" }] },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_TAG"]
+    },
+    {
+      "id": "vn-08-reject-unregistered-catalog-component",
+      "allowedComponents": ["Card", "Button"],
+      "tree": { "id": "n0", "tag": "Card", "children": [{ "id": "n1", "tag": "UnknownWidget" }] },
+      "expectOk": false,
+      "expectCodes": ["UNREGISTERED_VNODE_TAG"]
+    },
+    {
+      "id": "vn-09-reject-external-svg-fill-url",
+      "tree": { "id": "n0", "tag": "svg", "children": [{ "id": "n1", "tag": "rect", "props": { "fill": "url(https://evil.example/a.svg#x)" } }] },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_PROP_VALUE"]
+    },
+    {
+      "id": "vn-10-reject-unknown-velement-key",
+      "tree": { "id": "n0", "tag": "Card", "rawHtml": "<script>x</script>" },
+      "expectOk": false,
+      "expectCodes": ["UNKNOWN_VNODE_KEY"]
+    }
+  ]
+}

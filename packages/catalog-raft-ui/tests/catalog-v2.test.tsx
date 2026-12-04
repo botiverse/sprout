@@ -233,8 +233,10 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     await flushMicrotasks();
     const confirmDialog = document.body.querySelector("[data-sprout-stage-confirm]")!;
     expect(confirmDialog).not.toBeNull();
+    expect(confirmDialog.querySelector('[data-slot="alert-dialog-title"]')?.textContent).toBe("Close Poll?");
     expect(confirmDialog.textContent).toContain("no longer be able to vote");
     expect(confirmDialog.textContent).not.toContain("vote,");
+    expect(confirmDialog.querySelector("[data-sprout-source-footer]")).not.toBeNull();
     const confirmActionBtn = document.body.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
     expect(confirmActionBtn.textContent).toBe("Close Poll");
     await act(async () => {
@@ -607,6 +609,64 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       );
     });
     expect(mountNode.querySelector("[data-sprout-saving]")?.textContent).toBe("保存中…");
+
+    // 3. RaftUiHostChrome: sourceFooter ONLY on dialog attribution; readOnly removes buttons; unnamed conflict copy
+    const hostProps = {
+      locale: "zh" as const,
+      readOnly: true,
+      sourceName: "投票小助手",
+      rejection: null,
+      ruleRejection: { kind: "rule" as const, code: "not_writer" as const, state: "vote", message: "你没有权限修改这一项。" },
+      transportFailures: [
+        {
+          kind: "transport" as const,
+          state: "title",
+          message: "没保存上",
+          retryOp: { messageId: "m1", state: "title", op: { type: "set" as const, value: "x" }, opId: "op_1" },
+        },
+      ],
+      conflict: null,
+      conflicts: [
+        {
+          state: "title",
+          conflict: { currentSeq: 3, currentValue: "新标题", updatedBy: null },
+          originalOp: { messageId: "m1", state: "title", op: { type: "set" as const, value: "旧标题" }, opId: "op_2" },
+        },
+      ],
+      delayedRemoves: [],
+      pendingStageConfirm: null,
+      transparency: {
+        visibilityLines: ["截止后公布结果"],
+        anonymityLine: null,
+        wakeLines: [],
+        wakeLogs: [],
+      },
+      onRetryTransport: vi.fn(),
+      onDismissRejection: vi.fn(),
+      onConflictKeepMine: vi.fn(),
+      onConflictUseTheirs: vi.fn(),
+      onUndoDelayedRemove: vi.fn(),
+      onConfirmStage: vi.fn(),
+      onCancelStage: vi.fn(),
+    };
+    await act(async () => {
+      root.render(<RaftUiHostChrome {...hostProps} />);
+    });
+    // Zero `sourceFooter` on rejection/transport/conflict/transparency rows; zero dead buttons while readOnly
+    expect(mountNode.querySelector("[data-sprout-source-footer]")).toBeNull();
+    expect(mountNode.querySelectorAll('[data-sprout-rejection]')).toHaveLength(2);
+    expect(mountNode.querySelector("[data-sprout-retry]")).toBeNull();
+    expect(mountNode.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
+    expect(mountNode.textContent).toContain("刚被改成了「新标题」");
+    expect(mountNode.textContent).not.toContain("他人");
+
+    // Re-render online (`readOnly: false`) -> Retry + Use mine + "用新的" appear cleanly
+    await act(async () => {
+      root.render(<RaftUiHostChrome {...hostProps} readOnly={false} />);
+    });
+    expect(mountNode.querySelector("[data-sprout-retry]")?.textContent).toBe("重试");
+    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用新的");
 
     await act(async () => {
       root.unmount();

@@ -355,14 +355,23 @@ const DIALOG_PANEL: CSSProperties = {
   boxShadow: "0 12px 32px rgba(0,0,0,0.2)",
 };
 
+function formatConfirmTitle(actionLabel: string, locale: SproutLocale): string {
+  const trimmed = actionLabel.trim();
+  if (!trimmed) return locale === "zh" ? "确认继续？" : "Continue?";
+  if (trimmed.endsWith("?") || trimmed.endsWith("？")) return trimmed;
+  return locale === "zh" ? `${trimmed}？` : `${trimmed}?`;
+}
+
 /** Inline host placeholder spliced into the removed item's exact list position (`Removed · Undo`). */
 export function DefaultInlineRemoved({
   item,
   locale,
+  readOnly = false,
   onUndo,
 }: {
   readonly item: HostDelayedRemoveItem;
   readonly locale: SproutLocale;
+  readonly readOnly?: boolean;
   readonly onUndo: (opId: string) => void;
 }): ReactNode {
   return (
@@ -374,15 +383,19 @@ export function DefaultInlineRemoved({
       style={INLINE_REMOVED_ROW}
     >
       <span>{locale === "zh" ? "已移除" : "Removed"}</span>
-      <span aria-hidden="true">·</span>
-      <button
-        type="button"
-        data-sprout-undo-remove={item.opId}
-        style={{ ...BTN_GHOST, padding: "0 4px", fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
-        onClick={() => onUndo(item.opId)}
-      >
-        {locale === "zh" ? "撤销" : "Undo"}
-      </button>
+      {!readOnly ? (
+        <>
+          <span aria-hidden="true">·</span>
+          <button
+            type="button"
+            data-sprout-undo-remove={item.opId}
+            style={{ ...BTN_GHOST, padding: "0 4px", fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
+            onClick={() => onUndo(item.opId)}
+          >
+            {locale === "zh" ? "撤销" : "Undo"}
+          </button>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -390,7 +403,8 @@ export function DefaultInlineRemoved({
 /**
  * Inline host conflict row rendered directly beneath the conflicting input control.
  * Truncates long remote values to a single line via CSS ellipsis (click to toggle full text)
- * with two equal neutral buttons (`Use mine` / `用我的` and `Use {name}'s` / `用 {name} 的`).
+ * with two equal neutral buttons (`Use mine` / `用我的` and `Use {name}'s` / `用 {name} 的`
+ * or `Use the new one` / `用新的` when unnamed). In read-only mode, buttons are omitted.
  */
 export function DefaultInlineConflict({
   conflict,
@@ -409,12 +423,23 @@ export function DefaultInlineConflict({
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
   const remoteVal = formatConflictValue(conflict.conflict.currentValue);
-  const otherName = conflict.conflict.updatedBy?.trim() || (locale === "zh" ? "他人" : "Someone");
+  const otherName = conflict.conflict.updatedBy?.trim() || "";
 
-  const summary =
-    locale === "zh"
+  const summary = otherName
+    ? locale === "zh"
       ? `${otherName} 刚把它改成了「${remoteVal}」`
-      : `${otherName} just changed this to "${remoteVal}"`;
+      : `${otherName} just changed this to "${remoteVal}"`
+    : locale === "zh"
+      ? `刚被改成了「${remoteVal}」`
+      : `Just changed to "${remoteVal}"`;
+
+  const theirsLabel = otherName
+    ? locale === "zh"
+      ? `用 ${otherName} 的`
+      : `Use ${otherName}'s`
+    : locale === "zh"
+      ? "用新的"
+      : "Use the new one";
 
   return (
     <div
@@ -446,36 +471,37 @@ export function DefaultInlineConflict({
       >
         {summary}
       </button>
-      <span style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-        <button
-          type="button"
-          disabled={readOnly}
-          data-sprout-conflict-mine=""
-          style={{ ...BTN_NEUTRAL, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
-          onClick={readOnly ? undefined : onUseMine}
-        >
-          {locale === "zh" ? "用我的" : "Use mine"}
-        </button>
-        <button
-          type="button"
-          data-sprout-conflict-theirs=""
-          style={BTN_NEUTRAL}
-          onClick={onUseTheirs}
-        >
-          {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
-        </button>
-      </span>
+      {!readOnly ? (
+        <span style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+          <button
+            type="button"
+            data-sprout-conflict-mine=""
+            style={BTN_NEUTRAL}
+            onClick={onUseMine}
+          >
+            {locale === "zh" ? "用我的" : "Use mine"}
+          </button>
+          <button
+            type="button"
+            data-sprout-conflict-theirs=""
+            style={BTN_NEUTRAL}
+            onClick={onUseTheirs}
+          >
+            {theirsLabel}
+          </button>
+        </span>
+      ) : null}
     </div>
   );
 }
 
 /**
  * Accessible zero-dependency default host chrome implementing Kirby's `raft-design#1608` rules:
- * - Irreversible `stage.advance`: modal dialog (`role="alertdialog"`) with plain consequence,
- *   2-line clamped host title, action-named primary button, and host `sourceFooter` attribution.
+ * - Irreversible `stage.advance`: modal dialog (`role="alertdialog"`) with question-form 2-line title,
+ *   plain consequence, action-named primary button, and host `sourceFooter` attribution (closed when read-only).
  * - Rule rejections: neutral gray, `role="status"`, single line, no toast (`conflict` never routed here).
- * - Transport failures: amber/orange + per-op Retry (same `opId`), disabled while read-only.
- * - Fallback conflict / delayed-remove rows ONLY when unanchored (e.g. isolated iframe or unmounted node).
+ * - Transport failures: amber/orange + per-op Retry (same `opId`); Retry omitted while read-only.
+ * - Fallback conflict / delayed-remove rows ONLY when unanchored (same styling as inline rows).
  * - Transparency row: read visibility, honest anonymity phrasing, and agent wake logs (`foreground-hint`).
  */
 export function DefaultHostChrome({
@@ -512,6 +538,7 @@ export function DefaultHostChrome({
         : [];
   const resolvedConflicts =
     conflicts !== undefined ? conflicts : conflict ? [conflict] : [];
+  const activeStageConfirm = readOnly ? null : pendingStageConfirm;
 
   const hasTransparency =
     transparency.visibilityLines.length > 0 ||
@@ -524,7 +551,7 @@ export function DefaultHostChrome({
     resolvedTransports.length === 0 &&
     resolvedConflicts.length === 0 &&
     delayedRemoves.length === 0 &&
-    !pendingStageConfirm &&
+    !activeStageConfirm &&
     !hasTransparency
   ) {
     return null;
@@ -535,12 +562,12 @@ export function DefaultHostChrome({
 
   return (
     <>
-      {pendingStageConfirm ? (
+      {activeStageConfirm ? (
         <div
           data-sprout-stage-confirm=""
           role="alertdialog"
           aria-modal="true"
-          aria-label={pendingStageConfirm.actionLabel}
+          aria-label={formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
           style={DIALOG_BACKDROP}
         >
           <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
@@ -556,10 +583,10 @@ export function DefaultHostChrome({
                   overflow: "hidden",
                 }}
               >
-                {pendingStageConfirm.actionLabel}
+                {formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
               </div>
               <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
-                {pendingStageConfirm.consequence}
+                {activeStageConfirm.consequence}
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
                 <button type="button" style={BTN_GHOST} onClick={onCancelStage}>
@@ -567,12 +594,11 @@ export function DefaultHostChrome({
                 </button>
                 <button
                   type="button"
-                  disabled={readOnly}
                   data-sprout-stage-confirm-btn=""
-                  style={{ ...BTN_PRIMARY, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
-                  onClick={readOnly ? undefined : onConfirmStage}
+                  style={BTN_PRIMARY}
+                  onClick={onConfirmStage}
                 >
-                  {pendingStageConfirm.actionLabel}
+                  {activeStageConfirm.actionLabel}
                 </button>
               </div>
             </div>
@@ -596,13 +622,18 @@ export function DefaultHostChrome({
       ) : null}
 
       {delayedRemoves.map((item) => (
-        <div key={item.opId} style={NEUTRAL_ROW}>
-          <DefaultInlineRemoved item={item} locale={locale} onUndo={onUndoDelayedRemove} />
+        <div key={item.opId} style={{ padding: "4px 12px" }}>
+          <DefaultInlineRemoved
+            item={item}
+            locale={locale}
+            readOnly={readOnly}
+            onUndo={onUndoDelayedRemove}
+          />
         </div>
       ))}
 
       {resolvedConflicts.map((c) => (
-        <div key={c.state} style={{ padding: "8px 12px", borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))" }}>
+        <div key={c.state} style={{ padding: "4px 12px" }}>
           <DefaultInlineConflict
             conflict={c}
             locale={locale}
@@ -619,7 +650,7 @@ export function DefaultHostChrome({
           data-rejection-kind="rule"
           data-reject-code={resolvedRule.code}
           role="status"
-          style={NEUTRAL_ROW}
+          style={{ ...NEUTRAL_ROW, borderTop: "none" }}
         >
           <span>{resolvedRule.message}</span>
         </div>
@@ -632,23 +663,24 @@ export function DefaultHostChrome({
           data-rejection-kind="transport"
           data-op-id={item.retryOp.opId}
           role="status"
-          style={TRANSPORT_ROW}
+          style={{ ...TRANSPORT_ROW, borderTop: "none" }}
         >
           <span>{item.message}</span>
-          <button
-            type="button"
-            disabled={readOnly}
-            data-sprout-retry={item.retryOp.opId}
-            style={{ ...BTN_NEUTRAL, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
-            onClick={readOnly ? undefined : () => onRetryTransport(item.retryOp.opId)}
-          >
-            {locale === "zh" ? "重试" : "Retry"}
-          </button>
+          {!readOnly ? (
+            <button
+              type="button"
+              data-sprout-retry={item.retryOp.opId}
+              style={BTN_NEUTRAL}
+              onClick={() => onRetryTransport(item.retryOp.opId)}
+            >
+              {locale === "zh" ? "重试" : "Retry"}
+            </button>
+          ) : null}
         </div>
       ))}
 
       {hasTransparency ? (
-        <div data-sprout-transparency-list="" style={TRANSPARENCY_ROW}>
+        <div data-sprout-transparency-list="" style={{ ...TRANSPARENCY_ROW, borderTop: "none" }}>
           {transparency.visibilityLines.map((line) => (
             <span key={line}>{line}</span>
           ))}

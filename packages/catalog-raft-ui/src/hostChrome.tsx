@@ -39,6 +39,13 @@ function formatRemoteValue(value: unknown): string {
   }
 }
 
+function formatConfirmTitle(actionLabel: string, locale: SproutLocale): string {
+  const trimmed = actionLabel.trim();
+  if (!trimmed) return locale === "zh" ? "确认继续？" : "Continue?";
+  if (trimmed.endsWith("?") || trimmed.endsWith("？")) return trimmed;
+  return locale === "zh" ? `${trimmed}？` : `${trimmed}?`;
+}
+
 /**
  * In-place `"Removed · Undo"` / `"已移除 · 撤销"` placeholder spliced into the removed item's
  * original list position via `<SproutView renderInlineRemoved={...} />`.
@@ -46,10 +53,12 @@ function formatRemoteValue(value: unknown): string {
 export function RaftUiInlineRemoved({
   item,
   locale,
+  readOnly = false,
   onUndo,
 }: {
   readonly item: HostDelayedRemoveItem;
   readonly locale: SproutLocale;
+  readonly readOnly?: boolean;
   readonly onUndo: (opId: string) => void;
 }): ReactNode {
   return (
@@ -61,16 +70,20 @@ export function RaftUiInlineRemoved({
       className={cn(cardRecipe.meta(), "text-foreground-hint")}
     >
       <span>{locale === "zh" ? "已移除" : "Removed"}</span>
-      <span aria-hidden="true">·</span>
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        data-sprout-undo-remove={item.opId}
-        onClick={() => onUndo(item.opId)}
-      >
-        {locale === "zh" ? "撤销" : "Undo"}
-      </Button>
+      {!readOnly ? (
+        <>
+          <span aria-hidden="true">·</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-sprout-undo-remove={item.opId}
+            onClick={() => onUndo(item.opId)}
+          >
+            {locale === "zh" ? "撤销" : "Undo"}
+          </Button>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -79,7 +92,8 @@ export function RaftUiInlineRemoved({
  * Inline `ifSeq` conflict row rendered directly beneath the conflicting input field via
  * `<SproutView renderInlineConflict={...} />`.
  * Truncates long remote values to a single line via CSS (`truncate`), expanding on click,
- * with two equal neutral outline buttons (`Use mine` / `用我的`, `Use {name}'s` / `用 {name} 的`).
+ * with two equal neutral outline buttons (`Use mine` / `用我的`, `Use {name}'s` / `用 {name} 的`
+ * or `Use the new one` / `用新的` when unnamed). In read-only mode, buttons are omitted.
  */
 export function RaftUiInlineConflict({
   conflict,
@@ -98,12 +112,23 @@ export function RaftUiInlineConflict({
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
   const remoteVal = formatRemoteValue(conflict.conflict.currentValue);
-  const otherName = conflict.conflict.updatedBy?.trim() || (locale === "zh" ? "他人" : "Someone");
+  const otherName = conflict.conflict.updatedBy?.trim() || "";
 
-  const summary =
-    locale === "zh"
+  const summary = otherName
+    ? locale === "zh"
       ? `${otherName} 刚把它改成了「${remoteVal}」`
-      : `${otherName} just changed this to "${remoteVal}"`;
+      : `${otherName} just changed this to "${remoteVal}"`
+    : locale === "zh"
+      ? `刚被改成了「${remoteVal}」`
+      : `Just changed to "${remoteVal}"`;
+
+  const theirsLabel = otherName
+    ? locale === "zh"
+      ? `用 ${otherName} 的`
+      : `Use ${otherName}'s`
+    : locale === "zh"
+      ? "用新的"
+      : "Use the new one";
 
   return (
     <div
@@ -131,27 +156,28 @@ export function RaftUiInlineConflict({
           {summary}
         </span>
       </button>
-      <div className={cardRecipe.actionRow()}>
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={readOnly}
-          data-sprout-conflict-mine=""
-          onClick={readOnly ? undefined : onUseMine}
-        >
-          {locale === "zh" ? "用我的" : "Use mine"}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          data-sprout-conflict-theirs=""
-          onClick={onUseTheirs}
-        >
-          {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
-        </Button>
-      </div>
+      {!readOnly ? (
+        <div className={cardRecipe.actionGroup()}>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-sprout-conflict-mine=""
+            onClick={onUseMine}
+          >
+            {locale === "zh" ? "用我的" : "Use mine"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-sprout-conflict-theirs=""
+            onClick={onUseTheirs}
+          >
+            {theirsLabel}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -159,8 +185,9 @@ export function RaftUiInlineConflict({
 /**
  * Pass as `renderHostChrome={(p) => <RaftUiHostChrome {...p} />}` on `<SproutView>`
  * (alongside `renderInlineRemoved` & `renderInlineConflict`) to render modal irreversible-stage
- * confirmations (`AlertDialog`), rule/transport rejection rows (`MessageActionCardActionsNote`),
- * and transparency declarations using native `@botiverse/raft-ui` recipes and tokens.
+ * confirmations (`AlertDialog`), rule/transport rejection rows (`actionGroup` + `MessageActionCardActionsNote`),
+ * and transparency declarations (`meta` + `foreground-hint`) using native `@botiverse/raft-ui` recipes.
+ * `sourceFooter` is used exclusively for host source attribution inside the confirmation dialog.
  */
 export function RaftUiHostChrome({
   locale,
@@ -196,6 +223,7 @@ export function RaftUiHostChrome({
         : [];
   const resolvedConflicts =
     conflicts !== undefined ? conflicts : conflict ? [conflict] : [];
+  const activeStageConfirm = readOnly ? null : pendingStageConfirm;
 
   const hasTransparency =
     transparency.visibilityLines.length > 0 ||
@@ -208,7 +236,7 @@ export function RaftUiHostChrome({
     resolvedTransports.length === 0 &&
     resolvedConflicts.length === 0 &&
     delayedRemoves.length === 0 &&
-    !pendingStageConfirm &&
+    !activeStageConfirm &&
     !hasTransparency
   ) {
     return null;
@@ -220,21 +248,21 @@ export function RaftUiHostChrome({
   return (
     <>
       {/* Per raft-design#1608: irreversible stage transition uses a modal confirmation dialog,
-          host-generated title (clamped to 2 lines), plain-language consequence (zero raw schema keys),
+          question-form title (clamped to 2 lines), plain-language consequence (zero raw schema keys),
           action-named primary button (never red), and host sourceFooter attribution. */}
       <AlertDialog
-        open={Boolean(pendingStageConfirm)}
+        open={Boolean(activeStageConfirm)}
         onOpenChange={(open) => {
           if (!open) onCancelStage();
         }}
       >
-        {pendingStageConfirm ? (
+        {activeStageConfirm ? (
           <AlertDialogContent data-sprout-stage-confirm="">
             <AlertDialogHeader>
               <AlertDialogTitle className="line-clamp-2">
-                {pendingStageConfirm.actionLabel}
+                {formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
               </AlertDialogTitle>
-              <AlertDialogDescription>{pendingStageConfirm.consequence}</AlertDialogDescription>
+              <AlertDialogDescription>{activeStageConfirm.consequence}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel onClick={onCancelStage}>
@@ -242,11 +270,10 @@ export function RaftUiHostChrome({
               </AlertDialogCancel>
               <AlertDialogAction
                 variant="primary"
-                disabled={readOnly}
                 data-sprout-stage-confirm-btn=""
-                onClick={readOnly ? undefined : onConfirmStage}
+                onClick={onConfirmStage}
               >
-                {pendingStageConfirm.actionLabel}
+                {activeStageConfirm.actionLabel}
               </AlertDialogAction>
             </AlertDialogFooter>
             <div
@@ -260,18 +287,20 @@ export function RaftUiHostChrome({
         ) : null}
       </AlertDialog>
 
-      {/* Unanchored fallback rows (only populated if list parent / input unmounted or Tier 2 iframe) */}
+      {/* Unanchored fallback rows (same `meta` styling as inline list/input rows, never `sourceFooter`) */}
       {delayedRemoves.map((item) => (
-        <div
-          key={item.opId}
-          className={cn(cardRecipe.sourceFooter(), "whitespace-normal")}
-        >
-          <RaftUiInlineRemoved item={item} locale={locale} onUndo={onUndoDelayedRemove} />
+        <div key={item.opId} className="px-3 pb-2">
+          <RaftUiInlineRemoved
+            item={item}
+            locale={locale}
+            readOnly={readOnly}
+            onUndo={onUndoDelayedRemove}
+          />
         </div>
       ))}
 
       {resolvedConflicts.map((c) => (
-        <div key={c.state} className={cn(cardRecipe.sourceFooter(), "whitespace-normal")}>
+        <div key={c.state} className="px-3 pb-2">
           <RaftUiInlineConflict
             conflict={c}
             locale={locale}
@@ -288,12 +317,11 @@ export function RaftUiHostChrome({
           data-rejection-kind="rule"
           data-reject-code={resolvedRule.code}
           role="status"
-          className={cn(
-            cardRecipe.sourceFooter(),
-            "flex flex-wrap items-center justify-between gap-2 whitespace-normal text-foreground-muted",
-          )}
+          className={cn(cardRecipe.actions(), "justify-between")}
         >
-          <MessageActionCardActionsNote>{resolvedRule.message}</MessageActionCardActionsNote>
+          <MessageActionCardActionsNote className="basis-auto flex-1">
+            {resolvedRule.message}
+          </MessageActionCardActionsNote>
         </div>
       ) : null}
 
@@ -304,24 +332,24 @@ export function RaftUiHostChrome({
           data-rejection-kind="transport"
           data-op-id={item.retryOp.opId}
           role="status"
-          className={cn(
-            cardRecipe.sourceFooter(),
-            "flex flex-wrap items-center justify-between gap-2 whitespace-normal text-warning-strong",
-          )}
+          className={cn(cardRecipe.actions(), "justify-between")}
         >
-          <MessageActionCardActionsNote>{item.message}</MessageActionCardActionsNote>
-          <div className={cardRecipe.actionRow()}>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={readOnly}
-              data-sprout-retry={item.retryOp.opId}
-              onClick={readOnly ? undefined : () => onRetryTransport(item.retryOp.opId)}
-            >
-              {locale === "zh" ? "重试" : "Retry"}
-            </Button>
-          </div>
+          <MessageActionCardActionsNote className="basis-auto flex-1 text-warning-strong">
+            {item.message}
+          </MessageActionCardActionsNote>
+          {!readOnly ? (
+            <div className={cardRecipe.actionGroup()}>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-sprout-retry={item.retryOp.opId}
+                onClick={() => onRetryTransport(item.retryOp.opId)}
+              >
+                {locale === "zh" ? "重试" : "Retry"}
+              </Button>
+            </div>
+          ) : null}
         </div>
       ))}
 
@@ -329,8 +357,8 @@ export function RaftUiHostChrome({
         <div
           data-sprout-transparency-list=""
           className={cn(
-            cardRecipe.sourceFooter(),
-            "flex flex-wrap gap-x-3 gap-y-1 whitespace-normal text-foreground-hint",
+            cardRecipe.meta(),
+            "px-3 pb-2.5 gap-x-3 text-caption text-foreground-hint",
           )}
         >
           {transparency.visibilityLines.map((line) => (

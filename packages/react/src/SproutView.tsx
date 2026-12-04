@@ -144,6 +144,7 @@ export interface SproutViewProps {
     item: HostDelayedRemoveItem,
     onUndo: (opId: string) => void,
     locale: SproutLocale,
+    readOnly?: boolean,
   ) => ReactNode;
   /** Optional custom renderer for inline under-input `ifSeq` conflict bars. */
   readonly renderInlineConflict?: (
@@ -1028,20 +1029,29 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     }
   }, [online, hydrationFailed, shouldHydrate]);
 
-  // Per review #15: once read-only / offline >5s engages, cancel any unsent 5s delete timers
-  // and restore items cleanly rather than firing mutations while read-only.
+  // Per review #15 & Kirby r2 #2: once read-only / offline >5s engages, cancel any unsent 5s delete
+  // timers AND close/cancel any open irreversible confirmation dialog (no queued offline mutations).
   useEffect(() => {
     if (!effectiveReadOnly) return;
-    if (delayedTimersRef.current.size === 0) return;
     const rt = runtimeRef.current;
-    for (const [opId, timer] of delayedTimersRef.current.entries()) {
-      clearTimeout(timer);
-      delayedTimersRef.current.delete(opId);
-      if (rt) {
-        applyRuntimeMutationFrame(rt, rt.undoDelayedRemove(opId));
+    if (delayedTimersRef.current.size > 0) {
+      for (const [opId, timer] of delayedTimersRef.current.entries()) {
+        clearTimeout(timer);
+        delayedTimersRef.current.delete(opId);
+        if (rt) {
+          applyRuntimeMutationFrame(rt, rt.undoDelayedRemove(opId));
+        }
+      }
+      setDelayedRemoves([]);
+    }
+    const curStage = pendingStageConfirmRef.current;
+    if (curStage) {
+      pendingStageConfirmRef.current = null;
+      setPendingStageConfirm(null);
+      if (rt && curStage.runtime === rt) {
+        applyRuntimeMutationFrame(rt, rt.cancelPendingOp(curStage.opId));
       }
     }
-    setDelayedRemoves([]);
   }, [effectiveReadOnly, applyRuntimeMutationFrame]);
 
   useEffect(() => {
@@ -1793,16 +1803,17 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const renderRemovedNode = useCallback(
     (item: HostDelayedRemoveItem) =>
       renderInlineRemoved ? (
-        renderInlineRemoved(item, handleUndoDelayedRemove, locale)
+        renderInlineRemoved(item, handleUndoDelayedRemove, locale, effectiveReadOnly)
       ) : (
         <DefaultInlineRemoved
           key={`rm_${item.opId}`}
           item={item}
           locale={locale}
+          readOnly={effectiveReadOnly}
           onUndo={handleUndoDelayedRemove}
         />
       ),
-    [renderInlineRemoved, handleUndoDelayedRemove, locale],
+    [renderInlineRemoved, handleUndoDelayedRemove, locale, effectiveReadOnly],
   );
 
   const renderConflictNode = useCallback(

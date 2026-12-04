@@ -1703,11 +1703,15 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     expect(emitted[emitted.length - 1]!.ifSeq).toBe(7);
 
-    // #13: Second irreversible stage confirm cancels first pending stage op cleanly + shows sourceFooter!
+    // #13 & Kirby r2 #4: Second irreversible stage confirm cancels first cleanly; title is a question,
+    // button is plain action verb, and modal carries host sourceFooter.
     await act(async () => {
       (el.querySelector('[data-testid="gate-close"]') as HTMLButtonElement).click();
     });
-    expect(el.querySelector("[data-sprout-stage-confirm] [data-sprout-source-footer]")?.textContent).toContain("Team Board");
+    const confirmEl = el.querySelector("[data-sprout-stage-confirm]")!;
+    expect(confirmEl.getAttribute("aria-label")).toBe("Close Poll?");
+    expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Close Poll");
+    expect(confirmEl.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Team Board");
     expect(el.querySelector('[data-testid="state"]')?.textContent).toContain("g=true|p=false");
     await act(async () => {
       (el.querySelector('[data-testid="phase-final"]') as HTMLButtonElement).click();
@@ -1761,7 +1765,24 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
     expect(el.querySelectorAll('[data-sprout-rejection][data-rejection-kind="transport"]')).toHaveLength(2);
 
-    // #15: Offline >5s disables Retry & Confirm AND blocks 5s delete timer from emitting `remove`
+    // #15 & Kirby r2 #2/#3: Offline >5s auto-closes/cancels open confirmation dialog, hides dead
+    // Retry & Conflict buttons (no disabled controls), blocks 5s delete timer, and restores buttons on reconnect!
+    await act(async () => {
+      (el.querySelector('[data-testid="save-t"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      ref.current!.rejectSharedOp(emitted[emitted.length - 1]!.opId, "conflict", undefined, {
+        currentSeq: 10,
+        currentValue: "Anonymous edit",
+        updatedBy: null,
+      });
+    });
+    // Unnamed conflict uses natural copy ("Just changed to ...") + "Use the new one" (never "Someone")
+    const unnamedConflict = el.querySelector('[data-conflict-state="title"]')!;
+    expect(unnamedConflict.textContent).toContain('Just changed to "Anonymous edit"');
+    expect(unnamedConflict.textContent).not.toContain("Someone");
+    expect(unnamedConflict.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("Use the new one");
+
     await act(async () => {
       (el.querySelector('[data-testid="gate-close"]') as HTMLButtonElement).click();
     });
@@ -1776,13 +1797,23 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       vi.advanceTimersByTime(5100);
     });
     expect(emitted).toHaveLength(countBeforeOffline);
-    expect((el.querySelector("[data-sprout-retry]") as HTMLButtonElement).disabled).toBe(true);
-    expect((el.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement).disabled).toBe(true);
+    // Open confirmation modal auto-closed & cancelled cleanly; Retry & Conflict buttons omitted while read-only
+    expect(el.querySelector("[data-sprout-stage-confirm]")).toBeNull();
+    expect(el.querySelector('[data-testid="state"]')?.textContent).toContain("g=false");
+    expect(el.querySelector("[data-sprout-retry]")).toBeNull();
+    expect(el.querySelector("[data-sprout-conflict-mine]")).toBeNull();
+    expect(el.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
+    // Status text remains visible while offline
+    expect(el.querySelectorAll('[data-sprout-rejection][data-rejection-kind="transport"]')).toHaveLength(2);
+    expect(el.querySelector('[data-conflict-state="title"]')?.textContent).toContain('Just changed to "Anonymous edit"');
+
+    // Reconnecting restores interactive Retry & Conflict buttons automatically
     await act(async () => {
-      (el.querySelector("[data-sprout-retry]") as HTMLButtonElement).click();
-      (el.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement).click();
+      root.render(renderBoard({ online: true }));
     });
-    expect(emitted).toHaveLength(countBeforeOffline);
+    expect(el.querySelectorAll("[data-sprout-retry]")).toHaveLength(2);
+    expect(el.querySelector("[data-sprout-conflict-mine]")).not.toBeNull();
+    expect(el.querySelector("[data-sprout-conflict-theirs]")).not.toBeNull();
 
     await act(async () => {
       root.unmount();

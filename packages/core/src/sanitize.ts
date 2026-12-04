@@ -162,9 +162,19 @@ export function sanitizeFrame(
   const addDiag = (code: Diagnostic["code"], message: string, nodeId?: string) => {
     if (diagnostics.length < 32) diagnostics.push(nodeId ? { code, message, nodeId } : { code, message });
   };
-  if (raw.diagnostics) {
+  if (Array.isArray(raw.diagnostics)) {
     for (const d of raw.diagnostics) {
-      addDiag((d.code as Diagnostic["code"]) || "PROP_DROPPED", d.message, d.nodeId);
+      if (!d || typeof d !== "object") continue;
+      if (typeof d.code !== "string" || typeof d.message !== "string") continue;
+      const code =
+        d.code === "PROP_DROPPED" || d.code === "DUPLICATE_KEY" || d.code === "TREE_LIMIT"
+          ? d.code
+          : "PROP_DROPPED";
+      addDiag(
+        code,
+        d.message.slice(0, 300),
+        typeof d.nodeId === "string" ? d.nodeId.slice(0, 128) : undefined,
+      );
     }
   }
 
@@ -394,7 +404,8 @@ export function sanitizeFrame(
   };
 
   const root: VNode[] = [];
-  for (const item of raw.root ?? []) {
+  const rawRoot = Array.isArray(raw.root) ? raw.root : [];
+  for (const item of rawRoot) {
     const clean = walk(item, 1);
     if (clean !== null) root.push(clean);
   }
@@ -411,7 +422,10 @@ export function sanitizeFrame(
   }
 
   return {
-    revision: raw.revision,
+    revision:
+      typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0
+        ? raw.revision
+        : 0,
     root,
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
     stats: { nodes, maxDepth: maxSeenDepth },

@@ -192,10 +192,10 @@ export class SproutSurface {
    */
   updateSource(source: string, opts: { streaming?: boolean } = {}): SurfaceUpdateResult {
     if (this.disposed) return { frame: null, diagnostics: [] };
-    this.streaming = opts.streaming === true;
     this.pendingDiagnostics = [];
 
-    if (this.streaming) {
+    if (opts.streaming === true) {
+      this.streaming = true;
       this.compileDiagnostics = [];
       const compiled = this.compiler.update(source);
       if (!compiled.hasDefault) return { frame: this.lastFrame, diagnostics: this.flushPendingDiagnostics() };
@@ -210,6 +210,7 @@ export class SproutSurface {
     }
 
     // Strict complete build via `compileSprout` so header diagnostics reach authors in preview.
+    // Do NOT clear `this.streaming` until strict compile + load + render succeed.
     const compiled = compileSprout(source);
     if (!compiled.ok || compiled.code === null) {
       const errInfo = compiled.error ?? { code: "COMPILE_ERROR" as const, message: "Compile failed" };
@@ -228,6 +229,7 @@ export class SproutSurface {
     try {
       this.sandbox.load(compiled.code, false);
       const frame = this.finalizeFrame(this.sandbox.render() as RawLegacyGuestFrame);
+      this.streaming = false;
       return { frame, diagnostics: frame.diagnostics ?? [] };
     } catch (err) {
       const error = this.errorFrom(err, source);
@@ -262,20 +264,32 @@ export class SproutSurface {
 
   setSharedState(state: Record<string, JsonValue>): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setSharedState(state);
-    return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    try {
+      const raw = this.sandbox.setSharedState(state);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   setChatContext(text: string | null): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setChatContext(text);
-    return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    try {
+      const raw = this.sandbox.setChatContext(text);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   setReducedMotion(reduce: boolean): SurfaceFrame | null {
     if (this.disposed) return null;
-    const raw = this.sandbox.setReducedMotion(reduce);
-    return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    try {
+      const raw = this.sandbox.setReducedMotion(reduce);
+      return raw ? this.finalizeFrame(raw as RawLegacyGuestFrame) : null;
+    } catch {
+      return null;
+    }
   }
 
   tick(nowMs: number): { frame: SurfaceFrame | null; nextAt: number | null; raf: boolean } {
@@ -291,7 +305,11 @@ export class SproutSurface {
 
   schedule(): ScheduleInfo {
     if (this.disposed) return { raf: false, nextAt: null, count: 0 };
-    return this.sandbox.schedule();
+    try {
+      return this.sandbox.schedule();
+    } catch {
+      return { raf: false, nextAt: null, count: 0 };
+    }
   }
 
   get frame(): SurfaceFrame | null {

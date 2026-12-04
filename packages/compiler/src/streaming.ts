@@ -1,4 +1,5 @@
 import { compileStrict } from "./compile.js";
+import { SproutComplexityError } from "./complexity.js";
 
 export const MAX_STREAM_SOURCE_BYTES = 512_000;
 
@@ -13,7 +14,32 @@ export interface StreamCompileResult {
   readonly changed: boolean;
 }
 
-const JSX_TAG_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$.-]*/;
+interface OpenJsxTag {
+  readonly openPos: number;
+  readonly stackDepth: number;
+  braceDepth: number;
+  /** Header parsing phase: 0 = before slash/name, 1 = reading tag name, 2 = attributes/trailing. */
+  headerPhase: 0 | 1 | 2;
+  isClosing: boolean;
+  tagName: string;
+  lastNonWsChar: string;
+}
+
+function isJsxNameChar(code: number): boolean {
+  return isIdentCont(code) || code === 46 || code === 45; // `.` or `-`
+}
+
+function makeOpenJsxTag(openPos: number, stackDepth: number): OpenJsxTag {
+  return {
+    openPos,
+    stackDepth,
+    braceDepth: 0,
+    headerPhase: 0,
+    isClosing: false,
+    tagName: "",
+    lastNonWsChar: "",
+  };
+}
 
 function isIdentStart(code: number): boolean {
   return (
@@ -59,14 +85,12 @@ function isJsxTagStartChar(ch: string | undefined): boolean {
   return ch === ">" || ch === "/" || (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z");
 }
 
-interface OpenJsxTag {
-  readonly openPos: number;
-  readonly stackDepth: number;
-  braceDepth: number;
+interface StackItemBrace {
+  kind: "brace";
 }
 
 type StackItem =
-  | { kind: "brace" }
+  | StackItemBrace
   | { kind: "bracket" }
   | { kind: "paren"; expect?: "fn_brace" | "arrow" }
   | { kind: "jsx"; tag: string };
@@ -191,23 +215,28 @@ export function completeStreamingSource(partial: string): StreamCompletion {
     const activeTag = jsxTagStack[jsxTagStack.length - 1];
 
     // 3. Inside JSX opening/closing tag header (`activeTag.braceDepth === 0`)
+    //    Captures `isClosing`, `tagName`, and `lastNonWsChar` incrementally in O(1) per char
+    //    so deeply nested `<a b={<a b={...}>}>` NEVER slices or rescans the tag header.
     if (activeTag !== undefined && activeTag.braceDepth === 0) {
       if (ch === '"' || ch === "'") {
         attrQuote = ch;
+        activeTag.headerPhase = 2;
+        activeTag.lastNonWsChar = ch;
         continue;
       }
       if (ch === "{") {
         activeTag.braceDepth = 1;
+        activeTag.headerPhase = 2;
+        activeTag.lastNonWsChar = "}";
         stack.push({ kind: "brace" });
         continue;
       }
       if (ch === ">") {
-        const tagSlice = partial.slice(activeTag.openPos + 1, i).trim();
         jsxTagStack.pop();
-        if (tagSlice.endsWith("/")) {
+        if (!activeTag.isClosing && activeTag.lastNonWsChar === "/") {
           // Self-closing tag: nothing pushed.
-        } else if (tagSlice.startsWith("/")) {
-          const closing = tagSlice.slice(1).trim();
+        } else if (activeTag.isClosing) {
+          const closing = activeTag.tagName;
           // O(1) guard: unmatched closing tags never walk the stack.
           if ((openJsxCounts.get(closing) ?? 0) > 0) {
             while (stack.length > 0) {
@@ -222,8 +251,32 @@ export function completeStreamingSource(partial: string): StreamCompletion {
             }
           }
         } else {
-          const name = tagSlice === "" ? "" : (JSX_TAG_NAME_RE.exec(tagSlice)?.[0] ?? "");
-          pushJsxTag(name);
+          pushJsxTag(activeTag.tagName);
+        }
+        continue;
+      }
+
+      const c = partial.charCodeAt(i);
+      const isWs = c === 32 || c === 9 || c === 10 || c === 13;
+      if (!isWs) {
+        activeTag.lastNonWsChar = ch;
+      }
+      if (activeTag.headerPhase === 0) {
+        if (!isWs) {
+          if (ch === "/" && !activeTag.isClosing) {
+            activeTag.isClosing = true;
+          } else if (isIdentStart(c)) {
+            activeTag.tagName = ch;
+            activeTag.headerPhase = 1;
+          } else {
+            activeTag.headerPhase = 2;
+          }
+        }
+      } else if (activeTag.headerPhase === 1) {
+        if (isJsxNameChar(c)) {
+          if (activeTag.tagName.length < 128) activeTag.tagName += ch;
+        } else {
+          activeTag.headerPhase = 2;
         }
       }
       continue;
@@ -235,7 +288,7 @@ export function completeStreamingSource(partial: string): StreamCompletion {
       if (ch === "{") {
         stack.push({ kind: "brace" });
       } else if (ch === "<" && (i === len - 1 || isJsxTagStartChar(next))) {
-        jsxTagStack.push({ openPos: i, stackDepth: stack.length, braceDepth: 0 });
+        jsxTagStack.push(makeOpenJsxTag(i, stack.length));
       }
       continue;
     }
@@ -260,7 +313,7 @@ export function completeStreamingSource(partial: string): StreamCompletion {
     }
 
     if (ch === "<" && isJsxTagStartChar(next) && (next === "/" || canStartJsxAt(partial, i))) {
-      jsxTagStack.push({ openPos: i, stackDepth: stack.length, braceDepth: 0 });
+      jsxTagStack.push(makeOpenJsxTag(i, stack.length));
       continue;
     }
 
@@ -415,7 +468,9 @@ export function completeStreamingSource(partial: string): StreamCompletion {
 
       if (ch === "{") {
         if (declState === "expect_fn_brace") hasDefault = true;
-        if (declState !== "after_upper_var_type") declState = "idle";
+        if (declState !== "after_upper_var_type" && declState !== "expect_arrow_return_type") {
+          declState = "idle";
+        }
         stack.push({ kind: "brace" });
         continue;
       }
@@ -537,21 +592,24 @@ export function compileTolerant(partial: string): string {
   if (typeof partial !== "string" || partial.length > MAX_STREAM_SOURCE_BYTES) return "";
   try {
     return compileStrict(partial);
-  } catch {
+  } catch (err) {
+    if (err instanceof SproutComplexityError) return "";
     // Fall through to completion.
   }
 
   const completed = completeStreamingSource(partial);
   try {
     return compileStrict(completed.completedSource);
-  } catch {
+  } catch (err) {
+    if (err instanceof SproutComplexityError) return "";
     // Trim line-by-line up to 6 lines back to recover the last cleanly completable boundary.
     const lines = partial.split("\n");
     for (let drop = 1; drop <= Math.min(6, lines.length - 1); drop++) {
       const candidate = completeStreamingSource(lines.slice(0, lines.length - drop).join("\n"));
       try {
         return compileStrict(candidate.completedSource);
-      } catch {
+      } catch (innerErr) {
+        if (innerErr instanceof SproutComplexityError) return "";
         // Keep backing up.
       }
     }

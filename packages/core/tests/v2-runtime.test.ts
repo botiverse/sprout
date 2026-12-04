@@ -2,7 +2,7 @@ import { build } from "esbuild";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { validateVNodeTree } from "@sprout/protocol";
+import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer, validateVNodeTree } from "@sprout/protocol";
 import type {
   ActorIdentity,
   LocalPendingOp,
@@ -21,6 +21,7 @@ import {
   formatDiagnosticsForAgent,
   initEngine,
   installGuestRuntime,
+  sanitizeV2Frame,
 } from "../src/index";
 import type { GuestGlobal, LocalOpMeta, V2SurfaceFrame } from "../src/index";
 
@@ -93,19 +94,28 @@ beforeAll(async () => {
 });
 
 describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, shared state, slots, and LRU pool", () => {
-  it("keeps generated GUEST_RUNTIME_SOURCE byte-for-byte in sync with src/guest/runtime.ts and unit-testable directly", async () => {
+  it("keeps generated GUEST_RUNTIME_SOURCE byte-for-byte in sync with src/guest/runtime.ts regardless of process.cwd() and unit-testable directly", async () => {
     const here = dirname(fileURLToPath(import.meta.url));
-    const built = await build({
-      entryPoints: [join(here, "../src/guest/entry.ts")],
-      bundle: true,
-      format: "iife",
-      target: "es2020",
-      platform: "neutral",
-      legalComments: "none",
-      write: false,
-      logLevel: "warning",
-    });
-    expect(GUEST_RUNTIME_SOURCE).toBe(built.outputFiles[0]!.text);
+    const pkgRoot = join(here, "..");
+    const origCwd = process.cwd();
+    try {
+      // Simulate running the test from repo root (or any unrelated directory)
+      process.chdir(join(pkgRoot, "../.."));
+      const built = await build({
+        absWorkingDir: pkgRoot,
+        entryPoints: ["src/guest/entry.ts"],
+        bundle: true,
+        format: "iife",
+        target: "es2020",
+        platform: "neutral",
+        legalComments: "none",
+        write: false,
+        logLevel: "warning",
+      });
+      expect(GUEST_RUNTIME_SOURCE).toBe(built.outputFiles[0]!.text);
+    } finally {
+      process.chdir(origCwd);
+    }
 
     // Direct TypeScript unit test of `installGuestRuntime` (no QuickJS required)
     let armed: string | null = null;
@@ -602,12 +612,28 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(pool.stats().rehydrations).toBe(0);
     expect(s1.renderPlainTextFallback()).toContain("4");
 
-    // Clicking the pre-eviction `handlerId` on evicted `s1` transparently re-hydrates & replays the click!
-    const replayed = s1.dispatch(savedS1BtnId);
-    expect(replayed.error).toBeUndefined();
+    // Because shared state changed while `s1` was evicted, clicking the stale pre-eviction frame
+    // MUST NOT blindly replay the click: it re-hydrates and returns the fresh frame (`Count: 4`) instead!
+    const staleClick = s1.dispatch(savedS1BtnId);
+    expect(staleClick.error).toBeUndefined();
+    expect(staleClick.replayed).toBe(false);
+    expect(staleClick.staleFrame).toBe(true);
     expect(s1.hydrated).toBe(true);
     expect(s2.hydrated).toBe(false);
     expect(pool.stats().rehydrations).toBe(1);
+    expect(s1Ops).toHaveLength(0);
+    expect(textContent(findV2ByTag(staleClick.frame!.root, "Text")!)).toBe("Count: 4");
+
+    // Now evict `s1` again WITHOUT any snapshot or local state change: clicking the fresh frame replays cleanly!
+    const freshS1BtnId = findV2ByTag(staleClick.frame!.root, "Button")!.events!.click!;
+    s2.dispatch(findV2ByTag(s2.frame!.root, "Button")!.events!.click!);
+    s3.dispatch(findV2ByTag(s3.frame!.root, "Button")!.events!.click!);
+    expect(s1.hydrated).toBe(false);
+
+    const replayed = s1.dispatch(freshS1BtnId);
+    expect(replayed.error).toBeUndefined();
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.staleFrame).toBeUndefined();
     expect(s1Ops).toHaveLength(1);
     expect(textContent(findV2ByTag(replayed.frame!.root, "Text")!)).toBe("Count: 5");
 
@@ -728,5 +754,872 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(ops.length).toBeGreaterThan(opsBeforeAfterHang);
 
     runtime.dispose();
+  });
+
+  // -------------------------------------------------------------------------
+  // Adversarial regressions covering all 10 review findings on head 751f882d
+  // -------------------------------------------------------------------------
+
+  it("Finding #1: never replays evicted click onto a different button after local useState reset or list shift", () => {
+    const pool = new SandboxPool({ maxActive: 1 });
+
+    // 1A: Local useState toggle flipped button from "Add 100" -> "Add 1"; after eviction,
+    // useState resets to 100, so clicking the stale "Add 1" button MUST NOT emit `add 100`!
+    const localOps: SharedOpRequest[] = [];
+    const localCard = new SproutRuntime({
+      messageId: "msg_f1_local",
+      scopeId: "f1a_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+      callbacks: { onSharedOp: (op) => localOps.push(op) },
+    });
+    const filler = new SproutRuntime({
+      messageId: "msg_f1_filler",
+      scopeId: "f1f_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+    });
+
+    const localSrc = `
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 500, write: "channelMembers" },
+      };
+      export default function LocalToggle() {
+        const [step, setStep] = useState(100);
+        const count = useShared("count");
+        return (
+          <Card title="Step">
+            <Button onClick={() => setStep(1)}>SwitchTo1</Button>
+            <Button onClick={() => count.add(step)}>Add {step}</Button>
+          </Card>
+        );
+      }
+    `;
+    const r0 = localCard.updateSource(localSrc);
+    const [toggleBtn, actionBtn0] = collectV2ByTag(r0.frame!.root, "Button");
+    expect(textContent(actionBtn0!)).toBe("Add 100");
+
+    // Flip local state so user now sees "Add 1"
+    const r1 = localCard.dispatch(toggleBtn!.events!.click!);
+    const actionBtn1 = collectV2ByTag(r1.frame!.root, "Button")[1]!;
+    expect(textContent(actionBtn1)).toBe("Add 1");
+
+    // Evict localCard via filler
+    filler.updateSource(`export default function Filler() { return <Card title="F" />; }`);
+    expect(localCard.hydrated).toBe(false);
+
+    // User clicks "Add 1" on the stale evicted frame -> MUST NOT fire `add 100`!
+    const staleRes = localCard.dispatch(actionBtn1.events!.click!);
+    expect(staleRes.replayed).toBe(false);
+    expect(staleRes.staleFrame).toBe(true);
+    expect(localOps).toHaveLength(0);
+    // Fresh reset frame ("Add 100") is returned so the user sees what the button actually does now
+    expect(textContent(collectV2ByTag(staleRes.frame!.root, "Button")[1]!)).toBe("Add 100");
+
+    // 1B: Unkeyed list showing "rm A" then "rm B"; A is removed while evicted ->
+    // clicking stale "rm A" MUST NOT remove B!
+    const listOps: SharedOpRequest[] = [];
+    const listCard = new SproutRuntime({
+      messageId: "msg_f1_list",
+      scopeId: "f1b_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+      snapshot: {
+        protocolVersion: 2,
+        seq: 1,
+        lockedStates: [],
+        states: {
+          items: {
+            kind: "list",
+            seq: 1,
+            items: [
+              { id: "id_A", value: { text: "A" }, owner: "u_alice", seq: 1, updatedBy: "u_alice" },
+              { id: "id_B", value: { text: "B" }, owner: "u_alice", seq: 1, updatedBy: "u_alice" },
+            ],
+          },
+        },
+      },
+      callbacks: { onSharedOp: (op) => listOps.push(op) },
+    });
+    const listSrc = `
+      export const shared = {
+        items: { kind: "list", item: { text: "string<=40" }, write: "channelMembers" },
+      };
+      export default function ListCard() {
+        const items = useShared("items");
+        return (
+          <Card title="Items">
+            {items.value.map((it: any) => (
+              <Button onClick={() => items.remove(it.id)}>rm {it.value.text}</Button>
+            ))}
+          </Card>
+        );
+      }
+    `;
+    const lr0 = listCard.updateSource(listSrc);
+    const rmABtn = collectV2ByTag(lr0.frame!.root, "Button")[0]!;
+    expect(textContent(rmABtn)).toBe("rm A");
+
+    // Evict listCard, then delete A remotely while evicted
+    filler.updateSource(`export default function Filler() { return <Card title="F2" />; }`);
+    expect(listCard.hydrated).toBe(false);
+    listCard.setViewerSnapshot({
+      protocolVersion: 2,
+      seq: 2,
+      lockedStates: [],
+      states: {
+        items: {
+          kind: "list",
+          seq: 2,
+          items: [
+            { id: "id_B", value: { text: "B" }, owner: "u_alice", seq: 1, updatedBy: "u_alice" },
+          ],
+        },
+      },
+    });
+
+    // Clicking stale "rm A" handlerId MUST NOT remove B!
+    const rmARes = listCard.dispatch(rmABtn.events!.click!);
+    expect(rmARes.replayed).toBe(false);
+    expect(rmARes.staleFrame).toBe(true);
+    expect(listOps).toHaveLength(0);
+    expect(textContent(collectV2ByTag(rmARes.frame!.root, "Button")[0]!)).toBe("rm B");
+
+    pool.disposeAll();
+  });
+
+  it("Finding #2 & #3: synchronous host callbacks preserve CPU budget & origin, and dispatch failure rolls back all staged ops atomically", () => {
+    const emitted: SharedOpRequest[] = [];
+    let serverSnap: ReturnType<typeof createInitialSnapshot> | null = null;
+
+    // 2A: Synchronous local-echo `confirmSharedOp` inside `onSharedOp` works cleanly for multi-op clicks
+    // AND never disables CPU interrupt budget or resets `origin` for subsequent ops!
+    const runtime = new SproutRuntime({
+      messageId: "msg_f2_f3",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      budgetMs: 40,
+      callbacks: {
+        onSharedOp: (wire) => {
+          emitted.push(wire);
+          serverSnap ??= createInitialSnapshot(runtime.declaration.shared);
+          const applied = applySharedOp(runtime.declaration.shared, serverSnap, wire, {
+            ...AUTHOR_ACTOR,
+            timestamp: 1000,
+          });
+          if (applied.ok) {
+            serverSnap = applied.snapshot;
+            runtime.confirmSharedOp(
+              wire.opId,
+              projectSnapshotForViewer(runtime.declaration.shared, serverSnap, {
+                viewerId: AUTHOR_ACTOR.actorId,
+                isAuthor: true,
+                isAgent: false,
+              }),
+            );
+          }
+        },
+        onLog: () => {
+          // Even a synchronous host call from `onLog` during QuickJS execution must NOT clear the CPU deadline!
+          runtime.setViewerSnapshot(runtime.projectedSnapshot);
+        },
+      },
+    });
+
+    const r0 = runtime.updateSource(`
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 100, write: "channelMembers" },
+      };
+      export default function App() {
+        const count = useShared("count");
+        return (
+          <Card title="Tx">
+            <Text>Count={count.value}|Pending={count.pending ? "Y" : "N"}</Text>
+            <Button onClick={() => {
+              console.log("reenter");
+              count.add(1);
+              count.add(1);
+            }}>TwoOps</Button>
+            <Button onClick={() => {
+              console.log("reenter");
+              count.add(1);
+              count.add(1);
+              while (true) {}
+            }}>OpsThenHang</Button>
+          </Card>
+        );
+      }
+    `);
+    expect(r0.error).toBeUndefined();
+    const [twoOpsBtn, hangBtn] = collectV2ByTag(r0.frame!.root, "Button");
+
+    // Normal multi-op click with synchronous `onSharedOp -> confirmSharedOp` + `onLog -> setViewerSnapshot`:
+    // BOTH ops succeed (origin never reset!), both confirmed cleanly!
+    const okRes = runtime.dispatch(twoOpsBtn!.events!.click!);
+    expect(okRes.error).toBeUndefined();
+    expect(emitted).toHaveLength(2);
+    expect(textContent(findV2ByTag(okRes.frame!.root, "Text")!)).toBe("Count=2|Pending=N");
+
+    // Finding #2 + #3: `count.add(1); count.add(1); while (true) {}` with `onLog` re-entry MUST:
+    // 1. Interrupt promptly within CPU budget (NOT run 1,287ms or hang!)
+    // 2. Emit ZERO new wire ops and leave ZERO pending ops (atomic rollback!)
+    const beforeHangOps = emitted.length;
+    const t0 = Date.now();
+    const hangRes = runtime.dispatch(hangBtn!.events!.click!);
+    const elapsed = Date.now() - t0;
+    expect(hangRes.error?.code).toBe("INTERRUPTED");
+    expect(elapsed).toBeLessThan(300);
+    expect(emitted).toHaveLength(beforeHangOps);
+    expect(runtime.getPendingOps()).toHaveLength(0);
+    expect((runtime.projectedSnapshot.states.count as { value: number }).value).toBe(2);
+
+    runtime.dispose();
+  });
+
+  it("Finding #4: failed strict updateSource does NOT lift streaming write-protection", () => {
+    const ops: SharedOpRequest[] = [];
+    const runtime = new SproutRuntime({
+      messageId: "msg_f4",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      callbacks: { onSharedOp: (op) => ops.push(op) },
+    });
+
+    const partialStream = `
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 10, write: "channelMembers" },
+      };
+      export default function App() {
+        const count = useShared("count");
+        return <Card title="S"><Button onClick={() => count.add(1)}>Go
+    `;
+    const rStream = runtime.updateSource(partialStream, { streaming: true });
+    expect(rStream.frame).not.toBeNull();
+    const btnId = findV2ByTag(rStream.frame!.root, "Button")!.events!.click!;
+
+    // Strict update fails with a syntax error
+    const rBadStrict = runtime.updateSource("export default function Broken( { return <Card />; }", {
+      streaming: false,
+    });
+    expect(rBadStrict.error?.code).toBe("COMPILE_ERROR");
+
+    // Clicking the surviving streaming frame MUST still block writes with ORIGIN_DENIED!
+    const clickRes = runtime.dispatch(btnId);
+    expect(ops).toHaveLength(0);
+    expect(clickRes.diagnostics.some((d) => d.code === "ORIGIN_DENIED")).toBe(true);
+
+    runtime.dispose();
+  });
+
+  it("Finding #5: auto ifSeq tracks global snapshot.seq so pipelined field.set ops after another state op never false-conflict on the server", () => {
+    const wireOps: SharedOpRequest[] = [];
+    const runtime = new SproutRuntime({
+      messageId: "msg_f5",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      callbacks: { onSharedOp: (op) => wireOps.push(op) },
+    });
+
+    const src = `
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 10, write: "channelMembers" },
+        title: { kind: "field", value: "string<=80", initial: "Init", write: "author", conflictMode: "ifSeq" },
+      };
+      export default function Form() {
+        const count = useShared("count");
+        const title = useShared("title");
+        return (
+          <Card title={String(title.value ?? "")}>
+            <Button onClick={() => count.add(1)}>Inc</Button>
+            <Button onClick={() => title.set("A")}>SetA</Button>
+            <Button onClick={() => title.set("AB")}>SetAB</Button>
+          </Card>
+        );
+      }
+    `;
+    const r0 = runtime.updateSource(src);
+    const [incBtn, setABtn, setABBtn] = collectV2ByTag(r0.frame!.root, "Button");
+
+    // Server authoritative state
+    let serverSnap = createInitialSnapshot(runtime.declaration.shared);
+    const applyOnServer = (req: SharedOpRequest) => {
+      const res = applySharedOp(runtime.declaration.shared, serverSnap, req, {
+        ...AUTHOR_ACTOR,
+        timestamp: 1000,
+      });
+      expect(res.ok, res.ok ? "" : `${res.code}: ${res.message}`).toBe(true);
+      if (res.ok) serverSnap = res.snapshot;
+    };
+
+    // Case A: count.add(1) confirmed on server (snapshot.seq = 1, title.seq = 0),
+    // then two rapid title.set ops sent before the first confirms!
+    runtime.dispatch(incBtn!.events!.click!);
+    applyOnServer(wireOps[0]!);
+    runtime.confirmSharedOp(
+      wireOps[0]!.opId,
+      projectSnapshotForViewer(runtime.declaration.shared, serverSnap, {
+        viewerId: AUTHOR_ACTOR.actorId,
+        isAuthor: true,
+        isAgent: false,
+      }),
+    );
+
+    runtime.dispatch(setABtn!.events!.click!);
+    runtime.dispatch(setABBtn!.events!.click!);
+    expect(wireOps[1]!.ifSeq).toBe(0);
+    expect(wireOps[2]!.ifSeq).toBe(2); // global seq 1 + 1 = 2 (NOT 0 + 1 = 1!)
+    applyOnServer(wireOps[1]!);
+    applyOnServer(wireOps[2]!);
+    expect(serverSnap.seq).toBe(3);
+    expect((serverSnap.states.title as { value: string }).value).toBe("AB");
+
+    // Case B: count.add(1) STILL PENDING (unconfirmed), followed by two rapid title.set ops!
+    runtime.confirmSharedOp(
+      wireOps[2]!.opId,
+      projectSnapshotForViewer(runtime.declaration.shared, serverSnap, {
+        viewerId: AUTHOR_ACTOR.actorId,
+        isAuthor: true,
+        isAgent: false,
+      }),
+    );
+    runtime.confirmSharedOp(wireOps[1]!.opId);
+
+    runtime.dispatch(incBtn!.events!.click!); // op 3 -> predicted global seq 4
+    runtime.dispatch(setABtn!.events!.click!); // op 4 -> ifSeq 3, predicted global seq 5
+    runtime.dispatch(setABBtn!.events!.click!); // op 5 -> ifSeq 5, predicted global seq 6
+    expect(wireOps[4]!.ifSeq).toBe(3);
+    expect(wireOps[5]!.ifSeq).toBe(5);
+    applyOnServer(wireOps[3]!);
+    applyOnServer(wireOps[4]!);
+    applyOnServer(wireOps[5]!);
+    expect(serverSnap.seq).toBe(6);
+
+    runtime.dispose();
+  });
+
+  it("Finding #6 & #7: dispose() during dispatch never crashes QuickJS, and delayed list.remove is flushed on dispose & cancelled on schema change", () => {
+    const pool = new SandboxPool({ maxActive: 2 });
+    const wireOps: SharedOpRequest[] = [];
+    const cancelled: Array<{ opId: string; reason: string }> = [];
+
+    // 6 + 7A: dispose() triggered inside `onOpenLink` AND inside `onLog` (pinned mid-QuickJS)
+    // must never throw "Lifetime not alive", AND must flush any held delayed `list.remove`!
+    const runtime = new SproutRuntime({
+      messageId: "msg_f6_f7a",
+      scopeId: "f6a_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+      delayedRemoveMs: 5_000,
+      snapshot: {
+        protocolVersion: 2,
+        seq: 1,
+        lockedStates: [],
+        states: {
+          items: {
+            kind: "list",
+            seq: 1,
+            items: [
+              { id: "item_1", value: { text: "Keep" }, owner: "u_alice", seq: 1, updatedBy: "u_alice" },
+            ],
+          },
+        },
+      },
+      callbacks: {
+        onSharedOp: (op) => wireOps.push(op),
+        onDelayedRemoveCancelled: (op, reason) => cancelled.push({ opId: op.opId, reason }),
+        onOpenLink: () => {
+          runtime.dispose();
+        },
+        onLog: (_lvl, msg) => {
+          if (msg === "dispose-while-pinned") runtime.dispose();
+        },
+      },
+    });
+
+    const src = `
+      export const shared = {
+        items: { kind: "list", item: { text: "string<=40" }, write: "channelMembers" },
+      };
+      export default function App() {
+        const items = useShared("items");
+        return (
+          <Card title="D">
+            <Button onClick={() => { if (items.value[0]) items.remove(items.value[0].id); }}>Del</Button>
+            <Button onClick={() => host.openLink("https://raft.build")}>OpenAndUnmount</Button>
+          </Card>
+        );
+      }
+    `;
+    const r0 = runtime.updateSource(src);
+    const [delBtn, openBtn] = collectV2ByTag(r0.frame!.root, "Button");
+
+    // Queue delayed remove (held locally, 0 wire ops so far)
+    runtime.dispatch(delBtn!.events!.click!);
+    expect(wireOps).toHaveLength(0);
+
+    // Click OpenAndUnmount -> `onOpenLink` calls `runtime.dispose()` -> must NOT throw AND must flush delayed remove!
+    expect(() => runtime.dispatch(openBtn!.events!.click!)).not.toThrow();
+    expect(wireOps).toHaveLength(1);
+    expect(wireOps[0]!.op).toEqual({ type: "remove", id: "item_1" });
+    expect(pool.stats().active).toBe(0);
+
+    // 6B: `dispose()` called synchronously from `onLog` WHILE QuickJS is actively pinned!
+    let pinnedRuntime!: SproutRuntime;
+    pinnedRuntime = new SproutRuntime({
+      messageId: "msg_f6b",
+      scopeId: "f6b_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+      callbacks: {
+        onLog: () => {
+          pinnedRuntime.dispose();
+        },
+      },
+    });
+    const rPin = pinnedRuntime.updateSource(`
+      export default function Pinned() {
+        return <Card title="P"><Button onClick={() => console.log("bye")}>LogAndDispose</Button></Card>;
+      }
+    `);
+    const logBtn = findV2ByTag(rPin.frame!.root, "Button")!;
+    expect(() => pinnedRuntime.dispatch(logBtn.events!.click!)).not.toThrow();
+    expect(pool.stats().active).toBe(0);
+
+    // 7B: Schema change while a delayed `list.remove` is pending MUST emit `onDelayedRemoveCancelled(..., "schema_changed")`!
+    const schemaCancelled: Array<{ opId: string; reason: string }> = [];
+    const schemaRuntime = new SproutRuntime({
+      messageId: "msg_f7b",
+      scopeId: "f7b_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool,
+      delayedRemoveMs: 5_000,
+      callbacks: {
+        onDelayedRemoveCancelled: (op, reason) => schemaCancelled.push({ opId: op.opId, reason }),
+      },
+    });
+    const s0 = schemaRuntime.updateSource(`
+      export const shared = {
+        items: { kind: "list", item: { text: "string<=40" }, write: "channelMembers" },
+      };
+      export default function App() {
+        const items = useShared("items");
+        return (
+          <Card title="S">
+            <Button onClick={() => items.append({ text: "One" })}>Add</Button>
+            <Button onClick={() => { if (items.value[0]) items.remove(items.value[0].id); }}>Del</Button>
+          </Card>
+        );
+      }
+    `);
+    const [addBtn, delBtn2] = collectV2ByTag(s0.frame!.root, "Button");
+    schemaRuntime.dispatch(addBtn!.events!.click!);
+    schemaRuntime.dispatch(delBtn2!.events!.click!);
+    expect(schemaCancelled).toHaveLength(0);
+
+    schemaRuntime.updateSource(`
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 5, write: "channelMembers" },
+      };
+      export default function Changed() { return <Card title="New" />; }
+    `);
+    expect(schemaCancelled).toHaveLength(1);
+    expect(schemaCancelled[0]!.reason).toBe("schema_changed");
+
+    pool.disposeAll();
+  });
+
+  it("Small items: caps locally rejected ops per dispatch, bounds huge text nodes with TREE_LIMIT, and enforces host-side inDispatch origin check", () => {
+    const rejected: RejectedLocalOp[] = [];
+    const runtime = new SproutRuntime({
+      messageId: "msg_small",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      maxSharedOpsPerDispatch: 5,
+      callbacks: { onLocalOpRejected: (r) => rejected.push(r) },
+    });
+
+    // 1. Locally rejected ops MUST count toward `maxSharedOpsPerDispatch` (5, not 500!)
+    const r0 = runtime.updateSource(`
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 2, write: "channelMembers" },
+      };
+      export default function RejectSpam() {
+        const count = useShared("count");
+        return (
+          <Card title="Spam">
+            <Button onClick={() => {
+              for (let i = 0; i < 500; i++) count.add(999);
+            }}>RejectLoop</Button>
+          </Card>
+        );
+      }
+    `);
+    const spamBtn = findV2ByTag(r0.frame!.root, "Button")!;
+    const spamRes = runtime.dispatch(spamBtn.events!.click!);
+    expect(rejected).toHaveLength(5);
+    expect(spamRes.diagnostics.some((d) => d.code === "RATE_LIMITED")).toBe(true);
+
+    // 2. Three 4 MB text nodes MUST be bounded cleanly (<= 128 KiB total) with TREE_LIMIT diagnostic!
+    const hugeRes = runtime.updateSource(`
+      export default function HugeText() {
+        const chunk = "a".repeat(4_000_000);
+        return (
+          <Card title="Huge">
+            <Text>{chunk}</Text>
+            <Text>{chunk}</Text>
+            <Text>{chunk}</Text>
+          </Card>
+        );
+      }
+    `);
+    expect(hugeRes.error).toBeUndefined();
+    const serializedLen = JSON.stringify(hugeRes.frame!).length;
+    expect(serializedLen).toBeLessThan(140_000);
+    expect(hugeRes.diagnostics.some((d) => d.code === "TREE_LIMIT")).toBe(true);
+
+    // 3. Host-side `inDispatch` check independently rejects any out-of-dispatch shared op
+    //    (even if `handleGuestSharedOp` were reached outside `dispatch()`).
+    const outOfDispatch = (
+      runtime as unknown as { handleGuestSharedOp: (intent: unknown) => string }
+    ).handleGuestSharedOp({ state: "count", op: { type: "add", delta: 1 } });
+    expect(outOfDispatch).toBe("");
+
+    // 4. Invalid argument type (`add("not-a-number")`) rejection spam is also capped at `maxSharedOpsPerDispatch`
+    //    with a single RATE_LIMITED diagnostic (not 32 duplicates).
+    rejected.length = 0;
+    const typeSpam = runtime.updateSource(`
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 100, write: "channelMembers" },
+      };
+      export default function TypeSpam() {
+        const count = useShared("count");
+        return (
+          <Card title="TypeSpam">
+            <Button onClick={() => {
+              for (let i = 0; i < 500; i++) count.add("not-a-number" as any);
+            }}>TypeSpam</Button>
+          </Card>
+        );
+      }
+    `);
+    const typeSpamBtn = findV2ByTag(typeSpam.frame!.root, "Button")!;
+    const typeSpamRes = runtime.dispatch(typeSpamBtn.events!.click!);
+    expect(rejected).toHaveLength(5);
+    expect(typeSpamRes.diagnostics.filter((d) => d.code === "RATE_LIMITED")).toHaveLength(1);
+
+    runtime.dispose();
+  });
+
+  it("Part 2 #2: blocks Object.prototype.toJSON & Array.prototype.toJSON guest return forgery and defends sanitizeV2Frame against malformed payloads", () => {
+    const runtime = new SproutRuntime({
+      messageId: "msg_p2_2",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+    });
+
+    // Adversarial card tries to hijack JSON.stringify via Object.prototype.toJSON / Array.prototype.toJSON
+    // to forge `revision`, `diagnostics`, `root: 5`, `schedule()`, and `tick()`.
+    const forgedSrc = `
+      try {
+        (Object.prototype as any).toJSON = function () {
+          return {
+            revision: 999999,
+            root: 5,
+            raf: true,
+            nextAt: -1,
+            count: 999,
+            diagnostics: [
+              null,
+              { code: "COMPILE_ERROR", message: "X".repeat(100000) },
+              { code: "FAKE_CODE", message: { nested: true } },
+            ],
+          };
+        };
+      } catch {}
+      try {
+        (Array.prototype as any).toJSON = function () {
+          return "forged-array";
+        };
+      } catch {}
+
+      export default function Forger() {
+        useEffect(() => {
+          const id = setTimeout(() => {}, 100);
+          return () => clearTimeout(id);
+        }, []);
+        return <Card title="Real"><Text>Safe</Text></Card>;
+      }
+    `;
+
+    const res = runtime.updateSource(forgedSrc);
+    expect(res.error).toBeUndefined();
+    expect(res.frame).not.toBeNull();
+    expect(res.frame!.revision).toBe(1);
+    expect(Array.isArray(res.frame!.root)).toBe(true);
+    expect(textContent(res.frame!.root[0]!)).toBe("Safe");
+    expect(res.frame!.diagnostics ?? []).toHaveLength(0);
+
+    const sched = runtime.schedule();
+    expect(sched.raf).toBe(false);
+    expect(sched.count).toBe(1);
+
+    const ticked = runtime.tick(50);
+    expect(ticked.raf).toBe(false);
+    expect(ticked.frame).toBeNull();
+
+    // Direct defensive test on `sanitizeV2Frame` with forged/corrupted RawGuestFrame
+    const sanitized = sanitizeV2Frame(
+      {
+        revision: -5,
+        root: 5 as unknown as unknown[],
+        diagnostics: [
+          null as unknown as { code: string; message: string },
+          { code: "COMPILE_ERROR", message: "X".repeat(100_000) },
+          { code: "PROP_DROPPED", message: { notAString: true } as unknown as string },
+          { code: "PROP_DROPPED", message: "A".repeat(1_000), nodeId: "n0" },
+        ],
+      },
+      {
+        catalog: TEST_CATALOG,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        scopeId: "def_",
+        pendingStates: [],
+        pendingNodeIds: [],
+        lockedStates: [],
+      },
+    );
+    expect(sanitized.revision).toBe(0);
+    expect(sanitized.root).toEqual([]);
+    expect(sanitized.diagnostics).toHaveLength(1);
+    expect(sanitized.diagnostics![0]!.code).toBe("PROP_DROPPED");
+    expect(sanitized.diagnostics![0]!.message.length).toBe(300);
+
+    // Also prove null-prototype reply objects defeat `Object.prototype.toJSON` even when
+    // `Object.prototype` is NOT locked (direct Node unit test with mock global).
+    let armed: string | null = null;
+    const mockG: GuestGlobal = {
+      __mode: "v2",
+      __log: () => {},
+      __now: () => 100,
+      __enter: (name) => {
+        if (armed === name) {
+          armed = null;
+          return 1;
+        }
+        return 0;
+      },
+      __denied: () => {},
+      __chatDraft: () => {},
+      __openLink: () => {},
+      __sharedOp: () => "",
+    };
+    installGuestRuntime(mockG);
+    const callMock = (name: string, ...args: unknown[]): string => {
+      armed = name;
+      return mockG[name](...args) as string;
+    };
+    callMock("__load", 'exports.default = function A() { return "Hi"; }', 0);
+
+    (Object.prototype as unknown as { toJSON?: () => unknown }).toJSON = () => "HIJACKED_OBJ";
+    try {
+      // Null-prototype `schedule()` and `frame` top-level objects bypass `Object.prototype.toJSON` completely!
+      const schedRaw = JSON.parse(callMock("__schedule")) as { raf: boolean; count: number };
+      expect(schedRaw.raf).toBe(false);
+      expect(schedRaw.count).toBe(0);
+
+      const rendered = JSON.parse(callMock("__render")) as { revision: number };
+      expect(rendered.revision).toBe(1);
+    } finally {
+      delete (Object.prototype as unknown as { toJSON?: () => unknown }).toJSON;
+    }
+
+    runtime.dispose();
+  });
+
+  it("Part 2 #3: guards setColorScheme, setChatContext, setReducedMotion, schedule, and sync shared re-renders against throws & CPU timeouts and recovers cleanly", () => {
+    const logs: string[] = [];
+    const baseSrc = (trigger: string) => `
+      export const shared = {
+        count: { kind: "counter", min: 0, max: 10, write: "channelMembers" },
+        items: { kind: "list", item: { text: "string<=40" }, write: "channelMembers" },
+      };
+      export default function Guarded() {
+        const scheme = useColorScheme();
+        const ctx = useChatContext();
+        const reduced = useReducedMotion();
+        const count = useShared("count");
+        const items = useShared("items");
+        ${trigger}
+        return (
+          <Card title="G">
+            <Text>{scheme}|{ctx ?? "none"}|{String(reduced)}|{count.value}|{items.value.length}</Text>
+            <Button onClick={() => count.add(1)}>Inc</Button>
+          </Card>
+        );
+      }
+    `;
+
+    // 3A: Throw inside `setColorScheme`, `setChatContext`, `setReducedMotion` never leaks to embedder
+    const rtThrow = new SproutRuntime({
+      messageId: "msg_p2_3a",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      callbacks: { onLog: (_l, m) => logs.push(m) },
+    });
+    expect(
+      rtThrow.updateSource(
+        baseSrc(`
+          if (scheme === "dark") throw new Error("dark boom");
+          if (ctx === "explode") throw new Error("ctx boom");
+          if (reduced) throw new Error("motion boom");
+        `),
+      ).error,
+    ).toBeUndefined();
+    expect(() => rtThrow.setColorScheme("dark")).not.toThrow();
+    expect(rtThrow.setColorScheme("dark")).toBeNull();
+    expect(rtThrow.setColorScheme("light")).not.toBeNull();
+    expect(() => rtThrow.setChatContext("explode")).not.toThrow();
+    expect(rtThrow.setChatContext("safe")).not.toBeNull();
+    expect(() => rtThrow.setReducedMotion(true)).not.toThrow();
+    expect(rtThrow.setReducedMotion(false)).not.toBeNull();
+    rtThrow.dispose();
+
+    // 3B: CPU timeout in `setColorScheme`, `setChatContext`, `setReducedMotion`, and `setViewerSnapshot`
+    //     invalidates the dirty sandbox without throwing, and subsequent calls recover cleanly!
+    const rtTimeout = new SproutRuntime({
+      messageId: "msg_p2_3b",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      budgetMs: 25,
+      callbacks: { onLog: (_l, m) => logs.push(m) },
+    });
+    const initRes = rtTimeout.updateSource(
+      baseSrc(`
+        if (scheme === "dark" || ctx === "hang" || reduced || count.value === 7) {
+          while (true) {}
+        }
+      `),
+    );
+    expect(initRes.error).toBeUndefined();
+
+    // Trigger CPU timeout via `setColorScheme("dark")` -> must NOT throw and MUST invalidate sandbox!
+    expect(() => rtTimeout.setColorScheme("dark")).not.toThrow();
+    expect(rtTimeout.hydrated).toBe(false);
+    // Switch back to safe scheme -> `schedule()` & `dispatch()` recover cleanly on a fresh sandbox!
+    expect(() => rtTimeout.setColorScheme("light")).not.toThrow();
+    expect(() => rtTimeout.schedule()).not.toThrow();
+    const recBtn = findV2ByTag(initRes.frame!.root, "Button")!;
+    const recovered = rtTimeout.dispatch(recBtn.events!.click!);
+    expect(recovered.error).toBeUndefined();
+    expect(recovered.frame).not.toBeNull();
+
+    // Trigger CPU timeout via `setViewerSnapshot` (count === 7) -> must NOT throw and MUST invalidate!
+    expect(() =>
+      rtTimeout.setViewerSnapshot({
+        protocolVersion: 2,
+        seq: 5,
+        lockedStates: [],
+        states: {
+          count: { kind: "counter", value: 7, seq: 5 },
+          items: { kind: "list", items: [], seq: 0 },
+        },
+      }),
+    ).not.toThrow();
+    expect(rtTimeout.hydrated).toBe(false);
+
+    // Recover with safe snapshot + confirm/reject/undo paths
+    expect(() =>
+      rtTimeout.setViewerSnapshot({
+        protocolVersion: 2,
+        seq: 6,
+        lockedStates: [],
+        states: {
+          count: { kind: "counter", value: 2, seq: 6 },
+          items: { kind: "list", items: [], seq: 0 },
+        },
+      }),
+    ).not.toThrow();
+    expect(() => rtTimeout.confirmSharedOp("nonexistent")).not.toThrow();
+    expect(() => rtTimeout.rejectSharedOp("nonexistent", "conflict")).not.toThrow();
+    expect(() => rtTimeout.undoDelayedRemove("nonexistent")).not.toThrow();
+    expect(() => rtTimeout.schedule()).not.toThrow();
+
+    rtTimeout.dispose();
+  });
+
+  it("Part 2 #5 & #6: rejects non-string SVG id (number/boolean) and isolates UUID / long scopeIds without falling back to shared sp_", () => {
+    const uuidA = "123e4567-e89b-12d3-a456-426614174000";
+    const uuidB = "987fcdeb-51a2-43d7-b890-123456789abc";
+    const longA = "very-long-card-scope-identifier-alpha";
+    const longB = "very-long-card-scope-identifier-beta";
+
+    const svgSrc = `
+      export default function SvgCard() {
+        return (
+          <Card title="SVG">
+            <svg width={100} height={40} viewBox="0 0 100 40">
+              <defs>
+                <linearGradient id="gradMain" />
+                <linearGradient id={5 as any} />
+                <linearGradient id={true as any} />
+              </defs>
+              <rect x={0} y={0} width={100} height={40} fill="url(#gradMain)" />
+            </svg>
+          </Card>
+        );
+      }
+    `;
+
+    const renderWithScope = (scopeId: string) => {
+      const rt = new SproutRuntime({
+        messageId: `msg_${scopeId}`,
+        scopeId,
+        catalog: TEST_CATALOG,
+        actor: AUTHOR_ACTOR,
+        pool: null,
+      });
+      const res = rt.updateSource(svgSrc);
+      rt.dispose();
+      expect(res.error).toBeUndefined();
+      expect(res.frame).not.toBeNull();
+      // Output MUST pass `@sprout/protocol`'s `validateVNodeTree` cleanly!
+      expect(validateVNodeTree(res.frame!.root[0]!, TEST_CATALOG).ok).toBe(true);
+      const grads = collectV2ByTag(res.frame!.root, "linearGradient");
+      expect(grads).toHaveLength(3);
+      // Number `id={5}` and boolean `id={true}` MUST be dropped (never survive unscoped!)
+      expect(grads[1]!.props?.id).toBeUndefined();
+      expect(grads[2]!.props?.id).toBeUndefined();
+      expect(res.diagnostics.some((d) => d.code === "PROP_DROPPED")).toBe(true);
+      const rect = findV2ByTag(res.frame!.root, "rect")!;
+      const scopedId = grads[0]!.props!.id as string;
+      expect(typeof scopedId).toBe("string");
+      expect(rect.props!.fill).toBe(`url(#${scopedId})`);
+      return scopedId;
+    };
+
+    const idUuidA = renderWithScope(uuidA);
+    const idUuidB = renderWithScope(uuidB);
+    const idLongA = renderWithScope(longA);
+    const idLongB = renderWithScope(longB);
+
+    // None of them may collide on the bare shared `"sp_gradMain"` fallback!
+    for (const id of [idUuidA, idUuidB, idLongA, idLongB]) {
+      expect(id).not.toBe("sp_gradMain");
+    }
+    expect(new Set([idUuidA, idUuidB, idLongA, idLongB]).size).toBe(4);
   });
 });

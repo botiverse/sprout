@@ -25,6 +25,7 @@ export interface RawGuestFrame {
   revision: number;
   root: unknown[];
   usesColorScheme?: boolean;
+  hasTouchedLocalState?: boolean;
   diagnostics?: { code: string; message: string; nodeId?: string }[];
 }
 
@@ -123,7 +124,7 @@ let quickjs: QuickJSWASMModule | null = null;
 let sharedRuntime: QuickJSRuntime | null = null;
 let engineInfo: EngineInfo | null = null;
 let enginePromise: Promise<EngineInfo> | null = null;
-const sharedDeadline: Deadline = { at: 0, hit: false };
+const sharedDeadline: Deadline = { at: Number.POSITIVE_INFINITY, hit: false };
 
 function newLimitedRuntime(
   mod: QuickJSWASMModule,
@@ -191,6 +192,96 @@ function describeError(ctx: QuickJSContext, handle: QuickJSHandle): { message: s
   return { message: String(err) };
 }
 
+const MAX_GUEST_DIAGNOSTICS = 16;
+const MAX_GUEST_DIAG_MESSAGE_LEN = 300;
+const MAX_GUEST_DIAG_NODE_ID_LEN = 128;
+const ALLOWED_GUEST_DIAG_CODES: ReadonlySet<string> = new Set([
+  "PROP_DROPPED",
+  "DUPLICATE_KEY",
+  "TREE_LIMIT",
+]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateGuestDiagnostics(
+  raw: unknown,
+): { code: string; message: string; nodeId?: string }[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: { code: string; message: string; nodeId?: string }[] = [];
+  for (let i = 0; i < raw.length && out.length < MAX_GUEST_DIAGNOSTICS; i++) {
+    const item = raw[i];
+    if (!isPlainObject(item)) continue;
+    if (typeof item.code !== "string" || !ALLOWED_GUEST_DIAG_CODES.has(item.code)) continue;
+    if (typeof item.message !== "string") continue;
+    const message = item.message.slice(0, MAX_GUEST_DIAG_MESSAGE_LEN);
+    const nodeId =
+      typeof item.nodeId === "string" && item.nodeId.length > 0
+        ? item.nodeId.slice(0, MAX_GUEST_DIAG_NODE_ID_LEN)
+        : undefined;
+    out.push(nodeId !== undefined ? { code: item.code, message, nodeId } : { code: item.code, message });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateGuestFrame(parsed: unknown): RawGuestFrame {
+  if (!isPlainObject(parsed)) {
+    throw new SandboxError("Invalid guest frame: expected an object", false);
+  }
+  const revision = parsed.revision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+    throw new SandboxError("Invalid guest frame: missing valid revision", false);
+  }
+  if (!Array.isArray(parsed.root)) {
+    throw new SandboxError("Invalid guest frame: root must be an array", false);
+  }
+  const diagnostics = validateGuestDiagnostics(parsed.diagnostics);
+  return {
+    revision,
+    root: parsed.root,
+    usesColorScheme: parsed.usesColorScheme === true,
+    hasTouchedLocalState: parsed.hasTouchedLocalState === true,
+    ...(diagnostics ? { diagnostics } : {}),
+  };
+}
+
+function validateScheduleInfo(parsed: unknown): ScheduleInfo {
+  if (!isPlainObject(parsed)) {
+    throw new SandboxError("Invalid guest schedule: expected an object", false);
+  }
+  const raf = parsed.raf;
+  const nextAt = parsed.nextAt;
+  const count = parsed.count;
+  if (typeof raf !== "boolean") {
+    throw new SandboxError("Invalid guest schedule: raf must be a boolean", false);
+  }
+  if (nextAt !== null && (typeof nextAt !== "number" || !Number.isFinite(nextAt))) {
+    throw new SandboxError("Invalid guest schedule: nextAt must be a finite number or null", false);
+  }
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+    throw new SandboxError("Invalid guest schedule: count must be a non-negative integer", false);
+  }
+  return { raf, nextAt, count };
+}
+
+function validateTickOutput(parsed: unknown): TickOutput {
+  const sched = validateScheduleInfo(parsed);
+  const rawFrame = (parsed as Record<string, unknown>).frame;
+  const frame = rawFrame === null || rawFrame === undefined ? null : validateGuestFrame(rawFrame);
+  return { ...sched, frame };
+}
+
+function parseJsonSafe(raw: string, label: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new SandboxError(`Invalid JSON returned by guest (${label})`, false);
+  }
+}
+
 export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions = {}): Sandbox {
   if (!quickjs || !sharedRuntime) {
     throw new Error("Sprout engine not initialized: await initEngine() first");
@@ -198,7 +289,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   const mode: SandboxMode = opts.mode === "v1" ? "v1" : "v2";
   const isolated = opts.isolated === true;
   const memoryLimit = opts.memoryLimit ?? DEFAULT_MEMORY_LIMIT;
-  const deadline: Deadline = isolated ? { at: 0, hit: false } : sharedDeadline;
+  const deadline: Deadline = isolated ? { at: Number.POSITIVE_INFINITY, hit: false } : sharedDeadline;
   const rt = isolated
     ? newLimitedRuntime(quickjs, deadline, memoryLimit, opts.maxStackSize ?? DEFAULT_MAX_STACK)
     : sharedRuntime;
@@ -209,13 +300,23 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   let armedEntry: string | null = null;
   let disposed = false;
 
-  const runWithBudget = <T>(fn: () => T, ms = budgetMs): T => {
+  // Re-entrancy-safe budget guard: saves and restores any active outer deadline,
+  // never extends an outer call's remaining CPU budget, and never leaks `hit` after
+  // the outermost call exits.
+  const runWithBudget = <T>(fn: () => T, ms = budgetMs): { value: T; interrupted: boolean } => {
+    const prevAt = deadline.at;
+    const prevHit = deadline.hit;
+    const hasOuter = Number.isFinite(prevAt);
+    const candidateAt = performance.now() + ms;
     deadline.hit = false;
-    deadline.at = performance.now() + ms;
+    deadline.at = hasOuter ? Math.min(prevAt, candidateAt) : candidateAt;
     try {
-      return fn();
+      const value = fn();
+      return { value, interrupted: deadline.hit };
     } finally {
-      deadline.at = Number.POSITIVE_INFINITY;
+      const innerHit = deadline.hit;
+      deadline.at = prevAt;
+      deadline.hit = hasOuter ? prevHit || innerHit || performance.now() > prevAt : false;
     }
   };
 
@@ -272,8 +373,11 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   } else {
     bindFn("__sharedOp", (jsonHandle) => {
       try {
-        const parsed = JSON.parse(ctx.getString(jsonHandle)) as GuestSharedOpIntent;
-        const nextPayload = callbacks.onSharedOp?.(parsed) ?? "";
+        const parsed = JSON.parse(ctx.getString(jsonHandle)) as unknown;
+        if (!isPlainObject(parsed) || typeof parsed.state !== "string") {
+          return ctx.newString("");
+        }
+        const nextPayload = callbacks.onSharedOp?.(parsed as unknown as GuestSharedOpIntent) ?? "";
         return ctx.newString(nextPayload);
       } catch {
         return ctx.newString("");
@@ -282,12 +386,13 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   }
 
   // Evaluate compiled TypeScript guest runtime inside QuickJS with startup budget.
-  const initRes = runWithBudget(() => ctx.evalCode(GUEST_RUNTIME_SOURCE, "sprout-runtime.js"), STARTUP_BUDGET_MS);
+  const initRun = runWithBudget(() => ctx.evalCode(GUEST_RUNTIME_SOURCE, "sprout-runtime.js"), STARTUP_BUDGET_MS);
+  const initRes = initRun.value;
   if (initRes.error) {
     const desc = describeError(ctx, initRes.error);
     ctx.dispose();
     if (isolated) rt.dispose();
-    throw new SandboxError(`Failed to initialize guest runtime: ${desc.message}`, deadline.hit);
+    throw new SandboxError(`Failed to initialize guest runtime: ${desc.message}`, initRun.interrupted);
   }
   initRes.value.dispose();
 
@@ -300,11 +405,12 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
         argHandles.push(typeof a === "number" ? ctx.newNumber(a) : ctx.newString(a));
       }
       armedEntry = name;
-      const result = runWithBudget(() => ctx.callFunction(fnHandle, ctx.undefined, ...argHandles));
+      const run = runWithBudget(() => ctx.callFunction(fnHandle, ctx.undefined, ...argHandles));
+      const result = run.value;
       armedEntry = null;
       if (result.error) {
         const desc = describeError(ctx, result.error);
-        const interrupted = deadline.hit;
+        const interrupted = run.interrupted;
         const msg = interrupted ? `Time limit exceeded (${budgetMs}ms)` : desc.message;
         throw new SandboxError(msg, interrupted, mapPos ? programPositionOf(desc.stack) : undefined);
       }
@@ -318,8 +424,8 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     }
   };
 
-  const parseOptionalFrame = (raw: string): RawGuestFrame | null =>
-    raw ? (JSON.parse(raw) as RawGuestFrame) : null;
+  const parseOptionalFrame = (raw: string, label: string): RawGuestFrame | null =>
+    raw ? validateGuestFrame(parseJsonSafe(raw, label)) : null;
 
   return {
     mode,
@@ -327,36 +433,42 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       callEntry("__defineHosts", [JSON.stringify(names)]);
     },
     setChatContext(text) {
-      return parseOptionalFrame(callEntry("__setChatContext", [text === null ? 0 : text]));
+      return parseOptionalFrame(callEntry("__setChatContext", [text === null ? 0 : text]), "setChatContext");
     },
     setReducedMotion(reduce) {
-      return parseOptionalFrame(callEntry("__setMotion", [reduce ? 1 : 0]));
+      return parseOptionalFrame(callEntry("__setMotion", [reduce ? 1 : 0]), "setReducedMotion");
     },
     setColorScheme(scheme) {
-      return parseOptionalFrame(callEntry("__setColorScheme", [scheme]));
+      return parseOptionalFrame(callEntry("__setColorScheme", [scheme]), "setColorScheme");
     },
     setSharedState(state) {
       if (mode !== "v1") return null;
-      return parseOptionalFrame(callEntry("__setShared", [JSON.stringify(state)]));
+      return parseOptionalFrame(callEntry("__setShared", [JSON.stringify(state)]), "setSharedState");
     },
     setSharedV2(payloadJson, renderIfLoaded = true) {
       if (mode !== "v2") return null;
-      return parseOptionalFrame(callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0]));
+      return parseOptionalFrame(
+        callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0]),
+        "setSharedV2",
+      );
     },
     load(compiledCode, requireDefault = false) {
       callEntry("__load", [compiledCode, requireDefault ? 1 : 0], true);
     },
     render() {
-      return JSON.parse(callEntry("__render", [])) as RawGuestFrame;
+      return validateGuestFrame(parseJsonSafe(callEntry("__render", []), "render"));
     },
     dispatch(handlerId, args) {
-      return parseOptionalFrame(callEntry("__dispatch", [handlerId, JSON.stringify(args)]));
+      return parseOptionalFrame(
+        callEntry("__dispatch", [handlerId, JSON.stringify(args)]),
+        "dispatch",
+      );
     },
     tick(nowMs) {
-      return JSON.parse(callEntry("__tick", [nowMs])) as TickOutput;
+      return validateTickOutput(parseJsonSafe(callEntry("__tick", [nowMs]), "tick"));
     },
     schedule() {
-      return JSON.parse(callEntry("__schedule", [])) as ScheduleInfo;
+      return validateScheduleInfo(parseJsonSafe(callEntry("__schedule", []), "schedule"));
     },
     memory() {
       const dump = rt.computeMemoryUsage();

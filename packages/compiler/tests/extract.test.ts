@@ -223,8 +223,21 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     expect(res.hasSharedExport).toBe(false);
     expect(res.diagnostics[0]?.message).toContain("Template literal types");
 
-    // Backticks inside preceding type/interface headers stop header parsing cleanly instead of
-    // allowing `;` or `}` inside a template literal type to smuggle a fake declaration.
+    // Valid template literal types in header `type` / `interface` declarations MUST NOT
+    // silently terminate header scanning — subsequent `export const shared` is extracted cleanly,
+    // while declarations smuggled inside the template literal text itself are ignored!
+    const validHeaderTemplateTypes = [
+      "type Route = `/${string}`;",
+      "type Nested = `a-${`b-${string}`}`;",
+      "interface Row { id: `item-${number}`; key: `x-${{ a: \"`\" }[\"a\"]}`; }",
+      'export const shared = { count: { kind: "counter", write: "channelMembers" } };',
+      "export default function App() { return <Card />; }",
+    ].join("\n");
+    const validRes = extractSproutDeclaration(validHeaderTemplateTypes);
+    expect(validRes.ok).toBe(true);
+    expect(validRes.hasSharedExport).toBe(true);
+    expect(Object.keys(validRes.declaration.shared)).toEqual(["count"]);
+
     const smuggledType = [
       'type Sneaky = `; export const shared = { fake: { kind: "counter", write: "author" } };`;',
       "export default function App() { return <Card />; }",
@@ -233,5 +246,16 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     expect(smuggledRes.ok).toBe(true);
     expect(smuggledRes.hasSharedExport).toBe(false);
     expect(smuggledRes.declaration.shared).toEqual({});
+
+    // Unterminated template literal types in header `type`/`interface` report an explicit error
+    // instead of silently stopping header scanning and ignoring subsequent exports.
+    const brokenHeaderType = [
+      "type Broken = `unterminated",
+      'export const shared = { count: { kind: "counter", write: "channelMembers" } };',
+      "export default function App() { return <Card />; }",
+    ].join("\n");
+    const brokenRes = extractSproutDeclaration(brokenHeaderType);
+    expect(brokenRes.ok).toBe(false);
+    expect(brokenRes.diagnostics[0]?.code).toBe("INVALID_HEADER_TYPE");
   });
 });

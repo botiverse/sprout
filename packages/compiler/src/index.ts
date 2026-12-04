@@ -4,6 +4,7 @@
  */
 export { compileSprout, compileStrict, sourcePositionOf } from "./compile.js";
 export type { CompileSproutResult, SourcePosition } from "./compile.js";
+export { SproutComplexityError, assertSucraseSafeComplexity } from "./complexity.js";
 export { extractSproutDeclaration } from "./extract.js";
 export type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
 export { StreamCompiler, compileTolerant, completeStreamingSource } from "./streaming.js";

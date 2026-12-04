@@ -147,6 +147,31 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const reTestFn = RegExp.prototype.test;
   const reExec = (re: RegExp, s: string): RegExpExecArray | null => rApply(reExecFn, re, [s]);
   const reTest = (re: RegExp, s: string): boolean => rApply(reTestFn, re, [s]);
+
+  // Prevent untrusted guest code inside QuickJS from hijacking internal `JSON.stringify(...)`
+  // calls via `Object.prototype.toJSON = ...` or `Array.prototype.toJSON = ...`.
+  // Gated to `G === globalThis` so unit tests passing a mock global in Node don't mutate Node's realm.
+  if (G === globalThis) {
+    const lockedProtos = [
+      Object.prototype,
+      Array.prototype,
+      StringC.prototype,
+      NumberC.prototype,
+      Boolean.prototype,
+    ];
+    for (let i = 0; i < lockedProtos.length; i++) {
+      try {
+        defineProp(lockedProtos[i], "toJSON", {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {
+        // Ignore if host environment already froze prototypes.
+      }
+    }
+  }
   const strSlice = (s: string, a: number, b?: number): string =>
     b === undefined ? rApply(sSlice, s, [a]) : rApply(sSlice, s, [a, b]);
   const strCode = (s: string, idx: number): number => rApply(sCharCodeAt, s, [idx]);
@@ -261,16 +286,44 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const MAX_NOTES = 16;
   const MAX_NODES = 12000;
   const MAX_DEPTH = 96;
+  const MAX_TEXT_NODE_CHARS = 16384;
+  const MAX_FRAME_TEXT_CHARS = 131072;
   const SHARED_MAX = 65536;
   const CHAT_TEXT_MAX = 4000;
   const CHAT_PAYLOAD_MAX = 16384;
+  let frameTextChars = 0;
+  let textLimitNoted = false;
+
+  function pushBoundedText(out: any[], text: string): void {
+    const remaining = MAX_FRAME_TEXT_CHARS - frameTextChars;
+    const limit = MAX_TEXT_NODE_CHARS < remaining ? MAX_TEXT_NODE_CHARS : remaining;
+    if (text.length > limit) {
+      if (!textLimitNoted) {
+        textLimitNoted = true;
+        note(
+          "TREE_LIMIT",
+          "Text content exceeded limit (" + MAX_TEXT_NODE_CHARS + " chars/node, " + MAX_FRAME_TEXT_CHARS + " chars/frame)",
+        );
+      }
+      if (limit <= 0) return;
+      let end = limit;
+      const lastCode = strCode(text, end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+      if (end <= 0) return;
+      const clipped = strSlice(text, 0, end);
+      frameTextChars += clipped.length;
+      arrPush(out, clipped);
+      return;
+    }
+    frameTextChars += text.length;
+    arrPush(out, text);
+  }
 
   function note(code: string, message: string, nodeId?: string): void {
     if (notes.length >= MAX_NOTES) return;
-    const d: { code: string; message: string; nodeId?: string } = {
-      code,
-      message: strSlice(StringC(message), 0, 300),
-    };
+    const d = createNullObj() as { code: string; message: string; nodeId?: string };
+    d.code = code;
+    d.message = strSlice(StringC(message), 0, 300);
     if (nodeId !== undefined) d.nodeId = nodeId;
     arrPush(notes, d);
   }
@@ -611,15 +664,23 @@ export function installGuestRuntime(G: GuestGlobal): void {
       return false;
     }
     if (typeof hostSharedOp !== "function") return false;
-    const envelope: Record<string, any> = {
-      state: stateName,
-      op: opObj,
-    };
+    const safeOp = createNullObj();
+    const opKeys = ownKeys(opObj);
+    for (let i = 0; i < opKeys.length; i++) {
+      const k = opKeys[i]!;
+      safeOp[k] = opObj[k];
+    }
+    const envelope = createNullObj();
+    envelope.state = stateName;
+    envelope.op = safeOp;
     if (activeSourceNodeId !== null) envelope.sourceNodeId = activeSourceNodeId;
     if (ifSeq !== undefined) envelope.ifSeq = ifSeq;
     const serialized = jsonStringify(envelope);
     if (typeof serialized !== "string") {
       throw new ErrorC('useShared("' + stateName + '"): operation arguments must be JSON-serializable');
+    }
+    if (serialized.length > SHARED_MAX) {
+      throw new ErrorC('useShared("' + stateName + '"): operation payload exceeds ' + SHARED_MAX + " characters");
     }
     const updatedJson = hostSharedOp(serialized);
     if (typeof updatedJson === "string" && updatedJson.length > 0) {
@@ -848,7 +909,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     p: Record<string, any>;
     e: Record<string, number> | null;
   } {
-    const p: Record<string, any> = {};
+    const p: Record<string, any> = createNullObj();
     let ev: Record<string, number> | null = null;
     const keys = ownKeys(props);
     for (let i = 0; i < keys.length; i++) {
@@ -863,7 +924,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
           continue;
         }
         arrPush(v1Building, v);
-        if (ev === null) ev = {};
+        if (ev === null) ev = createNullObj();
         ev[name] = v1Building.length - 1;
       } else if (v && v.$evt === true) {
         p[k] = StringC(v);
@@ -911,7 +972,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
         }
         const handlerId = makeV2HandlerId(nodeId, name);
         v2Building[handlerId] = { fn: v, nodeId };
-        if (ev === null) ev = {};
+        if (ev === null) ev = createNullObj();
         ev[name] = handlerId;
       } else if (isComponent && isElementOrElementArray(v, 0)) {
         if (!reTest(SAFE_SLOT_RE, k) || k === "__proto__" || k === "constructor" || k === "prototype") {
@@ -920,17 +981,17 @@ export function installGuestRuntime(G: GuestGlobal): void {
         }
         const slotOut: any[] = [];
         emit(v, nodeId + ":s_" + k, slotOut, depth + 1);
-        if (slots === null) slots = {};
+        if (slots === null) slots = createNullObj();
         slots[k] = slotOut;
       } else if (v && v.$evt === true) {
-        if (p === null) p = {};
+        if (p === null) p = createNullObj();
         p[k] = StringC(v);
       } else if (t === "string" || t === "boolean" || v === null) {
-        if (p === null) p = {};
+        if (p === null) p = createNullObj();
         p[k] = v;
       } else if (t === "number") {
         if (isFiniteNum(v)) {
-          if (p === null) p = {};
+          if (p === null) p = createNullObj();
           p[k] = v;
         }
       } else if (isArray(v)) {
@@ -949,7 +1010,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
           }
         }
         if (ok) {
-          if (p === null) p = {};
+          if (p === null) p = createNullObj();
           p[k] = cleanArr;
         } else {
           note("PROP_DROPPED", "<" + tag + '>: non-primitive array prop "' + k + '" dropped', nodeId);
@@ -965,11 +1026,11 @@ export function installGuestRuntime(G: GuestGlobal): void {
   function emit(node: any, path: string, out: any[], depth: number): void {
     if (node == null || typeof node === "boolean") return;
     if (typeof node === "string") {
-      arrPush(out, node);
+      pushBoundedText(out, node);
       return;
     }
     if (typeof node === "number") {
-      arrPush(out, StringC(node));
+      pushBoundedText(out, StringC(node));
       return;
     }
     if (depth > MAX_DEPTH) throw new ErrorC("UI tree is too deep");
@@ -1050,7 +1111,9 @@ export function installGuestRuntime(G: GuestGlobal): void {
       const c: any[] = [];
       emit(node.children, nodeId, c, depth + 1);
       const ser = serializeV2Props(node.props, tag, nodeId, isComponent, depth);
-      const el: Record<string, any> = { id: nodeId, tag };
+      const el = createNullObj();
+      el.id = nodeId;
+      el.tag = tag;
       if (ser.p !== null) el.props = ser.p;
       if (ser.s !== null) el.slots = ser.s;
       if (ser.e !== null) el.events = ser.e;
@@ -1062,13 +1125,12 @@ export function installGuestRuntime(G: GuestGlobal): void {
     const c: any[] = [];
     emit(node.children, path, c, depth + 1);
     const ser = serializeV1Props(node.props, tag, path);
-    const el: Record<string, any> = {
-      id: path,
-      kind: isComponent ? "component" : "html",
-      tag,
-      props: ser.p,
-      children: c,
-    };
+    const el = createNullObj();
+    el.id = path;
+    el.kind = isComponent ? "component" : "html";
+    el.tag = tag;
+    el.props = ser.p;
+    el.children = c;
     if (ser.e !== null) el.events = ser.e;
     arrPush(out, el);
   }
@@ -1088,6 +1150,8 @@ export function installGuestRuntime(G: GuestGlobal): void {
         usedV2NodeIds = createNullObj();
         pendingEffects = [];
         nodeCount = 0;
+        frameTextChars = 0;
+        textLimitNoted = false;
         notes = [];
         colorSchemeUsed = false;
         out = [];
@@ -1109,11 +1173,21 @@ export function installGuestRuntime(G: GuestGlobal): void {
     } else {
       v1Handlers = v1Building;
     }
-    const frame: Record<string, any> = {
-      revision: ++frameSeq,
-      root: out,
-      usesColorScheme: colorSchemeUsed,
-    };
+    let hasTouchedLocalState = false;
+    mapForEach(instances, (inst) => {
+      if (hasTouchedLocalState) return;
+      for (let i = 0; i < inst.hooks.length; i++) {
+        if (inst.hooks[i]!.kind === "state" && inst.hooks[i]!.touched === true) {
+          hasTouchedLocalState = true;
+          return;
+        }
+      }
+    });
+    const frame = createNullObj();
+    frame.revision = ++frameSeq;
+    frame.root = out;
+    frame.usesColorScheme = colorSchemeUsed;
+    frame.hasTouchedLocalState = hasTouchedLocalState;
     if (notes.length > 0) frame.diagnostics = notes;
     return frame;
   }
@@ -1165,7 +1239,11 @@ export function installGuestRuntime(G: GuestGlobal): void {
         next = t.at;
       }
     });
-    return { raf, nextAt: next, count: mapSize(timers) };
+    const out = createNullObj() as { raf: boolean; nextAt: number | null; count: number };
+    out.raf = raf;
+    out.nextAt = next;
+    out.count = mapSize(timers);
+    return out;
   }
 
   // ---- host-only entry points -----------------------------------------------
@@ -1268,7 +1346,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
 
   // Unknown capitalized JSX tags resolve to a host marker so sanitizer emits UNSUPPORTED_COMPONENT.
   const scope = new ProxyC(createNullObj(), {
-    has: (_t, k) => typeof k === "string" && jsxNames[k] === true && !(k in G),
+    has: (_t, k) => typeof k === "string" && jsxNames[k] === true && !hasOwn(G, k),
     get: (_t, k) => (typeof k === "string" ? { $host: k } : undefined),
   });
 
@@ -1419,7 +1497,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     if (!payload || typeof payload !== "object" || isArray(payload)) {
       throw new ErrorC("host.chat.send({ text?, action?, data? }): expected an object");
     }
-    const out: Record<string, any> = {};
+    const out = createNullObj();
     const hasText = typeof payload.text === "string" && strTrim(payload.text).length > 0;
     const hasAction = typeof payload.action === "string" && strTrim(payload.action).length > 0;
     if (!hasText && !hasAction) {

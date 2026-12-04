@@ -23,12 +23,19 @@ export { SandboxPool, getDefaultSandboxPool, DEFAULT_POOL_MAX_ACTIVE } from "./p
 export type { SandboxPoolOptions, SandboxPoolStats } from "./pool";
 export { SproutRuntime } from "./runtime";
 export type {
+  DelayedRemoveCancelReason,
+  DispatchOptions,
   LocalOpMeta,
   SproutRuntimeCallbacks,
   SproutRuntimeOptions,
   SproutRuntimeUpdateResult,
 } from "./runtime";
-export { sanitizeV2Frame, toStaticTreeSnapshot } from "./vnodeSanitize";
+export {
+  MAX_FRAME_TEXT_CHARS,
+  MAX_VNODE_TEXT_LENGTH,
+  sanitizeV2Frame,
+  toStaticTreeSnapshot,
+} from "./vnodeSanitize";
 export type { V2SanitizeOptions, V2SurfaceFrame } from "./vnodeSanitize";
 export { installGuestRuntime } from "./guest/runtime";
 export type { GuestGlobal } from "./guest/runtime";

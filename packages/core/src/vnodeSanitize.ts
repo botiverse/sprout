@@ -17,7 +17,7 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
   hasLoneSurrogate,
-  isSafeHttpUrl,
+  isSafeHttpUrl as isProtocolSafeHttpUrl,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
 } from "@sprout/protocol";
@@ -30,6 +30,7 @@ import type {
   VPropPrimitive,
   VPropValue,
 } from "@sprout/protocol";
+import { isSafeHttpUrl as isCoreSafeHttpUrl } from "./types";
 import type { Diagnostic } from "./types";
 
 const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
@@ -41,6 +42,8 @@ const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
 const MAX_VNODE_STRING_PROP_LENGTH = 4_096;
 const MAX_VNODE_ARRAY_PROP_LENGTH = 256;
 const MAX_SVG_PAINT_LENGTH = 128;
+export const MAX_VNODE_TEXT_LENGTH = 16_384;
+export const MAX_FRAME_TEXT_CHARS = 131_072;
 
 export interface V2SanitizeOptions {
   readonly catalog: VNodeCatalogPolicy;
@@ -53,6 +56,8 @@ export interface V2SanitizeOptions {
   readonly lockedStates: readonly string[];
   readonly maxNodes?: number;
   readonly maxDepth?: number;
+  readonly maxTextLength?: number;
+  readonly maxFrameTextChars?: number;
 }
 
 export interface V2SurfaceFrame {
@@ -77,18 +82,48 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const ALLOWED_INBOUND_DIAG_CODES: ReadonlySet<Diagnostic["code"]> = new Set([
+  "PROP_DROPPED",
+  "DUPLICATE_KEY",
+  "TREE_LIMIT",
+]);
+const MAX_INBOUND_DIAG_MESSAGE_LEN = 300;
+const MAX_INBOUND_DIAG_NODE_ID_LEN = 128;
+const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
+  "id",
+  "clipPath",
+  "fill",
+  "stroke",
+  "stopColor",
+]);
+
+function fnvHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 0x01000193) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
 function sanitizeScopePrefix(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "");
-  if (/^[A-Za-z_]/.test(cleaned) && cleaned.length <= 16) return cleaned;
-  return "sp_";
+  if (typeof raw !== "string" || raw.length === 0) return "sp_";
+  if (/^[A-Za-z_][A-Za-z0-9_-]{0,15}$/.test(raw)) return raw;
+  // Deterministic 48-bit hash prefix (16 chars, matches SAFE_SVG_ID_RE) so UUIDs,
+  // digit-leading IDs, and >16-char scopeIds remain isolated instead of colliding on "sp_".
+  return `sp_${fnvHashHex(raw).slice(0, 12)}_`;
 }
 
 function scopeSvgId(prefix: string, rawId: string): string | null {
   if (!SAFE_SVG_ID_RE.test(rawId)) return null;
   const scoped = `${prefix}${rawId}`;
   if (scoped.length <= 64 && SAFE_SVG_ID_RE.test(scoped)) return scoped;
-  // Deterministic bounded truncation preserving prefix when ID is unusually long.
-  return scoped.slice(0, 64);
+  // Deterministic collision-resistant hash preserving the per-surface prefix when >64 chars.
+  return `${prefix}h_${fnvHashHex(rawId)}`;
 }
 
 function sanitizeCatalogPropValue(
@@ -126,7 +161,7 @@ function sanitizeCatalogPropValue(
   }
 
   if (schema === "url") {
-    if (typeof val === "string" && isSafeHttpUrl(val)) return val;
+    if (typeof val === "string" && isProtocolSafeHttpUrl(val) && isCoreSafeHttpUrl(val)) return val;
     addDiag("RESOURCE_BLOCKED", `Blocked unsafe URL prop "${key}" on <${tag}>`, nodeId);
     return undefined;
   }
@@ -175,6 +210,12 @@ function sanitizeSvgPropValue(
   nodeId: string,
   addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
 ): VPropPrimitive | undefined {
+  // ID, clipPath, and paint attributes MUST be strings so non-string values (e.g. `id={5}`)
+  // can never bypass per-surface ID prefixing or paint URL validation.
+  if (STRING_ONLY_SVG_PROPS.has(key) && typeof val !== "string") {
+    addDiag("PROP_DROPPED", `Dropped non-string SVG prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
   if (typeof val === "number") {
     if (Number.isFinite(val)) return val;
     return undefined;
@@ -232,6 +273,18 @@ function sanitizeSvgPropValue(
   return val;
 }
 
+function truncateSafeUtf16(str: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
+  if (str.length <= maxLen) return str;
+  let end = maxLen;
+  // Never split a UTF-16 surrogate pair at the truncation boundary.
+  const lastCode = str.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
 export function sanitizeV2Frame(
   raw: {
     revision: number;
@@ -242,6 +295,8 @@ export function sanitizeV2Frame(
 ): V2SurfaceFrame {
   const maxNodes = options.maxNodes ?? MAX_VNODE_COUNT;
   const maxDepth = options.maxDepth ?? MAX_VNODE_DEPTH;
+  const maxTextLength = options.maxTextLength ?? MAX_VNODE_TEXT_LENGTH;
+  const maxFrameTextChars = options.maxFrameTextChars ?? MAX_FRAME_TEXT_CHARS;
   const scopePrefix = sanitizeScopePrefix(options.scopeId);
 
   const diagnostics: Diagnostic[] = [];
@@ -250,14 +305,25 @@ export function sanitizeV2Frame(
       diagnostics.push(nodeId ? { code, message, nodeId } : { code, message });
     }
   };
-  if (raw.diagnostics) {
+  if (Array.isArray(raw.diagnostics)) {
     for (const d of raw.diagnostics) {
-      addDiag((d.code as Diagnostic["code"]) || "PROP_DROPPED", d.message, d.nodeId);
+      if (!isPlainRecord(d)) continue;
+      if (typeof d.code !== "string" || !ALLOWED_INBOUND_DIAG_CODES.has(d.code as Diagnostic["code"])) {
+        continue;
+      }
+      if (typeof d.message !== "string") continue;
+      const nodeId =
+        typeof d.nodeId === "string" && d.nodeId.length > 0
+          ? d.nodeId.slice(0, MAX_INBOUND_DIAG_NODE_ID_LEN)
+          : undefined;
+      addDiag(d.code as Diagnostic["code"], d.message.slice(0, MAX_INBOUND_DIAG_MESSAGE_LEN), nodeId);
     }
   }
 
   let nodes = 0;
   let maxSeenDepth = 0;
+  let totalTextChars = 0;
+  let textLimitReported = false;
 
   const walk = (node: unknown, depth: number): ProtocolVNode | null => {
     if (depth > maxDepth) {
@@ -277,6 +343,22 @@ export function sanitizeV2Frame(
         addDiag("PROP_DROPPED", "Dropped text node containing an unpaired UTF-16 surrogate");
         return null;
       }
+      const remaining = maxFrameTextChars - totalTextChars;
+      const limit = Math.min(maxTextLength, remaining);
+      if (node.length > limit) {
+        if (!textLimitReported) {
+          textLimitReported = true;
+          addDiag(
+            "TREE_LIMIT",
+            `Text content exceeded limit (${maxTextLength} chars/node, ${maxFrameTextChars} chars/frame) and was truncated`,
+          );
+        }
+        if (limit <= 0) return null;
+        const truncated = truncateSafeUtf16(node, limit);
+        totalTextChars += truncated.length;
+        return truncated.length > 0 ? truncated : null;
+      }
+      totalTextChars += node.length;
       return node;
     }
 
@@ -416,14 +498,20 @@ export function sanitizeV2Frame(
   };
 
   const root: ProtocolVNode[] = [];
-  for (const item of raw.root ?? []) {
+  const rawRoot = Array.isArray(raw.root) ? raw.root : [];
+  for (const item of rawRoot) {
     const clean = walk(item, 0);
     if (clean !== null) root.push(clean);
   }
 
+  const safeRevision =
+    typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0
+      ? raw.revision
+      : 0;
+
   return {
     protocolVersion: 2,
-    revision: raw.revision,
+    revision: safeRevision,
     catalogVersion: options.catalogVersion,
     stateSeq: options.stateSeq,
     root,

@@ -28,6 +28,7 @@ interface PoolEntry {
   readonly sandbox: Sandbox;
   readonly onEvict: () => void;
   pinned: number;
+  pendingDispose: boolean;
 }
 
 export class SandboxPool {
@@ -77,7 +78,7 @@ export class SandboxPool {
         this.previouslySeen.add(id);
       }
       const sandbox = create();
-      entry = { id, sandbox, onEvict, pinned: 0 };
+      entry = { id, sandbox, onEvict, pinned: 0, pendingDispose: false };
       this.entries.set(id, entry);
     }
 
@@ -86,24 +87,42 @@ export class SandboxPool {
       return fn(entry.sandbox, rehydrated);
     } finally {
       entry.pinned--;
+      if (entry.pinned === 0 && entry.pendingDispose) {
+        if (this.entries.get(id) === entry) {
+          this.entries.delete(id);
+        }
+        entry.sandbox.dispose();
+      }
     }
   }
 
-  /** Explicitly disposes and removes `id` from the pool (called on surface `dispose()`). */
+  /**
+   * Explicitly disposes and removes `id` from the pool (called on surface `dispose()`).
+   * If `id` is currently pinned mid-execution, defers actual sandbox disposal until the
+   * enclosing `withSandbox` finishes so QuickJS handles are never freed while live.
+   */
   release(id: string): void {
     const entry = this.entries.get(id);
     this.previouslySeen.delete(id);
     if (!entry) return;
+    if (entry.pinned > 0) {
+      entry.pendingDispose = true;
+      return;
+    }
     this.entries.delete(id);
     entry.sandbox.dispose();
   }
 
-  /** Disposes every active sandbox currently held by this pool. */
+  /** Disposes every active sandbox currently held by this pool (deferring any pinned entry). */
   disposeAll(): void {
     const all = Array.from(this.entries.values());
-    this.entries.clear();
     this.previouslySeen.clear();
     for (const entry of all) {
+      if (entry.pinned > 0) {
+        entry.pendingDispose = true;
+        continue;
+      }
+      this.entries.delete(entry.id);
       try {
         entry.onEvict();
       } finally {

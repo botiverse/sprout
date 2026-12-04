@@ -17,7 +17,8 @@ const external = [
 //    so `src/` works identically in Node/Vitest, Vite, and browser `dist/` builds with zero
 //    runtime `esbuild` dependency. A dedicated unit test verifies zero drift.
 const guestResult = await build({
-  entryPoints: [join(root, "src/guest/entry.ts")],
+  absWorkingDir: root,
+  entryPoints: ["src/guest/entry.ts"],
   bundle: true,
   format: "iife",
   target: "es2020",

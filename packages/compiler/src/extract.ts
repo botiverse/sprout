@@ -553,10 +553,52 @@ class LiteralParser {
 /* Header-Only Prologue Helpers (comments, imports, type/interface, exports)  */
 /* -------------------------------------------------------------------------- */
 
-function consumeBalanced(src: string, openPos: number, openCh: string, closeCh: string): number {
-  let depth = 1;
+const MAX_HEADER_TYPE_DEPTH = 16;
+
+interface HeaderConsumeResult {
+  readonly pos: number;
+  readonly error?: string;
+  readonly errorPos?: number;
+}
+
+/**
+ * Scans a TypeScript template literal type (`` `...${Type}...` ``) inside a header
+ * `type` or `interface` declaration in strictly O(n) time, supporting escaped characters
+ * and nested `${...}` type expressions (up to `MAX_HEADER_TYPE_DEPTH`).
+ */
+function scanTemplateLiteralTypeEnd(src: string, openPos: number, depth: number): number {
+  if (depth > MAX_HEADER_TYPE_DEPTH) return -1;
   let i = openPos + 1;
-  while (i < src.length && depth > 0) {
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && src[i + 1] === "{") {
+      const closePos = consumeBalanced(src, i + 1, "{", "}", depth + 1, true);
+      if (closePos < 0) return -1;
+      i = closePos;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function consumeBalanced(
+  src: string,
+  openPos: number,
+  openCh: string,
+  closeCh: string,
+  depth = 0,
+  allowTemplateTypes = false,
+): number {
+  if (depth > MAX_HEADER_TYPE_DEPTH) return -1;
+  let nest = 1;
+  let i = openPos + 1;
+  while (i < src.length && nest > 0) {
     i = skipTriviaAt(src, i).pos;
     if (i >= src.length) return -1;
     const c = src[i]!;
@@ -566,12 +608,18 @@ function consumeBalanced(src: string, openPos: number, openCh: string, closeCh: 
       i = end;
       continue;
     }
-    if (c === "`") return -1;
-    if (c === openCh) depth++;
-    else if (c === closeCh) depth--;
+    if (c === "`") {
+      if (!allowTemplateTypes) return -1;
+      const end = scanTemplateLiteralTypeEnd(src, i, depth + 1);
+      if (end === -1) return -2;
+      i = end;
+      continue;
+    }
+    if (c === openCh) nest++;
+    else if (c === closeCh) nest--;
     i++;
   }
-  return depth === 0 ? i : -1;
+  return nest === 0 ? i : -1;
 }
 
 /**
@@ -655,63 +703,84 @@ function consumeHeaderImport(src: string, afterImportPos: number): number {
 }
 
 /** Consumes a header `interface Name ... { ... }` declaration. */
-function consumeHeaderInterface(src: string, afterKeywordPos: number): number {
+function consumeHeaderInterface(src: string, afterKeywordPos: number): HeaderConsumeResult {
   let i = skipTriviaAt(src, afterKeywordPos).pos;
   const name = readIdentAt(src, i);
-  if (!name) return -1;
+  if (!name) return { pos: -1 };
   i = name.end;
   while (i < src.length) {
     i = skipTriviaAt(src, i).pos;
-    if (i >= src.length) return -1;
+    if (i >= src.length) return { pos: -1 };
     const ch = src[i]!;
     if (ch === "<") {
-      const end = consumeBalanced(src, i, "<", ">");
-      if (end === -1) return -1;
+      const end = consumeBalanced(src, i, "<", ">", 0, true);
+      if (end === -2) {
+        return {
+          pos: -1,
+          error: "Unterminated or overly nested template literal type in header interface.",
+          errorPos: i,
+        };
+      }
+      if (end === -1) return { pos: -1 };
       i = end;
       continue;
     }
     if (ch === "{") {
-      const end = consumeBalanced(src, i, "{", "}");
-      if (end === -1) return -1;
+      const end = consumeBalanced(src, i, "{", "}", 0, true);
+      if (end === -2) {
+        return {
+          pos: -1,
+          error: "Unterminated or overly nested template literal type in header interface.",
+          errorPos: i,
+        };
+      }
+      if (end === -1) return { pos: -1 };
       i = skipTriviaAt(src, end).pos;
       if (src[i] === ";") i++;
-      return i;
+      return { pos: i };
     }
-    if (ch === ";") return -1;
+    if (ch === ";") return { pos: -1 };
     i++;
   }
-  return -1;
+  return { pos: -1 };
 }
 
 /** Consumes a header `type Name [<...>] = <Type>;` alias declaration. */
-function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
+function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): HeaderConsumeResult {
   let i = skipTriviaAt(src, afterKeywordPos).pos;
   // Support `export type { ... } [from "..."]`
   if (src[i] === "{") {
     const end = consumeBalanced(src, i, "{", "}");
-    if (end === -1) return -1;
+    if (end < 0) return { pos: -1 };
     i = skipTriviaAt(src, end).pos;
     const maybeFrom = readIdentAt(src, i);
     if (maybeFrom?.name === "from") {
       i = skipTriviaAt(src, maybeFrom.end).pos;
-      if (src[i] !== '"' && src[i] !== "'") return -1;
+      if (src[i] !== '"' && src[i] !== "'") return { pos: -1 };
       const specEnd = scanQuotedStringEnd(src, i);
-      if (specEnd === -1) return -1;
+      if (specEnd === -1) return { pos: -1 };
       i = skipTriviaAt(src, specEnd).pos;
     }
     if (src[i] === ";") i++;
-    return i;
+    return { pos: i };
   }
 
   const name = readIdentAt(src, i);
-  if (!name) return -1;
+  if (!name) return { pos: -1 };
   i = skipTriviaAt(src, name.end).pos;
   if (src[i] === "<") {
-    const end = consumeBalanced(src, i, "<", ">");
-    if (end === -1) return -1;
+    const end = consumeBalanced(src, i, "<", ">", 0, true);
+    if (end === -2) {
+      return {
+        pos: -1,
+        error: "Unterminated or overly nested template literal type in header type alias.",
+        errorPos: i,
+      };
+    }
+    if (end === -1) return { pos: -1 };
     i = skipTriviaAt(src, end).pos;
   }
-  if (src[i] !== "=") return -1;
+  if (src[i] !== "=") return { pos: -1 };
   i++;
 
   let angle = 0;
@@ -721,21 +790,32 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
   while (i < src.length) {
     const triv = skipTriviaAt(src, i);
     i = triv.pos;
-    if (i >= src.length) return i;
+    if (i >= src.length) return { pos: i };
     const ch = src[i]!;
     if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
-      if (ch === ";") return i + 1;
+      if (ch === ";") return { pos: i + 1 };
       if (triv.sawNewline && !("|&?:.[".includes(ch) || src.startsWith("=>", i))) {
-        if (STATEMENT_START_RE.test(src.slice(i, i + 16))) return i;
+        if (STATEMENT_START_RE.test(src.slice(i, i + 16))) return { pos: i };
       }
     }
     if (ch === '"' || ch === "'") {
       const end = scanQuotedStringEnd(src, i);
-      if (end === -1) return -1;
+      if (end === -1) return { pos: -1 };
       i = end;
       continue;
     }
-    if (ch === "`") return -1;
+    if (ch === "`") {
+      const end = scanTemplateLiteralTypeEnd(src, i, 0);
+      if (end === -1) {
+        return {
+          pos: -1,
+          error: "Unterminated or overly nested template literal type in header type alias.",
+          errorPos: i,
+        };
+      }
+      i = end;
+      continue;
+    }
     if (ch === "=" && src[i + 1] === ">") {
       i += 2;
       continue;
@@ -750,7 +830,7 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
     else if (ch === "]" && bracket > 0) bracket--;
     i++;
   }
-  return i;
+  return { pos: i };
 }
 
 function scanTypeAnnotationUntilEquals(
@@ -884,16 +964,36 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     }
 
     if (kw.name === "interface") {
-      const nextPos = consumeHeaderInterface(source, kw.end);
-      if (nextPos === -1) break;
-      pos = nextPos;
+      const res = consumeHeaderInterface(source, kw.end);
+      if (res.error) {
+        const lc = lineColAt(source, res.errorPos ?? pos);
+        diagnostics.push({
+          path: "header",
+          code: "INVALID_HEADER_TYPE",
+          message: res.error,
+          ...lc,
+        });
+        break;
+      }
+      if (res.pos === -1) break;
+      pos = res.pos;
       continue;
     }
 
     if (kw.name === "type") {
-      const nextPos = consumeHeaderTypeAlias(source, kw.end);
-      if (nextPos === -1) break;
-      pos = nextPos;
+      const res = consumeHeaderTypeAlias(source, kw.end);
+      if (res.error) {
+        const lc = lineColAt(source, res.errorPos ?? pos);
+        diagnostics.push({
+          path: "header",
+          code: "INVALID_HEADER_TYPE",
+          message: res.error,
+          ...lc,
+        });
+        break;
+      }
+      if (res.pos === -1) break;
+      pos = res.pos;
       continue;
     }
 
@@ -908,15 +1008,35 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
 
     // `export type ...` / `export interface ...` stay inside the header prologue.
     if (sub && !sub.hasEscape && sub.name === "type") {
-      const nextPos = consumeHeaderTypeAlias(source, sub.end);
-      if (nextPos === -1) break;
-      pos = nextPos;
+      const res = consumeHeaderTypeAlias(source, sub.end);
+      if (res.error) {
+        const lc = lineColAt(source, res.errorPos ?? pos);
+        diagnostics.push({
+          path: "header",
+          code: "INVALID_HEADER_TYPE",
+          message: res.error,
+          ...lc,
+        });
+        break;
+      }
+      if (res.pos === -1) break;
+      pos = res.pos;
       continue;
     }
     if (sub && !sub.hasEscape && sub.name === "interface") {
-      const nextPos = consumeHeaderInterface(source, sub.end);
-      if (nextPos === -1) break;
-      pos = nextPos;
+      const res = consumeHeaderInterface(source, sub.end);
+      if (res.error) {
+        const lc = lineColAt(source, res.errorPos ?? pos);
+        diagnostics.push({
+          path: "header",
+          code: "INVALID_HEADER_TYPE",
+          message: res.error,
+          ...lc,
+        });
+        break;
+      }
+      if (res.pos === -1) break;
+      pos = res.pos;
       continue;
     }
 

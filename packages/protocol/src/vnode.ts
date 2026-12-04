@@ -187,7 +187,16 @@ export interface VNodeLimits {
   readonly maxNodes?: number;
 }
 
+const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
+  "id",
+  "clipPath",
+  "fill",
+  "stroke",
+  "stopColor",
+]);
+
 function isSafeSvgPropValue(key: string, value: unknown): boolean {
+  if (STRING_ONLY_SVG_PROPS.has(key) && typeof value !== "string") return false;
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value === "boolean") return true;
   if (typeof value !== "string") return false;

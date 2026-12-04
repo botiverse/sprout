@@ -1,4 +1,5 @@
 import { transform } from "sucrase";
+import { assertSucraseSafeComplexity } from "./complexity.js";
 import { extractSproutDeclaration } from "./extract.js";
 import type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
 
@@ -41,6 +42,7 @@ export function compileStrict(source: string): string {
   if (source.length > MAX_SOURCE_BYTES) {
     throw new RangeError(`Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`);
   }
+  assertSucraseSafeComplexity(source);
 
   const result = transform(source, {
     transforms: ["typescript", "jsx", "imports"],

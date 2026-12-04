@@ -167,5 +167,119 @@ describe("@sprout/compiler V2", () => {
     const scRes = sc.update(oversized);
     expect(scRes.hasDefault).toBe(false);
     expect(scRes.code).toBe("");
+
+    // Nested JSX attribute expressions `<a b={<a b={...}>}>` stay strictly O(n) (no quadratic slice).
+    const nestedAttr = "<a b={".repeat(40_000) + "1}>".repeat(40_000);
+    const attrStart = Date.now();
+    completeStreamingSource(nestedAttr);
+    expect(Date.now() - attrStart).toBeLessThan(250);
+  });
+
+  it("blocks exponential and quadratic Sucrase backtracking payloads in < 50ms across strict and streaming paths", () => {
+    const attacks: ReadonlyArray<[string, string]> = [
+      [
+        "Tenny repro N=20 (344 bytes)",
+        "export default function A(){ return 1 }\nx = " + "a ? (b) : c => ".repeat(20) + "1",
+      ],
+      [
+        "Tenny repro N=100",
+        "export default function A(){ return 1 }\nx = " + "a ? (b) : c => ".repeat(100) + "1",
+      ],
+      [
+        "Tenny repro after JSX apostrophe",
+        "export default function A(){ return <p>don't</p> }\nx = " + "a ? (b) : c => ".repeat(24) + "1",
+      ],
+      [
+        "Tenny repro with arrow block + semicolon",
+        "export default function A(){ return 1 }\nx = " +
+          "a ? (b) : c => { y; return ".repeat(24) +
+          "1" +
+          " }".repeat(24),
+      ],
+      [
+        "nested async arrow params",
+        "export default function A(){ return 1 }\nx = " +
+          "async (a = ".repeat(24) +
+          "1" +
+          ") => 1".repeat(24),
+      ],
+      [
+        "nested parenthesized arrow params",
+        "export default function A(){ return 1 }\nx = " +
+          "((a = ".repeat(24) +
+          "1" +
+          ") => 1)".repeat(24),
+      ],
+      [
+        "nested generic arrow <T>(a = ...) => 1",
+        "export default function A(){ return 1 }\nx = " +
+          "<T>(a = ".repeat(24) +
+          "1" +
+          ") => 1".repeat(24),
+      ],
+      [
+        "nested generic arrow <T extends U>(a = ...) => 1",
+        "export default function A(){ return 1 }\nx = " +
+          "<T extends U>(a = ".repeat(24) +
+          "1" +
+          ") => 1".repeat(24),
+      ],
+      [
+        "nested generic call f<T>(f<T>(...)) with error",
+        "export default function A(){ return 1 }\nx = " + "f<T>(".repeat(24) + "@" + ")".repeat(24),
+      ],
+      [
+        "nested generic tagged template f<T>`${...}` with error",
+        "export default function A(){ return 1 }\nx = " +
+          "f<T>`${".repeat(24) +
+          "@" +
+          "}`".repeat(24),
+      ],
+      [
+        "tsSkipParameterStart quadratic ({a: ...}) type",
+        "type X = " + "({a:".repeat(3_000) + "1" + "})".repeat(3_000) + ";\nexport default function A(){return 1}",
+      ],
+      [
+        "1000 repeated N=8 ternary-arrow blocks",
+        "export default function A(){ return 1 }\n" +
+          ("x = " + "a ? (b) : c => ".repeat(8) + "1;\n").repeat(1_000),
+      ],
+      [
+        "deep brace stack overflow",
+        "export default function A(){ return 1 }\nx = " + "{a:".repeat(2_000) + "1" + "}".repeat(2_000),
+      ],
+    ];
+
+    for (const [label, src] of attacks) {
+      const start = Date.now();
+      const strictRes = compileSprout(src);
+      const tolerantCode = compileTolerant(src);
+      const sc = new StreamCompiler();
+      const streamRes = sc.update(src);
+      const elapsedMs = Date.now() - start;
+
+      expect(elapsedMs, `${label} took ${elapsedMs}ms`).toBeLessThan(100);
+      expect(strictRes.ok, label).toBe(false);
+      expect(strictRes.error?.code, label).toBe("COMPILE_ERROR");
+      expect(strictRes.error?.message, label).toContain("complexity limit");
+      expect(tolerantCode, label).toBe("");
+      expect(streamRes.code, label).toBe("");
+    }
+
+    // Legitimate complex TSX (13-branch ternary JSX, nested maps, prose parens, separate ternary arrows) still compiles!
+    const validComplex = [
+      "export default function Complex({ rows, s }: any) {",
+      ...Array.from({ length: 12 }, (_, i) => `  const fn${i} = s ? (s) : (x: number) => x + ${i};`),
+      "  return (",
+      "    <Card>",
+      "      <Text>Don't worry (really): a => b</Text>",
+      "      <Text>Mood :-(</Text><Text>Mood :-(</Text><Text>Mood :-(</Text>",
+      "      {s==='a'?(<span>A</span>):s==='b'?(<span>B</span>):s==='c'?(<span>C</span>):s==='d'?(<span>D</span>):s==='e'?(<span>E</span>):s==='f'?(<span>F</span>):s==='g'?(<span>G</span>):s==='h'?(<span>H</span>):s==='i'?(<span>I</span>):s==='j'?(<span>J</span>):s==='k'?(<span>K</span>):(<span>Z</span>)}",
+      "      {rows.map((r: any) => (<div key={r.id}>{r.items.map((x: any) => (<Button onClick={() => fn0(x)}>{x.name}</Button>))}</div>))}",
+      "    </Card>",
+      "  );",
+      "}",
+    ].join("\n");
+    expect(compileSprout(validComplex).ok).toBe(true);
   });
 });

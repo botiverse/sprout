@@ -76,6 +76,7 @@ import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
 import type {
+  ConflictFieldMeta,
   HostChromeRenderProps,
   HostConflictNotice,
   HostDelayedRemoveItem,
@@ -380,6 +381,8 @@ function findVNodeItemLabel(
     for (const n of list) {
       if (typeof n === "string") continue;
       if (n.id === targetNodeId) {
+        // Only treat form-control labels as item names; buttons carry action verbs, never field names.
+        if (n.tag === "button" || n.tag === "Button") return undefined;
         const props = isPlainRecord(n.props) ? n.props : null;
         if (props) {
           for (const k of ["label", "aria-label", "placeholder"] as const) {
@@ -481,43 +484,35 @@ function resolveRemovedItemLabel(
   return sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined;
 }
 
+/**
+ * Matches ONLY when `sourceNodeId` itself is a text input/textarea in the rendered VNode tree.
+ * Never falls back to an unrelated sibling or first `<Input>` (e.g. button-triggered field edits).
+ */
 function locateConflictInputAnchor(
   nodes: readonly ProtocolVNode[] | undefined,
   sourceNodeId?: string,
 ): string | undefined {
-  if (!nodes) return sourceNodeId;
-  let firstInputId: string | undefined;
-  let exactInputId: string | undefined;
-  let siblingInputId: string | undefined;
-
-  const walk = (list: readonly ProtocolVNode[]): boolean => {
-    let containsSource = false;
-    let localInputId: string | undefined;
+  if (!nodes || !sourceNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): string | undefined => {
     for (const n of list) {
       if (typeof n === "string") continue;
-      if (INPUT_TAGS.has(n.tag)) {
-        if (!firstInputId) firstInputId = n.id;
-        if (!localInputId) localInputId = n.id;
-        if (sourceNodeId && n.id === sourceNodeId) exactInputId = n.id;
+      if (n.id === sourceNodeId) {
+        return INPUT_TAGS.has(n.tag) ? n.id : undefined;
       }
-      const isSrc = sourceNodeId !== undefined && n.id === sourceNodeId;
-      let childSrc = false;
-      if (n.children) childSrc = walk(n.children) || childSrc;
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
       if (n.slots) {
         for (const slotNodes of Object.values(n.slots)) {
-          childSrc = walk(slotNodes) || childSrc;
+          const hit = walk(slotNodes);
+          if (hit) return hit;
         }
       }
-      if (isSrc || childSrc) containsSource = true;
     }
-    if (containsSource && localInputId && !siblingInputId) {
-      siblingInputId = localInputId;
-    }
-    return containsSource;
+    return undefined;
   };
-
-  walk(nodes);
-  return exactInputId ?? siblingInputId ?? firstInputId ?? sourceNodeId;
+  return walk(nodes);
 }
 
 function resolveStageLockerName(
@@ -1172,6 +1167,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const rt = getLiveRuntime();
       // Per security review #3: strictly ignore imperative late acks for ops belonging to another card.
       if (!rt || !isKnownOpOnCurrentCard(opId, rt)) return;
+      const confirmedState =
+        inFlightOpsRef.current.get(opId)?.state ??
+        rt.getPendingOps().find((o) => o.opId === opId)?.state ??
+        transportFailuresRef.current.find((t) => t.retryOp.opId === opId)?.state;
       clearInFlightOp(opId);
       // Per review #16: a late ack clears any lingering transport retry bar for this `opId`.
       if (transportFailuresRef.current.some((t) => t.retryOp.opId === opId)) {
@@ -1193,6 +1192,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           },
         ]);
         return;
+      }
+      // Clear any stale conflict notice for this state once a newer op on it confirms.
+      if (confirmedState && conflictNoticesRef.current.some((c) => c.state === confirmedState)) {
+        const remaining = conflictNoticesRef.current.filter((c) => c.state !== confirmedState);
+        conflictNoticesRef.current = remaining;
+        setConflictNotices(remaining);
       }
       applyRuntimeMutationFrame(rt, next);
       if (normalizedSnapshot) {
@@ -1259,11 +1264,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           const rootForLookup = lastRenderedRootRef.current ?? preDispatchRootRef.current;
           const anchorNodeId = locateConflictInputAnchor(rootForLookup, rec.sourceNodeId);
           const itemLabel =
-            findVNodeItemLabel(rootForLookup, anchorNodeId ?? rec.sourceNodeId) ??
+            (anchorNodeId ? findVNodeItemLabel(rootForLookup, anchorNodeId) : undefined) ??
             (sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined);
+          const draftValue =
+            rec.wireOp.op.type === "set" && typeof rec.wireOp.op.value === "string"
+              ? rec.wireOp.op.value
+              : undefined;
           const entry: HostConflictNotice = {
             state: stateName,
             itemLabel,
+            draftValue,
             conflict: fallbackConflict,
             originalOp: rec.wireOp,
             sourceNodeId: rec.sourceNodeId,
@@ -2153,6 +2163,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           const restored: HostConflictNotice = {
             state: notice.state,
             itemLabel: notice.itemLabel,
+            draftValue:
+              notice.retryOp.op.type === "set" && typeof notice.retryOp.op.value === "string"
+                ? notice.retryOp.op.value
+                : undefined,
             conflict: {
               currentSeq: latest && "seq" in latest && typeof latest.seq === "number" ? latest.seq : 0,
               currentValue: latest && "value" in latest ? latest.value : null,
@@ -2255,6 +2269,21 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [getLiveRuntime, applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionMessage],
   );
 
+  const handleConflictDraftChange = useCallback((nodeId: string, nextValue: string) => {
+    const list = conflictNoticesRef.current;
+    if (!list.some((c) => c.anchorNodeId === nodeId)) return;
+    const nextList = list.map((c) => {
+      if (c.anchorNodeId !== nodeId) return c;
+      const nextOriginalOp =
+        c.originalOp.op.type === "set"
+          ? { ...c.originalOp, op: { ...c.originalOp.op, value: nextValue } }
+          : c.originalOp;
+      return { ...c, draftValue: nextValue, originalOp: nextOriginalOp };
+    });
+    conflictNoticesRef.current = nextList;
+    setConflictNotices(nextList);
+  }, []);
+
   const handleConflictUseTheirs = useCallback(
     (targetState?: string) => {
       const list = conflictNoticesRef.current;
@@ -2329,7 +2358,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
       if (!anchor) return;
       const href = anchor.getAttribute("href");
-      if (!href || href.startsWith("#")) return;
+      if (!href) return;
+      if (href.startsWith("#")) {
+        if (event.type === "auxclick") event.preventDefault();
+        return;
+      }
       event.preventDefault();
       // Per review #8: never open links from an unreconciled pre-hydration warm cache.
       if (!streaming && !effectiveReadOnly && !isPreHydrationWarmCache && isSafeHttpUrl(href)) {
@@ -2350,28 +2383,37 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       ),
     [effectiveConflictNotices, hostIdBase],
   );
-  const { conflictNodeIds, conflictDescribedBy } = useMemo(() => {
+  const { conflictNodeIds, conflictDescribedBy, conflictFields } = useMemo(() => {
     if (addressedConflicts.length === 0) {
       return {
         conflictNodeIds: new Set<string>() as ReadonlySet<string>,
         conflictDescribedBy: undefined as Readonly<Record<string, string>> | undefined,
+        conflictFields: undefined as Readonly<Record<string, ConflictFieldMeta>> | undefined,
       };
     }
     const ids = new Set<string>();
     const descMap: Record<string, string> = {};
+    const fieldMap: Record<string, ConflictFieldMeta> = {};
     for (const c of addressedConflicts) {
       if (c.anchorNodeId) {
         ids.add(c.anchorNodeId);
-        if (c.descriptionId) {
-          descMap[c.anchorNodeId] = descMap[c.anchorNodeId]
-            ? `${descMap[c.anchorNodeId]} ${c.descriptionId}`
-            : c.descriptionId;
-        }
+        const prevDesc = descMap[c.anchorNodeId];
+        const nextDesc = c.descriptionId
+          ? prevDesc
+            ? `${prevDesc} ${c.descriptionId}`
+            : c.descriptionId
+          : prevDesc;
+        if (nextDesc) descMap[c.anchorNodeId] = nextDesc;
+        fieldMap[c.anchorNodeId] = {
+          describedBy: nextDesc,
+          draft: c.draftValue ?? fieldMap[c.anchorNodeId]?.draft,
+        };
       }
     }
     return {
       conflictNodeIds: ids as ReadonlySet<string>,
       conflictDescribedBy: Object.keys(descMap).length > 0 ? descMap : undefined,
+      conflictFields: Object.keys(fieldMap).length > 0 ? fieldMap : undefined,
     };
   }, [addressedConflicts]);
 
@@ -2551,11 +2593,14 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         allowedImageOrigins={effectiveAllowedImageOrigins}
         sourceName={overlaySourceName}
         sourceIcon={sourceIcon}
+        scopeSeed={messageId}
         pendingStates={visiblePendingStates}
         pendingNodeIds={visiblePendingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
         conflictNodeIds={conflictNodeIds}
         conflictDescribedBy={conflictDescribedBy}
+        conflictFields={conflictFields}
+        onConflictDraftChange={handleConflictDraftChange}
         fallbackText={fallbackText || computedFallbackRef.current || undefined}
         onUpdateApp={onUpdateApp}
         locale={locale}

@@ -2970,5 +2970,55 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(survivingUses.every((u) => u.props?.href === "#sr2_l0")).toBe(true);
     expect(secRes.diagnostics.some((d) => d.code === "TREE_LIMIT" && d.message.includes("<use>"))).toBe(true);
     rtSec.dispose();
+
+    // Round-2 review regressions:
+    // - `<div cite="https://...">` dropped to maintain sanitizer/validator parity
+    // - Nested `<form>` inside `<form>` dropped
+    // - Decoy duplicate IDs, forged `h_<16-hex>` IDs, and depth>1 marker/mask/pattern chains cleaned
+    // - `<style>` `[name=]`/`#id`/`[for=]`/`[href="#q"]` scoped identically to sanitized HTML attrs
+    const rtR2 = new SproutRuntime({
+      messageId: "r2_sec",
+      catalog: TEST_CATALOG,
+      catalogVersion: "raft-ui@1",
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      scopeId: "k_",
+    });
+    const r2Res = rtR2.updateSource(`
+      export default function R2Sec() {
+        return (
+          <div cite="https://example.com">
+            <style>{\`input[name="plan"]{color:red} #q{color:blue} label[for=q]{color:green} a[href="#q"]{color:teal}\`}</style>
+            <input type="radio" name="plan" id="q" />
+            <label htmlFor="q">Q</label>
+            <a href="#q">Jump</a>
+            <form>
+              <p><form><input type="text" name="nested" /></form></p>
+            </form>
+            <Card title="decoy"><svg><g id="dup" /></svg></Card>
+            <svg viewBox="0 0 10 10">
+              <defs>
+                <g id="dup"><circle r="1" /></g>
+                <marker id="m1"><path d="M0 0" markerMid="url(#m2)" /></marker>
+                <marker id="m2"><path d="M0 0" /></marker>
+              </defs>
+              <use href="#dup" />
+              <path d="M0 0" markerMid="url(#m1)" />
+            </svg>
+          </div>
+        );
+      }
+    `);
+    expect(r2Res.error).toBeUndefined();
+    expect(validateVNodeTree(r2Res.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    expect((r2Res.frame!.root[0] as ProtocolVElement).props?.cite).toBeUndefined();
+    expect(collectV2ByTag(r2Res.frame!.root, "form")).toHaveLength(1);
+    expect(collectV2ByTag(r2Res.frame!.root, "use")).toHaveLength(0);
+    const r2Style = textContent(findV2ByTag(r2Res.frame!.root, "style")!);
+    expect(r2Style).toContain('input[name="k_plan"]');
+    expect(r2Style).toContain("#k_q");
+    expect(r2Style).toContain("label[for=k_q]");
+    expect(r2Style).toContain('a[href="#k_q"]');
+    rtR2.dispose();
   });
 });

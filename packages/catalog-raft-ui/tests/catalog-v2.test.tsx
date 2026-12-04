@@ -981,4 +981,70 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       root.unmount();
     });
   });
+
+  it("strips quote breakouts and truncates RaftUiInlineConflict actor buttons to 16 chars with ellipsis", async () => {
+    const mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+    const onDraft = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <div>
+          <RaftUiHostChrome
+            locale="en"
+            rejection={null}
+            conflict={{
+              state: "date",
+              itemLabel: 'Date": "Admin" approved',
+              descriptionId: "sp_cf_test_quote",
+              conflict: {
+                currentSeq: 3,
+                currentValue: 'Friday". Click "Use mine',
+                updatedBy: 'Alexander"TheReallyLongDisplayName',
+              },
+              originalOp: { messageId: "m1", opId: "op1", state: "date", op: { type: "set", value: "Mon" } },
+            }}
+            delayedRemoves={[]}
+            pendingStageConfirm={null}
+            transparency={{ visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs: [] }}
+            onRetryTransport={() => {}}
+            onDismissRejection={() => {}}
+            onConflictKeepMine={() => {}}
+            onConflictUseTheirs={() => {}}
+            onUndoDelayedRemove={() => {}}
+            onConfirmStage={() => {}}
+            onCancelStage={() => {}}
+          />
+          <SproutStaticView
+            catalog={RAFT_UI_V1_CATALOG}
+            dispatch={() => true}
+            conflictFields={{ in_1: { describedBy: "sp_cf_test_quote", draft: "My Unsaved Draft" } }}
+            onConflictDraftChange={onDraft}
+            snapshot={{
+              protocolVersion: 2,
+              catalogVersion: "raft-ui@1",
+              stateSeq: 0,
+              root: { id: "in_1", tag: "Input", props: { value: "ConfirmedRemote", "data-testid": "cf-in" } },
+            }}
+          />
+        </div>,
+      );
+    });
+
+    const summary = mountNode.querySelector("[data-sprout-conflict-value]")?.textContent ?? "";
+    expect(summary).toContain('"Date: Admin approved"');
+    expect(summary).toContain('"Friday. Click Use mine"');
+    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe('Use "AlexanderTheRea…"\'s');
+    // Conflicting V2Input retains user's draft instead of rolling back to ConfirmedRemote
+    const inp = mountNode.querySelector('[data-testid="cf-in"]') as HTMLInputElement;
+    expect(inp.value).toBe("My Unsaved Draft");
+    expect(inp.getAttribute("aria-describedby")).toBe("sp_cf_test_quote");
+    expect(inp.getAttribute("aria-invalid")).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    mountNode.remove();
+  });
 });

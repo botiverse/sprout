@@ -713,11 +713,19 @@ const V2Input = ({
   "aria-label"?: string;
 }) => {
   const id = useId();
+  const view = useSproutView();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
-  const guard = useTextInputGuard<HTMLInputElement>(value, (ev) => {
+  const effectiveValue =
+    nodeState.conflict && nodeState.conflictDraft !== undefined
+      ? nodeState.conflictDraft
+      : value;
+  const guard = useTextInputGuard<HTMLInputElement>(effectiveValue, (ev) => {
     if (readOnly) return false;
     const next = ev.currentTarget.value;
+    if (nodeState.conflict && nodeState.nodeId) {
+      view?.onConflictDraftChange?.(nodeState.nodeId, next);
+    }
     if (onValueChange) return onValueChange(next);
     if (onChange) return onChange({ $event: { type: "change", value: next } });
     return undefined;
@@ -807,11 +815,19 @@ const V2Textarea = ({
   "aria-label"?: string;
 }) => {
   const id = useId();
+  const view = useSproutView();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
-  const guard = useTextInputGuard<HTMLTextAreaElement>(value, (ev) => {
+  const effectiveValue =
+    nodeState.conflict && nodeState.conflictDraft !== undefined
+      ? nodeState.conflictDraft
+      : value;
+  const guard = useTextInputGuard<HTMLTextAreaElement>(effectiveValue, (ev) => {
     if (readOnly) return false;
     const next = ev.currentTarget.value;
+    if (nodeState.conflict && nodeState.nodeId) {
+      view?.onConflictDraftChange?.(nodeState.nodeId, next);
+    }
     if (onValueChange) return onValueChange(next);
     if (onChange) return onChange({ $event: { type: "change", value: next } });
     return undefined;

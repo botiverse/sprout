@@ -7,13 +7,11 @@ import type { ChangeEvent, CompositionEvent, FormEvent, ReactNode, SyntheticEven
 import {
   ALLOWED_HTML_TAGS,
   CONTROLLED_SVG_TAGS,
-  TEXT_ONLY_HTML_TAGS,
-  VOID_HTML_TAGS,
   bindVNodeEvents,
+  capVNodeProps,
   extractVNodeEventArgument,
   isPlainObject as isPlain,
   isVNodeParentAllowed,
-  measureVNodePropChars,
   prepareCatalogRenderProps,
   prepareHtmlRenderProps,
   prepareSvgRenderProps,
@@ -25,10 +23,12 @@ import type {
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   StaticEventLike,
+  SvgRefAnalysis,
   VNodeCatalogPolicy,
 } from "@sprout/protocol";
 import { DEFAULT_NODE_STATE, SproutNodeContext, nextSvgScopePrefix } from "./context";
 import type {
+  ConflictFieldMeta,
   SproutCatalog,
   StaticEventArgument,
   V2ComponentMap,
@@ -51,6 +51,10 @@ export interface RenderStaticTreeOptions {
   readonly conflictNodeIds?: ReadonlySet<string>;
   /** Optional map of conflicting field node ID -> out-of-box host conflict explanation element ID (`aria-describedby`). */
   readonly conflictDescribedBy?: Readonly<Record<string, string>>;
+  /** Optional map of conflicting field node ID -> `aria-describedby` + preserved user draft text. */
+  readonly conflictFields?: Readonly<Record<string, ConflictFieldMeta>>;
+  /** Called when the user edits a conflicting text field so `"Use mine"` sends live input text. */
+  readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
   readonly maxDepth?: number;
   readonly maxNodes?: number;
   readonly renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
@@ -61,7 +65,6 @@ const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
 const SAFE_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const MAX_TEXT_NODE_CHARS = 16_384;
 const MAX_FRAME_TEXT_CHARS = 131_072;
-const MAX_FRAME_PROP_CHARS = 262_144;
 
 export function extractStaticEventArgument(event: StaticEventLike): StaticEventArgument {
   return extractVNodeEventArgument(event) as StaticEventArgument;
@@ -71,37 +74,19 @@ interface WalkState {
   n: number;
   tc: number;
   pc: number;
-  readonly kf: readonly string[];
-  readonly uu: WeakSet<object>;
-  readonly pre: string;
-  readonly img?: readonly string[];
+  readonly sr: SvgRefAnalysis;
+  readonly bo: { readonly scopePrefix: string; readonly keyframes: readonly string[]; readonly svgRefs: SvgRefAnalysis };
   readonly mn: number;
   readonly md: number;
   readonly pol: VNodeCatalogPolicy;
   readonly cmp: V2ComponentMap;
   readonly ro: boolean;
   readonly lb: boolean;
-  readonly dsp?: V2EventDispatcher;
-  readonly p?: ReadonlySet<string>;
-  readonly sp?: ReadonlySet<string>;
-  readonly cf?: ReadonlySet<string>;
-  readonly cd?: Readonly<Record<string, string>>;
-  readonly rn?: (code: string, message: string, nodeId: string) => ReactNode;
-}
-
-function copyBoundedProps(src: Record<string, unknown>, id: string, st: WalkState): Record<string, unknown> {
-  const out: Record<string, unknown> = { key: id };
-  for (const [k, v] of Object.entries(src)) {
-    const chars = measureVNodePropChars(v);
-    if (st.pc + chars > MAX_FRAME_PROP_CHARS) continue;
-    st.pc += chars;
-    out[k] = v;
-  }
-  return out;
+  readonly o: RenderStaticTreeOptions;
 }
 
 function wireEvents(rawEvents: unknown, id: string, st: WalkState) {
-  return st.ro ? {} : bindVNodeEvents(rawEvents, id, st.dsp);
+  return st.ro ? {} : bindVNodeEvents(rawEvents, id, st.o.dispatch);
 }
 
 function takeText(s: string, max: number, st: WalkState): string {
@@ -126,22 +111,21 @@ function collectText(rawKids: readonly ProtocolVNode[] | undefined, st: WalkStat
   return out;
 }
 
+function readNodeMeta(id: string, st: WalkState) {
+  const { pendingNodeIds, stagePendingNodeIds, conflictNodeIds, conflictDescribedBy: cd, conflictFields } = st.o;
+  const pending = pendingNodeIds?.has(id) === true;
+  const stagePending = stagePendingNodeIds?.has(id) === true;
+  const fm = conflictFields?.[id];
+  const conflictDescribedBy = fm?.describedBy ?? cd?.[id];
+  const conflict = conflictNodeIds?.has(id) === true || fm !== undefined || Boolean(conflictDescribedBy);
+  return { nodeId: id, pending, stagePending, conflict, conflictDescribedBy, conflictDraft: fm?.draft };
+}
+
 function wrapMeta(element: ReactNode, id: string, st: WalkState): ReactNode {
-  const pending = st.p?.has(id) === true;
-  const stagePending = st.sp?.has(id) === true;
-  const conflictDescribedBy = st.cd?.[id];
-  const conflict = st.cf?.has(id) === true || Boolean(conflictDescribedBy);
-  // Always keep a stable `SproutNodeContext.Provider` wrapper so toggling pending/conflict
-  // never unmounts stateful controls (preserving input focus, IME composition, and conflict drafts).
+  const m = readNodeMeta(id, st);
   return createElement(
     SproutNodeContext.Provider,
-    {
-      key: id,
-      value:
-        pending || stagePending || conflict
-          ? { nodeId: id, pending, stagePending, conflict, conflictDescribedBy }
-          : DEFAULT_NODE_STATE,
-    },
+    { key: id, value: m.pending || m.stagePending || m.conflict ? m : DEFAULT_NODE_STATE },
     element,
   );
 }
@@ -199,59 +183,54 @@ function renderNode(
 
   if (CONTROLLED_SVG_TAGS.has(tag)) {
     if (tag !== "svg" && !inSvg) return null;
-    if (tag === "use" && st.uu.has(el)) return null;
-    const svgProps = copyBoundedProps(
-      prepareSvgRenderProps(tag, rawProps, {
-        scopePrefix: st.pre,
-        keyframes: st.kf,
-        prevalidated,
-        policy: st.pol,
-        id,
-      }),
+    if (tag === "use" && st.sr.unsafeUseNodes.has(el)) return null;
+    const svgProps = capVNodeProps(
+      prepareSvgRenderProps(tag, rawProps, { ...st.bo, prevalidated, policy: st.pol, id, node: el }),
       id,
       st,
     );
     Object.assign(svgProps, wireEvents(el.events, id, st));
-    const kids = renderKids(rawKids, depth, st, prevalidated, true, null, ancestors, null);
-    return createElement(tag, svgProps, ...kids);
+    return createElement(tag, svgProps, ...renderKids(rawKids, depth, st, prevalidated, true, null, ancestors, null));
   }
 
   if (inSvg) return null;
 
   if (ALLOWED_HTML_TAGS.has(tag)) {
+    const inForm = ancestors.includes("form");
+    if (tag === "form" && inForm) return null;
     if (tag === "style") {
-      const css = scopeStyleChildren(rawKids, st.pre);
+      const css = scopeStyleChildren(rawKids, st.bo.scopePrefix, st.sr.blockedStyleUrlIds.get(el));
       if (!css || st.tc + css.length > MAX_FRAME_TEXT_CHARS) return null;
       st.tc += css.length;
       return createElement("style", { key: id }, css);
     }
     const prep = prepareHtmlRenderProps(tag, rawProps, {
-      scopePrefix: st.pre,
-      keyframes: st.kf,
+      ...st.bo,
       readOnly: st.ro,
       linksBlocked: st.lb,
-      inForm: ancestors.includes("form"),
-      allowedImageOrigins: st.img,
+      inForm,
+      allowedImageOrigins: st.o.allowedImageOrigins,
+      node: el,
     });
     if (prep.dropElement) return null;
     if (prep.blockedImage && tag === "img") {
-      return createElement(
-        "span",
-        { key: id, "data-sprout-readonly-media": "", role: prep.imageAlt ? "img" : undefined, "aria-label": prep.imageAlt || undefined },
-        prep.imageAlt,
-      );
+      const alt = prep.imageAlt;
+      return createElement("span", { key: id, "data-sprout-readonly-media": "", role: alt ? "img" : undefined, "aria-label": alt || undefined }, alt);
     }
-    const htmlProps = copyBoundedProps(prep.props, id, st);
-    if (st.p?.has(id) || st.sp?.has(id)) {
-      htmlProps["data-sprout-pending"] = "";
-    }
-    const descId = st.cd?.[id];
-    if ((tag === "input" || tag === "textarea") && (st.cf?.has(id) || descId)) {
+    const htmlProps = capVNodeProps(prep.props, id, st);
+    const nm = readNodeMeta(id, st);
+    if (nm.pending || nm.stagePending) htmlProps["data-sprout-pending"] = "";
+    const inConflict = (tag === "input" || tag === "textarea") && nm.conflict;
+    if (inConflict) {
       htmlProps["data-sprout-conflict-field"] = "";
-      if (descId) {
+      if (nm.conflictDescribedBy) {
         htmlProps["aria-describedby"] = htmlProps["aria-describedby"]
-          ? `${htmlProps["aria-describedby"]} ${descId}`
-          : descId;
+          ? `${htmlProps["aria-describedby"]} ${nm.conflictDescribedBy}`
+          : nm.conflictDescribedBy;
+      }
+      if (nm.conflictDraft !== undefined) {
+        htmlProps.value = nm.conflictDraft;
+        delete htmlProps.defaultValue;
       }
     }
     const handlers = wireEvents(el.events, id, st);
@@ -259,34 +238,38 @@ function renderNode(
       const sub = handlers.onSubmit;
       handlers.onSubmit = (ev: unknown) => {
         (ev as SyntheticEvent | undefined)?.preventDefault?.();
+        (ev as SyntheticEvent | undefined)?.stopPropagation?.();
         return sub?.(ev);
       };
     }
     if (prep.isTextInput) {
       const textTag = tag as "input" | "textarea";
-      const def = textTag === "textarea" && htmlProps.value === undefined && htmlProps.defaultValue === undefined ? collectText(rawKids, st) : "";
-      if (st.ro) {
-        return createElement(textTag, { ...htmlProps, disabled: true, readOnly: true, tabIndex: -1, ...(def ? { defaultValue: def } : undefined) });
+      if (textTag === "textarea" && htmlProps.value === undefined && htmlProps.defaultValue === undefined) {
+        const def = collectText(rawKids, st);
+        if (def) htmlProps.defaultValue = def;
       }
+      if (st.ro) return createElement(textTag, { ...htmlProps, readOnly: true });
       const { onChange, onInput, ...rest } = handlers;
-      const attrs: Record<string, unknown> = { ...htmlProps, ...rest, ...(def ? { defaultValue: def } : undefined) };
+      const attrs: Record<string, unknown> = { ...htmlProps, ...rest };
       delete attrs.key;
+      const cdc = inConflict ? st.o.onConflictDraftChange : undefined;
       return createElement(GuardedTextInput, {
         key: id,
         tag: textTag,
         attributes: attrs,
-        onChange: onChange as ((e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement> | CompositionEvent<HTMLInputElement | HTMLTextAreaElement>) => boolean | void) | undefined,
+        onChange: cdc
+          ? (e) => (cdc(id, e.currentTarget.value), (onChange as ((ev: typeof e) => boolean | void) | undefined)?.(e))
+          : (onChange as ((e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement> | CompositionEvent<HTMLInputElement | HTMLTextAreaElement>) => boolean | void) | undefined),
         onInput: onInput as ((e: FormEvent<HTMLInputElement | HTMLTextAreaElement> | CompositionEvent<HTMLInputElement | HTMLTextAreaElement>) => boolean | void) | undefined,
       });
     }
     Object.assign(htmlProps, handlers);
-    if (VOID_HTML_TAGS.has(tag)) return createElement(tag, htmlProps);
-    if (TEXT_ONLY_HTML_TAGS.has(tag)) {
+    if (prep.isVoid) return createElement(tag, htmlProps);
+    if (prep.isTextOnly) {
       const txt = collectText(rawKids, st);
       return txt ? createElement(tag, htmlProps, txt) : createElement(tag, htmlProps);
     }
-    const kids = renderKids(rawKids, depth, st, prevalidated, false, tag, [...ancestors, tag], null);
-    return createElement(tag, htmlProps, ...kids);
+    return createElement(tag, htmlProps, ...renderKids(rawKids, depth, st, prevalidated, false, tag, [...ancestors, tag], null));
   }
 
   const schemaMap = Object.hasOwn(st.pol, tag) && isPlain(st.pol[tag]) ? st.pol[tag]! : null;
@@ -294,35 +277,15 @@ function renderNode(
   if (!Comp || !schemaMap) {
     if (!PASCAL_RE.test(tag)) return null;
     const msg = `<${tag}> is not available`;
-    if (st.rn) return st.rn("UNSUPPORTED_COMPONENT", msg, id);
-    return createElement(
-      "span",
-      { key: id, "data-sprout-notice": "", "data-code": "UNSUPPORTED_COMPONENT" },
-      msg,
-    );
+    return st.o.renderNotice ? st.o.renderNotice("UNSUPPORTED_COMPONENT", msg, id) : createElement("span", { key: id, "data-sprout-notice": "", "data-code": "UNSUPPORTED_COMPONENT" }, msg);
   }
 
   if (!isVNodeParentAllowed(schemaMap, parentTag, ancestors)) return null;
 
   const nextAncestors = [...ancestors, tag];
-  const kids = renderKids(
-    rawKids,
-    depth,
-    st,
-    prevalidated,
-    false,
-    tag,
-    nextAncestors,
-    Array.isArray(schemaMap.$children) ? schemaMap.$children : null,
-  );
-  const outProps = copyBoundedProps(
-    prepareCatalogRenderProps(tag, rawProps, schemaMap, {
-      scopePrefix: st.pre,
-      keyframes: st.kf,
-      prevalidated,
-      linksBlocked: st.lb,
-      id,
-    }),
+  const kids = renderKids(rawKids, depth, st, prevalidated, false, tag, nextAncestors, Array.isArray(schemaMap.$children) ? schemaMap.$children : null);
+  const outProps = capVNodeProps(
+    prepareCatalogRenderProps(tag, rawProps, schemaMap, { ...st.bo, prevalidated, linksBlocked: st.lb, id, node: el }),
     id,
     st,
   );
@@ -333,11 +296,7 @@ function renderNode(
     for (const [slotName, slotNodes] of Object.entries(el.slots)) {
       if (st.n >= st.mn) break;
       if (!SAFE_KEY_RE.test(slotName) || !Array.isArray(slotNodes) || (allowedSlots !== null && !allowedSlots.includes(slotName))) continue;
-      const rendered: ReactNode[] = [];
-      for (let i = 0; i < slotNodes.length && st.n < st.mn; i++) {
-        const r = renderNode(slotNodes[i] as ProtocolVNode, depth + 1, st, prevalidated, false, tag, nextAncestors);
-        if (r !== null && r !== undefined) rendered.push(r);
-      }
+      const rendered = renderKids(slotNodes as readonly ProtocolVNode[], depth, st, prevalidated, false, tag, nextAncestors, null);
       if (rendered.length > 0) {
         slots ??= Object.create(null) as Record<string, ReactNode>;
         slots[slotName] = rendered.length === 1 ? rendered[0] : rendered;
@@ -360,30 +319,23 @@ export function renderStaticTree(
 ): ReactNode[] {
   const maxNodes = options.maxNodes ?? 2_000;
   const maxDepth = options.maxDepth ?? 32;
-  const { nodes: clonedList, keyframes, unsafeSvgUses } = snapshotVNodeList(nodes, { maxDepth, maxNodes });
+  const { nodes: clonedList, keyframes, svgRefs } = snapshotVNodeList(nodes, { maxDepth, maxNodes });
   if (clonedList.length === 0) return [];
   const st: WalkState = {
     n: 0,
     tc: 0,
     pc: 0,
-    kf: keyframes,
-    uu: unsafeSvgUses,
-    pre: options.scopePrefix ?? nextSvgScopePrefix(),
-    img: options.allowedImageOrigins,
+    sr: svgRefs,
+    bo: { scopePrefix: options.scopePrefix ?? nextSvgScopePrefix(), keyframes, svgRefs },
     mn: maxNodes,
     md: maxDepth,
     pol: options.catalog.policy,
     cmp: options.catalog.components,
     ro: options.readOnly === true,
     lb: options.readOnly === true || options.linksHeld === true,
-    dsp: options.dispatch,
-    p: options.pendingNodeIds,
-    sp: options.stagePendingNodeIds,
-    cf: options.conflictNodeIds,
-    cd: options.conflictDescribedBy,
-    rn: options.renderNotice,
+    o: options,
   };
-  const allowExternalImageUrls = Boolean(st.img?.length);
+  const allowExternalImageUrls = Boolean(options.allowedImageOrigins?.length);
   const out: ReactNode[] = [];
   for (let i = 0; i < clonedList.length && st.n < st.mn; i++) {
     const cloned = clonedList[i]!;

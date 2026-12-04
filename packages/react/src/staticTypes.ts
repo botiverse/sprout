@@ -74,12 +74,19 @@ export interface HostTransportFailureNotice {
 
 export type HostRejectionNotice = HostRuleRejectionNotice | HostTransportFailureNotice;
 
+export interface ConflictFieldMeta {
+  readonly describedBy?: string;
+  readonly draft?: string;
+}
+
 export interface HostConflictNotice {
   readonly state: string;
   /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
   readonly itemLabel?: string;
   /** Stable host DOM ID on the out-of-box conflict explanation text for `aria-describedby`. */
   readonly descriptionId?: string;
+  /** User's live draft value retained in the conflicting input so it never rolls back on conflict. */
+  readonly draftValue?: string;
   readonly conflict: OpConflictDetail;
   readonly originalOp: SharedOpRequest;
   readonly sourceNodeId?: string;

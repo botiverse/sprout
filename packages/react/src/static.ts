@@ -39,6 +39,7 @@ export type {
 export { useTextInputGuard } from "./textInput";
 export type { TextInputGuard } from "./textInput";
 export type {
+  ConflictFieldMeta,
   HostChromeRenderProps,
   HostConflictNotice,
   HostDelayedRemoveItem,

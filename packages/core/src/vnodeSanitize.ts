@@ -27,7 +27,7 @@ import {
   SVG_FRAGMENT_REF_TAGS,
   TEXT_ONLY_HTML_TAGS,
   VOID_HTML_TAGS,
-  findUnsafeSvgUseNodes,
+  analyzeSvgRefGraph,
   hasLoneSurrogate,
   inlineImage,
   isSafeHtmlAttrKey,
@@ -288,7 +288,7 @@ function sanitizeSvgPropValue(
   addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
 ): VPropValue | undefined {
   if (key === "style") {
-    const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+    const idScope = (id: string) => scopeElementId(scopePrefix, id);
     const res = sanitizeStyleObject(val, { idScope });
     if (!res || res.truncated) {
       addDiag("STYLE_DROPPED", `Dropped invalid style object on <${tag}>`, nodeId);
@@ -442,6 +442,7 @@ export function sanitizeV2Frame(
     node: unknown,
     depth: number,
     inSvg: boolean,
+    inForm: boolean,
     parentTag: string | null,
     ancestors: readonly string[],
   ): ProtocolVNode | null => {
@@ -512,6 +513,14 @@ export function sanitizeV2Frame(
         );
         return null;
       }
+      if (rawTag === "form" && inForm) {
+        addDiag(
+          "TAG_BLOCKED",
+          "Blocked nested <form> inside <form>",
+          rawId,
+        );
+        return null;
+      }
       isHtml = true;
     } else if (PASCAL_TAG_RE.test(rawTag) && !FORBIDDEN_IDENTIFIER_NAMES.has(rawTag)) {
       if (inSvg) {
@@ -571,7 +580,7 @@ export function sanitizeV2Frame(
           if (rawCss.length > MAX_STYLE_TEXT) break;
         }
       }
-      const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+      const idScope = (id: string) => scopeElementId(scopePrefix, id);
       const cleaned = scopeCss(rawCss, "", "", undefined, idScope);
       if (cleaned.droppedCount > 0) {
         addDiag("STYLE_DROPPED", `Dropped unsafe or forbidden CSS rule in "<style>"`, rawId);
@@ -638,7 +647,7 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "style") {
-            const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+            const idScope = (id: string) => scopeElementId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
@@ -688,8 +697,8 @@ export function sanitizeV2Frame(
             }
             continue;
           }
-          if (k === "alt" && rawTag === "img" && typeof v === "string" && !hasLoneSurrogate(v)) {
-            imageAlt = v.slice(0, MAX_VNODE_STRING_PROP_LENGTH);
+          if (k === "alt" && rawTag === "img" && isSafeHtmlPropValue("img", "alt", v)) {
+            imageAlt = (v as string).slice(0, MAX_VNODE_STRING_PROP_LENGTH);
             setCleanProp("alt", imageAlt);
             continue;
           }
@@ -706,10 +715,10 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "cite") {
-            if (typeof v === "string" && isProtocolSafeHttpUrl(v) && isCoreSafeHttpUrl(v)) {
+            if (typeof v === "string" && isSafeHtmlPropValue(rawTag, "cite", v) && isCoreSafeHttpUrl(v)) {
               setCleanProp("cite", v);
             } else {
-              addDiag("RESOURCE_BLOCKED", `Blocked unsafe cite URL on <${rawTag}>`, rawId);
+              addDiag("RESOURCE_BLOCKED", `Blocked unsafe or disallowed cite attribute on <${rawTag}>`, rawId);
             }
             continue;
           }
@@ -754,7 +763,7 @@ export function sanitizeV2Frame(
             continue;
           }
           if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
-            const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+            const idScope = (id: string) => scopeElementId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope });
             if (!res || res.truncated) {
               addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
@@ -836,6 +845,7 @@ export function sanitizeV2Frame(
     }
 
     const nextInSvg = inSvg || isSvg;
+    const nextInForm = inForm || (isHtml && rawTag === "form");
     const nextParentTag = isSvg ? null : rawTag;
     const nextAncestors = isSvg ? ancestors : [...ancestors, rawTag];
 
@@ -882,7 +892,7 @@ export function sanitizeV2Frame(
             nodes++;
             continue;
           }
-          const clean = walk(item, depth + 1, false, nextParentTag, nextAncestors);
+          const clean = walk(item, depth + 1, false, nextInForm, nextParentTag, nextAncestors);
           if (clean !== null) sanitizedSlot.push(clean);
         }
         if (sanitizedSlot.length > 0) {
@@ -943,7 +953,7 @@ export function sanitizeV2Frame(
             }
           }
         }
-        const clean = walk(child, depth + 1, nextInSvg, nextParentTag, nextAncestors);
+        const clean = walk(child, depth + 1, nextInSvg, nextInForm, nextParentTag, nextAncestors);
         if (clean !== null) kids.push(clean);
       }
       if (kids.length > 0) cleanChildren = kids;
@@ -975,19 +985,28 @@ export function sanitizeV2Frame(
       nodes++;
       continue;
     }
-    const clean = walk(item, 0, false, null, []);
+    const clean = walk(item, 0, false, false, null, []);
     if (clean !== null) root.push(clean);
   }
 
-  // Prune any nested/cyclic/over-limit SVG `<use>` references across the card so emitted frames
-  // cannot trigger exponential SVG expansion bombs and always pass `validateVNodeTree`.
-  const useCheck = findUnsafeSvgUseNodes(root);
-  if (useCheck.count > 0) {
-    addDiag(
-      "TREE_LIMIT",
-      `Dropped ${useCheck.count} unsafe SVG <use> reference(s) (nested or exceeding ${MAX_SVG_USE_EXPANDED} expanded nodes)`,
-    );
-    const pruneUnsafeUses = (list: ProtocolVNode[]): ProtocolVNode[] => {
+  // Unified SVG reference graph & duplicate-ID cleanup across the entire card so emitted frames
+  // defeat decoy duplicate IDs, forged hash IDs, unresolved refs, and container/<use> recursion
+  // bombs (marker/mask/pattern/clipPath/use) and always pass `validateVNodeTree`.
+  const svgGraph = analyzeSvgRefGraph(root);
+  if (svgGraph.issueCount > 0) {
+    if (svgGraph.hasDuplicateId) {
+      addDiag(
+        "PROP_DROPPED",
+        `Stripped duplicate element id attribute(s) across card (${svgGraph.duplicateIds.size} duplicate id(s))`,
+      );
+    }
+    if (svgGraph.hasUnsafeSvgRef) {
+      addDiag(
+        "TREE_LIMIT",
+        `Pruned unsafe, unresolved, or nested SVG container/<use> reference(s) (max depth 1, ${MAX_SVG_USE_EXPANDED} expanded nodes)`,
+      );
+    }
+    const cleanSvgGraph = (list: ProtocolVNode[]): ProtocolVNode[] => {
       const next: ProtocolVNode[] = [];
       for (let i = 0; i < list.length; i++) {
         const entry = list[i]!;
@@ -995,19 +1014,82 @@ export function sanitizeV2Frame(
           next.push(entry);
           continue;
         }
-        if (useCheck.unsafe.has(entry)) continue;
+        if (svgGraph.unsafeUseNodes.has(entry)) continue;
+
         let updated: ProtocolVElement = entry;
-        if (entry.children) {
-          const nextKids = pruneUnsafeUses(entry.children as ProtocolVNode[]);
-          if (nextKids.length !== entry.children.length || nextKids.some((c, idx) => c !== entry.children![idx])) {
-            updated = { ...updated, children: nextKids };
+        const dropId = svgGraph.duplicateIdNodes.has(entry);
+        const dropProps = svgGraph.unsafeProps.get(entry);
+        const dropStyleProps = svgGraph.unsafeStyleProps.get(entry);
+        const blockedStyleUrls = svgGraph.blockedStyleUrlIds.get(entry);
+
+        if (entry.tag === "style" && blockedStyleUrls && entry.children) {
+          const cssRaw = entry.children.filter((c): c is string => typeof c === "string").join("");
+          const refiltered = scopeCss(
+            cssRaw,
+            "",
+            "",
+            undefined,
+            undefined,
+            (id) => !blockedStyleUrls.has(id),
+          );
+          if (refiltered.droppedCount > 0) {
+            addDiag("STYLE_DROPPED", `Dropped unsafe SVG url(#...) declaration in "<style>"`, entry.id);
+          }
+          if (!refiltered.css.trim()) continue;
+          updated = { ...updated, children: [refiltered.css] };
+        }
+
+        if ((dropId || dropProps || dropStyleProps) && updated.props) {
+          const nextProps: Record<string, VPropValue> = {};
+          let changed = false;
+          for (const [pk, pv] of Object.entries(updated.props)) {
+            if (pk === "id" && dropId) {
+              changed = true;
+              continue;
+            }
+            if (dropProps?.has(pk)) {
+              changed = true;
+              continue;
+            }
+            if (pk === "style" && dropStyleProps && isPlainRecord(pv)) {
+              const nextStyle: Record<string, string | number> = {};
+              let styleChanged = false;
+              for (const [sk, sv] of Object.entries(pv)) {
+                if (dropStyleProps.has(sk)) {
+                  styleChanged = true;
+                  continue;
+                }
+                if (typeof sv === "string" || typeof sv === "number") nextStyle[sk] = sv;
+              }
+              if (styleChanged) {
+                changed = true;
+                if (Object.keys(nextStyle).length > 0) nextProps.style = nextStyle;
+                continue;
+              }
+            }
+            nextProps[pk] = pv;
+          }
+          if (changed) {
+            const { props: _old, ...rest } = updated;
+            updated = Object.keys(nextProps).length > 0 ? { ...rest, props: nextProps } : rest;
           }
         }
-        if (entry.slots) {
+
+        if (updated.children && updated.tag !== "style") {
+          const nextKids = cleanSvgGraph(updated.children as ProtocolVNode[]);
+          if (
+            nextKids.length !== updated.children.length ||
+            nextKids.some((c, idx) => c !== updated.children![idx])
+          ) {
+            const { children: _oldKids, ...rest } = updated;
+            updated = nextKids.length > 0 ? { ...rest, children: nextKids } : rest;
+          }
+        }
+        if (updated.slots) {
           let slotsChanged = false;
           const nextSlots: Record<string, readonly ProtocolVNode[]> = {};
-          for (const [sn, sl] of Object.entries(entry.slots)) {
-            const pruned = pruneUnsafeUses(sl as ProtocolVNode[]);
+          for (const [sn, sl] of Object.entries(updated.slots)) {
+            const pruned = cleanSvgGraph(sl as ProtocolVNode[]);
             if (pruned.length !== sl.length || pruned.some((c, idx) => c !== sl[idx])) {
               slotsChanged = true;
             }
@@ -1019,9 +1101,9 @@ export function sanitizeV2Frame(
       }
       return next;
     };
-    const prunedRoot = pruneUnsafeUses(root);
+    const cleanedRoot = cleanSvgGraph(root);
     root.length = 0;
-    root.push(...prunedRoot);
+    root.push(...cleanedRoot);
   }
 
   const safeRevision =

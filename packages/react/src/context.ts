@@ -19,6 +19,7 @@ export interface SproutViewContextValue extends SproutSurfaceContextValue {
   readonly pendingNodeIds: ReadonlySet<string>;
   readonly stagePendingNodeIds: ReadonlySet<string>;
   readonly lockedStates: ReadonlySet<string>;
+  readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
 }
 
 export interface SproutNodeContextValue {
@@ -28,6 +29,8 @@ export interface SproutNodeContextValue {
   readonly conflict: boolean;
   /** Out-of-box host conflict row element ID referenced via `aria-describedby`. */
   readonly conflictDescribedBy?: string;
+  /** Preserved user draft text retained in the conflicting text input (never rolled back on conflict). */
+  readonly conflictDraft?: string;
 }
 
 export const DEFAULT_NODE_STATE: SproutNodeContextValue = {

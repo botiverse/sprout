@@ -20,6 +20,7 @@ import {
   messageCard,
 } from "@botiverse/raft-ui";
 import {
+  MAX_HOST_BUTTON_NAME_CHARS,
   MAX_HOST_NAME_CHARS,
   MAX_HOST_VALUE_CHARS,
   MAX_STAGE_NAME_CHARS,
@@ -132,8 +133,16 @@ export function RaftUiInlineConflict({
   const expanded = expandedKey === conflictKey;
   const itemQ = quoteHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, locale);
   const remoteClean = formatRemoteValue(conflict.conflict.currentValue);
-  const remoteQ = locale === "zh" ? `「${remoteClean}」` : `"${remoteClean}"`;
+  const remoteQ =
+    quoteHostToken(remoteClean, MAX_HOST_VALUE_CHARS, locale) ||
+    (locale === "zh" ? "「」" : '""');
   const otherQ = quoteHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, locale);
+  const otherBtnQ = quoteHostToken(
+    conflict.conflict.updatedBy,
+    MAX_HOST_BUTTON_NAME_CHARS,
+    locale,
+    true,
+  );
 
   const changePhrase = otherQ
     ? locale === "zh"
@@ -148,10 +157,10 @@ export function RaftUiInlineConflict({
       : `${itemQ}: ${changePhrase}`
     : changePhrase;
 
-  const theirsLabel = otherQ
+  const theirsLabel = otherBtnQ
     ? locale === "zh"
-      ? `用${otherQ}的`
-      : `Use ${otherQ}'s`
+      ? `用${otherBtnQ}的`
+      : `Use ${otherBtnQ}'s`
     : locale === "zh"
       ? "用新的"
       : "Use the new one";

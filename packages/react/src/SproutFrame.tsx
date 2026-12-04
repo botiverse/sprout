@@ -23,35 +23,27 @@ export interface SproutTheme {
   radius?: string;
 }
 
-export const LIGHT_THEME: Required<SproutTheme> = {
-  mode: "light",
-  fg: "#0f172a",
-  fgMuted: "#475569",
-  bg: "#ffffff",
-  bgRaised: "#f8fafc",
-  border: "#e2e8f0",
-  accent: "#2563eb",
-  accentFg: "#ffffff",
-  success: "#047857",
-  warning: "#b45309",
-  danger: "#dc2626",
-  radius: "10px",
-};
+const mkTheme = (
+  mode: "light" | "dark",
+  fg: string,
+  fgMuted: string,
+  bg: string,
+  bgRaised: string,
+  border: string,
+  accent: string,
+  accentFg: string,
+  success: string,
+  warning: string,
+  danger: string,
+): Required<SproutTheme> => ({ mode, fg, fgMuted, bg, bgRaised, border, accent, accentFg, success, warning, danger, radius: "10px" });
 
-export const DARK_THEME: Required<SproutTheme> = {
-  mode: "dark",
-  fg: "#f1f5f9",
-  fgMuted: "#94a3b8",
-  bg: "#0f172a",
-  bgRaised: "#1e293b",
-  border: "#334155",
-  accent: "#60a5fa",
-  accentFg: "#0f172a",
-  success: "#34d399",
-  warning: "#fbbf24",
-  danger: "#f87171",
-  radius: "10px",
-};
+export const LIGHT_THEME: Required<SproutTheme> = mkTheme(
+  "light", "#0f172a", "#475569", "#ffffff", "#f8fafc", "#e2e8f0", "#2563eb", "#ffffff", "#047857", "#b45309", "#dc2626",
+);
+
+export const DARK_THEME: Required<SproutTheme> = mkTheme(
+  "dark", "#f1f5f9", "#94a3b8", "#0f172a", "#1e293b", "#334155", "#60a5fa", "#0f172a", "#34d399", "#fbbf24", "#f87171",
+);
 
 export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSProperties {
   const dark = theme === "dark" || (typeof theme === "object" && theme?.mode === "dark");

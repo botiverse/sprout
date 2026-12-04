@@ -5,8 +5,11 @@
 import type { SproutLocale } from "./staticTypes";
 
 export const MAX_HOST_NAME_CHARS = 40;
+export const MAX_HOST_BUTTON_NAME_CHARS = 16;
 export const MAX_STAGE_NAME_CHARS = 48;
 export const MAX_HOST_VALUE_CHARS = 200;
+
+const HOST_QUOTE_STRIP_RE = /["“”「」『』]/g;
 
 const MAX_UNBOUNDED_CHARS = 10_000;
 const MAX_COMBINING_MARKS_PER_BASE = 5;
@@ -331,26 +334,41 @@ export function sanitizeHostDisplayText(
 }
 
 /**
- * Sanitizes, truncates, and wraps an untrusted value (item name, person name, or remote field
- * value) in locale quotes (`「…」` / `"…"`) for safe rendering inside out-of-box host rows.
+ * Strips quote delimiters (`"`, `“”`, `「」`, `『』`), sanitizes, truncates (with optional `…`),
+ * and wraps an untrusted value (item name, person name, stage name, or remote field value) in
+ * locale quotes (`「…」` / `"…"`) so untrusted text can never close host quotes and impersonate
+ * host phrasing.
  */
 export function quoteHostToken(
   raw: string | null | undefined,
   maxChars: number = MAX_STAGE_NAME_CHARS,
   locale: SproutLocale = "en",
+  ellipsis = false,
 ): string {
-  const clean = sanitizeHostDisplayText(raw, maxChars);
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  const stripped = raw.replace(HOST_QUOTE_STRIP_RE, "");
+  if (!stripped) return "";
+  let clean: string;
+  if (ellipsis && Number.isFinite(maxChars) && maxChars > 1) {
+    const probe = sanitizeHostDisplayText(stripped, maxChars + 2);
+    if (!probe) return "";
+    clean = [...probe].length > maxChars
+      ? `${sanitizeHostDisplayText(stripped, maxChars - 1)}…`
+      : probe;
+  } else {
+    clean = sanitizeHostDisplayText(stripped, maxChars);
+  }
   if (!clean) return "";
   return locale === "zh" ? `「${clean}」` : `"${clean}"`;
 }
 
 /** Host-generated confirmation title (`进入「{stage}」？` / `Move to "{stage}"?`), never card text. */
 export function formatStageConfirmTitle(targetStage: string, locale: SproutLocale = "en"): string {
-  const stage = sanitizeHostDisplayText(targetStage, MAX_STAGE_NAME_CHARS);
+  const stageQ = quoteHostToken(targetStage, MAX_STAGE_NAME_CHARS, locale);
   if (locale === "zh") {
-    return stage ? `进入「${stage}」？` : "进入下一阶段？";
+    return stageQ ? `进入${stageQ}？` : "进入下一阶段？";
   }
-  return stage ? `Move to "${stage}"?` : "Move to next stage?";
+  return stageQ ? `Move to ${stageQ}?` : "Move to next stage?";
 }
 
 /** Host-generated confirmation primary button (`进入「{stage}」` / `Move to "{stage}"`), never card text. */
@@ -358,11 +376,11 @@ export function formatStageFallbackAction(
   targetStage: string,
   locale: SproutLocale = "en",
 ): string {
-  const stage = sanitizeHostDisplayText(targetStage, MAX_STAGE_NAME_CHARS);
+  const stageQ = quoteHostToken(targetStage, MAX_STAGE_NAME_CHARS, locale);
   if (locale === "zh") {
-    return stage ? `进入「${stage}」` : "进入下一阶段";
+    return stageQ ? `进入${stageQ}` : "进入下一阶段";
   }
-  return stage ? `Move to "${stage}"` : "Move to next stage";
+  return stageQ ? `Move to ${stageQ}` : "Move to next stage";
 }
 
 /**

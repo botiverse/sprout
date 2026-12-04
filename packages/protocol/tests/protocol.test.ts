@@ -942,4 +942,166 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     const snapList = snapshotVNodeList(manyRoots, { maxNodes: 30 });
     expect(snapList.nodes.length).toBeLessThanOrEqual(2);
   });
+
+  it("enforces Round-2 CSS Syntax L3 hardening, unified SVG ref graph (depth-1 containers, duplicate/forged IDs), and nested <form> ban", () => {
+    // Must-fix #1: vendor-prefixed `-webkit-image-set` / `-webkit-user-modify` / `webkitAppRegion` blocked in <style> and inline
+    expect(scopeCss('.a{background-image:-webkit-image-set("http://x/hit" 1x)}', "r", "p_").css).toBe("");
+    expect(scopeCss('.a{-webkit-user-modify:read-write}', "r", "p_").css).toBe("");
+    expect(
+      sanitizeStyleObject({
+        backgroundImage: '-webkit-image-set("http://x/hit" 1x)',
+        webkitAppRegion: "drag",
+        WebkitUserModify: "read-write",
+        color: "blue",
+      })!.style,
+    ).toEqual({ color: "blue" });
+
+    // Must-fix #2: unquoted `url(` containing `/*` or `*/` rejected per CSS Syntax L3 §4.3.6 (no comments in unquoted url)
+    expect(sanitizeStyleObject({ backgroundImage: "url(#a/*), url(http://x/hit), url(*/)" })!.style).toEqual({});
+    expect(sanitizeStyleObject({ backgroundImage: "url(/*/../api/logout?x=*/#a)" })!.style).toEqual({});
+    expect(scopeCss(".a{background-image:url(#a/*), url(http://x/hit), url(*/)}", "r", "p_").css).toBe("");
+
+    // Must-fix #3: `/<style*"*<style/` cannot synthesize `/*"*/` comment or smuggle unscoped rules / `</style>`
+    const smuggled = `.a/<style*"*<style/, #hostbar, #between/<style*"*<style/{display:none}`;
+    expect(scopeCss(smuggled, "r", "p_").css).toBe("");
+    expect(scopeCss('.a{content:"</style><img src=x>"}', "r", "p_").css).not.toContain("</style");
+    expect(scopeCss('~ *{color:red} + *{color:blue}', "r", "p_").css).toBe("");
+    // CSS Values 5 `attr(x type(<image>))` and `attr(x type(*))` blocked
+    expect(scopeCss('.a{background-image:attr(data-u type(<image>))}', "r", "p_").css).toBe("");
+    expect(scopeCss('.a{background-image:attr(data-u type(*))}', "r", "p_").css).toBe("");
+
+    // Should-fix #1, #2, #3, #8: `content:"{"` preserved, O(n) perf on `<st` / `attr((`, 3333 rules 0 drops, attr selector scoping
+    const legitBrace = scopeCss('.q{color:rgb(0,128,0)}.q::before{content:"{"}', "sp_root", "sp_");
+    expect(legitBrace.droppedCount).toBe(0);
+    expect(legitBrace.css).toContain('content:"{"');
+
+    const t0 = performance.now();
+    scopeCss("<st".repeat(3333) + "yle".repeat(3333), "r", "p_");
+    scopeCss("attr(".repeat(2000) + ")".repeat(2000), "r", "p_");
+    expect(performance.now() - t0).toBeLessThan(150);
+
+    const exact20k = "a{b:c}".repeat(3333);
+    const res20k = scopeCss(exact20k, "", "");
+    expect(res20k.droppedCount).toBe(0);
+    expect(res20k.css.length).toBe(exact20k.length);
+
+    const attrScoped = scopeCss(
+      'input[name="plan"]:checked+span{color:red} label[for=q]{color:blue} [id=q]{color:green} a[href="#q"]{color:teal}',
+      "sp_root",
+      "sp_",
+    );
+    expect(attrScoped.css).toContain('input[name="sp_plan"]:checked+span');
+    expect(attrScoped.css).toContain("label[for=sp_q]");
+    expect(attrScoped.css).toContain("[id=sp_q]");
+    expect(attrScoped.css).toContain('a[href="#sp_q"]');
+
+    // Must-fix #6 & #7: decoy duplicate IDs across catalog/HTML/SVG, forged `h_<16-hex>` IDs, unresolved refs, and depth>1 containers
+    const decoyBomb = {
+      id: "root",
+      tag: "div",
+      children: [
+        { id: "dec", tag: "Card", props: { title: "x" }, children: [{ id: "ds", tag: "svg", children: [{ id: "dg", tag: "g", props: { id: "a1" } }] }] },
+        {
+          id: "real",
+          tag: "svg",
+          children: [
+            { id: "df", tag: "defs", children: [{ id: "c0", tag: "circle", props: { id: "a0" } }, { id: "g1", tag: "g", props: { id: "a1" }, children: [{ id: "u0", tag: "use", props: { href: "#a0" } }] }] },
+            { id: "u1", tag: "use", props: { href: "#a1" } },
+          ],
+        },
+      ],
+    };
+    expect(validateVNodeTree(decoyBomb, TEST_CATALOG).ok).toBe(false);
+
+    // Forged `h_<16-hex>` ID rejected everywhere
+    expect(validateVNodeTree({ id: "s", tag: "svg", children: [{ id: "u", tag: "use", props: { href: "#h_0123456789abcdef" } }] }, TEST_CATALOG).ok).toBe(false);
+    expect(validateVNodeTree({ id: "d", tag: "div", props: { id: "h_0123456789abcdef" } }, TEST_CATALOG).ok).toBe(false);
+
+    // Unresolved `<use>` and depth>1 marker/mask/pattern/clipPath/usemarker all rejected
+    const markerChain = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            { id: "m1", tag: "marker", props: { id: "m1" }, children: [{ id: "p1", tag: "path", props: { d: "M0 0", markerMid: "url(#m2)" } }] },
+            { id: "m2", tag: "marker", props: { id: "m2" }, children: [{ id: "p2", tag: "path", props: { d: "M0 0" } }] },
+          ],
+        },
+        { id: "pr", tag: "path", props: { d: "M0 0", markerMid: "url(#m1)" } },
+      ],
+    };
+    expect(validateVNodeTree(markerChain, TEST_CATALOG).ok).toBe(false);
+
+    const maskChain = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            { id: "k1", tag: "mask", props: { id: "k1" }, children: [{ id: "r1", tag: "rect", props: { mask: "url(#k2)" } }] },
+            { id: "k2", tag: "mask", props: { id: "k2" }, children: [{ id: "r2", tag: "rect" }] },
+          ],
+        },
+        { id: "rr", tag: "rect", props: { mask: "url(#k1)" } },
+      ],
+    };
+    expect(validateVNodeTree(maskChain, TEST_CATALOG).ok).toBe(false);
+
+    const useMarker = {
+      id: "s",
+      tag: "svg",
+      children: [
+        {
+          id: "df",
+          tag: "defs",
+          children: [
+            { id: "m1", tag: "marker", props: { id: "m1" }, children: [{ id: "p1", tag: "path", props: { d: "M0 0" } }] },
+            { id: "t1", tag: "path", props: { id: "t", d: "M0 0", markerMid: "url(#m1)" } },
+          ],
+        },
+        { id: "u1", tag: "use", props: { href: "#t" } },
+      ],
+    };
+    expect(validateVNodeTree(useMarker, TEST_CATALOG).ok).toBe(false);
+
+    // Valid depth-1 gradient + clipPath + icon `<use>` with gradient inside PASSES cleanly
+    const validSvg = {
+      id: "w",
+      tag: "div",
+      children: [
+        { id: "st", tag: "style", children: [".bar{fill:url(#grad)}"] },
+        {
+          id: "s",
+          tag: "svg",
+          children: [
+            {
+              id: "df",
+              tag: "defs",
+              children: [
+                { id: "lg", tag: "linearGradient", props: { id: "grad" }, children: [{ id: "s0", tag: "stop", props: { offset: "0", stopColor: "red" } }] },
+                { id: "cp", tag: "clipPath", props: { id: "cp" }, children: [{ id: "rc", tag: "rect", props: { width: 10, height: 10 } }] },
+                { id: "ic", tag: "g", props: { id: "icon" }, children: [{ id: "cc", tag: "circle", props: { r: 4, fill: "url(#grad)" } }] },
+              ],
+            },
+            { id: "r0", tag: "rect", props: { className: "bar", clipPath: "url(#cp)" } },
+            { id: "u0", tag: "use", props: { href: "#icon" } },
+          ],
+        },
+      ],
+    };
+    expect(validateVNodeTree(validSvg, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+
+    // Must-fix #8: nested `<form>` inside `<form>` rejected
+    const nestedForm = {
+      id: "f1",
+      tag: "form",
+      children: [{ id: "p1", tag: "p", children: [{ id: "f2", tag: "form", children: [{ id: "i1", tag: "input", props: { type: "text" } }] }] }],
+    };
+    expect(validateVNodeTree(nestedForm, TEST_CATALOG).ok).toBe(false);
+  });
 });

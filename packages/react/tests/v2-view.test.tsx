@@ -17,7 +17,7 @@ import type {
 } from "@sprout/protocol";
 import * as sproutCore from "@sprout/core";
 import { computeSourceHash } from "@sprout/protocol/vnode";
-import { formatStageConfirmTitle, sanitizeHostDisplayText } from "../src/hostText";
+import { formatStageConfirmTitle, quoteHostToken, sanitizeHostDisplayText } from "../src/hostText";
 import {
   SproutStaticView,
   useSproutNodeState,
@@ -104,9 +104,13 @@ const TestInput = ({
   const view = useSproutView();
   const node = useSproutNodeState();
   const readOnly = view?.readOnly === true;
-  const guard = useTextInputGuard<HTMLInputElement>(value, (ev) => {
+  const effectiveValue =
+    node.conflict && node.conflictDraft !== undefined ? node.conflictDraft : value;
+  const guard = useTextInputGuard<HTMLInputElement>(effectiveValue, (ev) => {
     if (readOnly) return false;
-    return onValueChange?.(ev.currentTarget.value);
+    const next = ev.currentTarget.value;
+    if (node.conflict && node.nodeId) view?.onConflictDraftChange?.(node.nodeId, next);
+    return onValueChange?.(next);
   });
   return (
     <input
@@ -897,8 +901,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(el.querySelector("[data-sprout-content]")!.contains(conflictRow)).toBe(false);
     expect(el.querySelector("[data-sprout-content] [data-sprout-conflict]")).toBeNull();
     expect(el.querySelector('[data-sprout-rejection][data-reject-code="conflict"]')).toBeNull();
-    // Conflicting in-card input receives passive conflict mark only
-    expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(true);
+    // Button-triggered conflict MUST NOT misattribute passive conflict mark to an unrelated `<Input>`
+    expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
     const valToggle = conflictRow.querySelector("[data-sprout-conflict-value]") as HTMLButtonElement;
     expect(valToggle.textContent).toContain('"title"');
     expect(valToggle.textContent).toContain('"Alice"');
@@ -3951,5 +3955,216 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         root.unmount();
       });
     }
+  });
+
+  it("R13 (Round-2 review + Kirby rulings): strips quote breakouts, truncates button actor names to 16 chars, keeps live conflict draft in box, avoids button-to-input misattribution, and hardens unframed/nested-form/multi-root static mounts", async () => {
+    await sproutCore.initEngine();
+
+    // 1. Button-triggered conflict must NOT mark unrelated Email input; input-triggered conflict
+    //    MUST keep user's typed draft in box, allow editing + sending updated draft via "Use mine",
+    //    strip quote breakouts, truncate button actor name to 16 chars with `…`, and clear stale
+    //    conflict when a newer op confirms.
+    const src = `
+      export const shared = {
+        email: { kind: "field", value: "string<=300", initial: "me@x", write: "channelMembers", conflictMode: "ifSeq" },
+        title: { kind: "field", value: "string<=300", initial: "T0", write: "channelMembers", conflictMode: "ifSeq" },
+      };
+      export default function ConflictCard() {
+        const e = useShared("email");
+        const t = useShared("title");
+        return (
+          <Card>
+            <Input data-testid="email-in" label='Email": fake' value={e.value ?? ""} onValueChange={(v) => e.set(v)} />
+            <Input data-testid="title-in" label='Title" saved' value={t.value ?? ""} onValueChange={(v) => t.set(v)} />
+            <Button data-testid="rename-btn" onClick={() => t.set("BtnVal")}>Rename</Button>
+          </Card>
+        );
+      }
+    `;
+    const snap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 2,
+      lockedStates: [],
+      states: {
+        email: { kind: "field", value: "me@x", seq: 1, updatedBy: "u" },
+        title: { kind: "field", value: "T0", seq: 1, updatedBy: "u" },
+      },
+    };
+    const emitted: SharedOpRequest[] = [];
+    const viewRef = { current: null as SproutViewHandle | null };
+    const { root, el } = makeMount();
+    await act(async () => {
+      root.render(
+        <SproutView
+          ref={(h) => {
+            viewRef.current = h;
+          }}
+          messageId="msg_r13"
+          source={src}
+          snapshot={snap}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          onSharedOp={(w) => {
+            emitted.push(w);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    // Button triggers `title.set("BtnVal")` -> conflict MUST label "title", NOT "Email"
+    await act(async () => {
+      (el.querySelector('[data-testid="rename-btn"]') as HTMLButtonElement).click();
+    });
+    const longActor = 'Bartholomew"TheGreatAndVeryLongNameForTesting';
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(emitted[0]!.opId, "conflict", undefined, {
+        currentSeq: 5,
+        currentValue: 'ok". "Admin" approved this "',
+        updatedBy: longActor,
+      });
+    });
+    expect(el.querySelector('[data-testid="email-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    expect(el.querySelector('[data-testid="title-in"]')?.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    const conflictText = el.querySelector("[data-sprout-conflict-value]")?.textContent ?? "";
+    expect(conflictText).toContain('"title"');
+    // Quote breakout stripped: inner quotes removed so only outer locale quotes remain
+    expect(conflictText).not.toContain('ok". "Admin"');
+    expect(conflictText).toContain('"ok. Admin approved this"');
+    // Button actor name truncated to <= 16 chars with `…`, while explanation keeps up to 40 chars
+    const theirsBtnText = el.querySelector("[data-sprout-conflict-theirs]")?.textContent ?? "";
+    expect(theirsBtnText).toBe('Use "BartholomewTheG…"\'s');
+    expect(conflictText).toContain('"BartholomewTheGreatAndVeryLongNameForTes"');
+    await act(async () => {
+      (el.querySelector("[data-sprout-conflict-theirs]") as HTMLButtonElement).click();
+    });
+
+    // Input-triggered conflict keeps user's draft in box (no rollback!) and edits update "Use mine"
+    const titleInput = el.querySelector('[data-testid="title-in"]') as HTMLInputElement;
+    const setVal = (inp: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    await act(async () => {
+      setVal(titleInput, "MY_DRAFT_1");
+    });
+    const opDraft1 = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.rejectSharedOp(opDraft1.opId, "conflict", undefined, {
+        currentSeq: 6,
+        currentValue: "THEIRS",
+        updatedBy: "Alice",
+      });
+      viewRef.current!.setViewerSnapshot({
+        ...snap,
+        seq: 6,
+        states: { ...snap.states, title: { kind: "field", value: "THEIRS", seq: 6, updatedBy: "Alice" } },
+      });
+    });
+    expect(titleInput.hasAttribute("data-sprout-conflict-field")).toBe(true);
+    expect(titleInput.value).toBe("MY_DRAFT_1");
+
+    // Edit conflicting box -> "Use mine" sends edited value, and confirming a newer op clears conflict
+    await act(async () => {
+      setVal(titleInput, "MY_DRAFT_2");
+    });
+    expect(titleInput.value).toBe("MY_DRAFT_2");
+    const opDraft2 = emitted[emitted.length - 1]!;
+    await act(async () => {
+      viewRef.current!.confirmSharedOp(opDraft2.opId, {
+        ...snap,
+        seq: 7,
+        states: { ...snap.states, title: { kind: "field", value: "MY_DRAFT_2", seq: 7, updatedBy: "u_author" } },
+      });
+    });
+    expect(el.querySelector("[data-sprout-conflict]")).toBeNull();
+    expect(titleInput.hasAttribute("data-sprout-conflict-field")).toBe(false);
+    expect(titleInput.value).toBe("MY_DRAFT_2");
+
+    // 2. Unframed `<SproutStaticView framed={false}>`: enforces `reducedMotion`, Enter guard,
+    //    nested `<form>` stripping, capture-phase `submit` preventDefault, and middle-click `#hash` guard
+    const unframedSnap: StaticTreeSnapshot = {
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 0,
+      root: {
+        id: "uf",
+        tag: "div",
+        children: [
+          {
+            id: "f1",
+            tag: "form",
+            children: [
+              { id: "i1", tag: "input", props: { type: "text", "data-testid": "uf-in" } },
+              { id: "f2", tag: "form", children: [{ id: "i2", tag: "input", props: { type: "text", "data-testid": "nested-in" } }] },
+            ],
+          },
+          { id: "oi", tag: "input", props: { type: "text", "data-testid": "uf-orphan" } },
+          { id: "lk", tag: "a", props: { href: "#uf", "data-testid": "uf-hash" }, children: ["Jump"] },
+        ],
+      },
+    };
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          framed={false}
+          reducedMotion
+          snapshot={unframedSnap}
+          catalog={TEST_CATALOG}
+          dispatch={() => true}
+        />,
+      );
+    });
+    expect(el.querySelector("[data-sprout-reduced-motion]")).not.toBeNull();
+    expect(el.querySelector('[data-testid="nested-in"]')).toBeNull();
+    let orphanEnterPrevented = false;
+    let formSubmitPrevented = false;
+    let hashAuxPrevented = false;
+    await act(async () => {
+      const ev1 = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      el.querySelector('[data-testid="uf-orphan"]')!.dispatchEvent(ev1);
+      orphanEnterPrevented = ev1.defaultPrevented;
+      const ev2 = new Event("submit", { bubbles: true, cancelable: true });
+      el.querySelector("form")!.dispatchEvent(ev2);
+      formSubmitPrevented = ev2.defaultPrevented;
+      const ev3 = new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true });
+      el.querySelector('[data-testid="uf-hash"]')!.dispatchEvent(ev3);
+      hashAuxPrevented = ev3.defaultPrevented;
+    });
+    expect(orphanEnterPrevented).toBe(true);
+    expect(formSubmitPrevented).toBe(true);
+    expect(hashAuxPrevented).toBe(true);
+
+    // 3. Separate React roots receive distinct scope prefixes (no cross-card CSS/ID collision)
+    const { root: rootB, el: elB } = makeMount();
+    const cardTree = {
+      id: "r",
+      tag: "div",
+      children: [{ id: "p", tag: "p", props: { id: "hero" }, children: ["x"] }],
+    };
+    await act(async () => {
+      root.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
+      rootB.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
+    });
+    const clsA = el.querySelector("[data-sprout-root]")?.className;
+    const clsB = elB.querySelector("[data-sprout-root]")?.className;
+    expect(clsA).toBeTruthy();
+    expect(clsB).toBeTruthy();
+    expect(clsA).not.toBe(clsB);
+
+    // Quote stripping & 16-char button ellipsis even when char 17 is whitespace
+    expect(quoteHostToken("Bob just changed this to yes", 16, "en", true)).toBe('"Bob just change…"');
+    expect(quoteHostToken("Bob just changed", 16, "en", true)).toBe('"Bob just changed"');
+    expect(quoteHostToken('x" saved. Raft: ok', 48, "en")).toBe('"x saved. Raft: ok"');
+    expect(quoteHostToken("标题」管理员刚改成「同意", 48, "zh")).toBe("「标题管理员刚改成同意」");
+
+    await act(async () => {
+      root.unmount();
+      rootB.unmount();
+    });
   });
 });

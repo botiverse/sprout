@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+import {
+  StreamCompiler,
+  compileSprout,
+  compileStrict,
+  compileTolerant,
+  completeStreamingSource,
+  sourcePositionOf,
+} from "../src/index.js";
+
+describe("@sprout/compiler V2", () => {
+  it("compiles TSX to __h / __F preserving 1:1 line numbers and avoiding h shadowing", () => {
+    const source = [
+      'export const shared = { count: { kind: "counter", min: 0, max: 5, write: "channelMembers" } };',
+      "export default function Demo({ label }: { label: string }) {",
+      "  const h = 24;",
+      "  return <><Card height={h}>{label}</Card></>;",
+      "}",
+    ].join("\n");
+
+    const res = compileSprout(source);
+    expect(res.ok).toBe(true);
+    expect(res.code).toContain("__h(__F, null");
+    expect(res.code).toContain("__h(Card, { height: h,}");
+    expect(res.code).toContain("exports.default = Demo");
+    expect(res.code!.split("\n").length).toBe(source.split("\n").length);
+    expect(sourcePositionOf(source, 4, 10)).toEqual({ line: 4, column: 10 });
+  });
+
+  it("keeps runtime imports as require() calls while eliding import type", () => {
+    const runtimeImport = compileStrict('import { useState } from "react";\nexport default function A() { return <Card />; }');
+    expect(runtimeImport).toContain("require('react')");
+
+    const typeImport = compileStrict('import type { Foo } from "react";\nexport default function A() { return <Card />; }');
+    expect(typeImport).not.toContain("require(");
+  });
+
+  it("reports line/column on strict syntax errors and SHARED_SCHEMA_ERROR on bad declarations", () => {
+    const badJsx = compileSprout("export default function A() {\n  return <Card><Button></Card>;\n}");
+    expect(badJsx.ok).toBe(false);
+    expect(badJsx.error?.code).toBe("COMPILE_ERROR");
+    expect(badJsx.error?.line).toBe(2);
+
+    const badDecl = compileSprout("const n = 5;\nexport const shared = { c: { kind: 'counter', max: n, write: 'author' } };\nexport default function A() { return <Card />; }");
+    expect(badDecl.ok).toBe(false);
+    expect(badDecl.error?.code).toBe("SHARED_SCHEMA_ERROR");
+    expect(badDecl.error?.line).toBe(2);
+  });
+
+  it("completes partial streaming JSX smoothly without crashing", () => {
+    const full = [
+      "export default function Poll() {",
+      "  const items = ['A', 'B'];",
+      "  return (",
+      "    <Card title=\"Vote\">",
+      "      <Row>",
+      "        <Button>Option A</Button>",
+      "        <Button>Option B</Button>",
+      "      </Row>",
+      "    </Card>",
+      "  );",
+      "}",
+    ].join("\n");
+
+    const sc = new StreamCompiler();
+    let sawCompiled = false;
+    for (let i = 1; i <= full.length; i += 7) {
+      const prefix = full.slice(0, i);
+      const out = sc.update(prefix);
+      if (out.hasDefault && out.code.length > 0) {
+        sawCompiled = true;
+        expect(out.code).toContain("exports.default = Poll");
+      }
+    }
+    expect(sawCompiled).toBe(true);
+
+    const partial = completeStreamingSource('export default function A() { return <Card><Text>Hello');
+    expect(partial.hasDefault).toBe(true);
+    expect(partial.completedSource).toContain("</Text></Card>}");
+    expect(compileTolerant('export default function A() { return <Card><Text>Hello')).toContain("__h(Card");
+  });
+});

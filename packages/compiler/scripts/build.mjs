@@ -4,11 +4,15 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 await build({
-  entryPoints: [join(root, "src/index.ts")],
+  entryPoints: {
+    index: join(root, "src/index.ts"),
+    extract: join(root, "src/extract.ts"),
+  },
   bundle: true,
   format: "esm",
   target: "es2022",
   platform: "neutral",
-  outfile: join(root, "dist/index.js"),
+  external: ["@sprout/protocol", "sucrase"],
+  outdir: join(root, "dist"),
   logLevel: "warning",
 });

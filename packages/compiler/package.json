@@ -1,19 +1,24 @@
 {
   "name": "@sprout/compiler",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./extract": { "types": "./dist/extract.d.ts", "default": "./dist/extract.js" }
   },
   "files": ["dist"],
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run"
+  },
+  "dependencies": {
+    "@sprout/protocol": "workspace:*",
+    "sucrase": "3.35.1"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

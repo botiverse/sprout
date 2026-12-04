@@ -3,7 +3,7 @@
  * synchronous, host-agnostic controller.
  */
 import { StreamCompiler, compileStrict, sourcePositionOf } from "@sprout/compiler";
-import { FinishedStatementError, SandboxError, createSandbox } from "./sandbox";
+import { SandboxError, createSandbox } from "./sandbox";
 import type { Sandbox, ScheduleInfo } from "./sandbox";
 import { sanitizeFrame } from "./sanitize";
 import type { ResourcePolicy } from "./resources";
@@ -78,7 +78,7 @@ export class SproutSurface {
     this.componentList = options.components ?? [];
     this.now = options.now ?? (() => performance.now());
     this.maxSendsPerMinute = options.maxSendsPerMinute ?? 6;
-    this.compiler = new StreamCompiler(true, { minElements: 2, callbacks: true, hoist: true });
+    this.compiler = new StreamCompiler();
 
     const cb = options.callbacks ?? {};
     this.sandbox = createSandbox(
@@ -189,15 +189,7 @@ export class SproutSurface {
       const compiled = this.compiler.update(source);
       if (!compiled.hasDefault) return { frame: this.lastFrame, diagnostics: this.flushPendingDiagnostics() };
       try {
-        try {
-          this.sandbox.loadParts(compiled.reset, compiled.appended, compiled.tail, true, compiled.staleCells, compiled.cells);
-        } catch (err) {
-          if (err instanceof FinishedStatementError) {
-            this.sandbox.load(compiled.code, true);
-          } else {
-            throw err;
-          }
-        }
+        this.sandbox.load(compiled.code, true);
         const frame = this.finalizeFrame(this.sandbox.render());
         return { frame, diagnostics: frame.diagnostics ?? [] };
       } catch (err) {

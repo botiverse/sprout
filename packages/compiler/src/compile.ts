@@ -24,6 +24,8 @@ export interface CompileSproutResult {
 const SUCRASE_PREAMBLE =
   '"use strict";Object.defineProperty(exports, "__esModule", {value: true});';
 
+const MAX_SOURCE_BYTES = 512_000;
+
 /**
  * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase`.
  *
@@ -32,6 +34,12 @@ const SUCRASE_PREAMBLE =
  * never shadow JSX creation.
  */
 export function compileStrict(source: string): string {
+  if (typeof source !== "string") {
+    throw new TypeError("Sprout source must be a string.");
+  }
+  if (source.length > MAX_SOURCE_BYTES) {
+    throw new RangeError(`Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`);
+  }
   const result = transform(source, {
     transforms: ["typescript", "jsx", "imports"],
     jsxRuntime: "classic",

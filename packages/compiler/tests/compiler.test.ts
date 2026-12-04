@@ -78,5 +78,26 @@ describe("@sprout/compiler V2", () => {
     expect(partial.hasDefault).toBe(true);
     expect(partial.completedSource).toContain("</Text></Card>}");
     expect(compileTolerant('export default function A() { return <Card><Text>Hello')).toContain("__h(Card");
+
+    // `>` inside JSX expression prop must NOT close the JSX tag prematurely, and trimming an
+    // incomplete JSX tag containing `{` must NOT emit a stray closing `}`.
+    const exprInTag = completeStreamingSource(
+      "export default function A() { return <Card><Button disabled={a > b}>Go",
+    );
+    expect(exprInTag.completedSource).toContain("</Button></Card>}");
+    const trimmedTagWithBrace = completeStreamingSource(
+      "export default function A() { return <Card><Button onClick={() => {",
+    );
+    expect(trimmedTagWithBrace.completedSource).toBe(
+      "export default function A() { return <Card></Card>}",
+    );
+    expect(compileTolerant("export default function A() { return <Card><Button onClick={() => {")).toContain(
+      "__h(Card",
+    );
+
+    // Strictly linear performance on 2,500 `<` tokens (< 50ms).
+    const t0 = Date.now();
+    completeStreamingSource("export default function A() { return " + "a < b && ".repeat(2_500));
+    expect(Date.now() - t0).toBeLessThan(50);
   });
 });

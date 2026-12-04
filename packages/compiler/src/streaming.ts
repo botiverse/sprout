@@ -16,18 +16,47 @@ const DEFAULT_EXPORT_RE =
 
 const JSX_TAG_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$.-]*/;
 
+function prevNonWsIndex(str: string, beforeIndex: number): number {
+  let k = beforeIndex - 1;
+  while (k >= 0) {
+    const c = str.charCodeAt(k);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return k;
+    k--;
+  }
+  return -1;
+}
+
+function canStartJsxAt(str: string, ltIndex: number): boolean {
+  const prevIdx = prevNonWsIndex(str, ltIndex);
+  if (prevIdx === -1) return true;
+  const prevChar = str[prevIdx]!;
+  if ("({[,:?=>;".includes(prevChar)) return true;
+  // Check trailing `return` keyword without allocating full prefix slices.
+  if (prevIdx >= 5 && str.startsWith("return", prevIdx - 5)) {
+    const beforeReturn = prevIdx >= 6 ? str[prevIdx - 6]! : "";
+    if (!beforeReturn || !/[A-Za-z0-9_$]/.test(beforeReturn)) return true;
+  }
+  return false;
+}
+
 /**
- * Lightweight, stateless streaming TSX completion (~120 LOC replacing the 8,357-line
- * vendored Sucrase fork). Closes unclosed comments, quotes, JSX tags, and braces/parens
- * so an arriving LLM token stream compiles cleanly during preview.
+ * Lightweight, strictly O(n) stateless streaming TSX completion (~140 LOC replacing the
+ * 8,357-line vendored Sucrase fork). Closes unclosed comments, quotes, JSX tags, and
+ * braces/parens so an arriving LLM token stream compiles cleanly during preview.
  */
 export function completeStreamingSource(partial: string): StreamCompletion {
+  if (typeof partial !== "string") {
+    return { completedSource: "", hasDefault: false };
+  }
+
   const len = partial.length;
   const stack: Array<{ kind: "brace" | "paren" | "bracket" | "jsx"; tag?: string }> = [];
   let inLineComment = false;
   let inBlockComment = false;
   let quote: string | null = null;
   let jsxTagOpenPos = -1;
+  let jsxTagStackDepth = 0;
+  let jsxTagBraceDepth = 0;
 
   for (let i = 0; i < len; i++) {
     const ch = partial[i]!;
@@ -69,7 +98,13 @@ export function completeStreamingSource(partial: string): StreamCompletion {
     }
 
     if (jsxTagOpenPos !== -1) {
-      if (ch === ">" && partial[i - 1] !== "=") {
+      if (ch === "{") {
+        jsxTagBraceDepth++;
+        stack.push({ kind: "brace" });
+      } else if (ch === "}") {
+        if (jsxTagBraceDepth > 0) jsxTagBraceDepth--;
+        if (stack[stack.length - 1]?.kind === "brace") stack.pop();
+      } else if (jsxTagBraceDepth === 0 && ch === ">" && partial[i - 1] !== "=") {
         const tagSlice = partial.slice(jsxTagOpenPos + 1, i).trim();
         jsxTagOpenPos = -1;
         if (tagSlice.endsWith("/")) {
@@ -83,38 +118,23 @@ export function completeStreamingSource(partial: string): StreamCompletion {
             }
           }
         } else {
-          const name = tagSlice === "" ? "" : JSX_TAG_NAME_RE.exec(tagSlice)?.[0] ?? "";
+          const name = tagSlice === "" ? "" : (JSX_TAG_NAME_RE.exec(tagSlice)?.[0] ?? "");
           stack.push({ kind: "jsx", tag: name });
         }
-      } else if (ch === "{") {
-        stack.push({ kind: "brace" });
-      } else if (ch === "}") {
-        if (stack[stack.length - 1]?.kind === "brace") stack.pop();
       }
       continue;
     }
 
     if (ch === "<") {
-      const after = partial.slice(i + 1);
-      // Heuristic: JSX open tag (`<Tag`, `<>`), closing tag (`</Tag>`, `</>`), not `<` comparison.
-      const prevNonWs = partial.slice(0, i).trimEnd().slice(-1);
-      const canStartJsx =
-        prevNonWs === "" ||
-        prevNonWs === "(" ||
-        prevNonWs === "{" ||
-        prevNonWs === "[" ||
-        prevNonWs === "," ||
-        prevNonWs === ":" ||
-        prevNonWs === "?" ||
-        prevNonWs === "=" ||
-        prevNonWs === ">" ||
-        prevNonWs === ";" ||
-        /\b(?:return|=>)$/.test(partial.slice(Math.max(0, i - 10), i).trimEnd());
-      if (
-        (after.startsWith(">") || after.startsWith("/") || /^[A-Za-z]/.test(after)) &&
-        (after.startsWith("/") || canStartJsx)
-      ) {
+      const nextCh = next ?? "";
+      const isCloseOrFrag = nextCh === ">" || nextCh === "/";
+      const isAlpha =
+        nextCh.length === 1 &&
+        ((nextCh >= "A" && nextCh <= "Z") || (nextCh >= "a" && nextCh <= "z"));
+      if ((isCloseOrFrag || isAlpha) && (nextCh === "/" || canStartJsxAt(partial, i))) {
         jsxTagOpenPos = i;
+        jsxTagStackDepth = stack.length;
+        jsxTagBraceDepth = 0;
         continue;
       }
     }
@@ -127,10 +147,17 @@ export function completeStreamingSource(partial: string): StreamCompletion {
     else if (ch === "]" && stack[stack.length - 1]?.kind === "bracket") stack.pop();
   }
 
-  // Trim an incomplete half-typed JSX opening/closing tag at EOF cleanly.
-  let out = jsxTagOpenPos !== -1 ? partial.slice(0, jsxTagOpenPos) : partial;
-  if (inBlockComment) out += "*/";
-  if (quote !== null && jsxTagOpenPos === -1) out += quote;
+  // Trim an incomplete half-typed JSX opening/closing tag at EOF cleanly and discard
+  // any braces opened inside that trimmed tag so no stray `}` is emitted.
+  let out: string;
+  if (jsxTagOpenPos !== -1) {
+    out = partial.slice(0, jsxTagOpenPos);
+    stack.length = jsxTagStackDepth;
+  } else {
+    out = partial;
+    if (inBlockComment) out += "*/";
+    if (quote !== null) out += quote;
+  }
 
   // Close open constructs in reverse nesting order.
   for (let i = stack.length - 1; i >= 0; i--) {
@@ -152,6 +179,7 @@ export function completeStreamingSource(partial: string): StreamCompletion {
  * Tries strict compile first, then lightweight completion, then trims trailing incomplete lines.
  */
 export function compileTolerant(partial: string): string {
+  if (typeof partial !== "string") return "";
   try {
     return compileStrict(partial);
   } catch {
@@ -177,7 +205,7 @@ export function compileTolerant(partial: string): string {
 }
 
 /**
- * Thin stateful cache for streaming updates (optional minIntervalMs throttling).
+ * Thin stateful cache for streaming updates.
  * Replaces the old 262-line Cell-hoisting StreamCompiler with pure stateless compilation.
  */
 export class StreamCompiler {

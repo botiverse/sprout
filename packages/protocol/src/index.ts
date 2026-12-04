@@ -53,6 +53,7 @@ export {
 export type { FallbackOptions } from "./fallback.js";
 export {
   ALLOWED_SVG_PROPS,
+  CONTROLLED_SVG_CHILD_TAGS,
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_VNODE_PROPS,
   collectVNodeIds,

@@ -223,6 +223,7 @@ function safeErrorMessage(err: unknown): string {
 interface SharedHostSnapshot {
   pendingOps: LocalPendingOp[];
   delayedRemoveOpIds: Set<string>;
+  aheadConflictOpIds: Set<string>;
   lastErrors: Record<string, SproutOpRejectCode>;
   conflicts: Record<string, OpConflictDetail>;
   projection: OptimisticProjection;
@@ -281,6 +282,7 @@ export class SproutRuntime {
   private confirmedSnapshot: ViewerSnapshot;
   private pendingOps: LocalPendingOp[] = [];
   private readonly delayedRemoveOpIds = new Set<string>();
+  private readonly aheadConflictOpIds = new Set<string>();
   private lastErrors: Record<string, SproutOpRejectCode> = Object.create(null);
   private conflicts: Record<string, OpConflictDetail> = Object.create(null);
   private projection: OptimisticProjection;
@@ -367,12 +369,57 @@ export class SproutRuntime {
     return this.projection.snapshot;
   }
 
+  /** Latest server-confirmed `ViewerSnapshot` (without optimistic pending overlays). */
+  get confirmedViewerSnapshot(): ViewerSnapshot {
+    return this.confirmedSnapshot;
+  }
+
   getPendingOps(): readonly LocalPendingOp[] {
     return [...this.pendingOps];
   }
 
   getStaticSnapshot(): StaticTreeSnapshot | null {
+    if (
+      this.streaming ||
+      this.staleWhileEvicted ||
+      this.pendingOps.length > 0 ||
+      this.delayedRemoveOpIds.size > 0
+    ) {
+      return null;
+    }
     return this.lastFrame ? toStaticTreeSnapshot(this.lastFrame) : null;
+  }
+
+  /**
+   * Re-hydrates an evicted surface (or refreshes a stale frame) so an on-screen card reflects
+   * authoritative server state updates immediately without waiting for a click.
+   */
+  refresh(): V2SurfaceFrame | null {
+    if (this.disposed || !this.compiledCode || this.sandboxDepth > 0 || this.flushCallbackDepth > 0) {
+      return null;
+    }
+    if (this.hydrated && !this.staleWhileEvicted) {
+      return this.lastFrame;
+    }
+    try {
+      let didRehydrateNow = false;
+      const frame = this.withActiveSandbox((sandbox, didRehydrate) => {
+        didRehydrateNow = didRehydrate;
+        if (!didRehydrate) {
+          sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), false);
+        }
+        return this.finalizeFrame(sandbox.render());
+      });
+      this.staleWhileEvicted = false;
+      if (didRehydrateNow) {
+        this.sandboxRanAfterInitialRender = false;
+        this.hadTouchedLocalState = false;
+      }
+      return frame;
+    } catch (err) {
+      this.handleUnguardedSandboxError(err);
+      return null;
+    }
   }
 
   renderPlainTextFallback(opts?: FallbackOptions): string {
@@ -862,6 +909,7 @@ export class SproutRuntime {
     if (this.disposed) return null;
     this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
     this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
     let cancelEffects: Array<() => void> = [];
     if (nextConfirmedSnapshot) {
       this.hasExternalSnapshot = true;
@@ -895,6 +943,7 @@ export class SproutRuntime {
     const target = this.pendingOps.find((op) => op.opId === opId);
     this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
     this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
     if (target) {
       this.lastErrors[target.state] = code;
       this.activeDispatchRollback?.touchedErrorStates.delete(target.state);
@@ -926,6 +975,7 @@ export class SproutRuntime {
     if (!existed) return null;
     this.pendingOps = this.pendingOps.filter((op) => op.opId !== opId);
     this.delayedRemoveOpIds.delete(opId);
+    this.aheadConflictOpIds.delete(opId);
     this.recomputeProjection();
     if (!this.hydrated) {
       this.staleWhileEvicted = true;
@@ -1024,23 +1074,11 @@ export class SproutRuntime {
       this.conflicts[stateName]?.currentSeq === request.ifSeq &&
       confirmedSeq < request.ifSeq;
 
-    const projectionOp: LocalPendingOp = resolvingAheadConflict
-      ? {
-          messageId: localOp.messageId,
-          state: localOp.state,
-          op: localOp.op,
-          opId: localOp.opId,
-          ...(localOp.sourceNodeId ? { sourceNodeId: localOp.sourceNodeId } : {}),
-          enqueuedAt: localOp.enqueuedAt,
-          ...(localOp.provisionalItemId ? { provisionalItemId: localOp.provisionalItemId } : {}),
-        }
-      : localOp;
-
     const nextPending = [...this.pendingOps.filter((p) => p.opId !== opId), localOp];
     const nextProj = projectOptimisticSnapshot(
       schema,
       this.confirmedSnapshot,
-      [...this.pendingOps.filter((p) => p.opId !== opId), projectionOp],
+      this.toProjectionOps(nextPending, resolvingAheadConflict ? opId : undefined),
       this.actor,
     );
     const localRejection = nextProj.rejectedLocalOps.find((r) => r.opId === opId);
@@ -1056,6 +1094,11 @@ export class SproutRuntime {
     }
 
     this.pendingOps = nextPending;
+    if (resolvingAheadConflict) {
+      this.aheadConflictOpIds.add(opId);
+    } else {
+      this.aheadConflictOpIds.delete(opId);
+    }
     this.projection = nextProj;
     delete this.lastErrors[stateName];
     delete this.conflicts[stateName];
@@ -1267,6 +1310,7 @@ export class SproutRuntime {
     return {
       pendingOps: [...this.pendingOps],
       delayedRemoveOpIds: new Set(this.delayedRemoveOpIds),
+      aheadConflictOpIds: new Set(this.aheadConflictOpIds),
       lastErrors: cloneNullMap(this.lastErrors),
       conflicts: cloneNullMap(this.conflicts),
       projection: this.projection,
@@ -1277,6 +1321,8 @@ export class SproutRuntime {
     this.pendingOps = snap.pendingOps;
     this.delayedRemoveOpIds.clear();
     for (const id of snap.delayedRemoveOpIds) this.delayedRemoveOpIds.add(id);
+    this.aheadConflictOpIds.clear();
+    for (const id of snap.aheadConflictOpIds) this.aheadConflictOpIds.add(id);
     this.lastErrors = snap.lastErrors;
     this.conflicts = snap.conflicts;
     this.projection = snap.projection;
@@ -1344,6 +1390,7 @@ export class SproutRuntime {
       this.confirmedSnapshot = buildInitialViewerSnapshot(declaration, this.actor);
       this.pendingOps = [];
       this.delayedRemoveOpIds.clear();
+      this.aheadConflictOpIds.clear();
       this.lastErrors = Object.create(null);
       this.conflicts = Object.create(null);
     } else if (schemaChanged && this.delayedRemoveOpIds.size > 0) {
@@ -1383,15 +1430,44 @@ export class SproutRuntime {
       this.pendingOps = kept;
     }
 
+    if (this.aheadConflictOpIds.size > 0) {
+      for (const op of this.pendingOps) {
+        if (!this.aheadConflictOpIds.has(op.opId) || op.ifSeq === undefined) continue;
+        const st = nextSnapshot.states[op.state];
+        const confirmedSeq = st && "seq" in st && typeof st.seq === "number" ? st.seq : 0;
+        if (confirmedSeq >= op.ifSeq) {
+          this.aheadConflictOpIds.delete(op.opId);
+        }
+      }
+    }
+
     this.recomputeProjection();
     return cancelEffects;
+  }
+
+  private toProjectionOps(ops: readonly LocalPendingOp[], extraAheadOpId?: string): LocalPendingOp[] {
+    if (this.aheadConflictOpIds.size === 0 && !extraAheadOpId) return [...ops];
+    return ops.map((op) => {
+      if (op.ifSeq === undefined) return op;
+      if (!this.aheadConflictOpIds.has(op.opId) && op.opId !== extraAheadOpId) return op;
+      const confirmedState = this.confirmedSnapshot.states[op.state];
+      const confirmedSeq =
+        confirmedState && "seq" in confirmedState && typeof confirmedState.seq === "number"
+          ? confirmedState.seq
+          : 0;
+      if (confirmedSeq < op.ifSeq) {
+        const { ifSeq: _omitted, ...withoutIfSeq } = op;
+        return withoutIfSeq;
+      }
+      return op;
+    });
   }
 
   private recomputeProjection(): void {
     this.projection = projectOptimisticSnapshot(
       this.currentDeclaration.shared,
       this.confirmedSnapshot,
-      this.pendingOps,
+      this.toProjectionOps(this.pendingOps),
       this.actor,
     );
   }
@@ -1536,7 +1612,7 @@ export class SproutRuntime {
     const nextProj = projectOptimisticSnapshot(
       schema,
       this.confirmedSnapshot,
-      nextPending,
+      this.toProjectionOps(nextPending),
       this.actor,
     );
 

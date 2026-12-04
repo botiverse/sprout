@@ -6,11 +6,14 @@ export { SproutView } from "./SproutView";
 export type { SproutCoreModule, SproutViewHandle, SproutViewProps } from "./SproutView";
 export {
   DefaultHostChrome,
+  DefaultInlineConflict,
+  DefaultInlineRemoved,
   deriveHostTransparency,
   deriveStageBadge,
   formatConflictValue,
   formatRejectCodeMessage,
+  formatStageConsequence,
   formatTransportErrorMessage,
 } from "./hostState";
-export type { DeriveTransparencyOptions } from "./hostState";
+export type { DeriveTransparencyOptions, RejectMessageContext } from "./hostState";
 export * from "./static";

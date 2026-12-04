@@ -5,7 +5,11 @@ export {
   RAFT_UI_V1_POLICY,
 } from "./policy";
 export { RAFT_UI_V1_CATALOG, RAFT_UI_V1_COMPONENTS } from "./v2Components";
-export { RaftUiHostChrome } from "./hostChrome";
+export {
+  RaftUiHostChrome,
+  RaftUiInlineConflict,
+  RaftUiInlineRemoved,
+} from "./hostChrome";
 export {
   buildV2AgentGuide,
   EXAMPLE_V2_POLL,

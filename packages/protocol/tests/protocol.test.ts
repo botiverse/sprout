@@ -457,5 +457,60 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         TEST_CATALOG,
       ).ok,
     ).toBe(false);
+
+    // SVG child tags (e.g. `<title>`, `<rect>`, `<path>`) MUST be rejected outside `<svg>`
+    const strayTitle = validateVNodeTree(
+      { id: "t0", tag: "title", children: ["Hijack"] },
+      TEST_CATALOG,
+    );
+    expect(strayTitle.ok).toBe(false);
+    expect(strayTitle.diagnostics.some((d) => d.code === "FORBIDDEN_VNODE_TAG")).toBe(true);
+    expect(
+      validateVNodeTree(
+        { id: "s0", tag: "svg", children: [{ id: "t0", tag: "title", children: ["Safe"] }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(true);
+
+    // `$parent`, `$ancestor`, and `$slots` structural policy constraints
+    const constrainedCatalog: VNodeCatalogPolicy = {
+      Tabs: {},
+      TabsList: { $ancestor: ["Tabs"] },
+      TabsTab: { $parent: ["TabsList"], value: "string" },
+      Tooltip: { $slots: ["trigger"], content: "string" },
+      Text: {},
+    };
+    expect(
+      validateVNodeTree({ id: "o1", tag: "TabsList" }, constrainedCatalog).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "o2", tag: "Tabs", children: [{ id: "o3", tag: "TabsTab", props: { value: "a" } }] },
+        constrainedCatalog,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        {
+          id: "t1",
+          tag: "Tabs",
+          children: [
+            { id: "tl", tag: "TabsList", children: [{ id: "tt", tag: "TabsTab", props: { value: "a" } }] },
+          ],
+        },
+        constrainedCatalog,
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateVNodeTree(
+        {
+          id: "tip",
+          tag: "Tooltip",
+          props: { content: "Plain" },
+          slots: { trigger: [{ id: "x", tag: "Text" }], content: [{ id: "y", tag: "Text" }] },
+        },
+        constrainedCatalog,
+      ).ok,
+    ).toBe(false);
   });
 });

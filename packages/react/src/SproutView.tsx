@@ -8,10 +8,10 @@
  * - Path B (cold cache): renders `<SproutFallbackView>` plain text (no premature spinner),
  *   hydrates only when intersecting the viewport, shows a subtle skeleton only if cold start > 1s,
  *   then fades in live UI once and emits `onStaticSnapshot` for local caching.
- * - Host-owned UX timers & status rows (1s pending threshold, 5s delayed `list.remove` undo,
- *   irreversible `stage.advance` confirmation, rule vs transport rejection separation,
- *   `ifSeq` conflict resolution, offline >5s read-only, and unforgeable transparency row)
- *   live 100% outside the QuickJS sandbox.
+ * - Host-owned UX timers & status rows (`raft-design#1608`): 1s pending threshold, 5s in-place
+ *   `Removed · Undo` list placeholders, modal irreversible stage confirmation with action-named
+ *   primary button, inline under-input `ifSeq` conflict resolution, rule vs transport rejection
+ *   separation, offline >5s read-only result mode, and unforgeable transparency row.
  */
 import {
   forwardRef,
@@ -34,12 +34,15 @@ import type {
   AnonymityMode,
   LocalPendingOp,
   OpConflictDetail,
+  VNode as ProtocolVNode,
   SharedOpRequest,
+  SharedStateSpec,
   SproutDeclaration,
   SproutOpRejectCode,
   StageStateSpec,
   StaticTreeSnapshot,
   ViewerSnapshot,
+  ViewerStageState,
 } from "@sprout/protocol";
 import type {
   Diagnostic,
@@ -50,9 +53,12 @@ import type {
 } from "@sprout/core";
 import {
   DefaultHostChrome,
+  DefaultInlineConflict,
+  DefaultInlineRemoved,
   deriveHostTransparency,
   deriveStageBadge,
   formatRejectCodeMessage,
+  formatStageConsequence,
   formatTransportErrorMessage,
 } from "./hostState";
 import { SproutFallbackView } from "./SproutFallbackView";
@@ -63,7 +69,8 @@ import type {
   HostConflictNotice,
   HostDelayedRemoveItem,
   HostPendingStageConfirm,
-  HostRejectionNotice,
+  HostRuleRejectionNotice,
+  HostTransportFailureNotice,
   HostWakeLogEntry,
   SharedOpAck,
   SproutCatalog,
@@ -116,6 +123,10 @@ export interface SproutViewProps {
   readonly anonymityMode?: AnonymityMode;
   readonly authorName?: string;
   readonly agentName?: string;
+  /** Display name of the card's sender/source (used in overlay `sourceFooter` & as transparency fallback). */
+  readonly sourceName?: string;
+  /** Optional host-drawn app/sender icon rendered in overlay `sourceFooter`. */
+  readonly sourceIcon?: ReactNode;
   readonly wakeLogs?: readonly HostWakeLogEntry[];
   readonly label?: ReactNode;
   readonly footer?: ReactNode;
@@ -126,15 +137,22 @@ export interface SproutViewProps {
   readonly delayedRemoveMs?: number;
   readonly pendingDelayMs?: number;
   readonly offlineReadOnlyDelayMs?: number;
-  /**
-   * Controls when QuickJS loads:
-   * - `"auto"` (default): Path A warm cache waits for first interaction (or newer server snapshot);
-   *   Path B cold cache hydrates when intersecting viewport; streaming hydrates eagerly.
-   * - `"eager"`: hydrates immediately on mount.
-   * - `"on-interaction"`: waits for first user interaction even without `initialSnapshot`.
-   */
   readonly hydrateMode?: "auto" | "eager" | "on-interaction";
   readonly renderHostChrome?: (props: HostChromeRenderProps) => ReactNode;
+  /** Optional custom renderer for in-place list `"Removed · Undo"` placeholders. */
+  readonly renderInlineRemoved?: (
+    item: HostDelayedRemoveItem,
+    onUndo: (opId: string) => void,
+    locale: SproutLocale,
+  ) => ReactNode;
+  /** Optional custom renderer for inline under-input `ifSeq` conflict bars. */
+  readonly renderInlineConflict?: (
+    conflict: HostConflictNotice,
+    onUseMine: () => void,
+    onUseTheirs: () => void,
+    locale: SproutLocale,
+    readOnly?: boolean,
+  ) => ReactNode;
   readonly loadCore?: () => Promise<SproutCoreModule>;
   readonly onSharedOp?: (
     wireOp: SharedOpRequest,
@@ -168,7 +186,28 @@ interface PendingActivationClick {
   readonly seenSeq: number;
 }
 
+interface RemovedAnchor {
+  readonly anchorParentId?: string;
+  readonly anchorPrevSiblingId?: string | null;
+  readonly anchorNextSiblingId?: string | null;
+  readonly anchorIndex?: number;
+}
+
+interface ActiveStageConfirm extends HostPendingStageConfirm {
+  readonly runtime: SproutRuntime;
+}
+
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
+const INPUT_TAGS = new Set(["Input", "Textarea"]);
+const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
+const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
+const EMPTY_TRANSPORTS: readonly HostTransportFailureNotice[] = [];
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+}
 
 function resolveColorScheme(theme?: SproutTheme | "light" | "dark"): "light" | "dark" {
   if (theme === "dark") return "dark";
@@ -180,10 +219,189 @@ function isValidWarmCache(
   initialSnapshot: StaticTreeSnapshot | null | undefined,
   catalog: SproutCatalog,
 ): initialSnapshot is StaticTreeSnapshot {
-  if (!initialSnapshot) return false;
+  if (!isPlainRecord(initialSnapshot)) return false;
   if (initialSnapshot.protocolVersion !== 2) return false;
+  if (typeof initialSnapshot.catalogVersion !== "string") return false;
   if (initialSnapshot.catalogVersion !== catalog.version) return false;
+  if (
+    typeof initialSnapshot.stateSeq !== "number" ||
+    !Number.isSafeInteger(initialSnapshot.stateSeq) ||
+    initialSnapshot.stateSeq < 0
+  ) {
+    return false;
+  }
+  if (!isPlainRecord(initialSnapshot.root)) return false;
   return validateVNodeTree(initialSnapshot.root, catalog.policy).ok;
+}
+
+function isStageConfirmStillValid(
+  rt: SproutRuntime,
+  pending: HostPendingStageConfirm,
+  overrideSnapshot?: ViewerSnapshot,
+): boolean {
+  const confirmed = overrideSnapshot ?? rt.confirmedViewerSnapshot;
+  if (confirmed.lockedStates.includes(pending.state)) return false;
+  const spec = rt.declaration.shared[pending.state];
+  if (!spec || spec.kind !== "stage") return false;
+  const st = confirmed.states[pending.state] as ViewerStageState | undefined;
+  const currentStage = st?.current ?? spec.initial ?? spec.stages[0] ?? "";
+  if (currentStage === pending.targetStage) return false;
+  const edgeKey = `${currentStage}->${pending.targetStage}`;
+  if (!Object.hasOwn(spec.advance, edgeKey)) return false;
+  return rt.getPendingOps().some((o) => o.opId === pending.opId);
+}
+
+function collectNodeText(node: ProtocolVNode): string {
+  if (typeof node === "string") return node;
+  if (!node.children) return "";
+  return node.children.map(collectNodeText).join("");
+}
+
+function extractTriggerLabel(
+  nodes: readonly ProtocolVNode[] | undefined,
+  nodeId: string | undefined,
+): string | null {
+  if (!nodes || !nodeId) return null;
+  const walk = (list: readonly ProtocolVNode[]): string | null => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (n.id === nodeId) {
+        const raw = collectNodeText(n).replace(/\s+/g, " ").trim();
+        return raw ? raw.slice(0, 60) : null;
+      }
+      if (n.children) {
+        const found = walk(n.children);
+        if (found) return found;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const found = walk(slotNodes);
+          if (found) return found;
+        }
+      }
+    }
+    return null;
+  };
+  return walk(nodes);
+}
+
+function treeContainsId(nodes: readonly ProtocolVNode[] | undefined, id: string | undefined): boolean {
+  if (!nodes || !id) return false;
+  for (const n of nodes) {
+    if (typeof n === "string") continue;
+    if (n.id === id) return true;
+    if (n.children && treeContainsId(n.children, id)) return true;
+    if (n.slots) {
+      for (const slotNodes of Object.values(n.slots)) {
+        if (treeContainsId(slotNodes, id)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function locateRemovedListItemAnchor(
+  nodes: readonly ProtocolVNode[] | undefined,
+  itemId: string,
+  sourceNodeId?: string,
+): RemovedAnchor {
+  if (!nodes) return {};
+  const keySuffix = `:k_${itemId}`;
+
+  let keyMatch: RemovedAnchor | null = null;
+  let sourceAncestorMatch: RemovedAnchor | null = null;
+
+  const walk = (list: readonly ProtocolVNode[], parentId?: string): boolean => {
+    let subtreeHasSource = false;
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i]!;
+      if (typeof n === "string") continue;
+      const isSource = sourceNodeId !== undefined && n.id === sourceNodeId;
+      let childHasSource = false;
+      if (n.children) childHasSource = walk(n.children, n.id) || childHasSource;
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          childHasSource = walk(slotNodes, n.id) || childHasSource;
+        }
+      }
+      const prevEl = i > 0 ? list[i - 1] : undefined;
+      const nextEl = i + 1 < list.length ? list[i + 1] : undefined;
+      const anchor: RemovedAnchor = {
+        anchorParentId: parentId,
+        anchorPrevSiblingId: prevEl && typeof prevEl !== "string" ? prevEl.id : null,
+        anchorNextSiblingId: nextEl && typeof nextEl !== "string" ? nextEl.id : null,
+        anchorIndex: i,
+      };
+      if (parentId && (n.id.endsWith(keySuffix) || n.id === `k_${itemId}`)) {
+        keyMatch = anchor;
+      }
+      if (parentId && (isSource || childHasSource) && !sourceAncestorMatch) {
+        sourceAncestorMatch = anchor;
+      }
+      if (isSource || childHasSource) subtreeHasSource = true;
+    }
+    return subtreeHasSource;
+  };
+
+  walk(nodes);
+  return keyMatch ?? sourceAncestorMatch ?? {};
+}
+
+function locateConflictInputAnchor(
+  nodes: readonly ProtocolVNode[] | undefined,
+  sourceNodeId?: string,
+): string | undefined {
+  if (!nodes) return sourceNodeId;
+  let firstInputId: string | undefined;
+  let exactInputId: string | undefined;
+  let siblingInputId: string | undefined;
+
+  const walk = (list: readonly ProtocolVNode[]): boolean => {
+    let containsSource = false;
+    let localInputId: string | undefined;
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (INPUT_TAGS.has(n.tag)) {
+        if (!firstInputId) firstInputId = n.id;
+        if (!localInputId) localInputId = n.id;
+        if (sourceNodeId && n.id === sourceNodeId) exactInputId = n.id;
+      }
+      const isSrc = sourceNodeId !== undefined && n.id === sourceNodeId;
+      let childSrc = false;
+      if (n.children) childSrc = walk(n.children) || childSrc;
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          childSrc = walk(slotNodes) || childSrc;
+        }
+      }
+      if (isSrc || childSrc) containsSource = true;
+    }
+    if (containsSource && localInputId && !siblingInputId) {
+      siblingInputId = localInputId;
+    }
+    return containsSource;
+  };
+
+  walk(nodes);
+  return exactInputId ?? siblingInputId ?? firstInputId ?? sourceNodeId;
+}
+
+function resolveStageLockerName(
+  declaration: SproutDeclaration | null,
+  snapshot: ViewerSnapshot | null,
+  lockedStateName: string,
+): string | null {
+  if (!declaration || !snapshot) return null;
+  for (const [name, spec] of Object.entries(declaration.shared)) {
+    if (spec.kind !== "stage") continue;
+    const st = snapshot.states[name] as ViewerStageState | undefined;
+    if (!st) continue;
+    const locksForCurrent = spec.locks?.[st.current];
+    if (locksForCurrent?.includes(lockedStateName) && st.updatedBy) {
+      return st.updatedBy;
+    }
+  }
+  return null;
 }
 
 export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function SproutView(
@@ -208,6 +426,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     anonymityMode = "hmac_until_lock",
     authorName,
     agentName,
+    sourceName,
+    sourceIcon,
     wakeLogs,
     label,
     footer,
@@ -220,6 +440,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     offlineReadOnlyDelayMs = OFFLINE_READONLY_DELAY_MS,
     hydrateMode = "auto",
     renderHostChrome,
+    renderInlineRemoved,
+    renderInlineConflict,
     loadCore = defaultLoadCore,
     onSharedOp,
     onDraft,
@@ -232,13 +454,22 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   },
   ref,
 ): ReactNode {
+  const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
+  const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<SproutRuntime | null>(null);
   const toStaticSnapshotRef = useRef<SproutCoreModule["toStaticTreeSnapshot"] | null>(null);
   const inViewportRef = useRef(typeof IntersectionObserver === "undefined");
+  const evictedNeedsRefreshRef = useRef(false);
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
   const pendingActivationRef = useRef<PendingActivationClick | null>(null);
   const inFlightOpsRef = useRef<Map<string, InFlightOpRecord>>(new Map());
   const delayedTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingStageConfirmRef = useRef<ActiveStageConfirm | null>(null);
+  const conflictNoticesRef = useRef<readonly HostConflictNotice[]>([]);
+  const transportFailuresRef = useRef<readonly HostTransportFailureNotice[]>([]);
   const retrySeqRef = useRef(0);
   const lastStaticEmitKeyRef = useRef<string | null>(null);
   const hadFallbackBeforeHydrateRef = useRef(!initialSnapshot);
@@ -248,6 +479,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const lastSyncedReducedMotionRef = useRef<boolean>(false);
   const rejectedInDispatchRef = useRef(false);
   const computedFallbackRef = useRef<string>("");
+  const preDispatchRootRef = useRef<readonly ProtocolVNode[] | undefined>(undefined);
+  const lastRenderedRootRef = useRef<readonly ProtocolVNode[] | undefined>(undefined);
 
   const warmCacheValid = useMemo(
     () => isValidWarmCache(initialSnapshot, catalog),
@@ -259,18 +492,28 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     snapshot !== undefined &&
     snapshot.seq > initialSnapshot.stateSeq;
 
+  // Per security review #7: catalogVersion MUST come ONLY from declared metadata,
+  // never from a potentially poisoned local `initialSnapshot` cache.
   const preHydrateCatalogVersion =
-    declaredCatalogVersion ?? initialSnapshot?.catalogVersion ?? propDeclaration?.catalogVersion;
+    typeof declaredCatalogVersion === "string"
+      ? declaredCatalogVersion
+      : typeof propDeclaration?.catalogVersion === "string"
+        ? propDeclaration.catalogVersion
+        : undefined;
   const preHydrateUnknownCatalog =
     preHydrateCatalogVersion !== undefined && preHydrateCatalogVersion !== catalog.version;
 
+  const [activeCardKey, setActiveCardKey] = useState(cardIdentityKey);
   const [inViewport, setInViewport] = useState(typeof IntersectionObserver === "undefined");
   const [interactionRequested, setInteractionRequested] = useState(false);
+  const [hydrationAttempt, setHydrationAttempt] = useState(0);
+  const [hydrationFailed, setHydrationFailed] = useState(false);
+  const [compileFailed, setCompileFailed] = useState(false);
   const [coreLoaded, setCoreLoaded] = useState(false);
   const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
   const [evictedSnapshot, setEvictedSnapshot] = useState<StaticTreeSnapshot | null>(null);
   const [declaration, setDeclaration] = useState<SproutDeclaration | null>(propDeclaration ?? null);
-  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [hostNotice, setHostNotice] = useState<string | null>(null);
   const [showColdSkeleton, setShowColdSkeleton] = useState(false);
 
   // Host-owned UX state (outside sandbox)
@@ -284,16 +527,59 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const [visibleStagePendingNodeIds, setVisibleStagePendingNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [rejectionNotice, setRejectionNotice] = useState<HostRejectionNotice | null>(null);
-  const [conflictNotice, setConflictNotice] = useState<HostConflictNotice | null>(null);
-  const [delayedRemoves, setDelayedRemoves] = useState<HostDelayedRemoveItem[]>([]);
-  const [pendingStageConfirm, setPendingStageConfirm] = useState<HostPendingStageConfirm | null>(
-    null,
+  const [ruleRejection, setRuleRejection] = useState<HostRuleRejectionNotice | null>(null);
+  const [transportFailures, setTransportFailures] = useState<readonly HostTransportFailureNotice[]>(
+    [],
   );
+  const [conflictNotices, setConflictNotices] = useState<readonly HostConflictNotice[]>([]);
+  const [delayedRemoves, setDelayedRemoves] = useState<HostDelayedRemoveItem[]>([]);
+  const [pendingStageConfirm, setPendingStageConfirm] = useState<ActiveStageConfirm | null>(null);
+
+  // Per security review #5: when `<SproutView>` is reused across cards without a React `key`,
+  // reset all card-scoped state immediately so prior confirm modals/frames never leak into card B.
+  if (activeCardKey !== cardIdentityKey) {
+    setActiveCardKey(cardIdentityKey);
+    setInteractionRequested(false);
+    setHydrationFailed(false);
+    setCompileFailed(false);
+    setCoreLoaded(false);
+    setFrame(null);
+    setEvictedSnapshot(null);
+    setDeclaration(propDeclaration ?? null);
+    setHostNotice(null);
+    setShowColdSkeleton(false);
+    setVisiblePendingStates(new Set());
+    setVisiblePendingNodeIds(new Set());
+    setVisibleStagePendingNodeIds(new Set());
+    setRuleRejection(null);
+    setTransportFailures([]);
+    setConflictNotices([]);
+    setDelayedRemoves([]);
+    setPendingStageConfirm(null);
+  }
+
+  const switchingCards = activeCardKey !== cardIdentityKey;
+  const effectiveFrame = switchingCards ? null : frame;
+  const effectiveEvictedSnapshot = switchingCards ? null : evictedSnapshot;
+  const effectiveDeclarationState = switchingCards ? (propDeclaration ?? null) : declaration;
+  const effectivePendingStageConfirm = switchingCards ? null : pendingStageConfirm;
+  const effectiveDelayedRemoves = switchingCards ? EMPTY_DELAYED_REMOVES : delayedRemoves;
+  const effectiveConflictNotices = switchingCards ? EMPTY_CONFLICTS : conflictNotices;
+  const effectiveRuleRejection = switchingCards ? null : ruleRejection;
+  const effectiveTransportFailures = switchingCards ? EMPTY_TRANSPORTS : transportFailures;
+  const effectiveHostNotice = switchingCards ? null : hostNotice;
+
+  pendingStageConfirmRef.current = effectivePendingStageConfirm;
+  conflictNoticesRef.current = effectiveConflictNotices;
+  transportFailuresRef.current = effectiveTransportFailures;
 
   const effectiveReadOnly = readOnly || offlineReadOnly;
   const activeCatalogVersion =
-    declaration?.catalogVersion ?? preHydrateCatalogVersion ?? catalog.version;
+    (typeof effectiveDeclarationState?.catalogVersion === "string"
+      ? effectiveDeclarationState.catalogVersion
+      : undefined) ??
+    preHydrateCatalogVersion ??
+    catalog.version;
   const isUnknownCatalogVersion =
     preHydrateUnknownCatalog || activeCatalogVersion !== catalog.version;
 
@@ -347,6 +633,22 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     streaming,
   };
 
+  useEffect(() => {
+    pendingActivationRef.current = null;
+    pendingStageConfirmRef.current = null;
+    conflictNoticesRef.current = [];
+    transportFailuresRef.current = [];
+    lastStaticEmitKeyRef.current = null;
+    lastSyncedSnapshotRef.current = undefined;
+    preDispatchRootRef.current = undefined;
+    lastRenderedRootRef.current = undefined;
+    computedFallbackRef.current = "";
+    evictedNeedsRefreshRef.current = false;
+    didFadeRef.current = false;
+    hadFallbackBeforeHydrateRef.current = !initialSnapshot;
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- reset refs only when card identity changes.
+  }, [cardIdentityKey]);
+
   const syncVisiblePendingSets = useCallback(() => {
     const states = new Set<string>();
     const nodes = new Set<string>();
@@ -378,17 +680,36 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [syncVisiblePendingSets],
   );
 
-  const emitStaticSnapshotIfChanged = useCallback((nextFrame: V2SurfaceFrame | null) => {
-    if (!nextFrame || cbRef.current.streaming) return;
-    const toStatic = toStaticSnapshotRef.current;
-    if (!toStatic) return;
-    const snap = toStatic(nextFrame);
-    if (!snap) return;
-    const key = `${snap.catalogVersion}:${snap.stateSeq}:${JSON.stringify(snap.root)}`;
-    if (lastStaticEmitKeyRef.current === key) return;
-    lastStaticEmitKeyRef.current = key;
-    cbRef.current.onStaticSnapshot?.(snap);
-  }, []);
+  const hasUnconfirmedHostState = useCallback(
+    (rt: SproutRuntime | null, nextFrame: V2SurfaceFrame): boolean => {
+      if (cbRef.current.streaming) return true;
+      if (nextFrame.pendingStates.length > 0 || nextFrame.pendingNodeIds.length > 0) return true;
+      if (rt && rt.getPendingOps().length > 0) return true;
+      if (inFlightOpsRef.current.size > 0) return true;
+      if (delayedTimersRef.current.size > 0) return true;
+      if (pendingStageConfirmRef.current !== null) return true;
+      return false;
+    },
+    [],
+  );
+
+  const emitStaticSnapshotIfChanged = useCallback(
+    (nextFrame: V2SurfaceFrame | null) => {
+      if (!nextFrame) return;
+      // Per security review #4: NEVER persist unconfirmed optimistic UI or open undo windows
+      // under a confirmed `stateSeq`.
+      if (hasUnconfirmedHostState(runtimeRef.current, nextFrame)) return;
+      const toStatic = toStaticSnapshotRef.current;
+      if (!toStatic) return;
+      const snap = toStatic(nextFrame);
+      if (!snap) return;
+      const key = `${snap.catalogVersion}:${snap.stateSeq}:${JSON.stringify(snap.root)}`;
+      if (lastStaticEmitKeyRef.current === key) return;
+      lastStaticEmitKeyRef.current = key;
+      cbRef.current.onStaticSnapshot?.(snap);
+    },
+    [hasUnconfirmedHostState],
+  );
 
   const applyFrameUpdate = useCallback(
     (nextFrame: V2SurfaceFrame | null) => {
@@ -396,7 +717,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (hadFallbackBeforeHydrateRef.current && !didFadeRef.current) {
         didFadeRef.current = true;
       }
+      evictedNeedsRefreshRef.current = false;
+      lastRenderedRootRef.current = nextFrame.root;
       setShowColdSkeleton(false);
+      setCompileFailed(false);
       setEvictedSnapshot(null);
       setFrame(nextFrame);
       cbRef.current.onFrame?.(nextFrame);
@@ -405,15 +729,109 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [emitStaticSnapshotIfChanged],
   );
 
+  /**
+   * Applies a runtime mutation result; if the surface was evicted (`nextFrame === null && !rt.hydrated`),
+   * immediately refreshes when visible on screen or schedules refresh on next viewport re-entry.
+   */
+  const applyRuntimeMutationFrame = useCallback(
+    (rt: SproutRuntime, nextFrame: V2SurfaceFrame | null) => {
+      if (nextFrame) {
+        applyFrameUpdate(nextFrame);
+        return;
+      }
+      if (!rt.hydrated) {
+        if (inViewportRef.current) {
+          const refreshed = rt.refresh();
+          if (refreshed) {
+            applyFrameUpdate(refreshed);
+            return;
+          }
+        }
+        evictedNeedsRefreshRef.current = true;
+      }
+    },
+    [applyFrameUpdate],
+  );
+
+  const reconcileHostStateWithSnapshot = useCallback(
+    (rt: SproutRuntime, nextSnap: ViewerSnapshot) => {
+      // 1. Auto-cancel pending irreversible stage confirmation if target reached or locked.
+      const curStage = pendingStageConfirmRef.current;
+      if (curStage && curStage.runtime === rt && !isStageConfirmStillValid(rt, curStage, nextSnap)) {
+        pendingStageConfirmRef.current = null;
+        setPendingStageConfirm(null);
+        applyRuntimeMutationFrame(rt, rt.cancelPendingOp(curStage.opId));
+      }
+
+      // 2. Preserve open conflict drafts when snapshot moves ahead (update `currentSeq`/`currentValue`).
+      if (conflictNoticesRef.current.length > 0) {
+        setConflictNotices((prev) => {
+          let changed = false;
+          const nextList: HostConflictNotice[] = [];
+          for (const c of prev) {
+            if (nextSnap.lockedStates.includes(c.state)) {
+              changed = true;
+              continue;
+            }
+            const st = nextSnap.states[c.state];
+            if (st && "seq" in st && typeof st.seq === "number" && st.seq > c.conflict.currentSeq) {
+              changed = true;
+              nextList.push({
+                ...c,
+                conflict: {
+                  currentSeq: st.seq,
+                  currentValue: "value" in st ? st.value : c.conflict.currentValue,
+                  updatedBy:
+                    "updatedBy" in st && typeof st.updatedBy === "string"
+                      ? st.updatedBy
+                      : c.conflict.updatedBy,
+                },
+              });
+            } else {
+              nextList.push(c);
+            }
+          }
+          return changed ? nextList : prev;
+        });
+      }
+    },
+    [applyRuntimeMutationFrame],
+  );
+
   const settleConfirm = useCallback(
     (opId: string, nextConfirmedSnapshot?: ViewerSnapshot) => {
       clearInFlightOp(opId);
+      // Per review #16: a late ack clears any lingering transport retry bar for this `opId`.
+      setTransportFailures((prev) =>
+        prev.some((t) => t.retryOp.opId === opId)
+          ? prev.filter((t) => t.retryOp.opId !== opId)
+          : prev,
+      );
       const rt = runtimeRef.current;
       if (!rt) return;
       const next = rt.confirmSharedOp(opId, nextConfirmedSnapshot);
-      applyFrameUpdate(next);
+      applyRuntimeMutationFrame(rt, next);
+      if (nextConfirmedSnapshot) {
+        reconcileHostStateWithSnapshot(rt, nextConfirmedSnapshot);
+      }
     },
-    [clearInFlightOp, applyFrameUpdate],
+    [clearInFlightOp, applyRuntimeMutationFrame, reconcileHostStateWithSnapshot],
+  );
+
+  const buildRuleRejectionMessage = useCallback(
+    (code: SproutOpRejectCode, stateName: string): string => {
+      const rt = runtimeRef.current;
+      const decl = rt?.declaration ?? null;
+      const snap = rt?.projectedSnapshot ?? null;
+      const spec = decl?.shared[stateName];
+      const closedBy =
+        code === "stage_locked" ? resolveStageLockerName(decl, snap, stateName) : null;
+      return formatRejectCodeMessage(code, cbRef.current.locale, {
+        closedBy,
+        isPoll: spec?.kind === "perUser",
+      });
+    },
+    [],
   );
 
   const settleRuleReject = useCallback(
@@ -424,31 +842,52 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       conflict?: OpConflictDetail,
     ) => {
       const rec = clearInFlightOp(opId);
+      setTransportFailures((prev) =>
+        prev.some((t) => t.retryOp.opId === opId)
+          ? prev.filter((t) => t.retryOp.opId !== opId)
+          : prev,
+      );
       const rt = runtimeRef.current;
       if (rt) {
         const next = rt.rejectSharedOp(opId, code, _message, conflict);
-        applyFrameUpdate(next);
+        applyRuntimeMutationFrame(rt, next);
       }
       const stateName = rec?.state ?? "";
-      if (code === "conflict" && conflict && rec) {
-        setRejectionNotice(null);
-        setConflictNotice({
-          state: stateName,
-          conflict,
-          originalOp: rec.wireOp,
-          sourceNodeId: rec.sourceNodeId,
-        });
-      } else {
-        setConflictNotice(null);
-        setRejectionNotice({
-          kind: "rule",
-          code,
-          state: stateName,
-          message: formatRejectCodeMessage(code, cbRef.current.locale),
-        });
+      // Per raft-design#1608: `conflict` NEVER goes into the rejection row; it anchors inline under the input,
+      // and multiple fields can hold independent conflict drafts simultaneously.
+      if (code === "conflict") {
+        setRuleRejection(null);
+        if (rec) {
+          const curState = rt?.projectedSnapshot.states[stateName];
+          const fallbackConflict: OpConflictDetail = conflict ?? {
+            currentSeq: curState && "seq" in curState ? curState.seq : 0,
+            currentValue: curState && "value" in curState ? curState.value : null,
+            updatedBy: curState && "updatedBy" in curState ? curState.updatedBy : null,
+          };
+          const anchorNodeId = locateConflictInputAnchor(
+            lastRenderedRootRef.current ?? preDispatchRootRef.current,
+            rec.sourceNodeId,
+          );
+          const entry: HostConflictNotice = {
+            state: stateName,
+            conflict: fallbackConflict,
+            originalOp: rec.wireOp,
+            sourceNodeId: rec.sourceNodeId,
+            anchorNodeId,
+          };
+          setConflictNotices((prev) => [...prev.filter((c) => c.state !== stateName), entry]);
+        }
+        return;
       }
+      // Never wipe unrelated open conflict drafts on a non-conflict rule rejection.
+      setRuleRejection({
+        kind: "rule",
+        code,
+        state: stateName,
+        message: buildRuleRejectionMessage(code, stateName),
+      });
     },
-    [clearInFlightOp, applyFrameUpdate],
+    [clearInFlightOp, applyRuntimeMutationFrame, buildRuleRejectionMessage],
   );
 
   const settleTransportFailure = useCallback(
@@ -458,25 +897,32 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (rt) {
         // Clean rollback WITHOUT recording a bogus rule rejection in `lastErrors`.
         const next = rt.cancelPendingOp(opId);
-        applyFrameUpdate(next);
+        applyRuntimeMutationFrame(rt, next);
       }
       if (!rec) return;
-      setConflictNotice(null);
-      setRejectionNotice({
+      // Never wipe open conflict drafts or prior failed transport ops (preserve each independently).
+      const entry: HostTransportFailureNotice = {
         kind: "transport",
         state: rec.state,
         message: formatTransportErrorMessage(cbRef.current.locale),
         retryOp: rec.wireOp,
         sourceNodeId: rec.sourceNodeId,
-      });
+      };
+      setTransportFailures((prev) => [...prev.filter((t) => t.retryOp.opId !== opId), entry]);
     },
-    [clearInFlightOp, applyFrameUpdate],
+    [clearInFlightOp, applyRuntimeMutationFrame],
   );
 
   const dispatchWireOpToHost = useCallback(
     (wireOp: SharedOpRequest, meta: LocalOpMeta) => {
       const rt = runtimeRef.current;
-      const spec = rt?.declaration.shared[wireOp.state];
+      // If the runtime is already tearing down (e.g. unmount flush of delayed remove),
+      // emit the wire op without arming any UI timers that outlive unmount.
+      if (!rt) {
+        cbRef.current.onSharedOp?.(wireOp, meta);
+        return;
+      }
+      const spec = rt.declaration.shared[wireOp.state];
       const isStage = spec?.kind === "stage";
       // Per Kirby's UI spec: `counter` ops do NOT show "Saving..." (tiny number); `stage` shows immediately.
       const trackPending = spec?.kind !== "counter";
@@ -529,7 +975,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [syncVisiblePendingSets, settleConfirm, settleRuleReject, settleTransportFailure],
   );
 
-  // Imperative host API (WebSocket / event-bus hosts such as Raft Web)
   useImperativeHandle(
     ref,
     () => ({
@@ -539,16 +984,28 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setViewerSnapshot: (nextSnap: ViewerSnapshot) => {
         const rt = runtimeRef.current;
         if (!rt) return;
-        applyFrameUpdate(rt.setViewerSnapshot(nextSnap));
+        const next = rt.setViewerSnapshot(nextSnap);
+        computedFallbackRef.current = rt.renderPlainTextFallback();
+        applyRuntimeMutationFrame(rt, next);
+        reconcileHostStateWithSnapshot(rt, nextSnap);
       },
-      getStaticSnapshot: () => runtimeRef.current?.getStaticSnapshot() ?? evictedSnapshot ?? null,
+      getStaticSnapshot: () =>
+        runtimeRef.current?.getStaticSnapshot() ?? effectiveEvictedSnapshot ?? null,
       renderPlainTextFallback: () =>
         runtimeRef.current?.renderPlainTextFallback() ?? fallbackText ?? "",
     }),
-    [settleConfirm, settleRuleReject, settleTransportFailure, applyFrameUpdate, evictedSnapshot, fallbackText],
+    [
+      settleConfirm,
+      settleRuleReject,
+      settleTransportFailure,
+      applyRuntimeMutationFrame,
+      reconcileHostStateWithSnapshot,
+      effectiveEvictedSnapshot,
+      fallbackText,
+    ],
   );
 
-  // Offline > 5s -> controls turn read-only (first 5s unchanged; no duplicate reconnect banner)
+  // Offline > 5s -> controls switch to read-only result view (first 5s unchanged; no duplicate reconnect banner)
   useEffect(() => {
     if (online) {
       setOfflineReadOnly(false);
@@ -560,7 +1017,33 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     return () => clearTimeout(timer);
   }, [online, offlineReadOnlyDelayMs]);
 
-  // Viewport observer for Path B lazy cold hydration & offscreen timer pausing
+  // Auto-retry a previously failed hydration once network connectivity recovers.
+  const prevOnlineRef = useRef(online);
+  useEffect(() => {
+    const wasOnline = prevOnlineRef.current;
+    prevOnlineRef.current = online;
+    if (!wasOnline && online && hydrationFailed && shouldHydrate) {
+      setHydrationFailed(false);
+      setHydrationAttempt((n) => n + 1);
+    }
+  }, [online, hydrationFailed, shouldHydrate]);
+
+  // Per review #15: once read-only / offline >5s engages, cancel any unsent 5s delete timers
+  // and restore items cleanly rather than firing mutations while read-only.
+  useEffect(() => {
+    if (!effectiveReadOnly) return;
+    if (delayedTimersRef.current.size === 0) return;
+    const rt = runtimeRef.current;
+    for (const [opId, timer] of delayedTimersRef.current.entries()) {
+      clearTimeout(timer);
+      delayedTimersRef.current.delete(opId);
+      if (rt) {
+        applyRuntimeMutationFrame(rt, rt.undoDelayedRemove(opId));
+      }
+    }
+    setDelayedRemoves([]);
+  }, [effectiveReadOnly, applyRuntimeMutationFrame]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
@@ -571,15 +1054,30 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     const io = new IntersectionObserver((entries) => {
       const visible = entries[0]?.isIntersecting !== false;
       inViewportRef.current = visible;
-      if (visible) setInViewport(true);
+      if (visible) {
+        setInViewport(true);
+        const rt = runtimeRef.current;
+        if (evictedNeedsRefreshRef.current && rt && !rt.hydrated) {
+          const refreshed = rt.refresh();
+          if (refreshed) {
+            applyFrameUpdate(refreshed);
+          }
+        }
+      }
     });
     io.observe(el);
     return () => io.disconnect();
-  }, []);
+  }, [applyFrameUpdate]);
 
-  // Path B cold-start > 1s skeleton timer (never shown prematurely)
   useEffect(() => {
-    if (!shouldHydrate || frame !== null || warmCacheValid || isUnknownCatalogVersion) {
+    if (
+      !shouldHydrate ||
+      effectiveFrame !== null ||
+      warmCacheValid ||
+      isUnknownCatalogVersion ||
+      hydrationFailed ||
+      compileFailed
+    ) {
       setShowColdSkeleton(false);
       return;
     }
@@ -587,10 +1085,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setShowColdSkeleton(true);
     }, Math.max(0, pendingDelayMs));
     return () => clearTimeout(timer);
-  }, [shouldHydrate, frame, warmCacheValid, isUnknownCatalogVersion, pendingDelayMs]);
+  }, [
+    shouldHydrate,
+    effectiveFrame,
+    warmCacheValid,
+    isUnknownCatalogVersion,
+    hydrationFailed,
+    compileFailed,
+    pendingDelayMs,
+  ]);
 
-  // Dynamic import of `@sprout/core` + `SproutRuntime` lifecycle (ONLY when `shouldHydrate` is true)
-  const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
   const initialSnapshotPropRef = useRef(snapshot);
   initialSnapshotPropRef.current = snapshot;
   const initialColorSchemeRef = useRef(resolveColorScheme(theme));
@@ -599,6 +1103,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   initialChatContextRef.current = chatContext;
   const initialReducedMotionRef = useRef(reducedMotion);
   initialReducedMotionRef.current = reducedMotion;
+  const actorRef = useRef(actor);
+  actorRef.current = actor;
+  const catalogVersionKey = catalog.version;
+  const catalogPolicyRef = catalog.policy;
 
   useEffect(() => {
     if (!shouldHydrate) return;
@@ -619,9 +1127,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
         const rt = new mod.SproutRuntime({
           messageId,
-          catalog: catalog.policy,
-          catalogVersion: catalog.version,
-          actor,
+          catalog: catalogPolicyRef,
+          catalogVersion: catalogVersionKey,
+          actor: actorRef.current,
           snapshot: initialSnapshotPropRef.current,
           pool,
           chatContext: initialChatContextRef.current,
@@ -631,45 +1139,87 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           callbacks: {
             onSharedOp: (wireOp, meta) => {
               if (meta.isIrreversibleStageTransition && cbRef.current.confirmIrreversibleStage) {
+                // Per review #13: cancel any superseded unconfirmed stage op before opening the new modal.
+                const prevConfirm = pendingStageConfirmRef.current;
+                if (prevConfirm && prevConfirm.opId !== wireOp.opId && prevConfirm.runtime === rt) {
+                  rt.cancelPendingOp(prevConfirm.opId);
+                }
+
                 const stSpec = rt.declaration.shared[wireOp.state] as StageStateSpec | undefined;
                 const targetStage = wireOp.op.type === "advance" ? wireOp.op.to : "";
                 const locksStates = stSpec?.locks?.[targetStage] ?? [];
-                setPendingStageConfirm({
+                const lockedKinds: SharedStateSpec["kind"][] = [];
+                for (const key of locksStates) {
+                  const lockedSpec = rt.declaration.shared[key];
+                  if (lockedSpec) lockedKinds.push(lockedSpec.kind);
+                }
+                const triggerLabel = extractTriggerLabel(
+                  preDispatchRootRef.current ?? lastRenderedRootRef.current,
+                  meta.localOp.sourceNodeId,
+                );
+                const actionLabel =
+                  triggerLabel ??
+                  (cbRef.current.locale === "zh"
+                    ? `进入「${targetStage}」`
+                    : `Move to "${targetStage}"`);
+                const consequence = formatStageConsequence(lockedKinds, cbRef.current.locale);
+                const nextConfirm: ActiveStageConfirm = {
                   opId: wireOp.opId,
                   state: wireOp.state,
                   targetStage,
+                  actionLabel,
+                  consequence,
                   wireOp,
                   locksStates,
-                });
+                  runtime: rt,
+                };
+                pendingStageConfirmRef.current = nextConfirm;
+                setPendingStageConfirm(nextConfirm);
                 return;
               }
               dispatchWireOpToHost(wireOp, meta);
             },
-            onLocalOpRejected: (rej) => {
+            onLocalOpRejected: (rej, sourceNodeId) => {
               rejectedInDispatchRef.current = true;
-              setConflictNotice(null);
-              setRejectionNotice({
+              if (rej.code === "conflict") {
+                setRuleRejection(null);
+                return;
+              }
+              // Never clear open conflict drafts or transport failures on an unrelated rule rejection.
+              setRuleRejection({
                 kind: "rule",
                 code: rej.code,
                 state: rej.state,
-                message: formatRejectCodeMessage(rej.code, cbRef.current.locale),
+                message: buildRuleRejectionMessage(rej.code, rej.state),
               });
+              void sourceNodeId;
             },
             onDelayedRemoveQueued: (localOp: LocalPendingOp) => {
               const itemId =
                 localOp.op.type === "remove" && "id" in localOp.op ? localOp.op.id : "";
               const delay = Math.max(0, cbRef.current.delayedRemoveMs);
+              const anchor = locateRemovedListItemAnchor(
+                preDispatchRootRef.current ?? lastRenderedRootRef.current,
+                itemId,
+                localOp.sourceNodeId,
+              );
               const entry: HostDelayedRemoveItem = {
                 opId: localOp.opId,
                 state: localOp.state,
                 itemId,
                 enqueuedAt: localOp.enqueuedAt,
                 expiresAt: localOp.enqueuedAt + delay,
+                ...anchor,
               };
               setDelayedRemoves((prev) => [...prev.filter((d) => d.opId !== localOp.opId), entry]);
               const timer = setTimeout(() => {
                 activeDelayed.delete(localOp.opId);
                 setDelayedRemoves((prev) => prev.filter((d) => d.opId !== localOp.opId));
+                // Per review #15: NEVER emit delayed remove while offline or read-only.
+                if (!onlineRef.current || cbRef.current.effectiveReadOnly) {
+                  applyRuntimeMutationFrame(rt, rt.undoDelayedRemove(localOp.opId));
+                  return;
+                }
                 rt.flushDelayedRemove(localOp.opId);
               }, delay);
               activeDelayed.set(localOp.opId, timer);
@@ -687,6 +1237,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             onLog: (level, msg) => cbRef.current.onLog?.(level, msg),
             onEvict: (lastFrame) => {
               if (!lastFrame) return;
+              // Never cache an evicted frame that contains unconfirmed optimistic state.
+              if (hasUnconfirmedHostState(rt, lastFrame)) return;
               const snap = mod.toStaticTreeSnapshot(lastFrame);
               if (snap) {
                 setEvictedSnapshot(snap);
@@ -700,10 +1252,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         lastSyncedSnapshotRef.current = initialSnapshotPropRef.current;
         lastSyncedChatContextRef.current = initialChatContextRef.current;
         lastSyncedReducedMotionRef.current = initialReducedMotionRef.current;
+        setHydrationFailed(false);
         setCoreLoaded(true);
       } catch (err) {
         if (!cancelled) {
-          setRuntimeError(err instanceof Error ? err.message : String(err));
+          pendingActivationRef.current = null;
+          setShowColdSkeleton(false);
+          setHydrationFailed(true);
+          // Per review #6 & #10: never leak raw load errors into host chrome; emit to `onDiagnostics`.
+          cbRef.current.onDiagnostics?.([
+            {
+              code: "RUNTIME_ERROR",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          ]);
         }
       }
     })();
@@ -714,20 +1276,43 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         if (rec.timerId !== null) clearTimeout(rec.timerId);
       }
       activeInFlight.clear();
+      const heldOpIds = [...activeDelayed.keys()];
       for (const timer of activeDelayed.values()) {
         clearTimeout(timer);
       }
       activeDelayed.clear();
+      pendingStageConfirmRef.current = null;
       if (createdRuntime) {
-        createdRuntime.dispose();
+        // Detach `runtimeRef` BEFORE `dispose()` so any unmount-flushed delayed removes
+        // emit without arming orphan pending-indicator timers, and clear `pendingActivationRef`
+        // only when tearing down an actual runtime (never when retrying a failed loadCore).
+        pendingActivationRef.current = null;
         if (runtimeRef.current === createdRuntime) runtimeRef.current = null;
+        // Never flush held delayed removes on dispose if offline or read-only.
+        if (!onlineRef.current || cbRef.current.effectiveReadOnly) {
+          for (const opId of heldOpIds) {
+            createdRuntime.undoDelayedRemove(opId);
+          }
+        }
+        createdRuntime.dispose();
+        for (const rec of activeInFlight.values()) {
+          if (rec.timerId !== null) clearTimeout(rec.timerId);
+        }
+        activeInFlight.clear();
       }
+      setPendingStageConfirm(null);
+      setDelayedRemoves([]);
+      setConflictNotices([]);
+      setRuleRejection(null);
+      setTransportFailures([]);
+      setVisiblePendingStates(new Set());
+      setVisiblePendingNodeIds(new Set());
+      setVisibleStagePendingNodeIds(new Set());
       setCoreLoaded(false);
     };
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- dynamic values sync via dedicated effects below.
-  }, [shouldHydrate, messageId, catalog, actorKey, pool]);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- dynamic values sync via dedicated effects below; keyed on policy/version (not catalog wrapper identity).
+  }, [shouldHydrate, messageId, catalogVersionKey, catalogPolicyRef, actorKey, pool, hydrationAttempt]);
 
-  // Compile & render source once runtime is ready (+ safe Path A click replay!)
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt) return;
@@ -739,14 +1324,22 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       applyFrameUpdate(res.frame);
     }
     if (res.error && !streaming) {
-      setRuntimeError(res.error.line ? `${res.error.message} (line ${res.error.line})` : res.error.message);
+      setShowColdSkeleton(false);
+      if (!res.frame) {
+        setCompileFailed(true);
+      } else {
+        setHostNotice(
+          cbRef.current.locale === "zh"
+            ? "这张卡片暂时无法更新。"
+            : "This card couldn't update right now.",
+        );
+      }
     } else if (!res.error) {
-      setRuntimeError(null);
+      setCompileFailed(false);
+      setHostNotice(null);
     }
     if (res.diagnostics.length > 0) cbRef.current.onDiagnostics?.(res.diagnostics);
 
-    // Path A safe click replay: always consume the captured activation click on first updateSource,
-    // and replay ONLY if hydrated tree + stateSeq match what the user clicked!
     const pendingClick = pendingActivationRef.current;
     if (pendingClick) {
       pendingActivationRef.current = null;
@@ -754,17 +1347,24 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         const sameSeq = res.frame.stateSeq === pendingClick.seenSeq;
         const sameTree = JSON.stringify(res.frame.root) === pendingClick.seenRootJson;
         if (sameSeq && sameTree && !cbRef.current.effectiveReadOnly && !streaming) {
+          preDispatchRootRef.current = res.frame.root;
           const disp = rt.dispatch(pendingClick.handlerId, pendingClick.args, {
             expectedRevision: res.frame.revision,
           });
           if (disp.frame) applyFrameUpdate(disp.frame);
           if (disp.diagnostics.length > 0) cbRef.current.onDiagnostics?.(disp.diagnostics);
+          if (disp.error) {
+            setHostNotice(
+              cbRef.current.locale === "zh"
+                ? "刚才的操作未能完成。"
+                : "Couldn't complete that action.",
+            );
+          }
         }
       }
     }
   }, [coreLoaded, source, streaming, applyFrameUpdate]);
 
-  // Sync authoritative server snapshot (skip redundant initial pass already supplied to constructor)
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt || !snapshot) return;
@@ -772,31 +1372,18 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     lastSyncedSnapshotRef.current = snapshot;
     const next = rt.setViewerSnapshot(snapshot);
     computedFallbackRef.current = rt.renderPlainTextFallback();
-    applyFrameUpdate(next);
-    setPendingStageConfirm((cur) => {
-      if (!cur) return null;
-      const st = snapshot.states[cur.state];
-      const alreadyAtTarget = st?.kind === "stage" && st.current === cur.targetStage;
-      const locked = snapshot.lockedStates.includes(cur.state);
-      if (alreadyAtTarget || locked) {
-        const cleaned = rt.cancelPendingOp(cur.opId);
-        applyFrameUpdate(cleaned);
-        return null;
-      }
-      return cur;
-    });
-  }, [coreLoaded, snapshot, applyFrameUpdate]);
+    applyRuntimeMutationFrame(rt, next);
+    reconcileHostStateWithSnapshot(rt, snapshot);
+  }, [coreLoaded, snapshot, applyRuntimeMutationFrame, reconcileHostStateWithSnapshot]);
 
-  // Zero-rerun theme sync (SproutRuntime executes 0 QuickJS calls unless component called `useColorScheme()`)
   const resolvedScheme = resolveColorScheme(theme);
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt) return;
     const next = rt.setColorScheme(resolvedScheme);
-    applyFrameUpdate(next);
+    if (next) applyFrameUpdate(next);
   }, [coreLoaded, resolvedScheme, applyFrameUpdate]);
 
-  // Sync chatContext & reducedMotion without recreating runtime (skip unchanged initial values)
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt) return;
@@ -804,7 +1391,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (lastSyncedChatContextRef.current === normalized) return;
     lastSyncedChatContextRef.current = normalized;
     const next = rt.setChatContext(normalized);
-    applyFrameUpdate(next);
+    if (next) applyFrameUpdate(next);
   }, [coreLoaded, chatContext, applyFrameUpdate]);
 
   useEffect(() => {
@@ -813,10 +1400,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (lastSyncedReducedMotionRef.current === reducedMotion) return;
     lastSyncedReducedMotionRef.current = reducedMotion;
     const next = rt.setReducedMotion(reducedMotion);
-    applyFrameUpdate(next);
+    if (next) applyFrameUpdate(next);
   }, [coreLoaded, reducedMotion, applyFrameUpdate]);
 
-  // Host-owned timer & rAF scheduler (paused when hidden, offscreen, or readOnly)
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt || effectiveReadOnly) return;
@@ -862,19 +1448,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [coreLoaded, frame, effectiveReadOnly, applyFrameUpdate]);
+  }, [coreLoaded, effectiveFrame, effectiveReadOnly, applyFrameUpdate]);
 
-  // Interactive event dispatcher (both live runtime & Path A lazy-hydration activation)
   const dispatchEvent = useCallback(
     (handlerId: string, args: readonly unknown[], sourceNodeId: string): boolean => {
       if (effectiveReadOnly || streaming) return false;
 
-      // Per Kirby's Rule 4: clear prior rejection notice on the next action on this card.
-      setRejectionNotice(null);
+      // Per Kirby's Rule 4 & review #16: clear rule rejection & transient host notice on next action,
+      // while preserving unsent transport retry bars and open conflict drafts.
+      setRuleRejection(null);
+      setHostNotice(null);
 
       const rt = runtimeRef.current;
       if (!rt) {
-        // Path A warm cache click: capture exact clicked snapshot & lazily hydrate!
         if (warmCacheValid && initialSnapshot) {
           pendingActivationRef.current = {
             handlerId,
@@ -884,84 +1470,167 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             seenSeq: initialSnapshot.stateSeq,
           };
           setInteractionRequested(true);
+          // Per review #10: only retry when a prior hydration attempt actually failed
+          // (never cancel an already in-flight `loadCore()` on rapid multi-clicks).
+          if (hydrationFailed) {
+            setHydrationFailed(false);
+            setHydrationAttempt((n) => n + 1);
+          }
           return true;
         }
         return false;
       }
 
+      preDispatchRootRef.current = effectiveFrame?.root ?? lastRenderedRootRef.current;
       rejectedInDispatchRef.current = false;
       const res = rt.dispatch(handlerId, args, {
-        expectedRevision: frame?.revision,
+        expectedRevision: effectiveFrame?.revision,
       });
       if (res.frame) applyFrameUpdate(res.frame);
       if (res.diagnostics.length > 0) cbRef.current.onDiagnostics?.(res.diagnostics);
       if (res.error) {
-        setRuntimeError(res.error.message);
+        // Per review #6: fixed host copy only; NEVER render card-thrown `Error.message` in host chrome.
+        setHostNotice(
+          cbRef.current.locale === "zh"
+            ? "刚才的操作未能完成。"
+            : "Couldn't complete that action.",
+        );
+        return false;
+      }
+      // Per review #3: when an evicted/stale surface refused replay and refreshed instead,
+      // give clear neutral host feedback and return `false` so input guards retain unsent text.
+      if (res.replayed === false || res.staleFrame === true) {
+        setHostNotice(
+          cbRef.current.locale === "zh"
+            ? "卡片刚刚更新了，请再试一次。"
+            : "This card just updated — please try again.",
+        );
         return false;
       }
       return !rejectedInDispatchRef.current;
     },
-    [effectiveReadOnly, streaming, warmCacheValid, initialSnapshot, frame?.revision, applyFrameUpdate],
+    [
+      effectiveReadOnly,
+      streaming,
+      warmCacheValid,
+      initialSnapshot,
+      hydrationFailed,
+      effectiveFrame,
+      applyFrameUpdate,
+    ],
   );
 
-  // Host chrome action handlers
-  const handleRetryTransport = useCallback(() => {
-    const notice = rejectionNotice;
-    if (!notice || notice.kind !== "transport") return;
-    setRejectionNotice(null);
-    const rt = runtimeRef.current;
-    if (!rt) return;
-    const res = rt.submitHostOp(notice.retryOp, {
-      sourceNodeId: notice.sourceNodeId,
-      opId: notice.retryOp.opId, // Preserve exact opId for server idempotency!
-    });
-    if (res.ok) {
-      applyFrameUpdate(res.frame);
-      dispatchWireOpToHost(res.wireOp, res.meta);
-    } else {
-      applyFrameUpdate(res.frame);
-      setRejectionNotice({
-        kind: "rule",
-        code: res.rejection.code,
-        state: res.rejection.state,
-        message: formatRejectCodeMessage(res.rejection.code, cbRef.current.locale),
+  const handleRetryTransport = useCallback(
+    (targetOpId?: string) => {
+      if (cbRef.current.effectiveReadOnly || !onlineRef.current) return;
+      const list = transportFailuresRef.current;
+      const notice = targetOpId
+        ? list.find((t) => t.retryOp.opId === targetOpId)
+        : list[list.length - 1];
+      if (!notice) return;
+      setTransportFailures((prev) => prev.filter((t) => t.retryOp.opId !== notice.retryOp.opId));
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      const res = rt.submitHostOp(notice.retryOp, {
+        sourceNodeId: notice.sourceNodeId,
+        opId: notice.retryOp.opId,
       });
-    }
-  }, [rejectionNotice, applyFrameUpdate, dispatchWireOpToHost]);
+      if (res.ok) {
+        applyRuntimeMutationFrame(rt, res.frame);
+        dispatchWireOpToHost(res.wireOp, res.meta);
+      } else {
+        applyRuntimeMutationFrame(rt, res.frame);
+        if (res.rejection.code !== "conflict") {
+          setRuleRejection({
+            kind: "rule",
+            code: res.rejection.code,
+            state: res.rejection.state,
+            message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
+          });
+        }
+      }
+    },
+    [applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionMessage],
+  );
 
-  const handleConflictKeepMine = useCallback(() => {
-    const c = conflictNotice;
-    if (!c) return;
-    setConflictNotice(null);
-    const rt = runtimeRef.current;
-    if (!rt) return;
-    const freshOpId = `${c.originalOp.opId}_r${++retrySeqRef.current}`;
-    const res = rt.submitHostOp(
-      { ...c.originalOp, opId: freshOpId, ifSeq: c.conflict.currentSeq },
-      { sourceNodeId: c.sourceNodeId, opId: freshOpId },
-    );
-    if (res.ok) {
-      applyFrameUpdate(res.frame);
-      dispatchWireOpToHost(res.wireOp, res.meta);
+  const handleDismissRejection = useCallback((opId?: string) => {
+    if (opId) {
+      setTransportFailures((prev) => prev.filter((t) => t.retryOp.opId !== opId));
     } else {
-      applyFrameUpdate(res.frame);
-      setRejectionNotice({
-        kind: "rule",
-        code: res.rejection.code,
-        state: res.rejection.state,
-        message: formatRejectCodeMessage(res.rejection.code, cbRef.current.locale),
-      });
+      setRuleRejection(null);
+      setTransportFailures([]);
     }
-  }, [conflictNotice, applyFrameUpdate, dispatchWireOpToHost]);
+  }, []);
 
-  const handleConflictUseTheirs = useCallback(() => {
-    const c = conflictNotice;
-    if (!c) return;
-    setConflictNotice(null);
-    const rt = runtimeRef.current;
-    if (!rt) return;
-    applyFrameUpdate(rt.clearStateFeedback(c.state));
-  }, [conflictNotice, applyFrameUpdate]);
+  const handleConflictKeepMine = useCallback(
+    (targetState?: string) => {
+      if (cbRef.current.effectiveReadOnly || !onlineRef.current) return;
+      const list = conflictNoticesRef.current;
+      const c = targetState ? list.find((item) => item.state === targetState) : list[0];
+      if (!c) return;
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      const freshOpId = `${c.originalOp.opId}_r${++retrySeqRef.current}`;
+      const res = rt.submitHostOp(
+        { ...c.originalOp, opId: freshOpId, ifSeq: c.conflict.currentSeq },
+        { sourceNodeId: c.sourceNodeId, opId: freshOpId },
+      );
+      if (res.ok) {
+        setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+        applyRuntimeMutationFrame(rt, res.frame);
+        dispatchWireOpToHost(res.wireOp, res.meta);
+      } else {
+        applyRuntimeMutationFrame(rt, res.frame);
+        if (res.rejection.code === "conflict") {
+          // Preserve user's draft and refresh the conflict detail against the latest confirmed state.
+          const latest = rt.confirmedViewerSnapshot.states[c.state];
+          setConflictNotices((prev) =>
+            prev.map((item) =>
+              item.state === c.state
+                ? {
+                    ...item,
+                    conflict: {
+                      currentSeq:
+                        latest && "seq" in latest && typeof latest.seq === "number"
+                          ? latest.seq
+                          : item.conflict.currentSeq,
+                      currentValue:
+                        latest && "value" in latest ? latest.value : item.conflict.currentValue,
+                      updatedBy:
+                        latest && "updatedBy" in latest && typeof latest.updatedBy === "string"
+                          ? latest.updatedBy
+                          : item.conflict.updatedBy,
+                    },
+                  }
+                : item,
+            ),
+          );
+        } else {
+          setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+          setRuleRejection({
+            kind: "rule",
+            code: res.rejection.code,
+            state: res.rejection.state,
+            message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
+          });
+        }
+      }
+    },
+    [applyRuntimeMutationFrame, dispatchWireOpToHost, buildRuleRejectionMessage],
+  );
+
+  const handleConflictUseTheirs = useCallback(
+    (targetState?: string) => {
+      const list = conflictNoticesRef.current;
+      const c = targetState ? list.find((item) => item.state === targetState) : list[0];
+      if (!c) return;
+      setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      applyRuntimeMutationFrame(rt, rt.clearStateFeedback(c.state));
+    },
+    [applyRuntimeMutationFrame],
+  );
 
   const handleUndoDelayedRemove = useCallback(
     (opId: string) => {
@@ -973,17 +1642,25 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setDelayedRemoves((prev) => prev.filter((d) => d.opId !== opId));
       const rt = runtimeRef.current;
       if (!rt) return;
-      applyFrameUpdate(rt.undoDelayedRemove(opId));
+      applyRuntimeMutationFrame(rt, rt.undoDelayedRemove(opId));
     },
-    [applyFrameUpdate],
+    [applyRuntimeMutationFrame],
   );
 
   const handleConfirmStage = useCallback(() => {
-    const pending = pendingStageConfirm;
+    if (cbRef.current.effectiveReadOnly || !onlineRef.current) return;
+    const pending = pendingStageConfirmRef.current;
     if (!pending) return;
+    pendingStageConfirmRef.current = null;
     setPendingStageConfirm(null);
     const rt = runtimeRef.current;
-    const localOp = rt?.getPendingOps().find((o) => o.opId === pending.opId);
+    // Per review #5 & #14: verify the confirmation belongs to this live runtime AND is still valid.
+    if (!rt || pending.runtime !== rt) return;
+    if (!isStageConfirmStillValid(rt, pending)) {
+      applyRuntimeMutationFrame(rt, rt.cancelPendingOp(pending.opId));
+      return;
+    }
+    const localOp = rt.getPendingOps().find((o) => o.opId === pending.opId);
     const meta: LocalOpMeta = {
       localOp: localOp ?? {
         ...pending.wireOp,
@@ -993,16 +1670,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       delayedRemove: false,
     };
     dispatchWireOpToHost(pending.wireOp, meta);
-  }, [pendingStageConfirm, dispatchWireOpToHost]);
+  }, [applyRuntimeMutationFrame, dispatchWireOpToHost]);
 
   const handleCancelStage = useCallback(() => {
-    const pending = pendingStageConfirm;
+    const pending = pendingStageConfirmRef.current;
     if (!pending) return;
+    pendingStageConfirmRef.current = null;
     setPendingStageConfirm(null);
     const rt = runtimeRef.current;
-    if (!rt) return;
-    applyFrameUpdate(rt.cancelPendingOp(pending.opId));
-  }, [pendingStageConfirm, applyFrameUpdate]);
+    if (!rt || pending.runtime !== rt) return;
+    applyRuntimeMutationFrame(rt, rt.cancelPendingOp(pending.opId));
+  }, [applyRuntimeMutationFrame]);
+
+  const isPreHydrationWarmCache = !effectiveFrame && !effectiveEvictedSnapshot && warmCacheValid;
 
   const handleLinkClick = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
@@ -1011,15 +1691,45 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const href = anchor.getAttribute("href");
       if (!href || href.startsWith("#")) return;
       event.preventDefault();
-      if (!streaming && !effectiveReadOnly && isSafeHttpUrl(href)) {
+      // Per review #8: never open links from an unreconciled pre-hydration warm cache.
+      if (!streaming && !effectiveReadOnly && !isPreHydrationWarmCache && isSafeHttpUrl(href)) {
         cbRef.current.onOpenLink?.(href);
       }
     },
-    [streaming, effectiveReadOnly],
+    [streaming, effectiveReadOnly, isPreHydrationWarmCache],
   );
 
-  // Derived unforgeable host metadata (stage badge + transparency row)
-  const effectiveDeclaration = declaration ?? propDeclaration ?? null;
+  // Split inline-anchored items (rendered in place inside the tree) from unanchored fallbacks
+  const activeRootNodes = useMemo<readonly ProtocolVNode[] | undefined>(
+    () =>
+      effectiveFrame?.root ??
+      (effectiveEvictedSnapshot
+        ? [effectiveEvictedSnapshot.root]
+        : warmCacheValid && initialSnapshot
+          ? [initialSnapshot.root]
+          : undefined),
+    [effectiveFrame, effectiveEvictedSnapshot, warmCacheValid, initialSnapshot],
+  );
+
+  const inlineDelayedRemoves = useMemo(
+    () => effectiveDelayedRemoves.filter((d) => treeContainsId(activeRootNodes, d.anchorParentId)),
+    [effectiveDelayedRemoves, activeRootNodes],
+  );
+  const unanchoredDelayedRemoves = useMemo(
+    () => effectiveDelayedRemoves.filter((d) => !treeContainsId(activeRootNodes, d.anchorParentId)),
+    [effectiveDelayedRemoves, activeRootNodes],
+  );
+
+  const inlineConflicts = useMemo(
+    () => effectiveConflictNotices.filter((c) => treeContainsId(activeRootNodes, c.anchorNodeId)),
+    [effectiveConflictNotices, activeRootNodes],
+  );
+  const unanchoredConflicts = useMemo(
+    () => effectiveConflictNotices.filter((c) => !treeContainsId(activeRootNodes, c.anchorNodeId)),
+    [effectiveConflictNotices, activeRootNodes],
+  );
+
+  const effectiveDeclaration = effectiveDeclarationState ?? propDeclaration ?? null;
   const effectiveSnapshot = runtimeRef.current?.projectedSnapshot ?? snapshot ?? null;
   const stageBadge = useMemo(
     () => deriveStageBadge(effectiveDeclaration, effectiveSnapshot),
@@ -1032,20 +1742,33 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         anonymityMode,
         authorName,
         agentName,
+        sourceName,
         wakeLogs,
       }),
-    [effectiveDeclaration, locale, anonymityMode, authorName, agentName, wakeLogs],
+    [effectiveDeclaration, locale, anonymityMode, authorName, agentName, sourceName, wakeLogs],
   );
+
+  const overlaySourceName = sourceName ?? authorName ?? agentName;
+  const primaryRejection =
+    effectiveRuleRejection ??
+    effectiveTransportFailures[effectiveTransportFailures.length - 1] ??
+    null;
 
   const chromeProps: HostChromeRenderProps = {
     locale,
-    rejection: rejectionNotice,
-    conflict: conflictNotice,
-    delayedRemoves,
-    pendingStageConfirm,
+    readOnly: effectiveReadOnly,
+    sourceName: overlaySourceName,
+    sourceIcon,
+    rejection: primaryRejection,
+    ruleRejection: effectiveRuleRejection,
+    transportFailures: effectiveTransportFailures,
+    conflict: unanchoredConflicts[0] ?? null,
+    conflicts: unanchoredConflicts,
+    delayedRemoves: unanchoredDelayedRemoves,
+    pendingStageConfirm: effectivePendingStageConfirm,
     transparency,
     onRetryTransport: handleRetryTransport,
-    onDismissRejection: () => setRejectionNotice(null),
+    onDismissRejection: handleDismissRejection,
     onConflictKeepMine: handleConflictKeepMine,
     onConflictUseTheirs: handleConflictUseTheirs,
     onUndoDelayedRemove: handleUndoDelayedRemove,
@@ -1067,14 +1790,56 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       </>
     ) : undefined;
 
-  // Unknown catalog version downgrade (NEVER loads QuickJS or shows broken partial UI)
+  const renderRemovedNode = useCallback(
+    (item: HostDelayedRemoveItem) =>
+      renderInlineRemoved ? (
+        renderInlineRemoved(item, handleUndoDelayedRemove, locale)
+      ) : (
+        <DefaultInlineRemoved
+          key={`rm_${item.opId}`}
+          item={item}
+          locale={locale}
+          onUndo={handleUndoDelayedRemove}
+        />
+      ),
+    [renderInlineRemoved, handleUndoDelayedRemove, locale],
+  );
+
+  const renderConflictNode = useCallback(
+    (c: HostConflictNotice) =>
+      renderInlineConflict ? (
+        renderInlineConflict(
+          c,
+          () => handleConflictKeepMine(c.state),
+          () => handleConflictUseTheirs(c.state),
+          locale,
+          effectiveReadOnly,
+        )
+      ) : (
+        <DefaultInlineConflict
+          key={`cf_${c.state}`}
+          conflict={c}
+          locale={locale}
+          readOnly={effectiveReadOnly}
+          onUseMine={() => handleConflictKeepMine(c.state)}
+          onUseTheirs={() => handleConflictUseTheirs(c.state)}
+        />
+      ),
+    [
+      renderInlineConflict,
+      handleConflictKeepMine,
+      handleConflictUseTheirs,
+      locale,
+      effectiveReadOnly,
+    ],
+  );
+
   if (isUnknownCatalogVersion) {
     return (
       <div ref={containerRef}>
         <SproutFallbackView
           fallbackText={fallbackText || computedFallbackRef.current || undefined}
           unknownCatalogVersion
-          requiredCatalogVersion={activeCatalogVersion}
           onUpdateApp={onUpdateApp}
           locale={locale}
           label={label}
@@ -1090,13 +1855,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     );
   }
 
-  // Path B: cold cache fallback until first hydrated frame arrives
-  if (!frame && !evictedSnapshot && !warmCacheValid) {
+  if (!effectiveFrame && !effectiveEvictedSnapshot && !warmCacheValid) {
+    const unavailableText =
+      hydrationFailed || compileFailed
+        ? fallbackText ||
+          computedFallbackRef.current ||
+          (locale === "zh"
+            ? "这张互动卡片暂时无法显示。"
+            : "This interactive card can't be displayed right now.")
+        : fallbackText;
     return (
       <div ref={containerRef}>
         <SproutFallbackView
-          fallbackText={fallbackText}
-          showSkeleton={showColdSkeleton}
+          fallbackText={unavailableText}
+          showSkeleton={showColdSkeleton && !hydrationFailed && !compileFailed}
           locale={locale}
           label={label}
           stageBadge={stageBadge}
@@ -1111,8 +1883,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     );
   }
 
-  const statusNode = runtimeError
-    ? `Error: ${runtimeError}`
+  const statusNode = effectiveHostNotice
+    ? effectiveHostNotice
     : streaming
       ? locale === "zh"
         ? "生成预览中…"
@@ -1122,18 +1894,25 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   return (
     <div ref={containerRef} onClick={handleLinkClick}>
       <SproutStaticView
-        frame={frame}
-        snapshot={frame ? null : (evictedSnapshot ?? initialSnapshot)}
+        frame={effectiveFrame}
+        snapshot={effectiveFrame ? null : (effectiveEvictedSnapshot ?? initialSnapshot)}
         catalog={catalog}
         dispatch={dispatchEvent}
         readOnly={effectiveReadOnly || streaming}
         offlineReadOnly={offlineReadOnly}
-        linksHeld={streaming}
+        linksHeld={streaming || isPreHydrationWarmCache}
         reducedMotion={reducedMotion}
+        sourceName={overlaySourceName}
+        sourceIcon={sourceIcon}
         pendingStates={visiblePendingStates}
         pendingNodeIds={visiblePendingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
-        fallbackText={fallbackText}
+        inlineDelayedRemoves={inlineDelayedRemoves}
+        renderInlineRemoved={renderRemovedNode}
+        inlineConflict={inlineConflicts[0] ?? null}
+        inlineConflicts={inlineConflicts}
+        renderInlineConflict={renderConflictNode}
+        fallbackText={fallbackText || computedFallbackRef.current || undefined}
         onUpdateApp={onUpdateApp}
         locale={locale}
         label={label}
@@ -1143,6 +1922,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         theme={theme}
         maxHeight={maxHeight}
         fadeIn={didFadeRef.current}
+        errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
         className={className}
         style={style}
       />

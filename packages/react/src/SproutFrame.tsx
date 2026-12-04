@@ -3,8 +3,9 @@
  * - Declares `container-type: inline-size` (`sprout-card`) so card layouts respond to card width, not viewport.
  * - Theme changes resolve purely via CSS custom properties — zero QuickJS reruns.
  */
+import { Component } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import type { HostStageHeaderBadge } from "./staticTypes";
+import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes";
 
 export interface SproutTheme {
   mode?: "light" | "dark";
@@ -83,6 +84,59 @@ export function sproutThemeStyle(theme?: SproutTheme | "light" | "dark"): CSSPro
   return out as CSSProperties;
 }
 
+export interface SproutErrorBoundaryProps {
+  readonly fallbackText?: string;
+  readonly locale?: SproutLocale;
+  readonly resetKey?: unknown;
+  readonly children?: ReactNode;
+}
+
+interface SproutErrorBoundaryState {
+  readonly crashed: boolean;
+  readonly prevKey: unknown;
+}
+
+/**
+ * Isolates card rendering errors strictly inside the card frame so a malformed or throwing
+ * card component can NEVER unmount sibling host UI or leak raw error text.
+ */
+export class SproutErrorBoundary extends Component<
+  SproutErrorBoundaryProps,
+  SproutErrorBoundaryState
+> {
+  state: SproutErrorBoundaryState = { crashed: false, prevKey: this.props.resetKey };
+
+  static getDerivedStateFromError(): Partial<SproutErrorBoundaryState> {
+    return { crashed: true };
+  }
+
+  static getDerivedStateFromProps(
+    props: SproutErrorBoundaryProps,
+    state: SproutErrorBoundaryState,
+  ): SproutErrorBoundaryState | null {
+    if (props.resetKey !== state.prevKey) {
+      return { crashed: false, prevKey: props.resetKey };
+    }
+    return null;
+  }
+
+  render(): ReactNode {
+    if (this.state.crashed) {
+      const text =
+        this.props.fallbackText ||
+        (this.props.locale === "zh"
+          ? "这张互动卡片暂时无法显示。"
+          : "This interactive card can't be displayed right now.");
+      return (
+        <div data-sprout-fallback="" data-sprout-error-fallback="">
+          <p>{text}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export interface SproutFrameProps {
   label?: ReactNode;
   /** Trusted host-drawn stage status badge in header (neutral by default; success only for successStages). */
@@ -91,6 +145,10 @@ export interface SproutFrameProps {
   footer?: ReactNode;
   /** Unforgeable host transparency declaration row rendered outside the sandbox wall. */
   transparency?: ReactNode;
+  fallbackText?: string;
+  locale?: SproutLocale;
+  /** Resets the card error boundary whenever the underlying card/frame identity changes. */
+  errorResetKey?: unknown;
   maxHeight?: string | number;
   theme?: SproutTheme | "light" | "dark";
   className?: string;
@@ -139,6 +197,9 @@ export function SproutFrame({
   status,
   footer,
   transparency,
+  fallbackText,
+  locale,
+  errorResetKey,
   maxHeight,
   theme,
   className,
@@ -171,7 +232,9 @@ export function SproutFrame({
           data-sprout-content=""
           style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflowY: "auto" }}
         >
-          {children}
+          <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={errorResetKey}>
+            {children}
+          </SproutErrorBoundary>
         </div>
       </div>
       {status ? <div data-sprout-frame-status="">{status}</div> : null}

@@ -29,7 +29,7 @@ export interface SproutFallbackViewProps {
 export function SproutFallbackView({
   fallbackText,
   unknownCatalogVersion = false,
-  requiredCatalogVersion,
+  requiredCatalogVersion: _requiredCatalogVersion,
   onUpdateApp,
   showSkeleton = false,
   locale = "en",
@@ -37,13 +37,14 @@ export function SproutFallbackView({
   framed = true,
   ...frameProps
 }: SproutFallbackViewProps): ReactNode {
+  // Per raft-design#1608: NEVER render untrusted `catalogVersion` strings into host chrome;
+  // state only that the app needs an update and offer the update CTA.
   const upgrade = unknownCatalogVersion ? (
     <div data-sprout-unknown-catalog="" role="status">
       <span>
         {locale === "zh"
           ? "这张卡片需要更新 App 才能操作。"
           : "This card requires a newer version of the app to interact."}
-        {requiredCatalogVersion ? ` (${requiredCatalogVersion})` : ""}
       </span>
       {onUpdateApp ? (
         <button type="button" onClick={onUpdateApp}>

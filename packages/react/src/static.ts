@@ -14,6 +14,7 @@ export {
 } from "./renderStaticTree";
 export type { RenderStaticTreeOptions } from "./renderStaticTree";
 export {
+  SproutErrorBoundary,
   SproutFrame,
   sproutThemeStyle,
   LIGHT_THEME,
@@ -21,7 +22,7 @@ export {
   FRAME_WALL,
   REDUCED_MOTION_CSS,
 } from "./SproutFrame";
-export type { SproutFrameProps, SproutTheme } from "./SproutFrame";
+export type { SproutErrorBoundaryProps, SproutFrameProps, SproutTheme } from "./SproutFrame";
 export {
   SproutViewContext,
   useSproutView,
@@ -43,8 +44,10 @@ export type {
   HostDelayedRemoveItem,
   HostPendingStageConfirm,
   HostRejectionNotice,
+  HostRuleRejectionNotice,
   HostStageHeaderBadge,
   HostTransparencyInfo,
+  HostTransportFailureNotice,
   HostWakeLogEntry,
   SharedOpAck,
   SproutCatalog,

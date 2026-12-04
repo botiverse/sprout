@@ -180,11 +180,11 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
   CardContent: { "data-testid": "string" },
   CardFooter: { "data-testid": "string" },
   Table: { "data-testid": "string" },
-  TableHeader: { "data-testid": "string" },
-  TableBody: { "data-testid": "string" },
-  TableRow: { "data-testid": "string" },
-  TableHead: { align: { enum: ["left", "right"] }, "data-testid": "string" },
-  TableCell: { align: { enum: ["left", "right"] }, "data-testid": "string" },
+  TableHeader: { $ancestor: ["Table"], "data-testid": "string" },
+  TableBody: { $ancestor: ["Table"], "data-testid": "string" },
+  TableRow: { $ancestor: ["Table"], "data-testid": "string" },
+  TableHead: { $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
+  TableCell: { $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
   DescriptionList: {
     direction: { enum: ["vertical", "horizontal", "inline"] },
     "data-testid": "string",
@@ -275,6 +275,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   SelectItem: {
+    $ancestor: ["Select"],
     value: "string",
     label: "string",
     disabled: "boolean",
@@ -285,37 +286,38 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   TabsList: {
+    $ancestor: ["Tabs"],
     variant: { enum: ["default", "underline"] },
     "data-testid": "string",
   },
   TabsTab: {
+    $ancestor: ["TabsList"],
     value: "string",
     disabled: "boolean",
     "data-testid": "string",
   },
   TabsPanel: {
+    $ancestor: ["Tabs"],
     value: "string",
     "data-testid": "string",
   },
 
   // Native Host Overlays (mount into Base UI Portals via named `slots`)
+  // Per raft-design#1608: cards cannot open modal Dialogs; Tooltip is plain text only;
+  // Popover is item-sized (<=400px, <=50vh) with a host-owned sourceFooter.
   Tooltip: {
+    $slots: ["trigger"],
     content: "string",
     side: OVERLAY_SIDE_SCHEMA,
     align: OVERLAY_ALIGN_SCHEMA,
     "data-testid": "string",
   },
   Popover: {
+    $slots: ["trigger", "content"],
     title: "string",
     description: "string",
     side: OVERLAY_SIDE_SCHEMA,
     align: OVERLAY_ALIGN_SCHEMA,
-    "data-testid": "string",
-  },
-  Dialog: {
-    title: "string",
-    description: "string",
-    size: { enum: ["sm", "md", "lg", "wide"] },
     "data-testid": "string",
   },
 };

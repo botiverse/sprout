@@ -2,16 +2,20 @@
  * Host-owned authoritative UX state helpers & default headless chrome
  * aligned with `raft-design` (`cards-in-messages.md`, Kirby v1).
  *
- * Security invariants:
+ * Security & UX invariants:
  * - Rejection copy comes exclusively from the closed `SproutOpRejectCode` enum (never card-authored).
- * - Transparency lines come exclusively from statically extracted `SproutDeclaration` + host `anonymityMode`.
- * - Tier A (`hmac_persistent`) NEVER claims "Anonymous" / "匿名".
- * - All status/conflict/confirm/transparency chrome renders OUTSIDE `[data-sprout-content]`.
+ * - `conflict` NEVER renders in the rejection row; it renders inline under the conflicting input.
+ * - Delayed `list.remove` renders `"Removed · Undo"` / `"已移除 · 撤销"` in place inside the list.
+ * - Irreversible `stage.advance` confirmation renders as a modal dialog with human consequence text
+ *   (zero raw schema keys) and the exact action label on a neutral primary button (never red).
+ * - Transparency lines come exclusively from statically extracted `SproutDeclaration` + host `anonymityMode`;
+ *   Tier A (`hmac_persistent`) NEVER claims "Anonymous" / "匿名", and missing names are never faked as "Agent"/"作者".
  */
 import { useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import type {
   AnonymityMode,
+  SharedStateSpec,
   SproutDeclaration,
   SproutOpRejectCode,
   StageStateSpec,
@@ -20,11 +24,18 @@ import type {
 } from "@sprout/protocol";
 import type {
   HostChromeRenderProps,
+  HostConflictNotice,
+  HostDelayedRemoveItem,
   HostStageHeaderBadge,
   HostTransparencyInfo,
   HostWakeLogEntry,
   SproutLocale,
 } from "./staticTypes";
+
+export interface RejectMessageContext {
+  readonly closedBy?: string | null;
+  readonly isPoll?: boolean;
+}
 
 const REJECT_COPY_EN: Readonly<Record<SproutOpRejectCode, string>> = {
   stage_locked: "This card is closed; your change wasn't saved.",
@@ -33,19 +44,19 @@ const REJECT_COPY_EN: Readonly<Record<SproutOpRejectCode, string>> = {
   under_min: "Minimum limit reached; your change wasn't saved.",
   conflict: "Someone else updated this first.",
   not_found: "This item is no longer available.",
-  validation_failed: "Invalid input; please check and try again.",
+  validation_failed: "This can't be saved as entered; adjust it and try again.",
   rate_limited: "Too many updates; please wait a moment.",
   snapshot_too_large: "Card data limit reached.",
 };
 
 const REJECT_COPY_ZH: Readonly<Record<SproutOpRejectCode, string>> = {
-  stage_locked: "已截止，你的更改没有保存。",
+  stage_locked: "已截止，你的更改没有计入。",
   not_writer: "你没有权限修改这一项。",
   over_max: "已达上限，你的更改没有保存。",
   under_min: "已达下限，你的更改没有保存。",
   conflict: "有人刚刚改了这一项。",
   not_found: "这一项已经不存在了。",
-  validation_failed: "填写的内容不符合要求，请检查后重试。",
+  validation_failed: "这样填保存不了，改一下再试。",
   rate_limited: "操作过于频繁，请稍后再试。",
   snapshot_too_large: "卡片数据已达容量上限。",
 };
@@ -53,13 +64,57 @@ const REJECT_COPY_ZH: Readonly<Record<SproutOpRejectCode, string>> = {
 export function formatRejectCodeMessage(
   code: SproutOpRejectCode,
   locale: SproutLocale = "en",
+  ctx: RejectMessageContext = {},
 ): string {
+  if (code === "stage_locked") {
+    const who = ctx.closedBy?.trim();
+    if (locale === "zh") {
+      if (who) {
+        return ctx.isPoll
+          ? `${who} 截止了投票，你的选择没有计入。`
+          : `${who} 已截止，你的更改没有计入。`;
+      }
+      return ctx.isPoll ? "投票已截止，你的选择没有计入。" : "已截止，你的更改没有计入。";
+    }
+    if (who) {
+      return ctx.isPoll
+        ? `${who} closed the poll; your choice wasn't counted.`
+        : `${who} closed this; your change wasn't saved.`;
+    }
+    return ctx.isPoll
+      ? "The poll is closed; your choice wasn't counted."
+      : "This card is closed; your change wasn't saved.";
+  }
   const table = locale === "zh" ? REJECT_COPY_ZH : REJECT_COPY_EN;
   return Object.hasOwn(table, code) ? table[code] : table.validation_failed;
 }
 
 export function formatTransportErrorMessage(locale: SproutLocale = "en"): string {
   return locale === "zh" ? "没保存上" : "Couldn't save";
+}
+
+export function formatStageConsequence(
+  lockedKinds: readonly SharedStateSpec["kind"][],
+  locale: SproutLocale = "en",
+): string {
+  if (lockedKinds.length === 0) {
+    return locale === "zh" ? "确认后无法撤销。" : "This action cannot be undone.";
+  }
+  const hasPoll = lockedKinds.includes("perUser");
+  const hasOther = lockedKinds.some((k) => k !== "perUser");
+  if (hasPoll && !hasOther) {
+    return locale === "zh"
+      ? "截止后，大家就不能再投票了。"
+      : "Once closed, members will no longer be able to vote.";
+  }
+  if (hasPoll && hasOther) {
+    return locale === "zh"
+      ? "截止后，大家就不能再投票或修改内容了。"
+      : "Once closed, members will no longer be able to vote or make changes.";
+  }
+  return locale === "zh"
+    ? "确认后无法撤销，大家将不能再修改内容。"
+    : "This cannot be undone, and members will no longer be able to make changes.";
 }
 
 export function formatConflictValue(value: unknown): string {
@@ -78,6 +133,8 @@ export interface DeriveTransparencyOptions {
   readonly anonymityMode?: AnonymityMode;
   readonly authorName?: string;
   readonly agentName?: string;
+  /** Fallback card sender/source display name when `authorName` or `agentName` is not supplied separately. */
+  readonly sourceName?: string;
   readonly wakeLogs?: readonly HostWakeLogEntry[];
 }
 
@@ -87,8 +144,8 @@ export function deriveHostTransparency(
 ): HostTransparencyInfo {
   const locale = options.locale ?? "en";
   const anonymityMode = options.anonymityMode ?? "hmac_until_lock";
-  const author = options.authorName || (locale === "zh" ? "作者" : "the author");
-  const agent = options.agentName || "Agent";
+  const author = (options.authorName ?? options.sourceName)?.trim() || "";
+  const agent = (options.agentName ?? options.sourceName)?.trim() || "";
   const wakeLogs = options.wakeLogs ?? [];
 
   if (!declaration) {
@@ -103,10 +160,10 @@ export function deriveHostTransparency(
     if ("read" in spec && spec.read) {
       let line: string | null = null;
       if (spec.read === "afterClose") {
-        line = locale === "zh" ? "截止后公布结果" : "Results revealed after closing";
+        line = locale === "zh" ? "截止后公布结果" : "Results are shown after the poll closes";
       } else if (spec.read === "own") {
         line = locale === "zh" ? "每人只看得到自己的" : "Everyone sees only their own entry";
-      } else if (spec.read === "author") {
+      } else if (spec.read === "author" && author) {
         line =
           locale === "zh"
             ? `只有 ${author} 看得到每个人的选择`
@@ -142,18 +199,20 @@ export function deriveHostTransparency(
 
   const wakeSeen = new Set<string>();
   const wakeLines: string[] = [];
-  for (const rule of declaration.wake ?? []) {
-    const line =
-      rule.on === "advance"
-        ? locale === "zh"
-          ? `截止时会通知 ${agent}`
-          : `Notifies ${agent} when closed`
-        : locale === "zh"
-          ? `提交后 ${agent} 会接着处理`
-          : `Notifies ${agent} on updates`;
-    if (!wakeSeen.has(line)) {
-      wakeSeen.add(line);
-      wakeLines.push(line);
+  if (agent) {
+    for (const rule of declaration.wake ?? []) {
+      const line =
+        rule.on === "advance"
+          ? locale === "zh"
+            ? `截止时会通知 ${agent}`
+            : `Notifies ${agent} when closed`
+          : locale === "zh"
+            ? `你提交后 ${agent} 会接着处理`
+            : `${agent} continues once you submit`;
+      if (!wakeSeen.has(line)) {
+        wakeSeen.add(line);
+        wakeLines.push(line);
+      }
     }
   }
 
@@ -171,7 +230,8 @@ export function deriveStageBadge(
     const st = snapshot?.states[name] as ViewerStageState | undefined;
     const current = st?.current ?? stageSpec.initial ?? stageSpec.stages[0];
     if (!current) continue;
-    const isSuccess = Array.isArray(stageSpec.successStages) && stageSpec.successStages.includes(current);
+    const isSuccess =
+      Array.isArray(stageSpec.successStages) && stageSpec.successStages.includes(current);
     return { label: current, tone: isSuccess ? "success" : "neutral" };
   }
   return null;
@@ -184,7 +244,7 @@ const ROW_BASE: CSSProperties = {
   justifyContent: "space-between",
   gap: 8,
   padding: "8px 12px",
-  fontSize: 12.5,
+  fontSize: 12,
   lineHeight: 1.4,
   borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
 };
@@ -201,19 +261,47 @@ const TRANSPORT_ROW: CSSProperties = {
   backgroundColor: "var(--sprout-bg-raised, rgba(180,83,9,0.06))",
 };
 
+const INLINE_REMOVED_ROW: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 6,
+  padding: "6px 8px",
+  fontSize: 12,
+  lineHeight: 1.4,
+  borderRadius: 6,
+  color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
+  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.05))",
+};
+
+const INLINE_CONFLICT_ROW: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 8,
+  marginTop: 6,
+  padding: "6px 10px",
+  fontSize: 12,
+  lineHeight: 1.4,
+  borderRadius: 6,
+  color: "var(--sprout-fg-muted, #475569)",
+  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
+  border: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
+};
+
 const TRANSPARENCY_ROW: CSSProperties = {
   display: "flex",
   flexWrap: "wrap",
   gap: "4px 12px",
   padding: "6px 12px",
-  fontSize: 11.5,
+  fontSize: 12,
   lineHeight: 1.4,
-  color: "var(--sprout-fg-muted, #475569)",
+  color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
   borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.2))",
 };
 
 const BTN_NEUTRAL: CSSProperties = {
-  padding: "3px 10px",
+  padding: "4px 10px",
   borderRadius: 6,
   fontSize: 12,
   fontWeight: 600,
@@ -223,8 +311,19 @@ const BTN_NEUTRAL: CSSProperties = {
   color: "var(--sprout-fg, inherit)",
 };
 
+const BTN_PRIMARY: CSSProperties = {
+  padding: "6px 12px",
+  borderRadius: 6,
+  fontSize: 12,
+  fontWeight: 600,
+  cursor: "pointer",
+  border: "1px solid transparent",
+  backgroundColor: "var(--sprout-accent, #2563eb)",
+  color: "var(--sprout-accent-fg, #ffffff)",
+};
+
 const BTN_GHOST: CSSProperties = {
-  padding: "3px 8px",
+  padding: "4px 8px",
   borderRadius: 6,
   fontSize: 12,
   fontWeight: 500,
@@ -234,19 +333,161 @@ const BTN_GHOST: CSSProperties = {
   color: "var(--sprout-fg-muted, #475569)",
 };
 
+const DIALOG_BACKDROP: CSSProperties = {
+  position: "fixed",
+  inset: 0,
+  zIndex: 50,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: 16,
+  backgroundColor: "rgba(15, 23, 42, 0.45)",
+};
+
+const DIALOG_PANEL: CSSProperties = {
+  width: "100%",
+  maxWidth: 400,
+  borderRadius: 12,
+  padding: 16,
+  backgroundColor: "var(--sprout-bg, #ffffff)",
+  color: "var(--sprout-fg, #0f172a)",
+  border: "1px solid var(--sprout-border, rgba(128,128,128,0.28))",
+  boxShadow: "0 12px 32px rgba(0,0,0,0.2)",
+};
+
+/** Inline host placeholder spliced into the removed item's exact list position (`Removed · Undo`). */
+export function DefaultInlineRemoved({
+  item,
+  locale,
+  onUndo,
+}: {
+  readonly item: HostDelayedRemoveItem;
+  readonly locale: SproutLocale;
+  readonly onUndo: (opId: string) => void;
+}): ReactNode {
+  return (
+    <div
+      key={`rm_${item.opId}`}
+      data-sprout-delayed-remove={item.opId}
+      data-sprout-inline-remove=""
+      role="status"
+      style={INLINE_REMOVED_ROW}
+    >
+      <span>{locale === "zh" ? "已移除" : "Removed"}</span>
+      <span aria-hidden="true">·</span>
+      <button
+        type="button"
+        data-sprout-undo-remove={item.opId}
+        style={{ ...BTN_GHOST, padding: "0 4px", fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
+        onClick={() => onUndo(item.opId)}
+      >
+        {locale === "zh" ? "撤销" : "Undo"}
+      </button>
+    </div>
+  );
+}
+
 /**
- * Accessible zero-dependency default host chrome implementing Kirby's 7 rules:
- * - Rule rejections: neutral gray, `role="status"`, single line, no toast.
- * - Transport failures: amber/orange + Retry (same `opId`).
- * - Conflicts (`ifSeq`): neutral row, expandable long remote value, two equal buttons with no default.
- * - 5s delayed `list.remove`: inline "Removed · Undo".
- * - Irreversible `stage.advance`: neutral Confirm button (never red) + Cancel.
- * - Transparency row: read visibility, honest anonymity phrasing, and agent wake logs.
+ * Inline host conflict row rendered directly beneath the conflicting input control.
+ * Truncates long remote values to a single line via CSS ellipsis (click to toggle full text)
+ * with two equal neutral buttons (`Use mine` / `用我的` and `Use {name}'s` / `用 {name} 的`).
+ */
+export function DefaultInlineConflict({
+  conflict,
+  locale,
+  readOnly = false,
+  onUseMine,
+  onUseTheirs,
+}: {
+  readonly conflict: HostConflictNotice;
+  readonly locale: SproutLocale;
+  readonly readOnly?: boolean;
+  readonly onUseMine: () => void;
+  readonly onUseTheirs: () => void;
+}): ReactNode {
+  const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
+  const [expandedKey, setExpandedKey] = useState("");
+  const expanded = expandedKey === conflictKey;
+  const remoteVal = formatConflictValue(conflict.conflict.currentValue);
+  const otherName = conflict.conflict.updatedBy?.trim() || (locale === "zh" ? "他人" : "Someone");
+
+  const summary =
+    locale === "zh"
+      ? `${otherName} 刚把它改成了「${remoteVal}」`
+      : `${otherName} just changed this to "${remoteVal}"`;
+
+  return (
+    <div
+      data-sprout-conflict=""
+      data-sprout-inline-conflict=""
+      data-conflict-state={conflict.state}
+      role="status"
+      style={INLINE_CONFLICT_ROW}
+    >
+      <button
+        type="button"
+        data-sprout-conflict-value=""
+        aria-expanded={expanded}
+        onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
+        style={{
+          flex: "1 1 180px",
+          minWidth: 0,
+          textAlign: "left",
+          padding: 0,
+          border: "none",
+          background: "transparent",
+          color: "inherit",
+          font: "inherit",
+          cursor: "pointer",
+          ...(expanded
+            ? { whiteSpace: "normal", overflowWrap: "anywhere" }
+            : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+        }}
+      >
+        {summary}
+      </button>
+      <span style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+        <button
+          type="button"
+          disabled={readOnly}
+          data-sprout-conflict-mine=""
+          style={{ ...BTN_NEUTRAL, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
+          onClick={readOnly ? undefined : onUseMine}
+        >
+          {locale === "zh" ? "用我的" : "Use mine"}
+        </button>
+        <button
+          type="button"
+          data-sprout-conflict-theirs=""
+          style={BTN_NEUTRAL}
+          onClick={onUseTheirs}
+        >
+          {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
+        </button>
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Accessible zero-dependency default host chrome implementing Kirby's `raft-design#1608` rules:
+ * - Irreversible `stage.advance`: modal dialog (`role="alertdialog"`) with plain consequence,
+ *   2-line clamped host title, action-named primary button, and host `sourceFooter` attribution.
+ * - Rule rejections: neutral gray, `role="status"`, single line, no toast (`conflict` never routed here).
+ * - Transport failures: amber/orange + per-op Retry (same `opId`), disabled while read-only.
+ * - Fallback conflict / delayed-remove rows ONLY when unanchored (e.g. isolated iframe or unmounted node).
+ * - Transparency row: read visibility, honest anonymity phrasing, and agent wake logs (`foreground-hint`).
  */
 export function DefaultHostChrome({
   locale,
+  readOnly = false,
+  sourceName,
+  sourceIcon,
   rejection,
+  ruleRejection,
+  transportFailures,
   conflict,
+  conflicts,
   delayedRemoves,
   pendingStageConfirm,
   transparency,
@@ -257,9 +498,20 @@ export function DefaultHostChrome({
   onConfirmStage,
   onCancelStage,
 }: HostChromeRenderProps): ReactNode {
-  const conflictKey = conflict ? `${conflict.state}:${conflict.conflict.currentSeq}` : "";
-  const [expandedKey, setExpandedKey] = useState<string>("");
-  const expandedConflict = conflictKey !== "" && expandedKey === conflictKey;
+  const resolvedRule =
+    ruleRejection !== undefined
+      ? ruleRejection
+      : rejection?.kind === "rule"
+        ? rejection
+        : null;
+  const resolvedTransports =
+    transportFailures !== undefined
+      ? transportFailures
+      : rejection?.kind === "transport"
+        ? [rejection]
+        : [];
+  const resolvedConflicts =
+    conflicts !== undefined ? conflicts : conflict ? [conflict] : [];
 
   const hasTransparency =
     transparency.visibilityLines.length > 0 ||
@@ -267,132 +519,133 @@ export function DefaultHostChrome({
     transparency.wakeLines.length > 0 ||
     transparency.wakeLogs.length > 0;
 
-  if (!rejection && !conflict && delayedRemoves.length === 0 && !pendingStageConfirm && !hasTransparency) {
+  if (
+    !resolvedRule &&
+    resolvedTransports.length === 0 &&
+    resolvedConflicts.length === 0 &&
+    delayedRemoves.length === 0 &&
+    !pendingStageConfirm &&
+    !hasTransparency
+  ) {
     return null;
   }
 
-  const remoteVal = conflict ? formatConflictValue(conflict.conflict.currentValue) : "";
-  const isLongRemote = remoteVal.length > 80;
-  const shownRemote = isLongRemote && !expandedConflict ? `${remoteVal.slice(0, 80)}…` : remoteVal;
-  const otherName =
-    conflict?.conflict.updatedBy || (locale === "zh" ? "他人" : "Someone");
+  const dialogSourceLabel =
+    sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
 
   return (
     <>
       {pendingStageConfirm ? (
-        <div data-sprout-stage-confirm="" role="status" style={NEUTRAL_ROW}>
-          <span>
-            {locale === "zh"
-              ? `确认进入「${pendingStageConfirm.targetStage}」？${
-                  pendingStageConfirm.locksStates.length > 0
-                    ? `此操作不可撤销，将锁定 ${pendingStageConfirm.locksStates.join("、")}。`
-                    : "此操作不可撤销。"
-                }`
-              : `Move to "${pendingStageConfirm.targetStage}"? ${
-                  pendingStageConfirm.locksStates.length > 0
-                    ? `This cannot be undone and will lock ${pendingStageConfirm.locksStates.join(", ")}.`
-                    : "This cannot be undone."
-                }`}
-          </span>
-          <span style={{ display: "inline-flex", gap: 6 }}>
-            <button type="button" style={BTN_GHOST} onClick={onCancelStage}>
-              {locale === "zh" ? "取消" : "Cancel"}
-            </button>
-            <button
-              type="button"
-              data-sprout-stage-confirm-btn=""
-              style={BTN_NEUTRAL}
-              onClick={onConfirmStage}
+        <div
+          data-sprout-stage-confirm=""
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={pendingStageConfirm.actionLabel}
+          style={DIALOG_BACKDROP}
+        >
+          <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
+            <div style={{ padding: 16 }}>
+              <div
+                style={{
+                  fontSize: 14,
+                  fontWeight: 700,
+                  marginBottom: 6,
+                  display: "-webkit-box",
+                  WebkitLineClamp: 2,
+                  WebkitBoxOrient: "vertical",
+                  overflow: "hidden",
+                }}
+              >
+                {pendingStageConfirm.actionLabel}
+              </div>
+              <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
+                {pendingStageConfirm.consequence}
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+                <button type="button" style={BTN_GHOST} onClick={onCancelStage}>
+                  {locale === "zh" ? "取消" : "Cancel"}
+                </button>
+                <button
+                  type="button"
+                  disabled={readOnly}
+                  data-sprout-stage-confirm-btn=""
+                  style={{ ...BTN_PRIMARY, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
+                  onClick={readOnly ? undefined : onConfirmStage}
+                >
+                  {pendingStageConfirm.actionLabel}
+                </button>
+              </div>
+            </div>
+            <div
+              data-sprout-source-footer=""
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "8px 16px",
+                fontSize: 12,
+                color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
+                borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.22))",
+              }}
             >
-              {locale === "zh" ? "确认" : "Confirm"}
-            </button>
-          </span>
+              {sourceIcon ? <span style={{ display: "inline-flex", width: 16, height: 16 }}>{sourceIcon}</span> : null}
+              <span style={{ fontWeight: 600 }}>{dialogSourceLabel}</span>
+            </div>
+          </div>
         </div>
       ) : null}
 
       {delayedRemoves.map((item) => (
-        <div
-          key={item.opId}
-          data-sprout-delayed-remove={item.opId}
-          role="status"
-          style={NEUTRAL_ROW}
-        >
-          <span>{locale === "zh" ? "已删除" : "Item removed"}</span>
-          <button
-            type="button"
-            data-sprout-undo-remove={item.opId}
-            style={BTN_NEUTRAL}
-            onClick={() => onUndoDelayedRemove(item.opId)}
-          >
-            {locale === "zh" ? "撤销" : "Undo"}
-          </button>
+        <div key={item.opId} style={NEUTRAL_ROW}>
+          <DefaultInlineRemoved item={item} locale={locale} onUndo={onUndoDelayedRemove} />
         </div>
       ))}
 
-      {conflict ? (
-        <div data-sprout-conflict="" role="status" style={NEUTRAL_ROW}>
-          <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-            {locale === "zh"
-              ? `${otherName} 刚把它改成了「${shownRemote}」`
-              : `${otherName} just changed this to "${shownRemote}"`}
-            {isLongRemote ? (
-              <button
-                type="button"
-                style={{ ...BTN_GHOST, marginLeft: 4, textDecoration: "underline" }}
-                onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
-              >
-                {expandedConflict
-                  ? locale === "zh"
-                    ? "收起"
-                    : "Collapse"
-                  : locale === "zh"
-                    ? "展开"
-                    : "Expand"}
-              </button>
-            ) : null}
-          </span>
-          <span style={{ display: "inline-flex", gap: 6 }}>
-            <button
-              type="button"
-              data-sprout-conflict-mine=""
-              style={BTN_NEUTRAL}
-              onClick={onConflictKeepMine}
-            >
-              {locale === "zh" ? "用我的" : "Keep mine"}
-            </button>
-            <button
-              type="button"
-              data-sprout-conflict-theirs=""
-              style={BTN_NEUTRAL}
-              onClick={onConflictUseTheirs}
-            >
-              {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
-            </button>
-          </span>
+      {resolvedConflicts.map((c) => (
+        <div key={c.state} style={{ padding: "8px 12px", borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.25))" }}>
+          <DefaultInlineConflict
+            conflict={c}
+            locale={locale}
+            readOnly={readOnly}
+            onUseMine={() => onConflictKeepMine(c.state)}
+            onUseTheirs={() => onConflictUseTheirs(c.state)}
+          />
+        </div>
+      ))}
+
+      {resolvedRule ? (
+        <div
+          data-sprout-rejection=""
+          data-rejection-kind="rule"
+          data-reject-code={resolvedRule.code}
+          role="status"
+          style={NEUTRAL_ROW}
+        >
+          <span>{resolvedRule.message}</span>
         </div>
       ) : null}
 
-      {rejection ? (
+      {resolvedTransports.map((item) => (
         <div
+          key={item.retryOp.opId}
           data-sprout-rejection=""
-          data-rejection-kind={rejection.kind}
-          data-reject-code={rejection.kind === "rule" ? rejection.code : undefined}
+          data-rejection-kind="transport"
+          data-op-id={item.retryOp.opId}
           role="status"
-          style={rejection.kind === "transport" ? TRANSPORT_ROW : NEUTRAL_ROW}
+          style={TRANSPORT_ROW}
         >
-          <span>{rejection.message}</span>
-          {rejection.kind === "transport" ? (
-            <button
-              type="button"
-              data-sprout-retry=""
-              style={BTN_NEUTRAL}
-              onClick={onRetryTransport}
-            >
-              {locale === "zh" ? "重试" : "Retry"}
-            </button>
-          ) : null}
+          <span>{item.message}</span>
+          <button
+            type="button"
+            disabled={readOnly}
+            data-sprout-retry={item.retryOp.opId}
+            style={{ ...BTN_NEUTRAL, opacity: readOnly ? 0.5 : 1, cursor: readOnly ? "not-allowed" : "pointer" }}
+            onClick={readOnly ? undefined : () => onRetryTransport(item.retryOp.opId)}
+          >
+            {locale === "zh" ? "重试" : "Retry"}
+          </button>
         </div>
-      ) : null}
+      ))}
 
       {hasTransparency ? (
         <div data-sprout-transparency-list="" style={TRANSPARENCY_ROW}>
@@ -408,8 +661,8 @@ export function DefaultHostChrome({
           {transparency.wakeLogs.map((log, idx) => (
             <span key={`${log.agentName}-${log.time}-${idx}`}>
               {locale === "zh"
-                ? `已通知 ${log.agentName} · ${log.time}`
-                : `Notified ${log.agentName} · ${log.time}`}
+                ? `已告诉 ${log.agentName} · ${log.time}`
+                : `Told ${log.agentName} · ${log.time}`}
             </span>
           ))}
         </div>

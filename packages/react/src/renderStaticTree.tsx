@@ -1,18 +1,21 @@
 /**
  * Pure Tier 1 V2 VNode -> React renderer (ZERO QuickJS, ZERO compiler dependencies).
- * Delegates all tag, prop, SVG paint, URL, slot, and event security validation directly
+ * Delegates all tag, prop, SVG paint, URL, slot, parent, and event security validation directly
  * to `@sprout/protocol/vnode` (`validateVNodeTree`) as the single source of truth.
  */
-import { createElement } from "react";
+import { Fragment, createElement } from "react";
 import type { ReactNode } from "react";
-import { CONTROLLED_SVG_TAGS, validateVNodeTree } from "@sprout/protocol/vnode";
+import { CONTROLLED_SVG_TAGS, isSafeHttpUrl, validateVNodeTree } from "@sprout/protocol/vnode";
 import type {
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   VNodeCatalogPolicy,
+  VNodeComponentPolicy,
 } from "@sprout/protocol";
 import { SproutNodeContext } from "./context";
 import type {
+  HostConflictNotice,
+  HostDelayedRemoveItem,
   SproutCatalog,
   StaticEventArgument,
   StaticEventFields,
@@ -27,6 +30,13 @@ export interface RenderStaticTreeOptions {
   readonly linksHeld?: boolean;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  /** Host-owned delayed-remove placeholders spliced back into their original list position. */
+  readonly inlineDelayedRemoves?: readonly HostDelayedRemoveItem[];
+  readonly renderInlineRemoved?: (item: HostDelayedRemoveItem) => ReactNode;
+  /** Host-owned conflict row(s) rendered directly underneath their anchored input control(s). */
+  readonly inlineConflict?: HostConflictNotice | null;
+  readonly inlineConflicts?: readonly HostConflictNotice[];
+  readonly renderInlineConflict?: (conflict: HostConflictNotice) => ReactNode;
   readonly maxDepth?: number;
   readonly maxNodes?: number;
   readonly renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
@@ -34,7 +44,12 @@ export interface RenderStaticTreeOptions {
 
 const PASCAL_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
+const SAFE_SVG_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
 const SAFE_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
+const MAX_TEXT_NODE_CHARS = 16_384;
+const MAX_FRAME_TEXT_CHARS = 131_072;
+const MAX_FRAME_PROP_CHARS = 262_144;
 const FORBIDDEN_KEYS = new Set([
   "__proto__",
   "constructor",
@@ -49,6 +64,8 @@ const FORBIDDEN_KEYS = new Set([
 const STR_EV = ["key", "code"] as const;
 const BOOL_EV = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] as const;
 const NUM_EV = ["button", "clientX", "clientY"] as const;
+
+let svgScopeSeq = 0;
 
 interface SyntheticEventLike {
   type?: unknown;
@@ -90,8 +107,38 @@ function isPlain(v: unknown): v is Record<string, unknown> {
   return p === Object.prototype || p === null;
 }
 
+function hasAccessor(obj: Record<string, unknown>): boolean {
+  for (const k of Object.keys(obj)) {
+    const d = Object.getOwnPropertyDescriptor(obj, k);
+    if (d && !("value" in d)) return true;
+  }
+  return false;
+}
+
+function scopeStaticSvgId(prefix: string, rawId: string): string | null {
+  if (!SAFE_SVG_ID_RE.test(rawId)) return null;
+  if (rawId.startsWith("spv2_") || rawId.startsWith("sp_")) return rawId;
+  const scoped = `${prefix}${rawId}`;
+  return scoped.length <= 64 ? scoped : `${prefix}${rawId.slice(0, Math.max(1, 64 - prefix.length))}`;
+}
+
+function measurePropChars(v: unknown): number {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) {
+    let total = 0;
+    for (let i = 0; i < v.length; i++) {
+      if (typeof v[i] === "string") total += (v[i] as string).length;
+    }
+    return total;
+  }
+  return 0;
+}
+
 interface WalkState {
   count: number;
+  textChars: number;
+  propChars: number;
+  readonly svgPrefix: string;
   readonly maxNodes: number;
   readonly maxDepth: number;
   readonly policy: VNodeCatalogPolicy;
@@ -101,7 +148,57 @@ interface WalkState {
   readonly dispatch?: V2EventDispatcher;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  readonly inlineDelayedRemoves?: readonly HostDelayedRemoveItem[];
+  readonly renderInlineRemoved?: (item: HostDelayedRemoveItem) => ReactNode;
+  readonly inlineConflicts: readonly HostConflictNotice[];
+  readonly renderInlineConflict?: (conflict: HostConflictNotice) => ReactNode;
   readonly renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
+}
+
+function spliceInlineRemoved(
+  renderedIds: string[],
+  rendered: ReactNode[],
+  parentId: string,
+  st: WalkState,
+): ReactNode[] {
+  if (!st.inlineDelayedRemoves?.length || !st.renderInlineRemoved) return rendered;
+  const matching = st.inlineDelayedRemoves.filter((d) => d.anchorParentId === parentId);
+  if (matching.length === 0) return rendered;
+
+  const out = [...rendered];
+  const outIds = [...renderedIds];
+
+  for (const item of matching) {
+    let idx = -1;
+    if (item.anchorPrevSiblingId) {
+      const p = outIds.indexOf(item.anchorPrevSiblingId);
+      if (p !== -1) idx = p + 1;
+    }
+    if (idx === -1 && item.anchorNextSiblingId) {
+      const n = outIds.indexOf(item.anchorNextSiblingId);
+      if (n !== -1) idx = n;
+    }
+    if (idx === -1) {
+      idx = Math.min(out.length, Math.max(0, item.anchorIndex ?? out.length));
+    }
+    out.splice(idx, 0, st.renderInlineRemoved(item));
+    outIds.splice(idx, 0, `__rm_${item.opId}`);
+  }
+  return out;
+}
+
+function parentAllowed(
+  policy: VNodeComponentPolicy,
+  parentTag: string | null,
+  ancestors: readonly string[],
+): boolean {
+  if (Array.isArray(policy.$parent) && (!parentTag || !policy.$parent.includes(parentTag))) {
+    return false;
+  }
+  if (Array.isArray(policy.$ancestor) && !policy.$ancestor.some((req) => ancestors.includes(req))) {
+    return false;
+  }
+  return true;
 }
 
 function renderNodeInternal(
@@ -109,37 +206,77 @@ function renderNodeInternal(
   depth: number,
   st: WalkState,
   prevalidated: boolean,
+  inSvg: boolean,
+  parentTag: string | null,
+  ancestors: readonly string[],
 ): ReactNode {
   if (depth > st.maxDepth || ++st.count > st.maxNodes) return null;
   if (typeof node === "string") {
-    return prevalidated || validateVNodeTree(node, st.policy).ok ? node : null;
+    if (!prevalidated && !validateVNodeTree(node, st.policy).ok) return null;
+    const rem = MAX_FRAME_TEXT_CHARS - st.textChars;
+    const lim = Math.min(MAX_TEXT_NODE_CHARS, rem);
+    if (lim <= 0) return null;
+    const out = node.length > lim ? node.slice(0, lim) : node;
+    st.textChars += out.length;
+    return out;
   }
-  if (!isPlain(node)) return null;
+  if (!isPlain(node) || hasAccessor(node)) return null;
 
   const el = node as unknown as ProtocolVElement;
   const tag = typeof el.tag === "string" ? el.tag : "";
   const id = typeof el.id === "string" && SAFE_ID_RE.test(el.id) ? el.id : `n_${st.count}`;
-  const kids = Array.isArray(el.children)
-    ? el.children.map((c) => renderNodeInternal(c, depth + 1, st, prevalidated))
-    : [];
 
   const isSvg = CONTROLLED_SVG_TAGS.has(tag);
   if (isSvg) {
+    // SVG child tags (e.g. `<title>`, `<rect>`, `<path>`) are NEVER permitted outside `<svg>`.
+    if (tag !== "svg" && !inSvg) return null;
     const svgProps: Record<string, unknown> = { key: id };
-    if (isPlain(el.props)) {
-      for (const [k, v] of Object.entries(el.props)) {
+    if (isPlain(el.props) && !hasAccessor(el.props)) {
+      for (const [k, rawVal] of Object.entries(el.props)) {
         if (FORBIDDEN_KEYS.has(k)) continue;
-        if (prevalidated || validateVNodeTree({ id, tag, props: { [k]: v } }, st.policy).ok) {
-          svgProps[k] = v;
+        const propCheck =
+          prevalidated ||
+          validateVNodeTree(
+            tag === "svg"
+              ? { id, tag, props: { [k]: rawVal } }
+              : { id: "_s", tag: "svg", children: [{ id, tag, props: { [k]: rawVal } }] },
+            st.policy,
+          ).ok;
+        if (!propCheck) continue;
+        let v = rawVal;
+        if (k === "id" && typeof v === "string") {
+          const scoped = scopeStaticSvgId(st.svgPrefix, v);
+          if (!scoped) continue;
+          v = scoped;
+        } else if ((k === "fill" || k === "stroke" || k === "stopColor" || k === "clipPath") && typeof v === "string") {
+          const m = LOCAL_URL_REF_RE.exec(v.trim());
+          if (m) {
+            const scoped = scopeStaticSvgId(st.svgPrefix, m[1]!);
+            if (!scoped) continue;
+            v = `url(#${scoped})`;
+          }
         }
+        svgProps[k] = v;
+      }
+    }
+    const rawKids = Array.isArray(el.children) ? el.children : undefined;
+    const kids: ReactNode[] = [];
+    if (rawKids) {
+      for (let i = 0; i < rawKids.length; i++) {
+        if (st.count >= st.maxNodes) break;
+        const child = renderNodeInternal(rawKids[i]!, depth + 1, st, prevalidated, true, null, ancestors);
+        if (child !== null) kids.push(child);
       }
     }
     return kids.length > 0 ? createElement(tag, svgProps, ...kids) : createElement(tag, svgProps);
   }
 
-  const schemaMap = Object.hasOwn(st.policy, tag) && isPlain(st.policy[tag]) ? st.policy[tag] : null;
+  // Never mount PascalCase components inside `<svg>`.
+  if (inSvg) return null;
+
+  const schemaMap = Object.hasOwn(st.policy, tag) && isPlain(st.policy[tag]) ? st.policy[tag]! : null;
   const Comp = schemaMap && Object.hasOwn(st.components, tag) ? st.components[tag] : undefined;
-  if (!Comp) {
+  if (!Comp || !schemaMap) {
     if (!PASCAL_RE.test(tag) || FORBIDDEN_KEYS.has(tag)) return null;
     const msg = `<${tag}> is not available`;
     if (st.renderNotice) return st.renderNotice("UNSUPPORTED_COMPONENT", msg, id);
@@ -162,26 +299,75 @@ function renderNodeInternal(
     );
   }
 
-  const outProps: Record<string, unknown> = { key: id };
-  if (isPlain(el.props)) {
-    for (const [k, v] of Object.entries(el.props)) {
-      if (FORBIDDEN_KEYS.has(k) || !Object.hasOwn(schemaMap!, k)) continue;
-      if (st.linksBlocked && schemaMap![k] === "url") continue;
-      if (prevalidated || validateVNodeTree({ id, tag, props: { [k]: v } }, st.policy).ok) {
-        outProps[k] = Array.isArray(v) ? [...v] : v;
+  if (!parentAllowed(schemaMap, parentTag, ancestors)) return null;
+
+  const nextAncestors = [...ancestors, tag];
+  const rawKids = Array.isArray(el.children) ? el.children : undefined;
+  let kids: ReactNode[] = [];
+  const renderedIds: string[] = [];
+  if (rawKids) {
+    for (let i = 0; i < rawKids.length; i++) {
+      if (st.count >= st.maxNodes) break;
+      const rawChild = rawKids[i]!;
+      const rendered = renderNodeInternal(rawChild, depth + 1, st, prevalidated, false, tag, nextAncestors);
+      if (rendered !== null) {
+        kids.push(rendered);
+        renderedIds.push(typeof rawChild === "string" || !isPlain(rawChild) ? "" : String(rawChild.id ?? ""));
       }
     }
   }
+  kids = spliceInlineRemoved(renderedIds, kids, id, st);
 
-  if (isPlain(el.slots)) {
+  const outProps: Record<string, unknown> = { key: id };
+  if (isPlain(el.props) && !hasAccessor(el.props)) {
+    for (const [k, v] of Object.entries(el.props)) {
+      if (FORBIDDEN_KEYS.has(k) || k.startsWith("$") || !Object.hasOwn(schemaMap, k)) continue;
+      const propSchema = schemaMap[k];
+      if (!propSchema || Array.isArray(propSchema)) continue;
+      if (propSchema === "url") {
+        if (st.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
+      }
+      if (!prevalidated) {
+        const singleCheck = validateVNodeTree(
+          { id, tag, props: { [k]: v } },
+          { [tag]: { [k]: propSchema } },
+        ).ok;
+        if (!singleCheck) continue;
+      }
+      const chars = measurePropChars(v);
+      if (st.propChars + chars > MAX_FRAME_PROP_CHARS) continue;
+      st.propChars += chars;
+      outProps[k] = Array.isArray(v) ? [...v] : v;
+    }
+  }
+
+  if (isPlain(el.slots) && !hasAccessor(el.slots)) {
+    const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
     let slots: Record<string, ReactNode> | undefined;
     for (const [slotName, slotNodes] of Object.entries(el.slots)) {
-      if (!SAFE_KEY_RE.test(slotName) || FORBIDDEN_KEYS.has(slotName) || !Array.isArray(slotNodes)) {
+      if (st.count >= st.maxNodes) break;
+      if (
+        !SAFE_KEY_RE.test(slotName) ||
+        FORBIDDEN_KEYS.has(slotName) ||
+        !Array.isArray(slotNodes) ||
+        (allowedSlots !== null && !allowedSlots.includes(slotName))
+      ) {
         continue;
       }
-      const rendered = slotNodes
-        .map((s) => renderNodeInternal(s as ProtocolVNode, depth + 1, st, prevalidated))
-        .filter((r) => r !== null && r !== undefined);
+      const rendered: ReactNode[] = [];
+      for (let i = 0; i < slotNodes.length; i++) {
+        if (st.count >= st.maxNodes) break;
+        const r = renderNodeInternal(
+          slotNodes[i] as ProtocolVNode,
+          depth + 1,
+          st,
+          prevalidated,
+          false,
+          tag,
+          nextAncestors,
+        );
+        if (r !== null && r !== undefined) rendered.push(r);
+      }
       if (rendered.length > 0) {
         slots ??= Object.create(null) as Record<string, ReactNode>;
         slots[slotName] = rendered.length === 1 ? rendered[0] : rendered;
@@ -190,7 +376,7 @@ function renderNodeInternal(
     if (slots) outProps.slots = slots;
   }
 
-  if (!st.readOnly && st.dispatch && isPlain(el.events)) {
+  if (!st.readOnly && st.dispatch && isPlain(el.events) && !hasAccessor(el.events)) {
     const dispatch = st.dispatch;
     for (const [ev, handlerId] of Object.entries(el.events)) {
       if (
@@ -205,21 +391,46 @@ function renderNodeInternal(
     }
   }
 
-  const element = kids.length > 0 ? createElement(Comp, outProps, ...kids) : createElement(Comp, outProps);
+  let element: ReactNode =
+    kids.length > 0 ? createElement(Comp, outProps, ...kids) : createElement(Comp, outProps);
+
   const pending = st.pendingNodeIds?.has(id) === true;
   const stagePending = st.stagePendingNodeIds?.has(id) === true;
-  if (!pending && !stagePending) return element;
+  if (pending || stagePending) {
+    element = createElement(
+      SproutNodeContext.Provider,
+      { key: id, value: { nodeId: id, pending, stagePending } },
+      element,
+    );
+  }
 
-  return createElement(
-    SproutNodeContext.Provider,
-    { key: id, value: { nodeId: id, pending, stagePending } },
-    element,
-  );
+  if (st.renderInlineConflict && st.inlineConflicts.length > 0) {
+    const anchored = st.inlineConflicts.filter((c) => c.anchorNodeId === id);
+    if (anchored.length > 0) {
+      return createElement(
+        Fragment,
+        { key: id },
+        element,
+        ...anchored.map((c) => st.renderInlineConflict!(c)),
+      );
+    }
+  }
+
+  return element;
 }
 
 function makeWalkState(o: RenderStaticTreeOptions): WalkState {
+  const inlineConflicts =
+    o.inlineConflicts && o.inlineConflicts.length > 0
+      ? o.inlineConflicts
+      : o.inlineConflict
+        ? [o.inlineConflict]
+        : [];
   return {
     count: 0,
+    textChars: 0,
+    propChars: 0,
+    svgPrefix: `sp_r${++svgScopeSeq}_`,
     maxNodes: o.maxNodes ?? 2_000,
     maxDepth: o.maxDepth ?? 32,
     policy: o.catalog.policy,
@@ -229,6 +440,10 @@ function makeWalkState(o: RenderStaticTreeOptions): WalkState {
     dispatch: o.dispatch,
     pendingNodeIds: o.pendingNodeIds,
     stagePendingNodeIds: o.stagePendingNodeIds,
+    inlineDelayedRemoves: o.inlineDelayedRemoves,
+    renderInlineRemoved: o.renderInlineRemoved,
+    inlineConflicts,
+    renderInlineConflict: o.renderInlineConflict,
     renderNotice: o.renderNotice,
   };
 }
@@ -241,9 +456,14 @@ export function renderStaticTree(
   nodes: readonly ProtocolVNode[],
   options: RenderStaticTreeOptions,
 ): ReactNode[] {
+  if (!Array.isArray(nodes)) return [];
   const st = makeWalkState(options);
-  return nodes.map((n) => {
+  const out: ReactNode[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (st.count >= st.maxNodes) break;
+    const n = nodes[i]!;
     const ok = validateVNodeTree(n, st.policy, { maxDepth: st.maxDepth, maxNodes: st.maxNodes }).ok;
-    return renderNodeInternal(n, 0, st, ok);
-  });
+    out.push(renderNodeInternal(n, 0, st, ok, false, null, []));
+  }
+  return out;
 }

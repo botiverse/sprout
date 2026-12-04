@@ -1,12 +1,32 @@
 /**
- * Host-authoritative Sprout card chrome built directly with `@botiverse/raft-ui`
- * (`MessageActionCardActionsNote`, `Button`), implementing Kirby's `raft-design#1608`
- * (`cards-in-messages.md`) visual contract outside the QuickJS sandbox wall.
+ * Host-authoritative Sprout card chrome built with `@botiverse/raft-ui`
+ * (`AlertDialog`, `MessageActionCardActionsNote`, `Button`, `messageCard()` recipe & tokens),
+ * implementing `raft-design#1608` (`cards-in-messages.md`) with zero hardcoded px/hex styles.
  */
 import { useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
-import { Button, MessageActionCardActionsNote } from "@botiverse/raft-ui";
-import type { HostChromeRenderProps } from "@sprout/react/static";
+import type { ReactNode } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Button,
+  MessageActionCardActionsNote,
+  cn,
+  messageCard,
+} from "@botiverse/raft-ui";
+import type {
+  HostChromeRenderProps,
+  HostConflictNotice,
+  HostDelayedRemoveItem,
+  SproutLocale,
+} from "@sprout/react/static";
+
+const cardRecipe = messageCard();
 
 function formatRemoteValue(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -19,36 +39,139 @@ function formatRemoteValue(value: unknown): string {
   }
 }
 
-const BAR_ROW: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: 8,
-  padding: "8px 12px",
-  borderTop: "1px solid var(--border, var(--sprout-border, rgba(128,128,128,0.25)))",
-};
+/**
+ * In-place `"Removed · Undo"` / `"已移除 · 撤销"` placeholder spliced into the removed item's
+ * original list position via `<SproutView renderInlineRemoved={...} />`.
+ */
+export function RaftUiInlineRemoved({
+  item,
+  locale,
+  onUndo,
+}: {
+  readonly item: HostDelayedRemoveItem;
+  readonly locale: SproutLocale;
+  readonly onUndo: (opId: string) => void;
+}): ReactNode {
+  return (
+    <div
+      key={`rm_${item.opId}`}
+      data-sprout-delayed-remove={item.opId}
+      data-sprout-inline-remove=""
+      role="status"
+      className={cn(cardRecipe.meta(), "text-foreground-hint")}
+    >
+      <span>{locale === "zh" ? "已移除" : "Removed"}</span>
+      <span aria-hidden="true">·</span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        data-sprout-undo-remove={item.opId}
+        onClick={() => onUndo(item.opId)}
+      >
+        {locale === "zh" ? "撤销" : "Undo"}
+      </Button>
+    </div>
+  );
+}
 
-const TRANSPARENCY_ROW: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  gap: "4px 12px",
-  padding: "6px 12px",
-  fontSize: 11.5,
-  lineHeight: 1.4,
-  color: "var(--foreground-muted, var(--sprout-fg-muted, #475569))",
-  borderTop: "1px solid var(--border, var(--sprout-border, rgba(128,128,128,0.2)))",
-};
+/**
+ * Inline `ifSeq` conflict row rendered directly beneath the conflicting input field via
+ * `<SproutView renderInlineConflict={...} />`.
+ * Truncates long remote values to a single line via CSS (`truncate`), expanding on click,
+ * with two equal neutral outline buttons (`Use mine` / `用我的`, `Use {name}'s` / `用 {name} 的`).
+ */
+export function RaftUiInlineConflict({
+  conflict,
+  locale,
+  readOnly = false,
+  onUseMine,
+  onUseTheirs,
+}: {
+  readonly conflict: HostConflictNotice;
+  readonly locale: SproutLocale;
+  readonly readOnly?: boolean;
+  readonly onUseMine: () => void;
+  readonly onUseTheirs: () => void;
+}): ReactNode {
+  const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
+  const [expandedKey, setExpandedKey] = useState("");
+  const expanded = expandedKey === conflictKey;
+  const remoteVal = formatRemoteValue(conflict.conflict.currentValue);
+  const otherName = conflict.conflict.updatedBy?.trim() || (locale === "zh" ? "他人" : "Someone");
+
+  const summary =
+    locale === "zh"
+      ? `${otherName} 刚把它改成了「${remoteVal}」`
+      : `${otherName} just changed this to "${remoteVal}"`;
+
+  return (
+    <div
+      data-sprout-conflict=""
+      data-sprout-inline-conflict=""
+      data-conflict-state={conflict.state}
+      role="status"
+      className={cn(cardRecipe.meta(), "mt-1.5 items-center justify-between")}
+    >
+      <button
+        type="button"
+        data-sprout-conflict-value=""
+        aria-expanded={expanded}
+        onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
+        className="flex-1 cursor-pointer border-0 bg-transparent p-0 text-left font-inherit text-foreground-muted"
+      >
+        <span
+          data-label-value=""
+          title={summary}
+          className={cn(
+            "block",
+            expanded ? "whitespace-normal break-words" : "truncate",
+          )}
+        >
+          {summary}
+        </span>
+      </button>
+      <div className={cardRecipe.actionRow()}>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={readOnly}
+          data-sprout-conflict-mine=""
+          onClick={readOnly ? undefined : onUseMine}
+        >
+          {locale === "zh" ? "用我的" : "Use mine"}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          data-sprout-conflict-theirs=""
+          onClick={onUseTheirs}
+        >
+          {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 /**
  * Pass as `renderHostChrome={(p) => <RaftUiHostChrome {...p} />}` on `<SproutView>`
- * to render pending-stage confirmations, 5s undo bars, conflict choices, rule/transport
- * rejection rows, and transparency declarations using native `@botiverse/raft-ui` components.
+ * (alongside `renderInlineRemoved` & `renderInlineConflict`) to render modal irreversible-stage
+ * confirmations (`AlertDialog`), rule/transport rejection rows (`MessageActionCardActionsNote`),
+ * and transparency declarations using native `@botiverse/raft-ui` recipes and tokens.
  */
 export function RaftUiHostChrome({
   locale,
+  readOnly = false,
+  sourceName,
+  sourceIcon,
   rejection,
+  ruleRejection,
+  transportFailures,
   conflict,
+  conflicts,
   delayedRemoves,
   pendingStageConfirm,
   transparency,
@@ -59,9 +182,20 @@ export function RaftUiHostChrome({
   onConfirmStage,
   onCancelStage,
 }: HostChromeRenderProps): ReactNode {
-  const conflictKey = conflict ? `${conflict.state}:${conflict.conflict.currentSeq}` : "";
-  const [expandedKey, setExpandedKey] = useState("");
-  const expanded = conflictKey !== "" && expandedKey === conflictKey;
+  const resolvedRule =
+    ruleRejection !== undefined
+      ? ruleRejection
+      : rejection?.kind === "rule"
+        ? rejection
+        : null;
+  const resolvedTransports =
+    transportFailures !== undefined
+      ? transportFailures
+      : rejection?.kind === "transport"
+        ? [rejection]
+        : [];
+  const resolvedConflicts =
+    conflicts !== undefined ? conflicts : conflict ? [conflict] : [];
 
   const hasTransparency =
     transparency.visibilityLines.length > 0 ||
@@ -69,139 +203,136 @@ export function RaftUiHostChrome({
     transparency.wakeLines.length > 0 ||
     transparency.wakeLogs.length > 0;
 
-  if (!rejection && !conflict && delayedRemoves.length === 0 && !pendingStageConfirm && !hasTransparency) {
+  if (
+    !resolvedRule &&
+    resolvedTransports.length === 0 &&
+    resolvedConflicts.length === 0 &&
+    delayedRemoves.length === 0 &&
+    !pendingStageConfirm &&
+    !hasTransparency
+  ) {
     return null;
   }
 
-  const remoteVal = conflict ? formatRemoteValue(conflict.conflict.currentValue) : "";
-  const isLongRemote = remoteVal.length > 80;
-  const shownRemote = isLongRemote && !expanded ? `${remoteVal.slice(0, 80)}…` : remoteVal;
-  const otherName = conflict?.conflict.updatedBy || (locale === "zh" ? "他人" : "Someone");
+  const dialogSourceLabel =
+    sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
 
   return (
     <>
-      {pendingStageConfirm ? (
-        <div data-sprout-stage-confirm="" role="status" style={BAR_ROW}>
-          <MessageActionCardActionsNote>
-            {locale === "zh"
-              ? `确认进入「${pendingStageConfirm.targetStage}」？${
-                  pendingStageConfirm.locksStates.length > 0
-                    ? `此操作不可撤销，将锁定 ${pendingStageConfirm.locksStates.join("、")}。`
-                    : "此操作不可撤销。"
-                }`
-              : `Move to "${pendingStageConfirm.targetStage}"? ${
-                  pendingStageConfirm.locksStates.length > 0
-                    ? `This cannot be undone and will lock ${pendingStageConfirm.locksStates.join(", ")}.`
-                    : "This cannot be undone."
-                }`}
-          </MessageActionCardActionsNote>
-          <span style={{ display: "inline-flex", gap: 6 }}>
-            <Button type="button" variant="ghost" size="xs" onClick={onCancelStage}>
-              {locale === "zh" ? "取消" : "Cancel"}
-            </Button>
-            {/* Per raft-design#1608: neutral/primary confirmation button, NEVER danger/red. */}
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              data-sprout-stage-confirm-btn=""
-              onClick={onConfirmStage}
+      {/* Per raft-design#1608: irreversible stage transition uses a modal confirmation dialog,
+          host-generated title (clamped to 2 lines), plain-language consequence (zero raw schema keys),
+          action-named primary button (never red), and host sourceFooter attribution. */}
+      <AlertDialog
+        open={Boolean(pendingStageConfirm)}
+        onOpenChange={(open) => {
+          if (!open) onCancelStage();
+        }}
+      >
+        {pendingStageConfirm ? (
+          <AlertDialogContent data-sprout-stage-confirm="">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="line-clamp-2">
+                {pendingStageConfirm.actionLabel}
+              </AlertDialogTitle>
+              <AlertDialogDescription>{pendingStageConfirm.consequence}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel onClick={onCancelStage}>
+                {locale === "zh" ? "取消" : "Cancel"}
+              </AlertDialogCancel>
+              <AlertDialogAction
+                variant="primary"
+                disabled={readOnly}
+                data-sprout-stage-confirm-btn=""
+                onClick={readOnly ? undefined : onConfirmStage}
+              >
+                {pendingStageConfirm.actionLabel}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+            <div
+              data-sprout-source-footer=""
+              className={cn(cardRecipe.sourceFooter(), "flex items-center gap-1.5")}
             >
-              {locale === "zh" ? "确认" : "Confirm"}
-            </Button>
-          </span>
-        </div>
-      ) : null}
+              {sourceIcon ? <span className={cardRecipe.sourceIcon()}>{sourceIcon}</span> : null}
+              <span className={cardRecipe.sourceName()}>{dialogSourceLabel}</span>
+            </div>
+          </AlertDialogContent>
+        ) : null}
+      </AlertDialog>
 
+      {/* Unanchored fallback rows (only populated if list parent / input unmounted or Tier 2 iframe) */}
       {delayedRemoves.map((item) => (
-        <div key={item.opId} data-sprout-delayed-remove={item.opId} role="status" style={BAR_ROW}>
-          <MessageActionCardActionsNote>
-            {locale === "zh" ? "已删除" : "Item removed"}
-          </MessageActionCardActionsNote>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            data-sprout-undo-remove={item.opId}
-            onClick={() => onUndoDelayedRemove(item.opId)}
-          >
-            {locale === "zh" ? "撤销" : "Undo"}
-          </Button>
+        <div
+          key={item.opId}
+          className={cn(cardRecipe.sourceFooter(), "whitespace-normal")}
+        >
+          <RaftUiInlineRemoved item={item} locale={locale} onUndo={onUndoDelayedRemove} />
         </div>
       ))}
 
-      {conflict ? (
-        <div data-sprout-conflict="" role="status" style={BAR_ROW}>
-          <MessageActionCardActionsNote>
-            {locale === "zh"
-              ? `${otherName} 刚把它改成了「${shownRemote}」`
-              : `${otherName} just changed this to "${shownRemote}"`}
-            {isLongRemote ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
-              >
-                {expanded ? (locale === "zh" ? "收起" : "Collapse") : locale === "zh" ? "展开" : "Expand"}
-              </Button>
-            ) : null}
-          </MessageActionCardActionsNote>
-          <span style={{ display: "inline-flex", gap: 6 }}>
-            {/* Per raft-design#1608: two equal neutral choices, no default highlight, no amber. */}
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              data-sprout-conflict-mine=""
-              onClick={onConflictKeepMine}
-            >
-              {locale === "zh" ? "用我的" : "Keep mine"}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              data-sprout-conflict-theirs=""
-              onClick={onConflictUseTheirs}
-            >
-              {locale === "zh" ? `用 ${otherName} 的` : `Use ${otherName}'s`}
-            </Button>
-          </span>
+      {resolvedConflicts.map((c) => (
+        <div key={c.state} className={cn(cardRecipe.sourceFooter(), "whitespace-normal")}>
+          <RaftUiInlineConflict
+            conflict={c}
+            locale={locale}
+            readOnly={readOnly}
+            onUseMine={() => onConflictKeepMine(c.state)}
+            onUseTheirs={() => onConflictUseTheirs(c.state)}
+          />
+        </div>
+      ))}
+
+      {resolvedRule ? (
+        <div
+          data-sprout-rejection=""
+          data-rejection-kind="rule"
+          data-reject-code={resolvedRule.code}
+          role="status"
+          className={cn(
+            cardRecipe.sourceFooter(),
+            "flex flex-wrap items-center justify-between gap-2 whitespace-normal text-foreground-muted",
+          )}
+        >
+          <MessageActionCardActionsNote>{resolvedRule.message}</MessageActionCardActionsNote>
         </div>
       ) : null}
 
-      {rejection ? (
+      {resolvedTransports.map((item) => (
         <div
+          key={item.retryOp.opId}
           data-sprout-rejection=""
-          data-rejection-kind={rejection.kind}
-          data-reject-code={rejection.kind === "rule" ? rejection.code : undefined}
+          data-rejection-kind="transport"
+          data-op-id={item.retryOp.opId}
           role="status"
-          style={{
-            ...BAR_ROW,
-            color:
-              rejection.kind === "transport"
-                ? "var(--warning-strong, var(--sprout-warning, #b45309))"
-                : undefined,
-          }}
+          className={cn(
+            cardRecipe.sourceFooter(),
+            "flex flex-wrap items-center justify-between gap-2 whitespace-normal text-warning-strong",
+          )}
         >
-          <MessageActionCardActionsNote>{rejection.message}</MessageActionCardActionsNote>
-          {rejection.kind === "transport" ? (
+          <MessageActionCardActionsNote>{item.message}</MessageActionCardActionsNote>
+          <div className={cardRecipe.actionRow()}>
             <Button
               type="button"
               variant="outline"
               size="xs"
-              data-sprout-retry=""
-              onClick={onRetryTransport}
+              disabled={readOnly}
+              data-sprout-retry={item.retryOp.opId}
+              onClick={readOnly ? undefined : () => onRetryTransport(item.retryOp.opId)}
             >
               {locale === "zh" ? "重试" : "Retry"}
             </Button>
-          ) : null}
+          </div>
         </div>
-      ) : null}
+      ))}
 
       {hasTransparency ? (
-        <div data-sprout-transparency-list="" style={TRANSPARENCY_ROW}>
+        <div
+          data-sprout-transparency-list=""
+          className={cn(
+            cardRecipe.sourceFooter(),
+            "flex flex-wrap gap-x-3 gap-y-1 whitespace-normal text-foreground-hint",
+          )}
+        >
           {transparency.visibilityLines.map((line) => (
             <span key={line}>{line}</span>
           ))}
@@ -214,8 +345,8 @@ export function RaftUiHostChrome({
           {transparency.wakeLogs.map((log, idx) => (
             <span key={`${log.agentName}-${log.time}-${idx}`}>
               {locale === "zh"
-                ? `已通知 ${log.agentName} · ${log.time}`
-                : `Notified ${log.agentName} · ${log.time}`}
+                ? `已告诉 ${log.agentName} · ${log.time}`
+                : `Told ${log.agentName} · ${log.time}`}
             </span>
           ))}
         </div>

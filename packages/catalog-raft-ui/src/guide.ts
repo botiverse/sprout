@@ -49,13 +49,19 @@ export default function TeamPoll() {
             return (
               <Stack key={opt} gap="xs">
                 <Row justify="between" align="center">
-                  <Button
-                    variant={chosen ? "primary" : "outline"}
-                    disabled={!vote.canWrite}
-                    onClick={() => vote.set(opt)}
-                  >
-                    {chosen ? "Selected: " : ""}{opt}
-                  </Button>
+                  {vote.canWrite ? (
+                    <Button
+                      variant={chosen ? "primary" : "outline"}
+                      onClick={() => vote.set(opt)}
+                    >
+                      {chosen ? "Selected: " : ""}{opt}
+                    </Button>
+                  ) : (
+                    <Row gap="xs" align="center">
+                      <Text weight={chosen ? "semibold" : "regular"}>{opt}</Text>
+                      {chosen ? <Badge variant="you" appearance="soft">Your choice</Badge> : null}
+                    </Row>
+                  )}
                   <Badge variant={chosen ? "primary" : "muted"}>{count} ({pct}%)</Badge>
                 </Row>
                 <Progress value={pct} max={100} size="sm" />
@@ -132,9 +138,8 @@ export default function Checklist() {
 `;
 
 const V2_OVERLAY_NOTES = `## Native Overlay Slots (${RAFT_UI_CATALOG_VERSION})
-- \`<Tooltip trigger={...} content="..." />\`: desktop hover hint only (never make it the only entry point on mobile).
-- \`<Popover trigger={<Button>Details</Button>} title="..." content={<Stack>...</Stack>} />\`: native portal popover / mobile sheet.
-- \`<Dialog trigger={<Button>Open</Button>} title="..." content={<Stack>...</Stack>} footer={<Button>Done</Button>} />\`: native modal dialog.`;
+- \`<Tooltip trigger={...} content="..." />\`: plain-text hover hint only (clamped to 2 lines; never put controls in a tooltip or rely on it on mobile).
+- \`<Popover trigger={<Button>Details</Button>} title="..." content={<Stack>...</Stack>} />\`: anchored item popover (max 400px wide, 50vh tall, host-attributed). Cards cannot open modal dialogs or password inputs.`;
 
 export function buildV2AgentGuide(options: GuideOptions = {}): string {
   const notes = options.hostNotes

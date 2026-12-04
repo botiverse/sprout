@@ -26,6 +26,7 @@ import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
   VNodeCatalogPolicy,
+  VNodeComponentPolicy,
   VNodePropSchema,
   VPropPrimitive,
   VPropValue,
@@ -325,7 +326,13 @@ export function sanitizeV2Frame(
   let totalTextChars = 0;
   let textLimitReported = false;
 
-  const walk = (node: unknown, depth: number): ProtocolVNode | null => {
+  const walk = (
+    node: unknown,
+    depth: number,
+    inSvg: boolean,
+    parentTag: string | null,
+    ancestors: readonly string[],
+  ): ProtocolVNode | null => {
     if (depth > maxDepth) {
       addDiag("TREE_LIMIT", `VNode tree depth exceeded limit (${maxDepth})`);
       return null;
@@ -368,16 +375,49 @@ export function sanitizeV2Frame(
     const rawTag = typeof node.tag === "string" ? node.tag : "";
 
     let isSvg = false;
-    let propSchemaMap: Readonly<Record<string, VNodePropSchema>> | null = null;
+    let componentPolicy: VNodeComponentPolicy | null = null;
 
     if (CONTROLLED_SVG_TAGS.has(rawTag)) {
+      if (rawTag !== "svg" && !inSvg) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked SVG child tag <${rawTag}> outside <svg>`,
+          rawId,
+        );
+        return null;
+      }
       isSvg = true;
     } else if (PASCAL_TAG_RE.test(rawTag) && !FORBIDDEN_IDENTIFIER_NAMES.has(rawTag)) {
+      if (inSvg) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked component <${rawTag}> inside <svg>`,
+          rawId,
+        );
+        return null;
+      }
       if (!Object.hasOwn(options.catalog, rawTag) || !isPlainRecord(options.catalog[rawTag])) {
         addDiag("UNSUPPORTED_COMPONENT", `<${rawTag}> is not registered in catalog`, rawId);
         return null;
       }
-      propSchemaMap = options.catalog[rawTag]!;
+      const policy = options.catalog[rawTag]!;
+      if (Array.isArray(policy.$parent) && (!parentTag || !policy.$parent.includes(parentTag))) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked <${rawTag}> outside required parent (${policy.$parent.join(", ")})`,
+          rawId,
+        );
+        return null;
+      }
+      if (Array.isArray(policy.$ancestor) && !policy.$ancestor.some((req) => ancestors.includes(req))) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked <${rawTag}> outside required ancestor (${policy.$ancestor.join(", ")})`,
+          rawId,
+        );
+        return null;
+      }
+      componentPolicy = policy;
     } else {
       addDiag(
         "TAG_BLOCKED",
@@ -410,11 +450,16 @@ export function sanitizeV2Frame(
             addDiag("PROP_DROPPED", `Dropped unsafe prop "${k}" on <${rawTag}>`, rawId);
             continue;
           }
-          if (!propSchemaMap || !Object.hasOwn(propSchemaMap, k)) {
+          if (!componentPolicy || !Object.hasOwn(componentPolicy, k)) {
             addDiag("PROP_DROPPED", `Dropped undeclared prop "${k}" on <${rawTag}>`, rawId);
             continue;
           }
-          const safeVal = sanitizeCatalogPropValue(k, v, propSchemaMap[k]!, rawTag, rawId, addDiag);
+          const propSchema = componentPolicy[k];
+          if (!propSchema || Array.isArray(propSchema)) {
+            addDiag("PROP_DROPPED", `Dropped invalid schema prop "${k}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          const safeVal = sanitizeCatalogPropValue(k, v, propSchema as VNodePropSchema, rawTag, rawId, addDiag);
           if (safeVal !== undefined) {
             cleanProps ??= {};
             Object.defineProperty(cleanProps, k, {
@@ -448,20 +493,28 @@ export function sanitizeV2Frame(
       }
     }
 
+    const nextInSvg = inSvg || isSvg;
+    const nextParentTag = isSvg ? null : rawTag;
+    const nextAncestors = isSvg ? ancestors : [...ancestors, rawTag];
+
     let cleanSlots: Record<string, ProtocolVNode[]> | undefined;
     if (!isSvg && isPlainRecord(node.slots)) {
+      const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
       for (const [slotName, slotItems] of Object.entries(node.slots)) {
+        if (nodes > maxNodes) break;
         if (
           !SAFE_SLOT_KEY_RE.test(slotName) ||
           FORBIDDEN_IDENTIFIER_NAMES.has(slotName) ||
-          !Array.isArray(slotItems)
+          !Array.isArray(slotItems) ||
+          (allowedSlots !== null && !allowedSlots.includes(slotName))
         ) {
           addDiag("PROP_DROPPED", `Dropped invalid slot "${slotName}" on <${rawTag}>`, rawId);
           continue;
         }
         const sanitizedSlot: ProtocolVNode[] = [];
         for (const item of slotItems) {
-          const clean = walk(item, depth + 1);
+          if (nodes > maxNodes) break;
+          const clean = walk(item, depth + 1, false, nextParentTag, nextAncestors);
           if (clean !== null) sanitizedSlot.push(clean);
         }
         if (sanitizedSlot.length > 0) {
@@ -480,7 +533,8 @@ export function sanitizeV2Frame(
     if (Array.isArray(node.children)) {
       const kids: ProtocolVNode[] = [];
       for (const child of node.children) {
-        const clean = walk(child, depth + 1);
+        if (nodes > maxNodes) break;
+        const clean = walk(child, depth + 1, nextInSvg, nextParentTag, nextAncestors);
         if (clean !== null) kids.push(clean);
       }
       if (kids.length > 0) cleanChildren = kids;
@@ -500,7 +554,8 @@ export function sanitizeV2Frame(
   const root: ProtocolVNode[] = [];
   const rawRoot = Array.isArray(raw.root) ? raw.root : [];
   for (const item of rawRoot) {
-    const clean = walk(item, 0);
+    if (nodes > maxNodes) break;
+    const clean = walk(item, 0, false, null, []);
     if (clean !== null) root.push(clean);
   }
 

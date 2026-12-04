@@ -12,9 +12,11 @@ import type {
 import { SproutViewContext } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
 import { SproutFallbackView } from "./SproutFallbackView";
-import { SproutFrame } from "./SproutFrame";
+import { SproutErrorBoundary, SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type {
+  HostConflictNotice,
+  HostDelayedRemoveItem,
   HostStageHeaderBadge,
   SproutCatalog,
   SproutLocale,
@@ -44,10 +46,19 @@ export interface SproutStaticViewProps {
   readonly offlineReadOnly?: boolean;
   readonly linksHeld?: boolean;
   readonly reducedMotion?: boolean;
+  /** Host-owned card sender/app name displayed in card overlay `sourceFooter`. */
+  readonly sourceName?: string;
+  /** Optional host-owned app icon displayed in card overlay `sourceFooter`. */
+  readonly sourceIcon?: ReactNode;
   readonly pendingStates?: ReadonlySet<string>;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
   readonly lockedStates?: ReadonlySet<string>;
+  readonly inlineDelayedRemoves?: readonly HostDelayedRemoveItem[];
+  readonly renderInlineRemoved?: (item: HostDelayedRemoveItem) => ReactNode;
+  readonly inlineConflict?: HostConflictNotice | null;
+  readonly inlineConflicts?: readonly HostConflictNotice[];
+  readonly renderInlineConflict?: (conflict: HostConflictNotice) => ReactNode;
   readonly fallbackText?: string;
   readonly onUpdateApp?: () => void;
   readonly locale?: SproutLocale;
@@ -60,11 +71,18 @@ export interface SproutStaticViewProps {
   readonly maxHeight?: string | number;
   readonly framed?: boolean;
   readonly fadeIn?: boolean;
+  readonly errorResetKey?: unknown;
   readonly className?: string;
   readonly style?: CSSProperties;
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+}
 
 export function SproutStaticView({
   snapshot,
@@ -75,35 +93,55 @@ export function SproutStaticView({
   offlineReadOnly = false,
   linksHeld = false,
   reducedMotion = false,
+  sourceName,
+  sourceIcon,
   pendingStates,
   pendingNodeIds,
   stagePendingNodeIds,
   lockedStates,
+  inlineDelayedRemoves,
+  renderInlineRemoved,
+  inlineConflict,
+  inlineConflicts,
+  renderInlineConflict,
   fallbackText,
   onUpdateApp,
   locale = "en",
   framed = true,
   fadeIn = false,
+  errorResetKey,
   status,
   ...frameProps
 }: SproutStaticViewProps): ReactNode {
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
-  const catalogVersion = frame?.catalogVersion ?? snapshot?.catalogVersion;
 
-  const frameLockedStates = frame?.lockedStates;
-  const resolvedLocked = useMemo(
-    () => lockedStates ?? (frameLockedStates ? new Set(frameLockedStates) : EMPTY_SET),
-    [lockedStates, frameLockedStates],
-  );
+  // Defensively validate outer frame/snapshot shapes before reading fields (malformed input never crashes).
+  const safeFrame = isPlainRecord(frame) ? (frame as unknown as StaticRenderableFrame) : null;
+  const safeSnapshot = isPlainRecord(snapshot) ? (snapshot as unknown as StaticTreeSnapshot) : null;
+  const rawCatalogVersion = safeFrame?.catalogVersion ?? safeSnapshot?.catalogVersion;
+  const malformedCatalogVersion =
+    rawCatalogVersion !== undefined && typeof rawCatalogVersion !== "string";
+  const catalogVersion = typeof rawCatalogVersion === "string" ? rawCatalogVersion : undefined;
+
+  const rawLocked = safeFrame?.lockedStates;
+  const resolvedLocked = useMemo(() => {
+    if (lockedStates) return lockedStates;
+    if (!Array.isArray(rawLocked)) return EMPTY_SET;
+    const clean = rawLocked.filter((s): s is string => typeof s === "string");
+    return clean.length > 0 ? new Set(clean) : EMPTY_SET;
+  }, [lockedStates, rawLocked]);
   const resolvedPendingStates = pendingStates ?? EMPTY_SET;
   const resolvedPendingNodes = pendingNodeIds ?? EMPTY_SET;
   const resolvedStagePendingNodes = stagePendingNodeIds ?? EMPTY_SET;
 
   const ctxValue = useMemo(
     () => ({
+      locale,
       readOnly: effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
+      sourceName,
+      sourceIcon,
       pendingStates: resolvedPendingStates,
       pendingNodeIds: resolvedPendingNodes,
       stagePendingNodeIds: resolvedStagePendingNodes,
@@ -114,9 +152,12 @@ export function SproutStaticView({
           : { href, target, rel: "noopener noreferrer" },
     }),
     [
+      locale,
       effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
+      sourceName,
+      sourceIcon,
       resolvedPendingStates,
       resolvedPendingNodes,
       resolvedStagePendingNodes,
@@ -125,6 +166,18 @@ export function SproutStaticView({
     ],
   );
 
+  if (malformedCatalogVersion) {
+    return (
+      <SproutFallbackView
+        {...frameProps}
+        fallbackText={fallbackText}
+        locale={locale}
+        reducedMotion={reducedMotion}
+        framed={framed}
+      />
+    );
+  }
+
   // Unknown catalog version downgrade: NEVER render broken partial UI; fall back cleanly.
   if (catalogVersion !== undefined && catalogVersion !== catalog.version) {
     return (
@@ -132,7 +185,6 @@ export function SproutStaticView({
         {...frameProps}
         fallbackText={fallbackText}
         unknownCatalogVersion
-        requiredCatalogVersion={catalogVersion}
         onUpdateApp={onUpdateApp}
         locale={locale}
         reducedMotion={reducedMotion}
@@ -141,10 +193,12 @@ export function SproutStaticView({
     );
   }
 
-  const rootNodes: readonly ProtocolVNode[] = frame
-    ? frame.root
-    : snapshot?.root
-      ? [snapshot.root]
+  const rootNodes: readonly ProtocolVNode[] = safeFrame
+    ? Array.isArray(safeFrame.root)
+      ? safeFrame.root
+      : []
+    : safeSnapshot && (typeof safeSnapshot.root === "string" || isPlainRecord(safeSnapshot.root))
+      ? [safeSnapshot.root as ProtocolVNode]
       : [];
 
   const elements = renderStaticTree(rootNodes, {
@@ -154,17 +208,36 @@ export function SproutStaticView({
     linksHeld,
     pendingNodeIds: resolvedPendingNodes,
     stagePendingNodeIds: resolvedStagePendingNodes,
+    inlineDelayedRemoves,
+    renderInlineRemoved,
+    inlineConflict,
+    inlineConflicts,
+    renderInlineConflict,
   });
 
+  const resetKey = errorResetKey ?? safeFrame ?? safeSnapshot;
   const body = (
     <SproutViewContext.Provider value={ctxValue}>
       <div data-sprout-hydrated-fade={fadeIn ? "" : undefined}>{elements}</div>
     </SproutViewContext.Provider>
   );
 
-  if (!framed) return body;
+  if (!framed) {
+    return (
+      <SproutErrorBoundary fallbackText={fallbackText} locale={locale} resetKey={resetKey}>
+        {body}
+      </SproutErrorBoundary>
+    );
+  }
   return (
-    <SproutFrame {...frameProps} status={status} reducedMotion={reducedMotion}>
+    <SproutFrame
+      {...frameProps}
+      status={status}
+      reducedMotion={reducedMotion}
+      fallbackText={fallbackText}
+      locale={locale}
+      errorResetKey={resetKey}
+    >
       {body}
     </SproutFrame>
   );

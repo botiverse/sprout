@@ -1,17 +1,20 @@
 /**
  * `raft-ui@1` Tier 1 React component implementations for `@sprout/react`.
  *
- * Architecture & UX guarantees:
+ * Architecture & UX guarantees (`raft-design#1608`):
  * - Zero QuickJS / compiler dependency: imports strictly from `@sprout/react/static`.
  * - Aligned 1:1 with real `@botiverse/raft-ui` component props (zero blind multi-callback spraying).
- * - Native host overlays (`Tooltip`, `Popover`, `Dialog`) mount via Base UI Portals using `slots`,
- *   escaping `[data-sprout-content]` clipping cleanly with built-in Escape/backdrop/mobile sheet behavior.
+ * - Native host overlays (`Tooltip`, `Popover`) mount via Base UI Portals using `slots`,
+ *   bounded to card attribution rules (no card modal `Dialog`, `Popover` <= 400px / 50vh with
+ *   host-owned `sourceFooter`, `Tooltip` plain-text-only clamped to 2 lines).
  * - Host-owned node pending states (`useSproutNodeState`): renders inline `<Spinner>` for active
- *   stage transitions and subtle `"Saving…"` hints for ops pending > 1s — authors never hand-draw them.
- * - Container-responsive layout primitives (`Row stackBelow` uses `@container sprout-card`).
+ *   stage transitions and locale-aware `"Saving…"` / `"保存中…"` hints for ops pending > 1s.
+ * - Read-only / locked / offline >5s mode replaces interactive controls with clean read-only results
+ *   (check/empty marks, selected `"Your choice"` / `"你的选择"` indicator, plain text values) —
+ *   NEVER renders dead `disabled` buttons or dimmed gray forms.
  * - Text fields (`Input`, `Textarea`) enforce CJK IME protection and draft retention via `useTextInputGuard`.
  */
-import { useId } from "react";
+import { createContext, useContext, useId } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   Avatar,
@@ -33,14 +36,6 @@ import {
   DescriptionItem,
   DescriptionList,
   DescriptionTerm,
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
   EmptyState,
   EmptyStateActions,
   EmptyStateContent,
@@ -94,10 +89,17 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  cn,
+  messageCard,
 } from "@botiverse/raft-ui";
 import { isSafeHttpUrl } from "@sprout/protocol/vnode";
-import { useSproutNodeState, useSproutSurface, useTextInputGuard } from "@sprout/react/static";
-import type { SproutCatalog, V2ComponentMap } from "@sprout/react/static";
+import {
+  useSproutNodeState,
+  useSproutSurface,
+  useSproutView,
+  useTextInputGuard,
+} from "@sprout/react/static";
+import type { SproutCatalog, SproutLocale, V2ComponentMap } from "@sprout/react/static";
 import {
   RAFT_UI_CATALOG_VERSION,
   RAFT_UI_V1_COMPONENT_NAMES,
@@ -112,6 +114,13 @@ type BaseProps = {
   "data-testid"?: string;
 };
 
+const SelectionValueContext = createContext<string | undefined>(undefined);
+const InsideSelectContext = createContext(false);
+const InsideTabsContext = createContext(false);
+const InsideTabsListContext = createContext(false);
+const cardRecipe = messageCard();
+const SAFE_INPUT_TYPES = new Set(["text", "search", "email", "url", "number"]);
+
 const GAP_PX: Readonly<Record<string, number>> = { none: 0, xs: 4, sm: 8, md: 12, lg: 20 };
 const ALIGN_CSS: Readonly<Record<string, string>> = {
   start: "flex-start",
@@ -125,7 +134,7 @@ const JUSTIFY_CSS: Readonly<Record<string, string>> = {
   end: "flex-end",
   between: "space-between",
 };
-const TEXT_SIZE_PX: Readonly<Record<string, number>> = { xs: 11.5, sm: 12.5, body: 14, lg: 16 };
+const TEXT_SIZE_PX: Readonly<Record<string, number>> = { xs: 12, sm: 13, body: 14, lg: 16 };
 const TEXT_WEIGHT: Readonly<Record<string, number | undefined>> = {
   regular: undefined,
   medium: 500,
@@ -143,16 +152,64 @@ const HEADING_PX = [20, 17, 15, 14] as const;
 
 const SAVING_HINT_STYLE: CSSProperties = {
   marginLeft: 6,
-  fontSize: 11.5,
+  fontSize: 12,
   color: "var(--foreground-hint, var(--sprout-fg-muted))",
   whiteSpace: "nowrap",
 };
 
+const READONLY_VALUE_STYLE: CSSProperties = {
+  fontSize: 14,
+  lineHeight: 1.5,
+  color: "var(--foreground, var(--sprout-fg))",
+  overflowWrap: "anywhere",
+};
+
+const READONLY_ROW_STYLE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 8,
+  fontSize: 14,
+  lineHeight: 1.4,
+  color: "var(--foreground, var(--sprout-fg))",
+};
+
+function useLocale(): SproutLocale {
+  return useSproutView()?.locale ?? "en";
+}
+
 function SavingHint({ active }: { active: boolean }): ReactNode {
+  const locale = useLocale();
   if (!active) return null;
   return (
     <span data-sprout-saving="" style={SAVING_HINT_STYLE}>
-      Saving…
+      {locale === "zh" ? "保存中…" : "Saving…"}
+    </span>
+  );
+}
+
+function ReadOnlyCheckMark({ checked }: { checked: boolean }): ReactNode {
+  return (
+    <span
+      aria-hidden="true"
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: 16,
+        height: 16,
+        flexShrink: 0,
+        borderRadius: 4,
+        border: checked
+          ? "1px solid var(--foreground-muted, var(--sprout-fg-muted))"
+          : "1px solid var(--border, var(--sprout-border))",
+        color: checked
+          ? "var(--foreground, var(--sprout-fg))"
+          : "var(--foreground-hint, var(--sprout-fg-muted))",
+        fontSize: 12,
+        fontWeight: 700,
+      }}
+    >
+      {checked ? "✓" : ""}
     </span>
   );
 }
@@ -220,9 +277,11 @@ const Grid = ({
   "data-testid": testId,
   children,
 }: BaseProps & { columns?: number; gap?: string; minItemWidth?: number }) => {
-  const count = Math.min(4, Math.max(1, Math.round(columns)));
+  const safeCols = typeof columns === "number" && Number.isFinite(columns) ? columns : 2;
+  const safeMin = typeof minItemWidth === "number" && Number.isFinite(minItemWidth) ? minItemWidth : 140;
+  const count = Math.min(4, Math.max(1, Math.round(safeCols)));
   const px = GAP_PX[gap] ?? 12;
-  const minW = Math.min(320, Math.max(80, Math.round(minItemWidth)));
+  const minW = Math.min(320, Math.max(80, Math.round(safeMin)));
   const col = `max(${minW}px, calc((100% - ${(count - 1) * px}px) / ${count}))`;
   return (
     <div
@@ -479,12 +538,19 @@ const V2Link = ({
   const surface = useSproutSurface();
   const readOnly = surface?.readOnly === true;
   if (!href) {
+    if (readOnly) {
+      return (
+        <span data-testid={testId} data-sprout-readonly-control="link" style={READONLY_VALUE_STYLE}>
+          {children}
+        </span>
+      );
+    }
     return (
       <TextLink
         variant={variant}
         aria-label={ariaLabel}
         data-testid={testId}
-        onClick={readOnly || !onClick ? undefined : () => onClick({ $event: { type: "click" } })}
+        onClick={!onClick ? undefined : () => onClick({ $event: { type: "click" } })}
       >
         {children}
       </TextLink>
@@ -507,7 +573,7 @@ const V2Link = ({
   );
 };
 
-// ---- Interactive Controls (canonical callbacks, host pending awareness) ----
+// ---- Interactive Controls (read-only result mode + host pending awareness) --
 
 const V2Button = ({
   variant,
@@ -524,20 +590,39 @@ const V2Button = ({
   onClick?: Handler;
   "aria-label"?: string;
 }) => {
-  const readOnly = useSproutSurface()?.readOnly === true;
+  const surface = useSproutSurface();
+  const readOnly = surface?.readOnly === true;
   const nodeState = useSproutNodeState();
+
+  // Per raft-design#1608: locked / offline >5s cards NEVER show dead unclickable buttons.
+  if (readOnly) {
+    return (
+      <span
+        data-testid={testId}
+        data-sprout-readonly-control="button"
+        aria-label={ariaLabel}
+        style={{
+          ...READONLY_VALUE_STYLE,
+          fontWeight: variant === "primary" || variant === "accent" ? 600 : undefined,
+        }}
+      >
+        {children}
+      </span>
+    );
+  }
+
   const btn = (
     <Button
       type="button"
       variant={variant}
       size={size}
-      disabled={disabled || readOnly || nodeState.stagePending}
+      disabled={disabled || nodeState.stagePending}
       aria-busy={nodeState.stagePending || undefined}
       aria-label={ariaLabel}
       data-testid={testId}
       data-sprout-pending={nodeState.pending || nodeState.stagePending ? "" : undefined}
       onClick={
-        readOnly || nodeState.stagePending || !onClick
+        disabled || nodeState.stagePending || !onClick
           ? undefined
           : () => onClick({ $event: { type: "click" } })
       }
@@ -589,29 +674,49 @@ const V2Input = ({
     if (onChange) return onChange({ $event: { type: "change", value: next } });
     return undefined;
   });
+
+  if (readOnly) {
+    const shown = guard.value && guard.value.length > 0 ? guard.value : "—";
+    return (
+      <div
+        data-testid={testId}
+        data-sprout-readonly-control="input"
+        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
+      >
+        {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
+        <span style={READONLY_VALUE_STYLE}>{shown}</span>
+      </div>
+    );
+  }
+
+  const safeType = typeof type === "string" && SAFE_INPUT_TYPES.has(type) ? type : "text";
+  const safeMaxLength =
+    typeof maxLength === "number" && Number.isFinite(maxLength) && maxLength > 0
+      ? Math.min(10_000, Math.round(maxLength))
+      : undefined;
+
   const field = (
     <Input
       id={id}
       {...(guard.value !== undefined ? { value: guard.value } : {})}
       placeholder={placeholder}
-      type={type}
-      maxLength={maxLength}
-      disabled={disabled || readOnly}
-      readOnly={readOnly || undefined}
+      type={safeType}
+      maxLength={safeMaxLength}
+      disabled={disabled}
       aria-label={ariaLabel}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
-      onChange={readOnly ? undefined : guard.onChange}
+      onChange={guard.onChange}
       onKeyDown={
-        readOnly || !onKeyDown
+        !onKeyDown
           ? undefined
           : (ev) =>
               onKeyDown({
                 $event: { type: "keydown", key: ev.key, code: ev.code, value: ev.currentTarget.value },
               })
       }
-      onCompositionStart={readOnly ? undefined : guard.onCompositionStart}
-      onCompositionEnd={readOnly ? undefined : guard.onCompositionEnd}
+      onCompositionStart={guard.onCompositionStart}
+      onCompositionEnd={guard.onCompositionEnd}
     />
   );
   if (!label && !nodeState.pending) return field;
@@ -658,29 +763,49 @@ const V2Textarea = ({
     if (onChange) return onChange({ $event: { type: "change", value: next } });
     return undefined;
   });
+
+  if (readOnly) {
+    const shown = guard.value && guard.value.length > 0 ? guard.value : "—";
+    return (
+      <div
+        data-testid={testId}
+        data-sprout-readonly-control="textarea"
+        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
+      >
+        {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
+        <span style={{ ...READONLY_VALUE_STYLE, whiteSpace: "pre-wrap" }}>{shown}</span>
+      </div>
+    );
+  }
+
+  const safeRows = typeof rows === "number" && Number.isFinite(rows) ? rows : 3;
+  const safeMaxLength =
+    typeof maxLength === "number" && Number.isFinite(maxLength) && maxLength > 0
+      ? Math.min(20_000, Math.round(maxLength))
+      : undefined;
+
   const field = (
     <Textarea
       id={id}
       {...(guard.value !== undefined ? { value: guard.value } : {})}
       placeholder={placeholder}
-      rows={Math.min(12, Math.max(2, Math.round(rows)))}
-      maxLength={maxLength}
-      disabled={disabled || readOnly}
-      readOnly={readOnly || undefined}
+      rows={Math.min(12, Math.max(2, Math.round(safeRows)))}
+      maxLength={safeMaxLength}
+      disabled={disabled}
       aria-label={ariaLabel}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
-      onChange={readOnly ? undefined : guard.onChange}
+      onChange={guard.onChange}
       onKeyDown={
-        readOnly || !onKeyDown
+        !onKeyDown
           ? undefined
           : (ev) =>
               onKeyDown({
                 $event: { type: "keydown", key: ev.key, code: ev.code, value: ev.currentTarget.value },
               })
       }
-      onCompositionStart={readOnly ? undefined : guard.onCompositionStart}
-      onCompositionEnd={readOnly ? undefined : guard.onCompositionEnd}
+      onCompositionStart={guard.onCompositionStart}
+      onCompositionEnd={guard.onCompositionEnd}
     />
   );
   if (!label && !nodeState.pending) return field;
@@ -716,6 +841,25 @@ const V2Checkbox = ({
 }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
+  const isChecked = Boolean(checked);
+  const content = label ?? children;
+
+  // Per raft-design#1608: read-only / locked / offline >5s renders clean check/empty marks, NOT disabled checkboxes.
+  if (readOnly) {
+    return (
+      <span
+        data-testid={testId}
+        data-sprout-readonly-control="checkbox"
+        data-checked={isChecked ? "true" : "false"}
+        aria-label={ariaLabel}
+        style={READONLY_ROW_STYLE}
+      >
+        <ReadOnlyCheckMark checked={isChecked} />
+        {content ? <span>{content}</span> : null}
+      </span>
+    );
+  }
+
   const handleCheckedChange = (c: boolean | "indeterminate") => {
     const next = c === true;
     if (onCheckedChange) onCheckedChange(next);
@@ -723,15 +867,14 @@ const V2Checkbox = ({
   };
   const box = (
     <Checkbox
-      checked={Boolean(checked)}
-      disabled={disabled || readOnly}
+      checked={isChecked}
+      disabled={disabled}
       shape={shape}
       aria-label={ariaLabel}
       data-testid={testId}
-      onCheckedChange={readOnly ? undefined : handleCheckedChange}
+      onCheckedChange={handleCheckedChange}
     />
   );
-  const content = label ?? children;
   if (!content && !nodeState.pending) return box;
   return (
     <label style={CHOICE_STYLE} data-sprout-pending={nodeState.pending ? "" : undefined}>
@@ -761,6 +904,24 @@ const V2Switch = ({
 }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
+  const isChecked = Boolean(checked);
+  const content = label ?? children;
+
+  if (readOnly) {
+    return (
+      <span
+        data-testid={testId}
+        data-sprout-readonly-control="switch"
+        data-checked={isChecked ? "true" : "false"}
+        aria-label={ariaLabel}
+        style={READONLY_ROW_STYLE}
+      >
+        <ReadOnlyCheckMark checked={isChecked} />
+        {content ? <span>{content}</span> : null}
+      </span>
+    );
+  }
+
   const handleCheckedChange = (c: boolean) => {
     const next = c === true;
     if (onCheckedChange) onCheckedChange(next);
@@ -768,14 +929,13 @@ const V2Switch = ({
   };
   const sw = (
     <Switch
-      checked={Boolean(checked)}
-      disabled={disabled || readOnly}
+      checked={isChecked}
+      disabled={disabled}
       aria-label={ariaLabel}
       data-testid={testId}
-      onCheckedChange={readOnly ? undefined : handleCheckedChange}
+      onCheckedChange={handleCheckedChange}
     />
   );
-  const content = label ?? children;
   if (!content && !nodeState.pending) return sw;
   return (
     <label style={CHOICE_STYLE} data-sprout-pending={nodeState.pending ? "" : undefined}>
@@ -803,19 +963,38 @@ const V2RadioGroup = ({
 }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
+  const selected = value ?? defaultValue;
+
+  if (readOnly) {
+    return (
+      <SelectionValueContext.Provider value={selected}>
+        <div
+          data-testid={testId}
+          data-sprout-readonly-control="radio-group"
+          aria-label={ariaLabel}
+          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+        >
+          {children}
+        </div>
+      </SelectionValueContext.Provider>
+    );
+  }
+
   return (
-    <div data-sprout-pending={nodeState.pending ? "" : undefined}>
-      <RadioGroup
-        {...(value !== undefined ? { value } : { defaultValue })}
-        disabled={disabled || readOnly}
-        aria-label={ariaLabel}
-        data-testid={testId}
-        onValueChange={readOnly || !onValueChange ? undefined : (v) => onValueChange(String(v))}
-      >
-        {children}
-      </RadioGroup>
-      <SavingHint active={nodeState.pending} />
-    </div>
+    <SelectionValueContext.Provider value={selected}>
+      <div data-sprout-pending={nodeState.pending ? "" : undefined}>
+        <RadioGroup
+          {...(value !== undefined ? { value } : { defaultValue })}
+          disabled={disabled}
+          aria-label={ariaLabel}
+          data-testid={testId}
+          onValueChange={!onValueChange ? undefined : (v) => onValueChange(String(v))}
+        >
+          {children}
+        </RadioGroup>
+        <SavingHint active={nodeState.pending} />
+      </div>
+    </SelectionValueContext.Provider>
   );
 };
 
@@ -827,8 +1006,31 @@ const V2RadioItem = ({
   children,
 }: BaseProps & { value?: string; label?: string; disabled?: boolean }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
+  const locale = useLocale();
+  const selectedVal = useContext(SelectionValueContext);
   const content = label ?? children;
-  const radio = <RadioGroupItem value={value} disabled={disabled || readOnly} data-testid={testId} />;
+
+  if (readOnly) {
+    const isMine = selectedVal !== undefined && selectedVal === value;
+    return (
+      <div
+        data-testid={testId}
+        data-sprout-readonly-control="radio-item"
+        data-selected={isMine ? "true" : "false"}
+        style={READONLY_ROW_STYLE}
+      >
+        <ReadOnlyCheckMark checked={isMine} />
+        <span style={{ fontWeight: isMine ? 600 : undefined }}>{content}</span>
+        {isMine ? (
+          <Badge variant="you" appearance="soft" data-sprout-your-choice="">
+            {locale === "zh" ? "你的选择" : "Your choice"}
+          </Badge>
+        ) : null}
+      </div>
+    );
+  }
+
+  const radio = <RadioGroupItem value={value} disabled={disabled} data-testid={testId} />;
   return content ? (
     <label style={CHOICE_STYLE}>
       {radio}
@@ -856,19 +1058,38 @@ const V2SegmentedControl = ({
 }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
+  const selected = value ?? defaultValue;
+
+  if (readOnly) {
+    return (
+      <SelectionValueContext.Provider value={selected}>
+        <div
+          data-testid={testId}
+          data-sprout-readonly-control="segmented-control"
+          aria-label={ariaLabel}
+          style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}
+        >
+          {children}
+        </div>
+      </SelectionValueContext.Provider>
+    );
+  }
+
   return (
-    <span style={{ display: "inline-flex", alignItems: "center" }}>
-      <SegmentedControl
-        {...(value !== undefined ? { value } : { defaultValue })}
-        disabled={disabled || readOnly}
-        aria-label={ariaLabel}
-        data-testid={testId}
-        onValueChange={readOnly || !onValueChange ? undefined : (v) => onValueChange(String(v))}
-      >
-        {children}
-      </SegmentedControl>
-      <SavingHint active={nodeState.pending} />
-    </span>
+    <SelectionValueContext.Provider value={selected}>
+      <span style={{ display: "inline-flex", alignItems: "center" }}>
+        <SegmentedControl
+          {...(value !== undefined ? { value } : { defaultValue })}
+          disabled={disabled}
+          aria-label={ariaLabel}
+          data-testid={testId}
+          onValueChange={!onValueChange ? undefined : (v) => onValueChange(String(v))}
+        >
+          {children}
+        </SegmentedControl>
+        <SavingHint active={nodeState.pending} />
+      </span>
+    </SelectionValueContext.Provider>
   );
 };
 
@@ -881,8 +1102,36 @@ const V2SegmentedItem = ({
   children,
 }: BaseProps & { value?: string; label?: string; count?: number; disabled?: boolean }) => {
   const readOnly = useSproutSurface()?.readOnly === true;
+  const locale = useLocale();
+  const selectedVal = useContext(SelectionValueContext);
+
+  if (readOnly) {
+    const isMine = selectedVal !== undefined && selectedVal === value;
+    return (
+      <span
+        data-testid={testId}
+        data-sprout-readonly-control="segmented-item"
+        data-selected={isMine ? "true" : "false"}
+        style={{
+          ...READONLY_ROW_STYLE,
+          fontWeight: isMine ? 600 : undefined,
+        }}
+      >
+        <span>{label ?? children}</span>
+        {count !== undefined ? (
+          <span style={{ color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{count}</span>
+        ) : null}
+        {isMine ? (
+          <Badge variant="you" appearance="soft" data-sprout-your-choice="">
+            {locale === "zh" ? "你的选择" : "Your choice"}
+          </Badge>
+        ) : null}
+      </span>
+    );
+  }
+
   return (
-    <SegmentedControlItem value={value} disabled={disabled || readOnly} data-testid={testId}>
+    <SegmentedControlItem value={value} disabled={disabled} data-testid={testId}>
       <SegmentedControlLabel>{label ?? children}</SegmentedControlLabel>
       {count !== undefined ? <SegmentedControlCount>{count}</SegmentedControlCount> : null}
     </SegmentedControlItem>
@@ -911,12 +1160,30 @@ const V2Select = ({
   const id = useId();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
+
+  if (readOnly) {
+    return (
+      <div
+        data-testid={testId}
+        data-sprout-readonly-control="select"
+        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
+      >
+        {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
+        <span style={READONLY_VALUE_STYLE}>{value || "—"}</span>
+      </div>
+    );
+  }
+
+  const uniqueOptions = options
+    ? Array.from(new Set(options.filter((o): o is string => typeof o === "string")))
+    : undefined;
+
   const control = (
     <Select
       value={value ?? null}
-      disabled={disabled || readOnly}
+      disabled={disabled}
       onValueChange={
-        readOnly || !onValueChange
+        !onValueChange
           ? undefined
           : (v) => {
               if (typeof v === "string") onValueChange(v);
@@ -927,13 +1194,15 @@ const V2Select = ({
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>
-        {options
-          ? options.map((opt) => (
-              <SelectItem key={opt} value={opt}>
-                <SelectItemText>{opt}</SelectItemText>
-              </SelectItem>
-            ))
-          : children}
+        <InsideSelectContext.Provider value={true}>
+          {uniqueOptions
+            ? uniqueOptions.map((opt) => (
+                <SelectItem key={opt} value={opt}>
+                  <SelectItemText>{opt}</SelectItemText>
+                </SelectItem>
+              ))
+            : children}
+        </InsideSelectContext.Provider>
       </SelectContent>
     </Select>
   );
@@ -952,11 +1221,15 @@ const V2SelectItem = ({
   label,
   disabled,
   children,
-}: BaseProps & { value?: string; label?: string; disabled?: boolean }) => (
-  <SelectItem value={value} disabled={disabled}>
-    <SelectItemText>{label ?? children ?? value}</SelectItemText>
-  </SelectItem>
-);
+}: BaseProps & { value?: string; label?: string; disabled?: boolean }) => {
+  const insideSelect = useContext(InsideSelectContext);
+  if (!insideSelect) return null;
+  return (
+    <SelectItem value={value} disabled={disabled}>
+      <SelectItemText>{label ?? children ?? value}</SelectItemText>
+    </SelectItem>
+  );
+};
 
 const V2Tabs = ({
   value,
@@ -964,16 +1237,31 @@ const V2Tabs = ({
   onValueChange,
   "data-testid": testId,
   children,
-}: BaseProps & { value?: string; defaultValue?: string; onValueChange?: Handler }) => {
-  const readOnly = useSproutSurface()?.readOnly === true;
-  return (
+}: BaseProps & { value?: string; defaultValue?: string; onValueChange?: Handler }) => (
+  <InsideTabsContext.Provider value={true}>
     <Tabs
       {...(value !== undefined ? { value } : { defaultValue })}
       data-testid={testId}
-      onValueChange={readOnly || !onValueChange ? undefined : (v) => onValueChange(String(v))}
+      onValueChange={!onValueChange ? undefined : (v) => onValueChange(String(v))}
     >
       {children}
     </Tabs>
+  </InsideTabsContext.Provider>
+);
+
+const V2TabsList = ({
+  variant,
+  "data-testid": testId,
+  children,
+}: BaseProps & { variant?: Parameters<typeof TabsList>[0]["variant"] }) => {
+  const insideTabs = useContext(InsideTabsContext);
+  if (!insideTabs) return null;
+  return (
+    <InsideTabsListContext.Provider value={true}>
+      <TabsList variant={variant} data-testid={testId}>
+        {children}
+      </TabsList>
+    </InsideTabsListContext.Provider>
   );
 };
 
@@ -983,16 +1271,32 @@ const V2TabsTab = ({
   "data-testid": testId,
   children,
 }: BaseProps & { value?: string; disabled?: boolean }) => {
-  const readOnly = useSproutSurface()?.readOnly === true;
+  const insideTabs = useContext(InsideTabsContext);
+  const insideList = useContext(InsideTabsListContext);
+  if (!insideTabs || !insideList) return null;
   return (
-    <TabsTab value={value} disabled={disabled || readOnly} data-testid={testId}>
+    <TabsTab value={value} disabled={disabled} data-testid={testId}>
       {children}
     </TabsTab>
   );
 };
 
+const V2TabsPanel = ({ value = "", "data-testid": testId, children }: BaseProps & { value?: string }) => {
+  const insideTabs = useContext(InsideTabsContext);
+  if (!insideTabs) return null;
+  return (
+    <TabsPanel value={value} data-testid={testId}>
+      {children}
+    </TabsPanel>
+  );
+};
+
 // ---- Native Host Overlays via `slots` (Base UI Portals) --------------------
 
+/**
+ * Per raft-design#1608: Tooltip renders PLAIN TEXT ONLY, clamped to 2 lines,
+ * with zero interactive controls or arbitrary VNode subtrees inside.
+ */
 const V2Tooltip = ({
   content,
   side,
@@ -1006,23 +1310,38 @@ const V2Tooltip = ({
   align?: Parameters<typeof TooltipContent>[0]["align"];
 }) => {
   const triggerNode = slots?.trigger ?? children;
-  const contentNode = slots?.content ?? content;
+  const textContent = typeof content === "string" ? content.trim() : "";
   if (!triggerNode) return null;
-  if (!contentNode) return <>{triggerNode}</>;
+  if (!textContent) return <>{triggerNode}</>;
   return (
     <TooltipProvider>
       <Tooltip>
         <TooltipTrigger render={<span data-testid={testId} style={{ display: "inline-flex" }} />}>
           {triggerNode}
         </TooltipTrigger>
-        <TooltipContent side={side} align={align}>
-          {contentNode}
+        <TooltipContent side={side} align={align} data-sprout-card-overlay="tooltip">
+          <span
+            className="line-clamp-2"
+            style={{
+              display: "-webkit-box",
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+            }}
+          >
+            {textContent}
+          </span>
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );
 };
 
+/**
+ * Per raft-design#1608: Card Popover renders as an item-sized popover anchored to its trigger
+ * (<= 400px wide, <= 50vh tall with internal scroll) and ALWAYS appends a host-owned
+ * `messageCard.sourceFooter` that card content cannot remove or obscure.
+ */
 const V2Popover = ({
   title,
   description,
@@ -1037,68 +1356,64 @@ const V2Popover = ({
   side?: Parameters<typeof PopoverContent>[0]["side"];
   align?: Parameters<typeof PopoverContent>[0]["align"];
 }) => {
+  const view = useSproutView();
   const readOnly = useSproutSurface()?.readOnly === true;
+  const locale = useLocale();
   const triggerNode = slots?.trigger;
   const bodyNode = slots?.content ?? children;
   if (!triggerNode) return null;
+  if (readOnly) return <>{triggerNode}</>;
+
+  const sourceLabel =
+    view?.sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
+
   return (
     <Popover>
       <PopoverTrigger
-        disabled={readOnly}
         nativeButton={false}
         render={<span data-testid={testId} style={{ display: "inline-flex" }} />}
       >
         {triggerNode}
       </PopoverTrigger>
-      <PopoverContent side={side} align={align}>
-        {title || description ? (
-          <PopoverHeader>
-            {title ? <PopoverTitle>{title}</PopoverTitle> : null}
-            {description ? <PopoverDescription>{description}</PopoverDescription> : null}
-          </PopoverHeader>
-        ) : null}
-        {bodyNode}
+      <PopoverContent
+        size="item"
+        side={side}
+        align={align}
+        data-sprout-card-overlay="popover"
+        className="flex flex-col overflow-hidden p-0"
+        style={{ maxWidth: "min(400px, var(--available-width, 400px))" }}
+      >
+        <div
+          data-sprout-popover-body=""
+          className={cardRecipe.body()}
+          style={{
+            maxHeight: "50vh",
+            overflowY: "auto",
+            overflowX: "hidden",
+            contain: "layout style paint",
+          }}
+        >
+          {title || description ? (
+            <PopoverHeader className="min-h-0 p-0">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                {title ? <PopoverTitle>{title}</PopoverTitle> : null}
+                {description ? <PopoverDescription>{description}</PopoverDescription> : null}
+              </div>
+            </PopoverHeader>
+          ) : null}
+          {bodyNode}
+        </div>
+        <div
+          data-sprout-source-footer=""
+          className={cn(cardRecipe.sourceFooter(), "flex shrink-0 items-center gap-1.5")}
+        >
+          {view?.sourceIcon ? (
+            <span className={cardRecipe.sourceIcon()}>{view.sourceIcon}</span>
+          ) : null}
+          <span className={cardRecipe.sourceName()}>{sourceLabel}</span>
+        </div>
       </PopoverContent>
     </Popover>
-  );
-};
-
-const V2Dialog = ({
-  title,
-  description,
-  size = "sm",
-  slots,
-  "data-testid": testId,
-  children,
-}: BaseProps & {
-  title?: string;
-  description?: string;
-  size?: Parameters<typeof DialogContent>[0]["size"];
-}) => {
-  const readOnly = useSproutSurface()?.readOnly === true;
-  const triggerNode = slots?.trigger;
-  const bodyNode = slots?.content ?? children;
-  if (!triggerNode) return null;
-  return (
-    <Dialog>
-      <DialogTrigger
-        disabled={readOnly}
-        nativeButton={false}
-        render={<span data-testid={testId} style={{ display: "inline-flex" }} />}
-      >
-        {triggerNode}
-      </DialogTrigger>
-      <DialogContent size={size}>
-        {title || description ? (
-          <DialogHeader>
-            {title ? <DialogTitle>{title}</DialogTitle> : null}
-            {description ? <DialogDescription>{description}</DialogDescription> : null}
-          </DialogHeader>
-        ) : null}
-        {bodyNode ? <DialogBody>{bodyNode}</DialogBody> : null}
-        {slots?.footer ? <DialogFooter>{slots.footer}</DialogFooter> : null}
-      </DialogContent>
-    </Dialog>
   );
 };
 
@@ -1212,24 +1527,11 @@ export const RAFT_UI_V1_COMPONENTS: V2ComponentMap = {
   Select: V2Select,
   SelectItem: V2SelectItem,
   Tabs: V2Tabs,
-  TabsList: ({
-    variant,
-    "data-testid": testId,
-    children,
-  }: BaseProps & { variant?: Parameters<typeof TabsList>[0]["variant"] }) => (
-    <TabsList variant={variant} data-testid={testId}>
-      {children}
-    </TabsList>
-  ),
+  TabsList: V2TabsList,
   TabsTab: V2TabsTab,
-  TabsPanel: ({ value = "", "data-testid": testId, children }: BaseProps & { value?: string }) => (
-    <TabsPanel value={value} data-testid={testId}>
-      {children}
-    </TabsPanel>
-  ),
+  TabsPanel: V2TabsPanel,
   Tooltip: V2Tooltip,
   Popover: V2Popover,
-  Dialog: V2Dialog,
 };
 
 export const RAFT_UI_V1_CATALOG: SproutCatalog = {

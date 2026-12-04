@@ -1,4 +1,6 @@
 import { createContext, useContext } from "react";
+import type { Context, ReactNode } from "react";
+import type { SproutLocale } from "./staticTypes";
 
 export interface SproutSurfaceContextValue {
   readOnly: boolean;
@@ -6,8 +8,11 @@ export interface SproutSurfaceContextValue {
 }
 
 export interface SproutViewContextValue extends SproutSurfaceContextValue {
+  readonly locale: SproutLocale;
   readonly offlineReadOnly: boolean;
   readonly reducedMotion: boolean;
+  readonly sourceName?: string;
+  readonly sourceIcon?: ReactNode;
   readonly pendingStates: ReadonlySet<string>;
   readonly pendingNodeIds: ReadonlySet<string>;
   readonly stagePendingNodeIds: ReadonlySet<string>;
@@ -26,9 +31,25 @@ const DEFAULT_NODE_STATE: SproutNodeContextValue = {
   stagePending: false,
 };
 
-export const SproutSurfaceContext = createContext<SproutSurfaceContextValue | null>(null);
-export const SproutViewContext = createContext<SproutViewContextValue | null>(null);
-export const SproutNodeContext = createContext<SproutNodeContextValue>(DEFAULT_NODE_STATE);
+// Share context singletons via `Symbol.for` so `@sprout/react/view`, `@sprout/react/static`,
+// and external catalog packages always resolve the exact same React Context instances even when
+// bundled separately.
+const CTX_SINGLETON_KEY = Symbol.for("@sprout/react/contexts/v2");
+interface SproutContextSingletons {
+  readonly surface: Context<SproutSurfaceContextValue | null>;
+  readonly view: Context<SproutViewContextValue | null>;
+  readonly node: Context<SproutNodeContextValue>;
+}
+const globalRegistry = globalThis as unknown as Record<symbol, SproutContextSingletons | undefined>;
+const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
+  surface: createContext<SproutSurfaceContextValue | null>(null),
+  view: createContext<SproutViewContextValue | null>(null),
+  node: createContext<SproutNodeContextValue>(DEFAULT_NODE_STATE),
+});
+
+export const SproutSurfaceContext = singletons.surface;
+export const SproutViewContext = singletons.view;
+export const SproutNodeContext = singletons.node;
 
 export function useSproutView(): SproutViewContextValue | null {
   return useContext(SproutViewContext);

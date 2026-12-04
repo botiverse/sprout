@@ -9,6 +9,7 @@ import type {
   VElement,
   VNode,
   VNodeCatalogPolicy,
+  VNodeComponentPolicy,
   VNodePropSchema,
 } from "./types.js";
 import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
@@ -34,6 +35,11 @@ export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
   "title",
   "desc",
 ]);
+
+/** SVG child tags that are ONLY valid inside an `<svg>` ancestor (never as HTML elements). */
+export const CONTROLLED_SVG_CHILD_TAGS: ReadonlySet<string> = new Set(
+  [...CONTROLLED_SVG_TAGS].filter((t) => t !== "svg"),
+);
 
 /** Explicit attribute whitelist for controlled SVG tags (no on* events, no external URL refs). */
 export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
@@ -111,6 +117,11 @@ const SAFE_TOKEN_NAME_RE = /^--sprout-[a-z0-9-]{1,48}$/;
 const MAX_SVG_PAINT_LENGTH = 128;
 const MAX_VNODE_STRING_PROP_LENGTH = 4_096;
 const MAX_VNODE_ARRAY_PROP_LENGTH = 256;
+
+function hasOwnAccessor(obj: Record<string, unknown>, key: string): boolean {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return Boolean(desc && !("value" in desc));
+}
 
 const ALLOWED_VNODE_ELEMENT_KEYS: ReadonlySet<string> = new Set([
   "id",
@@ -358,7 +369,14 @@ export function validateVNodeTree(
   const diagnostics: SchemaDiagnostic[] = [];
   let nodeCount = 0;
 
-  function visit(node: unknown, path: string, depth: number): void {
+  function visit(
+    node: unknown,
+    path: string,
+    depth: number,
+    inSvg: boolean,
+    parentTag: string | null,
+    ancestors: readonly string[],
+  ): void {
     if (diagnostics.length >= 20) return;
     if (depth > maxDepth) {
       diagnostics.push({
@@ -400,6 +418,14 @@ export function validateVNodeTree(
     }
 
     for (const k of Object.keys(node)) {
+      if (hasOwnAccessor(node, k)) {
+        diagnostics.push({
+          path: `${path}.${k}`,
+          code: "INVALID_VNODE",
+          message: `VElement property "${k}" must be a plain data property.`,
+        });
+        return;
+      }
       if (!ALLOWED_VNODE_ELEMENT_KEYS.has(k)) {
         diagnostics.push({
           path: `${path}.${k}`,
@@ -418,7 +444,8 @@ export function validateVNodeTree(
     }
 
     let isSvgTag = false;
-    let componentPropWhitelist: Readonly<Record<string, VNodePropSchema>> | null = null;
+    let componentPolicy: VNodeComponentPolicy | null = null;
+    let validTagForAncestry: string | null = null;
 
     if (typeof node.tag !== "string" || node.tag.length === 0) {
       diagnostics.push({
@@ -427,16 +454,55 @@ export function validateVNodeTree(
         message: "VElement requires a non-empty string `tag`.",
       });
     } else if (CONTROLLED_SVG_TAGS.has(node.tag)) {
-      isSvgTag = true;
+      if (node.tag !== "svg" && !inSvg) {
+        diagnostics.push({
+          path: `${path}.tag`,
+          code: "FORBIDDEN_VNODE_TAG",
+          message: `SVG child tag "${node.tag}" is only allowed inside <svg>.`,
+        });
+      } else {
+        isSvgTag = true;
+      }
     } else if (PASCAL_TAG_RE.test(node.tag) && !FORBIDDEN_IDENTIFIER_NAMES.has(node.tag)) {
-      if (!Object.hasOwn(catalog, node.tag) || !isPlainObject(catalog[node.tag])) {
+      if (inSvg) {
+        diagnostics.push({
+          path: `${path}.tag`,
+          code: "FORBIDDEN_VNODE_TAG",
+          message: `Component "${node.tag}" is not allowed inside <svg>.`,
+        });
+      } else if (!Object.hasOwn(catalog, node.tag) || !isPlainObject(catalog[node.tag])) {
         diagnostics.push({
           path: `${path}.tag`,
           code: "UNREGISTERED_VNODE_TAG",
           message: `Component "${node.tag}" is not registered in the active catalog.`,
         });
       } else {
-        componentPropWhitelist = catalog[node.tag]!;
+        const policy = catalog[node.tag]!;
+        componentPolicy = policy;
+        let parentOk = true;
+        if (Array.isArray(policy.$parent)) {
+          if (!parentTag || !policy.$parent.includes(parentTag)) {
+            parentOk = false;
+            diagnostics.push({
+              path: `${path}.tag`,
+              code: "INVALID_VNODE_PARENT",
+              message: `Component "${node.tag}" requires a direct parent of: ${policy.$parent.join(", ")}.`,
+            });
+          }
+        }
+        if (Array.isArray(policy.$ancestor)) {
+          if (!policy.$ancestor.some((req) => ancestors.includes(req))) {
+            parentOk = false;
+            diagnostics.push({
+              path: `${path}.tag`,
+              code: "INVALID_VNODE_PARENT",
+              message: `Component "${node.tag}" requires an ancestor of: ${policy.$ancestor.join(", ")}.`,
+            });
+          }
+        }
+        if (parentOk) {
+          validTagForAncestry = node.tag;
+        }
       }
     } else {
       diagnostics.push({
@@ -454,8 +520,17 @@ export function validateVNodeTree(
           message: "`props` must be a plain object.",
         });
       } else {
-        for (const [key, val] of Object.entries(node.props)) {
+        for (const key of Object.keys(node.props)) {
           if (diagnostics.length >= 20) break;
+          if (hasOwnAccessor(node.props, key)) {
+            diagnostics.push({
+              path: `${path}.props.${key}`,
+              code: "INVALID_VNODE_PROPS",
+              message: `Prop "${key}" must be a plain data property.`,
+            });
+            continue;
+          }
+          const val = node.props[key];
           if (isSvgTag) {
             if (!ALLOWED_SVG_PROPS.has(key)) {
               diagnostics.push({
@@ -481,10 +556,10 @@ export function validateVNodeTree(
               });
               continue;
             }
-            if (!componentPropWhitelist) {
+            if (!componentPolicy) {
               continue;
             }
-            if (!Object.hasOwn(componentPropWhitelist, key)) {
+            if (!Object.hasOwn(componentPolicy, key)) {
               diagnostics.push({
                 path: `${path}.props.${key}`,
                 code: "UNDECLARED_VNODE_PROP",
@@ -492,10 +567,19 @@ export function validateVNodeTree(
               });
               continue;
             }
+            const propSchema = componentPolicy[key];
+            if (!propSchema || Array.isArray(propSchema)) {
+              diagnostics.push({
+                path: `${path}.props.${key}`,
+                code: "INVALID_VNODE_CATALOG",
+                message: `Catalog prop schema for "${key}" is invalid.`,
+              });
+              continue;
+            }
             validateCatalogPropValue(
               key,
               val,
-              componentPropWhitelist[key]!,
+              propSchema as VNodePropSchema,
               `${path}.props.${key}`,
               diagnostics,
             );
@@ -512,7 +596,17 @@ export function validateVNodeTree(
           message: "`events` must be a plain map of eventName -> handlerId.",
         });
       } else {
-        for (const [evKey, handlerId] of Object.entries(node.events)) {
+        for (const evKey of Object.keys(node.events)) {
+          if (diagnostics.length >= 20) break;
+          if (hasOwnAccessor(node.events, evKey)) {
+            diagnostics.push({
+              path: `${path}.events.${evKey}`,
+              code: "INVALID_VNODE_EVENTS",
+              message: `Event "${evKey}" must be a plain data property.`,
+            });
+            continue;
+          }
+          const handlerId = node.events[evKey];
           if (
             !SAFE_EVENT_KEY_RE.test(evKey) ||
             FORBIDDEN_IDENTIFIER_NAMES.has(evKey) ||
@@ -529,29 +623,53 @@ export function validateVNodeTree(
       }
     }
 
+    const nextInSvg = inSvg || isSvgTag;
+    const nextParentTag = validTagForAncestry;
+    const nextAncestors = validTagForAncestry ? [...ancestors, validTagForAncestry] : ancestors;
+
     if (node.slots !== undefined) {
-      if (!isPlainObject(node.slots)) {
+      if (isSvgTag || !isPlainObject(node.slots)) {
         diagnostics.push({
           path: `${path}.slots`,
           code: "INVALID_VNODE_SLOTS",
           message: "`slots` must be a map of slotName -> VNode[].",
         });
       } else {
-        for (const [slotName, slotNodes] of Object.entries(node.slots)) {
+        const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
+        for (const slotName of Object.keys(node.slots)) {
+          if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          if (hasOwnAccessor(node.slots, slotName)) {
+            diagnostics.push({
+              path: `${path}.slots.${slotName}`,
+              code: "INVALID_VNODE_SLOTS",
+              message: `Slot "${slotName}" must be a plain data property.`,
+            });
+            continue;
+          }
+          const slotNodes = node.slots[slotName];
           if (
             !SAFE_SLOT_KEY_RE.test(slotName) ||
             FORBIDDEN_IDENTIFIER_NAMES.has(slotName) ||
-            !Array.isArray(slotNodes)
+            !Array.isArray(slotNodes) ||
+            (allowedSlots !== null && !allowedSlots.includes(slotName))
           ) {
             diagnostics.push({
               path: `${path}.slots.${slotName}`,
               code: "INVALID_VNODE_SLOTS",
-              message: `Slot "${slotName}" must be a valid slot identifier mapping to VNode[].`,
+              message: `Slot "${slotName}" is not permitted or must map to VNode[].`,
             });
             continue;
           }
           for (let i = 0; i < slotNodes.length; i++) {
-            visit(slotNodes[i], `${path}.slots.${slotName}[${i}]`, depth + 1);
+            if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+            visit(
+              slotNodes[i],
+              `${path}.slots.${slotName}[${i}]`,
+              depth + 1,
+              false,
+              nextParentTag,
+              nextAncestors,
+            );
           }
         }
       }
@@ -566,13 +684,21 @@ export function validateVNodeTree(
         });
       } else {
         for (let i = 0; i < node.children.length; i++) {
-          visit(node.children[i], `${path}.children[${i}]`, depth + 1);
+          if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          visit(
+            node.children[i],
+            `${path}.children[${i}]`,
+            depth + 1,
+            nextInSvg,
+            nextParentTag,
+            nextAncestors,
+          );
         }
       }
     }
   }
 
-  visit(root, "$", 0);
+  visit(root, "$", 0, false, null, []);
 
   return diagnostics.length === 0
     ? { ok: true, diagnostics: [] }

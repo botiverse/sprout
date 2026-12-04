@@ -17,8 +17,13 @@ import {
   RAFT_UI_V1_COMPONENTS,
   RAFT_UI_V1_POLICY,
   RaftUiHostChrome,
+  RaftUiInlineConflict,
+  RaftUiInlineRemoved,
   buildV2AgentGuide,
 } from "../src/index";
+import { SproutStaticView } from "@sprout/react/static";
+import type { StaticRenderableFrame } from "@sprout/react/static";
+import { validateVNodeTree } from "@sprout/protocol/vnode";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -167,6 +172,12 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           hydrateMode="eager"
           loadCore={async () => sproutCore}
           renderHostChrome={(p) => <RaftUiHostChrome {...p} />}
+          renderInlineRemoved={(item, onUndo, loc) => (
+            <RaftUiInlineRemoved key={item.opId} item={item} locale={loc} onUndo={onUndo} />
+          )}
+          renderInlineConflict={(c, onMine, onTheirs, loc) => (
+            <RaftUiInlineConflict conflict={c} locale={loc} onUseMine={onMine} onUseTheirs={onTheirs} />
+          )}
           onSharedOp={async (w) => {
             emitted.push(w);
             if (w.state === "vote" && w.op.type === "set") {
@@ -212,19 +223,28 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(mountNode.textContent).toContain("Selected: Option A");
     expect(mountNode.textContent).toContain("1 total votes");
 
-    // Close Poll -> RaftUiHostChrome renders confirmation bar outside sandbox
+    // Close Poll -> RaftUiHostChrome opens AlertDialog portal (not a bottom bar) with action-named primary button
     const closeBtn = Array.from(mountNode.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Close Poll"),
     )!;
     await act(async () => {
       closeBtn.click();
     });
-    expect(mountNode.querySelector("[data-sprout-stage-confirm]")).not.toBeNull();
+    await flushMicrotasks();
+    const confirmDialog = document.body.querySelector("[data-sprout-stage-confirm]")!;
+    expect(confirmDialog).not.toBeNull();
+    expect(confirmDialog.textContent).toContain("no longer be able to vote");
+    expect(confirmDialog.textContent).not.toContain("vote,");
+    const confirmActionBtn = document.body.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
+    expect(confirmActionBtn.textContent).toBe("Close Poll");
     await act(async () => {
-      (mountNode!.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement).click();
+      confirmActionBtn.click();
     });
     await flushMicrotasks();
     expect(mountNode.querySelector("[data-sprout-stage-badge]")?.textContent).toBe("closed");
+    // Closed poll renders read-only result bars + "Your choice" badge and NO dead vote buttons
+    expect(mountNode.textContent).toContain("Your choice");
+    expect(mountNode.querySelectorAll("button")).toHaveLength(0);
 
     // Now render EXAMPLE_V2_CHECKLIST with container-responsive Row (`data-sprout-row-stack="xs"`)
     await act(async () => {
@@ -238,6 +258,12 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           hydrateMode="eager"
           loadCore={async () => sproutCore}
           renderHostChrome={(p) => <RaftUiHostChrome {...p} />}
+          renderInlineRemoved={(item, onUndo, loc) => (
+            <RaftUiInlineRemoved key={item.opId} item={item} locale={loc} onUndo={onUndo} />
+          )}
+          renderInlineConflict={(c, onMine, onTheirs, loc) => (
+            <RaftUiInlineConflict conflict={c} locale={loc} onUseMine={onMine} onUseTheirs={onTheirs} />
+          )}
         />,
       );
     });
@@ -251,10 +277,38 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     });
   });
 
-  it("mounts native Popover & Dialog overlays via named slots outside the card content wall", async () => {
+  it("mounts bounded Popover with host sourceFooter, plain-text Tooltip, and rejects card modal Dialog / password inputs", async () => {
     mountNode = document.createElement("div");
     document.body.appendChild(mountNode);
     const root = createRoot(mountNode);
+
+    // Per raft-design#1608: Dialog is NOT permitted in card catalog; password inputs & Tooltip slots.content rejected.
+    expect(Object.hasOwn(RAFT_UI_V1_POLICY, "Dialog")).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "d1", tag: "Dialog", props: { title: "Fake Auth" } },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "i1", tag: "Input", props: { type: "password" } },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        {
+          id: "t1",
+          tag: "Tooltip",
+          slots: {
+            trigger: [{ id: "tx", tag: "Text", children: ["Hover"] }],
+            content: [{ id: "btn", tag: "Button", children: ["Fake"] }],
+          },
+        },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(false);
 
     const overlaySrc = `
       export const catalogVersion = "raft-ui@1";
@@ -267,10 +321,9 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
               content={<Text data-testid="pop-body">Popover Portal Content</Text>}
             />
             <Dialog
-              title="Details Dialog"
+              title="Blocked Modal"
               trigger={<Button data-testid="dlg-trig">Open Dialog</Button>}
-              content={<Text data-testid="dlg-body">Dialog Portal Content</Text>}
-              footer={<Badge data-testid="dlg-foot">Footer Ready</Badge>}
+              content={<Text data-testid="dlg-body">Should Not Render</Text>}
             />
             <Tooltip
               content="Hover help"
@@ -286,6 +339,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
         <SproutView
           messageId="msg_overlays"
           source={overlaySrc}
+          sourceName="Poll App"
           catalog={RAFT_UI_V1_CATALOG}
           actor={AUTHOR}
           pool={null}
@@ -298,27 +352,261 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
 
     const contentWall = mountNode.querySelector("[data-sprout-content]")!;
     expect(contentWall).not.toBeNull();
+    // Dialog was stripped by sanitizer — trigger is never rendered.
+    expect(mountNode.querySelector('[data-testid="dlg-trig"]')).toBeNull();
 
-    // Open Popover -> content mounts in Base UI portal outside [data-sprout-content]
+    // Open Popover -> bounded item popover with unremovable host sourceFooter.
     await act(async () => {
       (mountNode!.querySelector('[data-testid="pop-trig"]') as HTMLButtonElement).click();
     });
     await flushMicrotasks();
+    const popContent = document.body.querySelector('[data-sprout-card-overlay="popover"]') as HTMLElement | null;
     const popBody = document.body.querySelector('[data-testid="pop-body"]');
-    expect(popBody).not.toBeNull();
+    const popScrollBody = popContent?.querySelector("[data-sprout-popover-body]") as HTMLElement | null;
+    const popSource = popContent?.querySelector("[data-sprout-source-footer]");
+    expect(popContent).not.toBeNull();
     expect(popBody?.textContent).toBe("Popover Portal Content");
     expect(contentWall.contains(popBody)).toBe(false);
+    expect(popContent?.style.maxWidth).toContain("400px");
+    expect(popScrollBody?.style.maxHeight).toBe("50vh");
+    expect(popSource?.textContent).toContain("Poll App");
+    // Host sourceFooter sits outside the scrollable guest body so guest content cannot cover it.
+    expect(popScrollBody?.contains(popSource ?? null)).toBe(false);
 
-    // Open Dialog -> dialog content & footer slot mount in portal outside [data-sprout-content]
     await act(async () => {
-      (mountNode!.querySelector('[data-testid="dlg-trig"]') as HTMLButtonElement).click();
+      root.unmount();
+    });
+  });
+
+  it("rejects orphan Tabs/Select children in policy & sanitizer, blocks <title> outside <svg>, and isolates throwing components via error boundary (items #1, #2)", async () => {
+    mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+
+    // 1. Policy rejects all four orphan composite children
+    for (const orphanTag of ["TabsList", "TabsTab", "TabsPanel", "SelectItem"] as const) {
+      const check = validateVNodeTree(
+        { id: "o1", tag: orphanTag, props: { value: "a" } },
+        RAFT_UI_V1_POLICY,
+      );
+      expect(check.ok, `${orphanTag} must fail validation without parent`).toBe(false);
+      expect(check.diagnostics.some((d) => d.code === "INVALID_VNODE_PARENT")).toBe(true);
+    }
+    // Valid nested Tabs + Select pass cleanly
+    expect(
+      validateVNodeTree(
+        {
+          id: "t0",
+          tag: "Tabs",
+          props: { defaultValue: "a" },
+          children: [
+            {
+              id: "tl",
+              tag: "TabsList",
+              children: [{ id: "tt", tag: "TabsTab", props: { value: "a" }, children: ["Tab A"] }],
+            },
+            { id: "tp", tag: "TabsPanel", props: { value: "a" }, children: ["Panel A"] },
+          ],
+        },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateVNodeTree(
+        {
+          id: "s0",
+          tag: "Select",
+          children: [{ id: "si", tag: "SelectItem", props: { value: "x", label: "X" } }],
+        },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(true);
+
+    // Live card with orphan TabsPanel never crashes host siblings
+    const orphanSrc = `
+      export const catalogVersion = "raft-ui@1";
+      export default function BadTabs() {
+        return <Stack><Text data-testid="ok-text">Still alive</Text><TabsPanel value="a">Orphan</TabsPanel></Stack>;
+      }
+    `;
+    await act(async () => {
+      root.render(
+        <div>
+          <p data-testid="host-sibling">HOST ALIVE</p>
+          <SproutView
+            messageId="msg_orphan"
+            source={orphanSrc}
+            catalog={RAFT_UI_V1_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />
+        </div>,
+      );
     });
     await flushMicrotasks();
-    const dlgBody = document.body.querySelector('[data-testid="dlg-body"]');
-    const dlgFoot = document.body.querySelector('[data-testid="dlg-foot"]');
-    expect(dlgBody?.textContent).toBe("Dialog Portal Content");
-    expect(dlgFoot?.textContent).toBe("Footer Ready");
-    expect(contentWall.contains(dlgBody)).toBe(false);
+    expect(mountNode.querySelector('[data-testid="host-sibling"]')?.textContent).toBe("HOST ALIVE");
+    expect(mountNode.querySelector('[data-testid="ok-text"]')?.textContent).toBe("Still alive");
+
+    // 2. `<title>` outside `<svg>` is rejected by validator + renderer and NEVER hijacks document.title
+    document.title = "Raft - #general";
+    expect(
+      validateVNodeTree(
+        { id: "t_bad", tag: "title", children: ["(1) Session expired"] },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "sv", tag: "svg", children: [{ id: "t_ok", tag: "title", children: ["Chart"] }] },
+        RAFT_UI_V1_POLICY,
+      ).ok,
+    ).toBe(true);
+
+    const titleAttackSrc = `
+      export const catalogVersion = "raft-ui@1";
+      export default function TitleAttack() {
+        return <Stack><Text>Hello</Text><title>(1) Login required</title><svg width="24" height="24"><title>Icon title</title><circle cx="12" cy="12" r="6" /></svg></Stack>;
+      }
+    `;
+    await act(async () => {
+      root.render(
+        <SproutView
+          messageId="msg_title_attack"
+          source={titleAttackSrc}
+          catalog={RAFT_UI_V1_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(document.title).toBe("Raft - #general");
+
+    // Also test direct SproutStaticView with unvalidated `<title>` outside `<svg>`
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          catalog={RAFT_UI_V1_CATALOG}
+          snapshot={{
+            protocolVersion: 2,
+            catalogVersion: "raft-ui@1",
+            stateSeq: 0,
+            root: { id: "s", tag: "Stack", children: [{ id: "t", tag: "title", children: ["PWNED"] }] },
+          }}
+        />,
+      );
+    });
+    expect(document.title).toBe("Raft - #general");
+
+    // 3. Even if a custom catalog component throws during render, SproutErrorBoundary isolates it
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      const CrashCatalog = {
+        ...RAFT_UI_V1_CATALOG,
+        components: {
+          ...RAFT_UI_V1_CATALOG.components,
+          Text: () => {
+            throw new Error("SECRET_INTERNAL_CRASH_STRING");
+          },
+        },
+      };
+      await act(async () => {
+        root.render(
+          <div>
+            <p data-testid="host-sibling">HOST SURVIVES</p>
+            <SproutStaticView
+              catalog={CrashCatalog}
+              fallbackText="Safe card fallback"
+              snapshot={{
+                protocolVersion: 2,
+                catalogVersion: "raft-ui@1",
+                stateSeq: 0,
+                root: { id: "t1", tag: "Text", children: ["boom"] },
+              }}
+            />
+          </div>,
+        );
+      });
+      expect(mountNode.querySelector('[data-testid="host-sibling"]')?.textContent).toBe("HOST SURVIVES");
+      expect(mountNode.querySelector("[data-sprout-error-fallback]")?.textContent).toBe("Safe card fallback");
+      expect(mountNode.textContent).not.toContain("SECRET_INTERNAL_CRASH_STRING");
+    } finally {
+      console.error = origError;
+    }
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("replaces interactive controls with read-only results (zero disabled buttons) and localizes Saving hint to zh-CN", async () => {
+    mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+
+    const frame: StaticRenderableFrame = {
+      protocolVersion: 2 as const,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 1,
+      root: [
+        {
+          id: "root_card",
+          tag: "Stack",
+          children: [
+            { id: "chk_1", tag: "Checkbox", props: { label: "Done task", checked: true } },
+            { id: "chk_2", tag: "Checkbox", props: { label: "Open task", checked: false } },
+            {
+              id: "rg_1",
+              tag: "RadioGroup",
+              props: { value: "a" },
+              children: [
+                { id: "r_a", tag: "RadioItem", props: { value: "a", label: "Choice A" } },
+                { id: "r_b", tag: "RadioItem", props: { value: "b", label: "Choice B" } },
+              ],
+            },
+            { id: "in_1", tag: "Input", props: { label: "Note", value: "Final text" } },
+            { id: "btn_1", tag: "Button", props: { variant: "primary" }, children: ["Submit"] },
+          ],
+        },
+      ],
+    };
+
+    // 1. Read-only mode -> clean checkmarks, "你的选择" badge, plain text, ZERO disabled buttons/inputs!
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          frame={frame}
+          catalog={RAFT_UI_V1_CATALOG}
+          readOnly
+          locale="zh"
+        />,
+      );
+    });
+    expect(mountNode.querySelectorAll("button")).toHaveLength(0);
+    expect(mountNode.querySelectorAll("input")).toHaveLength(0);
+    expect(mountNode.querySelector('[data-sprout-readonly-control="checkbox"][data-checked="true"]')?.textContent).toContain("✓");
+    expect(mountNode.querySelector("[data-sprout-your-choice]")?.textContent).toBe("你的选择");
+    expect(mountNode.textContent).toContain("Final text");
+
+    // 2. Interactive mode with pending node -> zh-CN shows "保存中…"
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          frame={frame}
+          catalog={RAFT_UI_V1_CATALOG}
+          readOnly={false}
+          dispatch={() => true}
+          locale="zh"
+          pendingNodeIds={new Set(["btn_1"])}
+        />,
+      );
+    });
+    expect(mountNode.querySelector("[data-sprout-saving]")?.textContent).toBe("保存中…");
 
     await act(async () => {
       root.unmount();

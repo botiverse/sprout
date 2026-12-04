@@ -1,0 +1,144 @@
+{
+  "protocolVersion": 2,
+  "suite": "visibility-and-fallback",
+  "schema": {
+    "blindVote": {
+      "kind": "perUser",
+      "value": { "enum": ["yes", "no"] },
+      "aggregate": "count",
+      "entries": "all",
+      "write": "channelMembers",
+      "read": "afterClose",
+      "anonymous": true
+    },
+    "privateRsvp": {
+      "kind": "perUser",
+      "value": { "enum": ["in", "out"] },
+      "aggregate": "count",
+      "entries": "all",
+      "write": "channelMembers",
+      "read": "author"
+    },
+    "ownOnly": {
+      "kind": "perUser",
+      "value": "string<=50",
+      "aggregate": "none",
+      "entries": "all",
+      "write": "channelMembers",
+      "read": "own"
+    },
+    "phase": {
+      "kind": "stage",
+      "stages": ["open", "closed"],
+      "advance": { "open->closed": "author" },
+      "locks": { "closed": ["blindVote"] }
+    }
+  },
+  "expectPersonalized": true,
+  "openSnapshot": {
+    "protocolVersion": 2,
+    "seq": 4,
+    "states": {
+      "blindVote": {
+        "kind": "perUser",
+        "seq": 2,
+        "entries": {
+          "anon:alice": { "value": "yes", "seq": 1, "updatedAt": 100 },
+          "anon:bob": { "value": "no", "seq": 2, "updatedAt": 101 }
+        }
+      },
+      "privateRsvp": {
+        "kind": "perUser",
+        "seq": 3,
+        "entries": {
+          "u_alice": { "value": "in", "seq": 3, "updatedAt": 102 },
+          "u_bob": { "value": "out", "seq": 3, "updatedAt": 103 }
+        }
+      },
+      "ownOnly": {
+        "kind": "perUser",
+        "seq": 4,
+        "entries": {
+          "u_alice": { "value": "secret-a", "seq": 4, "updatedAt": 104 },
+          "u_bob": { "value": "secret-b", "seq": 4, "updatedAt": 105 }
+        }
+      },
+      "phase": {
+        "kind": "stage",
+        "current": "open",
+        "seq": 0,
+        "updatedBy": null
+      }
+    }
+  },
+  "closedSnapshot": {
+    "protocolVersion": 2,
+    "seq": 5,
+    "states": {
+      "blindVote": {
+        "kind": "perUser",
+        "seq": 2,
+        "entries": {
+          "anon:alice": { "value": "yes", "seq": 1, "updatedAt": 100 },
+          "anon:bob": { "value": "no", "seq": 2, "updatedAt": 101 }
+        }
+      },
+      "privateRsvp": {
+        "kind": "perUser",
+        "seq": 3,
+        "entries": {
+          "u_alice": { "value": "in", "seq": 3, "updatedAt": 102 },
+          "u_bob": { "value": "out", "seq": 3, "updatedAt": 103 }
+        }
+      },
+      "ownOnly": {
+        "kind": "perUser",
+        "seq": 4,
+        "entries": {
+          "u_alice": { "value": "secret-a", "seq": 4, "updatedAt": 104 },
+          "u_bob": { "value": "secret-b", "seq": 4, "updatedAt": 105 }
+        }
+      },
+      "phase": {
+        "kind": "stage",
+        "current": "closed",
+        "seq": 5,
+        "updatedBy": "u_alice"
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "vis-01-open-member-sees-own-only-no-blind-counts",
+      "snapshotKey": "openSnapshot",
+      "viewer": { "viewerId": "u_bob", "viewerAnonKeys": { "blindVote": "anon:bob" }, "isAuthor": false, "isAgent": false },
+      "expect": {
+        "blindVote": { "mine": "no", "total": 2, "hasCounts": false, "hasEntries": false },
+        "privateRsvp": { "mine": "out", "total": 2, "counts": { "in": 1, "out": 1 }, "hasEntries": false },
+        "ownOnly": { "mine": "secret-b", "total": 2, "hasCounts": false, "hasEntries": false }
+      },
+      "expectFallback": "blindVote: 2 responses · results hidden · yours=no\nprivateRsvp: 2 responses · in=1, out=1 · yours=out\nownOnly: 2 responses · results hidden · yours=secret-b\nphase: open"
+    },
+    {
+      "id": "vis-02-open-author-sees-privateRsvp-entries-not-ownOnly-not-blind-counts",
+      "snapshotKey": "openSnapshot",
+      "viewer": { "viewerId": "u_alice", "viewerAnonKeys": { "blindVote": "anon:alice" }, "isAuthor": true, "isAgent": false },
+      "expect": {
+        "blindVote": { "mine": "yes", "total": 2, "hasCounts": false, "hasEntries": false },
+        "privateRsvp": { "mine": "in", "total": 2, "counts": { "in": 1, "out": 1 }, "hasEntries": true, "entryCount": 2, "entriesHaveUserId": true },
+        "ownOnly": { "mine": "secret-a", "total": 2, "hasCounts": false, "hasEntries": false }
+      }
+    },
+    {
+      "id": "vis-03-closed-reveals-blindVote-counts-and-anonymous-entries-without-userId",
+      "snapshotKey": "closedSnapshot",
+      "viewer": { "viewerId": "u_bob", "isAuthor": false, "isAgent": false },
+      "expect": {
+        "blindVote": { "mine": null, "total": 2, "counts": { "yes": 1, "no": 1 }, "hasEntries": true, "entryCount": 2, "entriesHaveUserId": false },
+        "privateRsvp": { "mine": "out", "total": 2, "counts": { "in": 1, "out": 1 }, "hasEntries": false },
+        "ownOnly": { "mine": "secret-b", "total": 2, "hasCounts": false, "hasEntries": false }
+      },
+      "expectFallback": "blindVote: 2 responses · no=1, yes=1 [locked]\nprivateRsvp: 2 responses · in=1, out=1 · yours=out\nownOnly: 2 responses · results hidden · yours=secret-b\nphase: closed"
+    }
+  ]
+}

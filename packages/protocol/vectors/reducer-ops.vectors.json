@@ -1,0 +1,182 @@
+{
+  "protocolVersion": 2,
+  "suite": "reducer-ops",
+  "scenarios": [
+    {
+      "id": "red-01-full-lifecycle-and-errors",
+      "schema": {
+        "title": { "kind": "field", "value": "string<=40", "initial": "Sprint Poll", "write": "channelMembers", "conflictMode": "ifSeq" },
+        "vote": { "kind": "perUser", "value": { "enum": ["ramen", "sushi"] }, "aggregate": "count", "entries": "none", "write": "channelMembers", "read": "afterClose", "anonymous": true },
+        "tags": { "kind": "set", "value": { "enum": ["food", "team", "friday"] }, "max": 2, "write": "channelMembers" },
+        "items": { "kind": "list", "item": { "text": "string<=100" }, "max": 2, "order": true, "write": "channelMembers" },
+        "spots": { "kind": "counter", "min": 0, "max": 3, "initial": 1, "write": "channelMembers" },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": "author" },
+          "locks": { "closed": ["vote", "items", "spots"] }
+        }
+      },
+      "wakeRules": [
+        { "on": "advance", "state": "phase", "to": "closed" }
+      ],
+      "steps": [
+        {
+          "name": "author updates title with matching ifSeq=0",
+          "request": { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "Friday Lunch" }, "opId": "op-1", "ifSeq": 0 },
+          "ctx": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1000 },
+          "expectOk": true,
+          "expectSeq": 1,
+          "expectState": { "kind": "field", "value": "Friday Lunch", "seq": 1, "updatedBy": "u_alice" }
+        },
+        {
+          "name": "bob conflicts on stale ifSeq=0 for title",
+          "request": { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "Team Lunch" }, "opId": "op-2", "ifSeq": 0 },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1001 },
+          "expectOk": false,
+          "expectCode": "conflict",
+          "expectConflict": { "currentSeq": 1, "currentValue": "Friday Lunch", "updatedBy": "u_alice" }
+        },
+        {
+          "name": "idempotent replay of op-1 does not advance seq",
+          "request": { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "Friday Lunch" }, "opId": "op-1", "ifSeq": 0 },
+          "ctx": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1002 },
+          "expectOk": true,
+          "expectSeq": 1,
+          "expectIdempotent": true
+        },
+        {
+          "name": "anonymous vote stores anonKey and null actorId in log event",
+          "request": { "messageId": "m1", "state": "vote", "op": { "type": "set", "value": "ramen" }, "opId": "op-3" },
+          "ctx": { "actorId": "u_bob", "actorKey": "anon:bob_tok", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1003 },
+          "expectOk": true,
+          "expectSeq": 2,
+          "expectEventActorId": null
+        },
+        {
+          "name": "set add two tags then over_max on third",
+          "request": { "messageId": "m1", "state": "tags", "op": { "type": "add", "value": "food" }, "opId": "op-4" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1004 },
+          "expectOk": true,
+          "expectSeq": 3
+        },
+        {
+          "name": "set add second tag",
+          "request": { "messageId": "m1", "state": "tags", "op": { "type": "add", "value": "team" }, "opId": "op-5" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1005 },
+          "expectOk": true,
+          "expectSeq": 4
+        },
+        {
+          "name": "set duplicate add is idempotent and allowed at max",
+          "request": { "messageId": "m1", "state": "tags", "op": { "type": "add", "value": "food" }, "opId": "op-6" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1006 },
+          "expectOk": true,
+          "expectSeq": 5
+        },
+        {
+          "name": "set third distinct tag rejected with over_max",
+          "request": { "messageId": "m1", "state": "tags", "op": { "type": "add", "value": "friday" }, "opId": "op-7" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1007 },
+          "expectOk": false,
+          "expectCode": "over_max"
+        },
+        {
+          "name": "list append item A",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "Book table" } }, "opId": "op-8" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1008, "generatedItemId": "i1" },
+          "expectOk": true,
+          "expectSeq": 6
+        },
+        {
+          "name": "list append item B",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "Order drinks" } }, "opId": "op-9" },
+          "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1009, "generatedItemId": "i2" },
+          "expectOk": true,
+          "expectSeq": 7
+        },
+        {
+          "name": "list append third item rejected with over_max",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "append", "item": { "text": "Extra" } }, "opId": "op-10" },
+          "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1010, "generatedItemId": "i3" },
+          "expectOk": false,
+          "expectCode": "over_max"
+        },
+        {
+          "name": "list update by non-owner non-author rejected with not_writer",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "update", "id": "i1", "item": { "text": "Hijacked" } }, "opId": "op-11" },
+          "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1011 },
+          "expectOk": false,
+          "expectCode": "not_writer"
+        },
+        {
+          "name": "list move item B before item A via fractional index",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "move", "id": "i2", "beforeId": "i1" }, "opId": "op-12" },
+          "ctx": { "actorId": "u_carol", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1012 },
+          "expectOk": true,
+          "expectSeq": 8,
+          "expectListOrder": ["i2", "i1"]
+        },
+        {
+          "name": "list remove missing item returns not_found",
+          "request": { "messageId": "m1", "state": "items", "op": { "type": "remove", "id": "missing" }, "opId": "op-13" },
+          "ctx": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1013 },
+          "expectOk": false,
+          "expectCode": "not_found"
+        },
+        {
+          "name": "counter add +2 hits max 3",
+          "request": { "messageId": "m1", "state": "spots", "op": { "type": "add", "delta": 2 }, "opId": "op-14" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1014 },
+          "expectOk": true,
+          "expectSeq": 9
+        },
+        {
+          "name": "counter add +1 rejected with over_max",
+          "request": { "messageId": "m1", "state": "spots", "op": { "type": "add", "delta": 1 }, "opId": "op-15" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1015 },
+          "expectOk": false,
+          "expectCode": "over_max"
+        },
+        {
+          "name": "counter add -4 rejected with under_min",
+          "request": { "messageId": "m1", "state": "spots", "op": { "type": "add", "delta": -4 }, "opId": "op-16" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1016 },
+          "expectOk": false,
+          "expectCode": "under_min"
+        },
+        {
+          "name": "non-author cannot advance phase open->closed",
+          "request": { "messageId": "m1", "state": "phase", "op": { "type": "advance", "to": "closed" }, "opId": "op-17" },
+          "ctx": { "actorId": "u_bob", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1017 },
+          "expectOk": false,
+          "expectCode": "not_writer"
+        },
+        {
+          "name": "author closes phase -> locks vote/items/spots, signals anonymous key destruction and wake",
+          "request": { "messageId": "m1", "state": "phase", "op": { "type": "advance", "to": "closed" }, "opId": "op-18" },
+          "ctx": { "actorId": "u_alice", "isAuthor": true, "isChannelMember": true, "isAgent": false, "timestamp": 1018 },
+          "expectOk": true,
+          "expectSeq": 10,
+          "expectNewlyLocked": ["items", "spots", "vote"],
+          "expectDestroyAnonKeys": ["vote"],
+          "expectTriggeredWakeCount": 1
+        },
+        {
+          "name": "vote after close rejected with stage_locked",
+          "request": { "messageId": "m1", "state": "vote", "op": { "type": "set", "value": "sushi" }, "opId": "op-19" },
+          "ctx": { "actorId": "u_carol", "actorKey": "anon:carol_tok", "isAuthor": false, "isChannelMember": true, "isAgent": false, "timestamp": 1019 },
+          "expectOk": false,
+          "expectCode": "stage_locked"
+        },
+        {
+          "name": "removed channel member cannot write unlocked state",
+          "request": { "messageId": "m1", "state": "title", "op": { "type": "set", "value": "No Longer Member" }, "opId": "op-20" },
+          "ctx": { "actorId": "u_kicked", "isAuthor": false, "isChannelMember": false, "isAgent": false, "timestamp": 1020 },
+          "expectOk": false,
+          "expectCode": "not_writer"
+        }
+      ]
+    }
+  ]
+}

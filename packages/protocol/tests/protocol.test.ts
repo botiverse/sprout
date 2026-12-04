@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_HTML_TAGS,
+  ALLOWED_INPUT_TYPES,
   MAX_ORDER_KEY_LENGTH,
   MAX_SNAPSHOT_BYTES,
   applySharedOp,
@@ -17,10 +19,15 @@ import {
   generateOrderKey,
   hasLoneSurrogate,
   hasPersonalizedVisibility,
+  inlineImage,
   isSafeSvgPaintValue,
+  prepareHtmlRenderProps,
   projectEventForViewer,
   projectSnapshotForViewer,
   renderPlainTextFallback,
+  sanitizeStyleObject,
+  scopeCss,
+  snapshotVNodeList,
   snapshotVNodeTree,
   toWireOp,
   utf8ByteLength,
@@ -696,5 +703,160 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       const text = renderPlainTextFallback(testSchema, badSnap as never);
       expect(typeof text).toBe("string");
     }
+  });
+
+  it("enforces Phase 1D public HTML/CSS/SVG allowlist, CSS escape/breakout hardening, and inline image bounds", () => {
+    const TINY_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    // Public allowlist sanity
+    expect(ALLOWED_HTML_TAGS.has("div")).toBe(true);
+    expect(ALLOWED_HTML_TAGS.has("style")).toBe(true);
+    expect(ALLOWED_HTML_TAGS.has("script")).toBe(false);
+    expect(ALLOWED_HTML_TAGS.has("iframe")).toBe(false);
+    expect(ALLOWED_HTML_TAGS.has("dialog")).toBe(false);
+    expect(ALLOWED_HTML_TAGS.has("title")).toBe(false);
+    expect(ALLOWED_INPUT_TYPES.has("text")).toBe(true);
+    expect(ALLOWED_INPUT_TYPES.has("password")).toBe(false);
+    expect(ALLOWED_INPUT_TYPES.has("file")).toBe(false);
+
+    // Valid HTML + <style> + inline PNG + custom catalog style/className
+    expect(
+      validateVNodeTree(
+        {
+          id: "r1",
+          tag: "div",
+          props: { className: "card-wrap", id: "sec1", style: { display: "grid", gap: 8 } },
+          children: [
+            { id: "st1", tag: "style", children: [".card-wrap { color: var(--sprout-fg); } @keyframes pop { from { opacity: 0; } to { opacity: 1; } }"] },
+            { id: "im1", tag: "img", props: { src: TINY_PNG, alt: "pixel", width: 1, height: 1 } },
+            { id: "ln1", tag: "a", props: { href: "#sec1" }, children: ["Jump"] },
+            { id: "bt1", tag: "Button", props: { label: "Go", className: "cta", style: { borderRadius: 999 } } },
+          ],
+        },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(true);
+
+    // Blocked HTML tags, password inputs, popover/autofocus, stray <title>, remote <img>
+    for (const bad of [
+      { id: "b1", tag: "dialog", props: { open: true }, children: ["Fake modal"] },
+      { id: "b2", tag: "iframe", props: { src: "https://example.com" } },
+      { id: "b3", tag: "title", children: ["Hijack"] },
+      { id: "b4", tag: "input", props: { type: "password" } },
+      { id: "b5", tag: "input", props: { type: "file" } },
+      { id: "b6", tag: "div", props: { popover: "auto" } },
+      { id: "b7", tag: "input", props: { type: "text", autofocus: true } },
+      { id: "b8", tag: "img", props: { src: "https://evil.test/tracker.png", alt: "x" } },
+      { id: "b9", tag: "div", props: { style: { viewTransitionName: "root" } } },
+      { id: "b10", tag: "div", props: { style: { anchorName: "--a" } } },
+      { id: "b11", tag: "div", props: { style: { backgroundImage: "url(https://evil.test/bg.png)" } } },
+      { id: "b12", tag: "style", children: ["@import url('https://evil.test/a.css');"] },
+      { id: "b13", tag: "div", props: { id: "a:hover" } },
+    ]) {
+      expect(validateVNodeTree(bad, TEST_CATALOG).ok, JSON.stringify(bad)).toBe(false);
+    }
+
+    // CSS scoper: scoping, :root/html/body rewrite, quote-brace breakout, escapes, forbidden props/pseudos, url smuggling
+    const scoped = scopeCss(
+      [
+        ":root { --accent: #2563eb; }",
+        "body { margin: 0; }",
+        '.card { color: var(--accent); background: url(#grad); animation: pulse 1s ease; }',
+        "#sec { view-transition-name: root; anchor-name: --x; position-anchor: --x; position-try-fallbacks: flip-block; padding: 8px; }",
+        '@keyframes pulse { from { opacity: 0; } to { opacity: 1; } }',
+        '@import "https://evil.test/x.css";',
+        '@font-face { font-family: Evil; src: url(https://evil.test/f.woff2); }',
+        '@property --x { syntax: "*"; inherits: false; }',
+        'a { content: "}"; } body { position: fixed; top: 0; }',
+        'div::view-transition { display: none; }',
+        'div::\\76iew-transition { display: none; }',
+        'div::backdrop { background: black; }',
+        '.esc { background: u\\72l(https://evil.test/leak.png); }',
+        '.smug { background: url("#ok" https://evil.test/leak.png); }',
+        '.nest { color: green; div { color: red; background: blue; } }',
+        '@container sprout-card (max-width: 400px) { .card { gap: 4px; } }',
+      ].join("\n"),
+      "sp_r1_root",
+      "sp_r1_",
+      (c) => `sp_r1_c-${c}`,
+    );
+    expect(scoped.css).toContain(".sp_r1_root { --accent: #2563eb }");
+    expect(scoped.css).toContain(".sp_r1_root .sp_r1_c-card");
+    expect(scoped.css).toContain("url(#sp_r1_grad)");
+    expect(scoped.css).toContain("animation: sp_r1_pulse 1s ease");
+    expect(scoped.css).toContain("@keyframes sp_r1_pulse");
+    expect(scoped.css).toContain(".sp_r1_root #sp_r1_sec { padding: 8px }");
+    expect(scoped.css).toContain("@container sprout-card (max-width: 400px) { .sp_r1_root .sp_r1_c-card { gap: 4px } }");
+    expect(scoped.css).toContain(".sp_r1_root .sp_r1_c-nest { color: green }");
+    expect(scoped.css).not.toContain("background: blue");
+    expect(scoped.css).not.toContain("@import");
+    expect(scoped.css).not.toContain("@font-face");
+    expect(scoped.css).not.toContain("@property");
+    expect(scoped.css).not.toContain("view-transition");
+    expect(scoped.css).not.toContain("anchor-name");
+    expect(scoped.css).not.toContain("position-anchor");
+    expect(scoped.css).not.toContain("position-try");
+    expect(scoped.css).not.toContain("backdrop");
+    expect(scoped.css).not.toContain("evil.test");
+    expect(scoped.css).toContain('.sp_r1_root a { content: "}" }');
+    expect(scoped.css).toContain(".sp_r1_root { position: fixed; top: 0 }");
+    expect(scoped.droppedCount).toBeGreaterThan(0);
+
+    // Inline style sanitization & keyframe renaming
+    const cleanStyle = sanitizeStyleObject(
+      {
+        color: "red",
+        animationName: "pulse",
+        clipPath: "url(#c1)",
+        viewTransitionName: "bad",
+        positionAnchor: "--bad",
+        backgroundImage: "image-set(url(https://evil.test/a.png) 1x)",
+      },
+      { scopePrefix: "sp_r2_", keyframes: ["pulse"] },
+    )!;
+    expect(cleanStyle.style).toEqual({
+      color: "red",
+      animationName: "sp_r2_pulse",
+      clipPath: "url(#sp_r2_c1)",
+    });
+    expect(cleanStyle.dropped).toEqual(["viewTransitionName", "positionAnchor", "backgroundImage"]);
+
+    // Inline image validator: valid 1x1 PNG vs SVG, GIF, APNG (`acTL`), malformed, >8KB
+    expect(inlineImage(TINY_PNG)).toBe(TINY_PNG);
+    expect(inlineImage("data:image/svg+xml;base64,PHN2Zy8+")).toBeUndefined();
+    expect(inlineImage("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")).toBeUndefined();
+    const apngBytes = Buffer.concat([
+      Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+      Buffer.from("acTL"),
+    ]);
+    expect(inlineImage(`data:image/png;base64,${apngBytes.toString("base64")}`)).toBeUndefined();
+    expect(inlineImage(`data:image/png;base64,${"A".repeat(8_100)}`)).toBeUndefined();
+
+    // prepareHtmlRenderProps blocks password input, scopes IDs/classes/hrefs, and marks text inputs
+    expect(prepareHtmlRenderProps("input", { type: "password" }, { scopePrefix: "sp_r1_" }).dropElement).toBe(true);
+    const prepText = prepareHtmlRenderProps(
+      "input",
+      { id: "email", className: "fld", type: "email" },
+      { scopePrefix: "sp_r1_" },
+    );
+    expect(prepText.dropElement).toBe(false);
+    expect(prepText.isTextInput).toBe(true);
+    expect(prepText.props).toEqual({ id: "sp_r1_email", className: "sp_r1_c-fld", type: "email" });
+
+    // Deeply nested `@media` DoS (> 8 levels) & unterminated comment safely bounded/stripped
+    const deepNested = `${"@media all { ".repeat(30)}.a { color: red; }${" }".repeat(30)} /* unterminated`;
+    const deepScoped = scopeCss(deepNested, "sp_r1_root", "sp_r1_");
+    expect(deepScoped.css).toBe("");
+    expect(deepScoped.droppedCount).toBeGreaterThan(0);
+
+    // snapshotVNodeList shares ONE maxNodes budget across many top-level roots
+    const manyRoots = Array.from({ length: 50 }, (_, i) => ({
+      id: `r${i}`,
+      tag: "div",
+      children: Array.from({ length: 20 }, (__, j) => ({ id: `c${i}_${j}`, tag: "span", children: ["x"] })),
+    }));
+    const snapList = snapshotVNodeList(manyRoots, { maxNodes: 30 });
+    expect(snapList.nodes.length).toBeLessThanOrEqual(2);
   });
 });

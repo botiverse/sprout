@@ -48,6 +48,8 @@ import type {
 import type {
   Diagnostic,
   LocalOpMeta,
+  ResolveResource,
+  ResourcePolicy,
   SandboxPool,
   SproutRuntime,
   V2SurfaceFrame,
@@ -142,6 +144,11 @@ export interface SproutViewProps {
   readonly delayedRemoveMs?: number;
   readonly pendingDelayMs?: number;
   readonly offlineReadOnlyDelayMs?: number;
+  /** Optional host resolver for remote `<img src>` URLs (default: only bounded inline PNG/JPEG/WebP). */
+  readonly resolveResource?: ResolveResource;
+  readonly resourcePolicy?: ResourcePolicy;
+  /** Optional explicit allowlist of `http(s)://origin` strings permitted on `<img src>` in `<SproutStaticView>`. */
+  readonly allowedImageOrigins?: readonly string[];
   readonly hydrateMode?: "auto" | "eager" | "on-interaction";
   readonly renderHostChrome?: (props: HostChromeRenderProps) => ReactNode;
   /** Optional custom renderer for in-place list `"Removed · Undo"` placeholders. */
@@ -215,7 +222,7 @@ interface RuntimeBinding {
 }
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
-const INPUT_TAGS = new Set(["Input", "Textarea"]);
+const INPUT_TAGS = new Set(["Input", "Textarea", "input", "textarea"]);
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
 const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
 const EMPTY_TRANSPORTS: readonly HostTransportFailureNotice[] = [];
@@ -313,6 +320,7 @@ function isValidWarmCache(
   messageId: string,
   sourceHash: string,
   snapshot: ViewerSnapshot | undefined,
+  allowExternalImageUrls = false,
 ): initialSnapshot is StaticTreeSnapshot {
   if (!isPlainRecord(initialSnapshot)) return false;
   if (initialSnapshot.protocolVersion !== 2) return false;
@@ -346,7 +354,7 @@ function isValidWarmCache(
     return false;
   }
   if (!isPlainRecord(initialSnapshot.root)) return false;
-  return validateVNodeTree(initialSnapshot.root, catalog.policy).ok;
+  return validateVNodeTree(initialSnapshot.root, catalog.policy, { allowExternalImageUrls }).ok;
 }
 
 function isStageConfirmStillValid(
@@ -532,6 +540,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     delayedRemoveMs = LIST_REMOVE_UNDO_DELAY_MS,
     pendingDelayMs = PENDING_INDICATOR_DELAY_MS,
     offlineReadOnlyDelayMs = OFFLINE_READONLY_DELAY_MS,
+    resolveResource,
+    resourcePolicy,
+    allowedImageOrigins,
     hydrateMode = "auto",
     renderHostChrome,
     renderInlineRemoved,
@@ -594,9 +605,24 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     }
   }, [safeSnapshotProp]);
 
+  const effectiveAllowedImageOrigins = useMemo(() => {
+    if (allowedImageOrigins) return allowedImageOrigins;
+    if (!resolveResource || !resourcePolicy) return undefined;
+    const origins = [...(resourcePolicy.origins ?? []), ...(resourcePolicy.httpOrigins ?? [])];
+    return origins.length > 0 ? origins : undefined;
+  }, [allowedImageOrigins, resolveResource, resourcePolicy]);
+  const allowExternalImages = Boolean(effectiveAllowedImageOrigins?.length);
   const warmCacheValid = useMemo(
-    () => isValidWarmCache(initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp),
-    [initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp],
+    () =>
+      isValidWarmCache(
+        initialSnapshot,
+        catalog,
+        messageId,
+        sourceHash,
+        safeSnapshotProp,
+        allowExternalImages,
+      ),
+    [initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp, allowExternalImages],
   );
   const warmCacheStale =
     warmCacheValid &&
@@ -798,6 +824,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     confirmIrreversibleStage,
     pendingDelayMs,
     delayedRemoveMs,
+    resolveResource,
+    resourcePolicy,
     effectiveReadOnly,
     streaming,
   });
@@ -840,6 +868,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       confirmIrreversibleStage,
       pendingDelayMs,
       delayedRemoveMs,
+      resolveResource,
+      resourcePolicy,
       effectiveReadOnly,
       streaming,
     };
@@ -1109,7 +1139,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       let next: V2SurfaceFrame | null = null;
       try {
         next = rt.confirmSharedOp(opId, normalizedSnapshot);
-      } catch {
+      } catch (err) {
+        runtimeBindingsRef.current.get(rt)?.onDiagnostics?.([
+          {
+            code: "RUNTIME_ERROR",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ]);
         return;
       }
       applyRuntimeMutationFrame(rt, next);
@@ -1508,6 +1544,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           reducedMotion: initialReducedMotionRef.current,
           colorScheme: initialColorSchemeRef.current,
           delayedRemoveMs: cbRef.current.delayedRemoveMs,
+          resolveResource: cbRef.current.resolveResource,
+          resourcePolicy: cbRef.current.resourcePolicy,
           // Per review r4 #3: share the exact same epoch clock (`Date.now`) between guest
           // timers and host `tick()` / `schedule()` so `nextAt - now` never overflows 2^31.
           now: () => Date.now(),
@@ -2458,6 +2496,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         offlineReadOnly={offlineReadOnly}
         linksHeld={streaming || isPreHydrationWarmCache}
         reducedMotion={reducedMotion}
+        allowedImageOrigins={effectiveAllowedImageOrigins}
         sourceName={overlaySourceName}
         sourceIcon={sourceIcon}
         pendingStates={visiblePendingStates}

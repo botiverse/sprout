@@ -218,7 +218,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
   it("enforces fail-closed defense-in-depth in <SproutStaticView> against tampered cached snapshots & unknown catalogVersion", async () => {
     const { root, el } = makeMount();
 
-    // Tampered snapshot mixing valid nodes, raw HTML, unsafe props/URLs, unsafe SVG, and proto keys
+    // Tampered snapshot mixing valid catalog/HTML nodes, blocked HTML tags, unsafe props/URLs, unsafe SVG, and proto keys
     const tampered = {
       protocolVersion: 2 as const,
       catalogVersion: "raft-ui@1",
@@ -233,7 +233,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         },
         children: [
           { id: "bad_script", tag: "script", children: ["window.__pwn = 1"] },
-          { id: "bad_div", tag: "div", children: ["raw html"] },
+          { id: "bad_iframe", tag: "iframe", props: { src: "https://evil.test" } },
+          { id: "bad_dialog", tag: "dialog", props: { open: true }, children: ["modal spoof"] },
+          { id: "bad_pw", tag: "input", props: { type: "password", placeholder: "secret" } },
+          { id: "ok_div", tag: "div", props: { popover: "auto", "data-testid": "safe-div" }, children: ["allowed html"] },
           { id: "bad_link", tag: "Link", props: { href: "javascript:alert(1)", "data-testid": "lnk" }, children: ["Evil"] },
           { id: "good_link", tag: "Link", props: { href: "https://raft.build", "data-testid": "ok-lnk" }, children: ["Docs"] },
           {
@@ -264,7 +267,11 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     expect(el.textContent).toContain("Safe Card");
     expect(el.querySelector("script")).toBeNull();
-    expect(el.textContent).not.toContain("raw html");
+    expect(el.querySelector("iframe")).toBeNull();
+    expect(el.querySelector("dialog")).toBeNull();
+    expect(el.querySelector('input[type="password"]')).toBeNull();
+    expect(el.querySelector('[data-testid="safe-div"]')?.textContent).toBe("allowed html");
+    expect(el.querySelector('[data-testid="safe-div"]')?.getAttribute("popover")).toBeNull();
     expect(el.querySelector('[data-testid="lnk"]')?.getAttribute("href")).toBeNull();
     expect(el.querySelector('[data-testid="ok-lnk"]')?.getAttribute("href")).toBe("https://raft.build");
     expect(el.querySelector("svg")).not.toBeNull();
@@ -3389,6 +3396,236 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(el.textContent).toContain("B plain text");
       expect(el.textContent).not.toContain("couldn't load");
       expect(bDiags).toEqual([]);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
+
+  it("R12 (Phase 1D HTML/CSS/SVG + containment + #132 notes): scopes per-mount CSS/IDs, isolates host rows outside [data-sprout-content], guards HTML IME inputs, preserves Arabic scx joiners, and reports settleConfirm runtime errors", async () => {
+    const TINY_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    // 1. End-to-end HTML + scoped <style> + inline PNG + <form preventDefault> + host rows outside [data-sprout-content]
+    {
+      const htmlSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export default function RichHtmlCard() {
+          const [name, setName] = useState("");
+          const [submitted, setSubmitted] = useState(0);
+          return (
+            <div className="panel" style={{ position: "relative" }}>
+              <style>{\`
+                :root { --card-ink: #0f172a; }
+                body { background: hotpink; }
+                .panel { color: var(--card-ink); animation: fade 200ms ease; }
+                .fixed-try { position: fixed; inset: 0; z-index: 99999; }
+                @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+                @import "https://evil.test/x.css";
+              \`}</style>
+              <div className="fixed-try" data-testid="fixed-child">Contained</div>
+              <img src="${TINY_PNG}" alt="tiny" data-testid="inline-img" />
+              <img src="https://evil.test/nope.png" alt="Blocked image" />
+              <form data-testid="my-form" onSubmit={() => setSubmitted((n) => n + 1)}>
+                <input
+                  data-testid="ime-input"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.value ?? "")}
+                />
+                <button type="submit" data-testid="sub-btn">Save</button>
+              </form>
+              <span data-testid="summary">{name}|{submitted}</span>
+            </div>
+          );
+        }
+      `;
+      const onOpenLink = vi.fn();
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="msg_r12_html"
+            source={htmlSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            label="Rich HTML"
+            footer={<div data-testid="host-footer-row">Host footer</div>}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+            onOpenLink={onOpenLink}
+          />,
+        );
+      });
+      await flushMicrotasks();
+
+      // Clipped paint containment wall (`raft-design#1614`): host rows strictly outside `[data-sprout-content]`
+      const contentWall = el.querySelector("[data-sprout-content]") as HTMLElement;
+      expect(contentWall).not.toBeNull();
+      expect(contentWall.style.contain).toBe("layout style paint");
+      expect(contentWall.style.overflow).toBe("clip");
+      expect(contentWall.style.isolation).toBe("isolate");
+      const header = el.querySelector("[data-sprout-frame-label]")!;
+      const footer = el.querySelector("[data-sprout-frame-footer]")!;
+      expect(contentWall.contains(header)).toBe(false);
+      expect(contentWall.contains(footer)).toBe(false);
+      expect(contentWall.contains(el.querySelector('[data-testid="fixed-child"]')!)).toBe(true);
+
+      // Scoped `<style>` wrapped in `@layer sprout-guest` under `.sp_r*_root`, never unscoped `body` or `@import`
+      const rootWrap = contentWall.querySelector("[class*='_root']") as HTMLElement;
+      expect(rootWrap).not.toBeNull();
+      const scopeRootClass = rootWrap.className;
+      expect(scopeRootClass).toMatch(/^sp_r\d+_root$/);
+      const styleTag = contentWall.querySelector("style")!;
+      expect(styleTag.textContent).toContain("@layer sprout-guest");
+      expect(styleTag.textContent).toContain(`.${scopeRootClass}`);
+      expect(styleTag.textContent).not.toMatch(/(^|\s)body\s*\{/);
+      expect(styleTag.textContent).not.toContain("@import");
+
+      // Inline PNG rendered; blocked remote <img> rendered as accessible fallback <span>
+      expect(el.querySelector('[data-testid="inline-img"]')?.getAttribute("src")).toBe(TINY_PNG);
+      expect(el.querySelectorAll("img")).toHaveLength(1);
+      expect(el.querySelector('span[role="img"][aria-label="Blocked image"]')).not.toBeNull();
+
+      // HTML <form> calls preventDefault() and fires guest onSubmit
+      const form = el.querySelector('[data-testid="my-form"]') as HTMLFormElement;
+      let submitDefaultPrevented = false;
+      await act(async () => {
+        const ev = new Event("submit", { bubbles: true, cancelable: true });
+        form.dispatchEvent(ev);
+        submitDefaultPrevented = ev.defaultPrevented;
+      });
+      expect(submitDefaultPrevented).toBe(true);
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("|1");
+
+      // CJK IME guard on raw HTML <input type="text">
+      const input = el.querySelector('[data-testid="ime-input"]') as HTMLInputElement;
+      const setNativeVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        setNativeVal.call(input, "ni");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      // Mid-composition value MUST NOT be dispatched to guest yet
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("|1");
+      expect(input.hasAttribute("data-sprout-composing")).toBe(true);
+      await act(async () => {
+        setNativeVal.call(input, "你好");
+        input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好" }));
+      });
+      expect(el.querySelector('[data-testid="summary"]')?.textContent).toBe("你好|1");
+
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // 2. Cross-card CSS/ID/keyframe isolation when two copies of the exact same cached StaticTreeSnapshot mount together
+    {
+      const sharedSnapshot: StaticTreeSnapshot = {
+        protocolVersion: 2,
+        catalogVersion: "raft-ui@1",
+        stateSeq: 0,
+        root: {
+          id: "r0",
+          tag: "div",
+          props: { id: "box", className: "chip" },
+          children: [
+            {
+              id: "s0",
+              tag: "style",
+              children: [".chip { animation: glow 1s; } #box { padding: 4px; } @keyframes glow { from { opacity: 0; } to { opacity: 1; } }"],
+            },
+            "Shared",
+          ],
+        },
+      };
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <div>
+            <div data-testid="card-a">
+              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+            </div>
+            <div data-testid="card-b">
+              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+            </div>
+          </div>,
+        );
+      });
+      const boxA = el.querySelector('[data-testid="card-a"] [id$="_box"]')!;
+      const boxB = el.querySelector('[data-testid="card-b"] [id$="_box"]')!;
+      expect(boxA.id).not.toBe(boxB.id);
+      expect(boxA.className).not.toBe(boxB.className);
+      const styleA = el.querySelector('[data-testid="card-a"] [data-sprout-content] style')!.textContent!;
+      const styleB = el.querySelector('[data-testid="card-b"] [data-sprout-content] style')!.textContent!;
+      expect(styleA).toContain(`#${boxA.id}`);
+      expect(styleB).toContain(`#${boxB.id}`);
+      expect(styleA).not.toContain(`#${boxB.id}`);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+
+    // 3. Tenny #132 note #1: Arabic short vowel (U+064E, Inherited script with scx=Arabic) + ZWNJ preserves ZWNJ, while Latin strips it
+    {
+      const arabicVowelZwnj = "م\u064e\u200cن";
+      expect(sanitizeHostDisplayText(arabicVowelZwnj, 48)).toBe(arabicVowelZwnj);
+      expect(sanitizeHostDisplayText("clo\u200csed", 48)).toBe("closed");
+    }
+
+    // 4. Tenny #132 note #2: settleConfirm catch emits RUNTIME_ERROR diagnostic via onDiagnostics
+    {
+      const voteSrc = `
+        export const catalogVersion = "raft-ui@1";
+        export const shared = {
+          vote: { kind: "perUser", value: { enum: ["A", "B"] }, aggregate: "count", write: "channelMembers", read: "all" },
+        };
+        export default function V() {
+          const v = useShared("vote");
+          return <Button data-testid="vbtn" onClick={() => v.set("A")}>Vote</Button>;
+        }
+      `;
+      const diags: Array<{ code: string; message: string }> = [];
+      let opId = "";
+      const ref = createRef<SproutViewHandle>();
+      const fakeCore: typeof sproutCore = {
+        ...sproutCore,
+        SproutRuntime: class ThrowingConfirmRuntime extends sproutCore.SproutRuntime {
+          override confirmSharedOp(): never {
+            throw new Error("simulated confirm failure");
+          }
+        },
+      };
+      const { root, el } = makeMount();
+      await act(async () => {
+        root.render(
+          <SproutView
+            ref={ref}
+            messageId="msg_r12_confirm_err"
+            source={voteSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => fakeCore}
+            onSharedOp={(op) => {
+              opId = op.opId;
+            }}
+            onDiagnostics={(list) => diags.push(...list)}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        (el.querySelector('[data-testid="vbtn"]') as HTMLButtonElement).click();
+      });
+      expect(opId).not.toBe("");
+      await act(async () => {
+        ref.current!.confirmSharedOp(opId);
+      });
+      expect(diags.some((d) => d.code === "RUNTIME_ERROR" && d.message.includes("simulated confirm failure"))).toBe(true);
       await act(async () => {
         root.unmount();
       });

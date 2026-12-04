@@ -26,7 +26,7 @@ const EMOJI_MODIFIER_RE = /\p{Emoji_Modifier}/u;
 // Malayalam, Sinhala, Myanmar, Khmer, Tibetan, Thai, Lao, Javanese, Balinese, Sundanese, etc.).
 // Latin/Greek/Cyrillic/CJK/etc. are excluded so invisible joiner homographs (e.g. `clo\u200csed`) are stripped.
 const JOINER_SCRIPT_RE =
-  /[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}\p{Script=Mandaic}\p{Script=Mongolian}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Phags_Pa}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}\p{Script=Myanmar}\p{Script=Khmer}\p{Script=Tibetan}\p{Script=Thai}\p{Script=Lao}\p{Script=Javanese}\p{Script=Balinese}\p{Script=Sundanese}\p{Script=Chakma}\p{Script=Grantha}\p{Script=Newa}\p{Script=Sharada}\p{Script=Siddham}\p{Script=Modi}\p{Script=Tirhuta}\p{Script=Kaithi}\p{Script=Saurashtra}\p{Script=Syloti_Nagri}\p{Script=Meetei_Mayek}\p{Script=Limbu}\p{Script=Lepcha}\p{Script=Tai_Tham}]/u;
+  /[\p{scx=Arabic}\p{scx=Syriac}\p{scx=Nko}\p{scx=Mandaic}\p{scx=Mongolian}\p{scx=Adlam}\p{scx=Hanifi_Rohingya}\p{scx=Phags_Pa}\p{scx=Devanagari}\p{scx=Bengali}\p{scx=Gurmukhi}\p{scx=Gujarati}\p{scx=Oriya}\p{scx=Tamil}\p{scx=Telugu}\p{scx=Kannada}\p{scx=Malayalam}\p{scx=Sinhala}\p{scx=Myanmar}\p{scx=Khmer}\p{scx=Tibetan}\p{scx=Thai}\p{scx=Lao}\p{scx=Javanese}\p{scx=Balinese}\p{scx=Sundanese}\p{scx=Chakma}\p{scx=Grantha}\p{scx=Newa}\p{scx=Sharada}\p{scx=Siddham}\p{scx=Modi}\p{scx=Tirhuta}\p{scx=Kaithi}\p{scx=Saurashtra}\p{scx=Syloti_Nagri}\p{scx=Meetei_Mayek}\p{scx=Limbu}\p{scx=Lepcha}\p{scx=Tai_Tham}]/u;
 
 function isBlankFillerCodePoint(cp: number): boolean {
   return (

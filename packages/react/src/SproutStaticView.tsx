@@ -9,7 +9,7 @@ import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
 } from "@sprout/protocol";
-import { SproutViewContext } from "./context";
+import { SproutViewContext, nextSvgScopePrefix } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
 import type { RenderStaticTreeOptions } from "./renderStaticTree";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
@@ -47,6 +47,8 @@ export interface SproutStaticViewProps {
   readonly offlineReadOnly?: boolean;
   readonly linksHeld?: boolean;
   readonly reducedMotion?: boolean;
+  /** Optional explicit host allowlist of `http(s)://origin` strings permitted on `<img src>`. */
+  readonly allowedImageOrigins?: readonly string[];
   /** Host-owned card sender/app name displayed in card overlay `sourceFooter`. */
   readonly sourceName?: string;
   /** Optional host-owned app icon displayed in card overlay `sourceFooter`. */
@@ -100,7 +102,14 @@ function StaticTreeBody({
   readonly fadeIn: boolean;
 }): ReactNode {
   const elements = renderStaticTree(rootNodes, options);
-  return <div data-sprout-hydrated-fade={fadeIn ? "" : undefined}>{elements}</div>;
+  return (
+    <div
+      className={options.scopePrefix ? `${options.scopePrefix}root` : undefined}
+      data-sprout-hydrated-fade={fadeIn ? "" : undefined}
+    >
+      {elements}
+    </div>
+  );
 }
 
 export function SproutStaticView({
@@ -112,6 +121,7 @@ export function SproutStaticView({
   offlineReadOnly = false,
   linksHeld = false,
   reducedMotion = false,
+  allowedImageOrigins,
   sourceName,
   sourceIcon,
   pendingStates,
@@ -133,6 +143,7 @@ export function SproutStaticView({
   ...frameProps
 }: SproutStaticViewProps): ReactNode {
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
+  const scopePrefix = useMemo(() => nextSvgScopePrefix(), []);
 
   // Defensively validate outer frame/snapshot shapes via data-only reads (malformed/getter input never crashes host).
   const safeFrame = isPlainRecord(frame) ? (frame as Record<string, unknown>) : null;
@@ -231,6 +242,8 @@ export function SproutStaticView({
     dispatch,
     readOnly: effectiveReadOnly,
     linksHeld,
+    scopePrefix,
+    allowedImageOrigins,
     pendingNodeIds: resolvedPendingNodes,
     stagePendingNodeIds: resolvedStagePendingNodes,
     inlineDelayedRemoves,

@@ -1,26 +1,43 @@
 /**
- * Strict Tier 1 V2 VNode sanitizer backed by `@sprout/protocol` whitelist policies.
+ * Strict Sprout V2 VNode sanitizer backed by `@sprout/protocol` public allowlists.
  *
  * Security invariants:
- * - Zero arbitrary HTML tags, zero `<style>`, zero `style={{}}` objects, zero external URLs.
- * - Only PascalCase components registered in the mandatory `catalog: VNodeCatalogPolicy`
- *   plus controlled SVG tags (`CONTROLLED_SVG_TAGS`) with `ALLOWED_SVG_PROPS` survive.
- * - Scopes SVG `id` and local `url(#id)` references safely per surface while strictly
- *   preserving `SAFE_ID_RE` / `SAFE_LOCAL_URL_REF_RE` compliance.
- * - Every surviving root VNode emitted here is guaranteed to pass
- *   `@sprout/protocol`'s `validateVNodeTree(node, catalog, limits)` with `ok === true`.
+ * - Only allowlisted standard HTML tags (`ALLOWED_HTML_TAGS`), controlled SVG tags
+ *   (`CONTROLLED_SVG_TAGS`), and registered PascalCase catalog components survive.
+ * - `<script>`, `<iframe>`, `<object>`, `<embed>`, `<dialog>`, `<title>` outside `<svg>`,
+ *   `<input type="password">`, `popover*`, `autofocus`, `on*`, `data-sprout-*`, unsafe URLs,
+ *   and unsafe/forbidden CSS properties & at-rules are stripped with structured diagnostics.
+ * - `<style>` blocks are sanitized into canonical logical CSS (re-scoped per mount inside
+ *   `@layer sprout-guest` by `@sprout/react/static` so cached snapshots never collide).
+ * - Every surviving root VNode emitted here passes `@sprout/protocol`'s `validateVNodeTree`.
  */
 import {
+  ALLOWED_HTML_TAGS,
+  ALLOWED_INPUT_TYPES,
   ALLOWED_SVG_PROPS,
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_IDENTIFIER_NAMES,
+  ID_LIST_HTML_ATTRS,
+  MAX_STYLE_TEXT,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
   MAX_VNODE_KEYS_PER_MAP,
+  SVG_FRAGMENT_REF_TAGS,
+  TEXT_ONLY_HTML_TAGS,
+  VOID_HTML_TAGS,
   hasLoneSurrogate,
+  inlineImage,
+  isSafeHtmlAttrKey,
+  isSafeHtmlPropValue,
   isSafeHttpUrl as isProtocolSafeHttpUrl,
+  isSafeLocalHashRef,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
+  sanitizeClassName,
+  sanitizeStyleObject,
+  scopeCss,
+  scopeElementId,
+  scopeIdList,
 } from "@sprout/protocol";
 import type {
   VElement as ProtocolVElement,
@@ -32,12 +49,13 @@ import type {
   VPropPrimitive,
   VPropValue,
 } from "@sprout/protocol";
+import { checkResolvedResource, guestResourceUrl } from "./resources";
+import type { ResourcePolicy } from "./resources";
 import { isSafeHttpUrl as isCoreSafeHttpUrl } from "./types";
-import type { Diagnostic } from "./types";
+import type { Diagnostic, ResolveResource } from "./types";
 
 const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
-const SAFE_SVG_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
@@ -62,6 +80,9 @@ export interface V2SanitizeOptions {
   readonly maxDepth?: number;
   readonly maxTextLength?: number;
   readonly maxFrameTextChars?: number;
+  /** Optional host resolver for remote http(s) images (default: only bounded inline PNG/JPEG/WebP). */
+  readonly resolveResource?: ResolveResource;
+  readonly resourcePolicy?: ResourcePolicy;
 }
 
 export interface V2SurfaceFrame {
@@ -130,7 +151,13 @@ const MAX_INBOUND_DIAG_MESSAGE_LEN = 300;
 const MAX_INBOUND_DIAG_NODE_ID_LEN = 128;
 const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "id",
+  "className",
+  "href",
   "clipPath",
+  "mask",
+  "markerStart",
+  "markerMid",
+  "markerEnd",
   "fill",
   "stroke",
   "stopColor",
@@ -158,11 +185,7 @@ function sanitizeScopePrefix(raw: string): string {
 }
 
 function scopeSvgId(prefix: string, rawId: string): string | null {
-  if (!SAFE_SVG_ID_RE.test(rawId)) return null;
-  const scoped = `${prefix}${rawId}`;
-  if (scoped.length <= 64 && SAFE_SVG_ID_RE.test(scoped)) return scoped;
-  // Deterministic collision-resistant hash preserving the per-surface prefix when >64 chars.
-  return `${prefix}h_${fnvHashHex(rawId)}`;
+  return scopeElementId(prefix, rawId);
 }
 
 function sanitizeCatalogPropValue(
@@ -260,8 +283,20 @@ function sanitizeSvgPropValue(
   tag: string,
   nodeId: string,
   addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
-): VPropPrimitive | undefined {
-  // ID, clipPath, and paint attributes MUST be strings so non-string values (e.g. `id={5}`)
+): VPropValue | undefined {
+  if (key === "style") {
+    const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+    const res = sanitizeStyleObject(val, { idScope });
+    if (!res || res.truncated) {
+      addDiag("STYLE_DROPPED", `Dropped invalid style object on <${tag}>`, nodeId);
+      return undefined;
+    }
+    if (res.dropped.length > 0) {
+      addDiag("STYLE_DROPPED", `Dropped unsafe CSS property in "${res.dropped[0]!}" on <${tag}>`, nodeId);
+    }
+    return Object.keys(res.style).length > 0 ? res.style : undefined;
+  }
+  // ID, href, clipPath, mask, marker*, and paint attributes MUST be strings so non-string values
   // can never bypass per-surface ID prefixing or paint URL validation.
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof val !== "string") {
     addDiag("PROP_DROPPED", `Dropped non-string SVG prop "${key}" on <${tag}>`, nodeId);
@@ -277,6 +312,11 @@ function sanitizeSvgPropValue(
     return undefined;
   }
 
+  if (key === "className") {
+    const clean = sanitizeClassName(val);
+    return clean || undefined;
+  }
+
   if (key === "id") {
     const scoped = scopeSvgId(scopePrefix, val);
     if (!scoped) {
@@ -286,15 +326,34 @@ function sanitizeSvgPropValue(
     return scoped;
   }
 
-  if (key === "clipPath") {
+  if (key === "href") {
+    if (!SVG_FRAGMENT_REF_TAGS.has(tag) || !isSafeLocalHashRef(val.trim())) {
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG href on <${tag}> (local #id only)`, nodeId);
+      return undefined;
+    }
+    const scoped = scopeSvgId(scopePrefix, val.trim().slice(1));
+    if (!scoped) {
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG href on <${tag}>`, nodeId);
+      return undefined;
+    }
+    return `#${scoped}`;
+  }
+
+  if (
+    key === "clipPath" ||
+    key === "mask" ||
+    key === "markerStart" ||
+    key === "markerMid" ||
+    key === "markerEnd"
+  ) {
     const m = SAFE_LOCAL_URL_REF_RE.exec(val.trim());
     if (!m) {
-      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG clipPath on <${tag}>`, nodeId);
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG ${key} on <${tag}>`, nodeId);
       return undefined;
     }
     const scoped = scopeSvgId(scopePrefix, m[1]!);
     if (!scoped || `url(#${scoped})`.length > MAX_SVG_PAINT_LENGTH) {
-      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG clipPath on <${tag}>`, nodeId);
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG ${key} on <${tag}>`, nodeId);
       return undefined;
     }
     return `url(#${scoped})`;
@@ -428,6 +487,7 @@ export function sanitizeV2Frame(
     const rawTag = typeof rawTagVal === "string" ? rawTagVal : "";
 
     let isSvg = false;
+    let isHtml = false;
     let componentPolicy: VNodeComponentPolicy | null = null;
 
     if (CONTROLLED_SVG_TAGS.has(rawTag)) {
@@ -440,6 +500,16 @@ export function sanitizeV2Frame(
         return null;
       }
       isSvg = true;
+    } else if (ALLOWED_HTML_TAGS.has(rawTag)) {
+      if (inSvg) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked HTML tag <${rawTag}> inside <svg>`,
+          rawId,
+        );
+        return null;
+      }
+      isHtml = true;
     } else if (PASCAL_TAG_RE.test(rawTag) && !FORBIDDEN_IDENTIFIER_NAMES.has(rawTag)) {
       if (inSvg) {
         addDiag(
@@ -474,15 +544,54 @@ export function sanitizeV2Frame(
     } else {
       addDiag(
         "TAG_BLOCKED",
-        `Blocked disallowed tag <${rawTag || "?"}> (Tier 1 permits only registered catalog components and controlled SVG)`,
+        `Blocked disallowed tag <${rawTag || "?"}> (not in public HTML/SVG allowlist or catalog)`,
         rawId,
       );
       return null;
     }
 
+    // Special case: `<style>` is sanitized into canonical logical CSS (re-scoped per mount at render time).
+    if (isHtml && rawTag === "style") {
+      const rawStyleKids = readOwnDataProp(node, "children");
+      if (rawStyleKids === BAD_DATA_PROP || !safeIsArray(rawStyleKids)) return null;
+      let rawCss = "";
+      let kidLen = 0;
+      try {
+        kidLen = Math.min(rawStyleKids.length, maxNodes);
+      } catch {
+        kidLen = 0;
+      }
+      for (let ci = 0; ci < kidLen; ci++) {
+        const part = readOwnDataProp(rawStyleKids, ci);
+        if (typeof part === "string" && !hasLoneSurrogate(part)) {
+          rawCss += part;
+          if (rawCss.length > MAX_STYLE_TEXT) break;
+        }
+      }
+      const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+      const cleaned = scopeCss(rawCss, "", "", undefined, idScope);
+      if (cleaned.droppedCount > 0) {
+        addDiag("STYLE_DROPPED", `Dropped unsafe or forbidden CSS rule in "<style>"`, rawId);
+      }
+      if (!cleaned.css.trim()) return null;
+      return { id: rawId, tag: "style", children: [cleaned.css] };
+    }
+
     const rawPropsVal = readOwnDataProp(node, "props");
     if (rawPropsVal === BAD_DATA_PROP) return null;
     let cleanProps: Record<string, VPropValue> | undefined;
+    let blockedImage = false;
+    let imageAlt = "";
+    const setCleanProp = (k: string, val: VPropValue) => {
+      cleanProps ??= {};
+      Object.defineProperty(cleanProps, k, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    };
+
     if (isPlainRecord(rawPropsVal)) {
       const propKeys = safeOwnKeys(rawPropsVal);
       if (!propKeys) return null;
@@ -495,50 +604,174 @@ export function sanitizeV2Frame(
         return null;
       }
       for (let pi = 0; pi < propKeys.length; pi++) {
-        const k = propKeys[pi]!;
-        const v = readOwnDataProp(rawPropsVal, k);
+        const rawKey = propKeys[pi]!;
+        const v = readOwnDataProp(rawPropsVal, rawKey);
         if (v === BAD_DATA_PROP) continue;
         if (isSvg) {
+          const k = rawKey === "class" ? "className" : rawKey;
           if (!ALLOWED_SVG_PROPS.has(k) || (rawTag === "svg" && k === "transform")) {
-            addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${k}" on <${rawTag}>`, rawId);
+            addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
           const safeSvg = sanitizeSvgPropValue(k, v, scopePrefix, rawTag, rawId, addDiag);
-          if (safeSvg !== undefined) {
-            cleanProps ??= {};
-            Object.defineProperty(cleanProps, k, {
-              value: safeSvg,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+          if (safeSvg !== undefined) setCleanProp(k, safeSvg);
+        } else if (isHtml) {
+          const k = rawKey === "class" ? "className" : rawKey === "for" ? "htmlFor" : rawKey;
+          if (rawTag === "input" && k === "type") {
+            if (typeof v !== "string" || !ALLOWED_INPUT_TYPES.has(v.toLowerCase())) {
+              addDiag("TAG_BLOCKED", `Blocked disallowed <input type="${String(v)}">`, rawId);
+              return null;
+            }
+            setCleanProp("type", v.toLowerCase());
+            continue;
+          }
+          if (!isSafeHtmlAttrKey(k)) {
+            addDiag("PROP_DROPPED", `Dropped disallowed HTML attribute "${rawKey}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          if (k === "style") {
+            const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+            const res = sanitizeStyleObject(v, { idScope });
+            if (!res || res.truncated) {
+              addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
+              continue;
+            }
+            if (res.dropped.length > 0) {
+              addDiag("STYLE_DROPPED", `Dropped unsafe CSS property in "${res.dropped[0]!}" on <${rawTag}>`, rawId);
+            }
+            if (Object.keys(res.style).length > 0) setCleanProp("style", res.style);
+            continue;
+          }
+          if (k === "className") {
+            if (typeof v === "string") {
+              const cleanCls = sanitizeClassName(v);
+              if (cleanCls) setCleanProp("className", cleanCls);
+            } else {
+              addDiag("PROP_DROPPED", `Dropped non-string className on <${rawTag}>`, rawId);
+            }
+            continue;
+          }
+          if (k === "id") {
+            const scoped = typeof v === "string" ? scopeElementId(scopePrefix, v) : null;
+            if (scoped) {
+              setCleanProp("id", scoped);
+            } else {
+              addDiag("PROP_DROPPED", `Dropped invalid id on <${rawTag}>`, rawId);
+            }
+            continue;
+          }
+          if (ID_LIST_HTML_ATTRS.has(k)) {
+            if (typeof v === "string") {
+              const cleanIds = scopeIdList(v, scopePrefix);
+              if (cleanIds) setCleanProp(k, cleanIds);
+            }
+            continue;
+          }
+          if (k === "alt" && rawTag === "img" && typeof v === "string" && !hasLoneSurrogate(v)) {
+            imageAlt = v.slice(0, MAX_VNODE_STRING_PROP_LENGTH);
+            setCleanProp("alt", imageAlt);
+            continue;
+          }
+          if (k === "href" && rawTag === "a") {
+            if (typeof v === "string" && isProtocolSafeHttpUrl(v) && isCoreSafeHttpUrl(v)) {
+              setCleanProp("href", v);
+            } else if (typeof v === "string" && isSafeLocalHashRef(v)) {
+              const scoped = scopeElementId(scopePrefix, v.slice(1));
+              if (scoped) setCleanProp("href", `#${scoped}`);
+              else addDiag("RESOURCE_BLOCKED", `Blocked unsafe link URL on <a href>`, rawId);
+            } else {
+              addDiag("RESOURCE_BLOCKED", `Blocked unsafe link URL on <a href>`, rawId);
+            }
+            continue;
+          }
+          if (k === "cite") {
+            if (typeof v === "string" && isProtocolSafeHttpUrl(v) && isCoreSafeHttpUrl(v)) {
+              setCleanProp("cite", v);
+            } else {
+              addDiag("RESOURCE_BLOCKED", `Blocked unsafe cite URL on <${rawTag}>`, rawId);
+            }
+            continue;
+          }
+          if (k === "src" && rawTag === "img") {
+            if (typeof v === "string") {
+              const trimmed = v.trim();
+              const okInline = inlineImage(trimmed);
+              if (okInline) {
+                setCleanProp("src", okInline);
+                continue;
+              }
+              if (options.resolveResource) {
+                const candidate = guestResourceUrl(trimmed, options.resourcePolicy);
+                if (candidate) {
+                  const resolved = options.resolveResource(candidate, "image");
+                  const safe = checkResolvedResource(resolved, "image", options.resourcePolicy);
+                  if (safe) {
+                    setCleanProp("src", safe);
+                    continue;
+                  }
+                }
+              }
+            }
+            blockedImage = true;
+            addDiag("RESOURCE_BLOCKED", `Blocked external or unsupported image on <img src>`, rawId);
+            continue;
+          }
+          if (isSafeHtmlPropValue(rawTag, k, v)) {
+            setCleanProp(k, v as VPropValue);
+          } else {
+            addDiag("PROP_DROPPED", `Dropped invalid HTML attribute "${rawKey}" on <${rawTag}>`, rawId);
           }
         } else {
+          const k = rawKey === "class" ? "className" : rawKey;
           if (!isSafeVNodePropKey(k)) {
-            addDiag("PROP_DROPPED", `Dropped unsafe prop "${k}" on <${rawTag}>`, rawId);
+            addDiag("PROP_DROPPED", `Dropped unsafe prop "${rawKey}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
+            const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? id;
+            const res = sanitizeStyleObject(v, { idScope });
+            if (!res || res.truncated) {
+              addDiag("STYLE_DROPPED", `Dropped invalid style object on <${rawTag}>`, rawId);
+              continue;
+            }
+            if (res.dropped.length > 0) {
+              addDiag("STYLE_DROPPED", `Dropped unsafe CSS property in "${res.dropped[0]!}" on <${rawTag}>`, rawId);
+            }
+            if (Object.keys(res.style).length > 0) setCleanProp("style", res.style);
+            continue;
+          }
+          if (k === "className" && (!componentPolicy || !Object.hasOwn(componentPolicy, "className"))) {
+            if (typeof v === "string") {
+              const cleanCls = sanitizeClassName(v);
+              if (cleanCls) setCleanProp("className", cleanCls);
+            } else {
+              addDiag("PROP_DROPPED", `Dropped non-string className on <${rawTag}>`, rawId);
+            }
             continue;
           }
           if (!componentPolicy || !Object.hasOwn(componentPolicy, k)) {
-            addDiag("PROP_DROPPED", `Dropped undeclared prop "${k}" on <${rawTag}>`, rawId);
+            addDiag("PROP_DROPPED", `Dropped undeclared prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
           const propSchema = componentPolicy[k];
           if (!propSchema || Array.isArray(propSchema)) {
-            addDiag("PROP_DROPPED", `Dropped invalid schema prop "${k}" on <${rawTag}>`, rawId);
+            addDiag("PROP_DROPPED", `Dropped invalid schema prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
           const safeVal = sanitizeCatalogPropValue(k, v, propSchema as VNodePropSchema, rawTag, rawId, addDiag);
-          if (safeVal !== undefined) {
-            cleanProps ??= {};
-            Object.defineProperty(cleanProps, k, {
-              value: safeVal,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          }
+          if (safeVal !== undefined) setCleanProp(k, safeVal);
         }
       }
+    }
+
+    // Blocked `<img>` falls back cleanly to accessible alt text instead of a broken image.
+    if (isHtml && blockedImage && rawTag === "img") {
+      return {
+        id: rawId,
+        tag: "span",
+        props: { role: "img", ...(imageAlt ? { "aria-label": imageAlt } : {}) },
+        ...(imageAlt ? { children: [imageAlt] } : {}),
+      };
     }
 
     const rawEventsVal = readOwnDataProp(node, "events");
@@ -583,7 +816,7 @@ export function sanitizeV2Frame(
     const rawSlotsVal = readOwnDataProp(node, "slots");
     if (rawSlotsVal === BAD_DATA_PROP) return null;
     let cleanSlots: Record<string, ProtocolVNode[]> | undefined;
-    if (!isSvg && isPlainRecord(rawSlotsVal)) {
+    if (!isSvg && !isHtml && isPlainRecord(rawSlotsVal)) {
       const slotKeys = safeOwnKeys(rawSlotsVal);
       if (!slotKeys) return null;
       if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
@@ -641,11 +874,12 @@ export function sanitizeV2Frame(
     const rawChildrenVal = readOwnDataProp(node, "children");
     if (rawChildrenVal === BAD_DATA_PROP) return null;
     let cleanChildren: ProtocolVNode[] | undefined;
-    if (safeIsArray(rawChildrenVal)) {
+    if (safeIsArray(rawChildrenVal) && !(isHtml && VOID_HTML_TAGS.has(rawTag))) {
       const allowedChildren = Array.isArray(componentPolicy?.$children)
         ? componentPolicy.$children
         : null;
       const allowText = allowedChildren?.includes("$text") === true;
+      const textOnlyHtml = isHtml && TEXT_ONLY_HTML_TAGS.has(rawTag);
       const kids: ProtocolVNode[] = [];
       let kidLen = 0;
       try {
@@ -660,6 +894,7 @@ export function sanitizeV2Frame(
           nodes++;
           continue;
         }
+        if (textOnlyHtml && typeof child !== "string") continue;
         if (allowedChildren !== null) {
           if (typeof child === "string") {
             if (!allowText) {

@@ -880,4 +880,79 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
       root.unmount();
     });
   });
+
+  it("forwards sanitized style & scoped className on raft-ui@1 components while keeping portal overlays host-bounded", async () => {
+    mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+
+    expect(buildV2AgentGuide()).toContain("contain: layout style paint");
+
+    const styledSrc = `
+      export const catalogVersion = "raft-ui@1";
+      export default function StyledCatalogCard() {
+        return (
+          <Card className="hero-card" style={{ borderRadius: 16, viewTransitionName: "blocked" }} data-testid="styled-card">
+            <style>{\`.hero-card { padding: 10px; }\`}</style>
+            <CardContent>
+              <Stack gap="sm" className="inner-stack" style={{ backgroundColor: "rgb(1, 2, 3)" }} data-testid="styled-stack">
+                <Button className="cta" style={{ letterSpacing: "0.04em" }} data-testid="styled-btn">Action</Button>
+                <Popover
+                  title="Bounded"
+                  style={{ maxWidth: "9999px" }}
+                  className="spoof-portal"
+                  trigger={<Button data-testid="pop-t">Open</Button>}
+                  content={<Text>Inside</Text>}
+                />
+              </Stack>
+            </CardContent>
+          </Card>
+        );
+      }
+    `;
+
+    await act(async () => {
+      root.render(
+        <SproutView
+          messageId="msg_catalog_style_1d"
+          source={styledSrc}
+          sourceName="Demo App"
+          catalog={RAFT_UI_V1_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushMicrotasks();
+
+    const card = mountNode.querySelector('[data-testid="styled-card"]') as HTMLElement;
+    expect(card.className).toMatch(/sp_r\d+_c-hero-card/);
+    expect(card.style.borderRadius).toBe("16px");
+    expect(card.style.getPropertyValue("view-transition-name")).toBe("");
+
+    const stack = mountNode.querySelector('[data-testid="styled-stack"]') as HTMLElement;
+    expect(stack.className).toMatch(/sp_r\d+_c-inner-stack/);
+    expect(stack.style.backgroundColor).toBe("rgb(1, 2, 3)");
+
+    const btn = mountNode.querySelector('[data-testid="styled-btn"]') as HTMLElement;
+    expect(btn.className).toMatch(/sp_r\d+_c-cta/);
+    expect(btn.style.letterSpacing).toBe("0.04em");
+
+    // Open Popover and verify author style/className NEVER reach the PopoverContent portal or sourceFooter
+    await act(async () => {
+      (mountNode!.querySelector('[data-testid="pop-t"]') as HTMLButtonElement).click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const popOverlay = document.body.querySelector('[data-sprout-card-overlay="popover"]') as HTMLElement | null;
+    expect(popOverlay).not.toBeNull();
+    expect(popOverlay!.className).not.toContain("spoof-portal");
+    expect(popOverlay!.style.maxWidth).toContain("400px");
+    expect(popOverlay!.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Demo App");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

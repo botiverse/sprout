@@ -3,6 +3,32 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
 } from "./constants.js";
+import {
+  FORBIDDEN_CSS_PROPERTIES,
+  MAX_DATA_IMAGE_CHARS,
+  MAX_INLINE_IMAGE_PIXELS,
+  MAX_INLINE_IMAGE_SIDE,
+  MAX_STYLE_PROPS,
+  MAX_STYLE_TEXT,
+  cssPlain,
+  cssResources,
+  cssShape,
+  decodeCssEscapes,
+  extractStyleKeyframes,
+  hasUnsafeCssValue,
+  inlineImage,
+  isForbiddenCssProperty,
+  renameAnimations,
+  sanitizeStyleObject,
+  scopeCss,
+} from "./css.js";
+import type {
+  CssResources,
+  CssShape,
+  SanitizeStyleOptions,
+  SanitizeStyleResult,
+  ScopedCss,
+} from "./css.js";
 import type {
   SchemaDiagnostic,
   SchemaValidationResult,
@@ -13,12 +39,270 @@ import type {
   VNodePropSchema,
 } from "./types.js";
 import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
-export { isPlainObject };
 
-/** Controlled SVG tags permitted in Tier 1 VNode trees (no script/foreignObject/use/SMIL/image). */
+export {
+  FORBIDDEN_CSS_PROPERTIES,
+  MAX_DATA_IMAGE_CHARS,
+  MAX_INLINE_IMAGE_PIXELS,
+  MAX_INLINE_IMAGE_SIDE,
+  MAX_STYLE_PROPS,
+  MAX_STYLE_TEXT,
+  cssPlain,
+  cssResources,
+  cssShape,
+  decodeCssEscapes,
+  extractStyleKeyframes,
+  hasUnsafeCssValue,
+  inlineImage,
+  isForbiddenCssProperty,
+  isPlainObject,
+  renameAnimations,
+  sanitizeStyleObject,
+  scopeCss,
+};
+export type {
+  CssResources,
+  CssShape,
+  SanitizeStyleOptions,
+  SanitizeStyleResult,
+  ScopedCss,
+};
+
+/**
+ * Public allowlist of standard HTML tags permitted directly inside Sprout V2 cards
+ * (contained inside `[data-sprout-content]` with `contain: layout style paint`).
+ * Explicitly excludes script/iframe/object/embed/link/meta/base/portal/dialog/title/
+ * template/slot/noscript/canvas/audio/video/source/track/marquee.
+ */
+export const ALLOWED_HTML_TAGS: ReadonlySet<string> = new Set([
+  // Structure & sections
+  "div",
+  "span",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "nav",
+  "main",
+  "aside",
+  "details",
+  "summary",
+  "hr",
+  "br",
+  "wbr",
+  // Headings & typography
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "p",
+  "blockquote",
+  "pre",
+  "code",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "u",
+  "s",
+  "del",
+  "ins",
+  "mark",
+  "small",
+  "sub",
+  "sup",
+  "abbr",
+  "cite",
+  "q",
+  "time",
+  "kbd",
+  "samp",
+  "var",
+  "dfn",
+  "bdi",
+  "bdo",
+  "ruby",
+  "rt",
+  "rp",
+  "data",
+  // Lists
+  "ul",
+  "ol",
+  "li",
+  "dl",
+  "dt",
+  "dd",
+  // Tables
+  "table",
+  "thead",
+  "tbody",
+  "tfoot",
+  "tr",
+  "th",
+  "td",
+  "caption",
+  "colgroup",
+  "col",
+  // Forms & controls
+  "form",
+  "label",
+  "input",
+  "textarea",
+  "button",
+  "select",
+  "option",
+  "optgroup",
+  "fieldset",
+  "legend",
+  "output",
+  "progress",
+  "meter",
+  // Links, figures & bounded images
+  "a",
+  "img",
+  "figure",
+  "figcaption",
+  "picture",
+  // Card-scoped stylesheet (always scoped into `@layer sprout-guest`)
+  "style",
+]);
+
+/** HTML void elements that must not carry children. */
+export const VOID_HTML_TAGS: ReadonlySet<string> = new Set([
+  "br",
+  "hr",
+  "wbr",
+  "img",
+  "input",
+  "col",
+]);
+
+/** HTML elements whose children must be plain strings only. */
+export const TEXT_ONLY_HTML_TAGS: ReadonlySet<string> = new Set([
+  "style",
+  "textarea",
+  "option",
+]);
+
+/**
+ * Public allowlist of HTML attributes (plus `aria-*` matched by regex).
+ * Explicitly excludes `popover*`, `autofocus`, `contentEditable`, `formAction`, `action`,
+ * `method`, `encType`, `target`, `ping`, `download`, `srcDoc`, `nonce`, `is`,
+ * `dangerouslySetInnerHTML`, `innerHTML`, `outerHTML`, `on*`, and `data-sprout-*`.
+ */
+export const ALLOWED_HTML_ATTRS: ReadonlySet<string> = new Set([
+  // Global
+  "id",
+  "className",
+  "style",
+  "title",
+  "lang",
+  "dir",
+  "role",
+  "tabIndex",
+  "hidden",
+  "data-testid",
+  // Links & citations
+  "href",
+  "cite",
+  // Images
+  "src",
+  "alt",
+  "width",
+  "height",
+  "loading",
+  "decoding",
+  // Forms & controls
+  "type",
+  "name",
+  "value",
+  "defaultValue",
+  "checked",
+  "defaultChecked",
+  "placeholder",
+  "disabled",
+  "readOnly",
+  "required",
+  "min",
+  "max",
+  "step",
+  "minLength",
+  "maxLength",
+  "rows",
+  "cols",
+  "wrap",
+  "multiple",
+  "selected",
+  "size",
+  "htmlFor",
+  "autoComplete",
+  "inputMode",
+  "pattern",
+  "noValidate",
+  "label",
+  // Tables
+  "colSpan",
+  "rowSpan",
+  "scope",
+  "headers",
+  // Lists, details, progress, meter, time
+  "start",
+  "reversed",
+  "open",
+  "low",
+  "high",
+  "optimum",
+  "dateTime",
+]);
+
+/** Explicit `<input type="...">` allowlist (blocks `password`, `file`, `hidden`, `image`). */
+export const ALLOWED_INPUT_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "search",
+  "email",
+  "url",
+  "tel",
+  "number",
+  "range",
+  "date",
+  "time",
+  "datetime-local",
+  "month",
+  "week",
+  "color",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+]);
+
+export const ID_LIST_HTML_ATTRS: ReadonlySet<string> = new Set([
+  "htmlFor",
+  "aria-labelledby",
+  "aria-describedby",
+  "aria-controls",
+  "aria-owns",
+  "aria-activedescendant",
+  "headers",
+]);
+
+/** Controlled SVG tags permitted in V2 VNode trees (no script/foreignObject/SMIL/image/feImage). */
 export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
   "svg",
   "g",
+  "defs",
+  "symbol",
+  "use",
+  "clipPath",
+  "mask",
+  "pattern",
+  "marker",
+  "linearGradient",
+  "radialGradient",
+  "stop",
   "path",
   "circle",
   "ellipse",
@@ -28,13 +312,18 @@ export const CONTROLLED_SVG_TAGS: ReadonlySet<string> = new Set([
   "polygon",
   "text",
   "tspan",
-  "defs",
-  "linearGradient",
-  "radialGradient",
-  "stop",
-  "clipPath",
+  "textPath",
   "title",
   "desc",
+]);
+
+/** SVG tags allowed to carry a local `#id` fragment `href`. */
+export const SVG_FRAGMENT_REF_TAGS: ReadonlySet<string> = new Set([
+  "use",
+  "linearGradient",
+  "radialGradient",
+  "pattern",
+  "textPath",
 ]);
 
 /** SVG child tags that are ONLY valid inside an `<svg>` ancestor (never as HTML elements). */
@@ -45,6 +334,8 @@ export const CONTROLLED_SVG_CHILD_TAGS: ReadonlySet<string> = new Set(
 /** Explicit attribute whitelist for controlled SVG tags (no on* events, no external URL refs). */
 export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "id",
+  "className",
+  "style",
   "viewBox",
   "width",
   "height",
@@ -63,6 +354,7 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "ry",
   "d",
   "points",
+  "href",
   "fill",
   "stroke",
   "strokeWidth",
@@ -76,11 +368,26 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "fillRule",
   "clipRule",
   "clipPath",
+  "mask",
+  "markerStart",
+  "markerMid",
+  "markerEnd",
+  "patternUnits",
+  "patternContentUnits",
+  "markerWidth",
+  "markerHeight",
+  "refX",
+  "refY",
+  "orient",
+  "startOffset",
   "transform",
   "textAnchor",
   "dominantBaseline",
   "fontSize",
   "fontWeight",
+  "fontFamily",
+  "fontStyle",
+  "letterSpacing",
   "offset",
   "stopColor",
   "stopOpacity",
@@ -102,6 +409,12 @@ export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "nonce",
   "is",
   "autofocus",
+  "popover",
+  "popovertarget",
+  "popovertargetaction",
+  "contenteditable",
+  "ping",
+  "download",
 ]);
 
 const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
@@ -109,6 +422,7 @@ const SAFE_PROP_KEY_RE = /^(?:[a-zA-Z][a-zA-Z0-9]{0,47}|aria-[a-z][a-z0-9-]{0,31
 const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
+const SAFE_ELEMENT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
 const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const SAFE_NAMED_COLOR_RE = /^[a-z]{3,20}$/;
@@ -223,38 +537,571 @@ export function isSafeSvgPaintValue(raw: string, allowVarAndUrl = true): boolean
 export interface VNodeLimits {
   readonly maxDepth?: number;
   readonly maxNodes?: number;
+  /** Allow `https://` image `src` URLs in addition to bounded inline PNG/JPEG/WebP data URLs (default `false`). */
+  readonly allowExternalImageUrls?: boolean;
   readonly onTruncated?: (kind: "props" | "events" | "slots", count: number, limit: number) => void;
+}
+
+const SAFE_ARIA_ATTR_RE = /^aria-[a-z][a-z0-9-]{0,31}$/;
+const SAFE_CLASS_TOKEN_RE = /^-?[A-Za-z_][\w-]{0,63}$/;
+const SAFE_LOCAL_HASH_RE = /^#([A-Za-z_][A-Za-z0-9_-]{0,63})$/;
+const DANGEROUS_ATTR_SCHEME_RE = /(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i;
+const BUTTON_TYPES: ReadonlySet<string> = new Set(["button", "submit", "reset"]);
+const OL_TYPES: ReadonlySet<string> = new Set(["1", "a", "A", "i", "I"]);
+const DIR_VALUES: ReadonlySet<string> = new Set(["ltr", "rtl", "auto"]);
+const TH_SCOPES: ReadonlySet<string> = new Set(["row", "col", "rowgroup", "colgroup"]);
+const CITE_TAGS: ReadonlySet<string> = new Set(["blockquote", "q", "del", "ins"]);
+const READONLY_HTML_FORM_TAGS: ReadonlySet<string> = new Set([
+  "button",
+  "input",
+  "textarea",
+  "select",
+  "fieldset",
+]);
+
+export function isSafeHtmlAttrKey(key: string): boolean {
+  if (FORBIDDEN_IDENTIFIER_NAMES.has(key)) return false;
+  const lower = key.toLowerCase();
+  if (FORBIDDEN_VNODE_PROPS.has(lower) || lower.startsWith("on") || lower.startsWith("data-sprout-")) {
+    return false;
+  }
+  return ALLOWED_HTML_ATTRS.has(key) || SAFE_ARIA_ATTR_RE.test(key);
+}
+
+export function isSafeLocalHashRef(raw: string): boolean {
+  return SAFE_LOCAL_HASH_RE.test(raw);
+}
+
+export function sanitizeClassName(
+  raw: string,
+  classOf?: (name: string) => string,
+): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 2_048 || hasLoneSurrogate(raw)) {
+    return "";
+  }
+  const tokens = raw.split(/\s+/).filter((c) => SAFE_CLASS_TOKEN_RE.test(c)).slice(0, 32);
+  if (tokens.length === 0) return "";
+  return classOf ? tokens.map(classOf).join(" ") : tokens.join(" ");
+}
+
+export function scopeElementId(prefix: string, rawId: string): string | null {
+  if (typeof rawId !== "string" || !SAFE_ELEMENT_ID_RE.test(rawId)) return null;
+  if (!prefix) return rawId;
+  const scoped = `${prefix}${rawId}`;
+  if (scoped.length <= 64 && SAFE_ELEMENT_ID_RE.test(scoped)) return scoped;
+  return `${prefix}h_${computeSourceHash(rawId)}`;
+}
+
+export function scopeIdList(raw: string, prefix: string): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 1_024 || hasLoneSurrogate(raw)) {
+    return "";
+  }
+  const ids = raw.split(/\s+/).filter((id) => SAFE_ELEMENT_ID_RE.test(id)).slice(0, 16);
+  if (ids.length === 0) return "";
+  return prefix ? ids.map((id) => scopeElementId(prefix, id) ?? id).join(" ") : ids.join(" ");
+}
+
+function hasDangerousScheme(raw: string): boolean {
+  return DANGEROUS_ATTR_SCHEME_RE.test(raw.replace(/[\s\p{C}]/gu, ""));
 }
 
 const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "id",
+  "className",
+  "href",
   "clipPath",
+  "mask",
+  "markerStart",
+  "markerMid",
+  "markerEnd",
   "fill",
   "stroke",
   "stopColor",
 ]);
 
-function isSafeSvgPropValue(key: string, value: unknown): boolean {
+function isSafeSvgPropValue(key: string, value: unknown, tag?: string): boolean {
+  if (key === "style") {
+    const res = sanitizeStyleObject(value);
+    return res !== null && !res.truncated && res.dropped.length === 0;
+  }
   if (STRING_ONLY_SVG_PROPS.has(key) && typeof value !== "string") return false;
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value === "boolean") return true;
   if (typeof value !== "string") return false;
   if (value.length > 8_192 || hasLoneSurrogate(value)) return false;
 
-  if (key === "clipPath") {
+  if (key === "href") {
+    return Boolean(tag && SVG_FRAGMENT_REF_TAGS.has(tag)) && SAFE_LOCAL_HASH_RE.test(value);
+  }
+  if (
+    key === "clipPath" ||
+    key === "mask" ||
+    key === "markerStart" ||
+    key === "markerMid" ||
+    key === "markerEnd"
+  ) {
     return value.length <= MAX_SVG_PAINT_LENGTH && SAFE_LOCAL_URL_REF_RE.test(value);
   }
   if (key === "fill" || key === "stroke" || key === "stopColor") {
     return isSafeSvgPaintValue(value, true);
   }
   if (key === "id") {
-    return SAFE_ID_RE.test(value);
+    return SAFE_ELEMENT_ID_RE.test(value);
+  }
+  if (key === "className") {
+    return value.length <= 2_048;
   }
   // Reject any `url(...)` or `javascript:` outside explicit local-fragment props.
-  if (/url\s*\(/i.test(value) || /javascript\s*:/i.test(value)) {
+  if (/url\s*\(/i.test(value) || hasDangerousScheme(value)) {
     return false;
   }
   return true;
+}
+
+export function isSafeHtmlPropValue(
+  tag: string,
+  key: string,
+  value: unknown,
+  options: { readonly allowExternalImageUrls?: boolean } = {},
+): boolean {
+  if (!isSafeHtmlAttrKey(key)) return false;
+  if (key === "style") {
+    const res = sanitizeStyleObject(value);
+    return res !== null && !res.truncated && res.dropped.length === 0;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return false;
+    return (
+      key !== "href" &&
+      key !== "src" &&
+      key !== "cite" &&
+      key !== "id" &&
+      key !== "className" &&
+      key !== "type" &&
+      !ID_LIST_HTML_ATTRS.has(key)
+    );
+  }
+  if (typeof value === "boolean") {
+    return (
+      key === "disabled" ||
+      key === "readOnly" ||
+      key === "required" ||
+      key === "checked" ||
+      key === "defaultChecked" ||
+      key === "hidden" ||
+      key === "multiple" ||
+      key === "selected" ||
+      key === "open" ||
+      key === "reversed" ||
+      key === "noValidate" ||
+      key.startsWith("aria-")
+    );
+  }
+  if (typeof value !== "string") return false;
+  if (hasLoneSurrogate(value)) return false;
+  if (key === "src") {
+    if (tag !== "img") return false;
+    if (inlineImage(value) !== undefined) return true;
+    return options.allowExternalImageUrls === true && isSafeHttpUrl(value);
+  }
+  if (value.length > MAX_VNODE_STRING_PROP_LENGTH || hasDangerousScheme(value)) return false;
+  if (key === "href") {
+    return tag === "a" && (isSafeHttpUrl(value) || SAFE_LOCAL_HASH_RE.test(value));
+  }
+  if (key === "cite") {
+    return CITE_TAGS.has(tag) && isSafeHttpUrl(value);
+  }
+  if (key === "id") return SAFE_ELEMENT_ID_RE.test(value);
+  if (key === "className") return value.length <= 2_048;
+  if (ID_LIST_HTML_ATTRS.has(key)) {
+    return (
+      value.length <= 1_024 &&
+      value.split(/\s+/).filter(Boolean).every((id) => SAFE_ELEMENT_ID_RE.test(id))
+    );
+  }
+  if (key === "type") {
+    if (tag === "input") return ALLOWED_INPUT_TYPES.has(value.toLowerCase());
+    if (tag === "button") return BUTTON_TYPES.has(value.toLowerCase());
+    if (tag === "ol") return OL_TYPES.has(value);
+    return false;
+  }
+  if (key === "loading") return tag === "img" && value === "lazy";
+  if (key === "decoding") return tag === "img" && value === "async";
+  if (key === "autoComplete") return value === "off";
+  if (key === "dir") return DIR_VALUES.has(value.toLowerCase());
+  if (key === "wrap") return tag === "textarea" && (value === "soft" || value === "hard");
+  if (key === "scope") return tag === "th" && TH_SCOPES.has(value.toLowerCase());
+  return true;
+}
+
+export interface PrepareHtmlPropsOptions {
+  readonly scopePrefix: string;
+  readonly keyframes?: readonly string[];
+  readonly readOnly?: boolean;
+  readonly linksBlocked?: boolean;
+  readonly allowedImageOrigins?: readonly string[];
+}
+
+export interface PreparedHtmlProps {
+  readonly props: Record<string, unknown>;
+  readonly dropElement: boolean;
+  readonly blockedImage: boolean;
+  readonly imageAlt: string;
+  readonly isTextInput: boolean;
+}
+
+const TEXT_INPUT_TYPES_SET: ReadonlySet<string> = new Set([
+  "",
+  "text",
+  "search",
+  "email",
+  "url",
+  "tel",
+  "number",
+]);
+
+const SAFE_ORIGIN_RE = /^(https?):\/\/([^/@?#\\\s]+)(?:[/?#]|$)/i;
+
+function isAllowedExternalImage(src: string, allowedOrigins?: readonly string[]): boolean {
+  if (!allowedOrigins || allowedOrigins.length === 0 || !isSafeHttpUrl(src)) return false;
+  const m = SAFE_ORIGIN_RE.exec(src);
+  if (!m) return false;
+  const origin = `${m[1]!.toLowerCase()}://${m[2]!.toLowerCase()}`;
+  return allowedOrigins.some((o) => o.toLowerCase() === origin);
+}
+
+/**
+ * Shared single-source-of-truth HTML attribute & style preparer for DOM rendering
+ * (`@sprout/react/static` defense-in-depth). Scopes classes, IDs, local `#id` refs, and
+ * keyframes; blocks `type="password"` inputs; enforces `a[href]` and `img[src]` policies.
+ */
+export function prepareHtmlRenderProps(
+  tag: string,
+  rawProps: Record<string, unknown> | undefined,
+  opts: PrepareHtmlPropsOptions,
+): PreparedHtmlProps {
+  const out: Record<string, unknown> = {};
+  let blockedImage = false;
+  let imageAlt = "";
+  const prefix = opts.scopePrefix;
+  const classOf = (name: string) => `${prefix}c-${name}`;
+  const idScope = (id: string) => scopeElementId(prefix, id) ?? `${prefix}${id}`;
+
+  if (rawProps && isPlainObject(rawProps)) {
+    for (const [k, v] of Object.entries(rawProps)) {
+      if (!isSafeHtmlAttrKey(k)) continue;
+      if (k === "type" && tag === "input") {
+        if (typeof v !== "string" || !ALLOWED_INPUT_TYPES.has(v.toLowerCase())) {
+          return { props: {}, dropElement: true, blockedImage: false, imageAlt: "", isTextInput: false };
+        }
+        out.type = v.toLowerCase();
+        continue;
+      }
+      if (k === "style") {
+        const res = sanitizeStyleObject(v, {
+          scopePrefix: prefix,
+          idScope,
+          keyframes: opts.keyframes,
+        });
+        if (res && !res.truncated && Object.keys(res.style).length > 0) {
+          out.style = res.style;
+        }
+        continue;
+      }
+      if (k === "className") {
+        if (typeof v === "string") {
+          const scoped = sanitizeClassName(v, classOf);
+          if (scoped) out.className = scoped;
+        }
+        continue;
+      }
+      if (k === "id") {
+        if (typeof v === "string") {
+          const scoped = scopeElementId(prefix, v);
+          if (scoped) out.id = scoped;
+        }
+        continue;
+      }
+      if (ID_LIST_HTML_ATTRS.has(k)) {
+        if (typeof v === "string") {
+          const scoped = scopeIdList(v, prefix);
+          if (scoped) out[k] = scoped;
+        }
+        continue;
+      }
+      if (k === "alt" && tag === "img" && typeof v === "string" && !hasLoneSurrogate(v)) {
+        imageAlt = v.slice(0, MAX_VNODE_STRING_PROP_LENGTH);
+        out.alt = imageAlt;
+        continue;
+      }
+      if (k === "src" && tag === "img") {
+        if (typeof v === "string") {
+          if (inlineImage(v) !== undefined) {
+            out.src = v;
+          } else if (!opts.readOnly && isAllowedExternalImage(v, opts.allowedImageOrigins)) {
+            out.src = v;
+          } else {
+            blockedImage = true;
+          }
+        } else {
+          blockedImage = true;
+        }
+        continue;
+      }
+      if (k === "href" && tag === "a") {
+        if (!opts.linksBlocked && typeof v === "string") {
+          if (isSafeHttpUrl(v)) {
+            out.href = v;
+            out.target = "_blank";
+            out.rel = "noopener noreferrer";
+          } else if (SAFE_LOCAL_HASH_RE.test(v)) {
+            const scoped = scopeElementId(prefix, v.slice(1));
+            if (scoped) out.href = `#${scoped}`;
+          }
+        }
+        continue;
+      }
+      if (isSafeHtmlPropValue(tag, k, v)) {
+        out[k] = v;
+      }
+    }
+  }
+
+  if (tag === "button" && out.type === undefined) out.type = "button";
+  if (opts.readOnly && READONLY_HTML_FORM_TAGS.has(tag)) {
+    out.disabled = true;
+    out.tabIndex = -1;
+  }
+  const isTextInput =
+    tag === "textarea" ||
+    (tag === "input" && TEXT_INPUT_TYPES_SET.has(typeof out.type === "string" ? out.type : ""));
+  return { props: out, dropElement: false, blockedImage, imageAlt, isTextInput };
+}
+
+/** Pre-scans a cloned VNode tree to collect all valid `@keyframes` names from `<style>` elements. */
+export function collectVNodeStyleKeyframes(nodes: readonly VNode[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const walk = (n: VNode, depth: number) => {
+    if (depth > MAX_VNODE_DEPTH || typeof n === "string") return;
+    if (n.tag === "style" && Array.isArray(n.children)) {
+      const css = n.children.filter((c): c is string => typeof c === "string").join("");
+      for (const kf of extractStyleKeyframes(css)) {
+        if (!seen.has(kf)) {
+          seen.add(kf);
+          out.push(kf);
+        }
+      }
+      return;
+    }
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) walk(c, depth + 1);
+    }
+    if (n.slots) {
+      for (const list of Object.values(n.slots)) {
+        for (const c of list) walk(c, depth + 1);
+      }
+    }
+  };
+  for (const n of nodes) walk(n, 0);
+  return out;
+}
+
+export function measureVNodePropChars(v: unknown): number {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) {
+    let total = 0;
+    for (let i = 0; i < v.length; i++) {
+      if (typeof v[i] === "string") total += (v[i] as string).length;
+    }
+    return total;
+  }
+  if (isPlainObject(v)) {
+    let total = 0;
+    for (const sv of Object.values(v)) {
+      if (typeof sv === "string") total += sv.length;
+    }
+    return total;
+  }
+  return 0;
+}
+
+export function isVNodeParentAllowed(
+  policy: VNodeComponentPolicy,
+  parentTag: string | null,
+  ancestors: readonly string[],
+): boolean {
+  if (Array.isArray(policy.$parent) && (!parentTag || !policy.$parent.includes(parentTag))) {
+    return false;
+  }
+  if (Array.isArray(policy.$ancestor) && !policy.$ancestor.some((req) => ancestors.includes(req))) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Concatenates `<style>` string children, sanitizes & scopes them into `.${scopePrefix}root`,
+ * and wraps the result in `@layer sprout-guest { ... }` (or `""` when empty).
+ */
+export function scopeStyleChildren(
+  rawKids: readonly VNode[] | undefined,
+  scopePrefix: string,
+): string {
+  if (!rawKids) return "";
+  let rawCss = "";
+  for (let i = 0; i < rawKids.length; i++) {
+    const c = rawKids[i];
+    if (typeof c === "string") {
+      rawCss += c;
+      if (rawCss.length > MAX_STYLE_TEXT) break;
+    }
+  }
+  const classOf = (c: string) => `${scopePrefix}c-${c}`;
+  const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? `${scopePrefix}${id}`;
+  const scoped = scopeCss(rawCss, `${scopePrefix}root`, scopePrefix, classOf, idScope);
+  if (!scoped.css.trim()) return "";
+  return `@layer sprout-guest {\n${scoped.css}\n}`;
+}
+
+const SVG_URL_PROPS_SET: ReadonlySet<string> = new Set([
+  "fill",
+  "stroke",
+  "stopColor",
+  "clipPath",
+  "mask",
+  "markerStart",
+  "markerMid",
+  "markerEnd",
+]);
+
+export interface PrepareSvgPropsOptions {
+  readonly scopePrefix: string;
+  readonly keyframes?: readonly string[];
+  readonly prevalidated?: boolean;
+  readonly policy: VNodeCatalogPolicy;
+  readonly id: string;
+}
+
+/**
+ * Shared single-source-of-truth SVG prop preparer for DOM rendering (`@sprout/react/static`).
+ */
+export function prepareSvgRenderProps(
+  tag: string,
+  rawProps: Record<string, unknown> | undefined,
+  opts: PrepareSvgPropsOptions,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!rawProps || !isPlainObject(rawProps)) return out;
+  const prefix = opts.scopePrefix;
+  const classOf = (c: string) => `${prefix}c-${c}`;
+  const idScope = (id: string) => scopeElementId(prefix, id) ?? `${prefix}${id}`;
+
+  for (const [k, rawVal] of Object.entries(rawProps)) {
+    if (!ALLOWED_SVG_PROPS.has(k) || (tag === "svg" && k === "transform")) continue;
+    if (k === "style") {
+      const res = sanitizeStyleObject(rawVal, {
+        scopePrefix: prefix,
+        idScope,
+        keyframes: opts.keyframes,
+      });
+      if (res && !res.truncated && Object.keys(res.style).length > 0) out.style = res.style;
+      continue;
+    }
+    const ok =
+      opts.prevalidated ||
+      validateVNodeTree(
+        tag === "svg"
+          ? { id: opts.id, tag, props: { [k]: rawVal } }
+          : { id: "_s", tag: "svg", children: [{ id: opts.id, tag, props: { [k]: rawVal } }] },
+        opts.policy,
+      ).ok;
+    if (!ok) continue;
+    let v: unknown = rawVal;
+    if (k === "className" && typeof v === "string") {
+      const cls = sanitizeClassName(v, classOf);
+      if (!cls) continue;
+      v = cls;
+    } else if (k === "id" && typeof v === "string") {
+      const scoped = scopeElementId(prefix, v);
+      if (!scoped) continue;
+      v = scoped;
+    } else if (k === "href" && typeof v === "string") {
+      if (!SVG_FRAGMENT_REF_TAGS.has(tag) || !SAFE_LOCAL_HASH_RE.test(v.trim())) continue;
+      const scoped = scopeElementId(prefix, v.trim().slice(1));
+      if (!scoped) continue;
+      v = `#${scoped}`;
+    } else if (SVG_URL_PROPS_SET.has(k) && typeof v === "string") {
+      const m = SAFE_LOCAL_URL_REF_RE.exec(v.trim());
+      if (m) {
+        const scoped = scopeElementId(prefix, m[1]!);
+        if (!scoped) continue;
+        v = `url(#${scoped})`;
+      }
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+export interface PrepareCatalogPropsOptions {
+  readonly scopePrefix: string;
+  readonly keyframes?: readonly string[];
+  readonly prevalidated?: boolean;
+  readonly linksBlocked?: boolean;
+  readonly id: string;
+}
+
+/**
+ * Shared single-source-of-truth catalog component prop preparer (schema props + optional
+ * sanitized `style` and scoped `className`).
+ */
+export function prepareCatalogRenderProps(
+  tag: string,
+  rawProps: Record<string, unknown> | undefined,
+  schemaMap: VNodeComponentPolicy,
+  opts: PrepareCatalogPropsOptions,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!rawProps || !isPlainObject(rawProps)) return out;
+  const prefix = opts.scopePrefix;
+  const classOf = (c: string) => `${prefix}c-${c}`;
+  const idScope = (id: string) => scopeElementId(prefix, id) ?? `${prefix}${id}`;
+
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (k.startsWith("$") || !isSafeVNodePropKey(k)) continue;
+    if (k === "style" && !Object.hasOwn(schemaMap, "style")) {
+      const res = sanitizeStyleObject(v, {
+        scopePrefix: prefix,
+        idScope,
+        keyframes: opts.keyframes,
+      });
+      if (res && !res.truncated && Object.keys(res.style).length > 0) out.style = res.style;
+      continue;
+    }
+    if (k === "className" && !Object.hasOwn(schemaMap, "className")) {
+      if (typeof v === "string") {
+        const cls = sanitizeClassName(v, classOf);
+        if (cls) out.className = cls;
+      }
+      continue;
+    }
+    if (!Object.hasOwn(schemaMap, k)) continue;
+    const propSchema = schemaMap[k];
+    if (!propSchema || Array.isArray(propSchema)) continue;
+    if (propSchema === "url") {
+      if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
+    }
+    if (!opts.prevalidated) {
+      const ok = validateVNodeTree(
+        { id: opts.id, tag, props: { [k]: v } },
+        { [tag]: { [k]: propSchema } },
+      ).ok;
+      if (!ok) continue;
+    }
+    out[k] = Array.isArray(v) ? [...v] : v;
+  }
+  return out;
 }
 
 function validateCatalogPropValue(
@@ -480,6 +1327,7 @@ export function validateVNodeTree(
     }
 
     let isSvgTag = false;
+    let isHtmlTag = false;
     let componentPolicy: VNodeComponentPolicy | null = null;
     let validTagForAncestry: string | null = null;
 
@@ -498,6 +1346,16 @@ export function validateVNodeTree(
         });
       } else {
         isSvgTag = true;
+      }
+    } else if (ALLOWED_HTML_TAGS.has(node.tag)) {
+      if (inSvg) {
+        diagnostics.push({
+          path: `${path}.tag`,
+          code: "FORBIDDEN_VNODE_TAG",
+          message: `HTML tag "${node.tag}" is not allowed inside <svg>.`,
+        });
+      } else {
+        isHtmlTag = true;
       }
     } else if (PASCAL_TAG_RE.test(node.tag) && !FORBIDDEN_IDENTIFIER_NAMES.has(node.tag)) {
       if (inSvg) {
@@ -544,7 +1402,7 @@ export function validateVNodeTree(
       diagnostics.push({
         path: `${path}.tag`,
         code: "FORBIDDEN_VNODE_TAG",
-        message: `Tag "${node.tag}" is not allowed in Tier 1 VNode trees.`,
+        message: `Tag "${node.tag}" is not allowed in Sprout V2 VNode trees.`,
       });
     }
 
@@ -586,11 +1444,39 @@ export function validateVNodeTree(
               });
               continue;
             }
-            if (!isSafeSvgPropValue(key, val)) {
+            if (!isSafeSvgPropValue(key, val, String(node.tag))) {
               diagnostics.push({
                 path: `${path}.props.${key}`,
                 code: "INVALID_VNODE_PROP_VALUE",
                 message: `SVG prop "${key}" has an unsafe or unsupported value.`,
+              });
+            }
+          } else if (isHtmlTag) {
+            if (node.tag === "style") {
+              diagnostics.push({
+                path: `${path}.props.${key}`,
+                code: "FORBIDDEN_VNODE_PROP",
+                message: `Props are not allowed on <style>.`,
+              });
+              continue;
+            }
+            if (!isSafeHtmlAttrKey(key)) {
+              diagnostics.push({
+                path: `${path}.props.${key}`,
+                code: "FORBIDDEN_VNODE_PROP",
+                message: `HTML attribute "${key}" is not allowed on <${String(node.tag)}>.`,
+              });
+              continue;
+            }
+            if (
+              !isSafeHtmlPropValue(String(node.tag), key, val, {
+                allowExternalImageUrls: limits.allowExternalImageUrls,
+              })
+            ) {
+              diagnostics.push({
+                path: `${path}.props.${key}`,
+                code: key === "href" || key === "src" || key === "cite" ? "UNSAFE_VNODE_URL" : "INVALID_VNODE_PROP_VALUE",
+                message: `HTML attribute "${key}" on <${String(node.tag)}> has an unsafe or unsupported value.`,
               });
             }
           } else {
@@ -603,6 +1489,28 @@ export function validateVNodeTree(
               continue;
             }
             if (!componentPolicy) {
+              continue;
+            }
+            // All registered catalog components may accept optional sanitized `style` and `className`.
+            if (key === "style" && !Object.hasOwn(componentPolicy, "style")) {
+              const res = sanitizeStyleObject(val);
+              if (!res || res.truncated || res.dropped.length > 0) {
+                diagnostics.push({
+                  path: `${path}.props.style`,
+                  code: "INVALID_VNODE_PROP_VALUE",
+                  message: `Prop "style" on <${String(node.tag)}> must be a safe CSS style object.`,
+                });
+              }
+              continue;
+            }
+            if (key === "className" && !Object.hasOwn(componentPolicy, "className")) {
+              if (typeof val !== "string" || val.length > 2_048 || hasLoneSurrogate(val)) {
+                diagnostics.push({
+                  path: `${path}.props.className`,
+                  code: "INVALID_VNODE_PROP_VALUE",
+                  message: `Prop "className" on <${String(node.tag)}> must be a valid string.`,
+                });
+              }
               continue;
             }
             if (!Object.hasOwn(componentPolicy, key)) {
@@ -684,11 +1592,11 @@ export function validateVNodeTree(
     const nextAncestors = validTagForAncestry ? [...ancestors, validTagForAncestry] : ancestors;
 
     if (node.slots !== undefined) {
-      if (isSvgTag || !isPlainObject(node.slots)) {
+      if (isSvgTag || isHtmlTag || !isPlainObject(node.slots)) {
         diagnostics.push({
           path: `${path}.slots`,
           code: "INVALID_VNODE_SLOTS",
-          message: "`slots` must be a map of slotName -> VNode[].",
+          message: "`slots` must be a map of slotName -> VNode[] on catalog components.",
         });
       } else {
         const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
@@ -756,6 +1664,44 @@ export function validateVNodeTree(
           code: "INVALID_VNODE_CHILDREN",
           message: "`children` must be an array of VNodes.",
         });
+      } else if (isHtmlTag && VOID_HTML_TAGS.has(String(node.tag)) && node.children.length > 0) {
+        diagnostics.push({
+          path: `${path}.children`,
+          code: "FORBIDDEN_VNODE_CHILD",
+          message: `Void HTML element <${String(node.tag)}> cannot have children.`,
+        });
+      } else if (isHtmlTag && TEXT_ONLY_HTML_TAGS.has(String(node.tag))) {
+        let cssCombined = "";
+        for (let i = 0; i < node.children.length; i++) {
+          if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          if (hasArrayIndexAccessor(node.children, i)) {
+            diagnostics.push({
+              path: `${path}.children[${i}]`,
+              code: "INVALID_VNODE",
+              message: `Child at index ${i} must be a plain data element.`,
+            });
+            continue;
+          }
+          const child = node.children[i];
+          if (typeof child !== "string" || hasLoneSurrogate(child)) {
+            diagnostics.push({
+              path: `${path}.children[${i}]`,
+              code: "FORBIDDEN_VNODE_CHILD",
+              message: `<${String(node.tag)}> permits plain string children only.`,
+            });
+            continue;
+          }
+          cssCombined += child;
+        }
+        if (node.tag === "style") {
+          if (cssCombined.length > MAX_STYLE_TEXT || scopeCss(cssCombined, "", "").droppedCount > 0) {
+            diagnostics.push({
+              path: `${path}.children`,
+              code: "INVALID_VNODE_STYLE",
+              message: "<style> contains unsafe, forbidden, or oversized CSS.",
+            });
+          }
+        }
       } else {
         const allowedChildren = Array.isArray(componentPolicy?.$children)
           ? componentPolicy.$children
@@ -884,19 +1830,12 @@ function clonePlainPrimitiveArray(raw: readonly unknown[]): unknown[] | null {
 
 export const MAX_VNODE_KEYS_PER_MAP = 256;
 
-/**
- * Single-pass bounded snapshot clone that converts untrusted/live JS objects into fresh plain
- * data structures, reading every property and array index at most once and rejecting any
- * getter/accessor (enumerable or non-enumerable) or over-limit (>256 keys) map to defeat
- * validate->render TOCTOU and silent key-order truncation.
- */
-export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode | null {
-  const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
-  const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
-  let nodes = 0;
-
+function snapshotVNodeWithState(
+  raw: unknown,
+  state: { nodes: number; readonly maxDepth: number; readonly maxNodes: number; readonly limits: VNodeLimits },
+): VNode | null {
   function clone(node: unknown, depth: number): VNode | null {
-    if (depth > maxDepth || ++nodes > maxNodes) return null;
+    if (depth > state.maxDepth || ++state.nodes > state.maxNodes) return null;
     if (typeof node === "string") return node;
     if (!isPlainObject(node)) return null;
     try {
@@ -913,7 +1852,7 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawProps)) return null;
         const propKeys = Object.getOwnPropertyNames(rawProps);
         if (propKeys.length > MAX_VNODE_KEYS_PER_MAP) {
-          limits.onTruncated?.("props", propKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          state.limits.onTruncated?.("props", propKeys.length, MAX_VNODE_KEYS_PER_MAP);
           return null;
         }
         const props: Record<string, unknown> = {};
@@ -925,6 +1864,24 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
           const v = desc.value;
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
             props[k] = v;
+          } else if (k === "style" && isPlainObject(v)) {
+            const styleKeys = Object.getOwnPropertyNames(v);
+            if (styleKeys.length > MAX_STYLE_PROPS) {
+              state.limits.onTruncated?.("props", styleKeys.length, MAX_STYLE_PROPS);
+              return null;
+            }
+            const clonedStyle: Record<string, string | number> = {};
+            for (let si = 0; si < styleKeys.length; si++) {
+              const sk = styleKeys[si]!;
+              const sDesc = Object.getOwnPropertyDescriptor(v, sk);
+              if (!sDesc || !("value" in sDesc)) return null;
+              if (FORBIDDEN_IDENTIFIER_NAMES.has(sk)) continue;
+              const sv = sDesc.value;
+              if (typeof sv === "string" || (typeof sv === "number" && Number.isFinite(sv))) {
+                clonedStyle[sk] = sv;
+              }
+            }
+            props.style = clonedStyle;
           } else if (Array.isArray(v)) {
             const clonedArr = clonePlainPrimitiveArray(v);
             if (clonedArr !== null) props[k] = clonedArr;
@@ -938,7 +1895,7 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawEvents)) return null;
         const evKeys = Object.getOwnPropertyNames(rawEvents);
         if (evKeys.length > MAX_VNODE_KEYS_PER_MAP) {
-          limits.onTruncated?.("events", evKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          state.limits.onTruncated?.("events", evKeys.length, MAX_VNODE_KEYS_PER_MAP);
           return null;
         }
         const events: Record<string, string> = {};
@@ -958,12 +1915,12 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
         if (!isPlainObject(rawSlots)) return null;
         const slotKeys = Object.getOwnPropertyNames(rawSlots);
         if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
-          limits.onTruncated?.("slots", slotKeys.length, MAX_VNODE_KEYS_PER_MAP);
+          state.limits.onTruncated?.("slots", slotKeys.length, MAX_VNODE_KEYS_PER_MAP);
           return null;
         }
         const slots: Record<string, VNode[]> = {};
         for (let s = 0; s < slotKeys.length; s++) {
-          if (nodes >= maxNodes) break;
+          if (state.nodes >= state.maxNodes) break;
           const slotName = slotKeys[s]!;
           const desc = Object.getOwnPropertyDescriptor(rawSlots, slotName);
           if (!desc || !("value" in desc)) return null;
@@ -971,12 +1928,12 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
           const list = desc.value;
           if (!Array.isArray(list)) continue;
           const clonedList: VNode[] = [];
-          const listLim = Math.min(list.length, maxNodes);
+          const listLim = Math.min(list.length, state.maxNodes);
           for (let i = 0; i < listLim; i++) {
-            if (nodes >= maxNodes) break;
+            if (state.nodes >= state.maxNodes) break;
             const entry = readPlainArrayItem(list, i);
             if (!entry.ok) {
-              nodes++;
+              state.nodes++;
               continue;
             }
             const c = clone(entry.value, depth + 1);
@@ -990,12 +1947,12 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
       const rawChildren = node.children;
       if (rawChildren !== undefined && Array.isArray(rawChildren)) {
         const clonedKids: VNode[] = [];
-        const kidLim = Math.min(rawChildren.length, maxNodes);
+        const kidLim = Math.min(rawChildren.length, state.maxNodes);
         for (let i = 0; i < kidLim; i++) {
-          if (nodes >= maxNodes) break;
+          if (state.nodes >= state.maxNodes) break;
           const entry = readPlainArrayItem(rawChildren, i);
           if (!entry.ok) {
-            nodes++;
+            state.nodes++;
             continue;
           }
           const c = clone(entry.value, depth + 1);
@@ -1011,6 +1968,107 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
   }
 
   return clone(raw, 0);
+}
+
+/**
+ * Single-pass bounded snapshot clone that converts untrusted/live JS objects into fresh plain
+ * data structures, reading every property and array index at most once and rejecting any
+ * getter/accessor (enumerable or non-enumerable) or over-limit (>256 keys) map to defeat
+ * validate->render TOCTOU and silent key-order truncation.
+ */
+export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode | null {
+  return snapshotVNodeWithState(raw, {
+    nodes: 0,
+    maxDepth: limits.maxDepth ?? MAX_VNODE_DEPTH,
+    maxNodes: limits.maxNodes ?? MAX_VNODE_COUNT,
+    limits,
+  });
+}
+
+/**
+ * Safely clones a top-level VNode array under one shared `maxNodes` budget and extracts all
+ * declared `@keyframes` names for style/animation scoping.
+ */
+export function snapshotVNodeList(
+  rawNodes: unknown,
+  limits: VNodeLimits = {},
+): { readonly nodes: VNode[]; readonly keyframes: string[] } {
+  const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
+  const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
+  let len = 0;
+  try {
+    if (!Array.isArray(rawNodes)) return { nodes: [], keyframes: [] };
+    len = Math.min(rawNodes.length, maxNodes);
+  } catch {
+    return { nodes: [], keyframes: [] };
+  }
+  const state = { nodes: 0, maxDepth, maxNodes, limits };
+  const out: VNode[] = [];
+  for (let i = 0; i < len && state.nodes < maxNodes; i++) {
+    const entry = readPlainArrayItem(rawNodes, i);
+    if (!entry.ok) continue;
+    const cloned = snapshotVNodeWithState(entry.value, state);
+    if (cloned !== null) out.push(cloned);
+  }
+  return { nodes: out, keyframes: collectVNodeStyleKeyframes(out) };
+}
+
+export interface StaticEventLike {
+  readonly type?: unknown;
+  readonly nativeEvent?: unknown;
+  readonly target?: unknown;
+}
+
+const STR_EV_KEYS = ["key", "code"] as const;
+const BOOL_EV_KEYS = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] as const;
+const NUM_EV_KEYS = ["button", "clientX", "clientY"] as const;
+
+/** Extracts safe scalar DOM event fields for sandbox dispatch (zero DOM/React globals). */
+export function extractVNodeEventArgument(event: StaticEventLike): {
+  readonly $event: Record<string, string | number | boolean>;
+} {
+  const f: Record<string, string | number | boolean> = {};
+  const native = (event.nativeEvent ?? {}) as Record<string, unknown>;
+  const target = event.target as { value?: unknown; checked?: unknown } | null;
+  if (typeof event.type === "string") f.type = event.type;
+  if (typeof target?.value === "string") f.value = target.value;
+  if (typeof target?.checked === "boolean") f.checked = target.checked;
+  for (const k of STR_EV_KEYS) if (typeof native[k] === "string") f[k] = native[k] as string;
+  for (const k of BOOL_EV_KEYS) if (typeof native[k] === "boolean") f[k] = native[k] as boolean;
+  for (const k of NUM_EV_KEYS) {
+    const v = native[k];
+    if (typeof v === "number" && Number.isFinite(v)) f[k] = v;
+  }
+  return { $event: f };
+}
+
+export function toVNodeSandboxArgs(args: readonly unknown[]): unknown[] {
+  return args.map((a) =>
+    a !== null &&
+    typeof a === "object" &&
+    "nativeEvent" in a &&
+    "target" in a &&
+    typeof (a as StaticEventLike).type === "string"
+      ? extractVNodeEventArgument(a as StaticEventLike)
+      : a,
+  );
+}
+
+/** Binds safe VNode `events` entries to `on<Event>` callback functions for any renderer. */
+export function bindVNodeEvents(
+  rawEvents: unknown,
+  nodeId: string,
+  dispatch?: (handlerId: string, args: readonly unknown[], sourceNodeId: string) => boolean | void,
+): Record<string, (...args: unknown[]) => boolean | void> {
+  const out: Record<string, (...args: unknown[]) => boolean | void> = {};
+  if (!dispatch || !isPlainObject(rawEvents)) return out;
+  for (const [ev, handlerId] of Object.entries(rawEvents)) {
+    if (SAFE_EVENT_KEY_RE.test(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {
+      out[`on${ev.charAt(0).toUpperCase()}${ev.slice(1)}`] = (...args: unknown[]) =>
+        dispatch(handlerId, toVNodeSandboxArgs(args), nodeId);
+    }
+  }
+  return out;
 }
 
 export function collectVNodeIds(root: VNode): string[] {

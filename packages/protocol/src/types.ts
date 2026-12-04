@@ -471,7 +471,8 @@ export type SchemaValidationResult =
 /* -------------------------------------------------------------------------- */
 
 export type VPropPrimitive = string | number | boolean | null;
-export type VPropValue = VPropPrimitive | readonly VPropPrimitive[];
+export type VStyleObject = Readonly<Record<string, string | number>>;
+export type VPropValue = VPropPrimitive | readonly VPropPrimitive[] | VStyleObject;
 
 export type VNode = string | VElement;
 

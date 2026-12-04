@@ -116,6 +116,8 @@ type Slots = Readonly<Record<string, ReactNode>>;
 type BaseProps = {
   children?: ReactNode;
   slots?: Slots;
+  className?: string;
+  style?: CSSProperties;
   "data-testid"?: string;
 };
 
@@ -225,11 +227,14 @@ const Stack = ({
   gap = "md",
   align = "stretch",
   padding = "none",
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { gap?: string; align?: string; padding?: string }) => (
   <div
     data-testid={testId}
+    className={className}
     style={{
       display: "flex",
       minWidth: 0,
@@ -237,6 +242,7 @@ const Stack = ({
       gap: GAP_PX[gap] ?? 12,
       alignItems: ALIGN_CSS[align] ?? "stretch",
       padding: GAP_PX[padding] ?? 0,
+      ...style,
     }}
   >
     {children}
@@ -249,6 +255,8 @@ const Row = ({
   justify = "start",
   wrap,
   stackBelow,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & {
@@ -261,6 +269,7 @@ const Row = ({
   <div
     data-testid={testId}
     data-sprout-row-stack={stackBelow}
+    className={className}
     style={{
       display: "flex",
       minWidth: 0,
@@ -269,6 +278,7 @@ const Row = ({
       gap: GAP_PX[gap] ?? 8,
       alignItems: ALIGN_CSS[align] ?? "center",
       justifyContent: JUSTIFY_CSS[justify] ?? "flex-start",
+      ...style,
     }}
   >
     {children}
@@ -279,6 +289,8 @@ const Grid = ({
   columns = 2,
   gap = "md",
   minItemWidth = 140,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { columns?: number; gap?: string; minItemWidth?: number }) => {
@@ -291,11 +303,13 @@ const Grid = ({
   return (
     <div
       data-testid={testId}
+      className={className}
       style={{
         display: "grid",
         minWidth: 0,
         gap: px,
         gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${col}), 1fr))`,
+        ...style,
       }}
     >
       {children}
@@ -308,11 +322,14 @@ const Box = ({
   surface = "transparent",
   bordered,
   clip,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { padding?: string; surface?: string; bordered?: boolean; clip?: boolean }) => (
   <div
     data-testid={testId}
+    className={className}
     style={{
       minWidth: 0,
       padding: GAP_PX[padding] ?? 0,
@@ -325,6 +342,7 @@ const Box = ({
       border: bordered ? "1px solid var(--sprout-border)" : undefined,
       borderRadius: bordered || surface !== "transparent" ? "var(--sprout-radius, 8px)" : undefined,
       overflow: clip ? "hidden" : undefined,
+      ...style,
     }}
   >
     {children}
@@ -339,6 +357,8 @@ const V2Text = ({
   weight = "regular",
   mono,
   truncate,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & {
@@ -350,6 +370,7 @@ const V2Text = ({
 }) => (
   <span
     data-testid={testId}
+    className={className}
     style={{
       overflowWrap: truncate ? undefined : "anywhere",
       fontSize: TEXT_SIZE_PX[size] ?? 14,
@@ -365,6 +386,7 @@ const V2Text = ({
             minWidth: 0,
           }
         : null),
+      ...style,
     }}
   >
     {children}
@@ -373,6 +395,8 @@ const V2Text = ({
 
 const V2Heading = ({
   level = 2,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { level?: number }) => {
@@ -381,7 +405,8 @@ const V2Heading = ({
   return (
     <Tag
       data-testid={testId}
-      style={{ margin: 0, fontWeight: 700, lineHeight: 1.25, fontSize: HEADING_PX[idx] }}
+      className={className}
+      style={{ margin: 0, fontWeight: 700, lineHeight: 1.25, fontSize: HEADING_PX[idx], ...style }}
     >
       {children}
     </Tag>
@@ -393,6 +418,8 @@ const V2Status = ({
   presence,
   size,
   label,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
 }: BaseProps & {
@@ -407,6 +434,8 @@ const V2Status = ({
       variant={variant}
       presence={presence}
       size={size}
+      className={!label ? className : undefined}
+      style={!label ? style : undefined}
       aria-label={!label ? (ariaLabel ?? presence ?? variant ?? "Status") : undefined}
       data-testid={!label ? testId : undefined}
     />
@@ -415,7 +444,8 @@ const V2Status = ({
   return (
     <span
       data-testid={testId}
-      style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}
+      className={className}
+      style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, ...style }}
     >
       {dot}
       <span>{label}</span>
@@ -427,6 +457,8 @@ const V2Avatar = ({
   name = "",
   size = "md",
   type = "human",
+  className,
+  style,
   "data-testid": testId,
 }: BaseProps & {
   name?: string;
@@ -440,7 +472,14 @@ const V2Avatar = ({
     .map((w) => w.charAt(0).toUpperCase())
     .join("");
   return (
-    <Avatar size={size} type={type} aria-label={name || undefined} data-testid={testId}>
+    <Avatar
+      size={size}
+      type={type}
+      className={className}
+      style={style}
+      aria-label={name || undefined}
+      data-testid={testId}
+    >
       <AvatarFallback>{initials || undefined}</AvatarFallback>
     </Avatar>
   );
@@ -452,6 +491,8 @@ const V2Banner = ({
   title,
   description,
   slots,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & {
@@ -460,7 +501,7 @@ const V2Banner = ({
   title?: string;
   description?: string;
 }) => (
-  <Banner status={status} size={size} data-testid={testId}>
+  <Banner status={status} size={size} className={className} style={style} data-testid={testId}>
     {title ? <BannerTitle>{title}</BannerTitle> : null}
     {description || children ? (
       <BannerDescription>{description ?? children}</BannerDescription>
@@ -473,10 +514,12 @@ const V2EmptyState = ({
   title,
   description,
   slots,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { title?: string; description?: string }) => (
-  <EmptyState data-testid={testId}>
+  <EmptyState className={className} style={style} data-testid={testId}>
     <EmptyStateContent>
       {title ? <EmptyStateTitle>{title}</EmptyStateTitle> : null}
       {description || children ? (
@@ -494,6 +537,8 @@ const V2Progress = ({
   showValue,
   variant,
   size,
+  className,
+  style,
   "data-testid": testId,
 }: BaseProps & {
   value?: number;
@@ -511,6 +556,8 @@ const V2Progress = ({
       max={safeMax}
       variant={variant}
       size={size}
+      className={className}
+      style={style}
       aria-label={label ?? "Progress"}
       data-testid={testId}
     >
@@ -531,6 +578,8 @@ const V2Link = ({
   href,
   variant,
   onClick,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -545,7 +594,12 @@ const V2Link = ({
   if (!href) {
     if (readOnly) {
       return (
-        <span data-testid={testId} data-sprout-readonly-control="link" style={READONLY_VALUE_STYLE}>
+        <span
+          data-testid={testId}
+          data-sprout-readonly-control="link"
+          className={className}
+          style={{ ...READONLY_VALUE_STYLE, ...style }}
+        >
           {children}
         </span>
       );
@@ -553,6 +607,8 @@ const V2Link = ({
     return (
       <TextLink
         variant={variant}
+        className={className}
+        style={style}
         aria-label={ariaLabel}
         data-testid={testId}
         onClick={!onClick ? undefined : () => onClick({ $event: { type: "click" } })}
@@ -569,6 +625,8 @@ const V2Link = ({
   return (
     <MarkdownLink
       {...link}
+      className={className}
+      style={style}
       aria-label={ariaLabel}
       data-testid={testId}
       onClick={readOnly || !onClick ? undefined : () => onClick({ $event: { type: "click" } })}
@@ -585,6 +643,8 @@ const V2Button = ({
   size,
   disabled,
   onClick,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -606,9 +666,11 @@ const V2Button = ({
         data-testid={testId}
         data-sprout-readonly-control="button"
         aria-label={ariaLabel}
+        className={className}
         style={{
           ...READONLY_VALUE_STYLE,
           fontWeight: variant === "primary" || variant === "accent" ? 600 : undefined,
+          ...style,
         }}
       >
         {children}
@@ -621,6 +683,8 @@ const V2Button = ({
       type="button"
       variant={variant}
       size={size}
+      className={className}
+      style={style}
       disabled={disabled || nodeState.stagePending}
       aria-busy={nodeState.stagePending || undefined}
       aria-label={ariaLabel}
@@ -655,6 +719,8 @@ const V2Input = ({
   onValueChange,
   onChange,
   onKeyDown,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
 }: BaseProps & {
@@ -708,6 +774,8 @@ const V2Input = ({
       type={safeType}
       maxLength={safeMaxLength}
       disabled={disabled}
+      className={className}
+      style={style}
       aria-label={ariaLabel}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
@@ -744,6 +812,8 @@ const V2Textarea = ({
   onValueChange,
   onChange,
   onKeyDown,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
 }: BaseProps & {
@@ -797,6 +867,8 @@ const V2Textarea = ({
       rows={Math.min(12, Math.max(2, Math.round(safeRows)))}
       maxLength={safeMaxLength}
       disabled={disabled}
+      className={className}
+      style={style}
       aria-label={ariaLabel}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
@@ -832,6 +904,8 @@ const V2Checkbox = ({
   shape,
   onCheckedChange,
   onChange,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -857,7 +931,8 @@ const V2Checkbox = ({
         data-sprout-readonly-control="checkbox"
         data-checked={isChecked ? "true" : "false"}
         aria-label={ariaLabel}
-        style={READONLY_ROW_STYLE}
+        className={className}
+        style={{ ...READONLY_ROW_STYLE, ...style }}
       >
         <ReadOnlyCheckMark checked={isChecked} />
         {content ? <span>{content}</span> : null}
@@ -875,6 +950,8 @@ const V2Checkbox = ({
       checked={isChecked}
       disabled={disabled}
       shape={shape}
+      className={!content && !nodeState.pending ? className : undefined}
+      style={!content && !nodeState.pending ? style : undefined}
       aria-label={ariaLabel}
       data-testid={testId}
       onCheckedChange={handleCheckedChange}
@@ -882,7 +959,7 @@ const V2Checkbox = ({
   );
   if (!content && !nodeState.pending) return box;
   return (
-    <label style={CHOICE_STYLE} data-sprout-pending={nodeState.pending ? "" : undefined}>
+    <label className={className} style={{ ...CHOICE_STYLE, ...style }} data-sprout-pending={nodeState.pending ? "" : undefined}>
       {box}
       {content ? <span>{content}</span> : null}
       <SavingHint active={nodeState.pending} />
@@ -896,6 +973,8 @@ const V2Switch = ({
   disabled,
   onCheckedChange,
   onChange,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -919,7 +998,8 @@ const V2Switch = ({
         data-sprout-readonly-control="switch"
         data-checked={isChecked ? "true" : "false"}
         aria-label={ariaLabel}
-        style={READONLY_ROW_STYLE}
+        className={className}
+        style={{ ...READONLY_ROW_STYLE, ...style }}
       >
         <ReadOnlyCheckMark checked={isChecked} />
         {content ? <span>{content}</span> : null}
@@ -936,6 +1016,8 @@ const V2Switch = ({
     <Switch
       checked={isChecked}
       disabled={disabled}
+      className={!content && !nodeState.pending ? className : undefined}
+      style={!content && !nodeState.pending ? style : undefined}
       aria-label={ariaLabel}
       data-testid={testId}
       onCheckedChange={handleCheckedChange}
@@ -943,7 +1025,7 @@ const V2Switch = ({
   );
   if (!content && !nodeState.pending) return sw;
   return (
-    <label style={CHOICE_STYLE} data-sprout-pending={nodeState.pending ? "" : undefined}>
+    <label className={className} style={{ ...CHOICE_STYLE, ...style }} data-sprout-pending={nodeState.pending ? "" : undefined}>
       {sw}
       {content ? <span>{content}</span> : null}
       <SavingHint active={nodeState.pending} />
@@ -956,6 +1038,8 @@ const V2RadioGroup = ({
   defaultValue,
   disabled,
   onValueChange,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -977,7 +1061,8 @@ const V2RadioGroup = ({
           data-testid={testId}
           data-sprout-readonly-control="radio-group"
           aria-label={ariaLabel}
-          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+          className={className}
+          style={{ display: "flex", flexDirection: "column", gap: 6, ...style }}
         >
           {children}
         </div>
@@ -987,7 +1072,7 @@ const V2RadioGroup = ({
 
   return (
     <SelectionValueContext.Provider value={selected}>
-      <div data-sprout-pending={nodeState.pending ? "" : undefined}>
+      <div className={className} style={style} data-sprout-pending={nodeState.pending ? "" : undefined}>
         <RadioGroup
           {...(value !== undefined ? { value } : { defaultValue })}
           disabled={disabled}
@@ -1007,6 +1092,8 @@ const V2RadioItem = ({
   value = "",
   label,
   disabled,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { value?: string; label?: string; disabled?: boolean }) => {
@@ -1022,7 +1109,8 @@ const V2RadioItem = ({
         data-testid={testId}
         data-sprout-readonly-control="radio-item"
         data-selected={isMine ? "true" : "false"}
-        style={READONLY_ROW_STYLE}
+        className={className}
+        style={{ ...READONLY_ROW_STYLE, ...style }}
       >
         <ReadOnlyCheckMark checked={isMine} />
         <span style={{ fontWeight: isMine ? 600 : undefined }}>{content}</span>
@@ -1035,9 +1123,17 @@ const V2RadioItem = ({
     );
   }
 
-  const radio = <RadioGroupItem value={value} disabled={disabled} data-testid={testId} />;
+  const radio = (
+    <RadioGroupItem
+      value={value}
+      disabled={disabled}
+      className={!content ? className : undefined}
+      style={!content ? style : undefined}
+      data-testid={testId}
+    />
+  );
   return content ? (
-    <label style={CHOICE_STYLE}>
+    <label className={className} style={{ ...CHOICE_STYLE, ...style }}>
       {radio}
       <span>{content}</span>
     </label>
@@ -1051,6 +1147,8 @@ const V2SegmentedControl = ({
   defaultValue,
   disabled,
   onValueChange,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -1072,7 +1170,8 @@ const V2SegmentedControl = ({
           data-testid={testId}
           data-sprout-readonly-control="segmented-control"
           aria-label={ariaLabel}
-          style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}
+          className={className}
+          style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 8, ...style }}
         >
           {children}
         </div>
@@ -1082,7 +1181,7 @@ const V2SegmentedControl = ({
 
   return (
     <SelectionValueContext.Provider value={selected}>
-      <span style={{ display: "inline-flex", alignItems: "center" }}>
+      <span className={className} style={{ display: "inline-flex", alignItems: "center", ...style }}>
         <SegmentedControl
           {...(value !== undefined ? { value } : { defaultValue })}
           disabled={disabled}
@@ -1103,6 +1202,8 @@ const V2SegmentedItem = ({
   label,
   count,
   disabled,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { value?: string; label?: string; count?: number; disabled?: boolean }) => {
@@ -1117,9 +1218,11 @@ const V2SegmentedItem = ({
         data-testid={testId}
         data-sprout-readonly-control="segmented-item"
         data-selected={isMine ? "true" : "false"}
+        className={className}
         style={{
           ...READONLY_ROW_STYLE,
           fontWeight: isMine ? 600 : undefined,
+          ...style,
         }}
       >
         <span>{label ?? children}</span>
@@ -1136,7 +1239,7 @@ const V2SegmentedItem = ({
   }
 
   return (
-    <SegmentedControlItem value={value} disabled={disabled} data-testid={testId}>
+    <SegmentedControlItem value={value} disabled={disabled} className={className} style={style} data-testid={testId}>
       <SegmentedControlLabel>{label ?? children}</SegmentedControlLabel>
       {count !== undefined ? <SegmentedControlCount>{count}</SegmentedControlCount> : null}
     </SegmentedControlItem>
@@ -1150,6 +1253,8 @@ const V2Select = ({
   disabled,
   options,
   onValueChange,
+  className,
+  style,
   "aria-label": ariaLabel,
   "data-testid": testId,
   children,
@@ -1224,7 +1329,8 @@ const V2Select = ({
       <div
         data-testid={testId}
         data-sprout-readonly-control="select"
-        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2 }}
+        className={className}
+        style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 2, ...style }}
       >
         {label ? <span style={{ fontSize: 12, color: "var(--foreground-muted, var(--sprout-fg-muted))" }}>{label}</span> : null}
         <span style={READONLY_VALUE_STYLE}>{resolvedSelected || "—"}</span>
@@ -1249,7 +1355,13 @@ const V2Select = ({
             }
       }
     >
-      <SelectTrigger id={id} aria-label={ariaLabel ?? label} data-testid={testId}>
+      <SelectTrigger
+        id={id}
+        className={!label && !nodeState.pending ? className : undefined}
+        style={!label && !nodeState.pending ? style : undefined}
+        aria-label={ariaLabel ?? label}
+        data-testid={testId}
+      >
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent
@@ -1289,7 +1401,7 @@ const V2Select = ({
   );
   if (!label && !nodeState.pending) return control;
   return (
-    <div style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4 }}>
+    <div className={className} style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4, ...style }}>
       {label ? <Label htmlFor={id}>{label}</Label> : null}
       {control}
       <SavingHint active={nodeState.pending} />
@@ -1338,12 +1450,16 @@ const V2Tabs = ({
   value,
   defaultValue,
   onValueChange,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { value?: string; defaultValue?: string; onValueChange?: Handler }) => (
   <InsideTabsContext.Provider value={true}>
     <Tabs
       {...(value !== undefined ? { value } : { defaultValue })}
+      className={className}
+      style={style}
       data-testid={testId}
       onValueChange={!onValueChange ? undefined : (v) => onValueChange(String(v))}
     >
@@ -1354,6 +1470,8 @@ const V2Tabs = ({
 
 const V2TabsList = ({
   variant,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { variant?: Parameters<typeof TabsList>[0]["variant"] }) => {
@@ -1361,7 +1479,7 @@ const V2TabsList = ({
   if (!insideTabs) return null;
   return (
     <InsideTabsListContext.Provider value={true}>
-      <TabsList variant={variant} data-testid={testId}>
+      <TabsList variant={variant} className={className} style={style} data-testid={testId}>
         {children}
       </TabsList>
     </InsideTabsListContext.Provider>
@@ -1371,6 +1489,8 @@ const V2TabsList = ({
 const V2TabsTab = ({
   value = "",
   disabled,
+  className,
+  style,
   "data-testid": testId,
   children,
 }: BaseProps & { value?: string; disabled?: boolean }) => {
@@ -1378,17 +1498,17 @@ const V2TabsTab = ({
   const insideList = useContext(InsideTabsListContext);
   if (!insideTabs || !insideList) return null;
   return (
-    <TabsTab value={value} disabled={disabled} data-testid={testId}>
+    <TabsTab value={value} disabled={disabled} className={className} style={style} data-testid={testId}>
       {children}
     </TabsTab>
   );
 };
 
-const V2TabsPanel = ({ value = "", "data-testid": testId, children }: BaseProps & { value?: string }) => {
+const V2TabsPanel = ({ value = "", className, style, "data-testid": testId, children }: BaseProps & { value?: string }) => {
   const insideTabs = useContext(InsideTabsContext);
   if (!insideTabs) return null;
   return (
-    <TabsPanel value={value} data-testid={testId}>
+    <TabsPanel value={value} className={className} style={style} data-testid={testId}>
       {children}
     </TabsPanel>
   );
@@ -1528,24 +1648,26 @@ export const RAFT_UI_V1_COMPONENTS: V2ComponentMap = {
   Row,
   Grid,
   Box,
-  Divider: ({ orientation }: { orientation?: "horizontal" | "vertical" }) => (
-    <Separator orientation={orientation} />
+  Divider: ({ orientation, className, style }: BaseProps & { orientation?: "horizontal" | "vertical" }) => (
+    <Separator orientation={orientation} className={className} style={style} />
   ),
-  Separator: ({ orientation }: { orientation?: "horizontal" | "vertical" }) => (
-    <Separator orientation={orientation} />
+  Separator: ({ orientation, className, style }: BaseProps & { orientation?: "horizontal" | "vertical" }) => (
+    <Separator orientation={orientation} className={className} style={style} />
   ),
   Text: V2Text,
   Heading: V2Heading,
   Badge: ({
     variant,
     appearance,
+    className,
+    style,
     "data-testid": testId,
     children,
   }: BaseProps & {
     variant?: Parameters<typeof Badge>[0]["variant"];
     appearance?: Parameters<typeof Badge>[0]["appearance"];
   }) => (
-    <Badge variant={variant} appearance={appearance} data-testid={testId}>
+    <Badge variant={variant} appearance={appearance} className={className} style={style} data-testid={testId}>
       {children}
     </Badge>
   ),
@@ -1554,67 +1676,93 @@ export const RAFT_UI_V1_COMPONENTS: V2ComponentMap = {
   Banner: V2Banner,
   EmptyState: V2EmptyState,
   Progress: V2Progress,
-  Skeleton: ({ variant }: { variant?: Parameters<typeof Skeleton>[0]["variant"] }) => (
-    <Skeleton variant={variant} />
+  Skeleton: ({ variant, className, style }: BaseProps & { variant?: Parameters<typeof Skeleton>[0]["variant"] }) => (
+    <Skeleton variant={variant} className={className} style={style} />
   ),
-  Spinner: ({ size }: { size?: Parameters<typeof Spinner>[0]["size"] }) => <Spinner size={size} />,
+  Spinner: ({ size, className, style }: BaseProps & { size?: Parameters<typeof Spinner>[0]["size"] }) => (
+    <Spinner size={size} className={className} style={style} />
+  ),
   Link: V2Link,
-  Card: ({ "data-testid": testId, children }: BaseProps) => <Card data-testid={testId}>{children}</Card>,
-  CardHeader: ({ "data-testid": testId, children }: BaseProps) => (
-    <CardHeader data-testid={testId}>{children}</CardHeader>
+  Card: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <Card className={className} style={style} data-testid={testId}>
+      {children}
+    </Card>
   ),
-  CardTitle: ({ "data-testid": testId, children }: BaseProps) => (
-    <CardTitle data-testid={testId}>{children}</CardTitle>
+  CardHeader: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <CardHeader className={className} style={style} data-testid={testId}>
+      {children}
+    </CardHeader>
   ),
-  CardDescription: ({ "data-testid": testId, children }: BaseProps) => (
-    <CardDescription data-testid={testId}>{children}</CardDescription>
+  CardTitle: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <CardTitle className={className} style={style} data-testid={testId}>
+      {children}
+    </CardTitle>
   ),
-  CardContent: ({ "data-testid": testId, children }: BaseProps) => (
-    <CardContent data-testid={testId}>{children}</CardContent>
+  CardDescription: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <CardDescription className={className} style={style} data-testid={testId}>
+      {children}
+    </CardDescription>
   ),
-  CardFooter: ({ "data-testid": testId, children }: BaseProps) => (
-    <CardFooter data-testid={testId}>{children}</CardFooter>
+  CardContent: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <CardContent className={className} style={style} data-testid={testId}>
+      {children}
+    </CardContent>
   ),
-  Table: ({ "data-testid": testId, children }: BaseProps) => (
-    <div style={{ minWidth: 0, overflowX: "auto" }} data-testid={testId}>
+  CardFooter: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <CardFooter className={className} style={style} data-testid={testId}>
+      {children}
+    </CardFooter>
+  ),
+  Table: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <div className={className} style={{ minWidth: 0, overflowX: "auto", ...style }} data-testid={testId}>
       <Table>{children}</Table>
     </div>
   ),
-  TableHeader: ({ "data-testid": testId, children }: BaseProps) => (
-    <TableHeader data-testid={testId}>{children}</TableHeader>
+  TableHeader: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <TableHeader className={className} style={style} data-testid={testId}>
+      {children}
+    </TableHeader>
   ),
-  TableBody: ({ "data-testid": testId, children }: BaseProps) => (
-    <TableBody data-testid={testId}>{children}</TableBody>
+  TableBody: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <TableBody className={className} style={style} data-testid={testId}>
+      {children}
+    </TableBody>
   ),
-  TableRow: ({ "data-testid": testId, children }: BaseProps) => (
-    <TableRow data-testid={testId}>{children}</TableRow>
+  TableRow: ({ className, style, "data-testid": testId, children }: BaseProps) => (
+    <TableRow className={className} style={style} data-testid={testId}>
+      {children}
+    </TableRow>
   ),
-  TableHead: ({ align, "data-testid": testId, children }: BaseProps & { align?: "left" | "right" }) => (
-    <TableHead align={align} data-testid={testId}>
+  TableHead: ({ align, className, style, "data-testid": testId, children }: BaseProps & { align?: "left" | "right" }) => (
+    <TableHead align={align} className={className} style={style} data-testid={testId}>
       {children}
     </TableHead>
   ),
-  TableCell: ({ align, "data-testid": testId, children }: BaseProps & { align?: "left" | "right" }) => (
-    <TableCell align={align} data-testid={testId}>
+  TableCell: ({ align, className, style, "data-testid": testId, children }: BaseProps & { align?: "left" | "right" }) => (
+    <TableCell align={align} className={className} style={style} data-testid={testId}>
       {children}
     </TableCell>
   ),
   DescriptionList: ({
     direction,
+    className,
+    style,
     "data-testid": testId,
     children,
   }: BaseProps & { direction?: Parameters<typeof DescriptionList>[0]["direction"] }) => (
-    <DescriptionList direction={direction} data-testid={testId}>
+    <DescriptionList direction={direction} className={className} style={style} data-testid={testId}>
       {children}
     </DescriptionList>
   ),
   DescriptionItem: ({
     term,
     detail,
+    className,
+    style,
     "data-testid": testId,
     children,
   }: BaseProps & { term?: string; detail?: string }) => (
-    <DescriptionItem data-testid={testId}>
+    <DescriptionItem className={className} style={style} data-testid={testId}>
       {term ? <DescriptionTerm>{term}</DescriptionTerm> : null}
       <DescriptionDetails>{detail ?? children}</DescriptionDetails>
     </DescriptionItem>

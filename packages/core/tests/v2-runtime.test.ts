@@ -479,7 +479,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       export default function SlotAndSvgCard() {
         const [clicks, setClicks] = useState(0);
         return (
-          <Card title="Slots" style={{ color: "red" }}>
+          <Card title="Slots" style={{ color: "red" }} extraProp="dropped">
             <Popover
               placement="bottom"
               trigger={<Button variant="secondary" onClick={() => setClicks(clicks + 1)}>Trigger {clicks}</Button>}
@@ -498,7 +498,10 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
               </defs>
               <circle cx={12} cy={12} r={10} fill="url(#accentGrad)" />
             </svg>
-            <div>Forbidden raw HTML</div>
+            <div className="note" style={{ display: "flex", gap: 4 }}>Allowed HTML</div>
+            <iframe src="https://evil.example" />
+            <dialog open>No modal</dialog>
+            <input type="password" placeholder="Secret" />
             <UnknownWidget foo="bar" />
             <Button href="javascript:alert(1)">BadLink</Button>
           </Card>
@@ -2781,5 +2784,129 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const t0 = performance.now();
     sanitizeV2Frame({ revision: 1, root: [{ id: "a", tag: "Card", children: sparse }] }, opts);
     expect(performance.now() - t0).toBeLessThan(1000);
+  });
+
+  it("supports Phase 1D HTML/CSS/SVG + inline PNG + catalog style/className while blocking unsafe tags/CSS/resources", () => {
+    const TINY_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    const src = `
+      export default function HtmlCssCard() {
+        const [val, setVal] = useState("hello");
+        return (
+          <Card title="Styled" className="outer" style={{ borderRadius: 14, viewTransitionName: "root" }}>
+            <style>{\`
+              :root { --chip: #2563eb; }
+              .hero { color: var(--chip); animation: pop 1s ease; }
+              #target { padding: 8px; anchor-name: --bad; }
+              @keyframes pop { from { opacity: 0; } to { opacity: 1; } }
+              @import url("https://evil.test/a.css");
+            \`}</style>
+            <div id="target" className="hero" popover="auto" style={{ display: "grid", gap: 6, backgroundImage: "url(https://evil.test/x.png)" }}>
+              <label htmlFor="target">Field</label>
+              <a href="#target">Jump</a>
+              <input type="text" value={val} onChange={(e) => setVal(e.value ?? "")} />
+              <input type="password" placeholder="blocked" />
+              <dialog open>Modal spoof</dialog>
+              <title>Document title hijack</title>
+              <img src="${TINY_PNG}" alt="inline ok" width={1} height={1} />
+              <img src="https://evil.test/blocked.png" alt="Blocked photo" />
+              <svg viewBox="0 0 24 24">
+                <defs><g id="ic"><circle cx={12} cy={12} r={8} /></g></defs>
+                <title>SVG accessible title</title>
+                <use href="#ic" fill="currentColor" />
+              </svg>
+            </div>
+          </Card>
+        );
+      }
+    `;
+
+    const rt = new SproutRuntime({
+      messageId: "msg_html_css_1d",
+      scopeId: "s1d_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+    });
+    const res = rt.updateSource(src);
+    expect(res.error).toBeUndefined();
+    expect(res.frame).not.toBeNull();
+
+    // Emitted VNode tree MUST pass protocol `validateVNodeTree` cleanly
+    for (const node of res.frame!.root) {
+      const check = validateVNodeTree(node, TEST_CATALOG);
+      expect(check, JSON.stringify(check.diagnostics)).toEqual({ ok: true, diagnostics: [] });
+    }
+
+    // Diagnostics record blocked password input, dialog, stray title, popover, forbidden CSS, and blocked image
+    expect(res.diagnostics.some((d) => d.code === "TAG_BLOCKED" && d.message.includes("password"))).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "TAG_BLOCKED" && d.message.includes("dialog"))).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "TAG_BLOCKED" && d.message.includes("title"))).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "PROP_DROPPED" && d.message.includes("popover"))).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "STYLE_DROPPED")).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "RESOURCE_BLOCKED")).toBe(true);
+
+    // Card custom className + sanitized style (viewTransitionName dropped, borderRadius kept)
+    const card = findV2ByTag(res.frame!.root, "Card")!;
+    expect(card.props?.className).toBe("outer");
+    expect(card.props?.style).toEqual({ borderRadius: 14 });
+
+    // `<style>` sanitized (no @import / anchor-name), `#target` consistently scoped with HTML id/htmlFor/href
+    const styleEl = findV2ByTag(res.frame!.root, "style")!;
+    const cssText = textContent(styleEl);
+    expect(cssText).toContain("#s1d_target { padding: 8px }");
+    expect(cssText).not.toContain("@import");
+    expect(cssText).not.toContain("anchor-name");
+
+    const divEl = findV2ByTag(res.frame!.root, "div")!;
+    expect(divEl.props?.id).toBe("s1d_target");
+    expect(divEl.props?.popover).toBeUndefined();
+    expect(divEl.props?.style).toEqual({ display: "grid", gap: 6 });
+    expect(findV2ByTag(res.frame!.root, "label")!.props?.htmlFor).toBe("s1d_target");
+    expect(findV2ByTag(res.frame!.root, "a")!.props?.href).toBe("#s1d_target");
+
+    // Inline PNG survived; blocked external image degraded to accessible `<span role="img" aria-label="...">`
+    const imgs = collectV2ByTag(res.frame!.root, "img");
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]!.props?.src).toBe(TINY_PNG);
+    const spans = collectV2ByTag(res.frame!.root, "span");
+    expect(spans.some((s) => s.props?.role === "img" && s.props?.["aria-label"] === "Blocked photo")).toBe(true);
+
+    // `<dialog>` and `<input type="password">` dropped; `<title>` inside `<svg>` + `<use href="#s1d_ic">` kept
+    expect(findV2ByTag(res.frame!.root, "dialog")).toBeNull();
+    const inputs = collectV2ByTag(res.frame!.root, "input");
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.props?.type).toBe("text");
+    expect(findV2ByTag(res.frame!.root, "title")).toBeDefined();
+    expect(findV2ByTag(res.frame!.root, "use")!.props?.href).toBe("#s1d_ic");
+
+    rt.dispose();
+
+    // Host-configured `resolveResource` + `resourcePolicy` allows approved external image origin
+    const rtWithResolver = new SproutRuntime({
+      messageId: "msg_html_img_resolver",
+      scopeId: "s1r_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      resolveResource: (url) => (url.startsWith("https://cdn.raft.build/") ? url : null),
+      resourcePolicy: { origins: ["https://cdn.raft.build"] },
+    });
+    const imgRes = rtWithResolver.updateSource(`
+      export default function ImgCard() {
+        return (
+          <div>
+            <img src="https://cdn.raft.build/ok.png" alt="ok" />
+            <img src="https://evil.test/no.png" alt="no" />
+          </div>
+        );
+      }
+    `);
+    expect(imgRes.error).toBeUndefined();
+    const allowedImgs = collectV2ByTag(imgRes.frame!.root, "img");
+    expect(allowedImgs).toHaveLength(1);
+    expect(allowedImgs[0]!.props?.src).toBe("https://cdn.raft.build/ok.png");
+    rtWithResolver.dispose();
   });
 });

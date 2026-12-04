@@ -1,0 +1,196 @@
+{
+  "protocolVersion": 2,
+  "suite": "vnode",
+  "defaultCatalog": {
+    "Card": {
+      "singleLine": "boolean",
+      "href": "url",
+      "tone": { "enum": ["default", "muted", "accent"] }
+    },
+    "Popover": {
+      "side": { "enum": ["top", "bottom", "left", "right"] }
+    },
+    "Button": {
+      "variant": { "enum": ["primary", "secondary", "ghost"] },
+      "icon": { "enum": ["check", "plus", "info"] },
+      "disabled": "boolean"
+    },
+    "Text": {
+      "weight": { "enum": ["regular", "medium", "bold"] },
+      "truncate": "boolean"
+    },
+    "Link": {
+      "href": "url",
+      "label": "string"
+    },
+    "Image": {
+      "src": "url",
+      "alt": "string",
+      "width": "number",
+      "height": "number"
+    }
+  },
+  "cases": [
+    {
+      "id": "vn-01-valid-catalog-slots-and-controlled-svg",
+      "tree": {
+        "id": "n0",
+        "tag": "Card",
+        "props": { "singleLine": true, "href": "https://raft.build/docs" },
+        "children": [
+          {
+            "id": "n1",
+            "tag": "Popover",
+            "props": { "side": "bottom" },
+            "slots": {
+              "trigger": [{ "id": "n2", "tag": "Button", "props": { "icon": "info" }, "events": { "click": "h_1" }, "children": ["Info"] }],
+              "content": [{ "id": "n3", "tag": "Text", "props": { "weight": "medium" }, "children": ["Details"] }]
+            }
+          },
+          {
+            "id": "n4",
+            "tag": "svg",
+            "props": { "viewBox": "0 0 24 24", "width": 24, "height": 24, "role": "img", "aria-label": "Dot" },
+            "children": [
+              { "id": "n5", "tag": "circle", "props": { "cx": 12, "cy": 12, "r": 6, "fill": "var(--sprout-accent, #3b82f6)" } }
+            ]
+          }
+        ]
+      },
+      "expectOk": true
+    },
+    {
+      "id": "vn-02-reject-javascript-url",
+      "tree": { "id": "n0", "tag": "Link", "props": { "href": "javascript:alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-03-reject-control-char-obfuscated-url",
+      "tree": { "id": "n0", "tag": "Link", "props": { "href": "java\tscript:alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-04-reject-svg-onbegin",
+      "tree": { "id": "n0", "tag": "svg", "props": { "onbegin": "alert(1)" } },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_PROP"]
+    },
+    {
+      "id": "vn-05-reject-undeclared-nested-prop",
+      "tree": { "id": "n0", "tag": "Card", "props": { "meta": { "onClick": "evil()" } } },
+      "expectOk": false,
+      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+    },
+    {
+      "id": "vn-06-reject-tag-with-spaces",
+      "tree": { "id": "n0", "tag": "Card evil" },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_TAG"]
+    },
+    {
+      "id": "vn-07-reject-svg-foreignObject",
+      "tree": { "id": "n0", "tag": "svg", "children": [{ "id": "n1", "tag": "foreignObject" }] },
+      "expectOk": false,
+      "expectCodes": ["FORBIDDEN_VNODE_TAG"]
+    },
+    {
+      "id": "vn-08-reject-unregistered-catalog-component",
+      "tree": { "id": "n0", "tag": "Card", "children": [{ "id": "n1", "tag": "UnknownWidget" }] },
+      "expectOk": false,
+      "expectCodes": ["UNREGISTERED_VNODE_TAG"]
+    },
+    {
+      "id": "vn-09-reject-external-svg-fill-url",
+      "tree": { "id": "n0", "tag": "svg", "children": [{ "id": "n1", "tag": "rect", "props": { "fill": "url(https://evil.example/a.svg#x)" } }] },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_PROP_VALUE"]
+    },
+    {
+      "id": "vn-10-reject-unknown-velement-key",
+      "tree": { "id": "n0", "tag": "Card", "rawHtml": "<script>x</script>" },
+      "expectOk": false,
+      "expectCodes": ["UNKNOWN_VNODE_KEY"]
+    },
+    {
+      "id": "vn-11-reject-missing-catalog",
+      "catalog": null,
+      "tree": { "id": "n0", "tag": "Card" },
+      "expectOk": false,
+      "expectCodes": ["MISSING_VNODE_CATALOG"]
+    },
+    {
+      "id": "vn-12-reject-undeclared-srcSet-and-style",
+      "tree": {
+        "id": "n0",
+        "tag": "Image",
+        "props": {
+          "src": "https://raft.build/logo.png",
+          "srcSet": "https://evil.example/1x.png 1x",
+          "style": { "backgroundImage": "url(https://evil.example/track)" }
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+    },
+    {
+      "id": "vn-13-reject-data-url-on-icon-and-href",
+      "tree": {
+        "id": "n0",
+        "tag": "Card",
+        "children": [
+          { "id": "n1", "tag": "Button", "props": { "icon": "data:image/svg+xml,<svg/>" } },
+          { "id": "n2", "tag": "Link", "props": { "href": "data:text/html,<script>alert(1)</script>" } }
+        ]
+      },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_PROP_VALUE", "UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-14-reject-as-script-and-html-props",
+      "tree": {
+        "id": "n0",
+        "tag": "Text",
+        "props": { "as": "script", "html": "<img onerror=alert(1)>" }
+      },
+      "expectOk": false,
+      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+    },
+    {
+      "id": "vn-15-reject-object-under-url-prop",
+      "tree": {
+        "id": "n0",
+        "tag": "Link",
+        "props": { "href": { "toString": "javascript:alert(1)" } }
+      },
+      "expectOk": false,
+      "expectCodes": ["UNSAFE_VNODE_URL"]
+    },
+    {
+      "id": "vn-16-reject-oversized-svg-paint-redos-and-bad-var-fallback",
+      "tree": {
+        "id": "n0",
+        "tag": "svg",
+        "children": [
+          {
+            "id": "n1",
+            "tag": "rect",
+            "props": {
+              "fill": "var(--sprout-accent,                                                                                                                     !)"
+            }
+          },
+          {
+            "id": "n2",
+            "tag": "rect",
+            "props": {
+              "fill": "var(--sprout-accent, url(https://evil.example/a))"
+            }
+          }
+        ]
+      },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_PROP_VALUE"]
+    }
+  ]
+}

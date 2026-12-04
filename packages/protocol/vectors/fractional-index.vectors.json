@@ -1,0 +1,26 @@
+{
+  "protocolVersion": 2,
+  "suite": "fractional-index",
+  "alphabet": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+  "generate": [
+    { "id": "fi-01-initial", "before": null, "after": null, "expected": "a0" },
+    { "id": "fi-02-append-simple", "before": "a0", "after": null, "expected": "a1" },
+    { "id": "fi-03-append-carry-length", "before": "az", "after": null, "expected": "b00" },
+    { "id": "fi-04-prepend-cross-zero", "before": null, "after": "a0", "expected": "Zz" },
+    { "id": "fi-05-prepend-borrow-length", "before": null, "after": "Z0", "expected": "Yzz" },
+    { "id": "fi-06-between-integers-shortcut", "before": "a0", "after": "a2", "expected": "a1" },
+    { "id": "fi-07-between-adjacent-integers", "before": "a0", "after": "a1", "expected": "a0V" },
+    { "id": "fi-08-bisect-left", "before": "a0", "after": "a0V", "expected": "a0F" },
+    { "id": "fi-09-bisect-right", "before": "a0V", "after": "a1", "expected": "a0k" },
+    { "id": "fi-10-between-neg-and-zero", "before": "Zz", "after": "a0", "expected": "ZzV" },
+    { "id": "fi-11-prepend-before-fractional", "before": null, "after": "a0V", "expected": "a0" },
+    { "id": "fi-12-between-fractional-and-next-int", "before": "a0z", "after": "a1", "expected": "a0zV" }
+  ],
+  "invalid": [
+    { "id": "fi-inv-01-reversed", "before": "a1", "after": "a0" },
+    { "id": "fi-inv-02-equal", "before": "a0", "after": "a0" },
+    { "id": "fi-inv-03-trailing-zero", "before": "a00", "after": null },
+    { "id": "fi-inv-04-bad-head", "before": "0a", "after": null },
+    { "id": "fi-inv-05-empty", "before": "", "after": null }
+  ]
+}

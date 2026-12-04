@@ -17,7 +17,7 @@
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "node scripts/build.mjs --budget-only && vitest run"
   },
   "dependencies": {
     "@sprout/protocol": "workspace:*"

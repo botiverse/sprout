@@ -1337,10 +1337,12 @@ export function installGuestRuntime(G: GuestGlobal): void {
     mapForEach(timers, (t, id) => {
       if (t.raf ? !motionReduced : t.at <= nowMs) arrPush(due, id);
     });
+    let ranTimer = false;
     for (let i = 0; i < due.length; i++) {
       const id = due[i]!;
       const t = mapGet(timers, id);
       if (!t) continue;
+      ranTimer = true;
       if (t.every) t.at = nowMs + t.every;
       else mapDelete(timers, id);
       runningTimer = t.every ? id : 0;
@@ -1356,6 +1358,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     const frame = dirty && root ? renderTree() : null;
     const s: Record<string, any> = schedule();
     s.frame = frame;
+    s.ranTimer = ranTimer;
     return safeJsonStringify(s);
   });
 

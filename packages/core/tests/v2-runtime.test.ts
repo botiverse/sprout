@@ -1824,7 +1824,9 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       }
     `);
     const goBtn = findV2ByTag(r5.frame!.root, "Button")!;
-    expect(() => rt5.dispatch(goBtn.events!.click!)).toThrow("host transport hiccup");
+    const r5Disp = rt5.dispatch(goBtn.events!.click!);
+    expect(r5Disp.replayed).toBe(true);
+    expect(r5Disp.diagnostics.some((d) => d.code === "RUNTIME_ERROR" && d.message.includes("host transport hiccup"))).toBe(true);
     expect(sentOpIds).toHaveLength(1);
     expect(rt5.getPendingOps()).toHaveLength(2);
     const rejFrame = rt5.rejectSharedOp(sentOpIds[0]!, "conflict");
@@ -1998,5 +2000,410 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(lRes.diagnostics.filter((d) => d.code === "RATE_LIMITED")).toHaveLength(1);
     expect(dRes.diagnostics.filter((d) => d.code === "RATE_LIMITED")).toHaveLength(1);
     rtFlood.dispose();
+  });
+
+  it("Round 3 #2: refuses evicted click replay after any silent timer callback or post-mount re-render", () => {
+    const makeSnap = (v: number, seq: number): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq,
+      lockedStates: [],
+      states: { count: { kind: "counter", value: v, seq } },
+    });
+
+    // 2A: Hidden module variable latched during snapshot re-render (0 -> 50 -> 0, tree identical)
+    const poolA = new SandboxPool({ maxActive: 1 });
+    const opsA: SharedOpRequest[] = [];
+    const cardA = new SproutRuntime({
+      messageId: "msg_r3_s2",
+      scopeId: "r3_s2_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: poolA,
+      snapshot: makeSnap(0, 1),
+      callbacks: { onSharedOp: (op) => opsA.push(op) },
+    });
+    const fillerA = new SproutRuntime({
+      messageId: "msg_r3_s2f",
+      scopeId: "r3_s2f_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: poolA,
+    });
+    cardA.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" } };
+      let armedBig = false;
+      export default function Latched() {
+        const c = useShared("count");
+        if (c.value >= 50) armedBig = true;
+        return <Card title="Latched"><Button onClick={() => c.add(armedBig ? 1000 : 1)}>Add</Button></Card>;
+      }
+    `);
+    cardA.setViewerSnapshot(makeSnap(50, 2));
+    const fSeen = cardA.setViewerSnapshot(makeSnap(0, 3))!;
+    const btnSeen = findV2ByTag(fSeen.root, "Button")!;
+    fillerA.updateSource(`export default function F() { return <Card title="F" />; }`);
+    expect(cardA.hydrated).toBe(false);
+
+    const clickA = cardA.dispatch(btnSeen.events!.click!);
+    expect(clickA.replayed).toBe(false);
+    expect(clickA.staleFrame).toBe(true);
+    expect(opsA).toHaveLength(0);
+    poolA.disposeAll();
+
+    // 2B: Silent one-shot timer mutating module var or useRef (tick returns frame: null, count: 0, raf: false)
+    for (const variant of ["module", "ref"] as const) {
+      const poolB = new SandboxPool({ maxActive: 1 });
+      const opsB: SharedOpRequest[] = [];
+      const cardB = new SproutRuntime({
+        messageId: `msg_r3_s6_${variant}`,
+        scopeId: `r3_s6_${variant}_`,
+        catalog: TEST_CATALOG,
+        actor: AUTHOR_ACTOR,
+        pool: poolB,
+        callbacks: { onSharedOp: (op) => opsB.push(op) },
+      });
+      const fillerB = new SproutRuntime({
+        messageId: `msg_r3_s6f_${variant}`,
+        scopeId: `r3_s6f_${variant}_`,
+        catalog: TEST_CATALOG,
+        actor: AUTHOR_ACTOR,
+        pool: poolB,
+      });
+      const body =
+        variant === "module"
+          ? `let step = 100;
+             export default function SilentTimer() {
+               const c = useShared("count");
+               useEffect(() => { setTimeout(() => { step = 1; }, 10); }, []);
+               return <Card title="T"><Button onClick={() => c.add(step)}>Add</Button></Card>;
+             }`
+          : `export default function SilentTimerRef() {
+               const c = useShared("count");
+               const step = useRef(100);
+               useEffect(() => { setTimeout(() => { step.current = 1; }, 10); }, []);
+               return <Card title="T"><Button onClick={() => c.add(step.current)}>Add</Button></Card>;
+             }`;
+      const r0 = cardB.updateSource(`
+        export const shared = { count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" } };
+        ${body}
+      `);
+      const sched = cardB.schedule();
+      const tickOut = cardB.tick((sched.nextAt ?? 0) + 5);
+      expect(tickOut.frame).toBeNull();
+      expect(cardB.schedule().count).toBe(0);
+
+      const seenBtn = findV2ByTag(r0.frame!.root, "Button")!;
+      fillerB.updateSource(`export default function F() { return <Card title="F" />; }`);
+      expect(cardB.hydrated).toBe(false);
+
+      const clickB = cardB.dispatch(seenBtn.events!.click!);
+      expect(clickB.replayed, variant).toBe(false);
+      expect(clickB.staleFrame, variant).toBe(true);
+      expect(opsB, variant).toHaveLength(0);
+      poolB.disposeAll();
+    }
+  });
+
+  it("Round 3 #3 & Small #1: isolates throwing host callbacks per callback and stops flushing after dispose()", () => {
+    // #3: Throwing on 1st of 3 `onSharedOp` callbacks must NOT throw out of `dispatch()` or drop remaining ops/openLink
+    const wire: string[] = [];
+    const links: string[] = [];
+    const errorLogs: string[] = [];
+    let invocations = 0;
+
+    const rt = new SproutRuntime({
+      messageId: "msg_r3_f1",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      callbacks: {
+        onSharedOp: (w) => {
+          invocations++;
+          if (invocations === 1) throw new Error("transport hiccup");
+          wire.push(w.opId);
+        },
+        onOpenLink: (u) => links.push(u),
+        onLog: (lvl, msg) => {
+          if (lvl === "error") errorLogs.push(msg);
+        },
+      },
+    });
+    const r0 = rt.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 100, write: "channelMembers" } };
+      export default function Multi() {
+        const c = useShared("count");
+        return (
+          <Card title="M">
+            <Text>{c.value}</Text>
+            <Button onClick={() => { c.add(1); c.add(1); c.add(1); host.openLink("https://example.com/"); }}>Go</Button>
+          </Card>
+        );
+      }
+    `);
+    const goBtn = findV2ByTag(r0.frame!.root, "Button")!;
+    const res = rt.dispatch(goBtn.events!.click!);
+    expect(res.replayed).toBe(true);
+    expect(res.error).toBeUndefined();
+    expect(invocations).toBe(3);
+    expect(wire).toHaveLength(2);
+    expect(links).toEqual(["https://example.com/"]);
+    expect(rt.getPendingOps()).toHaveLength(3);
+    expect(res.diagnostics.some((d) => d.code === "RUNTIME_ERROR" && d.message.includes("transport hiccup"))).toBe(true);
+    expect(errorLogs.some((m) => m.includes("transport hiccup"))).toBe(true);
+    rt.dispose();
+
+    // Small #1: `dispose()` called during `onSharedOp` stops remaining `onSharedOp` / `onLocalOpRejected` / `onOpenLink` / `onDraft` / `onDelayedRemoveQueued`
+    const events: string[] = [];
+    let rtDisp!: SproutRuntime;
+    rtDisp = new SproutRuntime({
+      messageId: "msg_r3_d4",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      delayedRemoveMs: 5_000,
+      snapshot: {
+        protocolVersion: 2,
+        seq: 1,
+        lockedStates: [],
+        states: {
+          items: {
+            kind: "list",
+            seq: 1,
+            items: [{ id: "i1", value: { text: "one" }, owner: "u_alice", seq: 1, updatedBy: "u_alice" }],
+          },
+          count: { kind: "counter", value: 0, seq: 1 },
+        },
+      },
+      callbacks: {
+        onSharedOp: (w) => {
+          events.push(`wire:${w.state}.${w.op.type}`);
+          rtDisp.dispose();
+        },
+        onDelayedRemoveQueued: () => events.push("queued"),
+        onDraft: () => events.push("draft"),
+        onOpenLink: () => events.push("link"),
+        onLocalOpRejected: () => events.push("rejected"),
+      },
+    });
+    const rDisp = rtDisp.updateSource(`
+      export const shared = {
+        items: { kind: "list", item: { text: "string<=40" }, write: "channelMembers" },
+        count: { kind: "counter", min: 0, max: 9, write: "channelMembers" },
+      };
+      export default function DispMidFlush() {
+        const items = useShared("items");
+        const c = useShared("count");
+        return (
+          <Card title="D">
+            <Button onClick={() => {
+              c.add(1);
+              items.remove("i1");
+              host.chat.draft("d");
+              host.openLink("https://example.com/");
+              c.add(100);
+              c.add(1);
+            }}>Go</Button>
+          </Card>
+        );
+      }
+    `);
+    rtDisp.dispatch(findV2ByTag(rDisp.frame!.root, "Button")!.events!.click!);
+    expect(events).toEqual(["wire:count.add", "wire:items.remove"]);
+  });
+
+  it("Round 3 #4: scoped rollback preserves authoritative host snapshot/confirm delivered via onLog when handler throws or hangs", () => {
+    const snapT = (v: number, seq: number, tseq: number): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq,
+      lockedStates: [],
+      states: {
+        count: { kind: "counter", value: v, seq },
+        title: { kind: "field", value: `T${tseq}`, seq: tseq, updatedBy: "u_bob" },
+      },
+    });
+
+    for (const mode of ["throw", "hang"] as const) {
+      for (const via of ["snapshot", "confirm"] as const) {
+        const wire: SharedOpRequest[] = [];
+        let rt!: SproutRuntime;
+        rt = new SproutRuntime({
+          messageId: `msg_r3_a_${mode}_${via}`,
+          catalog: TEST_CATALOG,
+          actor: AUTHOR_ACTOR,
+          pool: null,
+          budgetMs: 40,
+          snapshot: snapT(5, 5, 2),
+          callbacks: {
+            onSharedOp: (w) => wire.push(w),
+            onLog: (_lvl, m) => {
+              if (m !== "deliver") return;
+              if (via === "snapshot") rt.setViewerSnapshot(snapT(50, 9, 8));
+              else rt.confirmSharedOp(wire[0]!.opId, snapT(50, 9, 8));
+            },
+          },
+        });
+        const r0 = rt.updateSource(`
+          export const shared = {
+            count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" },
+            title: { kind: "field", value: "string<=80", initial: "Init", write: "channelMembers", conflictMode: "ifSeq" },
+          };
+          export default function A() {
+            const c = useShared("count");
+            const t = useShared("title");
+            return (
+              <Card title="A">
+                <Text>{c.value}</Text>
+                <Button onClick={() => c.add(1)}>add</Button>
+                <Button onClick={() => {
+                  c.add(7);
+                  console.log("deliver");
+                  ${mode === "throw" ? 'throw new Error("boom");' : "while (true) {}"}
+                }}>fail</Button>
+                <Button onClick={() => t.set("new")}>title</Button>
+              </Card>
+            );
+          }
+        `);
+        const [addBtn, failBtn, titleBtn] = collectV2ByTag(r0.frame!.root, "Button");
+        rt.dispatch(addBtn!.events!.click!);
+        expect(rt.projectedSnapshot.seq).toBe(5);
+        expect(rt.getPendingOps()).toHaveLength(1);
+
+        const failRes = rt.dispatch(failBtn!.events!.click!);
+        expect(failRes.error?.code).toBe(mode === "throw" ? "RUNTIME_ERROR" : "INTERRUPTED");
+        // The failing dispatch's own `c.add(7)` MUST be rolled back, while the host's authoritative
+        // `seq=9, count=50, title.seq=8` (and confirm of the prior op) MUST survive!
+        const expectedVal = via === "confirm" ? 50 : 51;
+        const expectedPending = via === "confirm" ? 0 : 1;
+        expect(rt.projectedSnapshot.seq, `${mode}.${via}`).toBe(9);
+        expect((rt.projectedSnapshot.states.count as { value: number }).value, `${mode}.${via}`).toBe(expectedVal);
+        expect(rt.getPendingOps(), `${mode}.${via}`).toHaveLength(expectedPending);
+
+        if (mode === "throw") {
+          expect(textContent(findV2ByTag(failRes.frame!.root, "Text")!)).toBe(String(expectedVal));
+          rt.dispatch(titleBtn!.events!.click!);
+          const lastWire = wire[wire.length - 1]!;
+          expect(lastWire.state).toBe("title");
+          expect(lastWire.ifSeq).toBe(8);
+        } else {
+          // After INTERRUPTED sandbox invalidation, re-hydrating reflects the authoritative seq 9 state.
+          const rehyd = rt.dispatch(titleBtn!.events!.click!);
+          expect(textContent(findV2ByTag(rehyd.frame!.root, "Text")!)).toBe(String(expectedVal));
+        }
+        rt.dispose();
+      }
+    }
+  });
+
+  it("Round 3 Small #2 (2d): coalesces local-echo confirmSharedOp inside onSharedOp and enforces total per-click CPU budget", () => {
+    // Fast card emitting 16 ops with synchronous local-echo confirmSharedOp coalesces into ONE post-flush render!
+    let serverFast = createInitialSnapshot({
+      count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" },
+    });
+    let rendersFast = 0;
+    let rtFast!: SproutRuntime;
+    rtFast = new SproutRuntime({
+      messageId: "msg_r3_2d_fast",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      budgetMs: 40,
+      callbacks: {
+        onSharedOp: (w) => {
+          const applied = applySharedOp(rtFast.declaration.shared, serverFast, w, {
+            ...AUTHOR_ACTOR,
+            timestamp: 1,
+          });
+          if (applied.ok) {
+            serverFast = applied.snapshot;
+            rtFast.confirmSharedOp(
+              w.opId,
+              projectSnapshotForViewer(rtFast.declaration.shared, serverFast, {
+                viewerId: AUTHOR_ACTOR.actorId,
+                isAuthor: true,
+                isAgent: false,
+              }),
+            );
+          }
+        },
+        onLog: (_lvl, m) => {
+          if (m === "render") rendersFast++;
+        },
+      },
+    });
+    const rFast0 = rtFast.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" } };
+      export default function FastEcho() {
+        const c = useShared("count");
+        console.log("render");
+        return (
+          <Card title="F">
+            <Text>{c.value}/{c.pending ? "p" : "c"}</Text>
+            <Button onClick={() => { for (let i = 0; i < 16; i++) c.add(1); }}>Go</Button>
+          </Card>
+        );
+      }
+    `);
+    rendersFast = 0;
+    const fastRes = rtFast.dispatch(findV2ByTag(rFast0.frame!.root, "Button")!.events!.click!);
+    expect(fastRes.error).toBeUndefined();
+    expect(rtFast.getPendingOps()).toHaveLength(0);
+    expect(textContent(findV2ByTag(fastRes.frame!.root, "Text")!)).toBe("16/c");
+    // 1 optimistic render + 1 coalesced post-flush render = 2 total (NOT 17!).
+    expect(rendersFast).toBe(2);
+    rtFast.dispose();
+
+    // Adversarial card spinning 30ms per render with 16 local-echo ops stays bounded by the 40ms click budget!
+    let serverSlow = createInitialSnapshot({
+      count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" },
+    });
+    let rtSlow!: SproutRuntime;
+    rtSlow = new SproutRuntime({
+      messageId: "msg_r3_2d_slow",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      budgetMs: 40,
+      callbacks: {
+        onSharedOp: (w) => {
+          const applied = applySharedOp(rtSlow.declaration.shared, serverSlow, w, {
+            ...AUTHOR_ACTOR,
+            timestamp: 1,
+          });
+          if (applied.ok) {
+            serverSlow = applied.snapshot;
+            rtSlow.confirmSharedOp(
+              w.opId,
+              projectSnapshotForViewer(rtSlow.declaration.shared, serverSlow, {
+                viewerId: AUTHOR_ACTOR.actorId,
+                isAuthor: true,
+                isAgent: false,
+              }),
+            );
+          }
+        },
+      },
+    });
+    const rSlow0 = rtSlow.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" } };
+      let first = true;
+      export default function SlowEcho() {
+        const c = useShared("count");
+        if (!first) { const t = Date.now(); while (Date.now() - t < 30) {} }
+        first = false;
+        return (
+          <Card title="S">
+            <Text>{c.value}</Text>
+            <Button onClick={() => { for (let i = 0; i < 16; i++) c.add(1); }}>Go</Button>
+          </Card>
+        );
+      }
+    `);
+    const t0 = performance.now();
+    const slowRes = rtSlow.dispatch(findV2ByTag(rSlow0.frame!.root, "Button")!.events!.click!);
+    const elapsed = performance.now() - t0;
+    expect(slowRes.error?.code).toBe("INTERRUPTED");
+    expect(elapsed).toBeLessThan(150);
+    rtSlow.dispose();
   });
 });

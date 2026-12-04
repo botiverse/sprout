@@ -3,8 +3,12 @@ import { extractSproutDeclaration } from "./extract.js";
 import type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
 
 export interface CompileStrictOptions {
-  /** Wall-clock budget in ms enforced directly inside Sucrase's tokenizer/backtracker (default 80ms). */
-  readonly budgetMs?: number;
+  /** Deterministic parser backtracking limit (defaults to `max(4_000, floor(source.length / 4))`). */
+  readonly maxRestores?: number;
+  /** Deterministic parser token-work limit (defaults to `max(80_000, source.length * 4)`). */
+  readonly maxTokens?: number;
+  /** Deterministic transform-phase step limit (defaults to `max(120_000, source.length * 4)`). */
+  readonly maxTransformSteps?: number;
 }
 
 export function isCompileBudgetError(err: unknown): boolean {
@@ -34,7 +38,6 @@ export interface CompileSproutResult {
 }
 
 const MAX_SOURCE_BYTES = 512_000;
-const DEFAULT_COMPILE_BUDGET_MS = 80;
 const SUCRASE_PREAMBLE =
   '"use strict";Object.defineProperty(exports, "__esModule", {value: true});';
 
@@ -42,7 +45,8 @@ const DECLARATION_NAMES = ["shared", "wake", "fallbackTemplate", "catalogVersion
 
 /**
  * Pure, stateless TSX/JSX -> QuickJS-ready JavaScript compiler backed by upstream `sucrase@3.35.1`
- * instrumented at build time with hard backtracking, token-work, and wall-clock budgets.
+ * instrumented at build time with strictly deterministic, counting-only parser and transform
+ * budgets (no wall-clock gating).
  *
  * Preserves 1:1 line numbering so QuickJS stack traces map directly back to author source.
  * Emits `__h(Tag, props, ...children)` and `__F` for fragments so author variables named `h`
@@ -56,10 +60,20 @@ export function compileStrict(source: string, opts: CompileStrictOptions = {}): 
     throw new RangeError(`Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`);
   }
 
-  const budgetMs =
-    typeof opts.budgetMs === "number" && Number.isFinite(opts.budgetMs) && opts.budgetMs > 0
-      ? opts.budgetMs
-      : DEFAULT_COMPILE_BUDGET_MS;
+  const maxRestores =
+    typeof opts.maxRestores === "number" && Number.isFinite(opts.maxRestores) && opts.maxRestores > 0
+      ? Math.floor(opts.maxRestores)
+      : Math.max(4_000, Math.floor(source.length / 4));
+  const maxTokens =
+    typeof opts.maxTokens === "number" && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
+      ? Math.floor(opts.maxTokens)
+      : Math.max(80_000, source.length * 4);
+  const maxTransformSteps =
+    typeof opts.maxTransformSteps === "number" &&
+    Number.isFinite(opts.maxTransformSteps) &&
+    opts.maxTransformSteps > 0
+      ? Math.floor(opts.maxTransformSteps)
+      : Math.max(120_000, source.length * 4);
 
   const result = transformWithBudget(
     source,
@@ -73,9 +87,9 @@ export function compileStrict(source: string, opts: CompileStrictOptions = {}): 
       keepUnusedImports: true,
     },
     {
-      budgetMs,
-      maxRestores: Math.max(4_000, Math.floor(source.length / 4)),
-      maxTokens: Math.max(80_000, source.length * 4),
+      maxRestores,
+      maxTokens,
+      maxTransformSteps,
     },
   );
 

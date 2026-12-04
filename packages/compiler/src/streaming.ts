@@ -583,38 +583,32 @@ export function completeStreamingSource(partial: string): StreamCompletion {
   };
 }
 
-const STREAM_COMPILE_TOTAL_BUDGET_MS = 60;
-
 /**
  * Best-effort tolerant compilation for streaming previews.
- * Tries strict compile first, then lightweight completion, then trims trailing incomplete lines,
- * bounded by a single total wall-clock budget and failing fast on budget / stack overflow errors.
+ * Tries strict compile first, then lightweight completion, then trims trailing incomplete lines
+ * (at most 6 lines back), failing fast on deterministic compile-budget or stack-overflow errors.
  */
 export function compileTolerant(partial: string): string {
   if (typeof partial !== "string" || partial.length > MAX_STREAM_SOURCE_BYTES) return "";
-  const deadline = Date.now() + STREAM_COMPILE_TOTAL_BUDGET_MS;
-  const remainingBudget = (): number => Math.max(1, deadline - Date.now());
 
   try {
-    return compileStrict(partial, { budgetMs: remainingBudget() });
+    return compileStrict(partial);
   } catch (err) {
     if (isCompileBudgetError(err) || err instanceof RangeError) return "";
     // Fall through to completion.
   }
 
-  if (Date.now() >= deadline) return "";
   const completed = completeStreamingSource(partial);
   try {
-    return compileStrict(completed.completedSource, { budgetMs: remainingBudget() });
+    return compileStrict(completed.completedSource);
   } catch (err) {
     if (isCompileBudgetError(err) || err instanceof RangeError) return "";
     // Trim line-by-line up to 6 lines back to recover the last cleanly completable boundary.
     const lines = partial.split("\n");
     for (let drop = 1; drop <= Math.min(6, lines.length - 1); drop++) {
-      if (Date.now() >= deadline) return "";
       const candidate = completeStreamingSource(lines.slice(0, lines.length - drop).join("\n"));
       try {
-        return compileStrict(candidate.completedSource, { budgetMs: remainingBudget() });
+        return compileStrict(candidate.completedSource);
       } catch (innerErr) {
         if (isCompileBudgetError(innerErr) || innerErr instanceof RangeError) return "";
         // Keep backing up.

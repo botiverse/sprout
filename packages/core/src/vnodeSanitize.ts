@@ -1,0 +1,452 @@
+/**
+ * Strict Tier 1 V2 VNode sanitizer backed by `@sprout/protocol` whitelist policies.
+ *
+ * Security invariants:
+ * - Zero arbitrary HTML tags, zero `<style>`, zero `style={{}}` objects, zero external URLs.
+ * - Only PascalCase components registered in the mandatory `catalog: VNodeCatalogPolicy`
+ *   plus controlled SVG tags (`CONTROLLED_SVG_TAGS`) with `ALLOWED_SVG_PROPS` survive.
+ * - Scopes SVG `id` and local `url(#id)` references safely per surface while strictly
+ *   preserving `SAFE_ID_RE` / `SAFE_LOCAL_URL_REF_RE` compliance.
+ * - Every surviving root VNode emitted here is guaranteed to pass
+ *   `@sprout/protocol`'s `validateVNodeTree(node, catalog, limits)` with `ok === true`.
+ */
+import {
+  ALLOWED_SVG_PROPS,
+  CONTROLLED_SVG_TAGS,
+  FORBIDDEN_IDENTIFIER_NAMES,
+  MAX_VNODE_COUNT,
+  MAX_VNODE_DEPTH,
+  hasLoneSurrogate,
+  isSafeHttpUrl,
+  isSafeSvgPaintValue,
+  isSafeVNodePropKey,
+} from "@sprout/protocol";
+import type {
+  VElement as ProtocolVElement,
+  VNode as ProtocolVNode,
+  StaticTreeSnapshot,
+  VNodeCatalogPolicy,
+  VNodePropSchema,
+  VPropPrimitive,
+  VPropValue,
+} from "@sprout/protocol";
+import type { Diagnostic } from "./types";
+
+const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
+const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
+const SAFE_SVG_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
+const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
+const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
+const MAX_VNODE_STRING_PROP_LENGTH = 4_096;
+const MAX_VNODE_ARRAY_PROP_LENGTH = 256;
+const MAX_SVG_PAINT_LENGTH = 128;
+
+export interface V2SanitizeOptions {
+  readonly catalog: VNodeCatalogPolicy;
+  readonly catalogVersion: string;
+  readonly stateSeq: number;
+  /** Safe per-surface SVG ID prefix matching `/^[A-Za-z_][A-Za-z0-9_-]{0,15}$/`. */
+  readonly scopeId: string;
+  readonly pendingStates: readonly string[];
+  readonly pendingNodeIds: readonly string[];
+  readonly lockedStates: readonly string[];
+  readonly maxNodes?: number;
+  readonly maxDepth?: number;
+}
+
+export interface V2SurfaceFrame {
+  readonly protocolVersion: 2;
+  readonly revision: number;
+  readonly catalogVersion: string;
+  readonly stateSeq: number;
+  readonly root: readonly ProtocolVNode[];
+  readonly pendingStates: readonly string[];
+  readonly pendingNodeIds: readonly string[];
+  readonly lockedStates: readonly string[];
+  readonly diagnostics?: readonly Diagnostic[];
+  readonly stats: {
+    readonly nodes: number;
+    readonly maxDepth: number;
+  };
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeScopePrefix(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "");
+  if (/^[A-Za-z_]/.test(cleaned) && cleaned.length <= 16) return cleaned;
+  return "sp_";
+}
+
+function scopeSvgId(prefix: string, rawId: string): string | null {
+  if (!SAFE_SVG_ID_RE.test(rawId)) return null;
+  const scoped = `${prefix}${rawId}`;
+  if (scoped.length <= 64 && SAFE_SVG_ID_RE.test(scoped)) return scoped;
+  // Deterministic bounded truncation preserving prefix when ID is unusually long.
+  return scoped.slice(0, 64);
+}
+
+function sanitizeCatalogPropValue(
+  key: string,
+  val: unknown,
+  schema: VNodePropSchema,
+  tag: string,
+  nodeId: string,
+  addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
+): VPropValue | undefined {
+  if (val === null) {
+    // `validateVNodeTree` only permits matching schema primitives (not null); drop cleanly.
+    addDiag("PROP_DROPPED", `Dropped null prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (schema === "string") {
+    if (typeof val === "string" && val.length <= MAX_VNODE_STRING_PROP_LENGTH && !hasLoneSurrogate(val)) {
+      return val;
+    }
+    addDiag("PROP_DROPPED", `Dropped invalid string prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (schema === "number") {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    addDiag("PROP_DROPPED", `Dropped invalid number prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (schema === "boolean") {
+    if (typeof val === "boolean") return val;
+    addDiag("PROP_DROPPED", `Dropped invalid boolean prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (schema === "url") {
+    if (typeof val === "string" && isSafeHttpUrl(val)) return val;
+    addDiag("RESOURCE_BLOCKED", `Blocked unsafe URL prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if ("enum" in schema) {
+    if (typeof val === "string" && schema.enum.includes(val)) return val;
+    addDiag("PROP_DROPPED", `Dropped invalid enum prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if ("arrayOf" in schema) {
+    const elemType = schema.arrayOf;
+    if (!Array.isArray(val) || val.length > MAX_VNODE_ARRAY_PROP_LENGTH) {
+      addDiag("PROP_DROPPED", `Dropped invalid array prop "${key}" on <${tag}>`, nodeId);
+      return undefined;
+    }
+    const out: VPropPrimitive[] = [];
+    for (let i = 0; i < val.length; i++) {
+      const item = val[i];
+      const ok =
+        elemType === "string"
+          ? typeof item === "string" &&
+            item.length <= MAX_VNODE_STRING_PROP_LENGTH &&
+            !hasLoneSurrogate(item)
+          : elemType === "number"
+            ? typeof item === "number" && Number.isFinite(item)
+            : typeof item === "boolean";
+      if (!ok) {
+        addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
+        return undefined;
+      }
+      out.push(item as VPropPrimitive);
+    }
+    return out;
+  }
+
+  addDiag("PROP_DROPPED", `Dropped unsupported prop "${key}" on <${tag}>`, nodeId);
+  return undefined;
+}
+
+function sanitizeSvgPropValue(
+  key: string,
+  val: unknown,
+  scopePrefix: string,
+  tag: string,
+  nodeId: string,
+  addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
+): VPropPrimitive | undefined {
+  if (typeof val === "number") {
+    if (Number.isFinite(val)) return val;
+    return undefined;
+  }
+  if (typeof val === "boolean") return val;
+  if (typeof val !== "string" || val.length > 8_192 || hasLoneSurrogate(val)) {
+    addDiag("PROP_DROPPED", `Dropped unsafe SVG prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (key === "id") {
+    const scoped = scopeSvgId(scopePrefix, val);
+    if (!scoped) {
+      addDiag("PROP_DROPPED", `Dropped invalid SVG id on <${tag}>`, nodeId);
+      return undefined;
+    }
+    return scoped;
+  }
+
+  if (key === "clipPath") {
+    const m = SAFE_LOCAL_URL_REF_RE.exec(val.trim());
+    if (!m) {
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG clipPath on <${tag}>`, nodeId);
+      return undefined;
+    }
+    const scoped = scopeSvgId(scopePrefix, m[1]!);
+    if (!scoped || `url(#${scoped})`.length > MAX_SVG_PAINT_LENGTH) {
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG clipPath on <${tag}>`, nodeId);
+      return undefined;
+    }
+    return `url(#${scoped})`;
+  }
+
+  if (key === "fill" || key === "stroke" || key === "stopColor") {
+    const trimmed = val.trim();
+    const localRef = SAFE_LOCAL_URL_REF_RE.exec(trimmed);
+    if (localRef) {
+      const scoped = scopeSvgId(scopePrefix, localRef[1]!);
+      if (scoped && `url(#${scoped})`.length <= MAX_SVG_PAINT_LENGTH) {
+        return `url(#${scoped})`;
+      }
+      addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG paint "${key}" on <${tag}>`, nodeId);
+      return undefined;
+    }
+    if (isSafeSvgPaintValue(trimmed, true)) return trimmed;
+    addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG paint "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  if (/url\s*\(/i.test(val) || /javascript\s*:/i.test(val)) {
+    addDiag("RESOURCE_BLOCKED", `Blocked unsafe SVG attribute "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
+  return val;
+}
+
+export function sanitizeV2Frame(
+  raw: {
+    revision: number;
+    root: unknown[];
+    diagnostics?: { code: string; message: string; nodeId?: string }[];
+  },
+  options: V2SanitizeOptions,
+): V2SurfaceFrame {
+  const maxNodes = options.maxNodes ?? MAX_VNODE_COUNT;
+  const maxDepth = options.maxDepth ?? MAX_VNODE_DEPTH;
+  const scopePrefix = sanitizeScopePrefix(options.scopeId);
+
+  const diagnostics: Diagnostic[] = [];
+  const addDiag = (code: Diagnostic["code"], message: string, nodeId?: string) => {
+    if (diagnostics.length < 32) {
+      diagnostics.push(nodeId ? { code, message, nodeId } : { code, message });
+    }
+  };
+  if (raw.diagnostics) {
+    for (const d of raw.diagnostics) {
+      addDiag((d.code as Diagnostic["code"]) || "PROP_DROPPED", d.message, d.nodeId);
+    }
+  }
+
+  let nodes = 0;
+  let maxSeenDepth = 0;
+
+  const walk = (node: unknown, depth: number): ProtocolVNode | null => {
+    if (depth > maxDepth) {
+      addDiag("TREE_LIMIT", `VNode tree depth exceeded limit (${maxDepth})`);
+      return null;
+    }
+    if (++nodes > maxNodes) {
+      if (nodes === maxNodes + 1) {
+        addDiag("TREE_LIMIT", `VNode tree node count exceeded limit (${maxNodes})`);
+      }
+      return null;
+    }
+    if (depth > maxSeenDepth) maxSeenDepth = depth;
+
+    if (typeof node === "string") {
+      if (hasLoneSurrogate(node)) {
+        addDiag("PROP_DROPPED", "Dropped text node containing an unpaired UTF-16 surrogate");
+        return null;
+      }
+      return node;
+    }
+
+    if (!isPlainRecord(node)) return null;
+
+    const rawId = typeof node.id === "string" && SAFE_ID_RE.test(node.id) ? node.id : `n_fallback_${nodes}`;
+    const rawTag = typeof node.tag === "string" ? node.tag : "";
+
+    let isSvg = false;
+    let propSchemaMap: Readonly<Record<string, VNodePropSchema>> | null = null;
+
+    if (CONTROLLED_SVG_TAGS.has(rawTag)) {
+      isSvg = true;
+    } else if (PASCAL_TAG_RE.test(rawTag) && !FORBIDDEN_IDENTIFIER_NAMES.has(rawTag)) {
+      if (!Object.hasOwn(options.catalog, rawTag) || !isPlainRecord(options.catalog[rawTag])) {
+        addDiag("UNSUPPORTED_COMPONENT", `<${rawTag}> is not registered in catalog`, rawId);
+        return null;
+      }
+      propSchemaMap = options.catalog[rawTag]!;
+    } else {
+      addDiag(
+        "TAG_BLOCKED",
+        `Blocked disallowed tag <${rawTag || "?"}> (Tier 1 permits only registered catalog components and controlled SVG)`,
+        rawId,
+      );
+      return null;
+    }
+
+    let cleanProps: Record<string, VPropValue> | undefined;
+    if (isPlainRecord(node.props)) {
+      for (const [k, v] of Object.entries(node.props)) {
+        if (isSvg) {
+          if (!ALLOWED_SVG_PROPS.has(k)) {
+            addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${k}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          const safeSvg = sanitizeSvgPropValue(k, v, scopePrefix, rawTag, rawId, addDiag);
+          if (safeSvg !== undefined) {
+            cleanProps ??= {};
+            Object.defineProperty(cleanProps, k, {
+              value: safeSvg,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        } else {
+          if (!isSafeVNodePropKey(k)) {
+            addDiag("PROP_DROPPED", `Dropped unsafe prop "${k}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          if (!propSchemaMap || !Object.hasOwn(propSchemaMap, k)) {
+            addDiag("PROP_DROPPED", `Dropped undeclared prop "${k}" on <${rawTag}>`, rawId);
+            continue;
+          }
+          const safeVal = sanitizeCatalogPropValue(k, v, propSchemaMap[k]!, rawTag, rawId, addDiag);
+          if (safeVal !== undefined) {
+            cleanProps ??= {};
+            Object.defineProperty(cleanProps, k, {
+              value: safeVal,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        }
+      }
+    }
+
+    let cleanEvents: Record<string, string> | undefined;
+    if (isPlainRecord(node.events)) {
+      for (const [evKey, handlerId] of Object.entries(node.events)) {
+        if (
+          SAFE_EVENT_KEY_RE.test(evKey) &&
+          !FORBIDDEN_IDENTIFIER_NAMES.has(evKey) &&
+          typeof handlerId === "string" &&
+          SAFE_ID_RE.test(handlerId)
+        ) {
+          cleanEvents ??= {};
+          Object.defineProperty(cleanEvents, evKey, {
+            value: handlerId,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+
+    let cleanSlots: Record<string, ProtocolVNode[]> | undefined;
+    if (!isSvg && isPlainRecord(node.slots)) {
+      for (const [slotName, slotItems] of Object.entries(node.slots)) {
+        if (
+          !SAFE_SLOT_KEY_RE.test(slotName) ||
+          FORBIDDEN_IDENTIFIER_NAMES.has(slotName) ||
+          !Array.isArray(slotItems)
+        ) {
+          addDiag("PROP_DROPPED", `Dropped invalid slot "${slotName}" on <${rawTag}>`, rawId);
+          continue;
+        }
+        const sanitizedSlot: ProtocolVNode[] = [];
+        for (const item of slotItems) {
+          const clean = walk(item, depth + 1);
+          if (clean !== null) sanitizedSlot.push(clean);
+        }
+        if (sanitizedSlot.length > 0) {
+          cleanSlots ??= {};
+          Object.defineProperty(cleanSlots, slotName, {
+            value: sanitizedSlot,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+
+    let cleanChildren: ProtocolVNode[] | undefined;
+    if (Array.isArray(node.children)) {
+      const kids: ProtocolVNode[] = [];
+      for (const child of node.children) {
+        const clean = walk(child, depth + 1);
+        if (clean !== null) kids.push(clean);
+      }
+      if (kids.length > 0) cleanChildren = kids;
+    }
+
+    const out: ProtocolVElement = {
+      id: rawId,
+      tag: rawTag,
+      ...(cleanProps !== undefined ? { props: cleanProps } : {}),
+      ...(cleanSlots !== undefined ? { slots: cleanSlots } : {}),
+      ...(cleanEvents !== undefined ? { events: cleanEvents } : {}),
+      ...(cleanChildren !== undefined ? { children: cleanChildren } : {}),
+    };
+    return out;
+  };
+
+  const root: ProtocolVNode[] = [];
+  for (const item of raw.root ?? []) {
+    const clean = walk(item, 0);
+    if (clean !== null) root.push(clean);
+  }
+
+  return {
+    protocolVersion: 2,
+    revision: raw.revision,
+    catalogVersion: options.catalogVersion,
+    stateSeq: options.stateSeq,
+    root,
+    pendingStates: options.pendingStates,
+    pendingNodeIds: options.pendingNodeIds,
+    lockedStates: options.lockedStates,
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    stats: { nodes, maxDepth: maxSeenDepth },
+  };
+}
+
+/**
+ * Extracts a protocol-level `StaticTreeSnapshot` for `/static` zero-JS local caching
+ * when the rendered frame has a single root `VElement`.
+ */
+export function toStaticTreeSnapshot(frame: V2SurfaceFrame): StaticTreeSnapshot | null {
+  if (frame.root.length !== 1) return null;
+  const only = frame.root[0];
+  if (typeof only === "string" || !only) return null;
+  return {
+    protocolVersion: 2,
+    catalogVersion: frame.catalogVersion,
+    stateSeq: frame.stateSeq,
+    root: only,
+  };
+}

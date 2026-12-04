@@ -283,15 +283,15 @@ importers:
 
   packages/core:
     dependencies:
-      '@jitl/quickjs-asmjs-mjs-release-sync':
-        specifier: 0.32.0
-        version: 0.32.0
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
       '@sprout/compiler':
         specifier: workspace:*
         version: link:../compiler
+      '@sprout/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0
@@ -921,9 +921,6 @@ packages:
 
   '@isaacs/nonrecursive-glob-match@1.1.0':
     resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
-
-  '@jitl/quickjs-asmjs-mjs-release-sync@0.32.0':
-    resolution: {integrity: sha512-fI2PLbEgrNbdK8cr3JkINTiVFQ0DmargzTrSnBG/k8hzN17RleDGfZd0SH2fiNdByvGS1WGM9rawr8WZ7gV4DA==}
 
   '@jitl/quickjs-ffi-types@0.32.0':
     resolution: {integrity: sha512-v9T+GQpmk43VDJ7d72sf0Nexhk+ArvtUihW27dy7lqAl0zBObFKtSBBIm5RBjwIhE8VwsPPm9PNuvPvNqLWUEg==}
@@ -3041,10 +3038,6 @@ snapshots:
       - utf-8-validate
 
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
-
-  '@jitl/quickjs-asmjs-mjs-release-sync@0.32.0':
-    dependencies:
-      '@jitl/quickjs-ffi-types': 0.32.0
 
   '@jitl/quickjs-ffi-types@0.32.0': {}
 

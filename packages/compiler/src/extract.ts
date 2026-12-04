@@ -566,6 +566,7 @@ function consumeBalanced(src: string, openPos: number, openCh: string, closeCh: 
       i = end;
       continue;
     }
+    if (c === "`") return -1;
     if (c === openCh) depth++;
     else if (c === closeCh) depth--;
     i++;
@@ -734,6 +735,11 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
       i = end;
       continue;
     }
+    if (ch === "`") return -1;
+    if (ch === "=" && src[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
     if (ch === "<") angle++;
     else if (ch === ">" && angle > 0) angle--;
     else if (ch === "(") paren++;
@@ -747,7 +753,10 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
   return i;
 }
 
-function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
+function scanTypeAnnotationUntilEquals(
+  src: string,
+  pos: number,
+): { pos: number; error?: string } {
   let i = pos;
   let angle = 0;
   let paren = 0;
@@ -755,17 +764,27 @@ function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
   let bracket = 0;
   while (i < src.length) {
     i = skipTriviaAt(src, i).pos;
-    if (i >= src.length) return -1;
+    if (i >= src.length) return { pos: -1 };
     const ch = src[i]!;
     if (ch === '"' || ch === "'") {
       const end = scanQuotedStringEnd(src, i);
-      if (end === -1) return -1;
+      if (end === -1) return { pos: -1 };
       i = end;
       continue;
     }
+    if (ch === "`") {
+      return {
+        pos: -1,
+        error: "Template literal types (`...`) are not allowed in header declaration type annotations.",
+      };
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
     if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
-      if (ch === "=" && src[i + 1] !== ">") return i;
-      if (ch === ";") return -1;
+      if (ch === "=") return { pos: i };
+      if (ch === ";") return { pos: -1 };
     }
     if (ch === "<") angle++;
     else if (ch === ">" && angle > 0) angle--;
@@ -777,7 +796,7 @@ function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
     else if (ch === "]" && bracket > 0) bracket--;
     i++;
   }
-  return -1;
+  return { pos: -1 };
 }
 
 /**
@@ -941,15 +960,20 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       seenNames.add(varName.name);
 
       let eqPos = skipTriviaAt(source, varName.end).pos;
+      let typeErr: string | undefined;
       if (source[eqPos] === ":") {
-        eqPos = scanTypeAnnotationUntilEquals(source, eqPos + 1);
+        const scanned = scanTypeAnnotationUntilEquals(source, eqPos + 1);
+        eqPos = scanned.pos;
+        typeErr = scanned.error;
       }
       if (eqPos === -1 || source[eqPos] !== "=" || source[eqPos + 1] === "=") {
         const lc = lineColAt(source, exportPos);
         diagnostics.push({
           path: varName.name,
           code: "SHARED_SCHEMA_NON_LITERAL",
-          message: `\`export const ${varName.name}\` must be initialized with a static literal.`,
+          message:
+            typeErr ??
+            `\`export const ${varName.name}\` must be initialized with a static literal.`,
           ...lc,
         });
         break;

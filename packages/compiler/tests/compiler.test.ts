@@ -129,5 +129,43 @@ describe("@sprout/compiler V2", () => {
     const t0 = Date.now();
     completeStreamingSource("export default function A() { return " + "a < b && ".repeat(2_500));
     expect(Date.now() - t0).toBeLessThan(50);
+
+    // Helper component with JSX apostrophe BEFORE `export default function App()` must still detect `hasDefault`.
+    const helperWithApostrophe =
+      "function helper() { return <p>don't</p>; }\nexport default function App() { return <Card>ok";
+    expect(completeStreamingSource(helperWithApostrophe).hasDefault).toBe(true);
+  });
+
+  it("stays strictly O(n) on 510 KB adversarial streaming inputs and enforces the 512 KB cap", () => {
+    const adversarialCases: ReadonlyArray<[string, string]> = [
+      ["repeated function A(", "function A(\n".repeat(42_500)],
+      ["repeated const A = (", "const A = (\n".repeat(42_500)],
+      ["repeated export default (", "export default (".repeat(31_800)],
+      ["repeated export default function(", "export default function(".repeat(21_200)],
+      ["many <a> followed by unmatched </b>", "<a>".repeat(70_000) + "</b>".repeat(70_000)],
+    ];
+
+    for (const [label, input] of adversarialCases) {
+      expect(input.length, label).toBeLessThanOrEqual(512_000);
+      expect(input.length, label).toBeGreaterThan(480_000);
+      const start = Date.now();
+      const res = completeStreamingSource(input);
+      const elapsed = Date.now() - start;
+      expect(elapsed, `${label} took ${elapsed}ms`).toBeLessThan(250);
+      expect(res.hasDefault, label).toBe(false);
+    }
+
+    // Inputs exceeding the 512 KB cap are rejected immediately before touching Sucrase.
+    const oversized = "export default function App() { return <Card>" + "x".repeat(520_000);
+    const overStart = Date.now();
+    const overRes = completeStreamingSource(oversized);
+    expect(Date.now() - overStart).toBeLessThan(20);
+    expect(overRes).toEqual({ completedSource: "", hasDefault: false });
+    expect(compileTolerant(oversized)).toBe("");
+
+    const sc = new StreamCompiler();
+    const scRes = sc.update(oversized);
+    expect(scRes.hasDefault).toBe(false);
+    expect(scRes.code).toBe("");
   });
 });

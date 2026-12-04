@@ -1,30 +1,37 @@
 /**
- * Host side of the QuickJS sandbox.
- * Async one-time WASM/asm.js initialization (`initEngine`), followed by synchronous
- * `load` / `loadParts` / `render` / `dispatch` / `tick` calls bounded by memory, stack,
- * and CPU interrupt budgets.
+ * Host side of the QuickJS WASM sandbox (WASM-only; zero asm.js fallback weight).
+ * Async one-time WASM initialization (`initEngine`), followed by synchronous
+ * `load` / `render` / `dispatch` / `tick` calls bounded by memory, stack, and CPU
+ * interrupt budgets.
  */
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
-import { GUEST_RUNTIME_SOURCE } from "./guestRuntime";
+import { GUEST_RUNTIME_SOURCE } from "./guest/bundle.generated";
 import type { ChatSendPayload, JsonValue, VNode } from "./types";
 
-export type EngineKind = "wasm" | "asmjs";
+export type EngineKind = "wasm";
+export type SandboxMode = "v2" | "v1";
 
 export interface EngineInfo {
   kind: EngineKind;
   initMs: number;
-  fallbackReason?: string;
 }
 
 export interface EngineOptions {
-  force?: EngineKind;
   wasmUrl?: string;
 }
 
 export interface RawGuestFrame {
   revision: number;
+  root: unknown[];
+  usesColorScheme?: boolean;
+  diagnostics?: { code: string; message: string; nodeId?: string }[];
+}
+
+export interface RawLegacyGuestFrame {
+  revision: number;
   root: VNode[];
+  usesColorScheme?: boolean;
   diagnostics?: { code: string; message: string; nodeId?: string }[];
 }
 
@@ -36,17 +43,6 @@ export interface ScheduleInfo {
 
 export interface TickOutput extends ScheduleInfo {
   frame: RawGuestFrame | null;
-}
-
-export interface ProgramPart {
-  code: string;
-  names: string[];
-}
-
-export interface CellCode {
-  id: string;
-  params: string[];
-  code: string;
 }
 
 export interface CodePosition {
@@ -62,18 +58,31 @@ export class SandboxError extends Error {
   }
 }
 
-export class FinishedStatementError extends SandboxError {}
+export interface GuestSharedOpIntent {
+  state: string;
+  op: unknown;
+  sourceNodeId?: string;
+  ifSeq?: number | null;
+}
 
 export interface SandboxCallbacks {
   onLog(level: string, message: string): void;
   onDraft(text: string): void;
-  onSend(payload: ChatSendPayload): void;
+  onSend?(payload: ChatSendPayload): void;
   onOpenLink(url: string): void;
-  onSharedWrite(state: Record<string, JsonValue>): void;
+  onSharedWrite?(state: Record<string, JsonValue>): void;
+  /**
+   * V2 declarative shared-state op intent emitted synchronously from `useShared(name).*`.
+   * May return an updated `GuestSharedStatePayload` JSON string so multiple ops in one
+   * click handler observe deterministic optimistic state without re-entering QuickJS.
+   */
+  onSharedOp?(intent: GuestSharedOpIntent): string;
   onDenied(what: string, origin: string, detail: string): void;
 }
 
 export interface SandboxOptions {
+  /** Runtime mode: `"v2"` (declarative `useShared`, slots, string handler IDs) or legacy `"v1"`. Default: `"v2"`. */
+  mode?: SandboxMode;
   now?: () => number;
   isolated?: boolean;
   memoryLimit?: number;
@@ -82,21 +91,18 @@ export interface SandboxOptions {
 }
 
 export interface Sandbox {
+  readonly mode: SandboxMode;
   defineComponents(names: readonly string[]): void;
   setChatContext(text: string | null): RawGuestFrame | null;
   setReducedMotion(reduce: boolean): RawGuestFrame | null;
+  setColorScheme(scheme: "light" | "dark"): RawGuestFrame | null;
+  /** Legacy V1 whole-object shared state sync (no-op in V2 mode). */
   setSharedState(state: Record<string, JsonValue>): RawGuestFrame | null;
+  /** V2 viewer-projected + optimistic shared state sync (JSON payload). */
+  setSharedV2(payloadJson: string, renderIfLoaded?: boolean): RawGuestFrame | null;
   load(compiledCode: string, requireDefault?: boolean): void;
-  loadParts(
-    reset: boolean,
-    appended: ProgramPart[],
-    tail: ProgramPart[],
-    requireDefault?: boolean,
-    staleCells?: boolean,
-    cells?: CellCode[],
-  ): void;
   render(): RawGuestFrame;
-  dispatch(handlerId: number, args: readonly unknown[]): RawGuestFrame | null;
+  dispatch(handlerId: string | number, args: readonly unknown[]): RawGuestFrame | null;
   tick(nowMs: number): TickOutput;
   schedule(): ScheduleInfo;
   memory(): { used: number; limit: number };
@@ -119,7 +125,12 @@ let engineInfo: EngineInfo | null = null;
 let enginePromise: Promise<EngineInfo> | null = null;
 const sharedDeadline: Deadline = { at: 0, hit: false };
 
-function newLimitedRuntime(mod: QuickJSWASMModule, state: Deadline, memoryLimit: number, maxStack: number): QuickJSRuntime {
+function newLimitedRuntime(
+  mod: QuickJSWASMModule,
+  state: Deadline,
+  memoryLimit: number,
+  maxStack: number,
+): QuickJSRuntime {
   const rt = mod.newRuntime();
   rt.setMemoryLimit(memoryLimit);
   rt.setMaxStackSize(maxStack);
@@ -133,30 +144,15 @@ function newLimitedRuntime(mod: QuickJSWASMModule, state: Deadline, memoryLimit:
   return rt;
 }
 
-async function loadModule(opts: EngineOptions): Promise<{ mod: QuickJSWASMModule; kind: EngineKind; reason?: string }> {
-  let reason: string | undefined;
-  if (opts.force !== "asmjs") {
-    try {
-      const { default: base } = await import("@jitl/quickjs-wasmfile-release-sync");
-      const variant = opts.wasmUrl ? newVariant(base, { wasmLocation: opts.wasmUrl }) : base;
-      return { mod: await newQuickJSWASMModuleFromVariant(variant), kind: "wasm" };
-    } catch (e) {
-      reason = e instanceof Error ? e.message : String(e);
-    }
-  } else {
-    reason = "forced";
-  }
-  const { default: asm } = await import("@jitl/quickjs-asmjs-mjs-release-sync");
-  return { mod: await newQuickJSWASMModuleFromVariant(asm), kind: "asmjs", reason };
-}
-
 export function initEngine(opts: EngineOptions = {}): Promise<EngineInfo> {
   enginePromise ??= (async () => {
     const t0 = performance.now();
-    const { mod, kind, reason } = await loadModule(opts);
+    const { default: base } = await import("@jitl/quickjs-wasmfile-release-sync");
+    const variant = opts.wasmUrl ? newVariant(base, { wasmLocation: opts.wasmUrl }) : base;
+    const mod = await newQuickJSWASMModuleFromVariant(variant);
     quickjs = mod;
     sharedRuntime = newLimitedRuntime(mod, sharedDeadline, DEFAULT_MEMORY_LIMIT, DEFAULT_MAX_STACK);
-    engineInfo = { kind, initMs: performance.now() - t0, fallbackReason: reason };
+    engineInfo = { kind: "wasm", initMs: performance.now() - t0 };
     return engineInfo;
   })();
   return enginePromise;
@@ -196,7 +192,10 @@ function describeError(ctx: QuickJSContext, handle: QuickJSHandle): { message: s
 }
 
 export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions = {}): Sandbox {
-  if (!quickjs || !sharedRuntime) throw new Error("Sprout engine not initialized: await initEngine() first");
+  if (!quickjs || !sharedRuntime) {
+    throw new Error("Sprout engine not initialized: await initEngine() first");
+  }
+  const mode: SandboxMode = opts.mode === "v1" ? "v1" : "v2";
   const isolated = opts.isolated === true;
   const memoryLimit = opts.memoryLimit ?? DEFAULT_MEMORY_LIMIT;
   const deadline: Deadline = isolated ? { at: 0, hit: false } : sharedDeadline;
@@ -226,6 +225,10 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     h.dispose();
   };
 
+  const modeHandle = ctx.newString(mode);
+  ctx.setProp(ctx.global, "__mode", modeHandle);
+  modeHandle.dispose();
+
   bindFn("__log", (lvl, msg) => {
     callbacks.onLog(ctx.getString(lvl), ctx.getString(msg));
   });
@@ -245,27 +248,40 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   bindFn("__chatDraft", (textHandle) => {
     callbacks.onDraft(ctx.getString(textHandle));
   });
-  bindFn("__chatSend", (jsonHandle) => {
-    try {
-      const parsed = JSON.parse(ctx.getString(jsonHandle)) as ChatSendPayload;
-      callbacks.onSend(parsed);
-    } catch {
-      // Guest validated JSON; ignore malformed edge case.
-    }
-  });
   bindFn("__openLink", (urlHandle) => {
     callbacks.onOpenLink(ctx.getString(urlHandle));
   });
-  bindFn("__sharedWrite", (jsonHandle) => {
-    try {
-      const parsed = JSON.parse(ctx.getString(jsonHandle)) as Record<string, JsonValue>;
-      callbacks.onSharedWrite(parsed);
-    } catch {
-      // Ignore malformed payload.
-    }
-  });
 
-  // Evaluate guest runtime inside QuickJS with startup budget.
+  if (mode === "v1") {
+    bindFn("__chatSend", (jsonHandle) => {
+      try {
+        const parsed = JSON.parse(ctx.getString(jsonHandle)) as ChatSendPayload;
+        callbacks.onSend?.(parsed);
+      } catch {
+        // Ignore malformed payload.
+      }
+    });
+    bindFn("__sharedWrite", (jsonHandle) => {
+      try {
+        const parsed = JSON.parse(ctx.getString(jsonHandle)) as Record<string, JsonValue>;
+        callbacks.onSharedWrite?.(parsed);
+      } catch {
+        // Ignore malformed payload.
+      }
+    });
+  } else {
+    bindFn("__sharedOp", (jsonHandle) => {
+      try {
+        const parsed = JSON.parse(ctx.getString(jsonHandle)) as GuestSharedOpIntent;
+        const nextPayload = callbacks.onSharedOp?.(parsed) ?? "";
+        return ctx.newString(nextPayload);
+      } catch {
+        return ctx.newString("");
+      }
+    });
+  }
+
+  // Evaluate compiled TypeScript guest runtime inside QuickJS with startup budget.
   const initRes = runWithBudget(() => ctx.evalCode(GUEST_RUNTIME_SOURCE, "sprout-runtime.js"), STARTUP_BUDGET_MS);
   if (initRes.error) {
     const desc = describeError(ctx, initRes.error);
@@ -290,9 +306,6 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
         const desc = describeError(ctx, result.error);
         const interrupted = deadline.hit;
         const msg = interrupted ? `Time limit exceeded (${budgetMs}ms)` : desc.message;
-        if (!interrupted && desc.message.startsWith("Error: finished statement: ")) {
-          throw new FinishedStatementError(desc.message.slice("Error: finished statement: ".length), false);
-        }
         throw new SandboxError(msg, interrupted, mapPos ? programPositionOf(desc.stack) : undefined);
       }
       const out = ctx.typeof(result.value) === "string" ? ctx.getString(result.value) : "";
@@ -305,9 +318,11 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     }
   };
 
-  const parseOptionalFrame = (raw: string): RawGuestFrame | null => (raw ? (JSON.parse(raw) as RawGuestFrame) : null);
+  const parseOptionalFrame = (raw: string): RawGuestFrame | null =>
+    raw ? (JSON.parse(raw) as RawGuestFrame) : null;
 
   return {
+    mode,
     defineComponents(names) {
       callEntry("__defineHosts", [JSON.stringify(names)]);
     },
@@ -317,17 +332,19 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     setReducedMotion(reduce) {
       return parseOptionalFrame(callEntry("__setMotion", [reduce ? 1 : 0]));
     },
+    setColorScheme(scheme) {
+      return parseOptionalFrame(callEntry("__setColorScheme", [scheme]));
+    },
     setSharedState(state) {
+      if (mode !== "v1") return null;
       return parseOptionalFrame(callEntry("__setShared", [JSON.stringify(state)]));
+    },
+    setSharedV2(payloadJson, renderIfLoaded = true) {
+      if (mode !== "v2") return null;
+      return parseOptionalFrame(callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0]));
     },
     load(compiledCode, requireDefault = false) {
       callEntry("__load", [compiledCode, requireDefault ? 1 : 0], true);
-    },
-    loadParts(reset, appended, tail, requireDefault = false, staleCells = false, cells = []) {
-      const appJson = JSON.stringify(appended.map((p) => ({ c: p.code, n: p.names })));
-      const tailJson = JSON.stringify(tail.map((p) => ({ c: p.code, n: p.names })));
-      const cellsJson = cells.length > 0 ? JSON.stringify(cells.map((c) => ({ i: c.id, p: c.params, c: c.code }))) : "";
-      callEntry("__loadParts", [reset ? 1 : 0, appJson, tailJson, requireDefault ? 1 : 0, staleCells ? 1 : 0, cellsJson]);
     },
     render() {
       return JSON.parse(callEntry("__render", [])) as RawGuestFrame;

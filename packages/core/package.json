@@ -18,9 +18,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@jitl/quickjs-asmjs-mjs-release-sync": "0.32.0",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@sprout/compiler": "workspace:*",
+    "@sprout/protocol": "workspace:*",
     "quickjs-emscripten-core": "0.32.0"
   },
   "devDependencies": {

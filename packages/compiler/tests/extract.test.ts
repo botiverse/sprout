@@ -210,4 +210,28 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
       extractSproutDeclaration(`export const wake = [${"1,".repeat(2_500)}];`).diagnostics[0]?.code,
     ).toBe("SHARED_SCHEMA_TOO_COMPLEX");
   });
+
+  it("rejects backtick template literal types in header declaration type annotations", () => {
+    const src = [
+      'export const shared: `= { fake: { kind: "counter", write: "author" } }; ` = {',
+      '  real: { kind: "counter", write: "channelMembers" },',
+      "};",
+      "export default function App() { return <Card />; }",
+    ].join("\n");
+    const res = extractSproutDeclaration(src);
+    expect(res.ok).toBe(false);
+    expect(res.hasSharedExport).toBe(false);
+    expect(res.diagnostics[0]?.message).toContain("Template literal types");
+
+    // Backticks inside preceding type/interface headers stop header parsing cleanly instead of
+    // allowing `;` or `}` inside a template literal type to smuggle a fake declaration.
+    const smuggledType = [
+      'type Sneaky = `; export const shared = { fake: { kind: "counter", write: "author" } };`;',
+      "export default function App() { return <Card />; }",
+    ].join("\n");
+    const smuggledRes = extractSproutDeclaration(smuggledType);
+    expect(smuggledRes.ok).toBe(true);
+    expect(smuggledRes.hasSharedExport).toBe(false);
+    expect(smuggledRes.declaration.shared).toEqual({});
+  });
 });

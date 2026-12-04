@@ -178,6 +178,20 @@ function useLocale(): SproutLocale {
   return useSproutView()?.locale ?? "en";
 }
 
+/**
+ * Derives a per-card scoped control ID for `<Label htmlFor>` + `<Input>` / `<Textarea>` / `<Select>`
+ * so multiple cards rendered in separate React roots never collide on bare React `useId()` (`_R_p_`).
+ * Returns `undefined` during unseeded SSR (when `scopePrefix === ""`) to prevent cross-card SSR collisions.
+ */
+function useScopedControlId(): string | undefined {
+  const reactId = useId();
+  const view = useSproutView();
+  const prefix = view?.scopePrefix;
+  if (prefix === "") return undefined;
+  const clean = reactId.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "0";
+  return prefix ? `${prefix}ctl_${clean}` : reactId;
+}
+
 function ReadOnlyCheckMark({ checked }: { checked: boolean }): ReactNode {
   return (
     <span
@@ -712,7 +726,7 @@ const V2Input = ({
   onKeyDown?: Handler;
   "aria-label"?: string;
 }) => {
-  const id = useId();
+  const id = useScopedControlId();
   const view = useSproutView();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
@@ -814,7 +828,7 @@ const V2Textarea = ({
   onKeyDown?: Handler;
   "aria-label"?: string;
 }) => {
-  const id = useId();
+  const id = useScopedControlId();
   const view = useSproutView();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
@@ -1264,7 +1278,7 @@ const V2Select = ({
   onValueChange?: Handler;
   "aria-label"?: string;
 }) => {
-  const id = useId();
+  const id = useScopedControlId();
   const view = useSproutView();
   const locale = useLocale();
   const readOnly = useSproutSurface()?.readOnly === true;

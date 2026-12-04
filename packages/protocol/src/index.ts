@@ -130,6 +130,7 @@ export type {
   CatalogVersionComparison,
   CssResources,
   CssShape,
+  CssShapeBudget,
   CssToken,
   InspectedStaticFrameInput,
   PrepareCatalogPropsOptions,

@@ -7,6 +7,7 @@ import type { ChangeEvent, CompositionEvent, FormEvent, ReactNode, SyntheticEven
 import {
   ALLOWED_HTML_TAGS,
   CONTROLLED_SVG_TAGS,
+  MAX_CSS_SHAPE_TOTAL_CHARS,
   bindVNodeEvents,
   capVNodeProps,
   extractVNodeEventArgument,
@@ -88,7 +89,8 @@ export function renderStaticTree(
 
   const ctr = { n: 0, tc: 0, pc: 0 };
   const dropAuthorStyle = options.dropAuthorStyle === true;
-  const bo = { scopePrefix, keyframes, svgRefs, dropAuthorStyle };
+  const shapeBudget = { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
+  const bo = { scopePrefix, keyframes, svgRefs, dropAuthorStyle, shapeBudget };
   const { policy: pol, components: cmp } = options.catalog;
   const ro = options.readOnly === true;
   const lb = ro || options.linksHeld === true;
@@ -194,7 +196,7 @@ export function renderStaticTree(
       if (tag === "form" && inForm) return null;
       if (tag === "style") {
         if (dropAuthorStyle) return null;
-        const css = scopeStyleChildren(rawKids, scopePrefix, svgRefs.blockedStyleUrlIds.get(el));
+        const css = scopeStyleChildren(rawKids, scopePrefix, svgRefs.blockedStyleUrlIds.get(el), shapeBudget);
         if (!css || ctr.tc + css.length > MAX_FRAME_TEXT_CHARS) return null;
         ctr.tc += css.length;
         return createElement("style", { key: id }, css);
@@ -272,8 +274,7 @@ export function renderStaticTree(
     const Comp = schemaMap && Object.hasOwn(cmp, tag) ? cmp[tag] : undefined;
     if (!Comp || !schemaMap) {
       if (!PASCAL_RE.test(tag)) return null;
-      const msg = `<${tag}> is not available`;
-      return options.renderNotice ? options.renderNotice("UNSUPPORTED_COMPONENT", msg, id) : createElement("span", { key: id, "data-sprout-notice": "", "data-code": "UNSUPPORTED_COMPONENT" }, msg);
+      return options.renderNotice ? options.renderNotice("UNSUPPORTED_COMPONENT", `<${tag}> is not available`, id) : null;
     }
 
     if (!isVNodeParentAllowed(schemaMap, parentTag, ancestors)) return null;

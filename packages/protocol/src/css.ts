@@ -61,7 +61,7 @@ function hasUnsafeIdentChar(v: string): boolean {
 const MAX_SCOPED_ELEMENT_ID_CHARS = 128;
 
 function isValidElementId(raw: string): boolean {
-  return SAFE_ELEMENT_ID_RE.test(raw);
+  return SAFE_ELEMENT_ID_RE.test(raw) && !raw.startsWith("ctl_");
 }
 
 function defaultScopeId(prefix: string, rawId: string): string | null {
@@ -1696,6 +1696,11 @@ export function renameAnimations(
 /* Inline `style={{ ... }}` Sanitizer (Token-Validated + Re-Serialized)       */
 /* -------------------------------------------------------------------------- */
 
+export interface CssShapeBudget {
+  used: number;
+  readonly limit: number;
+}
+
 export interface SanitizeStyleOptions {
   readonly scopePrefix?: string;
   readonly idScope?: (rawId: string) => string | null;
@@ -1703,6 +1708,8 @@ export interface SanitizeStyleOptions {
   readonly keyframes?: readonly string[];
   readonly maxProps?: number;
   readonly allowLocalHash?: boolean;
+  /** Optional shared card-wide budget for CSS `path()` / `polygon()` / `shape()` geometry chars. */
+  readonly shapeBudget?: CssShapeBudget;
 }
 
 export interface SanitizeStyleResult {
@@ -1735,7 +1742,7 @@ export function sanitizeStyleObject(
   const dropped: string[] = [];
   let truncated = false;
   let kept = 0;
-  const shapeBudget = { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
+  const shapeBudget = options.shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
 
   let keys: string[];
   try {
@@ -2635,6 +2642,7 @@ export function scopeCss(
   classMapper: (rawClass: string) => string = (c) => (idPrefix ? `${idPrefix}c-${c}` : c),
   idScope?: (rawId: string) => string | null,
   urlIdFilter?: (rawId: string) => boolean,
+  shapeBudget?: CssShapeBudget,
 ): ScopedCss {
   if (typeof text !== "string" || text.length === 0) {
     return { css: "", keyframes: [], droppedCount: 0 };
@@ -2654,7 +2662,7 @@ export function scopeCss(
   const effectiveIdScope = idScope ?? ((rawId: string) => defaultScopeId(idPrefix, rawId));
   const keyframes = collectKeyframesFromTokens(tokRes.tokens);
   const kfSet = new Set(keyframes);
-  const counters = { dropped: 0, shapeBudget: { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS } };
+  const counters = { dropped: 0, shapeBudget: shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS } };
 
   const rules = scopeRuleListTokens(
     tokRes.tokens,

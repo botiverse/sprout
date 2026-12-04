@@ -19,12 +19,12 @@ import {
   forwardRef,
   useCallback,
   useEffect,
-  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import {
@@ -74,9 +74,11 @@ import {
   formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "./hostText";
+import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "./context";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
+import type { SlowCardEvent } from "./SproutStaticView";
 import type {
   ConflictFieldMeta,
   HostChromeRenderProps,
@@ -185,6 +187,14 @@ export interface SproutViewProps {
   readonly onFrame?: (frame: V2SurfaceFrame) => void;
   readonly onLog?: (level: string, message: string) => void;
   readonly onUpdateApp?: () => void;
+  /** Host slow-card threshold in ms (default `1500`; `<= 0` disables). */
+  readonly slowCardMs?: number;
+  /** Optional controlled slow-card pause override (defaults to session-scoped persistence per card+source). */
+  readonly slowPaused?: boolean;
+  /** Invoked when the host slow-card circuit breaker pauses rendering and guest ticking. */
+  readonly onSlowCard?: (info: SlowCardEvent) => void;
+  /** Invoked when the user clicks Retry on a paused slow card. */
+  readonly onSlowResume?: () => void;
 }
 
 type InputArgsKind = "string" | "event" | "value-obj";
@@ -250,6 +260,9 @@ interface RuntimeBinding {
 }
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
+const NOOP_SUB = () => () => {};
+const CLIENT_TRUE = () => true;
+const CLIENT_FALSE = () => false;
 const INPUT_TAGS = new Set(["Input", "Textarea", "input", "textarea"]);
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
 const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
@@ -662,7 +675,12 @@ function matchOpToInputDraft(
         draftArgsKind: activeInput.argsKind,
       };
     }
-    if (typeof val === "number" && Number.isFinite(val) && Number(activeInput.text) === val) {
+    if (
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      activeInput.text.trim() !== "" &&
+      Number(activeInput.text) === val
+    ) {
       return {
         bindsInput: true,
         draftText: activeInput.text,
@@ -676,6 +694,49 @@ function matchOpToInputDraft(
   // Same input handler emitted a side-effect op whose value != input event value (e.g. `b.set("approved")`):
   // do NOT attribute this op to the input's label, conflict outline, or live draft.
   return { bindsInput: false, fromInputMismatch: true };
+}
+
+function isNumericConflictInput(
+  draftKind: "string" | "number" | undefined,
+  decl: SproutDeclaration | null | undefined,
+  stateName: string,
+  nodes: readonly ProtocolVNode[] | undefined,
+  anchorNodeId: string | undefined,
+): boolean {
+  if (draftKind === "number") return true;
+  const spec = decl?.shared[stateName];
+  if (
+    spec &&
+    (spec.kind === "field" || spec.kind === "perUser") &&
+    (spec.value === "number" ||
+      (typeof spec.value === "object" && "type" in spec.value && spec.value.type === "number"))
+  ) {
+    return true;
+  }
+  if (anchorNodeId) {
+    const el = findVNodeById(nodes, anchorNodeId);
+    if (el && isPlainRecord(el.props) && el.props.type === "number") return true;
+  }
+  return false;
+}
+
+/**
+ * Per Kirby msg=e9a4b2db & Tenny msg=48ce3a73: an empty number box is NEVER `0`.
+ * Nullable/clearable fields emit `set(null)` or `clear` (accepted); coercing `""` to `0`
+ * (e.g. `Number("") === 0`) is rejected so the conflict row shows the unaccepted-draft UX.
+ */
+function isEmptyNumberZeroCoercion(
+  draftText: string | undefined,
+  numeric: boolean,
+  wireOp: SharedOpRequest | null | undefined,
+): boolean {
+  return (
+    numeric &&
+    typeof draftText === "string" &&
+    draftText.trim() === "" &&
+    wireOp?.op.type === "set" &&
+    wireOp.op.value === 0
+  );
 }
 
 /**
@@ -790,12 +851,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     onFrame,
     onLog,
     onUpdateApp,
+    slowCardMs,
+    slowPaused,
+    onSlowCard,
+    onSlowResume,
   },
   ref,
 ): ReactNode {
   const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
   const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
-  const hostIdBase = useId().replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0";
+  const [hostIdBase] = useState(() => nextSvgScopePrefix().replace(/_$/, ""));
   const sourceHash = useMemo(() => computeSourceHash(source), [source]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -814,7 +879,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const pendingActivationRef = useRef<PendingActivationClick | null>(null);
   const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
   const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
+  const activeDispatchSuppressedOpsRef = useRef<string[] | null>(null);
   const conflictProbeCaptureRef = useRef<ConflictProbeCapture | null>(null);
+  const isClient = useSyncExternalStore(NOOP_SUB, CLIENT_TRUE, CLIENT_FALSE);
+  const slowResetKey = `${cardIdentityKey}:${sourceHash}`;
+  const slowPausedRef = useRef(slowPaused ?? (isClient && isSlowKeyPaused(slowResetKey)));
+  const [slowResumeSeq, setSlowResumeSeq] = useState(0);
+  const isSlowPausedView = slowPaused ?? (isClient && isSlowKeyPaused(slowResetKey));
   const inFlightOpsRef = useRef<Map<string, InFlightOpRecord>>(new Map());
   const delayedTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStageConfirmRef = useRef<ActiveStageConfirm | null>(null);
@@ -1021,7 +1092,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const isUnknownCatalogVersion = resolvedCatalogMismatch !== "match";
 
   const shouldHydrate = useMemo(() => {
-    if (isUnknownCatalogVersion) return false;
+    if (isUnknownCatalogVersion || isSlowPausedView) return false;
     // Keep runtime hydrated across `streaming: true -> false` AND subsequent non-streaming
     // source/snapshot edits on an already-rendered frame even under `hydrateMode="on-interaction"`.
     if (streaming || effectiveNeedsSourceSync || hydrateMode === "eager") return true;
@@ -1031,6 +1102,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     return inViewport;
   }, [
     isUnknownCatalogVersion,
+    isSlowPausedView,
     streaming,
     effectiveNeedsSourceSync,
     hydrateMode,
@@ -1850,6 +1922,29 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                 }
                 return;
               }
+              const activeInput = activeDispatchInputRef.current;
+              if (
+                activeInput?.isTextChange &&
+                conflictNoticesRef.current.some(
+                  (c) =>
+                    c.state === wireOp.state &&
+                    c.anchorNodeId === activeInput.nodeId &&
+                    isEmptyNumberZeroCoercion(
+                      activeInput.text,
+                      isNumericConflictInput(
+                        c.draftKind,
+                        rt.declaration,
+                        wireOp.state,
+                        lastRenderedRootRef.current ?? preDispatchRootRef.current,
+                        c.anchorNodeId,
+                      ),
+                      wireOp,
+                    ),
+                )
+              ) {
+                activeDispatchSuppressedOpsRef.current?.push(wireOp.opId);
+                return;
+              }
               activeDispatchEmittedOpsRef.current?.set(wireOp.state, wireOp);
               if (
                 !flushingOnUnmount &&
@@ -2242,6 +2337,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }, [runtimeGen, reducedMotion, getLiveRuntime, applyRuntimeMutationFrame]);
 
   useEffect(() => {
+    slowPausedRef.current = slowPaused ?? isSlowKeyPaused(slowResetKey);
+    if (slowPausedRef.current) tickCancelRef.current?.();
+    else setSlowResumeSeq((s) => s + 1);
+  }, [slowResetKey, slowPaused]);
+
+  useEffect(() => {
     const rt = getLiveRuntime();
     if (runtimeGen === 0 || !rt || effectiveReadOnly) return;
     const myEpoch = tickEpochRef.current;
@@ -2252,6 +2353,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
     const isStillLive = () =>
       !cancelled &&
+      !slowPausedRef.current &&
       tickEpochRef.current === myEpoch &&
       runtimeRef.current === rt &&
       committedIdentityRef.current === myIdentity;
@@ -2314,7 +2416,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [runtimeGen, effectiveFrame, effectiveReadOnly, getLiveRuntime, applyFrameUpdate]);
+  }, [runtimeGen, effectiveFrame, effectiveReadOnly, slowResumeSeq, getLiveRuntime, applyFrameUpdate]);
 
   const dispatchEvent = useCallback(
     (handlerId: string, args: readonly unknown[], sourceNodeId: string): boolean => {
@@ -2364,6 +2466,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const argsKind = detectInputArgsKind(args);
       const textChange = isTextChangeEvent(args, eventKey);
       const emittedOps = new Map<string, SharedOpRequest>();
+      const suppressedOpIds: string[] = [];
       activeDispatchInputRef.current = {
         nodeId: sourceNodeId,
         text: extractInputEventText(args),
@@ -2373,6 +2476,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         isTextChange: textChange,
       };
       activeDispatchEmittedOpsRef.current = emittedOps;
+      activeDispatchSuppressedOpsRef.current = suppressedOpIds;
       let res: ReturnType<SproutRuntime["dispatch"]>;
       try {
         res = rt.dispatch(handlerId, args, {
@@ -2381,8 +2485,14 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       } finally {
         activeDispatchInputRef.current = null;
         activeDispatchEmittedOpsRef.current = null;
+        activeDispatchSuppressedOpsRef.current = null;
       }
-      if (res.frame) applyFrameUpdate(rt, res.frame);
+      let nextFrame = res.frame;
+      for (const sid of suppressedOpIds) {
+        const cancelled = rt.cancelPendingOp(sid);
+        if (cancelled) nextFrame = cancelled;
+      }
+      if (nextFrame) applyFrameUpdate(rt, nextFrame);
       if (res.diagnostics.length > 0) {
         runtimeBindingsRef.current.get(rt)?.onDiagnostics?.(res.diagnostics);
       }
@@ -2613,7 +2723,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               if (f) probeFrame = f;
             }
           }
-          if (probeError || !probe.capturedOp) {
+          const emptyNumberZero = isEmptyNumberZeroCoercion(
+            c.draftValue ?? "",
+            isNumericConflictInput(c.draftKind, rt.declaration, c.state, lastRenderedRootRef.current, c.anchorNodeId),
+            probe.capturedOp,
+          );
+          if (probeError || !probe.capturedOp || emptyNumberZero) {
             if (probeFrame) applyRuntimeMutationFrame(rt, probeFrame);
             const restored = [...remaining, { ...c, draftUnaccepted: true }];
             conflictNoticesRef.current = restored;
@@ -2927,6 +3042,31 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }
 
   if (!effectiveFrame && !effectiveEvictedSnapshot && !canUseWarmCache) {
+    if (isSlowPausedView) {
+      return (
+        <div ref={containerRef}>
+          <SproutFallbackView
+            fallbackText={fallbackText || computedFallbackRef.current || undefined}
+            slowPaused
+            onRetrySlow={() => {
+              setSlowKeyPaused(slowResetKey, false);
+              slowPausedRef.current = false;
+              setSlowResumeSeq((s) => s + 1);
+              onSlowResume?.();
+            }}
+            locale={locale}
+            label={label}
+            stageBadge={stageBadge}
+            theme={theme}
+            maxHeight={maxHeight}
+            reducedMotion={reducedMotion}
+            footer={combinedFooter}
+            className={className}
+            style={style}
+          />
+        </div>
+      );
+    }
     const unavailableText =
       hydrationFailed || effectiveCompileFailed
         ? fallbackText ||
@@ -3058,6 +3198,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         maxHeight={maxHeight}
         fadeIn={didFadeRef.current}
         errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
+        slowCardMs={slowCardMs}
+        slowPaused={slowPaused}
+        slowResetKey={slowResetKey}
+        onSlowCard={(info) => {
+          slowPausedRef.current = true;
+          tickCancelRef.current?.();
+          setSlowResumeSeq((s) => s + 1);
+          onSlowCard?.(info);
+        }}
+        onSlowResume={() => {
+          slowPausedRef.current = false;
+          setSlowResumeSeq((s) => s + 1);
+          onSlowResume?.();
+        }}
         className={className}
         style={style}
       />

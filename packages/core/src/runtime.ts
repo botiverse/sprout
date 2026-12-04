@@ -57,7 +57,7 @@ import type {
 } from "@sprout/protocol";
 import { getDefaultSandboxPool } from "./pool";
 import type { SandboxPool } from "./pool";
-import { DEFAULT_BUDGET_MS, SandboxError, createSandbox } from "./sandbox";
+import { SandboxError, createSandbox } from "./sandbox";
 import type { GuestSharedOpIntent, RawGuestFrame, Sandbox, ScheduleInfo } from "./sandbox";
 import type { Diagnostic } from "./types";
 import { isSafeHttpUrl } from "./types";
@@ -186,6 +186,27 @@ function frameFingerprint(frame: V2SurfaceFrame): string {
   return JSON.stringify(frame.root);
 }
 
+function safeErrorMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  try {
+    if (err instanceof Error) {
+      const msg = err.message;
+      if (typeof msg === "string") return msg;
+    }
+  } catch {
+    // Fall through (e.g. throwing `getPrototypeOf` Proxy or throwing `message` getter).
+  }
+  try {
+    return String(err);
+  } catch {
+    try {
+      return Object.prototype.toString.call(err);
+    } catch {
+      return `<unprintable ${typeof err}>`;
+    }
+  }
+}
+
 interface SharedHostSnapshot {
   pendingOps: LocalPendingOp[];
   delayedRemoveOpIds: Set<string>;
@@ -229,8 +250,6 @@ export class SproutRuntime {
   private pendingStandaloneDispose = false;
   private sandboxDepth = 0;
   private flushCallbackDepth = 0;
-  private dispatchBudgetDepth = 0;
-  private dispatchCpuUsedMs = 0;
   private inDispatch = false;
   private suppressAutoDeferredSync = false;
   private deferredSyncPending = false;
@@ -604,10 +623,6 @@ export class SproutRuntime {
     };
     const staged: Array<() => void> = [];
 
-    if (this.dispatchBudgetDepth === 0) {
-      this.dispatchCpuUsedMs = 0;
-    }
-    this.dispatchBudgetDepth++;
     this.activeDispatchRollback = dispatchRollback;
     this.stagedEffects = staged;
     this.suppressAutoDeferredSync = true;
@@ -624,12 +639,13 @@ export class SproutRuntime {
     let dispatchDiags: Diagnostic[] = [];
     const callbackErrors: Diagnostic[] = [];
     let postFlushError: SproutRuntimeUpdateResult["error"] | undefined;
+    let postFlushStale = false;
 
     try {
       try {
         const raw = this.withActiveSandbox((sandbox, didRehydrate) => {
           if (didRehydrate) {
-            const rehydratedRaw = this.chargeQuickJs((b) => sandbox.render(b));
+            const rehydratedRaw = sandbox.render();
             const rehydratedFrame = this.finalizeFrame(rehydratedRaw);
             const rehydratedFp = frameFingerprint(rehydratedFrame);
             this.staleWhileEvicted = false;
@@ -649,7 +665,7 @@ export class SproutRuntime {
           this.inDispatch = true;
           this.sandboxRanAfterInitialRender = true;
           try {
-            return this.chargeQuickJs((b) => sandbox.dispatch(handlerId, args, b));
+            return sandbox.dispatch(handlerId, args);
           } finally {
             this.inDispatch = false;
           }
@@ -757,21 +773,27 @@ export class SproutRuntime {
       if (
         this.deferredSyncPending &&
         !this.disposed &&
-        this.hydrated &&
         this.flushCallbackDepth === 0 &&
         this.sandboxDepth === 0
       ) {
         this.deferredSyncPending = false;
-        try {
-          const synced = this.syncSharedToSandboxAndRenderStrict();
-          if (synced !== null) frame = synced;
-        } catch (syncErr) {
-          if (syncErr instanceof SandboxError && syncErr.interrupted) {
-            this.invalidateSandbox();
-            this.staleWhileEvicted = true;
+        if (this.hydrated) {
+          try {
+            const synced = this.syncSharedToSandboxAndRenderStrict();
+            if (synced !== null) frame = synced;
+          } catch (syncErr) {
+            if (syncErr instanceof SandboxError && syncErr.interrupted) {
+              this.invalidateSandbox();
+              this.staleWhileEvicted = true;
+            }
+            postFlushError = this.errorFrom(syncErr, this.strictSource);
+            callbackErrors.push({ code: postFlushError.code, message: postFlushError.message });
           }
-          postFlushError = this.errorFrom(syncErr, this.strictSource);
-          callbackErrors.push({ code: postFlushError.code, message: postFlushError.message });
+        } else {
+          // Surface was evicted during callback flush after a confirmed/snapshot update arrived:
+          // clear the pending flag, mark the cached frame stale for next re-hydration, and surface `staleFrame`.
+          this.staleWhileEvicted = true;
+          postFlushStale = true;
         }
       }
 
@@ -784,6 +806,7 @@ export class SproutRuntime {
         frame: finalFrame,
         declaration: this.currentDeclaration,
         replayed: true,
+        ...(postFlushStale ? { staleFrame: true } : {}),
         ...(postFlushError ? { error: postFlushError } : {}),
         diagnostics,
       };
@@ -798,10 +821,6 @@ export class SproutRuntime {
       this.openLinkRateLimitedInDispatch = false;
       this.draftsInDispatch = 0;
       this.draftRateLimitedInDispatch = false;
-      this.dispatchBudgetDepth--;
-      if (this.dispatchBudgetDepth === 0) {
-        this.dispatchCpuUsedMs = 0;
-      }
     }
   }
 
@@ -988,6 +1007,7 @@ export class SproutRuntime {
       const frame = out.frame ? this.finalizeFrame(out.frame) : null;
       return { frame, nextAt: out.nextAt, raf: out.raf };
     } catch (err) {
+      this.sandboxRanAfterInitialRender = true;
       this.handleUnguardedSandboxError(err);
       return { frame: null, nextAt: null, raf: false };
     }
@@ -1091,7 +1111,7 @@ export class SproutRuntime {
         try {
           fn();
         } catch (err) {
-          const msg = `Host callback error: ${err instanceof Error ? err.message : String(err)}`;
+          const msg = `Host callback error: ${safeErrorMessage(err)}`;
           opts.collectErrors?.push({ code: "RUNTIME_ERROR", message: msg });
           try {
             this.callbacks.onLog?.("error", msg);
@@ -1107,11 +1127,14 @@ export class SproutRuntime {
         this.sandboxDepth === 0 &&
         !this.suppressAutoDeferredSync &&
         this.deferredSyncPending &&
-        !this.disposed &&
-        this.hydrated
+        !this.disposed
       ) {
         this.deferredSyncPending = false;
-        this.syncSharedToSandboxAndRender();
+        if (this.hydrated) {
+          this.syncSharedToSandboxAndRender();
+        } else {
+          this.staleWhileEvicted = true;
+        }
       }
     }
   }
@@ -1488,12 +1511,8 @@ export class SproutRuntime {
         if (!this.isHydrated) {
           this.isHydrated = true;
           if (!skipAutoLoad && (rehydratedFromPool || this.compiledCode !== null) && this.compiledCode) {
-            this.chargeQuickJs((b) => {
-              sb.setSharedV2(this.buildGuestSharedPayloadJson(), false, b);
-            });
-            this.chargeQuickJs((b) => {
-              sb.load(this.compiledCode!, false, b);
-            });
+            sb.setSharedV2(this.buildGuestSharedPayloadJson(), false);
+            sb.load(this.compiledCode, false);
             didRehydrate = true;
           }
         }
@@ -1515,11 +1534,14 @@ export class SproutRuntime {
             this.deferredSyncPending &&
             !this.suppressAutoDeferredSync &&
             this.flushCallbackDepth === 0 &&
-            !this.disposed &&
-            this.hydrated
+            !this.disposed
           ) {
             this.deferredSyncPending = false;
-            this.syncSharedToSandboxAndRender();
+            if (this.hydrated) {
+              this.syncSharedToSandboxAndRender();
+            } else {
+              this.staleWhileEvicted = true;
+            }
           }
         }
       }
@@ -1534,6 +1556,9 @@ export class SproutRuntime {
         },
         () => {
           this.isHydrated = false;
+          if (this.deferredSyncPending) {
+            this.staleWhileEvicted = true;
+          }
           this.callbacks.onEvict?.(this.lastFrame);
         },
         (sb, rehydrated) => run(sb, rehydrated),
@@ -1547,27 +1572,16 @@ export class SproutRuntime {
     return run(this.standaloneSandbox, false);
   }
 
-  private chargeQuickJs<T>(fn: (budgetOverrideMs?: number) => T): T {
-    if (this.dispatchBudgetDepth === 0) return fn(undefined);
-    const total = this.sandboxOpts.budgetMs ?? DEFAULT_BUDGET_MS;
-    const remaining = total - this.dispatchCpuUsedMs;
-    if (remaining <= 0) {
-      throw new SandboxError(`Time limit exceeded (${total}ms)`, true);
-    }
-    const t0 = performance.now();
-    try {
-      return fn(remaining);
-    } finally {
-      this.dispatchCpuUsedMs += performance.now() - t0;
-    }
-  }
-
   private handleUnguardedSandboxError(err: unknown): void {
-    if (err instanceof SandboxError && err.interrupted) {
-      this.invalidateSandbox();
-      this.staleWhileEvicted = true;
+    try {
+      if (err instanceof SandboxError && err.interrupted) {
+        this.invalidateSandbox();
+        this.staleWhileEvicted = true;
+      }
+    } catch {
+      // Ignore exotic thrown values whose `getPrototypeOf` trap throws.
     }
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = safeErrorMessage(err);
     try {
       this.callbacks.onLog?.("error", msg);
     } catch {
@@ -1592,7 +1606,7 @@ export class SproutRuntime {
   private syncSharedToSandboxAndRender(preflushedDiags?: Diagnostic[]): V2SurfaceFrame | null {
     if (!this.compiledCode || !this.hydrated || this.disposed) return null;
     return this.runGuardedRender(
-      (sandbox) => this.chargeQuickJs((b) => sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true, b)),
+      (sandbox) => sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true),
       preflushedDiags,
     );
   }
@@ -1601,7 +1615,7 @@ export class SproutRuntime {
     if (!this.compiledCode || !this.hydrated || this.disposed) return null;
     this.sandboxRanAfterInitialRender = true;
     const raw = this.withActiveSandbox((sandbox) =>
-      this.chargeQuickJs((b) => sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true, b)),
+      sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), true),
     );
     return raw ? this.finalizeFrame(raw, preflushedDiags) : null;
   }
@@ -1658,14 +1672,21 @@ export class SproutRuntime {
     err: unknown,
     strictSource?: string,
   ): { code: Diagnostic["code"]; message: string; line?: number; column?: number } {
-    if (err instanceof SandboxError) {
-      const code: Diagnostic["code"] = err.interrupted ? "INTERRUPTED" : "RUNTIME_ERROR";
-      if (strictSource && err.at) {
-        const mapped = sourcePositionOf(strictSource, err.at.line, err.at.column);
-        if (mapped) return { code, message: err.message, line: mapped.line, column: mapped.column };
-      }
-      return { code, message: err.message };
+    let isSandboxErr = false;
+    try {
+      isSandboxErr = err instanceof SandboxError;
+    } catch {
+      isSandboxErr = false;
     }
-    return { code: "RUNTIME_ERROR", message: err instanceof Error ? err.message : String(err) };
+    if (isSandboxErr) {
+      const se = err as SandboxError;
+      const code: Diagnostic["code"] = se.interrupted ? "INTERRUPTED" : "RUNTIME_ERROR";
+      if (strictSource && se.at) {
+        const mapped = sourcePositionOf(strictSource, se.at.line, se.at.column);
+        if (mapped) return { code, message: se.message, line: mapped.line, column: mapped.column };
+      }
+      return { code, message: se.message };
+    }
+    return { code: "RUNTIME_ERROR", message: safeErrorMessage(err) };
   }
 }

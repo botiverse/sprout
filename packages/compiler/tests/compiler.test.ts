@@ -232,6 +232,26 @@ describe("@sprout/compiler V2", () => {
         H + "const x = " + "createReactClass({ a: ".repeat(500) + "1" + " })".repeat(500) + ";\n",
         "budget",
       ],
+      [
+        "output-size amplification via export aliases (26 KB -> 60 MB)",
+        H +
+          "let a = 0;\nexport {" +
+          Array.from({ length: 1_000 }, (_, i) => `a as b${i}`).join(",") +
+          "};\n" +
+          "a=1;".repeat(4_000) +
+          "\n",
+        "budget",
+      ],
+      [
+        "output-size amplification via long imported name aliased to short ident",
+        `import {${"A".repeat(1_000)} as x} from "m";\n` + H + "x;".repeat(4_000) + "\n",
+        "budget",
+      ],
+      [
+        "output-size amplification via long import path",
+        `import x from "./${"p".repeat(1_000)}";\n` + H + "x;".repeat(4_000) + "\n",
+        "budget",
+      ],
       ["deep arrow chain stack overflow N=20000", H + "x = " + "a => ".repeat(20_000) + "1;\n", "stack"],
       ["deep brace stack overflow N=2000", H + "x = " + "{a:".repeat(2_000) + "1" + "}".repeat(2_000), "stack"],
     ];

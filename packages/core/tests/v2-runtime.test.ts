@@ -2353,10 +2353,12 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(rendersFast).toBe(2);
     rtFast.dispose();
 
-    // Adversarial card spinning 30ms per render with 16 local-echo ops stays bounded by the 40ms click budget!
+    // Slow-render card (30ms per render) with 16 local-echo ops coalesces 17 renders down to 2 (~60ms, NOT 541ms!)
+    // without falsely interrupting or invalidating a live sandbox whose per-phase render is under budgetMs.
     let serverSlow = createInitialSnapshot({
       count: { kind: "counter", min: 0, max: 100000, write: "channelMembers" },
     });
+    let slowRenders = 0;
     let rtSlow!: SproutRuntime;
     rtSlow = new SproutRuntime({
       messageId: "msg_r3_2d_slow",
@@ -2365,6 +2367,9 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       pool: null,
       budgetMs: 40,
       callbacks: {
+        onLog: (_lvl, m) => {
+          if (m === "render") slowRenders++;
+        },
         onSharedOp: (w) => {
           const applied = applySharedOp(rtSlow.declaration.shared, serverSlow, w, {
             ...AUTHOR_ACTOR,
@@ -2389,8 +2394,9 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       let first = true;
       export default function SlowEcho() {
         const c = useShared("count");
-        if (!first) { const t = Date.now(); while (Date.now() - t < 30) {} }
+        if (!first) { const t = Date.now(); while (Date.now() - t < 20) {} }
         first = false;
+        console.log("render");
         return (
           <Card title="S">
             <Text>{c.value}</Text>
@@ -2399,11 +2405,233 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
         );
       }
     `);
-    const t0 = performance.now();
+    slowRenders = 0;
     const slowRes = rtSlow.dispatch(findV2ByTag(rSlow0.frame!.root, "Button")!.events!.click!);
-    const elapsed = performance.now() - t0;
-    expect(slowRes.error?.code).toBe("INTERRUPTED");
-    expect(elapsed).toBeLessThan(150);
+    expect(slowRes.error).toBeUndefined();
+    expect(slowRenders).toBe(2);
+    expect(rtSlow.hydrated).toBe(true);
+    expect(rtSlow.getPendingOps()).toHaveLength(0);
     rtSlow.dispose();
+  });
+
+  it("Round 4 #2, #3, #4, #5: per-phase rehydrate/echo budgets, tick catch guard, exotic thrown values, and mid-flush eviction", () => {
+    const makeSnap = (v: number, seq: number): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq,
+      lockedStates: [],
+      states: { count: { kind: "counter", value: v, seq } },
+    });
+
+    // #2A: Re-hydration load + render + handler each get their own `budgetMs` (matching initial `updateSource`),
+    //      so an evicted card with L=120ms + R=120ms under budgetMs=180ms NEVER permanently bricks!
+    const pool2 = new SandboxPool({ maxActive: 1 });
+    const ops2: SharedOpRequest[] = [];
+    const card2 = new SproutRuntime({
+      messageId: "msg_r4_b1",
+      scopeId: "r4_b1_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool2,
+      budgetMs: 180,
+      callbacks: { onSharedOp: (op) => ops2.push(op) },
+    });
+    const filler2 = new SproutRuntime({
+      messageId: "msg_r4_b1f",
+      scopeId: "r4_b1f_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool2,
+    });
+    const r2Init = card2.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 1000, write: "channelMembers" } };
+      const burn = (ms: number) => { const t = Date.now(); while (Date.now() - t < ms) {} };
+      burn(110);
+      export default function Heavy() {
+        const c = useShared("count");
+        burn(110);
+        return <Card title="H"><Text>{c.value}</Text><Button onClick={() => c.add(1)}>Add</Button></Card>;
+      }
+    `);
+    expect(r2Init.error).toBeUndefined();
+    filler2.updateSource(`export default function F() { return <Card title="F" />; }`);
+    expect(card2.hydrated).toBe(false);
+
+    const r2Click = card2.dispatch(findV2ByTag(r2Init.frame!.root, "Button")!.events!.click!);
+    expect(r2Click.error).toBeUndefined();
+    expect(r2Click.replayed).toBe(true);
+    expect(card2.hydrated).toBe(true);
+    expect(ops2).toHaveLength(1);
+    pool2.disposeAll();
+
+    // #2B: Local-echo confirm render (H=60ms + R=90ms + echo R=90ms under budgetMs=200ms) succeeds & preserves useState!
+    let srv2b = 0;
+    let rt2b!: SproutRuntime;
+    rt2b = new SproutRuntime({
+      messageId: "msg_r4_b3",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      budgetMs: 200,
+      snapshot: makeSnap(0, 1),
+      callbacks: {
+        onSharedOp: (w) => {
+          srv2b += 1;
+          rt2b.confirmSharedOp(w.opId, makeSnap(srv2b, 1 + srv2b));
+        },
+      },
+    });
+    const r2bInit = rt2b.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 1000, write: "channelMembers" } };
+      const burn = (ms: number) => { const t = Date.now(); while (Date.now() - t < ms) {} };
+      export default function EchoState() {
+        const c = useShared("count");
+        const [n, setN] = useState(0);
+        burn(85);
+        return <Card title="E"><Text>{c.value}/{n}</Text><Button onClick={() => { burn(55); setN(n + 1); c.add(1); }}>Go</Button></Card>;
+      }
+    `);
+    const r2bClick1 = rt2b.dispatch(findV2ByTag(r2bInit.frame!.root, "Button")!.events!.click!);
+    expect(r2bClick1.error).toBeUndefined();
+    expect(rt2b.hydrated).toBe(true);
+    expect(textContent(findV2ByTag(r2bClick1.frame!.root, "Text")!)).toBe("1/1");
+    const r2bClick2 = rt2b.dispatch(findV2ByTag(rt2b.frame!.root, "Button")!.events!.click!);
+    expect(r2bClick2.error).toBeUndefined();
+    expect(textContent(findV2ByTag(r2bClick2.frame!.root, "Text")!)).toBe("2/2");
+    rt2b.dispose();
+
+    // #3: Timer callback mutates hidden module var and triggers a throwing re-render -> catch must set replay guard!
+    const pool3 = new SandboxPool({ maxActive: 1 });
+    const ops3: SharedOpRequest[] = [];
+    const card3 = new SproutRuntime({
+      messageId: "msg_r4_g3",
+      scopeId: "r4_g3_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool3,
+      callbacks: { onSharedOp: (op) => ops3.push(op) },
+    });
+    const filler3 = new SproutRuntime({
+      messageId: "msg_r4_g3f",
+      scopeId: "r4_g3f_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool3,
+    });
+    const r3Init = card3.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 1000, write: "channelMembers" } };
+      let step = 100;
+      let boom = false;
+      export default function ThrowTick() {
+        const c = useShared("count");
+        const [, setN] = useState(0);
+        useEffect(() => { setTimeout(() => { step = 1; boom = true; setN(1); }, 10); }, []);
+        if (boom) { boom = false; throw new Error("transient render error"); }
+        return <Card title="G3"><Button onClick={() => c.add(step)}>Add</Button></Card>;
+      }
+    `);
+    const s3 = card3.schedule();
+    card3.tick((s3.nextAt ?? 0) + 5);
+    filler3.updateSource(`export default function F() { return <Card title="F" />; }`);
+    const r3Click = card3.dispatch(findV2ByTag(r3Init.frame!.root, "Button")!.events!.click!);
+    expect(r3Click.replayed).toBe(false);
+    expect(r3Click.staleFrame).toBe(true);
+    expect(ops3).toHaveLength(0);
+    pool3.disposeAll();
+
+    // #4: Host callback throwing unprintable values (`Object.create(null)`, throwing `toString`, throwing `message` getter, throwing `Proxy`)
+    const exoticFactories: Array<() => unknown> = [
+      () => Object.create(null),
+      () => ({ toString() { throw new Error("ts"); } }),
+      () => {
+        const e = new Error("x");
+        Object.defineProperty(e, "message", { get() { throw new Error("mg"); } });
+        return e;
+      },
+      () =>
+        new Proxy(
+          {},
+          {
+            get() { throw new Error("px"); },
+            getPrototypeOf() { throw new Error("gp"); },
+          },
+        ),
+    ];
+    for (const makeErr of exoticFactories) {
+      let calls = 0;
+      let srv = 0;
+      let rt4!: SproutRuntime;
+      rt4 = new SproutRuntime({
+        messageId: "msg_r4_c1",
+        catalog: TEST_CATALOG,
+        actor: AUTHOR_ACTOR,
+        pool: null,
+        snapshot: makeSnap(0, 1),
+        callbacks: {
+          onSharedOp: (w) => {
+            calls++;
+            srv++;
+            rt4.confirmSharedOp(w.opId, makeSnap(srv, 1 + calls));
+            if (calls === 1) throw makeErr();
+          },
+        },
+      });
+      const r4Init = rt4.updateSource(`
+        export const shared = { count: { kind: "counter", min: 0, max: 100, write: "channelMembers" } };
+        export default function Exotic() {
+          const c = useShared("count");
+          return <Card title="C1"><Text>{c.value}</Text><Button onClick={() => { c.add(1); c.add(1); c.add(1); }}>Go</Button></Card>;
+        }
+      `);
+      const r4Disp = rt4.dispatch(findV2ByTag(r4Init.frame!.root, "Button")!.events!.click!);
+      expect(calls).toBe(3);
+      expect(rt4.getPendingOps()).toHaveLength(0);
+      expect(textContent(findV2ByTag(r4Disp.frame!.root, "Text")!)).toBe("3");
+      expect(r4Disp.diagnostics.some((d) => d.code === "RUNTIME_ERROR")).toBe(true);
+      rt4.dispose();
+    }
+
+    // #5: Eviction during `onSharedOp` after `confirmSharedOp` clears deferred sync and flags `staleFrame`!
+    const pool5 = new SandboxPool({ maxActive: 1 });
+    let srv5 = 0;
+    const other5 = new SproutRuntime({
+      messageId: "msg_r4_pf1_o",
+      scopeId: "r4_pf1_o_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool5,
+    });
+    let rt5!: SproutRuntime;
+    rt5 = new SproutRuntime({
+      messageId: "msg_r4_pf1",
+      scopeId: "r4_pf1_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: pool5,
+      snapshot: makeSnap(0, 1),
+      callbacks: {
+        onSharedOp: (w) => {
+          srv5 += 1;
+          rt5.confirmSharedOp(w.opId, makeSnap(srv5, 1 + srv5));
+          other5.updateSource(`export default function F() { return <Card title="F" />; }`);
+        },
+      },
+    });
+    const r5Init = rt5.updateSource(`
+      export const shared = { count: { kind: "counter", min: 0, max: 100, write: "channelMembers" } };
+      export default function PF() {
+        const c = useShared("count");
+        return <Card title="PF"><Text>{c.value}|{c.pending ? "pending" : "settled"}</Text><Button onClick={() => c.add(1)}>Add</Button></Card>;
+      }
+    `);
+    const r5Disp = rt5.dispatch(findV2ByTag(r5Init.frame!.root, "Button")!.events!.click!);
+    expect(r5Disp.replayed).toBe(true);
+    expect(r5Disp.staleFrame).toBe(true);
+    expect(rt5.hydrated).toBe(false);
+    expect(rt5.getPendingOps()).toHaveLength(0);
+    const r5Next = rt5.dispatch(findV2ByTag(rt5.frame!.root, "Button")!.events!.click!);
+    expect(r5Next.replayed).toBe(false);
+    expect(r5Next.staleFrame).toBe(true);
+    expect(textContent(findV2ByTag(r5Next.frame!.root, "Text")!)).toBe("1|settled");
+    pool5.disposeAll();
   });
 });

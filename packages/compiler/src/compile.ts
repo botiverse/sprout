@@ -9,6 +9,8 @@ export interface CompileStrictOptions {
   readonly maxTokens?: number;
   /** Deterministic transform-phase step limit (defaults to `max(120_000, source.length * 4)`). */
   readonly maxTransformSteps?: number;
+  /** Deterministic compiled output-size limit in chars (defaults to `min(2_097_152, max(64_000, source.length * 6))`). */
+  readonly maxOutputChars?: number;
 }
 
 export function isCompileBudgetError(err: unknown): boolean {
@@ -38,6 +40,7 @@ export interface CompileSproutResult {
 }
 
 const MAX_SOURCE_BYTES = 512_000;
+const MAX_OUTPUT_CHARS = 2_097_152;
 const SUCRASE_PREAMBLE =
   '"use strict";Object.defineProperty(exports, "__esModule", {value: true});';
 
@@ -74,6 +77,12 @@ export function compileStrict(source: string, opts: CompileStrictOptions = {}): 
     opts.maxTransformSteps > 0
       ? Math.floor(opts.maxTransformSteps)
       : Math.max(120_000, source.length * 4);
+  const maxOutputChars =
+    typeof opts.maxOutputChars === "number" &&
+    Number.isFinite(opts.maxOutputChars) &&
+    opts.maxOutputChars > 0
+      ? Math.floor(opts.maxOutputChars)
+      : Math.min(MAX_OUTPUT_CHARS, Math.max(64_000, source.length * 6));
 
   const result = transformWithBudget(
     source,
@@ -90,6 +99,7 @@ export function compileStrict(source: string, opts: CompileStrictOptions = {}): 
       maxRestores,
       maxTokens,
       maxTransformSteps,
+      maxOutputChars,
     },
   );
 

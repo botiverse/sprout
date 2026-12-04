@@ -102,10 +102,10 @@ export interface Sandbox {
   /** Legacy V1 whole-object shared state sync (no-op in V2 mode). */
   setSharedState(state: Record<string, JsonValue>): RawGuestFrame | null;
   /** V2 viewer-projected + optimistic shared state sync (JSON payload). */
-  setSharedV2(payloadJson: string, renderIfLoaded?: boolean, budgetMs?: number): RawGuestFrame | null;
-  load(compiledCode: string, requireDefault?: boolean, budgetMs?: number): void;
-  render(budgetMs?: number): RawGuestFrame;
-  dispatch(handlerId: string | number, args: readonly unknown[], budgetMs?: number): RawGuestFrame | null;
+  setSharedV2(payloadJson: string, renderIfLoaded?: boolean): RawGuestFrame | null;
+  load(compiledCode: string, requireDefault?: boolean): void;
+  render(): RawGuestFrame;
+  dispatch(handlerId: string | number, args: readonly unknown[]): RawGuestFrame | null;
   tick(nowMs: number): TickOutput;
   schedule(): ScheduleInfo;
   memory(): { used: number; limit: number };
@@ -420,12 +420,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   }
   initRes.value.dispose();
 
-  const callEntry = (
-    name: string,
-    args: (string | number)[],
-    mapPos = false,
-    budgetOverrideMs?: number,
-  ): string => {
+  const callEntry = (name: string, args: (string | number)[], mapPos = false): string => {
     if (disposed) throw new SandboxError("Sandbox is disposed", false);
     const fnHandle = entryHandles.get(name);
     if (!fnHandle) {
@@ -437,8 +432,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
         argHandles.push(typeof a === "number" ? ctx.newNumber(a) : ctx.newString(a));
       }
       armedEntry = name;
-      const limitMs = budgetOverrideMs !== undefined ? Math.max(0.1, budgetOverrideMs) : budgetMs;
-      const run = runWithBudget(() => ctx.callFunction(fnHandle, ctx.undefined, ...argHandles), limitMs);
+      const run = runWithBudget(() => ctx.callFunction(fnHandle, ctx.undefined, ...argHandles));
       const result = run.value;
       armedEntry = null;
       if (result.error) {
@@ -477,22 +471,22 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       if (mode !== "v1") return null;
       return parseOptionalFrame(callEntry("__setShared", [JSON.stringify(state)]), "setSharedState");
     },
-    setSharedV2(payloadJson, renderIfLoaded = true, budgetOverrideMs) {
+    setSharedV2(payloadJson, renderIfLoaded = true) {
       if (mode !== "v2") return null;
       return parseOptionalFrame(
-        callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0], false, budgetOverrideMs),
+        callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0]),
         "setSharedV2",
       );
     },
-    load(compiledCode, requireDefault = false, budgetOverrideMs) {
-      callEntry("__load", [compiledCode, requireDefault ? 1 : 0], true, budgetOverrideMs);
+    load(compiledCode, requireDefault = false) {
+      callEntry("__load", [compiledCode, requireDefault ? 1 : 0], true);
     },
-    render(budgetOverrideMs) {
-      return validateGuestFrame(parseJsonSafe(callEntry("__render", [], false, budgetOverrideMs), "render"));
+    render() {
+      return validateGuestFrame(parseJsonSafe(callEntry("__render", []), "render"));
     },
-    dispatch(handlerId, args, budgetOverrideMs) {
+    dispatch(handlerId, args) {
       return parseOptionalFrame(
-        callEntry("__dispatch", [handlerId, JSON.stringify(args)], false, budgetOverrideMs),
+        callEntry("__dispatch", [handlerId, JSON.stringify(args)]),
         "dispatch",
       );
     },

@@ -56,15 +56,39 @@ export function checkTransformStep() {
   }
 }
 
+export function checkOutput(delta, currentLen = 0) {
+  if (activeBudget === null) return;
+  activeBudget.outputChars += delta;
+  if (
+    activeBudget.outputChars > activeBudget.maxOutputChars ||
+    currentLen > activeBudget.maxOutputChars
+  ) {
+    throw new SproutCompileBudgetError(
+      "Sprout compile budget exceeded (output size limit).",
+    );
+  }
+}
+
+export function checkOutputHeadroom(additionalChars) {
+  if (activeBudget === null) return;
+  if (activeBudget.outputChars + additionalChars > activeBudget.maxOutputChars) {
+    throw new SproutCompileBudgetError(
+      "Sprout compile budget exceeded (output size limit).",
+    );
+  }
+}
+
 export function runWithCompileBudget(budget, fn) {
   const prev = activeBudget;
   activeBudget = {
     restores: 0,
     tokens: 0,
     transformSteps: 0,
+    outputChars: 0,
     maxRestores: budget.maxRestores,
     maxTokens: budget.maxTokens,
     maxTransformSteps: budget.maxTransformSteps,
+    maxOutputChars: budget.maxOutputChars,
   };
   try {
     return fn();
@@ -165,19 +189,93 @@ const sucraseBudgetPlugin = {
     });
     b.onLoad({ filter: /sucrase[\\/]dist[\\/]esm[\\/]TokenProcessor\.js$/ }, (args) => {
       let src = readFileSync(args.path, "utf8");
-      for (const anchor of [
+      src = replaceAnchor(
+        src,
+        args.path,
         "restoreToSnapshot(snapshot) {",
+        "restoreToSnapshot(snapshot) {\n    __scX();",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
         "replaceToken(newCode) {",
+        "replaceToken(newCode) {\n    __scX();\n    __scO(newCode.length, this.resultCode.length + newCode.length);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
         "replaceTokenTrimmingLeftWhitespace(newCode) {",
+        "replaceTokenTrimmingLeftWhitespace(newCode) {\n    __scX();\n    __scO(newCode.length, this.resultCode.length + newCode.length);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
         "copyToken() {",
+        "copyToken() {\n    __scX();\n    __scO(this.tokens[this.tokenIndex].end - this.tokens[this.tokenIndex].start, this.resultCode.length);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
         "copyTokenWithPrefix(prefix) {",
+        "copyTokenWithPrefix(prefix) {\n    __scX();\n    __scO(prefix.length + (this.tokens[this.tokenIndex].end - this.tokens[this.tokenIndex].start), this.resultCode.length + prefix.length);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
+        "appendCode(code) {",
+        "appendCode(code) {\n    __scX();\n    __scO(code.length, this.resultCode.length + code.length);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
         "nextToken() {",
-      ]) {
-        src = replaceAnchor(src, args.path, anchor, `${anchor}\n    __scX();`);
-      }
+        "nextToken() {\n    __scX();",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
+        "return {code: this.resultCode, mappings: this.resultMappings};",
+        "__scO(0, this.resultCode.length);\n    return {code: this.resultCode, mappings: this.resultMappings};",
+      );
       return {
         contents:
-          'import { checkTransformStep as __scX } from "__sprout_budget_runtime__";\n' + src,
+          'import { checkTransformStep as __scX, checkOutput as __scO } from "__sprout_budget_runtime__";\n' +
+          src,
+        loader: "js",
+      };
+    });
+    b.onLoad({ filter: /sucrase[\\/]dist[\\/]esm[\\/]CJSImportProcessor\.js$/ }, (args) => {
+      let src = readFileSync(args.path, "utf8");
+      src = replaceAnchor(
+        src,
+        args.path,
+        "this.importsToReplace.set(path, requireCode);",
+        "__scH(requireCode.length);\n      this.importsToReplace.set(path, requireCode);",
+      );
+      src = replaceAnchor(
+        src,
+        args.path,
+        'return exportedNames.map((exportedName) => `exports.${exportedName}`).join(" = ");',
+        '__scH(exportedNames.length * 10);\n    return exportedNames.map((exportedName) => `exports.${exportedName}`).join(" = ");',
+      );
+      return {
+        contents:
+          'import { checkOutputHeadroom as __scH } from "__sprout_budget_runtime__";\n' + src,
+        loader: "js",
+      };
+    });
+    b.onLoad({ filter: /sucrase[\\/]dist[\\/]esm[\\/]transformers[\\/]RootTransformer\.js$/ }, (args) => {
+      const src = readFileSync(args.path, "utf8");
+      const anchor = "const result = this.tokens.finish();";
+      return {
+        contents:
+          'import { checkOutput as __scO } from "__sprout_budget_runtime__";\n' +
+          replaceAnchor(
+            src,
+            args.path,
+            anchor,
+            `${anchor}\n    __scO(prefix.length + suffix.length, prefix.length + result.code.length + suffix.length);`,
+          ),
         loader: "js",
       };
     });

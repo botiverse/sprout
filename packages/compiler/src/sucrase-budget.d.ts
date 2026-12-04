@@ -3,6 +3,7 @@ declare module "#sucrase-budget" {
     readonly maxRestores: number;
     readonly maxTokens: number;
     readonly maxTransformSteps: number;
+    readonly maxOutputChars: number;
   }
 
   export class SproutCompileBudgetError extends RangeError {

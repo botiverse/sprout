@@ -14,6 +14,7 @@ export default defineConfig({
       "@sprout/core/types": pkg("core/src/types.ts"),
       "@sprout/core": pkg("core/src/index.ts"),
       "@sprout/react/static": pkg("react/src/static.ts"),
+      "@sprout/react/host-text": pkg("react/src/hostText.ts"),
       "@sprout/react/view": pkg("react/src/view.ts"),
       "@sprout/react/tree": pkg("react/src/tree.ts"),
       "@sprout/react": pkg("react/src/index.ts"),

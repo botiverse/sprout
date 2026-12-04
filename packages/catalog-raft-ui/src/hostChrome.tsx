@@ -19,6 +19,13 @@ import {
   cn,
   messageCard,
 } from "@botiverse/raft-ui";
+import {
+  MAX_HOST_NAME_CHARS,
+  MAX_HOST_VALUE_CHARS,
+  formatStageConfirmTitle,
+  resolveStageActionLabel,
+  sanitizeHostDisplayText,
+} from "@sprout/react/host-text";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
@@ -30,20 +37,17 @@ const cardRecipe = messageCard();
 
 function formatRemoteValue(value: unknown): string {
   if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "";
+  let raw = "";
+  if (typeof value === "string") raw = value;
+  else if (typeof value === "number" || typeof value === "boolean") raw = String(value);
+  else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      return "";
+    }
   }
-}
-
-function formatConfirmTitle(actionLabel: string, locale: SproutLocale): string {
-  const trimmed = actionLabel.trim();
-  if (!trimmed) return locale === "zh" ? "确认继续？" : "Continue?";
-  if (trimmed.endsWith("?") || trimmed.endsWith("？")) return trimmed;
-  return locale === "zh" ? `${trimmed}？` : `${trimmed}?`;
+  return sanitizeHostDisplayText(raw, MAX_HOST_VALUE_CHARS);
 }
 
 /**
@@ -68,6 +72,7 @@ export function RaftUiInlineRemoved({
       data-sprout-inline-remove=""
       role="status"
       className={cn(cardRecipe.meta(), "text-foreground-hint")}
+      onClick={(e) => e.stopPropagation()}
     >
       <span>{locale === "zh" ? "已移除" : "Removed"}</span>
       {!readOnly ? (
@@ -78,7 +83,10 @@ export function RaftUiInlineRemoved({
             variant="ghost"
             size="xs"
             data-sprout-undo-remove={item.opId}
-            onClick={() => onUndo(item.opId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUndo(item.opId);
+            }}
           >
             {locale === "zh" ? "撤销" : "Undo"}
           </Button>
@@ -112,7 +120,7 @@ export function RaftUiInlineConflict({
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
   const remoteVal = formatRemoteValue(conflict.conflict.currentValue);
-  const otherName = conflict.conflict.updatedBy?.trim() || "";
+  const otherName = sanitizeHostDisplayText(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS);
 
   const summary = otherName
     ? locale === "zh"
@@ -137,12 +145,16 @@ export function RaftUiInlineConflict({
       data-conflict-state={conflict.state}
       role="status"
       className={cn(cardRecipe.meta(), "mt-1.5 items-center justify-between")}
+      onClick={(e) => e.stopPropagation()}
     >
       <button
         type="button"
         data-sprout-conflict-value=""
         aria-expanded={expanded}
-        onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
+        onClick={(e) => {
+          e.stopPropagation();
+          setExpandedKey((k) => (k === conflictKey ? "" : conflictKey));
+        }}
         className="flex-1 cursor-pointer border-0 bg-transparent p-0 text-left font-inherit text-foreground-muted"
       >
         <span
@@ -163,7 +175,10 @@ export function RaftUiInlineConflict({
             variant="outline"
             size="xs"
             data-sprout-conflict-mine=""
-            onClick={onUseMine}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUseMine();
+            }}
           >
             {locale === "zh" ? "用我的" : "Use mine"}
           </Button>
@@ -172,7 +187,10 @@ export function RaftUiInlineConflict({
             variant="outline"
             size="xs"
             data-sprout-conflict-theirs=""
-            onClick={onUseTheirs}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUseTheirs();
+            }}
           >
             {theirsLabel}
           </Button>
@@ -243,13 +261,20 @@ export function RaftUiHostChrome({
   }
 
   const dialogSourceLabel =
-    sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
+    sanitizeHostDisplayText(sourceName, MAX_HOST_NAME_CHARS) ||
+    (locale === "zh" ? "互动卡片" : "Interactive card");
+  const confirmTitle = activeStageConfirm
+    ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
+    : "";
+  const confirmActionLabel = activeStageConfirm
+    ? resolveStageActionLabel(activeStageConfirm.actionLabel, activeStageConfirm.targetStage, locale)
+    : "";
 
   return (
     <>
-      {/* Per raft-design#1608: irreversible stage transition uses a modal confirmation dialog,
-          question-form title (clamped to 2 lines), plain-language consequence (zero raw schema keys),
-          action-named primary button (never red), and host sourceFooter attribution. */}
+      {/* Per raft-design#1608 & Kirby msg=483b3d9a: irreversible stage transition uses a modal dialog,
+          host-generated question title ("Move to {stage}?" / "进入「{stage}」？"), plain consequence,
+          sanitized action-named primary button (never red), and host sourceFooter attribution. */}
       <AlertDialog
         open={Boolean(activeStageConfirm)}
         onOpenChange={(open) => {
@@ -259,9 +284,7 @@ export function RaftUiHostChrome({
         {activeStageConfirm ? (
           <AlertDialogContent data-sprout-stage-confirm="">
             <AlertDialogHeader>
-              <AlertDialogTitle className="line-clamp-2">
-                {formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
-              </AlertDialogTitle>
+              <AlertDialogTitle className="line-clamp-2">{confirmTitle}</AlertDialogTitle>
               <AlertDialogDescription>{activeStageConfirm.consequence}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -273,7 +296,7 @@ export function RaftUiHostChrome({
                 data-sprout-stage-confirm-btn=""
                 onClick={onConfirmStage}
               >
-                {activeStageConfirm.actionLabel}
+                {confirmActionLabel}
               </AlertDialogAction>
             </AlertDialogFooter>
             <div
@@ -287,9 +310,9 @@ export function RaftUiHostChrome({
         ) : null}
       </AlertDialog>
 
-      {/* Unanchored fallback rows (same `meta` styling as inline list/input rows, never `sourceFooter`) */}
+      {/* Unanchored fallback rows (recipe `inset` + `meta`, zero hand-written padding, never `sourceFooter`) */}
       {delayedRemoves.map((item) => (
-        <div key={item.opId} className="px-3 pb-2">
+        <div key={item.opId} className={cardRecipe.inset()}>
           <RaftUiInlineRemoved
             item={item}
             locale={locale}
@@ -300,7 +323,7 @@ export function RaftUiHostChrome({
       ))}
 
       {resolvedConflicts.map((c) => (
-        <div key={c.state} className="px-3 pb-2">
+        <div key={c.state} className={cardRecipe.inset()}>
           <RaftUiInlineConflict
             conflict={c}
             locale={locale}
@@ -356,10 +379,7 @@ export function RaftUiHostChrome({
       {hasTransparency ? (
         <div
           data-sprout-transparency-list=""
-          className={cn(
-            cardRecipe.meta(),
-            "px-3 pb-2.5 gap-x-3 text-caption text-foreground-hint",
-          )}
+          className={cn(cardRecipe.meta(), cardRecipe.inset(), "text-foreground-hint")}
         >
           {transparency.visibilityLines.map((line) => (
             <span key={line}>{line}</span>
@@ -370,13 +390,18 @@ export function RaftUiHostChrome({
           {transparency.wakeLines.map((line) => (
             <span key={line}>{line}</span>
           ))}
-          {transparency.wakeLogs.map((log, idx) => (
-            <span key={`${log.agentName}-${log.time}-${idx}`}>
-              {locale === "zh"
-                ? `已告诉 ${log.agentName} · ${log.time}`
-                : `Told ${log.agentName} · ${log.time}`}
-            </span>
-          ))}
+          {transparency.wakeLogs.map((log, idx) => {
+            const cleanName = sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS);
+            const cleanTime = sanitizeHostDisplayText(log.time, 24);
+            const label = cleanName
+              ? locale === "zh"
+                ? `已告诉 ${cleanName} · ${cleanTime}`
+                : `Told ${cleanName} · ${cleanTime}`
+              : locale === "zh"
+                ? `已告诉 agent · ${cleanTime}`
+                : `Told the agent · ${cleanTime}`;
+            return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
+          })}
         </div>
       ) : null}
     </>

@@ -123,6 +123,32 @@ function hasOwnAccessor(obj: Record<string, unknown>, key: string): boolean {
   return Boolean(desc && !("value" in desc));
 }
 
+function hasAnyOwnAccessor(obj: Record<string, unknown>): string | null {
+  for (const k of Object.getOwnPropertyNames(obj)) {
+    if (hasOwnAccessor(obj, k)) return k;
+  }
+  return null;
+}
+
+function hasArrayIndexAccessor(arr: readonly unknown[], index: number): boolean {
+  const desc = Object.getOwnPropertyDescriptor(arr, index);
+  return Boolean(desc && !("value" in desc));
+}
+
+/** Deterministic zero-dependency 64-bit FNV-1a hex hash for binding static caches to card source text. */
+export function computeSourceHash(source: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 0x01000193) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
 const ALLOWED_VNODE_ELEMENT_KEYS: ReadonlySet<string> = new Set([
   "id",
   "tag",
@@ -310,6 +336,14 @@ function validateCatalogPropValue(
       return;
     }
     for (let i = 0; i < value.length; i++) {
+      if (hasArrayIndexAccessor(value, i)) {
+        diagnostics.push({
+          path: `${path}[${i}]`,
+          code: "INVALID_VNODE_PROP_VALUE",
+          message: `Prop "${key}[${i}]" must be a plain data element.`,
+        });
+        return;
+      }
       const item = value[i];
       const valid =
         elemType === "string"
@@ -417,7 +451,7 @@ export function validateVNodeTree(
       return;
     }
 
-    for (const k of Object.keys(node)) {
+    for (const k of Object.getOwnPropertyNames(node)) {
       if (hasOwnAccessor(node, k)) {
         diagnostics.push({
           path: `${path}.${k}`,
@@ -520,23 +554,24 @@ export function validateVNodeTree(
           message: "`props` must be a plain object.",
         });
       } else {
-        for (const key of Object.keys(node.props)) {
+        const badPropAccessor = hasAnyOwnAccessor(node.props);
+        if (badPropAccessor !== null) {
+          diagnostics.push({
+            path: `${path}.props.${badPropAccessor}`,
+            code: "INVALID_VNODE_PROPS",
+            message: `Prop "${badPropAccessor}" must be a plain data property.`,
+          });
+        }
+        for (const key of Object.getOwnPropertyNames(node.props)) {
           if (diagnostics.length >= 20) break;
-          if (hasOwnAccessor(node.props, key)) {
-            diagnostics.push({
-              path: `${path}.props.${key}`,
-              code: "INVALID_VNODE_PROPS",
-              message: `Prop "${key}" must be a plain data property.`,
-            });
-            continue;
-          }
+          if (hasOwnAccessor(node.props, key)) continue;
           const val = node.props[key];
           if (isSvgTag) {
-            if (!ALLOWED_SVG_PROPS.has(key)) {
+            if (!ALLOWED_SVG_PROPS.has(key) || (node.tag === "svg" && key === "transform")) {
               diagnostics.push({
                 path: `${path}.props.${key}`,
                 code: "FORBIDDEN_VNODE_PROP",
-                message: `SVG prop "${key}" is not in the controlled SVG whitelist.`,
+                message: `SVG prop "${key}" is not allowed on <${String(node.tag)}>.`,
               });
               continue;
             }
@@ -596,7 +631,7 @@ export function validateVNodeTree(
           message: "`events` must be a plain map of eventName -> handlerId.",
         });
       } else {
-        for (const evKey of Object.keys(node.events)) {
+        for (const evKey of Object.getOwnPropertyNames(node.events)) {
           if (diagnostics.length >= 20) break;
           if (hasOwnAccessor(node.events, evKey)) {
             diagnostics.push({
@@ -636,7 +671,7 @@ export function validateVNodeTree(
         });
       } else {
         const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
-        for (const slotName of Object.keys(node.slots)) {
+        for (const slotName of Object.getOwnPropertyNames(node.slots)) {
           if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
           if (hasOwnAccessor(node.slots, slotName)) {
             diagnostics.push({
@@ -662,6 +697,14 @@ export function validateVNodeTree(
           }
           for (let i = 0; i < slotNodes.length; i++) {
             if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+            if (hasArrayIndexAccessor(slotNodes, i)) {
+              diagnostics.push({
+                path: `${path}.slots.${slotName}[${i}]`,
+                code: "INVALID_VNODE",
+                message: `Slot "${slotName}[${i}]" must be a plain data element.`,
+              });
+              continue;
+            }
             visit(
               slotNodes[i],
               `${path}.slots.${slotName}[${i}]`,
@@ -683,10 +726,37 @@ export function validateVNodeTree(
           message: "`children` must be an array of VNodes.",
         });
       } else {
+        const allowedChildren = Array.isArray(componentPolicy?.$children)
+          ? componentPolicy.$children
+          : null;
         for (let i = 0; i < node.children.length; i++) {
           if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          if (hasArrayIndexAccessor(node.children, i)) {
+            diagnostics.push({
+              path: `${path}.children[${i}]`,
+              code: "INVALID_VNODE",
+              message: `Child at index ${i} must be a plain data element.`,
+            });
+            continue;
+          }
+          const child = node.children[i];
+          if (allowedChildren !== null) {
+            if (
+              !isPlainObject(child) ||
+              hasAnyOwnAccessor(child) !== null ||
+              typeof child.tag !== "string" ||
+              !allowedChildren.includes(child.tag)
+            ) {
+              diagnostics.push({
+                path: `${path}.children[${i}]`,
+                code: "FORBIDDEN_VNODE_CHILD",
+                message: `Child of <${String(node.tag)}> must be one of: ${allowedChildren.join(", ")}.`,
+              });
+              continue;
+            }
+          }
           visit(
-            node.children[i],
+            child,
             `${path}.children[${i}]`,
             depth + 1,
             nextInSvg,
@@ -705,8 +775,138 @@ export function validateVNodeTree(
     : { ok: false, diagnostics };
 }
 
+export type CatalogVersionComparison = "match" | "newer" | "older" | "incompatible";
+
+const CATALOG_VERSION_RE = /^([a-z0-9][a-z0-9._-]{0,47})@(\d+)(?:\.(\d+))?(?:\.(\d+))?$/i;
+
+/** Compares a declared `catalogVersion` against the active host catalog (`name@major[.minor[.patch]]`). */
+export function compareCatalogVersions(
+  required: string,
+  current: string,
+): CatalogVersionComparison {
+  if (required === current) return "match";
+  const reqM = CATALOG_VERSION_RE.exec(required.trim());
+  const curM = CATALOG_VERSION_RE.exec(current.trim());
+  if (!reqM || !curM || reqM[1]!.toLowerCase() !== curM[1]!.toLowerCase()) return "incompatible";
+  for (let i = 2; i <= 4; i++) {
+    const a = Number(reqM[i] ?? 0);
+    const b = Number(curM[i] ?? 0);
+    if (a > b) return "newer";
+    if (a < b) return "older";
+  }
+  return "match";
+}
+
 export function extractSlotNames(element: VElement): string[] {
   return element.slots ? Object.keys(element.slots).sort(compareCodePoints) : [];
+}
+
+function readPlainArrayItem(arr: readonly unknown[], idx: number): { ok: true; value: unknown } | { ok: false } {
+  const desc = Object.getOwnPropertyDescriptor(arr, idx);
+  if (!desc) return { ok: true, value: undefined };
+  if (!("value" in desc)) return { ok: false };
+  return { ok: true, value: desc.value };
+}
+
+function clonePlainPrimitiveArray(raw: readonly unknown[]): unknown[] | null {
+  const len = Math.min(raw.length, MAX_VNODE_ARRAY_PROP_LENGTH);
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) {
+    const entry = readPlainArrayItem(raw, i);
+    if (!entry.ok) return null;
+    const v = entry.value;
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+      out.push(v);
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+/**
+ * Single-pass bounded snapshot clone that converts untrusted/live JS objects into fresh plain
+ * data structures, reading every property and array index at most once and rejecting any
+ * getter/accessor (enumerable or non-enumerable) to defeat validate->render TOCTOU.
+ */
+export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode | null {
+  const maxDepth = limits.maxDepth ?? MAX_VNODE_DEPTH;
+  const maxNodes = limits.maxNodes ?? MAX_VNODE_COUNT;
+  let nodes = 0;
+
+  function clone(node: unknown, depth: number): VNode | null {
+    if (depth > maxDepth || ++nodes > maxNodes) return null;
+    if (typeof node === "string") return node;
+    if (!isPlainObject(node) || hasAnyOwnAccessor(node) !== null) return null;
+
+    const out: Record<string, unknown> = {};
+    if (typeof node.id === "string") out.id = node.id;
+    if (typeof node.tag === "string") out.tag = node.tag;
+
+    if (node.props !== undefined) {
+      if (!isPlainObject(node.props) || hasAnyOwnAccessor(node.props) !== null) return null;
+      const props: Record<string, unknown> = {};
+      for (const k of Object.getOwnPropertyNames(node.props)) {
+        if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
+        const v = node.props[k];
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+          props[k] = v;
+        } else if (Array.isArray(v)) {
+          const clonedArr = clonePlainPrimitiveArray(v);
+          if (clonedArr !== null) props[k] = clonedArr;
+        }
+      }
+      out.props = props;
+    }
+
+    if (node.events !== undefined) {
+      if (!isPlainObject(node.events) || hasAnyOwnAccessor(node.events) !== null) return null;
+      const events: Record<string, string> = {};
+      for (const k of Object.getOwnPropertyNames(node.events)) {
+        if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
+        const v = node.events[k];
+        if (typeof v === "string") events[k] = v;
+      }
+      out.events = events;
+    }
+
+    if (node.slots !== undefined) {
+      if (!isPlainObject(node.slots) || hasAnyOwnAccessor(node.slots) !== null) return null;
+      const slots: Record<string, VNode[]> = {};
+      for (const slotName of Object.getOwnPropertyNames(node.slots)) {
+        if (nodes >= maxNodes) break;
+        if (FORBIDDEN_IDENTIFIER_NAMES.has(slotName)) continue;
+        const list = node.slots[slotName];
+        if (!Array.isArray(list)) continue;
+        const clonedList: VNode[] = [];
+        for (let i = 0; i < list.length; i++) {
+          if (nodes >= maxNodes) break;
+          const entry = readPlainArrayItem(list, i);
+          if (!entry.ok) continue;
+          const c = clone(entry.value, depth + 1);
+          if (c !== null) clonedList.push(c);
+        }
+        slots[slotName] = clonedList;
+      }
+      out.slots = slots;
+    }
+
+    if (node.children !== undefined && Array.isArray(node.children)) {
+      const clonedKids: VNode[] = [];
+      for (let i = 0; i < node.children.length; i++) {
+        if (nodes >= maxNodes) break;
+        const entry = readPlainArrayItem(node.children, i);
+        if (!entry.ok) continue;
+        const c = clone(entry.value, depth + 1);
+        if (c !== null) clonedKids.push(c);
+      }
+      out.children = clonedKids;
+    }
+
+    return out as unknown as VNode;
+  }
+
+  return clone(raw, 0);
 }
 
 export function collectVNodeIds(root: VNode): string[] {

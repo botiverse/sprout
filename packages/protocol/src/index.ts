@@ -57,10 +57,13 @@ export {
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_VNODE_PROPS,
   collectVNodeIds,
+  compareCatalogVersions,
+  computeSourceHash,
   extractSlotNames,
   isSafeHttpUrl,
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
+  snapshotVNodeTree,
   validateVNodeTree,
 } from "./vnode.js";
-export type { VNodeLimits } from "./vnode.js";
+export type { CatalogVersionComparison, VNodeLimits } from "./vnode.js";

@@ -3,13 +3,20 @@
  * and unknown `catalogVersion` downgrade (plain-text fallback + update CTA).
  */
 import type { CSSProperties, ReactNode } from "react";
+import { compareCatalogVersions } from "@sprout/protocol/vnode";
+import type { CatalogVersionComparison } from "@sprout/protocol/vnode";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes";
 
+export { compareCatalogVersions };
+export type { CatalogVersionComparison };
+
 export interface SproutFallbackViewProps {
   readonly fallbackText?: string;
   readonly unknownCatalogVersion?: boolean;
+  /** Distinguishes newer (requires app update) vs older/incompatible catalog versions. */
+  readonly catalogMismatchKind?: Exclude<CatalogVersionComparison, "match">;
   readonly requiredCatalogVersion?: string;
   readonly onUpdateApp?: () => void;
   readonly showSkeleton?: boolean;
@@ -29,6 +36,7 @@ export interface SproutFallbackViewProps {
 export function SproutFallbackView({
   fallbackText,
   unknownCatalogVersion = false,
+  catalogMismatchKind = "newer",
   requiredCatalogVersion: _requiredCatalogVersion,
   onUpdateApp,
   showSkeleton = false,
@@ -37,16 +45,25 @@ export function SproutFallbackView({
   framed = true,
   ...frameProps
 }: SproutFallbackViewProps): ReactNode {
-  // Per raft-design#1608: NEVER render untrusted `catalogVersion` strings into host chrome;
-  // state only that the app needs an update and offer the update CTA.
+  // Per raft-design#1608 & review #9: NEVER render untrusted `catalogVersion` strings into host chrome;
+  // only show "Update App" when the declared version is strictly newer than the host catalog.
+  const mismatchCopy =
+    catalogMismatchKind === "newer"
+      ? locale === "zh"
+        ? "这张卡片需要更新 App 才能操作。"
+        : "This card requires a newer version of the app to interact."
+      : catalogMismatchKind === "older"
+        ? locale === "zh"
+          ? "这张卡片的格式过旧，已不再支持。"
+          : "This card uses an older format that isn't supported anymore."
+        : locale === "zh"
+          ? "当前版本不支持显示这张卡片。"
+          : "This card format isn't supported here.";
+
   const upgrade = unknownCatalogVersion ? (
-    <div data-sprout-unknown-catalog="" role="status">
-      <span>
-        {locale === "zh"
-          ? "这张卡片需要更新 App 才能操作。"
-          : "This card requires a newer version of the app to interact."}
-      </span>
-      {onUpdateApp ? (
+    <div data-sprout-unknown-catalog={catalogMismatchKind} role="status">
+      <span>{mismatchCopy}</span>
+      {catalogMismatchKind === "newer" && onUpdateApp ? (
         <button type="button" onClick={onUpdateApp}>
           {locale === "zh" ? "更新 App" : "Update App"}
         </button>

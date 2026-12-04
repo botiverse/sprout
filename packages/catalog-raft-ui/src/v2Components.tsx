@@ -14,7 +14,7 @@
  *   NEVER renders dead `disabled` buttons or dimmed gray forms.
  * - Text fields (`Input`, `Textarea`) enforce CJK IME protection and draft retention via `useTextInputGuard`.
  */
-import { createContext, useContext, useId } from "react";
+import { Children, createContext, isValidElement, useContext, useId } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   Avatar,
@@ -93,6 +93,10 @@ import {
   messageCard,
 } from "@botiverse/raft-ui";
 import { isSafeHttpUrl } from "@sprout/protocol/vnode";
+import {
+  MAX_HOST_NAME_CHARS,
+  sanitizeHostDisplayText,
+} from "@sprout/react/host-text";
 import {
   useSproutNodeState,
   useSproutSurface,
@@ -1158,6 +1162,8 @@ const V2Select = ({
   "aria-label"?: string;
 }) => {
   const id = useId();
+  const view = useSproutView();
+  const locale = useLocale();
   const readOnly = useSproutSurface()?.readOnly === true;
   const nodeState = useSproutNodeState();
 
@@ -1178,6 +1184,18 @@ const V2Select = ({
     ? Array.from(new Set(options.filter((o): o is string => typeof o === "string")))
     : undefined;
 
+  // Per raft-design#1612 & review #5: Select portal ONLY permits `SelectItem` children (never arbitrary
+  // Banner/Input/Button/Popover), caps height at 50vh, and ALWAYS appends host `sourceFooter`.
+  const safeChildren = uniqueOptions
+    ? undefined
+    : Children.toArray(children).filter(
+        (child) => isValidElement(child) && child.type === V2SelectItem,
+      );
+
+  const sourceLabel =
+    sanitizeHostDisplayText(view?.sourceName, MAX_HOST_NAME_CHARS) ||
+    (locale === "zh" ? "互动卡片" : "Interactive card");
+
   const control = (
     <Select
       value={value ?? null}
@@ -1193,16 +1211,38 @@ const V2Select = ({
       <SelectTrigger id={id} aria-label={ariaLabel ?? label} data-testid={testId}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
-      <SelectContent>
-        <InsideSelectContext.Provider value={true}>
-          {uniqueOptions
-            ? uniqueOptions.map((opt) => (
-                <SelectItem key={opt} value={opt}>
-                  <SelectItemText>{opt}</SelectItemText>
-                </SelectItem>
-              ))
-            : children}
-        </InsideSelectContext.Provider>
+      <SelectContent
+        data-sprout-card-overlay="select"
+        className="flex flex-col overflow-hidden p-0"
+        style={{ maxHeight: "min(50vh, var(--available-height, 50vh))" }}
+      >
+        <div
+          data-sprout-select-list=""
+          className="min-h-0 flex-1 overflow-y-auto p-1"
+          style={{
+            maxHeight: "calc(50vh - 36px)",
+            contain: "layout style paint",
+          }}
+        >
+          <InsideSelectContext.Provider value={true}>
+            {uniqueOptions
+              ? uniqueOptions.map((opt) => (
+                  <SelectItem key={opt} value={opt}>
+                    <SelectItemText>{opt}</SelectItemText>
+                  </SelectItem>
+                ))
+              : safeChildren}
+          </InsideSelectContext.Provider>
+        </div>
+        <div
+          data-sprout-source-footer=""
+          className={cn(cardRecipe.sourceFooter(), "flex shrink-0 items-center gap-1.5")}
+        >
+          {view?.sourceIcon ? (
+            <span className={cardRecipe.sourceIcon()}>{view.sourceIcon}</span>
+          ) : null}
+          <span className={cardRecipe.sourceName()}>{sourceLabel}</span>
+        </div>
       </SelectContent>
     </Select>
   );
@@ -1365,7 +1405,8 @@ const V2Popover = ({
   if (readOnly) return <>{triggerNode}</>;
 
   const sourceLabel =
-    view?.sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
+    sanitizeHostDisplayText(view?.sourceName, MAX_HOST_NAME_CHARS) ||
+    (locale === "zh" ? "互动卡片" : "Interactive card");
 
   return (
     <Popover>

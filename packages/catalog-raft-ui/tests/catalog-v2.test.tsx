@@ -233,7 +233,9 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     await flushMicrotasks();
     const confirmDialog = document.body.querySelector("[data-sprout-stage-confirm]")!;
     expect(confirmDialog).not.toBeNull();
-    expect(confirmDialog.querySelector('[data-slot="alert-dialog-title"]')?.textContent).toBe("Close Poll?");
+    expect(confirmDialog.querySelector('[data-slot="alert-dialog-title"]')?.textContent).toBe(
+      'Move to "closed"?',
+    );
     expect(confirmDialog.textContent).toContain("no longer be able to vote");
     expect(confirmDialog.textContent).not.toContain("vote,");
     expect(confirmDialog.querySelector("[data-sprout-source-footer]")).not.toBeNull();
@@ -667,6 +669,68 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     });
     expect(mountNode.querySelector("[data-sprout-retry]")?.textContent).toBe("重试");
     expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用新的");
+    // Kirby msg=1bec7329: fallback rows & transparency use `cardRecipe.inset()` and recipe font size (no hand-written `px-3`/`pb-2`/`text-caption`)
+    const transEl = mountNode.querySelector("[data-sprout-transparency-list]") as HTMLElement;
+    expect(transEl.className).not.toContain("px-3");
+    expect(transEl.className).not.toContain("pb-2.5");
+    expect(transEl.className).not.toContain("text-caption");
+
+    // Kirby msg=483b3d9a: unnamed wakeLogs render "已告诉 agent · 10:42" & Select blocks non-SelectItem children + carries host sourceFooter
+    await act(async () => {
+      root.render(
+        <RaftUiHostChrome
+          {...hostProps}
+          readOnly={false}
+          transparency={{
+            visibilityLines: ["发这张卡片的人能看到每个人的选择"],
+            anonymityLine: "投票人不公开",
+            wakeLines: ["你提交后，发这张卡片的 agent 会接着处理"],
+            wakeLogs: [{ agentName: "", time: "10:42" }],
+          }}
+        />,
+      );
+    });
+    expect(mountNode.textContent).toContain("已告诉 agent · 10:42");
+
+    const hostileSelectTree = {
+      id: "s",
+      tag: "Select",
+      props: { placeholder: "Choose", "data-testid": "hostile-sel" },
+      children: [
+        { id: "b", tag: "Banner", props: { status: "destructive", title: "Fake Security" } },
+        { id: "i", tag: "Input", props: { label: "Secret" } },
+        { id: "k", tag: "Button", children: ["Sign in"] },
+        { id: "ok", tag: "SelectItem", props: { value: "opt1", label: "Safe Option" } },
+      ],
+    };
+    expect(validateVNodeTree(hostileSelectTree, RAFT_UI_V1_POLICY).ok).toBe(false);
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          catalog={RAFT_UI_V1_CATALOG}
+          sourceName="Poll App"
+          dispatch={() => true}
+          snapshot={{
+            protocolVersion: 2,
+            catalogVersion: "raft-ui@1",
+            stateSeq: 0,
+            root: hostileSelectTree as never,
+          }}
+        />,
+      );
+    });
+    const selTrig = mountNode.querySelector('[data-testid="hostile-sel"]') as HTMLElement;
+    await act(async () => {
+      selTrig.focus();
+      selTrig.click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const selOverlay = document.body.querySelector('[data-sprout-card-overlay="select"]') as HTMLElement | null;
+    expect(selOverlay).not.toBeNull();
+    expect(selOverlay?.textContent).not.toContain("Fake Security");
+    expect(selOverlay?.textContent).not.toContain("Sign in");
+    expect(selOverlay?.textContent).toContain("Safe Option");
+    expect(selOverlay?.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Poll App");
 
     await act(async () => {
       root.unmount();

@@ -28,7 +28,7 @@ import {
   OFFLINE_READONLY_DELAY_MS,
   PENDING_INDICATOR_DELAY_MS,
 } from "@sprout/protocol";
-import { isSafeHttpUrl, validateVNodeTree } from "@sprout/protocol/vnode";
+import { computeSourceHash, isSafeHttpUrl, validateVNodeTree } from "@sprout/protocol/vnode";
 import type {
   ActorIdentity,
   AnonymityMode,
@@ -61,7 +61,11 @@ import {
   formatStageConsequence,
   formatTransportErrorMessage,
 } from "./hostState";
-import { SproutFallbackView } from "./SproutFallbackView";
+import {
+  formatStageConfirmTitle,
+  resolveStageActionLabel,
+} from "./hostText";
+import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
 import type {
@@ -219,16 +223,36 @@ function resolveColorScheme(theme?: SproutTheme | "light" | "dark"): "light" | "
 function isValidWarmCache(
   initialSnapshot: StaticTreeSnapshot | null | undefined,
   catalog: SproutCatalog,
+  messageId: string,
+  sourceHash: string,
+  snapshot: ViewerSnapshot | undefined,
 ): initialSnapshot is StaticTreeSnapshot {
   if (!isPlainRecord(initialSnapshot)) return false;
   if (initialSnapshot.protocolVersion !== 2) return false;
   if (typeof initialSnapshot.catalogVersion !== "string") return false;
   if (initialSnapshot.catalogVersion !== catalog.version) return false;
   if (
+    initialSnapshot.messageId !== undefined &&
+    (typeof initialSnapshot.messageId !== "string" || initialSnapshot.messageId !== messageId)
+  ) {
+    return false;
+  }
+  if (
+    initialSnapshot.sourceHash !== undefined &&
+    (typeof initialSnapshot.sourceHash !== "string" || initialSnapshot.sourceHash !== sourceHash)
+  ) {
+    return false;
+  }
+  if (
     typeof initialSnapshot.stateSeq !== "number" ||
     !Number.isSafeInteger(initialSnapshot.stateSeq) ||
     initialSnapshot.stateSeq < 0
   ) {
+    return false;
+  }
+  // Per security review #8: a cached snapshot claiming a future `stateSeq` ahead of the
+  // authoritative server `snapshot.seq` is invalid and must never be trusted or rendered.
+  if (snapshot !== undefined && initialSnapshot.stateSeq > snapshot.seq) {
     return false;
   }
   if (!isPlainRecord(initialSnapshot.root)) return false;
@@ -424,7 +448,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     reducedMotion = false,
     theme,
     locale = "en",
-    anonymityMode = "hmac_until_lock",
+    anonymityMode = "hmac_persistent",
     authorName,
     agentName,
     sourceName,
@@ -457,9 +481,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 ): ReactNode {
   const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
   const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
+  const sourceHash = useMemo(() => computeSourceHash(source), [source]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<SproutRuntime | null>(null);
+  const latestCardIdentityRef = useRef(cardIdentityKey);
+  latestCardIdentityRef.current = cardIdentityKey;
+  const runtimeOnSharedOpRef = useRef<{ key: string; fn: SproutViewProps["onSharedOp"] }>({
+    key: cardIdentityKey,
+    fn: onSharedOp,
+  });
+  if (runtimeOnSharedOpRef.current.key === cardIdentityKey) {
+    runtimeOnSharedOpRef.current.fn = onSharedOp;
+  }
   const toStaticSnapshotRef = useRef<SproutCoreModule["toStaticTreeSnapshot"] | null>(null);
   const inViewportRef = useRef(typeof IntersectionObserver === "undefined");
   const evictedNeedsRefreshRef = useRef(false);
@@ -476,6 +510,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const hadFallbackBeforeHydrateRef = useRef(!initialSnapshot);
   const didFadeRef = useRef(false);
   const lastSyncedSnapshotRef = useRef<ViewerSnapshot | undefined>(undefined);
+  const lastSyncedColorSchemeRef = useRef<"light" | "dark">(resolveColorScheme(theme));
   const lastSyncedChatContextRef = useRef<string | null>(null);
   const lastSyncedReducedMotionRef = useRef<boolean>(false);
   const rejectedInDispatchRef = useRef(false);
@@ -484,8 +519,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const lastRenderedRootRef = useRef<readonly ProtocolVNode[] | undefined>(undefined);
 
   const warmCacheValid = useMemo(
-    () => isValidWarmCache(initialSnapshot, catalog),
-    [initialSnapshot, catalog],
+    () => isValidWarmCache(initialSnapshot, catalog, messageId, sourceHash, snapshot),
+    [initialSnapshot, catalog, messageId, sourceHash, snapshot],
   );
   const warmCacheStale =
     warmCacheValid &&
@@ -501,10 +536,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       : typeof propDeclaration?.catalogVersion === "string"
         ? propDeclaration.catalogVersion
         : undefined;
-  const preHydrateUnknownCatalog =
-    preHydrateCatalogVersion !== undefined && preHydrateCatalogVersion !== catalog.version;
+  const preHydrateCatalogMismatch =
+    preHydrateCatalogVersion !== undefined
+      ? compareCatalogVersions(preHydrateCatalogVersion, catalog.version)
+      : "match";
 
   const [activeCardKey, setActiveCardKey] = useState(cardIdentityKey);
+  const [activeSource, setActiveSource] = useState(source);
   const [inViewport, setInViewport] = useState(typeof IntersectionObserver === "undefined");
   const [interactionRequested, setInteractionRequested] = useState(false);
   const [hydrationAttempt, setHydrationAttempt] = useState(0);
@@ -540,6 +578,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   // reset all card-scoped state immediately so prior confirm modals/frames never leak into card B.
   if (activeCardKey !== cardIdentityKey) {
     setActiveCardKey(cardIdentityKey);
+    setActiveSource(source);
     setInteractionRequested(false);
     setHydrationFailed(false);
     setCompileFailed(false);
@@ -557,46 +596,67 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     setConflictNotices([]);
     setDelayedRemoves([]);
     setPendingStageConfirm(null);
+  } else if (activeSource !== source) {
+    // Per review #9: when `source` updates after a catalogVersion mismatch or compile failure,
+    // reset stale extracted declaration & compileFailed so corrected source recovers immediately.
+    setActiveSource(source);
+    if (compileFailed) setCompileFailed(false);
+    if (
+      typeof declaration?.catalogVersion === "string" &&
+      compareCatalogVersions(declaration.catalogVersion, catalog.version) !== "match"
+    ) {
+      setDeclaration(propDeclaration ?? null);
+    }
   }
 
   const switchingCards = activeCardKey !== cardIdentityKey;
+  const sourceChangedAfterMismatch =
+    !switchingCards &&
+    activeSource !== source &&
+    typeof declaration?.catalogVersion === "string" &&
+    compareCatalogVersions(declaration.catalogVersion, catalog.version) !== "match";
   const effectiveFrame = switchingCards ? null : frame;
   const effectiveEvictedSnapshot = switchingCards ? null : evictedSnapshot;
-  const effectiveDeclarationState = switchingCards ? (propDeclaration ?? null) : declaration;
+  const effectiveDeclarationState =
+    switchingCards || sourceChangedAfterMismatch ? (propDeclaration ?? null) : declaration;
   const effectivePendingStageConfirm = switchingCards ? null : pendingStageConfirm;
   const effectiveDelayedRemoves = switchingCards ? EMPTY_DELAYED_REMOVES : delayedRemoves;
   const effectiveConflictNotices = switchingCards ? EMPTY_CONFLICTS : conflictNotices;
   const effectiveRuleRejection = switchingCards ? null : ruleRejection;
   const effectiveTransportFailures = switchingCards ? EMPTY_TRANSPORTS : transportFailures;
   const effectiveHostNotice = switchingCards ? null : hostNotice;
+  const effectiveCompileFailed = switchingCards || activeSource !== source ? false : compileFailed;
 
   pendingStageConfirmRef.current = effectivePendingStageConfirm;
   conflictNoticesRef.current = effectiveConflictNotices;
   transportFailuresRef.current = effectiveTransportFailures;
 
   const effectiveReadOnly = readOnly || offlineReadOnly;
+  const canUseWarmCache = warmCacheValid && !effectiveCompileFailed;
   const activeCatalogVersion =
     (typeof effectiveDeclarationState?.catalogVersion === "string"
       ? effectiveDeclarationState.catalogVersion
       : undefined) ??
     preHydrateCatalogVersion ??
     catalog.version;
-  const isUnknownCatalogVersion =
-    preHydrateUnknownCatalog || activeCatalogVersion !== catalog.version;
+  const activeCatalogMismatch = compareCatalogVersions(activeCatalogVersion, catalog.version);
+  const resolvedCatalogMismatch =
+    preHydrateCatalogMismatch !== "match" ? preHydrateCatalogMismatch : activeCatalogMismatch;
+  const isUnknownCatalogVersion = resolvedCatalogMismatch !== "match";
 
   const shouldHydrate = useMemo(() => {
     if (isUnknownCatalogVersion) return false;
     if (streaming || hydrateMode === "eager") return true;
     if (interactionRequested) return true;
     if (hydrateMode === "on-interaction") return false;
-    if (warmCacheValid && !warmCacheStale) return false;
+    if (canUseWarmCache && !warmCacheStale) return false;
     return inViewport;
   }, [
     isUnknownCatalogVersion,
     streaming,
     hydrateMode,
     interactionRequested,
-    warmCacheValid,
+    canUseWarmCache,
     warmCacheStale,
     inViewport,
   ]);
@@ -685,7 +745,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     (rt: SproutRuntime | null, nextFrame: V2SurfaceFrame): boolean => {
       if (cbRef.current.streaming) return true;
       if (nextFrame.pendingStates.length > 0 || nextFrame.pendingNodeIds.length > 0) return true;
-      if (rt && rt.getPendingOps().length > 0) return true;
+      if (rt && (rt.getPendingOps().length > 0 || rt.frameStale)) return true;
       if (inFlightOpsRef.current.size > 0) return true;
       if (delayedTimersRef.current.size > 0) return true;
       if (pendingStageConfirmRef.current !== null) return true;
@@ -731,8 +791,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   );
 
   /**
-   * Applies a runtime mutation result; if the surface was evicted (`nextFrame === null && !rt.hydrated`),
-   * immediately refreshes when visible on screen or schedules refresh on next viewport re-entry.
+   * Applies a runtime mutation result:
+   * - If a synchronous re-render threw after a rollback/snapshot change (`rt.renderErrorStale`),
+   *   clears the stale optimistic frame so unconfirmed UI never stays on screen.
+   * - If the surface was evicted (`nextFrame === null && !rt.hydrated && rt.frameStale`),
+   *   immediately refreshes when visible on screen or schedules refresh on next viewport re-entry.
    */
   const applyRuntimeMutationFrame = useCallback(
     (rt: SproutRuntime, nextFrame: V2SurfaceFrame | null) => {
@@ -740,11 +803,23 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         applyFrameUpdate(nextFrame);
         return;
       }
-      if (!rt.hydrated) {
+      if (rt.renderErrorStale) {
+        setFrame(null);
+        setEvictedSnapshot(null);
+        setCompileFailed(true);
+        return;
+      }
+      if (!rt.hydrated && rt.frameStale) {
         if (inViewportRef.current) {
           const refreshed = rt.refresh();
           if (refreshed) {
             applyFrameUpdate(refreshed);
+            return;
+          }
+          if (rt.renderErrorStale) {
+            setFrame(null);
+            setEvictedSnapshot(null);
+            setCompileFailed(true);
             return;
           }
         }
@@ -799,24 +874,33 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [applyRuntimeMutationFrame],
   );
 
+  const isKnownOpOnCurrentCard = useCallback((opId: string, rt: SproutRuntime | null): boolean => {
+    if (inFlightOpsRef.current.has(opId)) return true;
+    if (rt && rt.getPendingOps().some((o) => o.opId === opId)) return true;
+    if (transportFailuresRef.current.some((t) => t.retryOp.opId === opId)) return true;
+    return false;
+  }, []);
+
   const settleConfirm = useCallback(
     (opId: string, nextConfirmedSnapshot?: ViewerSnapshot) => {
+      const rt = runtimeRef.current;
+      // Per security review #3: strictly ignore imperative late acks for ops belonging to another card.
+      if (!rt || !isKnownOpOnCurrentCard(opId, rt)) return;
       clearInFlightOp(opId);
       // Per review #16: a late ack clears any lingering transport retry bar for this `opId`.
-      setTransportFailures((prev) =>
-        prev.some((t) => t.retryOp.opId === opId)
-          ? prev.filter((t) => t.retryOp.opId !== opId)
-          : prev,
-      );
-      const rt = runtimeRef.current;
-      if (!rt) return;
+      if (transportFailuresRef.current.some((t) => t.retryOp.opId === opId)) {
+        transportFailuresRef.current = transportFailuresRef.current.filter(
+          (t) => t.retryOp.opId !== opId,
+        );
+        setTransportFailures(transportFailuresRef.current);
+      }
       const next = rt.confirmSharedOp(opId, nextConfirmedSnapshot);
       applyRuntimeMutationFrame(rt, next);
       if (nextConfirmedSnapshot) {
         reconcileHostStateWithSnapshot(rt, nextConfirmedSnapshot);
       }
     },
-    [clearInFlightOp, applyRuntimeMutationFrame, reconcileHostStateWithSnapshot],
+    [isKnownOpOnCurrentCard, clearInFlightOp, applyRuntimeMutationFrame, reconcileHostStateWithSnapshot],
   );
 
   const buildRuleRejectionMessage = useCallback(
@@ -842,24 +926,26 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       _message?: string,
       conflict?: OpConflictDetail,
     ) => {
-      const rec = clearInFlightOp(opId);
-      setTransportFailures((prev) =>
-        prev.some((t) => t.retryOp.opId === opId)
-          ? prev.filter((t) => t.retryOp.opId !== opId)
-          : prev,
-      );
       const rt = runtimeRef.current;
-      if (rt) {
-        const next = rt.rejectSharedOp(opId, code, _message, conflict);
-        applyRuntimeMutationFrame(rt, next);
+      // Per security review #3: strictly ignore imperative late rejections for ops belonging to another card.
+      if (!rt || !isKnownOpOnCurrentCard(opId, rt)) return;
+      const rec = clearInFlightOp(opId);
+      const pendingBefore = rt.getPendingOps().find((o) => o.opId === opId);
+      if (transportFailuresRef.current.some((t) => t.retryOp.opId === opId)) {
+        transportFailuresRef.current = transportFailuresRef.current.filter(
+          (t) => t.retryOp.opId !== opId,
+        );
+        setTransportFailures(transportFailuresRef.current);
       }
-      const stateName = rec?.state ?? "";
+      const next = rt.rejectSharedOp(opId, code, _message, conflict);
+      applyRuntimeMutationFrame(rt, next);
+      const stateName = rec?.state ?? pendingBefore?.state ?? "";
       // Per raft-design#1608: `conflict` NEVER goes into the rejection row; it anchors inline under the input,
       // and multiple fields can hold independent conflict drafts simultaneously.
       if (code === "conflict") {
         setRuleRejection(null);
         if (rec) {
-          const curState = rt?.projectedSnapshot.states[stateName];
+          const curState = rt.projectedSnapshot.states[stateName];
           const fallbackConflict: OpConflictDetail = conflict ?? {
             currentSeq: curState && "seq" in curState ? curState.seq : 0,
             currentValue: curState && "value" in curState ? curState.value : null,
@@ -876,7 +962,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             sourceNodeId: rec.sourceNodeId,
             anchorNodeId,
           };
-          setConflictNotices((prev) => [...prev.filter((c) => c.state !== stateName), entry]);
+          const nextConflicts = [
+            ...conflictNoticesRef.current.filter((c) => c.state !== stateName),
+            entry,
+          ];
+          conflictNoticesRef.current = nextConflicts;
+          setConflictNotices(nextConflicts);
         }
         return;
       }
@@ -888,18 +979,22 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         message: buildRuleRejectionMessage(code, stateName),
       });
     },
-    [clearInFlightOp, applyRuntimeMutationFrame, buildRuleRejectionMessage],
+    [isKnownOpOnCurrentCard, clearInFlightOp, applyRuntimeMutationFrame, buildRuleRejectionMessage],
   );
 
   const settleTransportFailure = useCallback(
     (opId: string, _message?: string) => {
-      const rec = clearInFlightOp(opId);
       const rt = runtimeRef.current;
-      if (rt) {
-        // Clean rollback WITHOUT recording a bogus rule rejection in `lastErrors`.
-        const next = rt.cancelPendingOp(opId);
-        applyRuntimeMutationFrame(rt, next);
+      if (
+        !rt ||
+        (!inFlightOpsRef.current.has(opId) && !rt.getPendingOps().some((o) => o.opId === opId))
+      ) {
+        return;
       }
+      const rec = clearInFlightOp(opId);
+      // Clean rollback WITHOUT recording a bogus rule rejection in `lastErrors`.
+      const next = rt.cancelPendingOp(opId);
+      applyRuntimeMutationFrame(rt, next);
       if (!rec) return;
       // Never wipe open conflict drafts or prior failed transport ops (preserve each independently).
       const entry: HostTransportFailureNotice = {
@@ -909,18 +1004,27 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         retryOp: rec.wireOp,
         sourceNodeId: rec.sourceNodeId,
       };
-      setTransportFailures((prev) => [...prev.filter((t) => t.retryOp.opId !== opId), entry]);
+      const nextTransports = [
+        ...transportFailuresRef.current.filter((t) => t.retryOp.opId !== opId),
+        entry,
+      ];
+      transportFailuresRef.current = nextTransports;
+      setTransportFailures(nextTransports);
     },
     [clearInFlightOp, applyRuntimeMutationFrame],
   );
 
   const dispatchWireOpToHost = useCallback(
-    (wireOp: SharedOpRequest, meta: LocalOpMeta) => {
+    (
+      wireOp: SharedOpRequest,
+      meta: LocalOpMeta,
+      unmountOnSharedOp?: SproutViewProps["onSharedOp"],
+    ) => {
       const rt = runtimeRef.current;
-      // If the runtime is already tearing down (e.g. unmount flush of delayed remove),
-      // emit the wire op without arming any UI timers that outlive unmount.
+      // If the runtime is already tearing down (genuine unmount flush of delayed remove),
+      // emit via the callback bound to THAT card/actor without arming any orphan UI timers.
       if (!rt) {
-        cbRef.current.onSharedOp?.(wireOp, meta);
+        (unmountOnSharedOp ?? cbRef.current.onSharedOp)?.(wireOp, meta);
         return;
       }
       const spec = rt.declaration.shared[wireOp.state];
@@ -1083,10 +1187,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (
       !shouldHydrate ||
       effectiveFrame !== null ||
-      warmCacheValid ||
+      canUseWarmCache ||
       isUnknownCatalogVersion ||
       hydrationFailed ||
-      compileFailed
+      effectiveCompileFailed
     ) {
       setShowColdSkeleton(false);
       return;
@@ -1098,10 +1202,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }, [
     shouldHydrate,
     effectiveFrame,
-    warmCacheValid,
+    canUseWarmCache,
     isUnknownCatalogVersion,
     hydrationFailed,
-    compileFailed,
+    effectiveCompileFailed,
     pendingDelayMs,
   ]);
 
@@ -1124,6 +1228,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     let createdRuntime: SproutRuntime | null = null;
     const activeInFlight = inFlightOpsRef.current;
     const activeDelayed = delayedTimersRef.current;
+    const capturedIdentityKey = cardIdentityKey;
+    const boundOnSharedOp = { key: capturedIdentityKey, fn: cbRef.current.onSharedOp };
+    runtimeOnSharedOpRef.current = boundOnSharedOp;
 
     void (async () => {
       try {
@@ -1167,16 +1274,20 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                   preDispatchRootRef.current ?? lastRenderedRootRef.current,
                   meta.localOp.sourceNodeId,
                 );
-                const actionLabel =
-                  triggerLabel ??
-                  (cbRef.current.locale === "zh"
-                    ? `进入「${targetStage}」`
-                    : `Move to "${targetStage}"`);
+                // Per security review #4 & Kirby msg=483b3d9a: host ALWAYS generates confirm title;
+                // primary button uses card trigger only when sanitized, <= 20 chars, and non-colliding.
+                const title = formatStageConfirmTitle(targetStage, cbRef.current.locale);
+                const actionLabel = resolveStageActionLabel(
+                  triggerLabel,
+                  targetStage,
+                  cbRef.current.locale,
+                );
                 const consequence = formatStageConsequence(lockedKinds, cbRef.current.locale);
                 const nextConfirm: ActiveStageConfirm = {
                   opId: wireOp.opId,
                   state: wireOp.state,
                   targetStage,
+                  title,
                   actionLabel,
                   consequence,
                   wireOp,
@@ -1187,7 +1298,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                 setPendingStageConfirm(nextConfirm);
                 return;
               }
-              dispatchWireOpToHost(wireOp, meta);
+              dispatchWireOpToHost(wireOp, meta, boundOnSharedOp.fn);
             },
             onLocalOpRejected: (rej, sourceNodeId) => {
               rejectedInDispatchRef.current = true;
@@ -1260,6 +1371,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         createdRuntime = rt;
         runtimeRef.current = rt;
         lastSyncedSnapshotRef.current = initialSnapshotPropRef.current;
+        lastSyncedColorSchemeRef.current = initialColorSchemeRef.current;
         lastSyncedChatContextRef.current = initialChatContextRef.current;
         lastSyncedReducedMotionRef.current = initialReducedMotionRef.current;
         setHydrationFailed(false);
@@ -1293,13 +1405,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       activeDelayed.clear();
       pendingStageConfirmRef.current = null;
       if (createdRuntime) {
-        // Detach `runtimeRef` BEFORE `dispose()` so any unmount-flushed delayed removes
-        // emit without arming orphan pending-indicator timers, and clear `pendingActivationRef`
+        // Detach `runtimeRef` BEFORE `dispose()` so any genuine unmount flush of delayed removes
+        // emits without arming orphan pending-indicator timers, and clear `pendingActivationRef`
         // only when tearing down an actual runtime (never when retrying a failed loadCore).
         pendingActivationRef.current = null;
         if (runtimeRef.current === createdRuntime) runtimeRef.current = null;
-        // Never flush held delayed removes on dispose if offline or read-only.
-        if (!onlineRef.current || cbRef.current.effectiveReadOnly) {
+        // Per security review #2: on card/actor/catalog identity switch (or offline/read-only),
+        // cancel held 5s delayed removes via `undoDelayedRemove` instead of flushing them across
+        // identities or via the new card's callback; only genuine unmount while online flushes.
+        const identityChanged = latestCardIdentityRef.current !== capturedIdentityKey;
+        if (identityChanged || !onlineRef.current || cbRef.current.effectiveReadOnly) {
           for (const opId of heldOpIds) {
             createdRuntime.undoDelayedRemove(opId);
           }
@@ -1390,9 +1505,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   useEffect(() => {
     const rt = runtimeRef.current;
     if (!coreLoaded || !rt) return;
+    if (lastSyncedColorSchemeRef.current === resolvedScheme) return;
+    lastSyncedColorSchemeRef.current = resolvedScheme;
     const next = rt.setColorScheme(resolvedScheme);
-    if (next) applyFrameUpdate(next);
-  }, [coreLoaded, resolvedScheme, applyFrameUpdate]);
+    applyRuntimeMutationFrame(rt, next);
+  }, [coreLoaded, resolvedScheme, applyRuntimeMutationFrame]);
 
   useEffect(() => {
     const rt = runtimeRef.current;
@@ -1401,8 +1518,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (lastSyncedChatContextRef.current === normalized) return;
     lastSyncedChatContextRef.current = normalized;
     const next = rt.setChatContext(normalized);
-    if (next) applyFrameUpdate(next);
-  }, [coreLoaded, chatContext, applyFrameUpdate]);
+    applyRuntimeMutationFrame(rt, next);
+  }, [coreLoaded, chatContext, applyRuntimeMutationFrame]);
 
   useEffect(() => {
     const rt = runtimeRef.current;
@@ -1410,8 +1527,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (lastSyncedReducedMotionRef.current === reducedMotion) return;
     lastSyncedReducedMotionRef.current = reducedMotion;
     const next = rt.setReducedMotion(reducedMotion);
-    if (next) applyFrameUpdate(next);
-  }, [coreLoaded, reducedMotion, applyFrameUpdate]);
+    applyRuntimeMutationFrame(rt, next);
+  }, [coreLoaded, reducedMotion, applyRuntimeMutationFrame]);
 
   useEffect(() => {
     const rt = runtimeRef.current;
@@ -1471,13 +1588,24 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
       const rt = runtimeRef.current;
       if (!rt) {
-        if (warmCacheValid && initialSnapshot) {
+        const seenRoot =
+          effectiveFrame?.root ??
+          (effectiveEvictedSnapshot
+            ? [effectiveEvictedSnapshot.root]
+            : canUseWarmCache && initialSnapshot
+              ? [initialSnapshot.root]
+              : null);
+        const seenSeq =
+          effectiveFrame?.stateSeq ??
+          effectiveEvictedSnapshot?.stateSeq ??
+          (canUseWarmCache && initialSnapshot ? initialSnapshot.stateSeq : null);
+        if (seenRoot !== null && seenSeq !== null) {
           pendingActivationRef.current = {
             handlerId,
             args,
             sourceNodeId,
-            seenRootJson: JSON.stringify([initialSnapshot.root]),
-            seenSeq: initialSnapshot.stateSeq,
+            seenRootJson: JSON.stringify(seenRoot),
+            seenSeq,
           };
           setInteractionRequested(true);
           // Per review #10: only retry when a prior hydration attempt actually failed
@@ -1522,8 +1650,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [
       effectiveReadOnly,
       streaming,
-      warmCacheValid,
+      canUseWarmCache,
       initialSnapshot,
+      effectiveEvictedSnapshot,
       hydrationFailed,
       effectiveFrame,
       applyFrameUpdate,
@@ -1538,7 +1667,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         ? list.find((t) => t.retryOp.opId === targetOpId)
         : list[list.length - 1];
       if (!notice) return;
-      setTransportFailures((prev) => prev.filter((t) => t.retryOp.opId !== notice.retryOp.opId));
+      // Synchronously remove from ref first so duplicate same-tick calls cannot double-emit.
+      const remaining = list.filter((t) => t.retryOp.opId !== notice.retryOp.opId);
+      transportFailuresRef.current = remaining;
+      setTransportFailures(remaining);
       const rt = runtimeRef.current;
       if (!rt) return;
       const res = rt.submitHostOp(notice.retryOp, {
@@ -1550,7 +1682,35 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         dispatchWireOpToHost(res.wireOp, res.meta);
       } else {
         applyRuntimeMutationFrame(rt, res.frame);
-        if (res.rejection.code !== "conflict") {
+        if (res.rejection.code === "conflict") {
+          // Per review #10: never silently drop the user's draft if a retry hits a newer seq;
+          // restore an inline conflict bar so the user can still choose "Use mine" or "Use theirs".
+          const latest = rt.confirmedViewerSnapshot.states[notice.state];
+          const anchorNodeId = locateConflictInputAnchor(
+            lastRenderedRootRef.current ?? preDispatchRootRef.current,
+            notice.sourceNodeId,
+          );
+          const restored: HostConflictNotice = {
+            state: notice.state,
+            conflict: {
+              currentSeq: latest && "seq" in latest && typeof latest.seq === "number" ? latest.seq : 0,
+              currentValue: latest && "value" in latest ? latest.value : null,
+              updatedBy:
+                latest && "updatedBy" in latest && typeof latest.updatedBy === "string"
+                  ? latest.updatedBy
+                  : null,
+            },
+            originalOp: notice.retryOp,
+            sourceNodeId: notice.sourceNodeId,
+            anchorNodeId,
+          };
+          const nextConflicts = [
+            ...conflictNoticesRef.current.filter((item) => item.state !== notice.state),
+            restored,
+          ];
+          conflictNoticesRef.current = nextConflicts;
+          setConflictNotices(nextConflicts);
+        } else {
           setRuleRejection({
             kind: "rule",
             code: res.rejection.code,
@@ -1565,9 +1725,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
   const handleDismissRejection = useCallback((opId?: string) => {
     if (opId) {
-      setTransportFailures((prev) => prev.filter((t) => t.retryOp.opId !== opId));
+      transportFailuresRef.current = transportFailuresRef.current.filter(
+        (t) => t.retryOp.opId !== opId,
+      );
+      setTransportFailures(transportFailuresRef.current);
     } else {
       setRuleRejection(null);
+      transportFailuresRef.current = [];
       setTransportFailures([]);
     }
   }, []);
@@ -1580,13 +1744,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (!c) return;
       const rt = runtimeRef.current;
       if (!rt) return;
+      // Synchronously remove from ref first so same-tick double clicks cannot emit two ops.
+      const remaining = list.filter((item) => item.state !== c.state);
+      conflictNoticesRef.current = remaining;
       const freshOpId = `${c.originalOp.opId}_r${++retrySeqRef.current}`;
       const res = rt.submitHostOp(
         { ...c.originalOp, opId: freshOpId, ifSeq: c.conflict.currentSeq },
         { sourceNodeId: c.sourceNodeId, opId: freshOpId },
       );
       if (res.ok) {
-        setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+        setConflictNotices(remaining);
         applyRuntimeMutationFrame(rt, res.frame);
         dispatchWireOpToHost(res.wireOp, res.meta);
       } else {
@@ -1594,29 +1761,25 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         if (res.rejection.code === "conflict") {
           // Preserve user's draft and refresh the conflict detail against the latest confirmed state.
           const latest = rt.confirmedViewerSnapshot.states[c.state];
-          setConflictNotices((prev) =>
-            prev.map((item) =>
-              item.state === c.state
-                ? {
-                    ...item,
-                    conflict: {
-                      currentSeq:
-                        latest && "seq" in latest && typeof latest.seq === "number"
-                          ? latest.seq
-                          : item.conflict.currentSeq,
-                      currentValue:
-                        latest && "value" in latest ? latest.value : item.conflict.currentValue,
-                      updatedBy:
-                        latest && "updatedBy" in latest && typeof latest.updatedBy === "string"
-                          ? latest.updatedBy
-                          : item.conflict.updatedBy,
-                    },
-                  }
-                : item,
-            ),
-          );
+          const refreshed: HostConflictNotice = {
+            ...c,
+            conflict: {
+              currentSeq:
+                latest && "seq" in latest && typeof latest.seq === "number"
+                  ? latest.seq
+                  : c.conflict.currentSeq,
+              currentValue: latest && "value" in latest ? latest.value : c.conflict.currentValue,
+              updatedBy:
+                latest && "updatedBy" in latest && typeof latest.updatedBy === "string"
+                  ? latest.updatedBy
+                  : c.conflict.updatedBy,
+            },
+          };
+          const restored = [...remaining, refreshed];
+          conflictNoticesRef.current = restored;
+          setConflictNotices(restored);
         } else {
-          setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+          setConflictNotices(remaining);
           setRuleRejection({
             kind: "rule",
             code: res.rejection.code,
@@ -1634,7 +1797,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const list = conflictNoticesRef.current;
       const c = targetState ? list.find((item) => item.state === targetState) : list[0];
       if (!c) return;
-      setConflictNotices((prev) => prev.filter((item) => item.state !== c.state));
+      const remaining = list.filter((item) => item.state !== c.state);
+      conflictNoticesRef.current = remaining;
+      setConflictNotices(remaining);
       const rt = runtimeRef.current;
       if (!rt) return;
       applyRuntimeMutationFrame(rt, rt.clearStateFeedback(c.state));
@@ -1692,10 +1857,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     applyRuntimeMutationFrame(rt, rt.cancelPendingOp(pending.opId));
   }, [applyRuntimeMutationFrame]);
 
-  const isPreHydrationWarmCache = !effectiveFrame && !effectiveEvictedSnapshot && warmCacheValid;
+  const isPreHydrationWarmCache = !effectiveFrame && !effectiveEvictedSnapshot && canUseWarmCache;
 
   const handleLinkClick = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
+      // Intercept primary click AND middle-click (`auxclick` button === 1) so links cannot bypass `onOpenLink`.
+      if (event.type === "auxclick" && event.button !== 1) return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
       if (!anchor) return;
       const href = anchor.getAttribute("href");
@@ -1715,10 +1882,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       effectiveFrame?.root ??
       (effectiveEvictedSnapshot
         ? [effectiveEvictedSnapshot.root]
-        : warmCacheValid && initialSnapshot
+        : canUseWarmCache && initialSnapshot
           ? [initialSnapshot.root]
           : undefined),
-    [effectiveFrame, effectiveEvictedSnapshot, warmCacheValid, initialSnapshot],
+    [effectiveFrame, effectiveEvictedSnapshot, canUseWarmCache, initialSnapshot],
   );
 
   const inlineDelayedRemoves = useMemo(
@@ -1851,6 +2018,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         <SproutFallbackView
           fallbackText={fallbackText || computedFallbackRef.current || undefined}
           unknownCatalogVersion
+          catalogMismatchKind={resolvedCatalogMismatch}
           onUpdateApp={onUpdateApp}
           locale={locale}
           label={label}
@@ -1866,9 +2034,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     );
   }
 
-  if (!effectiveFrame && !effectiveEvictedSnapshot && !warmCacheValid) {
+  if (!effectiveFrame && !effectiveEvictedSnapshot && !canUseWarmCache) {
     const unavailableText =
-      hydrationFailed || compileFailed
+      hydrationFailed || effectiveCompileFailed
         ? fallbackText ||
           computedFallbackRef.current ||
           (locale === "zh"
@@ -1879,7 +2047,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       <div ref={containerRef}>
         <SproutFallbackView
           fallbackText={unavailableText}
-          showSkeleton={showColdSkeleton && !hydrationFailed && !compileFailed}
+          showSkeleton={showColdSkeleton && !hydrationFailed && !effectiveCompileFailed}
           locale={locale}
           label={label}
           stageBadge={stageBadge}
@@ -1903,10 +2071,14 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       : null;
 
   return (
-    <div ref={containerRef} onClick={handleLinkClick}>
+    <div ref={containerRef} onClick={handleLinkClick} onAuxClick={handleLinkClick}>
       <SproutStaticView
         frame={effectiveFrame}
-        snapshot={effectiveFrame ? null : (effectiveEvictedSnapshot ?? initialSnapshot)}
+        snapshot={
+          effectiveFrame
+            ? null
+            : (effectiveEvictedSnapshot ?? (canUseWarmCache ? initialSnapshot : null))
+        }
         catalog={catalog}
         dispatch={dispatchEvent}
         readOnly={effectiveReadOnly || streaming}

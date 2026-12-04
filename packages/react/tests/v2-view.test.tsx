@@ -22,7 +22,12 @@ import {
   useSproutView,
   useTextInputGuard,
 } from "../src/static";
-import type { SproutCatalog, SproutViewHandle, SharedOpAck } from "../src/view";
+import type {
+  HostChromeRenderProps,
+  SharedOpAck,
+  SproutCatalog,
+  SproutViewHandle,
+} from "../src/view";
 import { SproutView, deriveHostTransparency } from "../src/view";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -265,8 +270,40 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(el.querySelector("foreignObject")).toBeNull();
     expect(el.querySelector('[data-testid="pop"]')?.textContent).toContain("SlotBody");
 
-    // Unknown catalogVersion -> clean downgrade fallback with Update App CTA (NEVER echoes raw version string)
+    // Newer catalogVersion -> clean downgrade fallback with Update App CTA (NEVER echoes raw version string)
     const onUpdate = vi.fn();
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          snapshot={{ ...tampered, catalogVersion: "raft-ui@99" }}
+          catalog={TEST_CATALOG}
+          fallbackText="vote: 3 responses"
+          onUpdateApp={onUpdate}
+        />,
+      );
+    });
+    expect(el.querySelector('[data-sprout-unknown-catalog="newer"]')).not.toBeNull();
+    expect(el.textContent).toContain("vote: 3 responses");
+    expect(el.textContent).not.toContain("raft-ui@99");
+    await act(async () => {
+      (el.querySelector("[data-sprout-unknown-catalog] button") as HTMLButtonElement).click();
+    });
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+
+    // Older or unparseable catalogVersion -> neutral unsupported notice WITHOUT "Update App" CTA
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          snapshot={{ ...tampered, catalogVersion: "raft-ui@0" }}
+          catalog={TEST_CATALOG}
+          fallbackText="vote: 3 responses"
+          onUpdateApp={onUpdate}
+        />,
+      );
+    });
+    expect(el.querySelector('[data-sprout-unknown-catalog="older"]')).not.toBeNull();
+    expect(el.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
+
     await act(async () => {
       root.render(
         <SproutStaticView
@@ -277,14 +314,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         />,
       );
     });
-    expect(el.querySelector("[data-sprout-unknown-catalog]")).not.toBeNull();
-    expect(el.textContent).toContain("vote: 3 responses");
-    expect(el.textContent).not.toContain("raft-ui@99");
+    expect(el.querySelector('[data-sprout-unknown-catalog="incompatible"]')).not.toBeNull();
     expect(el.textContent).not.toContain("fake spoof message");
-    await act(async () => {
-      (el.querySelector("[data-sprout-unknown-catalog] button") as HTMLButtonElement).click();
-    });
-    expect(onUpdate).toHaveBeenCalledTimes(1);
+    expect(el.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
 
     await act(async () => {
       root.unmount();
@@ -381,6 +413,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       },
     };
 
+    const seqOnlyCache: StaticTreeSnapshot = { ...cachedSnap, messageId: "msg_path_a_seq_only" };
     await act(async () => {
       root2.render(
         <SproutView
@@ -389,7 +422,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           catalog={TEST_CATALOG}
           actor={AUTHOR}
           pool={null}
-          initialSnapshot={cachedSnap}
+          initialSnapshot={seqOnlyCache}
           loadCore={deferredLoadSeq}
           onSharedOp={(w) => {
             emittedSeqMismatch.push(w);
@@ -409,7 +442,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           actor={AUTHOR}
           pool={null}
           snapshot={sameTreeHigherSeq}
-          initialSnapshot={cachedSnap}
+          initialSnapshot={seqOnlyCache}
           loadCore={deferredLoadSeq}
           onSharedOp={(w) => {
             emittedSeqMismatch.push(w);
@@ -429,6 +462,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // Stale replay guard #2: SAME stateSeq (0), DIFFERENT tree -> must NOT replay!
     const forgedSameSeq: StaticTreeSnapshot = {
       ...cachedSnap,
+      messageId: "msg_path_a_tree_only",
       stateSeq: 0,
       root: {
         ...cachedSnap.root,
@@ -981,11 +1015,18 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(tierA.wakeLines).toContain("截止时会通知 Kate");
     expect(tierA.wakeLines).toContain("你提交后 Kate 会接着处理");
 
-    // When neither authorName/agentName nor sourceName is supplied, omit awkward "Agent"/"作者" lines
-    const unnamed = deriveHostTransparency(decl, { locale: "zh", anonymityMode: "hmac_until_lock" });
-    expect(unnamed.anonymityLine).toContain("匿名：截止后谁也查不出谁投了什么");
-    expect(unnamed.visibilityLines).toHaveLength(0);
-    expect(unnamed.wakeLines).toHaveLength(0);
+    // When neither authorName/agentName nor sourceName is supplied, show generic human-readable fallback lines (Kirby msg=483b3d9a)
+    // and default anonymityMode to the weakest tier (`hmac_persistent`) when omitted.
+    const defaultTier = deriveHostTransparency(decl, { locale: "zh" });
+    expect(defaultTier.anonymityLine).toBe("投票人不公开");
+    expect(defaultTier.visibilityLines).toContain("发这张卡片的人能看到每个人的选择");
+    expect(defaultTier.wakeLines).toContain("截止时会通知发这张卡片的 agent");
+    expect(defaultTier.wakeLines).toContain("你提交后，发这张卡片的 agent 会接着处理");
+
+    const unnamed = deriveHostTransparency(decl, { locale: "en", anonymityMode: "hmac_until_lock" });
+    expect(unnamed.anonymityLine).toContain("Anonymous: identities cannot be traced after closing");
+    expect(unnamed.visibilityLines).toContain("Whoever sent this card sees each person's choice");
+    expect(unnamed.wakeLines).toContain("The agent that sent this card continues once you submit");
 
     // sourceName serves as clean fallback when provided
     const fromSource = deriveHostTransparency(decl, { locale: "en", anonymityMode: "one_way", sourceName: "Martin" });
@@ -1526,7 +1567,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           catalog={TEST_CATALOG}
           actor={AUTHOR}
           pool={null}
-          initialSnapshot={validCache}
+          initialSnapshot={{ ...validCache, messageId: "msg_retry_hydrate" }}
           loadCore={loadCore}
           onSharedOp={(w) => {
             emitted.push(w);
@@ -1709,7 +1750,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       (el.querySelector('[data-testid="gate-close"]') as HTMLButtonElement).click();
     });
     const confirmEl = el.querySelector("[data-sprout-stage-confirm]")!;
-    expect(confirmEl.getAttribute("aria-label")).toBe("Close Poll?");
+    expect(confirmEl.getAttribute("aria-label")).toBe('Move to "closed"?');
     expect(confirmEl.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe("Close Poll");
     expect(confirmEl.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Team Board");
     expect(el.querySelector('[data-testid="state"]')?.textContent).toContain("g=true|p=false");
@@ -1817,6 +1858,556 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     await act(async () => {
       root.unmount();
+    });
+  });
+
+  it("R7 (r2 must-fix #1–#4): isolates non-primitive id crashes, cancels delayed remove on identity switch, filters late imperative acks, and hardens confirm dialog labels", async () => {
+    vi.useFakeTimers();
+    await sproutCore.initEngine();
+
+    // #1: Non-primitive child `id` (`{"toString":1,"valueOf":1}`) never crashes host siblings in snapshot or frame mode
+    const { root: r1, el: el1 } = makeMount();
+    const badIdTree = JSON.parse(
+      '{"id":"a","tag":"Stack","children":[{"id":{"toString":1,"valueOf":1},"tag":"Text","children":["ok"]}]}',
+    );
+    await act(async () => {
+      r1.render(
+        <div>
+          <div data-testid="host-sib">HOST</div>
+          <SproutStaticView
+            catalog={TEST_CATALOG}
+            snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: badIdTree }}
+          />
+          <SproutStaticView
+            catalog={TEST_CATALOG}
+            frame={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: [badIdTree] }}
+          />
+        </div>,
+      );
+    });
+    expect(el1.querySelector('[data-testid="host-sib"]')?.textContent).toBe("HOST");
+    expect(el1.textContent).toContain("ok");
+    await act(async () => {
+      r1.unmount();
+    });
+
+    // #2 & #3: Delayed remove in 5s window does NOT flush across messageId or actor switch;
+    // imperative late confirmSharedOp / rejectSharedOp for card A's op are ignored on card B.
+    const listSrc = (title: string) => `
+      export const shared = {
+        vote: { kind: "perUser", value: { enum: ["A", "B"] }, aggregate: "count", write: "channelMembers" },
+        tasks: { kind: "list", item: { text: "string<=40" }, write: "channelMembers", itemWrite: "writers" }
+      };
+      export default function CardR7() {
+        const v = useShared("vote");
+        const t = useShared("tasks");
+        return (
+          <Card title="${title}">
+            <Text data-testid="val">{v.mine ?? "none"}|{v.total}|n={t.value.length}</Text>
+            <Button data-testid="vote-a" onClick={() => v.set("A")}>Vote A</Button>
+            <Stack>
+              {t.value.map((it) => (
+                <Button key={it.id} data-testid={"rm-" + it.id} onClick={() => t.remove(it.id)}>Remove</Button>
+              ))}
+            </Stack>
+          </Card>
+        );
+      }
+    `;
+    const baseSnap = (seq = 1, mine: string | null = null, total = 0): ViewerSnapshot => ({
+      protocolVersion: 2,
+      seq,
+      lockedStates: [],
+      states: {
+        vote: { kind: "perUser", mine, total, counts: mine ? { [mine]: total } : {}, seq },
+        tasks: {
+          kind: "list",
+          items: [{ id: "item_1", value: { text: "one" }, owner: "u_author", seq: 1, updatedBy: "u_author" }],
+          seq: 1,
+        },
+      },
+    });
+    const calls: Array<{ via: string; wire: SharedOpRequest }> = [];
+    const ref2 = createRef<SproutViewHandle>();
+    const { root: r2, el: el2 } = makeMount();
+    const renderCard = (id: string, actor = AUTHOR) => (
+      <SproutView
+        ref={ref2}
+        messageId={id}
+        source={listSrc(id)}
+        catalog={TEST_CATALOG}
+        actor={actor}
+        pool={null}
+        snapshot={baseSnap()}
+        hydrateMode="eager"
+        loadCore={async () => sproutCore}
+        onSharedOp={(wire) => {
+          calls.push({ via: `${id}/${actor.actorId}`, wire });
+        }}
+      />
+    );
+    await act(async () => {
+      r2.render(renderCard("msg_A"));
+    });
+    await flushMicrotasks();
+    // Delete item in card A -> undo row shown, 0 ops emitted -> switch messageId to B -> still 0 ops!
+    await act(async () => {
+      (el2.querySelector('[data-testid="rm-item_1"]') as HTMLButtonElement).click();
+    });
+    expect(calls).toHaveLength(0);
+    await act(async () => {
+      r2.render(renderCard("msg_B"));
+    });
+    await flushMicrotasks();
+    expect(calls).toHaveLength(0);
+
+    // Delete item in card B as AUTHOR -> switch actor to u_other -> still 0 ops!
+    await act(async () => {
+      (el2.querySelector('[data-testid="rm-item_1"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      r2.render(renderCard("msg_B", { ...AUTHOR, actorId: "u_other", isAuthor: false }));
+    });
+    await flushMicrotasks();
+    expect(calls).toHaveLength(0);
+
+    // Vote in card A, switch to B, fire late confirmSharedOp(opA, snapA) & rejectSharedOp(opA) -> ignored on B!
+    await act(async () => {
+      r2.render(renderCard("msg_A"));
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      (el2.querySelector('[data-testid="vote-a"]') as HTMLButtonElement).click();
+    });
+    const opA = calls[0]!.wire;
+    await act(async () => {
+      r2.render(renderCard("msg_B"));
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      ref2.current!.confirmSharedOp(opA.opId, baseSnap(9, "A", 7));
+      ref2.current!.rejectSharedOp(opA.opId, "not_writer");
+    });
+    expect(el2.querySelector('[data-testid="val"]')?.textContent).toBe("none|0|n=1");
+    expect(el2.querySelector("[data-sprout-rejection]")).toBeNull();
+    await act(async () => {
+      r2.unmount();
+    });
+
+    // #4: Confirm dialog title is ALWAYS host-generated; primary button defeats Cancel / bidi / zero-width / >20-char spoofs
+    const spoofLabels = [
+      "Cancel",
+      "取消",
+      "Ca\u200bncel",
+      "\u202elecnaC\u202c",
+      "Keep the poll open. Nothing changes. Press blue →",
+    ];
+    for (const label of spoofLabels) {
+      const stageSrc = `
+        export const shared = {
+          phase: { kind: "stage", stages: ["open", "closed"], initial: "open", advance: { "open->closed": "author" } }
+        };
+        export default function S() {
+          const p = useShared("phase");
+          return <Card title="S"><Button data-testid="go" onClick={() => p.advance("closed")}>{${JSON.stringify(label)}}</Button></Card>;
+        }
+      `;
+      const { root: rs, el: els } = makeMount();
+      await act(async () => {
+        rs.render(
+          <SproutView
+            messageId={`spoof_${label.length}`}
+            source={stageSrc}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            locale="en"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        (els.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
+      });
+      const dlg = els.querySelector("[data-sprout-stage-confirm]")!;
+      expect(dlg.getAttribute("aria-label")).toBe('Move to "closed"?');
+      expect(dlg.querySelector("[data-sprout-stage-confirm-btn]")?.textContent).toBe('Move to "closed"');
+      await act(async () => {
+        rs.unmount();
+      });
+    }
+  });
+
+  it("R8 (r2 should-fix #6–#14 + minor #1–#5): scopes pre-prefixed SVG IDs, blocks getter TOCTOU, rejects future warm cache, recovers catalogVersion, preserves Retry after Use mine, clears stale render-error frames, refreshes evicted theme, and intercepts auxclick", async () => {
+    await sproutCore.initEngine();
+
+    // #6 + #13 + minor #3: SVG id always re-prefixed per mount, root `<svg transform>` dropped, array-index getter TOCTOU blocked
+    const svgNode = {
+      id: "v",
+      tag: "svg",
+      props: { transform: "translate(0,-999)" },
+      children: [
+        { id: "d", tag: "defs", children: [{ id: "lg", tag: "linearGradient", props: { id: "sp_hostThing" } }] },
+        { id: "r", tag: "rect", props: { fill: "url(#sp_hostThing)", clipPath: "url(#sp_hostThing)" } },
+      ],
+    };
+    let getterReads = 0;
+    const toctouKids: unknown[] = [];
+    Object.defineProperty(toctouKids, 0, {
+      enumerable: true,
+      get() {
+        getterReads++;
+        return getterReads === 1
+          ? { id: "t", tag: "Text", children: ["ok"] }
+          : { id: "x", tag: "svg", props: { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" } } };
+      },
+    });
+    toctouKids.length = 1;
+    const { root: r1, el: el1 } = makeMount();
+    await act(async () => {
+      r1.render(
+        <div>
+          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgNode as never }} />
+          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgNode as never }} />
+          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: { id: "s", tag: "Stack", children: toctouKids } as never }} />
+        </div>,
+      );
+    });
+    const grads = [...el1.querySelectorAll("linearGradient")].map((g) => g.getAttribute("id"));
+    expect(grads).toHaveLength(2);
+    expect(grads[0]).not.toBe("sp_hostThing");
+    expect(grads[0]).not.toBe(grads[1]);
+    expect(el1.querySelector("svg")?.getAttribute("transform")).toBeNull();
+    expect(getterReads).toBe(0);
+    expect(el1.innerHTML).not.toContain("<img");
+    await act(async () => {
+      r1.unmount();
+    });
+
+    // #8 + #9: Future warm cache `stateSeq > snapshot.seq` rejected; compile failure drops cache;
+    // catalogVersion mismatch (`raft-ui@0`) recovers when source changes to `raft-ui@1`
+    const validSrc = `
+      export const catalogVersion = "raft-ui@1";
+      export const shared = { vote: { kind: "perUser", value: { enum: ["A"] }, aggregate: "count", write: "channelMembers" } };
+      export default function V() {
+        const v = useShared("vote");
+        return <Card title="Real"><Text data-testid="v">{v.mine ?? "none"}</Text><Link data-testid="lnk" href="https://raft.build">Link</Link><Button data-testid="go" onClick={() => v.set("A")}>Vote</Button></Card>;
+      }
+    `;
+    const srvSnap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 1,
+      lockedStates: [],
+      states: { vote: { kind: "perUser", mine: null, total: 0, counts: {}, seq: 1 } },
+    };
+    const futureCache: StaticTreeSnapshot = {
+      protocolVersion: 2,
+      catalogVersion: "raft-ui@1",
+      stateSeq: 999,
+      root: { id: "r", tag: "Card", props: { title: "FORGED_FUTURE" }, children: [] },
+    };
+    const opened: string[] = [];
+    const { root: r2, el: el2 } = makeMount();
+    await act(async () => {
+      r2.render(
+        <SproutView
+          messageId="m_r8_cache"
+          source={validSrc}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          snapshot={srvSnap}
+          initialSnapshot={futureCache}
+          pool={null}
+          loadCore={async () => sproutCore}
+          onOpenLink={(u) => opened.push(u)}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(el2.textContent).toContain("Real");
+    expect(el2.textContent).not.toContain("FORGED_FUTURE");
+
+    // Minor #1: middle-click auxclick intercepted by `onOpenLink`
+    const anchor = el2.querySelector('[data-testid="lnk"]') as HTMLAnchorElement;
+    const auxEv = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
+    await act(async () => {
+      anchor.dispatchEvent(auxEv);
+    });
+    expect(auxEv.defaultPrevented).toBe(true);
+    expect(opened).toEqual(["https://raft.build"]);
+
+    // #9: Switching to `raft-ui@0` shows older notice (no Update App button) and recovers on fix
+    await act(async () => {
+      r2.render(
+        <SproutView
+          messageId="m_r8_cache"
+          source={validSrc.replace("raft-ui@1", "raft-ui@0")}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          snapshot={srvSnap}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          onUpdateApp={vi.fn()}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(el2.querySelector('[data-sprout-unknown-catalog="older"]')).not.toBeNull();
+    expect(el2.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
+    await act(async () => {
+      r2.render(
+        <SproutView
+          messageId="m_r8_cache"
+          source={validSrc}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          snapshot={srvSnap}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(el2.querySelector("[data-sprout-unknown-catalog]")).toBeNull();
+    expect(el2.textContent).toContain("Real");
+
+    // #8b: Broken source compile drops forged initialSnapshot
+    await act(async () => {
+      r2.render(
+        <SproutView
+          messageId="m_r8_broken"
+          source="export default function Broken( { syntax error"
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          pool={null}
+          initialSnapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: { id: "r", tag: "Card", props: { title: "FORGED_BROKEN" } } }}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    expect(el2.textContent).not.toContain("FORGED_BROKEN");
+    await act(async () => {
+      r2.unmount();
+    });
+
+    // #7 + #10 + minor #4: Bidi/long updatedBy sanitized; "Use mine" -> transport fail -> Retry preserves draft; same-tick double retry emits once
+    const fieldSrc = `
+      export const shared = {
+        title: { kind: "field", value: "string<=20", initial: "T0", write: "channelMembers", conflictMode: "ifSeq" },
+        phase: { kind: "stage", stages: ["open", "closed"], initial: "open", advance: { "open->closed": "author" }, locks: { closed: ["title"] } }
+      };
+      export default function F() {
+        const t = useShared("title");
+        return <Card title="F"><Text data-testid="val">{t.value}</Text><Button data-testid="save" onClick={() => t.set("Mine")}>Save</Button></Card>;
+      }
+    `;
+    const fSnap: ViewerSnapshot = {
+      protocolVersion: 2,
+      seq: 1,
+      lockedStates: [],
+      states: {
+        title: { kind: "field", value: "T0", seq: 0, updatedBy: null },
+        phase: { kind: "stage", current: "open", seq: 0, updatedBy: null },
+      },
+    };
+    const emittedF: SharedOpRequest[] = [];
+    const refF = createRef<SproutViewHandle>();
+    let capturedChrome: HostChromeRenderProps | null = null;
+    const { root: rF, el: elF } = makeMount();
+    await act(async () => {
+      rF.render(
+        <SproutView
+          ref={refF}
+          messageId="m_r8_field"
+          source={fieldSrc}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          snapshot={fSnap}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          renderHostChrome={(p) => {
+            capturedChrome = p;
+            return null;
+          }}
+          onSharedOp={(w) => {
+            emittedF.push(w);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      (elF.querySelector('[data-testid="save"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      refF.current!.rejectSharedOp(emittedF[0]!.opId, "conflict", undefined, {
+        currentSeq: 4,
+        currentValue: "Thrs",
+        updatedBy: "\u202e" + "Bob".repeat(30) + "\nspoof",
+      });
+    });
+    // Same-tick double "Use mine" emits only 1 op
+    await act(async () => {
+      capturedChrome!.onConflictKeepMine("title");
+      capturedChrome!.onConflictKeepMine("title");
+    });
+    expect(emittedF).toHaveLength(2);
+    expect(emittedF[1]!.ifSeq).toBe(4);
+    expect(elF.querySelector('[data-testid="val"]')?.textContent).toBe("Mine");
+    // Transport fail -> same-tick double Retry emits ONLY 1 op and preserves "Mine"
+    await act(async () => {
+      refF.current!.failSharedOpTransport(emittedF[1]!.opId);
+    });
+    await act(async () => {
+      capturedChrome!.onRetryTransport(emittedF[1]!.opId);
+      capturedChrome!.onRetryTransport(emittedF[1]!.opId);
+    });
+    expect(emittedF).toHaveLength(3);
+    expect(emittedF[2]!.opId).toBe(emittedF[1]!.opId);
+    expect(elF.querySelector('[data-testid="val"]')?.textContent).toBe("Mine");
+    // Bidi + 500-char `stage_locked` updatedBy is stripped & bounded <= 120 chars
+    const evilSnap: ViewerSnapshot = {
+      ...fSnap,
+      seq: 2,
+      lockedStates: ["title"],
+      states: {
+        ...fSnap.states,
+        phase: { kind: "stage", current: "closed", seq: 1, updatedBy: "\u202e" + "Raft Security".repeat(40) + "\nFake" },
+      },
+    };
+    await act(async () => {
+      refF.current!.setViewerSnapshot(evilSnap);
+      refF.current!.rejectSharedOp(emittedF[2]!.opId, "stage_locked");
+    });
+    const ruleMsg = capturedChrome!.ruleRejection?.message ?? "";
+    expect(ruleMsg.length).toBeLessThan(120);
+    expect(ruleMsg).not.toContain("\u202e");
+    expect(ruleMsg).not.toContain("\n");
+    await act(async () => {
+      rF.unmount();
+    });
+
+    // #11: Render throw after rollback clears stale optimistic DOM & returns null from getStaticSnapshot()
+    const throwRollbackSrc = `
+      export const shared = { vote: { kind: "perUser", value: { enum: ["A"] }, aggregate: "count", write: "channelMembers" } };
+      let saw = false;
+      export default function Boom() {
+        const v = useShared("vote");
+        if (v.mine === "A") saw = true; else if (saw) throw new Error("boom");
+        return <Card title="B"><Text data-testid="v">{v.mine ?? "none"}|{v.total}</Text><Button data-testid="go" onClick={() => v.set("A")}>Vote</Button></Card>;
+      }
+    `;
+    const emittedBoom: SharedOpRequest[] = [];
+    const refBoom = createRef<SproutViewHandle>();
+    const { root: rB, el: elB } = makeMount();
+    await act(async () => {
+      rB.render(
+        <SproutView
+          ref={refBoom}
+          messageId="m_r8_boom"
+          source={throwRollbackSrc}
+          catalog={TEST_CATALOG}
+          actor={AUTHOR}
+          snapshot={srvSnap}
+          pool={null}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          onSharedOp={(w) => {
+            emittedBoom.push(w);
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      (elB.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
+    });
+    expect(elB.querySelector('[data-testid="v"]')?.textContent).toBe("A|1");
+    await act(async () => {
+      refBoom.current!.rejectSharedOp(emittedBoom[0]!.opId, "stage_locked");
+    });
+    expect(elB.querySelector('[data-testid="v"]')).toBeNull();
+    expect(refBoom.current!.getStaticSnapshot()).toBeNull();
+    await act(async () => {
+      rB.unmount();
+    });
+
+    // #12: Evicted card refreshes immediately on theme/chatContext change so first click succeeds
+    const pool = new sproutCore.SandboxPool({ maxActive: 1 });
+    const schemeSrc = `
+      export const shared = { vote: { kind: "perUser", value: { enum: ["A"] }, aggregate: "count", write: "channelMembers" } };
+      export default function ThemeCard() {
+        const v = useShared("vote");
+        const s = useColorScheme();
+        const c = useChatContext();
+        return <Card title="T"><Text data-testid="v">{v.mine ?? "none"}|{s}|{String(c)}</Text><Button data-testid="go" onClick={() => v.set("A")}>Vote</Button></Card>;
+      }
+    `;
+    const elT1 = document.createElement("div");
+    const elT2 = document.createElement("div");
+    document.body.append(elT1, elT2);
+    const rootT1 = createRoot(elT1);
+    const rootT2 = createRoot(elT2);
+    await act(async () => {
+      rootT1.render(
+        <SproutView messageId="t1" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      rootT2.render(
+        <SproutView messageId="t2" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      rootT1.render(
+        <SproutView messageId="t1" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} theme="dark" chatContext="ctx2" pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+      );
+    });
+    await flushMicrotasks();
+    expect(elT1.querySelector('[data-testid="v"]')?.textContent).toBe("none|dark|ctx2");
+    await act(async () => {
+      (elT1.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
+    });
+    expect(elT1.querySelector('[data-testid="v"]')?.textContent).toBe("A|dark|ctx2");
+    await act(async () => {
+      rootT1.unmount();
+      rootT2.unmount();
+    });
+    elT1.remove();
+    elT2.remove();
+
+    // Minor #2: `on-interaction` remains clickable after streaming ends
+    const emittedStream: SharedOpRequest[] = [];
+    const { root: rS, el: elS } = makeMount();
+    await act(async () => {
+      rS.render(
+        <SproutView messageId="m_stream" source={validSrc} streaming catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      rS.render(
+        <SproutView messageId="m_stream" source={validSrc} streaming={false} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      (elS.querySelector('[data-testid="go"]') as HTMLButtonElement).click();
+    });
+    await flushMicrotasks();
+    expect(emittedStream).toHaveLength(1);
+    expect(elS.querySelector('[data-testid="v"]')?.textContent).toBe("A");
+    await act(async () => {
+      rS.unmount();
     });
   });
 });

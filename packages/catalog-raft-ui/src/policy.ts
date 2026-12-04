@@ -183,8 +183,8 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
   TableHeader: { $ancestor: ["Table"], "data-testid": "string" },
   TableBody: { $ancestor: ["Table"], "data-testid": "string" },
   TableRow: { $ancestor: ["Table"], "data-testid": "string" },
-  TableHead: { $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
-  TableCell: { $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
+  TableHead: { $parent: ["TableRow"], $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
+  TableCell: { $parent: ["TableRow"], $ancestor: ["TableRow"], align: { enum: ["left", "right"] }, "data-testid": "string" },
   DescriptionList: {
     direction: { enum: ["vertical", "horizontal", "inline"] },
     "data-testid": "string",
@@ -246,6 +246,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   RadioItem: {
+    $ancestor: ["RadioGroup"],
     value: "string",
     label: "string",
     disabled: "boolean",
@@ -259,6 +260,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   SegmentedItem: {
+    $ancestor: ["SegmentedControl"],
     value: "string",
     label: "string",
     count: "number",
@@ -266,6 +268,8 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   Select: {
+    $children: ["SelectItem"],
+    $slots: [],
     label: "string",
     value: "string",
     placeholder: "string",
@@ -275,6 +279,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   SelectItem: {
+    $parent: ["Select"],
     $ancestor: ["Select"],
     value: "string",
     label: "string",
@@ -286,17 +291,20 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
     "data-testid": "string",
   },
   TabsList: {
+    $parent: ["Tabs"],
     $ancestor: ["Tabs"],
     variant: { enum: ["default", "underline"] },
     "data-testid": "string",
   },
   TabsTab: {
+    $parent: ["TabsList"],
     $ancestor: ["TabsList"],
     value: "string",
     disabled: "boolean",
     "data-testid": "string",
   },
   TabsPanel: {
+    $parent: ["Tabs"],
     $ancestor: ["Tabs"],
     value: "string",
     "data-testid": "string",

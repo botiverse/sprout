@@ -5,8 +5,8 @@
  */
 export { SproutStaticView } from "./SproutStaticView";
 export type { SproutStaticViewProps, StaticRenderableFrame } from "./SproutStaticView";
-export { SproutFallbackView } from "./SproutFallbackView";
-export type { SproutFallbackViewProps } from "./SproutFallbackView";
+export { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
+export type { CatalogVersionComparison, SproutFallbackViewProps } from "./SproutFallbackView";
 export {
   renderStaticTree,
   renderStaticVNode,

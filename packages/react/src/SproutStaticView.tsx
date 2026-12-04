@@ -11,7 +11,8 @@ import type {
 } from "@sprout/protocol";
 import { SproutViewContext } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
-import { SproutFallbackView } from "./SproutFallbackView";
+import type { RenderStaticTreeOptions } from "./renderStaticTree";
+import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import { SproutErrorBoundary, SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type {
@@ -84,6 +85,26 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return p === Object.prototype || p === null;
 }
 
+function readOwnData(obj: Record<string, unknown> | null, key: string): unknown {
+  if (!obj) return undefined;
+  const d = Object.getOwnPropertyDescriptor(obj, key);
+  return d && "value" in d ? d.value : undefined;
+}
+
+/** Mounted INSIDE `<SproutErrorBoundary>` so any walker/renderer error stays strictly isolated from host siblings. */
+function StaticTreeBody({
+  rootNodes,
+  options,
+  fadeIn,
+}: {
+  readonly rootNodes: readonly ProtocolVNode[];
+  readonly options: RenderStaticTreeOptions;
+  readonly fadeIn: boolean;
+}): ReactNode {
+  const elements = renderStaticTree(rootNodes, options);
+  return <div data-sprout-hydrated-fade={fadeIn ? "" : undefined}>{elements}</div>;
+}
+
 export function SproutStaticView({
   snapshot,
   frame,
@@ -115,15 +136,16 @@ export function SproutStaticView({
 }: SproutStaticViewProps): ReactNode {
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
 
-  // Defensively validate outer frame/snapshot shapes before reading fields (malformed input never crashes).
-  const safeFrame = isPlainRecord(frame) ? (frame as unknown as StaticRenderableFrame) : null;
-  const safeSnapshot = isPlainRecord(snapshot) ? (snapshot as unknown as StaticTreeSnapshot) : null;
-  const rawCatalogVersion = safeFrame?.catalogVersion ?? safeSnapshot?.catalogVersion;
+  // Defensively validate outer frame/snapshot shapes via data-only reads (malformed/getter input never crashes host).
+  const safeFrame = isPlainRecord(frame) ? (frame as Record<string, unknown>) : null;
+  const safeSnapshot = isPlainRecord(snapshot) ? (snapshot as Record<string, unknown>) : null;
+  const rawCatalogVersion =
+    readOwnData(safeFrame, "catalogVersion") ?? readOwnData(safeSnapshot, "catalogVersion");
   const malformedCatalogVersion =
     rawCatalogVersion !== undefined && typeof rawCatalogVersion !== "string";
   const catalogVersion = typeof rawCatalogVersion === "string" ? rawCatalogVersion : undefined;
 
-  const rawLocked = safeFrame?.lockedStates;
+  const rawLocked = readOwnData(safeFrame, "lockedStates");
   const resolvedLocked = useMemo(() => {
     if (lockedStates) return lockedStates;
     if (!Array.isArray(rawLocked)) return EMPTY_SET;
@@ -179,12 +201,15 @@ export function SproutStaticView({
   }
 
   // Unknown catalog version downgrade: NEVER render broken partial UI; fall back cleanly.
-  if (catalogVersion !== undefined && catalogVersion !== catalog.version) {
+  const catalogCmp =
+    catalogVersion !== undefined ? compareCatalogVersions(catalogVersion, catalog.version) : "match";
+  if (catalogCmp !== "match") {
     return (
       <SproutFallbackView
         {...frameProps}
         fallbackText={fallbackText}
         unknownCatalogVersion
+        catalogMismatchKind={catalogCmp}
         onUpdateApp={onUpdateApp}
         locale={locale}
         reducedMotion={reducedMotion}
@@ -193,15 +218,17 @@ export function SproutStaticView({
     );
   }
 
+  const frameRoot = readOwnData(safeFrame, "root");
+  const snapshotRoot = readOwnData(safeSnapshot, "root");
   const rootNodes: readonly ProtocolVNode[] = safeFrame
-    ? Array.isArray(safeFrame.root)
-      ? safeFrame.root
+    ? Array.isArray(frameRoot)
+      ? (frameRoot as readonly ProtocolVNode[])
       : []
-    : safeSnapshot && (typeof safeSnapshot.root === "string" || isPlainRecord(safeSnapshot.root))
-      ? [safeSnapshot.root as ProtocolVNode]
+    : safeSnapshot && (typeof snapshotRoot === "string" || isPlainRecord(snapshotRoot))
+      ? [snapshotRoot as ProtocolVNode]
       : [];
 
-  const elements = renderStaticTree(rootNodes, {
+  const treeOptions: RenderStaticTreeOptions = {
     catalog,
     dispatch,
     readOnly: effectiveReadOnly,
@@ -213,12 +240,12 @@ export function SproutStaticView({
     inlineConflict,
     inlineConflicts,
     renderInlineConflict,
-  });
+  };
 
   const resetKey = errorResetKey ?? safeFrame ?? safeSnapshot;
   const body = (
     <SproutViewContext.Provider value={ctxValue}>
-      <div data-sprout-hydrated-fade={fadeIn ? "" : undefined}>{elements}</div>
+      <StaticTreeBody rootNodes={rootNodes} options={treeOptions} fadeIn={fadeIn} />
     </SproutViewContext.Provider>
   );
 

@@ -5,7 +5,15 @@
  */
 import { Fragment, createElement } from "react";
 import type { ReactNode } from "react";
-import { CONTROLLED_SVG_TAGS, isSafeHttpUrl, validateVNodeTree } from "@sprout/protocol/vnode";
+import {
+  ALLOWED_SVG_PROPS,
+  CONTROLLED_SVG_TAGS,
+  computeSourceHash,
+  isSafeHttpUrl,
+  isSafeVNodePropKey,
+  snapshotVNodeTree,
+  validateVNodeTree,
+} from "@sprout/protocol/vnode";
 import type {
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
@@ -50,17 +58,6 @@ const SAFE_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const MAX_TEXT_NODE_CHARS = 16_384;
 const MAX_FRAME_TEXT_CHARS = 131_072;
 const MAX_FRAME_PROP_CHARS = 262_144;
-const FORBIDDEN_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-  "toString",
-  "valueOf",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-  "toLocaleString",
-]);
 const STR_EV = ["key", "code"] as const;
 const BOOL_EV = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] as const;
 const NUM_EV = ["button", "clientX", "clientY"] as const;
@@ -107,19 +104,18 @@ function isPlain(v: unknown): v is Record<string, unknown> {
   return p === Object.prototype || p === null;
 }
 
-function hasAccessor(obj: Record<string, unknown>): boolean {
-  for (const k of Object.keys(obj)) {
-    const d = Object.getOwnPropertyDescriptor(obj, k);
-    if (d && !("value" in d)) return true;
-  }
-  return false;
+function readDataIndex(arr: readonly unknown[], idx: number): { ok: true; value: unknown } | { ok: false } {
+  const d = Object.getOwnPropertyDescriptor(arr, idx);
+  if (!d) return { ok: true, value: undefined };
+  if (!("value" in d)) return { ok: false };
+  return { ok: true, value: d.value };
 }
 
 function scopeStaticSvgId(prefix: string, rawId: string): string | null {
   if (!SAFE_SVG_ID_RE.test(rawId)) return null;
-  if (rawId.startsWith("spv2_") || rawId.startsWith("sp_")) return rawId;
   const scoped = `${prefix}${rawId}`;
-  return scoped.length <= 64 ? scoped : `${prefix}${rawId.slice(0, Math.max(1, 64 - prefix.length))}`;
+  if (scoped.length <= 64) return scoped;
+  return `${prefix}h_${computeSourceHash(rawId)}`;
 }
 
 function measurePropChars(v: unknown): number {
@@ -220,7 +216,7 @@ function renderNodeInternal(
     st.textChars += out.length;
     return out;
   }
-  if (!isPlain(node) || hasAccessor(node)) return null;
+  if (!isPlain(node)) return null;
 
   const el = node as unknown as ProtocolVElement;
   const tag = typeof el.tag === "string" ? el.tag : "";
@@ -231,9 +227,11 @@ function renderNodeInternal(
     // SVG child tags (e.g. `<title>`, `<rect>`, `<path>`) are NEVER permitted outside `<svg>`.
     if (tag !== "svg" && !inSvg) return null;
     const svgProps: Record<string, unknown> = { key: id };
-    if (isPlain(el.props) && !hasAccessor(el.props)) {
+    if (isPlain(el.props)) {
       for (const [k, rawVal] of Object.entries(el.props)) {
-        if (FORBIDDEN_KEYS.has(k)) continue;
+        if (!ALLOWED_SVG_PROPS.has(k) || (tag === "svg" && k === "transform")) {
+          continue;
+        }
         const propCheck =
           prevalidated ||
           validateVNodeTree(
@@ -277,7 +275,7 @@ function renderNodeInternal(
   const schemaMap = Object.hasOwn(st.policy, tag) && isPlain(st.policy[tag]) ? st.policy[tag]! : null;
   const Comp = schemaMap && Object.hasOwn(st.components, tag) ? st.components[tag] : undefined;
   if (!Comp || !schemaMap) {
-    if (!PASCAL_RE.test(tag) || FORBIDDEN_KEYS.has(tag)) return null;
+    if (!PASCAL_RE.test(tag)) return null;
     const msg = `<${tag}> is not available`;
     if (st.renderNotice) return st.renderNotice("UNSUPPORTED_COMPONENT", msg, id);
     return (
@@ -302,6 +300,7 @@ function renderNodeInternal(
   if (!parentAllowed(schemaMap, parentTag, ancestors)) return null;
 
   const nextAncestors = [...ancestors, tag];
+  const allowedChildren = Array.isArray(schemaMap.$children) ? schemaMap.$children : null;
   const rawKids = Array.isArray(el.children) ? el.children : undefined;
   let kids: ReactNode[] = [];
   const renderedIds: string[] = [];
@@ -309,19 +308,30 @@ function renderNodeInternal(
     for (let i = 0; i < rawKids.length; i++) {
       if (st.count >= st.maxNodes) break;
       const rawChild = rawKids[i]!;
+      if (allowedChildren !== null) {
+        if (!isPlain(rawChild) || typeof rawChild.tag !== "string" || !allowedChildren.includes(rawChild.tag)) {
+          continue;
+        }
+      }
       const rendered = renderNodeInternal(rawChild, depth + 1, st, prevalidated, false, tag, nextAncestors);
       if (rendered !== null) {
         kids.push(rendered);
-        renderedIds.push(typeof rawChild === "string" || !isPlain(rawChild) ? "" : String(rawChild.id ?? ""));
+        const childId =
+          typeof rawChild === "object" &&
+          rawChild !== null &&
+          typeof (rawChild as Record<string, unknown>).id === "string"
+            ? ((rawChild as Record<string, unknown>).id as string)
+            : "";
+        renderedIds.push(childId);
       }
     }
   }
   kids = spliceInlineRemoved(renderedIds, kids, id, st);
 
   const outProps: Record<string, unknown> = { key: id };
-  if (isPlain(el.props) && !hasAccessor(el.props)) {
+  if (isPlain(el.props)) {
     for (const [k, v] of Object.entries(el.props)) {
-      if (FORBIDDEN_KEYS.has(k) || k.startsWith("$") || !Object.hasOwn(schemaMap, k)) continue;
+      if (k.startsWith("$") || !isSafeVNodePropKey(k) || !Object.hasOwn(schemaMap, k)) continue;
       const propSchema = schemaMap[k];
       if (!propSchema || Array.isArray(propSchema)) continue;
       if (propSchema === "url") {
@@ -341,14 +351,13 @@ function renderNodeInternal(
     }
   }
 
-  if (isPlain(el.slots) && !hasAccessor(el.slots)) {
+  if (isPlain(el.slots)) {
     const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
     let slots: Record<string, ReactNode> | undefined;
     for (const [slotName, slotNodes] of Object.entries(el.slots)) {
       if (st.count >= st.maxNodes) break;
       if (
         !SAFE_KEY_RE.test(slotName) ||
-        FORBIDDEN_KEYS.has(slotName) ||
         !Array.isArray(slotNodes) ||
         (allowedSlots !== null && !allowedSlots.includes(slotName))
       ) {
@@ -376,15 +385,10 @@ function renderNodeInternal(
     if (slots) outProps.slots = slots;
   }
 
-  if (!st.readOnly && st.dispatch && isPlain(el.events) && !hasAccessor(el.events)) {
+  if (!st.readOnly && st.dispatch && isPlain(el.events)) {
     const dispatch = st.dispatch;
     for (const [ev, handlerId] of Object.entries(el.events)) {
-      if (
-        SAFE_KEY_RE.test(ev) &&
-        !FORBIDDEN_KEYS.has(ev) &&
-        typeof handlerId === "string" &&
-        SAFE_ID_RE.test(handlerId)
-      ) {
+      if (SAFE_KEY_RE.test(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {
         outProps[`on${ev.charAt(0).toUpperCase()}${ev.slice(1)}`] = (...args: unknown[]) =>
           dispatch(handlerId, toSandboxArgs(args), id);
       }
@@ -461,9 +465,13 @@ export function renderStaticTree(
   const out: ReactNode[] = [];
   for (let i = 0; i < nodes.length; i++) {
     if (st.count >= st.maxNodes) break;
-    const n = nodes[i]!;
-    const ok = validateVNodeTree(n, st.policy, { maxDepth: st.maxDepth, maxNodes: st.maxNodes }).ok;
-    out.push(renderNodeInternal(n, 0, st, ok, false, null, []));
+    const entry = readDataIndex(nodes, i);
+    if (!entry.ok) continue;
+    const remaining = st.maxNodes - st.count;
+    const cloned = snapshotVNodeTree(entry.value, { maxDepth: st.maxDepth, maxNodes: remaining });
+    if (cloned === null) continue;
+    const ok = validateVNodeTree(cloned, st.policy, { maxDepth: st.maxDepth, maxNodes: remaining }).ok;
+    out.push(renderNodeInternal(cloned, 0, st, ok, false, null, []));
   }
   return out;
 }

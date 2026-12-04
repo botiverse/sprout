@@ -96,7 +96,9 @@ export interface HostPendingStageConfirm {
   readonly opId: string;
   readonly state: string;
   readonly targetStage: string;
-  /** Action verb/label from the triggering control (e.g. "Close Poll" / "截止投票"), never generic "Confirm". */
+  /** Host-generated confirmation title (`进入「{stage}」？` / `Move to "{stage}"?`), never card-controlled. */
+  readonly title?: string;
+  /** Sanitized action verb/label from the triggering control (or host fallback when empty, >20 chars, or colliding with host words). */
   readonly actionLabel: string;
   /** Plain-language human consequence sentence (never raw schema state keys). */
   readonly consequence: string;

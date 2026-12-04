@@ -51,6 +51,17 @@ await Promise.all([
     outfile: join(root, "dist/static.js"),
     logLevel: "warning",
   }),
+  // Zero-QuickJS shared host text sanitizer & confirm-label rules (`@sprout/react/host-text`)
+  build({
+    entryPoints: [join(root, "src/hostText.ts")],
+    bundle: true,
+    minify: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    outfile: join(root, "dist/hostText.js"),
+    logLevel: "warning",
+  }),
   // Legacy zero-QuickJS V1 tree subpath (retained temporarily until Phase 1D)
   build({
     entryPoints: [join(root, "src/tree.ts")],

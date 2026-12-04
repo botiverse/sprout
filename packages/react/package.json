@@ -9,6 +9,7 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./static": { "types": "./dist/static.d.ts", "default": "./dist/static.js" },
+    "./host-text": { "types": "./dist/hostText.d.ts", "default": "./dist/hostText.js" },
     "./view": { "types": "./dist/view.d.ts", "default": "./dist/view.js" },
     "./tree": { "types": "./dist/tree.d.ts", "default": "./dist/tree.js" }
   },

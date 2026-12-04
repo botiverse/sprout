@@ -502,6 +502,8 @@ export interface VNodeComponentRules {
   readonly $ancestor?: readonly string[];
   /** Allowed named slots on this component; when present, undeclared slot names are rejected. */
   readonly $slots?: readonly string[];
+  /** Allowed direct child component tags; when present, text nodes and unlisted tags are rejected. */
+  readonly $children?: readonly string[];
 }
 
 export type VNodeComponentPolicy = Readonly<
@@ -517,4 +519,8 @@ export interface StaticTreeSnapshot {
   readonly catalogVersion: string;
   readonly stateSeq: number;
   readonly root: VElement;
+  /** Optional binding to the message ID that produced this snapshot (rejects cross-card cache reuse). */
+  readonly messageId?: string;
+  /** Optional deterministic hash of the card source that produced this snapshot (rejects stale-source cache reuse). */
+  readonly sourceHash?: string;
 }

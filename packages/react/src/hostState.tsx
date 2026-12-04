@@ -31,6 +31,13 @@ import type {
   HostWakeLogEntry,
   SproutLocale,
 } from "./staticTypes";
+import {
+  MAX_HOST_NAME_CHARS,
+  MAX_HOST_VALUE_CHARS,
+  formatStageConfirmTitle,
+  resolveStageActionLabel,
+  sanitizeHostDisplayText,
+} from "./hostText";
 
 export interface RejectMessageContext {
   readonly closedBy?: string | null;
@@ -67,7 +74,7 @@ export function formatRejectCodeMessage(
   ctx: RejectMessageContext = {},
 ): string {
   if (code === "stage_locked") {
-    const who = ctx.closedBy?.trim();
+    const who = sanitizeHostDisplayText(ctx.closedBy, MAX_HOST_NAME_CHARS);
     if (locale === "zh") {
       if (who) {
         return ctx.isPoll
@@ -119,13 +126,17 @@ export function formatStageConsequence(
 
 export function formatConflictValue(value: unknown): string {
   if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "";
+  let raw = "";
+  if (typeof value === "string") raw = value;
+  else if (typeof value === "number" || typeof value === "boolean") raw = String(value);
+  else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      return "";
+    }
   }
+  return sanitizeHostDisplayText(raw, MAX_HOST_VALUE_CHARS);
 }
 
 export interface DeriveTransparencyOptions {
@@ -143,10 +154,14 @@ export function deriveHostTransparency(
   options: DeriveTransparencyOptions = {},
 ): HostTransparencyInfo {
   const locale = options.locale ?? "en";
-  const anonymityMode = options.anonymityMode ?? "hmac_until_lock";
-  const author = (options.authorName ?? options.sourceName)?.trim() || "";
-  const agent = (options.agentName ?? options.sourceName)?.trim() || "";
-  const wakeLogs = options.wakeLogs ?? [];
+  // Conservative default (weakest claim): never claim "Anonymous / untraceable" unless host explicitly sets it.
+  const anonymityMode = options.anonymityMode ?? "hmac_persistent";
+  const author = sanitizeHostDisplayText(options.authorName ?? options.sourceName, MAX_HOST_NAME_CHARS);
+  const agent = sanitizeHostDisplayText(options.agentName ?? options.sourceName, MAX_HOST_NAME_CHARS);
+  const wakeLogs = (options.wakeLogs ?? []).map((log) => ({
+    agentName: sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS),
+    time: sanitizeHostDisplayText(log.time, 24),
+  }));
 
   if (!declaration) {
     return { visibilityLines: [], anonymityLine: null, wakeLines: [], wakeLogs };
@@ -163,11 +178,14 @@ export function deriveHostTransparency(
         line = locale === "zh" ? "截止后公布结果" : "Results are shown after the poll closes";
       } else if (spec.read === "own") {
         line = locale === "zh" ? "每人只看得到自己的" : "Everyone sees only their own entry";
-      } else if (spec.read === "author" && author) {
-        line =
-          locale === "zh"
+      } else if (spec.read === "author") {
+        line = author
+          ? locale === "zh"
             ? `只有 ${author} 看得到每个人的选择`
-            : `Only ${author} can see individual choices`;
+            : `Only ${author} can see individual choices`
+          : locale === "zh"
+            ? "发这张卡片的人能看到每个人的选择"
+            : "Whoever sent this card sees each person's choice";
       }
       if (line && !visSeen.has(line)) {
         visSeen.add(line);
@@ -199,20 +217,26 @@ export function deriveHostTransparency(
 
   const wakeSeen = new Set<string>();
   const wakeLines: string[] = [];
-  if (agent) {
-    for (const rule of declaration.wake ?? []) {
-      const line =
-        rule.on === "advance"
+  for (const rule of declaration.wake ?? []) {
+    const line =
+      rule.on === "advance"
+        ? agent
           ? locale === "zh"
             ? `截止时会通知 ${agent}`
             : `Notifies ${agent} when closed`
           : locale === "zh"
+            ? "截止时会通知发这张卡片的 agent"
+            : "Notifies the agent that sent this card when closed"
+        : agent
+          ? locale === "zh"
             ? `你提交后 ${agent} 会接着处理`
-            : `${agent} continues once you submit`;
-      if (!wakeSeen.has(line)) {
-        wakeSeen.add(line);
-        wakeLines.push(line);
-      }
+            : `${agent} continues once you submit`
+          : locale === "zh"
+            ? "你提交后，发这张卡片的 agent 会接着处理"
+            : "The agent that sent this card continues once you submit";
+    if (!wakeSeen.has(line)) {
+      wakeSeen.add(line);
+      wakeLines.push(line);
     }
   }
 
@@ -228,10 +252,13 @@ export function deriveStageBadge(
     if (spec.kind !== "stage") continue;
     const stageSpec = spec as StageStateSpec;
     const st = snapshot?.states[name] as ViewerStageState | undefined;
-    const current = st?.current ?? stageSpec.initial ?? stageSpec.stages[0];
+    const rawCurrent = st?.current ?? stageSpec.initial ?? stageSpec.stages[0];
+    const current = sanitizeHostDisplayText(rawCurrent, MAX_HOST_NAME_CHARS);
     if (!current) continue;
     const isSuccess =
-      Array.isArray(stageSpec.successStages) && stageSpec.successStages.includes(current);
+      Array.isArray(stageSpec.successStages) &&
+      rawCurrent !== undefined &&
+      stageSpec.successStages.includes(rawCurrent);
     return { label: current, tone: isSuccess ? "success" : "neutral" };
   }
   return null;
@@ -355,13 +382,6 @@ const DIALOG_PANEL: CSSProperties = {
   boxShadow: "0 12px 32px rgba(0,0,0,0.2)",
 };
 
-function formatConfirmTitle(actionLabel: string, locale: SproutLocale): string {
-  const trimmed = actionLabel.trim();
-  if (!trimmed) return locale === "zh" ? "确认继续？" : "Continue?";
-  if (trimmed.endsWith("?") || trimmed.endsWith("？")) return trimmed;
-  return locale === "zh" ? `${trimmed}？` : `${trimmed}?`;
-}
-
 /** Inline host placeholder spliced into the removed item's exact list position (`Removed · Undo`). */
 export function DefaultInlineRemoved({
   item,
@@ -381,6 +401,7 @@ export function DefaultInlineRemoved({
       data-sprout-inline-remove=""
       role="status"
       style={INLINE_REMOVED_ROW}
+      onClick={(e) => e.stopPropagation()}
     >
       <span>{locale === "zh" ? "已移除" : "Removed"}</span>
       {!readOnly ? (
@@ -390,7 +411,10 @@ export function DefaultInlineRemoved({
             type="button"
             data-sprout-undo-remove={item.opId}
             style={{ ...BTN_GHOST, padding: "0 4px", fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
-            onClick={() => onUndo(item.opId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUndo(item.opId);
+            }}
           >
             {locale === "zh" ? "撤销" : "Undo"}
           </button>
@@ -423,7 +447,7 @@ export function DefaultInlineConflict({
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
   const remoteVal = formatConflictValue(conflict.conflict.currentValue);
-  const otherName = conflict.conflict.updatedBy?.trim() || "";
+  const otherName = sanitizeHostDisplayText(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS);
 
   const summary = otherName
     ? locale === "zh"
@@ -448,12 +472,16 @@ export function DefaultInlineConflict({
       data-conflict-state={conflict.state}
       role="status"
       style={INLINE_CONFLICT_ROW}
+      onClick={(e) => e.stopPropagation()}
     >
       <button
         type="button"
         data-sprout-conflict-value=""
         aria-expanded={expanded}
-        onClick={() => setExpandedKey((k) => (k === conflictKey ? "" : conflictKey))}
+        onClick={(e) => {
+          e.stopPropagation();
+          setExpandedKey((k) => (k === conflictKey ? "" : conflictKey));
+        }}
         style={{
           flex: "1 1 180px",
           minWidth: 0,
@@ -477,7 +505,10 @@ export function DefaultInlineConflict({
             type="button"
             data-sprout-conflict-mine=""
             style={BTN_NEUTRAL}
-            onClick={onUseMine}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUseMine();
+            }}
           >
             {locale === "zh" ? "用我的" : "Use mine"}
           </button>
@@ -485,7 +516,10 @@ export function DefaultInlineConflict({
             type="button"
             data-sprout-conflict-theirs=""
             style={BTN_NEUTRAL}
-            onClick={onUseTheirs}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUseTheirs();
+            }}
           >
             {theirsLabel}
           </button>
@@ -558,7 +592,14 @@ export function DefaultHostChrome({
   }
 
   const dialogSourceLabel =
-    sourceName?.trim() || (locale === "zh" ? "互动卡片" : "Interactive card");
+    sanitizeHostDisplayText(sourceName, MAX_HOST_NAME_CHARS) ||
+    (locale === "zh" ? "互动卡片" : "Interactive card");
+  const confirmTitle = activeStageConfirm
+    ? formatStageConfirmTitle(activeStageConfirm.targetStage, locale)
+    : "";
+  const confirmActionLabel = activeStageConfirm
+    ? resolveStageActionLabel(activeStageConfirm.actionLabel, activeStageConfirm.targetStage, locale)
+    : "";
 
   return (
     <>
@@ -567,7 +608,7 @@ export function DefaultHostChrome({
           data-sprout-stage-confirm=""
           role="alertdialog"
           aria-modal="true"
-          aria-label={formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
+          aria-label={confirmTitle}
           style={DIALOG_BACKDROP}
         >
           <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
@@ -583,7 +624,7 @@ export function DefaultHostChrome({
                   overflow: "hidden",
                 }}
               >
-                {formatConfirmTitle(activeStageConfirm.actionLabel, locale)}
+                {confirmTitle}
               </div>
               <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
                 {activeStageConfirm.consequence}
@@ -598,7 +639,7 @@ export function DefaultHostChrome({
                   style={BTN_PRIMARY}
                   onClick={onConfirmStage}
                 >
-                  {activeStageConfirm.actionLabel}
+                  {confirmActionLabel}
                 </button>
               </div>
             </div>
@@ -690,13 +731,18 @@ export function DefaultHostChrome({
           {transparency.wakeLines.map((line) => (
             <span key={line}>{line}</span>
           ))}
-          {transparency.wakeLogs.map((log, idx) => (
-            <span key={`${log.agentName}-${log.time}-${idx}`}>
-              {locale === "zh"
-                ? `已告诉 ${log.agentName} · ${log.time}`
-                : `Told ${log.agentName} · ${log.time}`}
-            </span>
-          ))}
+          {transparency.wakeLogs.map((log, idx) => {
+            const cleanName = sanitizeHostDisplayText(log.agentName, MAX_HOST_NAME_CHARS);
+            const cleanTime = sanitizeHostDisplayText(log.time, 24);
+            const label = cleanName
+              ? locale === "zh"
+                ? `已告诉 ${cleanName} · ${cleanTime}`
+                : `Told ${cleanName} · ${cleanTime}`
+              : locale === "zh"
+                ? `已告诉 agent · ${cleanTime}`
+                : `Told the agent · ${cleanTime}`;
+            return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
+          })}
         </div>
       ) : null}
     </>

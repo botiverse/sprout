@@ -52,6 +52,8 @@ export interface V2SanitizeOptions {
   readonly stateSeq: number;
   /** Safe per-surface SVG ID prefix matching `/^[A-Za-z_][A-Za-z0-9_-]{0,15}$/`. */
   readonly scopeId: string;
+  readonly messageId?: string;
+  readonly sourceHash?: string;
   readonly pendingStates: readonly string[];
   readonly pendingNodeIds: readonly string[];
   readonly lockedStates: readonly string[];
@@ -66,6 +68,8 @@ export interface V2SurfaceFrame {
   readonly revision: number;
   readonly catalogVersion: string;
   readonly stateSeq: number;
+  readonly messageId?: string;
+  readonly sourceHash?: string;
   readonly root: readonly ProtocolVNode[];
   readonly pendingStates: readonly string[];
   readonly pendingNodeIds: readonly string[];
@@ -431,7 +435,7 @@ export function sanitizeV2Frame(
     if (isPlainRecord(node.props)) {
       for (const [k, v] of Object.entries(node.props)) {
         if (isSvg) {
-          if (!ALLOWED_SVG_PROPS.has(k)) {
+          if (!ALLOWED_SVG_PROPS.has(k) || (rawTag === "svg" && k === "transform")) {
             addDiag("PROP_DROPPED", `Dropped disallowed SVG prop "${k}" on <${rawTag}>`, rawId);
             continue;
           }
@@ -531,9 +535,22 @@ export function sanitizeV2Frame(
 
     let cleanChildren: ProtocolVNode[] | undefined;
     if (Array.isArray(node.children)) {
+      const allowedChildren = Array.isArray(componentPolicy?.$children)
+        ? componentPolicy.$children
+        : null;
       const kids: ProtocolVNode[] = [];
       for (const child of node.children) {
         if (nodes > maxNodes) break;
+        if (allowedChildren !== null) {
+          if (!isPlainRecord(child) || typeof child.tag !== "string" || !allowedChildren.includes(child.tag)) {
+            addDiag(
+              "TAG_BLOCKED",
+              `Blocked disallowed child inside <${rawTag}> (only ${allowedChildren.join(", ") || "no children"} allowed)`,
+              rawId,
+            );
+            continue;
+          }
+        }
         const clean = walk(child, depth + 1, nextInSvg, nextParentTag, nextAncestors);
         if (clean !== null) kids.push(clean);
       }
@@ -569,6 +586,8 @@ export function sanitizeV2Frame(
     revision: safeRevision,
     catalogVersion: options.catalogVersion,
     stateSeq: options.stateSeq,
+    ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
+    ...(options.sourceHash !== undefined ? { sourceHash: options.sourceHash } : {}),
     root,
     pendingStates: options.pendingStates,
     pendingNodeIds: options.pendingNodeIds,
@@ -590,6 +609,8 @@ export function toStaticTreeSnapshot(frame: V2SurfaceFrame): StaticTreeSnapshot 
     protocolVersion: 2,
     catalogVersion: frame.catalogVersion,
     stateSeq: frame.stateSeq,
+    ...(frame.messageId !== undefined ? { messageId: frame.messageId } : {}),
+    ...(frame.sourceHash !== undefined ? { sourceHash: frame.sourceHash } : {}),
     root: only,
   };
 }

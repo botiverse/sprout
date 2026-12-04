@@ -5,7 +5,9 @@ import {
   applySharedOp,
   canonicalJsonStringify,
   collectVNodeIds,
+  compareCatalogVersions,
   compareCodePoints,
+  computeSourceHash,
   countCodePoints,
   createInitialSnapshot,
   encodeCanonicalJsonString,
@@ -19,6 +21,7 @@ import {
   projectEventForViewer,
   projectSnapshotForViewer,
   renderPlainTextFallback,
+  snapshotVNodeTree,
   toWireOp,
   utf8ByteLength,
   validateOrderKey,
@@ -512,5 +515,65 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         constrainedCatalog,
       ).ok,
     ).toBe(false);
+
+    // `$children` restriction, root `<svg transform>` blocking, getter/TOCTOU rejection & version compare
+    const selectPolicy: VNodeCatalogPolicy = {
+      Select: { $children: ["SelectItem"], $slots: [] },
+      SelectItem: { $parent: ["Select"], value: "string" },
+      Banner: { title: "string" },
+    };
+    expect(
+      validateVNodeTree(
+        { id: "s1", tag: "Select", children: [{ id: "i1", tag: "SelectItem", props: { value: "a" } }] },
+        selectPolicy,
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateVNodeTree(
+        { id: "s2", tag: "Select", children: [{ id: "b1", tag: "Banner", props: { title: "Fake" } }] },
+        selectPolicy,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "svg1", tag: "svg", props: { transform: "translate(0, -100)" } },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateVNodeTree(
+        { id: "svg2", tag: "svg", children: [{ id: "g1", tag: "g", props: { transform: "translate(4, 4)" } }] },
+        TEST_CATALOG,
+      ).ok,
+    ).toBe(true);
+
+    let getterReads = 0;
+    const hostileKids: unknown[] = [];
+    Object.defineProperty(hostileKids, 0, {
+      enumerable: true,
+      get() {
+        getterReads++;
+        return { id: "x", tag: "Text" };
+      },
+    });
+    hostileKids.length = 1;
+    expect(validateVNodeTree({ id: "r", tag: "Text", children: hostileKids }, constrainedCatalog).ok).toBe(false);
+    expect(snapshotVNodeTree({ id: "r", tag: "Text", children: hostileKids })).toEqual({
+      id: "r",
+      tag: "Text",
+      children: [],
+    });
+    expect(getterReads).toBe(0);
+
+    const nonEnumNode: Record<string, unknown> = { id: "q", tag: "svg", children: [] };
+    Object.defineProperty(nonEnumNode, "props", { enumerable: false, get: () => ({ id: "pwn" }) });
+    expect(validateVNodeTree(nonEnumNode, TEST_CATALOG).ok).toBe(false);
+    expect(snapshotVNodeTree(nonEnumNode)).toBeNull();
+
+    expect(compareCatalogVersions("raft-ui@1", "raft-ui@1")).toBe("match");
+    expect(compareCatalogVersions("raft-ui@2", "raft-ui@1")).toBe("newer");
+    expect(compareCatalogVersions("raft-ui@0", "raft-ui@1")).toBe("older");
+    expect(compareCatalogVersions("other@2", "raft-ui@1")).toBe("incompatible");
+    expect(computeSourceHash("export default () => null")).toMatch(/^[0-9a-f]{16}$/);
   });
 });

@@ -31,7 +31,6 @@ function canStartJsxAt(str: string, ltIndex: number): boolean {
   if (prevIdx === -1) return true;
   const prevChar = str[prevIdx]!;
   if ("({[,:?=>;".includes(prevChar)) return true;
-  // Check trailing `return` keyword without allocating full prefix slices.
   if (prevIdx >= 5 && str.startsWith("return", prevIdx - 5)) {
     const beforeReturn = prevIdx >= 6 ? str[prevIdx - 6]! : "";
     if (!beforeReturn || !/[A-Za-z0-9_$]/.test(beforeReturn)) return true;
@@ -39,10 +38,26 @@ function canStartJsxAt(str: string, ltIndex: number): boolean {
   return false;
 }
 
+function isJsxTagStartChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return ch === ">" || ch === "/" || (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z");
+}
+
+interface OpenJsxTag {
+  readonly openPos: number;
+  readonly stackDepth: number;
+  braceDepth: number;
+}
+
 /**
- * Lightweight, strictly O(n) stateless streaming TSX completion (~140 LOC replacing the
- * 8,357-line vendored Sucrase fork). Closes unclosed comments, quotes, JSX tags, and
- * braces/parens so an arriving LLM token stream compiles cleanly during preview.
+ * Lightweight, strictly O(n) stateless streaming TSX completion (~180 LOC replacing the
+ * 8,357-line vendored Sucrase fork).
+ *
+ * Explicitly separates three lexical contexts (including nested JSX inside attribute props):
+ * 1. JSX opening/closing tag header (`<Tag attr="don't" trigger={<Btn>it's</Btn>}>`)
+ * 2. JSX children text (`<p>don't stop "quoting" \`backticks\` // not a comment</p>`) —
+ *    quotes, backticks, comments, and parens are ordinary text; only `{` and `<` change mode.
+ * 3. JS/TS expression context (comments, quotes, nested template literals, braces/parens/brackets).
  */
 export function completeStreamingSource(partial: string): StreamCompletion {
   if (typeof partial !== "string") {
@@ -51,17 +66,25 @@ export function completeStreamingSource(partial: string): StreamCompletion {
 
   const len = partial.length;
   const stack: Array<{ kind: "brace" | "paren" | "bracket" | "jsx"; tag?: string }> = [];
+  const jsxTagStack: OpenJsxTag[] = [];
+  const templateBraceDepths: number[] = [];
+
   let inLineComment = false;
   let inBlockComment = false;
   let quote: string | null = null;
-  let jsxTagOpenPos = -1;
-  let jsxTagStackDepth = 0;
-  let jsxTagBraceDepth = 0;
+  let attrQuote: string | null = null;
 
   for (let i = 0; i < len; i++) {
     const ch = partial[i]!;
     const next = partial[i + 1];
 
+    // 1. Inside JSX tag attribute string (e.g. `<Button label="don't" />`):
+    if (attrQuote !== null) {
+      if (ch === attrQuote) attrQuote = null;
+      continue;
+    }
+
+    // 2. Inside JS comments or JS string/template literals
     if (inLineComment) {
       if (ch === "\n") inLineComment = false;
       continue;
@@ -78,35 +101,33 @@ export function completeStreamingSource(partial: string): StreamCompletion {
         i++;
         continue;
       }
+      if (quote === "`" && ch === "$" && next === "{") {
+        templateBraceDepths.push(stack.length);
+        stack.push({ kind: "brace" });
+        quote = null;
+        i++;
+        continue;
+      }
       if (ch === quote) quote = null;
       continue;
     }
 
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-      continue;
-    }
+    const activeTag = jsxTagStack[jsxTagStack.length - 1];
 
-    if (jsxTagOpenPos !== -1) {
+    // 3. Inside JSX opening/closing tag header (`activeTag.braceDepth === 0`)
+    if (activeTag !== undefined && activeTag.braceDepth === 0) {
+      if (ch === '"' || ch === "'") {
+        attrQuote = ch;
+        continue;
+      }
       if (ch === "{") {
-        jsxTagBraceDepth++;
+        activeTag.braceDepth = 1;
         stack.push({ kind: "brace" });
-      } else if (ch === "}") {
-        if (jsxTagBraceDepth > 0) jsxTagBraceDepth--;
-        if (stack[stack.length - 1]?.kind === "brace") stack.pop();
-      } else if (jsxTagBraceDepth === 0 && ch === ">" && partial[i - 1] !== "=") {
-        const tagSlice = partial.slice(jsxTagOpenPos + 1, i).trim();
-        jsxTagOpenPos = -1;
+        continue;
+      }
+      if (ch === ">") {
+        const tagSlice = partial.slice(activeTag.openPos + 1, i).trim();
+        jsxTagStack.pop();
         if (tagSlice.endsWith("/")) {
           // Self-closing tag: nothing pushed.
         } else if (tagSlice.startsWith("/")) {
@@ -125,34 +146,70 @@ export function completeStreamingSource(partial: string): StreamCompletion {
       continue;
     }
 
-    if (ch === "<") {
-      const nextCh = next ?? "";
-      const isCloseOrFrag = nextCh === ">" || nextCh === "/";
-      const isAlpha =
-        nextCh.length === 1 &&
-        ((nextCh >= "A" && nextCh <= "Z") || (nextCh >= "a" && nextCh <= "z"));
-      if ((isCloseOrFrag || isAlpha) && (nextCh === "/" || canStartJsxAt(partial, i))) {
-        jsxTagOpenPos = i;
-        jsxTagStackDepth = stack.length;
-        jsxTagBraceDepth = 0;
-        continue;
+    // 4. Inside JSX children text (top of `stack` is `"jsx"`):
+    //    Apostrophes (`don't`), quotes, backticks, `//`, `/*`, `(` are plain text!
+    if (stack[stack.length - 1]?.kind === "jsx") {
+      if (ch === "{") {
+        stack.push({ kind: "brace" });
+      } else if (ch === "<" && (i === len - 1 || isJsxTagStartChar(next))) {
+        jsxTagStack.push({ openPos: i, stackDepth: stack.length, braceDepth: 0 });
       }
+      continue;
     }
 
-    if (ch === "{") stack.push({ kind: "brace" });
-    else if (ch === "(") stack.push({ kind: "paren" });
-    else if (ch === "[") stack.push({ kind: "bracket" });
-    else if (ch === "}" && stack[stack.length - 1]?.kind === "brace") stack.pop();
-    else if (ch === ")" && stack[stack.length - 1]?.kind === "paren") stack.pop();
-    else if (ch === "]" && stack[stack.length - 1]?.kind === "bracket") stack.pop();
+    // 5. JS/TS expression mode (including `{ ... }` inside a JSX tag attribute or JSX child expr)
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === "<" && isJsxTagStartChar(next) && (next === "/" || canStartJsxAt(partial, i))) {
+      jsxTagStack.push({ openPos: i, stackDepth: stack.length, braceDepth: 0 });
+      continue;
+    }
+
+    if (ch === "{") {
+      if (activeTag !== undefined) activeTag.braceDepth++;
+      stack.push({ kind: "brace" });
+    } else if (ch === "(") {
+      stack.push({ kind: "paren" });
+    } else if (ch === "[") {
+      stack.push({ kind: "bracket" });
+    } else if (ch === "}" && stack[stack.length - 1]?.kind === "brace") {
+      stack.pop();
+      if (activeTag !== undefined && activeTag.braceDepth > 0) {
+        activeTag.braceDepth--;
+      } else if (
+        templateBraceDepths.length > 0 &&
+        templateBraceDepths[templateBraceDepths.length - 1] === stack.length
+      ) {
+        templateBraceDepths.pop();
+        quote = "`";
+      }
+    } else if (ch === ")" && stack[stack.length - 1]?.kind === "paren") {
+      stack.pop();
+    } else if (ch === "]" && stack[stack.length - 1]?.kind === "bracket") {
+      stack.pop();
+    }
   }
 
-  // Trim an incomplete half-typed JSX opening/closing tag at EOF cleanly and discard
-  // any braces opened inside that trimmed tag so no stray `}` is emitted.
+  // Trim any incomplete half-typed JSX opening/closing tag at EOF cleanly and discard
+  // any braces/tags opened inside that trimmed tag so no stray `}` is emitted.
   let out: string;
-  if (jsxTagOpenPos !== -1) {
-    out = partial.slice(0, jsxTagOpenPos);
-    stack.length = jsxTagStackDepth;
+  if (jsxTagStack.length > 0) {
+    const outermost = jsxTagStack[0]!;
+    out = partial.slice(0, outermost.openPos);
+    stack.length = outermost.stackDepth;
   } else {
     out = partial;
     if (inBlockComment) out += "*/";

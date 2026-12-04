@@ -41,10 +41,10 @@ describe("@sprout/compiler V2", () => {
     expect(badJsx.error?.code).toBe("COMPILE_ERROR");
     expect(badJsx.error?.line).toBe(2);
 
-    const badDecl = compileSprout("const n = 5;\nexport const shared = { c: { kind: 'counter', max: n, write: 'author' } };\nexport default function A() { return <Card />; }");
+    const badDecl = compileSprout("export const shared = { c: { kind: 'counter', max: n, write: 'author' } };\nexport default function A() { return <Card />; }");
     expect(badDecl.ok).toBe(false);
     expect(badDecl.error?.code).toBe("SHARED_SCHEMA_ERROR");
-    expect(badDecl.error?.line).toBe(2);
+    expect(badDecl.error?.line).toBe(1);
   });
 
   it("completes partial streaming JSX smoothly without crashing", () => {
@@ -78,6 +78,36 @@ describe("@sprout/compiler V2", () => {
     expect(partial.hasDefault).toBe(true);
     expect(partial.completedSource).toContain("</Text></Card>}");
     expect(compileTolerant('export default function A() { return <Card><Text>Hello')).toContain("__h(Card");
+
+    // JSX text with apostrophes, double quotes, backticks, and comment-like tokens MUST NOT
+    // be misread as JS string/comment delimiters during streaming completion!
+    const apostrophePartial =
+      "export default function A() { return <div><p>don't stop</p><ul><li>one</li><li>tw";
+    const apostropheOut = completeStreamingSource(apostrophePartial);
+    expect(apostropheOut.completedSource).toBe(
+      "export default function A() { return <div><p>don't stop</p><ul><li>one</li><li>tw</li></ul></div>}",
+    );
+    expect(compileStrict(apostropheOut.completedSource)).toContain('"tw"');
+
+    const richJsxText =
+      'export default function A() { return <div><p>It\'s "quoted" and `backticked` // not comment /* ok */</p><p>go';
+    const richOut = completeStreamingSource(richJsxText);
+    expect(richOut.completedSource).toBe(`${richJsxText}</p></div>}`);
+    expect(compileStrict(richOut.completedSource)).toContain('"go"');
+
+    // Nested JSX inside attribute expression with apostrophes (`<Popover trigger={<Button>don't</Button>}>Body`):
+    const nestedSlotPartial =
+      "export default function A() { return <Popover trigger={<Button>don't</Button>}>Body";
+    const nestedSlotOut = completeStreamingSource(nestedSlotPartial);
+    expect(nestedSlotOut.completedSource).toBe(`${nestedSlotPartial}</Popover>}`);
+    expect(compileStrict(nestedSlotOut.completedSource)).toContain('"Body"');
+
+    // JS expression inside JSX children still treats quotes normally:
+    const jsxExprPartial =
+      `export default function A() { return <div><p>don't {ok ? "it's" : 'fine'}</p><span>hi`;
+    const jsxExprOut = completeStreamingSource(jsxExprPartial);
+    expect(jsxExprOut.completedSource).toBe(`${jsxExprPartial}</span></div>}`);
+    expect(compileStrict(jsxExprOut.completedSource)).toContain('"hi"');
 
     // `>` inside JSX expression prop must NOT close the JSX tag prematurely, and trimming an
     // incomplete JSX tag containing `{` must NOT emit a stray closing `}`.

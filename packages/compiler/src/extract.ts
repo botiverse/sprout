@@ -41,23 +41,6 @@ const STATEMENT_START_RE = /^(?:export|import|const|let|var|function|async|type|
 const NUMBER_STICKY_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const IDENT_START_RE = /[A-Za-z_$]/;
 const IDENT_CONT_RE = /[A-Za-z0-9_$]/;
-const REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
-  "return",
-  "typeof",
-  "void",
-  "in",
-  "of",
-  "case",
-  "throw",
-  "else",
-  "do",
-  "yield",
-  "await",
-  "delete",
-  "new",
-  "export",
-  "default",
-]);
 
 function isLineBreakCode(code: number): boolean {
   return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
@@ -77,6 +60,81 @@ function lineColAt(src: string, index: number): { line: number; column: number }
   return { line, column: col };
 }
 
+function skipTriviaAt(src: string, pos: number): { pos: number; sawNewline: boolean } {
+  const len = src.length;
+  let i = pos;
+  let sawNewline = false;
+  while (i < len) {
+    const ch = src.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 0xfeff) {
+      i++;
+    } else if (isLineBreakCode(ch)) {
+      sawNewline = true;
+      i++;
+    } else if (ch === 47 && src.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < len && !isLineBreakCode(src.charCodeAt(i))) i++;
+    } else if (ch === 47 && src.charCodeAt(i + 1) === 42) {
+      i += 2;
+      while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) {
+        if (isLineBreakCode(src.charCodeAt(i))) sawNewline = true;
+        i++;
+      }
+      i = Math.min(len, i + 2);
+    } else {
+      break;
+    }
+  }
+  return { pos: i, sawNewline };
+}
+
+function readIdentAt(
+  src: string,
+  pos: number,
+): { name: string; end: number; hasEscape: boolean } | null {
+  if (pos >= src.length) return null;
+  if (!IDENT_START_RE.test(src[pos]!) && src[pos] !== "\\") return null;
+  let end = pos;
+  let hasEscape = false;
+  while (end < src.length) {
+    const c = src[end]!;
+    if (c === "\\" && src[end + 1] === "u") {
+      hasEscape = true;
+      end += 2;
+      if (src[end] === "{") {
+        const close = src.indexOf("}", end + 1);
+        end = close === -1 ? src.length : close + 1;
+      } else {
+        end = Math.min(src.length, end + 4);
+      }
+      continue;
+    }
+    if (end === pos ? IDENT_START_RE.test(c) : IDENT_CONT_RE.test(c)) {
+      end++;
+      continue;
+    }
+    break;
+  }
+  if (end === pos) return null;
+  return { name: src.slice(pos, end), end, hasEscape };
+}
+
+function scanQuotedStringEnd(src: string, pos: number): number {
+  const q = src[pos]!;
+  let i = pos + 1;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === q) return i + 1;
+    if (isLineBreakCode(ch.charCodeAt(0))) return -1;
+    i++;
+  }
+  return -1;
+}
+
 class LiteralParser {
   readonly src: string;
   pos: number;
@@ -87,7 +145,6 @@ class LiteralParser {
     this.pos = startPos;
   }
 
-  /** Skips whitespace and comments; returns true if any line break was crossed. */
   skipTrivia(): boolean {
     const len = this.src.length;
     let sawNewline = false;
@@ -274,9 +331,8 @@ class LiteralParser {
   }
 
   /**
-   * Parses strictly canonical JS/JSON escape sequences so the static extractor NEVER
-   * disagrees with QuickJS runtime evaluation (rejects `\x`, `\0`, octal, `\v`, line
-   * continuations `\\\n`, and unknown escapes).
+   * Parses strictly canonical JSON/JS escape sequences (rejecting `\x`, `\0`, `\v`, octal,
+   * line continuations `\\\n`, and unknown escapes) so the extractor never diverges from JS.
    */
   private parseEscapeSequence(allowTemplateEscapes: boolean): string {
     const escPos = this.pos;
@@ -348,7 +404,6 @@ class LiteralParser {
     let out = "";
     while (this.pos < this.src.length) {
       const ch = this.src[this.pos]!;
-      const code = ch.charCodeAt(0);
       if (ch === quote) {
         this.pos++;
         if (hasLoneSurrogate(out)) {
@@ -360,7 +415,7 @@ class LiteralParser {
         }
         return out;
       }
-      if (isLineBreakCode(code)) {
+      if (isLineBreakCode(ch.charCodeAt(0))) {
         this.fail("SHARED_SCHEMA_SYNTAX", "Unterminated string literal.", start);
       }
       if (ch === "\\") {
@@ -401,7 +456,6 @@ class LiteralParser {
         this.pos++;
         out += this.parseEscapeSequence(true);
       } else if (ch === "\r") {
-        // ECMAScript TV normalization: CR and CRLF normalize to LF inside template literals.
         if (this.src[this.pos + 1] === "\n") this.pos++;
         out += "\n";
         this.pos++;
@@ -436,7 +490,6 @@ class LiteralParser {
     return Object.is(num, -0) ? 0 : num;
   }
 
-  /** Consumes a simple TypeScript type reference after `satisfies` (e.g. `SharedSchema` or `Record<string, unknown>`). */
   private consumeSimpleTypeRef(): void {
     this.parseIdentifier();
     while (this.pos < this.src.length && this.src[this.pos] === ".") {
@@ -467,7 +520,6 @@ class LiteralParser {
   /** Verifies that no runtime expression operator trails the literal (e.g. `+ x`, `.map(...)`). */
   assertStatementEnd(): void {
     let sawNewline = this.skipTrivia();
-    // Allow optional `as const` or `satisfies TypeRef` TypeScript assertions cleanly.
     if (this.matchKeyword("as")) {
       this.skipTrivia();
       if (!this.matchKeyword("const")) {
@@ -486,7 +538,6 @@ class LiteralParser {
       this.pos++;
       return;
     }
-    // Allow automatic semicolon insertion ONLY if a line break precedes a fresh top-level statement keyword.
     if (sawNewline && STATEMENT_START_RE.test(this.src.slice(this.pos, this.pos + 16))) {
       return;
     }
@@ -498,81 +549,202 @@ class LiteralParser {
   }
 }
 
-type TopLevelExportHit =
-  | {
-      readonly kind: "const_literal";
-      readonly name: string;
-      readonly valueStart: number;
-      readonly exportPos: number;
-    }
-  | {
-      readonly kind: "forbidden_export";
-      readonly name: string;
-      readonly message: string;
-      readonly exportPos: number;
-    };
+/* -------------------------------------------------------------------------- */
+/* Header-Only Prologue Helpers (comments, imports, type/interface, exports)  */
+/* -------------------------------------------------------------------------- */
 
-function skipTriviaAt(src: string, pos: number): number {
-  const len = src.length;
-  let i = pos;
-  while (i < len) {
-    const ch = src.charCodeAt(i);
-    if (ch === 32 || ch === 9 || isLineBreakCode(ch) || ch === 0xfeff) {
+function consumeBalanced(src: string, openPos: number, openCh: string, closeCh: string): number {
+  let depth = 1;
+  let i = openPos + 1;
+  while (i < src.length && depth > 0) {
+    i = skipTriviaAt(src, i).pos;
+    if (i >= src.length) return -1;
+    const c = src[i]!;
+    if (c === '"' || c === "'") {
+      const end = scanQuotedStringEnd(src, i);
+      if (end === -1) return -1;
+      i = end;
+      continue;
+    }
+    if (c === openCh) depth++;
+    else if (c === closeCh) depth--;
+    i++;
+  }
+  return depth === 0 ? i : -1;
+}
+
+/**
+ * Consumes a static header `import ...` statement (never contains JSX, regexes, or expressions).
+ * Returns next cursor position, or -1 if this is not a static import statement (e.g. `import(...)`).
+ */
+function consumeHeaderImport(src: string, afterImportPos: number): number {
+  let i = skipTriviaAt(src, afterImportPos).pos;
+  if (i >= src.length) return -1;
+  // `import(...)` or `import.meta` is a runtime expression, not a header import.
+  if (src[i] === "(" || src[i] === ".") return -1;
+
+  // Side-effect import: `import "mod";`
+  if (src[i] === '"' || src[i] === "'") {
+    const end = scanQuotedStringEnd(src, i);
+    if (end === -1) return -1;
+    i = skipTriviaAt(src, end).pos;
+    if (src[i] === ";") i++;
+    return i;
+  }
+
+  // Optional `import type ...`
+  const maybeType = readIdentAt(src, i);
+  if (maybeType?.name === "type") {
+    const nextP = skipTriviaAt(src, maybeType.end).pos;
+    const nc = src[nextP];
+    if (nc && (nc === "{" || nc === "*" || IDENT_START_RE.test(nc))) {
+      // Make sure it's not `import type from "x"`
+      const afterWord = readIdentAt(src, nextP);
+      if (afterWord?.name !== "from") {
+        i = nextP;
+      }
+    }
+  }
+
+  // Consume import clause (default, `* as ns`, `{ ... }`) until `from`
+  let seenFrom = false;
+  while (i < src.length) {
+    i = skipTriviaAt(src, i).pos;
+    if (i >= src.length) return -1;
+    const ch = src[i]!;
+    if (ch === "{") {
+      const end = consumeBalanced(src, i, "{", "}");
+      if (end === -1) return -1;
+      i = end;
+      continue;
+    }
+    if (ch === "*" || ch === ",") {
       i++;
-    } else if (ch === 47 && src.charCodeAt(i + 1) === 47) {
-      i += 2;
-      while (i < len && !isLineBreakCode(src.charCodeAt(i))) i++;
-    } else if (ch === 47 && src.charCodeAt(i + 1) === 42) {
-      i += 2;
-      while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i++;
-      i = Math.min(len, i + 2);
-    } else {
+      continue;
+    }
+    const id = readIdentAt(src, i);
+    if (!id) return -1;
+    i = id.end;
+    if (id.name === "from") {
+      seenFrom = true;
       break;
     }
   }
+  if (!seenFrom) return -1;
+
+  i = skipTriviaAt(src, i).pos;
+  if (src[i] !== '"' && src[i] !== "'") return -1;
+  const specEnd = scanQuotedStringEnd(src, i);
+  if (specEnd === -1) return -1;
+  i = skipTriviaAt(src, specEnd).pos;
+
+  // Optional `with { ... }` / `assert { ... }` import attributes
+  const attrKw = readIdentAt(src, i);
+  if (attrKw && (attrKw.name === "with" || attrKw.name === "assert")) {
+    const bracePos = skipTriviaAt(src, attrKw.end).pos;
+    if (src[bracePos] === "{") {
+      const end = consumeBalanced(src, bracePos, "{", "}");
+      if (end === -1) return -1;
+      i = skipTriviaAt(src, end).pos;
+    }
+  }
+
+  if (src[i] === ";") i++;
   return i;
 }
 
-function readIdentAt(src: string, pos: number): { name: string; end: number; hasEscape: boolean } | null {
-  if (pos >= src.length) return null;
-  if (!IDENT_START_RE.test(src[pos]!) && src[pos] !== "\\") return null;
-  let end = pos;
-  let hasEscape = false;
-  while (end < src.length) {
-    const c = src[end]!;
-    if (c === "\\" && src[end + 1] === "u") {
-      hasEscape = true;
-      end += 2;
-      if (src[end] === "{") {
-        const close = src.indexOf("}", end + 1);
-        end = close === -1 ? src.length : close + 1;
-      } else {
-        end = Math.min(src.length, end + 4);
-      }
-      continue;
-    }
-    if (end === pos ? IDENT_START_RE.test(c) : IDENT_CONT_RE.test(c)) {
-      end++;
-      continue;
-    }
-    break;
-  }
-  if (end === pos) return null;
-  return { name: src.slice(pos, end), end, hasEscape };
-}
-
-function scanQuotedStringEnd(src: string, pos: number): number {
-  const q = src[pos]!;
-  let i = pos + 1;
+/** Consumes a header `interface Name ... { ... }` declaration. */
+function consumeHeaderInterface(src: string, afterKeywordPos: number): number {
+  let i = skipTriviaAt(src, afterKeywordPos).pos;
+  const name = readIdentAt(src, i);
+  if (!name) return -1;
+  i = name.end;
   while (i < src.length) {
-    if (src[i] === "\\") {
-      i += 2;
+    i = skipTriviaAt(src, i).pos;
+    if (i >= src.length) return -1;
+    const ch = src[i]!;
+    if (ch === "<") {
+      const end = consumeBalanced(src, i, "<", ">");
+      if (end === -1) return -1;
+      i = end;
       continue;
     }
-    if (src[i] === q) return i + 1;
+    if (ch === "{") {
+      const end = consumeBalanced(src, i, "{", "}");
+      if (end === -1) return -1;
+      i = skipTriviaAt(src, end).pos;
+      if (src[i] === ";") i++;
+      return i;
+    }
+    if (ch === ";") return -1;
     i++;
   }
-  return src.length;
+  return -1;
+}
+
+/** Consumes a header `type Name [<...>] = <Type>;` alias declaration. */
+function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): number {
+  let i = skipTriviaAt(src, afterKeywordPos).pos;
+  // Support `export type { ... } [from "..."]`
+  if (src[i] === "{") {
+    const end = consumeBalanced(src, i, "{", "}");
+    if (end === -1) return -1;
+    i = skipTriviaAt(src, end).pos;
+    const maybeFrom = readIdentAt(src, i);
+    if (maybeFrom?.name === "from") {
+      i = skipTriviaAt(src, maybeFrom.end).pos;
+      if (src[i] !== '"' && src[i] !== "'") return -1;
+      const specEnd = scanQuotedStringEnd(src, i);
+      if (specEnd === -1) return -1;
+      i = skipTriviaAt(src, specEnd).pos;
+    }
+    if (src[i] === ";") i++;
+    return i;
+  }
+
+  const name = readIdentAt(src, i);
+  if (!name) return -1;
+  i = skipTriviaAt(src, name.end).pos;
+  if (src[i] === "<") {
+    const end = consumeBalanced(src, i, "<", ">");
+    if (end === -1) return -1;
+    i = skipTriviaAt(src, end).pos;
+  }
+  if (src[i] !== "=") return -1;
+  i++;
+
+  let angle = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  while (i < src.length) {
+    const triv = skipTriviaAt(src, i);
+    i = triv.pos;
+    if (i >= src.length) return i;
+    const ch = src[i]!;
+    if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+      if (ch === ";") return i + 1;
+      if (triv.sawNewline && !("|&?:.[".includes(ch) || src.startsWith("=>", i))) {
+        if (STATEMENT_START_RE.test(src.slice(i, i + 16))) return i;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      const end = scanQuotedStringEnd(src, i);
+      if (end === -1) return -1;
+      i = end;
+      continue;
+    }
+    if (ch === "<") angle++;
+    else if (ch === ">" && angle > 0) angle--;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    else if (ch === "{") brace++;
+    else if (ch === "}" && brace > 0) brace--;
+    else if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    i++;
+  }
+  return i;
 }
 
 function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
@@ -582,11 +754,13 @@ function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
   let brace = 0;
   let bracket = 0;
   while (i < src.length) {
-    i = skipTriviaAt(src, i);
+    i = skipTriviaAt(src, i).pos;
     if (i >= src.length) return -1;
     const ch = src[i]!;
     if (ch === '"' || ch === "'") {
-      i = scanQuotedStringEnd(src, i);
+      const end = scanQuotedStringEnd(src, i);
+      if (end === -1) return -1;
+      i = end;
       continue;
     }
     if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
@@ -607,537 +781,20 @@ function scanTypeAnnotationUntilEquals(src: string, pos: number): number {
 }
 
 /**
- * Scans top-level ESM `export` statements while accurately tracking comments, strings,
- * nested template literals (`${`...`}`), regex literals, and block depth.
+ * Pure zero-execution static extractor for Sprout V2 header declarations
+ * (`shared`, `wake`, `fallbackTemplate`, `catalogVersion`).
  *
- * Accepts ONLY standalone `export const <name> [: Type] = <literal>` for declaration names
- * (`shared`, `wake`, `fallbackTemplate`, `catalogVersion`) and actively flags bypasses like
- * `export let shared`, `export { x as shared }`, `export const a = 1, shared = ...`,
- * `export const { shared } = ...`, `export function shared`, and `export * from ...`.
- */
-function findTopLevelDeclarationExports(source: string): TopLevelExportHit[] {
-  const hits: TopLevelExportHit[] = [];
-  const len = source.length;
-  let i = 0;
-  let depth = 0;
-  const templateBraceDepths: number[] = [];
-  let prevSigChar = "";
-  let prevWord = "";
-
-  const canPrecedeRegex = (): boolean =>
-    prevSigChar === "" ||
-    "([{,;:?=!&|+-*%^~<>".includes(prevSigChar) ||
-    REGEX_PRECEDING_KEYWORDS.has(prevWord);
-
-  while (i < len) {
-    const ch = source[i]!;
-
-    // Whitespace
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\ufeff") {
-      i++;
-      continue;
-    }
-
-    // Comments
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < len && !isLineBreakCode(source.charCodeAt(i))) i++;
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
-      i = Math.min(len, i + 2);
-      continue;
-    }
-
-    // Regex literal
-    if (ch === "/" && canPrecedeRegex()) {
-      i++;
-      let inClass = false;
-      while (i < len) {
-        const rc = source[i]!;
-        if (rc === "\\") {
-          i += 2;
-          continue;
-        }
-        if (rc === "[") inClass = true;
-        else if (rc === "]") inClass = false;
-        else if (rc === "/" && !inClass) {
-          i++;
-          while (i < len && /[a-z]/i.test(source[i]!)) i++;
-          break;
-        } else if (isLineBreakCode(rc.charCodeAt(0))) {
-          break;
-        }
-        i++;
-      }
-      prevSigChar = "/";
-      prevWord = "";
-      continue;
-    }
-
-    // Quoted strings
-    if (ch === '"' || ch === "'") {
-      i = scanQuotedStringEnd(source, i);
-      prevSigChar = ch;
-      prevWord = "";
-      continue;
-    }
-
-    // Template literal start or continuation after `${...}`
-    if (ch === "`") {
-      i++;
-      while (i < len) {
-        const tc = source[i]!;
-        if (tc === "\\") {
-          i += 2;
-          continue;
-        }
-        if (tc === "`") {
-          i++;
-          break;
-        }
-        if (tc === "$" && source[i + 1] === "{") {
-          templateBraceDepths.push(depth);
-          depth++;
-          i += 2;
-          prevSigChar = "{";
-          prevWord = "";
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-
-    if (ch === "{" || ch === "(" || ch === "[") {
-      depth++;
-      prevSigChar = ch;
-      prevWord = "";
-      i++;
-      continue;
-    }
-    if (ch === "}" || ch === ")" || ch === "]") {
-      depth = Math.max(0, depth - 1);
-      i++;
-      // If closing a `${...}` inside a template literal, immediately resume scanning template text.
-      if (
-        ch === "}" &&
-        templateBraceDepths.length > 0 &&
-        templateBraceDepths[templateBraceDepths.length - 1] === depth
-      ) {
-        templateBraceDepths.pop();
-        while (i < len) {
-          const tc = source[i]!;
-          if (tc === "\\") {
-            i += 2;
-            continue;
-          }
-          if (tc === "`") {
-            i++;
-            prevSigChar = "`";
-            prevWord = "";
-            break;
-          }
-          if (tc === "$" && source[i + 1] === "{") {
-            templateBraceDepths.push(depth);
-            depth++;
-            i += 2;
-            prevSigChar = "{";
-            prevWord = "";
-            break;
-          }
-          i++;
-        }
-        continue;
-      }
-      prevSigChar = ch;
-      prevWord = "";
-      continue;
-    }
-
-    // Identifiers & top-level `export` inspection
-    if (IDENT_START_RE.test(ch)) {
-      const ident = readIdentAt(source, i)!;
-      if (depth === 0 && ident.name === "export") {
-        const exportPos = i;
-        let p = skipTriviaAt(source, ident.end);
-
-        // `export * ...` (wildcard re-exports disallowed in single-file Sprouts)
-        if (source[p] === "*") {
-          hits.push({
-            kind: "forbidden_export",
-            name: "shared",
-            message: "Wildcard `export *` re-exports are not allowed in Sprout modules.",
-            exportPos,
-          });
-          i = p + 1;
-          prevSigChar = "*";
-          prevWord = "";
-          continue;
-        }
-
-        // `export { ... }` (check every exported binding/alias)
-        if (source[p] === "{") {
-          const closeBrace = scanExportSpecifiers(source, p, exportPos, hits);
-          i = closeBrace;
-          prevSigChar = "}";
-          prevWord = "";
-          continue;
-        }
-
-        const kw = readIdentAt(source, p);
-        if (kw) {
-          // Pure TS type-only exports have zero runtime effect.
-          if (kw.name === "type" || kw.name === "interface" || kw.name === "declare") {
-            i = kw.end;
-            prevSigChar = "";
-            prevWord = kw.name;
-            continue;
-          }
-
-          if (kw.name === "const") {
-            p = skipTriviaAt(source, kw.end);
-            // Destructuring `export const { shared } = ...` or `export const [shared] = ...`
-            if (source[p] === "{" || source[p] === "[") {
-              scanDestructuredExportNames(source, p, exportPos, hits);
-              i = kw.end;
-              prevSigChar = "";
-              prevWord = "const";
-              continue;
-            }
-            const varName = readIdentAt(source, p);
-            if (varName) {
-              if (varName.hasEscape) {
-                hits.push({
-                  kind: "forbidden_export",
-                  name: "shared",
-                  message: "Unicode-escaped export identifiers are not allowed in Sprout modules.",
-                  exportPos,
-                });
-                i = varName.end;
-                prevSigChar = "";
-                prevWord = "";
-                continue;
-              }
-              if (DECLARATION_EXPORTS.has(varName.name)) {
-                let eqPos = skipTriviaAt(source, varName.end);
-                if (source[eqPos] === ":") {
-                  eqPos = scanTypeAnnotationUntilEquals(source, eqPos + 1);
-                }
-                if (eqPos !== -1 && source[eqPos] === "=" && source[eqPos + 1] !== "=") {
-                  hits.push({
-                    kind: "const_literal",
-                    name: varName.name,
-                    valueStart: eqPos + 1,
-                    exportPos,
-                  });
-                  i = eqPos + 1;
-                  prevSigChar = "=";
-                  prevWord = "";
-                  continue;
-                }
-                hits.push({
-                  kind: "forbidden_export",
-                  name: varName.name,
-                  message: `\`export const ${varName.name}\` must be initialized with a static literal.`,
-                  exportPos,
-                });
-                i = varName.end;
-                prevSigChar = "";
-                prevWord = varName.name;
-                continue;
-              }
-              // Non-declaration `export const a = 1, shared = ...` — inspect comma-separated declarators!
-              scanAdditionalDeclarators(source, varName.end, exportPos, hits);
-            }
-          } else if (
-            kw.name === "let" ||
-            kw.name === "var" ||
-            kw.name === "function" ||
-            kw.name === "class" ||
-            kw.name === "async"
-          ) {
-            let np = skipTriviaAt(source, kw.end);
-            if (kw.name === "async") {
-              const fnKw = readIdentAt(source, np);
-              if (fnKw?.name === "function") np = skipTriviaAt(source, fnKw.end);
-            }
-            if (source[np] === "*") np = skipTriviaAt(source, np + 1);
-            if (source[np] === "{" || source[np] === "[") {
-              scanDestructuredExportNames(source, np, exportPos, hits);
-            } else {
-              const target = readIdentAt(source, np);
-              if (target && (target.hasEscape || DECLARATION_EXPORTS.has(target.name))) {
-                hits.push({
-                  kind: "forbidden_export",
-                  name: target.hasEscape ? "shared" : target.name,
-                  message: target.hasEscape
-                    ? "Unicode-escaped export identifiers are not allowed in Sprout modules."
-                    : `\`${target.name}\` must be declared with a standalone \`export const ${target.name} = <literal>\`.`,
-                  exportPos,
-                });
-              } else if (target && (kw.name === "let" || kw.name === "var")) {
-                scanAdditionalDeclarators(source, target.end, exportPos, hits);
-              }
-            }
-          }
-        }
-      }
-      prevWord = ident.name;
-      prevSigChar = ident.name[ident.name.length - 1]!;
-      i = ident.end;
-      continue;
-    }
-
-    prevSigChar = ch;
-    prevWord = "";
-    i++;
-  }
-
-  return hits;
-}
-
-/** Scans `export { a, b as shared, "wake" as shared }` and rejects any declaration export alias. */
-function scanExportSpecifiers(
-  source: string,
-  bracePos: number,
-  exportPos: number,
-  hits: TopLevelExportHit[],
-): number {
-  let i = bracePos + 1;
-  while (i < source.length) {
-    i = skipTriviaAt(source, i);
-    if (i >= source.length) return source.length;
-    if (source[i] === "}") return i + 1;
-
-    // Optional `type` modifier on an individual specifier: `export { type shared }`
-    const maybeType = readIdentAt(source, i);
-    let isTypeSpec = false;
-    if (maybeType?.name === "type") {
-      const afterType = skipTriviaAt(source, maybeType.end);
-      const nextCh = source[afterType];
-      if (nextCh && nextCh !== "," && nextCh !== "}" && !source.startsWith("as", afterType)) {
-        isTypeSpec = true;
-        i = afterType;
-      }
-    }
-
-    let localName: string | null = null;
-    let sawEscape = false;
-    if (source[i] === '"' || source[i] === "'") {
-      const end = scanQuotedStringEnd(source, i);
-      const rawStr = source.slice(i + 1, Math.max(i + 1, end - 1));
-      if (rawStr.includes("\\")) sawEscape = true;
-      localName = rawStr;
-      i = end;
-    } else {
-      const id = readIdentAt(source, i);
-      if (id) {
-        localName = id.name;
-        if (id.hasEscape) sawEscape = true;
-        i = id.end;
-      } else {
-        i++;
-        continue;
-      }
-    }
-
-    i = skipTriviaAt(source, i);
-    let exportedName = localName;
-    const maybeAs = readIdentAt(source, i);
-    if (maybeAs?.name === "as") {
-      i = skipTriviaAt(source, maybeAs.end);
-      if (source[i] === '"' || source[i] === "'") {
-        const end = scanQuotedStringEnd(source, i);
-        const rawStr = source.slice(i + 1, Math.max(i + 1, end - 1));
-        if (rawStr.includes("\\")) sawEscape = true;
-        exportedName = rawStr;
-        i = end;
-      } else {
-        const alias = readIdentAt(source, i);
-        if (alias) {
-          exportedName = alias.name;
-          if (alias.hasEscape) sawEscape = true;
-          i = alias.end;
-        }
-      }
-    }
-
-    if (!isTypeSpec && (sawEscape || (exportedName && DECLARATION_EXPORTS.has(exportedName)))) {
-      hits.push({
-        kind: "forbidden_export",
-        name: exportedName && DECLARATION_EXPORTS.has(exportedName) ? exportedName : "shared",
-        message: sawEscape
-          ? "Escaped export specifier names are not allowed in Sprout modules."
-          : `Re-exporting \`${exportedName}\` via \`export { ... }\` is forbidden; use a standalone \`export const ${exportedName} = <literal>\`.`,
-        exportPos,
-      });
-    }
-
-    i = skipTriviaAt(source, i);
-    if (source[i] === ",") i++;
-  }
-  return source.length;
-}
-
-/** Rejects destructured exports like `export const { shared } = obj` or `export const { x: shared } = obj`. */
-function scanDestructuredExportNames(
-  source: string,
-  startPos: number,
-  exportPos: number,
-  hits: TopLevelExportHit[],
-): void {
-  const open = source[startPos]!;
-  const close = open === "{" ? "}" : "]";
-  let depth = 1;
-  let i = startPos + 1;
-  while (i < source.length && depth > 0) {
-    i = skipTriviaAt(source, i);
-    if (i >= source.length) return;
-    const ch = source[i]!;
-    if (ch === '"' || ch === "'") {
-      i = scanQuotedStringEnd(source, i);
-      continue;
-    }
-    if (ch === open) depth++;
-    else if (ch === close) depth--;
-    else if (IDENT_START_RE.test(ch) || ch === "\\") {
-      const id = readIdentAt(source, i);
-      if (!id) {
-        i++;
-        continue;
-      }
-      if (id.hasEscape || DECLARATION_EXPORTS.has(id.name)) {
-        hits.push({
-          kind: "forbidden_export",
-          name: id.hasEscape ? "shared" : id.name,
-          message: id.hasEscape
-            ? "Unicode-escaped export identifiers are not allowed in Sprout modules."
-            : `Destructured export of \`${id.name}\` is forbidden; use a standalone \`export const ${id.name} = <literal>\`.`,
-          exportPos,
-        });
-      }
-      i = id.end;
-      continue;
-    }
-    i++;
-  }
-}
-
-/** Rejects multi-declarator exports like `export const foo = 1, shared = ...`. */
-function scanAdditionalDeclarators(
-  source: string,
-  startPos: number,
-  exportPos: number,
-  hits: TopLevelExportHit[],
-): void {
-  let i = startPos;
-  let depth = 0;
-  const tplDepths: number[] = [];
-  while (i < source.length) {
-    const ch = source[i]!;
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < source.length && !isLineBreakCode(source.charCodeAt(i))) i++;
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i + 1 < source.length && !(source[i] === "*" && source[i + 1] === "/")) i++;
-      i = Math.min(source.length, i + 2);
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      i = scanQuotedStringEnd(source, i);
-      continue;
-    }
-    if (ch === "`") {
-      i++;
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (source[i] === "`") {
-          i++;
-          break;
-        }
-        if (source[i] === "$" && source[i + 1] === "{") {
-          tplDepths.push(depth);
-          depth++;
-          i += 2;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "{" || ch === "(" || ch === "[") {
-      depth++;
-      i++;
-      continue;
-    }
-    if (ch === "}" || ch === ")" || ch === "]") {
-      if (depth === 0) return;
-      depth--;
-      i++;
-      if (ch === "}" && tplDepths.length > 0 && tplDepths[tplDepths.length - 1] === depth) {
-        tplDepths.pop();
-        while (i < source.length) {
-          if (source[i] === "\\") {
-            i += 2;
-            continue;
-          }
-          if (source[i] === "`") {
-            i++;
-            break;
-          }
-          if (source[i] === "$" && source[i + 1] === "{") {
-            tplDepths.push(depth);
-            depth++;
-            i += 2;
-            break;
-          }
-          i++;
-        }
-      }
-      continue;
-    }
-    if (depth === 0) {
-      if (ch === ";") return;
-      if (isLineBreakCode(ch.charCodeAt(0))) {
-        const afterNl = skipTriviaAt(source, i + 1);
-        if (STATEMENT_START_RE.test(source.slice(afterNl, afterNl + 16))) return;
-      }
-      if (ch === ",") {
-        const nextPos = skipTriviaAt(source, i + 1);
-        if (source[nextPos] === "{" || source[nextPos] === "[") {
-          scanDestructuredExportNames(source, nextPos, exportPos, hits);
-        } else {
-          const nextId = readIdentAt(source, nextPos);
-          if (nextId && (nextId.hasEscape || DECLARATION_EXPORTS.has(nextId.name))) {
-            hits.push({
-              kind: "forbidden_export",
-              name: nextId.hasEscape ? "shared" : nextId.name,
-              message: nextId.hasEscape
-                ? "Unicode-escaped export identifiers are not allowed in Sprout modules."
-                : `\`${nextId.name}\` must be declared in its own standalone \`export const ${nextId.name} = <literal>\` statement.`,
-              exportPos,
-            });
-          }
-        }
-      }
-    }
-    i++;
-  }
-}
-
-/**
- * Pure static extractor for Sprout V2 declarations (`shared`, `wake`,
- * `fallbackTemplate`, `catalogVersion`). Executes ZERO author code and
- * depends ONLY on `@sprout/protocol` (safe to run directly on the Raft server).
+ * **SINGLE SOURCE OF TRUTH CONTRACT**:
+ * - The returned `declaration` is the **sole authoritative source** of `shared`, `wake`,
+ *   `fallbackTemplate`, and `catalogVersion` for both the Raft server and host runtime.
+ * - Server and host runtime MUST NEVER read these four fields from executed QuickJS/JS
+ *   module `exports` (so post-header mutations like `(shared as any).x = ...` or direct
+ *   CommonJS assignments like `exports.shared = ...` have zero effect).
+ * - Declarations MUST appear in the **file header prologue**: only comments, `import`
+ *   statements, `type` / `interface` declarations, and standalone
+ *   `export const <name> = <literal>` statements are parsed. Parsing stops immediately at
+ *   the first non-prologue statement (eliminating JSX/regex/expression scanner ambiguity).
+ * - Depends ONLY on `@sprout/protocol` (zero `sucrase`, QuickJS, or DOM dependencies).
  */
 export function extractSproutDeclaration(source: string): ExtractDeclarationResult {
   if (typeof source !== "string") {
@@ -1166,7 +823,6 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
   }
 
   const diagnostics: ExtractDiagnostic[] = [];
-  const found = findTopLevelDeclarationExports(source);
   const seenNames = new Set<string>();
 
   let rawShared: unknown;
@@ -1175,81 +831,210 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
   let fallbackTemplate: string | undefined;
   let catalogVersion: string | undefined;
 
-  for (const hit of found) {
-    if (hit.kind === "forbidden_export") {
-      const pos = lineColAt(source, hit.exportPos);
-      diagnostics.push({
-        path: hit.name,
-        code: "SHARED_SCHEMA_NON_LITERAL",
-        message: hit.message,
-        ...pos,
-      });
-      continue;
-    }
+  let pos = 0;
+  const len = source.length;
 
-    if (seenNames.has(hit.name)) {
-      const pos = lineColAt(source, hit.exportPos);
-      diagnostics.push({
-        path: hit.name,
-        code: "DUPLICATE_EXPORT",
-        message: `Duplicate \`export const ${hit.name}\` declaration.`,
-        ...pos,
-      });
-      continue;
+  while (pos < len) {
+    pos = skipTriviaAt(source, pos).pos;
+    while (pos < len && source[pos] === ";") {
+      pos = skipTriviaAt(source, pos + 1).pos;
     }
-    seenNames.add(hit.name);
+    if (pos >= len) break;
 
-    const parser = new LiteralParser(source, hit.valueStart);
-    let value: unknown;
-    try {
-      value = parser.parseValue();
-      parser.assertStatementEnd();
-    } catch (err) {
-      const e = err as { code?: string; message?: string; line?: number; column?: number };
-      diagnostics.push({
-        path: hit.name,
-        code: e.code ?? "SHARED_SCHEMA_NON_LITERAL",
-        message: e.message ?? `Failed to parse static literal for \`${hit.name}\`.`,
-        ...(e.line !== undefined ? { line: e.line, column: e.column } : {}),
-      });
-      continue;
-    }
-
-    if (hit.name === "shared") {
-      hasSharedExport = true;
-      rawShared = value;
-    } else if (hit.name === "wake") {
-      rawWake = value;
-    } else if (hit.name === "fallbackTemplate") {
-      if (
-        typeof value !== "string" ||
-        hasLoneSurrogate(value) ||
-        countCodePoints(value) > MAX_FALLBACK_TEMPLATE_CODE_POINTS
-      ) {
-        const pos = lineColAt(source, hit.exportPos);
-        diagnostics.push({
-          path: "fallbackTemplate",
-          code: "INVALID_FALLBACK_TEMPLATE",
-          message: `\`export const fallbackTemplate\` must be a valid Unicode string literal (<= ${MAX_FALLBACK_TEMPLATE_CODE_POINTS} code points).`,
-          ...pos,
-        });
-      } else {
-        fallbackTemplate = value;
+    // Optional `"use strict";` directive prologue
+    if (source[pos] === '"' || source[pos] === "'") {
+      const end = scanQuotedStringEnd(source, pos);
+      if (end !== -1 && source.slice(pos + 1, end - 1) === "use strict") {
+        const after = skipTriviaAt(source, end);
+        if (source[after.pos] === ";" || after.sawNewline || after.pos >= len) {
+          pos = source[after.pos] === ";" ? after.pos + 1 : after.pos;
+          continue;
+        }
       }
-    } else if (hit.name === "catalogVersion") {
-      if (typeof value !== "string" || !CATALOG_VERSION_RE.test(value)) {
-        const pos = lineColAt(source, hit.exportPos);
-        diagnostics.push({
-          path: "catalogVersion",
-          code: "INVALID_CATALOG_VERSION",
-          message:
-            '`export const catalogVersion` must be a valid version identifier string (e.g. "raft-ui@1").',
-          ...pos,
-        });
-      } else {
-        catalogVersion = value;
-      }
+      break;
     }
+
+    const kw = readIdentAt(source, pos);
+    if (!kw || kw.hasEscape) break;
+
+    if (kw.name === "import") {
+      const nextPos = consumeHeaderImport(source, kw.end);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+
+    if (kw.name === "interface") {
+      const nextPos = consumeHeaderInterface(source, kw.end);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+
+    if (kw.name === "type") {
+      const nextPos = consumeHeaderTypeAlias(source, kw.end);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+
+    if (kw.name !== "export") {
+      // First runtime statement (const/let/function/class/JSX/if/exports...) ends the header.
+      break;
+    }
+
+    const exportPos = pos;
+    const afterExport = skipTriviaAt(source, kw.end).pos;
+    const sub = readIdentAt(source, afterExport);
+
+    // `export type ...` / `export interface ...` stay inside the header prologue.
+    if (sub && !sub.hasEscape && sub.name === "type") {
+      const nextPos = consumeHeaderTypeAlias(source, sub.end);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+    if (sub && !sub.hasEscape && sub.name === "interface") {
+      const nextPos = consumeHeaderInterface(source, sub.end);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+
+    // `export default ...` starts the component — end of header.
+    if (sub && !sub.hasEscape && sub.name === "default") {
+      break;
+    }
+
+    // `export const <declName> [: Type] = <literal>`
+    if (sub && !sub.hasEscape && sub.name === "const") {
+      const namePos = skipTriviaAt(source, sub.end).pos;
+      const varName = readIdentAt(source, namePos);
+      if (!varName) break;
+
+      if (varName.hasEscape) {
+        const lc = lineColAt(source, exportPos);
+        diagnostics.push({
+          path: "shared",
+          code: "SHARED_SCHEMA_NON_LITERAL",
+          message: "Unicode-escaped export identifiers are not allowed in Sprout declarations.",
+          ...lc,
+        });
+        break;
+      }
+
+      if (!DECLARATION_EXPORTS.has(varName.name)) {
+        // Non-declaration `export const foo = ...` ends the header prologue.
+        break;
+      }
+
+      if (seenNames.has(varName.name)) {
+        const lc = lineColAt(source, exportPos);
+        diagnostics.push({
+          path: varName.name,
+          code: "DUPLICATE_EXPORT",
+          message: `Duplicate \`export const ${varName.name}\` declaration.`,
+          ...lc,
+        });
+        break;
+      }
+      seenNames.add(varName.name);
+
+      let eqPos = skipTriviaAt(source, varName.end).pos;
+      if (source[eqPos] === ":") {
+        eqPos = scanTypeAnnotationUntilEquals(source, eqPos + 1);
+      }
+      if (eqPos === -1 || source[eqPos] !== "=" || source[eqPos + 1] === "=") {
+        const lc = lineColAt(source, exportPos);
+        diagnostics.push({
+          path: varName.name,
+          code: "SHARED_SCHEMA_NON_LITERAL",
+          message: `\`export const ${varName.name}\` must be initialized with a static literal.`,
+          ...lc,
+        });
+        break;
+      }
+
+      const parser = new LiteralParser(source, eqPos + 1);
+      let value: unknown;
+      try {
+        value = parser.parseValue();
+        parser.assertStatementEnd();
+      } catch (err) {
+        const e = err as { code?: string; message?: string; line?: number; column?: number };
+        diagnostics.push({
+          path: varName.name,
+          code: e.code ?? "SHARED_SCHEMA_NON_LITERAL",
+          message: e.message ?? `Failed to parse static literal for \`${varName.name}\`.`,
+          ...(e.line !== undefined ? { line: e.line, column: e.column } : {}),
+        });
+        break;
+      }
+
+      if (varName.name === "shared") {
+        hasSharedExport = true;
+        rawShared = value;
+      } else if (varName.name === "wake") {
+        rawWake = value;
+      } else if (varName.name === "fallbackTemplate") {
+        if (
+          typeof value !== "string" ||
+          hasLoneSurrogate(value) ||
+          countCodePoints(value) > MAX_FALLBACK_TEMPLATE_CODE_POINTS
+        ) {
+          const lc = lineColAt(source, exportPos);
+          diagnostics.push({
+            path: "fallbackTemplate",
+            code: "INVALID_FALLBACK_TEMPLATE",
+            message: `\`export const fallbackTemplate\` must be a valid Unicode string literal (<= ${MAX_FALLBACK_TEMPLATE_CODE_POINTS} code points).`,
+            ...lc,
+          });
+        } else {
+          fallbackTemplate = value;
+        }
+      } else if (varName.name === "catalogVersion") {
+        if (typeof value !== "string" || !CATALOG_VERSION_RE.test(value)) {
+          const lc = lineColAt(source, exportPos);
+          diagnostics.push({
+            path: "catalogVersion",
+            code: "INVALID_CATALOG_VERSION",
+            message:
+              '`export const catalogVersion` must be a valid version identifier string (e.g. "raft-ui@1").',
+            ...lc,
+          });
+        } else {
+          catalogVersion = value;
+        }
+      }
+
+      pos = parser.pos;
+      continue;
+    }
+
+    // Reject non-const header declarations of the four reserved declaration names (`export let shared`, etc.).
+    if (
+      sub &&
+      !sub.hasEscape &&
+      (sub.name === "let" || sub.name === "var" || sub.name === "function" || sub.name === "class")
+    ) {
+      const targetPos = skipTriviaAt(source, sub.end).pos;
+      const target = readIdentAt(source, targetPos);
+      if (target && (target.hasEscape || DECLARATION_EXPORTS.has(target.name))) {
+        const lc = lineColAt(source, exportPos);
+        diagnostics.push({
+          path: target.hasEscape ? "shared" : target.name,
+          code: "SHARED_SCHEMA_NON_LITERAL",
+          message: target.hasEscape
+            ? "Unicode-escaped export identifiers are not allowed in Sprout declarations."
+            : `\`${target.name}\` must be declared with \`export const ${target.name} = <literal>\` in the file header.`,
+          ...lc,
+        });
+      }
+      break;
+    }
+
+    // Any other export ends the header prologue.
+    break;
   }
 
   let shared: SharedSchema = {};

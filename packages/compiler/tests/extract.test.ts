@@ -1,11 +1,26 @@
 import { describe, expect, it } from "vitest";
+import { compileSprout } from "../src/compile.js";
 import { extractSproutDeclaration } from "../src/extract.js";
 
-describe("extractSproutDeclaration (zero-exec static extractor)", () => {
-  it("extracts valid shared, wake, fallbackTemplate, and catalogVersion literals", () => {
+describe("extractSproutDeclaration (header-only single-source-of-truth extractor)", () => {
+  it("extracts valid header declarations preceded by comments, imports, types, and interfaces", () => {
     const src = `
+      "use strict";
       // Comment before declaration
-      export const catalogVersion = "raft-ui@1";
+      import { Card, Button } from "@sprout/ui";
+      import type { Props } from "./types";
+
+      type Option =
+        | "a"
+        | "b"
+        | "c";
+
+      interface ItemRow {
+        text: string;
+        note?: "don't";
+      }
+
+      export const catalogVersion = "raft-ui@1" satisfies string;
       export const shared = {
         vote: {
           kind: "perUser",
@@ -28,11 +43,11 @@ describe("extractSproutDeclaration (zero-exec static extractor)", () => {
         { on: "advance", state: "phase", to: "closed" },
       ];
 
-      export const fallbackTemplate = "Poll ({{phase}}): {{vote}}";
+      export const fallbackTemplate = \`Poll ({{phase}})\r\nVote: {{vote}} \\u{1F680}\`;
 
       export default function Poll() {
         const shared = { notTopLevel: true };
-        return <Card>{String(shared.notTopLevel)}</Card>;
+        return <Card><p>don't break</p>{String(shared.notTopLevel)}</Card>;
       }
     `;
 
@@ -40,31 +55,73 @@ describe("extractSproutDeclaration (zero-exec static extractor)", () => {
     expect(res.ok).toBe(true);
     expect(res.hasSharedExport).toBe(true);
     expect(res.declaration.catalogVersion).toBe("raft-ui@1");
-    expect(res.declaration.fallbackTemplate).toBe("Poll ({{phase}}): {{vote}}");
+    expect(res.declaration.fallbackTemplate).toBe("Poll ({{phase}})\nVote: {{vote}} 🚀");
     expect(res.declaration.wake).toEqual([{ on: "advance", state: "phase", to: "closed" }]);
     expect(Object.keys(res.declaration.shared)).toEqual(["vote", "phase"]);
   });
 
-  it("handles nested template literals, regex literals, satisfies TypeRef, and valid Unicode escapes", () => {
-    const src = `
-      const re = /"export const shared = evil()"/g;
-      const nested = \`outer \${\`inner }\`} end\`;
-      export const catalogVersion = "raft-ui@1" satisfies string;
-      export const fallbackTemplate = \`Line1\r\nLine2 \\u{1F680}\`;
-      export const shared = {
-        note: { kind: "field", value: "string<=40", initial: "Hi \\u0041\\u{1F680}", write: "author" },
-      } satisfies Record<string, unknown>;
-      export default function A() { return <Card>{String(re)}{nested}</Card>; }
+  it("pins single-source-of-truth invariants: ignores post-header exports, runtime mutations, and CJS writes", () => {
+    // Case 1: JSX with apostrophe before `export const shared` -> header already ended; advisory diagnostic emitted.
+    const jsxBeforeDecl = `
+      const A = () => <p>don't</p>;
+      export const shared = { c: { kind: "counter", write: "author" } };
+      export default function App() { return <A />; }
     `;
-    const res = extractSproutDeclaration(src);
-    expect(res.ok).toBe(true);
-    expect(res.declaration.fallbackTemplate).toBe("Line1\nLine2 🚀");
-    expect((res.declaration.shared.note as { initial: string }).initial).toBe("Hi A🚀");
+    const r1 = extractSproutDeclaration(jsxBeforeDecl);
+    expect(r1.ok).toBe(true);
+    expect(r1.hasSharedExport).toBe(false);
+    expect(r1.declaration.shared).toEqual({});
+    const c1 = compileSprout(jsxBeforeDecl);
+    expect(c1.ok).toBe(true);
+    expect(c1.declaration.shared).toEqual({});
+    expect(c1.diagnostics.some((d) => d.code === "DECLARATION_AFTER_HEADER" && d.path === "shared")).toBe(true);
+
+    // Case 2: Regex after `if (x)` before `export const shared` -> header already ended; advisory diagnostic emitted.
+    const regexBeforeDecl = `
+      if (false) /'/.test("x");
+      export const shared = { c: { kind: "counter", write: "author" } };
+      export default function App() { return <Card />; }
+    `;
+    const r2 = extractSproutDeclaration(regexBeforeDecl);
+    expect(r2.ok).toBe(true);
+    expect(r2.hasSharedExport).toBe(false);
+    expect(r2.declaration.shared).toEqual({});
+    const c2 = compileSprout(regexBeforeDecl);
+    expect(c2.ok).toBe(true);
+    expect(c2.diagnostics.some((d) => d.code === "DECLARATION_AFTER_HEADER" && d.path === "shared")).toBe(true);
+
+    // Case 3: Post-declaration mutation `(shared as any).n = ...` -> extracted declaration remains untouched `{}`!
+    const postMutation = `
+      export const shared = {};
+      (shared as any).n = { kind: "counter", write: "author" };
+      export default function App() { return <Card />; }
+    `;
+    const r3 = extractSproutDeclaration(postMutation);
+    expect(r3.ok).toBe(true);
+    expect(r3.hasSharedExport).toBe(true);
+    expect(r3.declaration.shared).toEqual({});
+    const c3 = compileSprout(postMutation);
+    expect(c3.ok).toBe(true);
+    expect(c3.declaration.shared).toEqual({});
+
+    // Case 4: Direct CommonJS `exports.shared = ...` -> extracted declaration remains `{}` (unaffected) + advisory diagnostic!
+    const directCjs = `
+      exports.shared = { n: { kind: "counter", write: "author" } };
+      export default function App() { return <Card />; }
+    `;
+    const r4 = extractSproutDeclaration(directCjs);
+    expect(r4.ok).toBe(true);
+    expect(r4.hasSharedExport).toBe(false);
+    expect(r4.declaration.shared).toEqual({});
+    const c4 = compileSprout(directCjs);
+    expect(c4.ok).toBe(true);
+    expect(c4.declaration.shared).toEqual({});
+    expect(c4.diagnostics.some((d) => d.code === "DECLARATION_AFTER_HEADER" && d.path === "shared")).toBe(true);
   });
 
-  it("rejects non-literal expressions, variables, spreads, computed keys, and trailing operators", () => {
+  it("rejects non-literal expressions, variables, spreads, computed keys, non-const header exports, and trailing operators", () => {
     const cases: Array<[string, string]> = [
-      ["variable reference", 'const MAX = 10;\nexport const shared = { c: { kind: "counter", max: MAX, write: "author" } };'],
+      ["variable reference in header", 'export const shared = { c: { kind: "counter", max: MAX, write: "author" } };'],
       ["function call", 'export const shared = { c: { kind: "counter", max: getMax(), write: "author" } };'],
       ["spread", "export const shared = { ...base };"],
       ["computed key", 'export const shared = { [key]: { kind: "counter", write: "author" } };'],
@@ -72,12 +129,19 @@ describe("extractSproutDeclaration (zero-exec static extractor)", () => {
       ["trailing operator", 'export const fallbackTemplate = "a" + "b";'],
       ["multiline continuation operator", 'export const fallbackTemplate = "a"\n+ evil();'],
       ["satisfies trailing expression", 'export const shared = {} satisfies Record<string, unknown> && evil();'],
+      ["comma multi-declarator", 'export const shared = {}, extra = 1;'],
       ["duplicate object key", 'export const shared = { c: { kind: "counter", read: "own", read: "all", write: "author" } };'],
       ["forbidden prototype key", 'export const shared = { __proto__: { kind: "counter", write: "author" } };'],
       ["excessive nesting depth", `export const shared = ${"[".repeat(20)}${"]".repeat(20)};`],
       ["hex numeric literal", 'export const shared = { c: { kind: "counter", max: 0x10, write: "author" } };'],
       ["numeric separator", 'export const shared = { c: { kind: "counter", max: 1_000, write: "author" } };'],
       ["bigint literal", 'export const shared = { c: { kind: "counter", max: 10n, write: "author" } };'],
+      ["export let shared in header", 'export let shared = { c: { kind: "counter", write: "author" } };'],
+      ["export var shared in header", 'export var shared = { c: { kind: "counter", write: "author" } };'],
+      ["export function shared in header", "export function shared() { return {}; }"],
+      ["export class shared in header", "export class shared {}"],
+      ["unicode-escaped identifier in header", "export const sh\\u0061red = {};"],
+      ["duplicate header export", 'export const shared = {};\nexport const shared = {};'],
     ];
 
     for (const [label, src] of cases) {
@@ -85,32 +149,6 @@ describe("extractSproutDeclaration (zero-exec static extractor)", () => {
       expect(res.ok, label).toBe(false);
       expect(res.diagnostics.length, label).toBeGreaterThan(0);
       expect(res.diagnostics[0]?.line, label).toBeGreaterThanOrEqual(1);
-    }
-  });
-
-  it("blocks ALL export-bypass forms (let/var/function/class/re-export/alias/multi-declarator/destructure/star)", () => {
-    const bypasses: Array<[string, string]> = [
-      ["export let shared", 'export let shared = { c: { kind: "counter", write: "author" } };'],
-      ["export var shared", 'export var shared = { c: { kind: "counter", write: "author" } };'],
-      ["export function shared", "export function shared() { return {}; }"],
-      ["export class shared", "export class shared {}"],
-      ["export { s as shared }", "const s = {}; export { s as shared };"],
-      ['export { s as "shared" }', 'const s = {}; export { s as "shared" };'],
-      ["export { wake }", "const wake = []; export { wake };"],
-      ["multi-declarator export const", 'export const ok = 1, shared = { c: { kind: "counter", write: "author" } };'],
-      ["destructured object export", "export const { shared } = getObj();"],
-      ["destructured array export", "export const [shared] = getArr();"],
-      ["wildcard export *", 'export * from "./evil";'],
-      ["template nested brace trick before export", 'const t = `${`}`}`; export let shared = evil();'],
-      ["unicode-escaped identifier export const sh\\u0061red", "export const sh\\u0061red = evil();"],
-      ["unicode-escaped string alias export { s as \"sh\\u0061red\" }", 'const s = {}; export { s as "sh\\u0061red" };'],
-      ["multi-declarator with nested template before shared", 'export const a = `${`}`}`, shared = evil();'],
-    ];
-
-    for (const [label, src] of bypasses) {
-      const res = extractSproutDeclaration(src);
-      expect(res.ok, `should reject bypass: ${label}`).toBe(false);
-      expect(res.diagnostics.some((d) => d.code === "SHARED_SCHEMA_NON_LITERAL"), label).toBe(true);
     }
   });
 

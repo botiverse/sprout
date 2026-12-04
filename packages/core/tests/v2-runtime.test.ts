@@ -2855,7 +2855,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // `<style>` sanitized (no @import / anchor-name), `#target` consistently scoped with HTML id/htmlFor/href
     const styleEl = findV2ByTag(res.frame!.root, "style")!;
     const cssText = textContent(styleEl);
-    expect(cssText).toContain("#s1d_target { padding: 8px }");
+    expect(cssText).toContain("#s1d_target{padding:8px}");
     expect(cssText).not.toContain("@import");
     expect(cssText).not.toContain("anchor-name");
 
@@ -2908,5 +2908,67 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(allowedImgs).toHaveLength(1);
     expect(allowedImgs[0]!.props?.src).toBe("https://cdn.raft.build/ok.png");
     rtWithResolver.dispose();
+
+    // Round-2 security regressions in QuickJS end-to-end:
+    // - `<form name="getElementById">` / `<img name="createElement">` dropped; radio `name` scoped
+    // - `View-Transition-Name`, `WebkitTextSecurity`, `appearance: base-select`, `::picker(select)`, `"/*" url(...)` blocked
+    // - 7-layer SVG `<use>` billion-laughs bomb pruned with `TREE_LIMIT` and passes `validateVNodeTree`
+    // - Throwing `resolveResource` caught cleanly without crashing `sanitizeV2Frame`
+    const rtSec = new SproutRuntime({
+      messageId: "msg_r2_sec",
+      scopeId: "sr2_",
+      catalog: TEST_CATALOG,
+      actor: AUTHOR_ACTOR,
+      pool: null,
+      resolveResource: () => {
+        throw new Error("boom-resolver");
+      },
+    });
+    const secRes = rtSec.updateSource(`
+      export default function SecProbe() {
+        const defs = [<g key="l0" id="l0"><rect width={1} height={1} /></g>];
+        for (let d = 1; d <= 5; d++) {
+          const uses = [];
+          for (let k = 0; k < 5; k++) uses.push(<use key={k} href={"#l" + (d - 1)} />);
+          defs.push(<g key={"l" + d} id={"l" + d}>{uses}</g>);
+        }
+        return (
+          <div>
+            <style>{\`
+              select, ::picker(select) { appearance: base-select; }
+              li::before { content: "\\\\2f*" url(http://127.0.0.1:9/x.png); }
+              a { View-Transition-Name: pwn; -webkit-line-clamp: 2; color: red; }
+            \`}</style>
+            <form name="getElementById">
+              <img name="createElement" src="${TINY_PNG}" alt="ok" />
+              <img src="https://cdn.raft.build/boom.png" alt="fallback" />
+              <input type="radio" name="plan" />
+              <input type="text" style={{ WebkitTextSecurity: "disc", listStyle: '"/*" url(http://127.0.0.1:9/z.png)' }} />
+            </form>
+            <svg viewBox="0 0 10 10">
+              <defs>{defs}</defs>
+              <use href="#l5" />
+            </svg>
+          </div>
+        );
+      }
+    `);
+    expect(secRes.error).toBeUndefined();
+    expect(validateVNodeTree(secRes.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    const secStyle = textContent(findV2ByTag(secRes.frame!.root, "style")!);
+    expect(secStyle).toContain("-webkit-line-clamp:2");
+    expect(secStyle).not.toContain("base-select");
+    expect(secStyle).not.toContain("picker");
+    expect(secStyle).not.toContain("127.0.0.1");
+    expect(secStyle.toLowerCase()).not.toContain("view-transition");
+    expect(findV2ByTag(secRes.frame!.root, "form")!.props?.name).toBeUndefined();
+    expect(findV2ByTag(secRes.frame!.root, "img")!.props?.name).toBeUndefined();
+    expect(collectV2ByTag(secRes.frame!.root, "input")[0]!.props?.name).toBe("sr2_plan");
+    expect(collectV2ByTag(secRes.frame!.root, "input")[1]!.props?.style).toBeUndefined();
+    // All nested `<use>` bombs pruned, keeping only safe leaf `<use href="#sr2_l0">`
+    const survivingUses = collectV2ByTag(secRes.frame!.root, "use");
+    expect(survivingUses.every((u) => u.props?.href === "#sr2_l0")).toBe(true);
+    expect(secRes.diagnostics.some((d) => d.code === "TREE_LIMIT" && d.message.includes("<use>"))).toBe(true);
+    rtSec.dispose();
   });
 });

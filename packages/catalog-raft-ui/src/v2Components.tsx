@@ -157,13 +157,6 @@ const TEXT_TONE_COLOR: Readonly<Record<string, string | undefined>> = {
 };
 const HEADING_PX = [20, 17, 15, 14] as const;
 
-const SAVING_HINT_STYLE: CSSProperties = {
-  marginLeft: 6,
-  fontSize: 12,
-  color: "var(--foreground-hint, var(--sprout-fg-muted))",
-  whiteSpace: "nowrap",
-};
-
 const READONLY_VALUE_STYLE: CSSProperties = {
   fontSize: 14,
   lineHeight: 1.5,
@@ -182,16 +175,6 @@ const READONLY_ROW_STYLE: CSSProperties = {
 
 function useLocale(): SproutLocale {
   return useSproutView()?.locale ?? "en";
-}
-
-function SavingHint({ active }: { active: boolean }): ReactNode {
-  const locale = useLocale();
-  if (!active) return null;
-  return (
-    <span data-sprout-saving="" style={SAVING_HINT_STYLE}>
-      {locale === "zh" ? "保存中…" : "Saving…"}
-    </span>
-  );
 }
 
 function ReadOnlyCheckMark({ checked }: { checked: boolean }): ReactNode {
@@ -678,7 +661,7 @@ const V2Button = ({
     );
   }
 
-  const btn = (
+  return (
     <Button
       type="button"
       variant={variant}
@@ -699,13 +682,6 @@ const V2Button = ({
       {nodeState.stagePending ? <Spinner size="xs" /> : null}
       {children}
     </Button>
-  );
-  if (!nodeState.pending || nodeState.stagePending) return btn;
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center" }}>
-      {btn}
-      <SavingHint active />
-    </span>
   );
 };
 
@@ -777,8 +753,10 @@ const V2Input = ({
       className={className}
       style={style}
       aria-label={ariaLabel}
+      data-invalid={nodeState.conflict || undefined}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
+      data-sprout-conflict-field={nodeState.conflict ? "" : undefined}
       onChange={guard.onChange}
       onKeyDown={
         !onKeyDown
@@ -792,12 +770,11 @@ const V2Input = ({
       onCompositionEnd={guard.onCompositionEnd}
     />
   );
-  if (!label && !nodeState.pending) return field;
+  if (!label) return field;
   return (
     <div style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4 }}>
-      {label ? <Label htmlFor={id}>{label}</Label> : null}
+      <Label htmlFor={id}>{label}</Label>
       {field}
-      <SavingHint active={nodeState.pending} />
     </div>
   );
 };
@@ -870,8 +847,10 @@ const V2Textarea = ({
       className={className}
       style={style}
       aria-label={ariaLabel}
+      data-invalid={nodeState.conflict || undefined}
       data-testid={testId}
       data-sprout-pending={nodeState.pending ? "" : undefined}
+      data-sprout-conflict-field={nodeState.conflict ? "" : undefined}
       onChange={guard.onChange}
       onKeyDown={
         !onKeyDown
@@ -885,12 +864,11 @@ const V2Textarea = ({
       onCompositionEnd={guard.onCompositionEnd}
     />
   );
-  if (!label && !nodeState.pending) return field;
+  if (!label) return field;
   return (
     <div style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4 }}>
-      {label ? <Label htmlFor={id}>{label}</Label> : null}
+      <Label htmlFor={id}>{label}</Label>
       {field}
-      <SavingHint active={nodeState.pending} />
     </div>
   );
 };
@@ -950,19 +928,19 @@ const V2Checkbox = ({
       checked={isChecked}
       disabled={disabled}
       shape={shape}
-      className={!content && !nodeState.pending ? className : undefined}
-      style={!content && !nodeState.pending ? style : undefined}
+      className={!content ? className : undefined}
+      style={!content ? style : undefined}
       aria-label={ariaLabel}
       data-testid={testId}
+      data-sprout-pending={!content && nodeState.pending ? "" : undefined}
       onCheckedChange={handleCheckedChange}
     />
   );
-  if (!content && !nodeState.pending) return box;
+  if (!content) return box;
   return (
     <label className={className} style={{ ...CHOICE_STYLE, ...style }} data-sprout-pending={nodeState.pending ? "" : undefined}>
       {box}
-      {content ? <span>{content}</span> : null}
-      <SavingHint active={nodeState.pending} />
+      <span>{content}</span>
     </label>
   );
 };
@@ -1016,19 +994,19 @@ const V2Switch = ({
     <Switch
       checked={isChecked}
       disabled={disabled}
-      className={!content && !nodeState.pending ? className : undefined}
-      style={!content && !nodeState.pending ? style : undefined}
+      className={!content ? className : undefined}
+      style={!content ? style : undefined}
       aria-label={ariaLabel}
       data-testid={testId}
+      data-sprout-pending={!content && nodeState.pending ? "" : undefined}
       onCheckedChange={handleCheckedChange}
     />
   );
-  if (!content && !nodeState.pending) return sw;
+  if (!content) return sw;
   return (
     <label className={className} style={{ ...CHOICE_STYLE, ...style }} data-sprout-pending={nodeState.pending ? "" : undefined}>
       {sw}
-      {content ? <span>{content}</span> : null}
-      <SavingHint active={nodeState.pending} />
+      <span>{content}</span>
     </label>
   );
 };
@@ -1082,7 +1060,6 @@ const V2RadioGroup = ({
         >
           {children}
         </RadioGroup>
-        <SavingHint active={nodeState.pending} />
       </div>
     </SelectionValueContext.Provider>
   );
@@ -1181,7 +1158,11 @@ const V2SegmentedControl = ({
 
   return (
     <SelectionValueContext.Provider value={selected}>
-      <span className={className} style={{ display: "inline-flex", alignItems: "center", ...style }}>
+      <span
+        className={className}
+        style={{ display: "inline-flex", alignItems: "center", ...style }}
+        data-sprout-pending={nodeState.pending ? "" : undefined}
+      >
         <SegmentedControl
           {...(value !== undefined ? { value } : { defaultValue })}
           disabled={disabled}
@@ -1191,7 +1172,6 @@ const V2SegmentedControl = ({
         >
           {children}
         </SegmentedControl>
-        <SavingHint active={nodeState.pending} />
       </span>
     </SelectionValueContext.Provider>
   );
@@ -1357,10 +1337,11 @@ const V2Select = ({
     >
       <SelectTrigger
         id={id}
-        className={!label && !nodeState.pending ? className : undefined}
-        style={!label && !nodeState.pending ? style : undefined}
+        className={!label ? className : undefined}
+        style={!label ? style : undefined}
         aria-label={ariaLabel ?? label}
         data-testid={testId}
+        data-sprout-pending={!label && nodeState.pending ? "" : undefined}
       >
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
@@ -1399,12 +1380,15 @@ const V2Select = ({
       </SelectContent>
     </Select>
   );
-  if (!label && !nodeState.pending) return control;
+  if (!label) return control;
   return (
-    <div className={className} style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4, ...style }}>
-      {label ? <Label htmlFor={id}>{label}</Label> : null}
+    <div
+      className={className}
+      style={{ display: "flex", minWidth: 0, flexDirection: "column", gap: 4, ...style }}
+      data-sprout-pending={nodeState.pending ? "" : undefined}
+    >
+      <Label htmlFor={id}>{label}</Label>
       {control}
-      <SavingHint active={nodeState.pending} />
     </div>
   );
 };
@@ -1609,7 +1593,7 @@ const V2Popover = ({
       >
         <div
           data-sprout-popover-body=""
-          className={cardRecipe.body()}
+          className={cn(cardRecipe.body(), view?.scopeClass)}
           style={{
             maxHeight: "50vh",
             overflowY: "auto",

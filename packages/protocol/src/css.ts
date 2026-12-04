@@ -1,5 +1,5 @@
 /**
- * Pure zero-dependency CSS escape decoder, resource checker, inline-image validator,
+ * Pure zero-dependency CSS tokenizer, escape decoder, resource checker, inline-image validator,
  * inline style sanitizer, and `<style>` scoper shared as the single source of truth
  * across `@sprout/protocol`, `@sprout/core`, and `@sprout/react/static`.
  */
@@ -19,10 +19,14 @@ const isSpace = (ch: string | undefined): boolean =>
   ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
 const isNewline = (ch: string | undefined): boolean =>
   ch === "\n" || ch === "\r" || ch === "\f";
+const isIdentStart = (ch: string | undefined): boolean =>
+  ch !== undefined && /[A-Za-z_-]/.test(ch);
+const isIdentChar = (ch: string | undefined): boolean =>
+  ch !== undefined && /[A-Za-z0-9_-]/.test(ch);
 
 /**
  * Decodes CSS escapes per CSS Syntax Level 3 §4.3.7 so resource/script checks inspect
- * the exact text a browser tokenizer produces (defeating `u\72l(...)`, `\75rl(...)`, etc.).
+ * the exact text a browser tokenizer produces (defeating `u\72l(...)`, `ht\tp://`, etc.).
  */
 export function decodeCssEscapes(text: string): string {
   if (!text.includes("\\") && !text.includes("\0")) return text;
@@ -63,6 +67,43 @@ export function decodeCssEscapes(text: string): string {
     const point = String.fromCodePoint(text.codePointAt(i + 1)!);
     out += point === "\0" ? "\ufffd" : point;
     i += point.length;
+  }
+  return out;
+}
+
+/**
+ * Strips CSS comments strictly OUTSIDE quoted strings so `"/*"` or `"\2f*"` inside a
+ * string literal can NEVER swallow or mask subsequent CSS tokens such as `url(...)` or `@import`.
+ */
+export function stripCssCommentsOutsideStrings(text: string): string {
+  if (!text.includes("/*")) return text;
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[++i]!;
+        if (text[i] === "\r" && text[i + 1] === "\n") out += text[++i]!;
+      } else if (isNewline(ch)) {
+        quote = "";
+      } else if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) break;
+      out += " ";
+      i = end + 1;
+    } else {
+      out += ch;
+    }
   }
   return out;
 }
@@ -117,8 +158,12 @@ export function cssShape(text: string): CssShape {
   return { escapeOutsideString, unterminated, unbalanced };
 }
 
+/**
+ * Quote-aware plain CSS text helper (strips comments strictly outside strings, then decodes
+ * escapes outside strings). Preserves quoted strings verbatim so `"/*"` never masks following tokens.
+ */
 export function cssPlain(text: string): string {
-  return decodeCssEscapes(text).replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
+  return stripCssCommentsOutsideStrings(text);
 }
 
 export const CSS_RESOURCE_FUNCTIONS: readonly string[] = [
@@ -129,48 +174,223 @@ export const CSS_RESOURCE_FUNCTIONS: readonly string[] = [
   "paint",
   "src",
   "image-rect",
+  "anchor",
+  "anchor-size",
 ];
 
-const RESOURCE_FUNCTION_RE = new RegExp(`(?:${CSS_RESOURCE_FUNCTIONS.join("|")})\\s*\\(`);
-const URL_FUNCTION_RE = /url\s*\(([^)]*)\)/g;
+const RESOURCE_FUNCTION_SET: ReadonlySet<string> = new Set(CSS_RESOURCE_FUNCTIONS);
+const FORBIDDEN_CSS_IDENT_VALUES: ReadonlySet<string> = new Set(["base-select"]);
 const DANGEROUS_CSS_SCHEME_RE = /(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i;
-
-function unquoteCssUrlArg(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length >= 2) {
-    const q = trimmed[0];
-    if ((q === '"' || q === "'") && trimmed[trimmed.length - 1] === q) {
-      const inner = trimmed.slice(1, -1);
-      if (!inner.includes(q)) return inner.trim();
-    }
-  }
-  return trimmed;
-}
 
 export interface CssResources {
   readonly urls: string[];
   readonly resourceFunction: boolean;
   readonly atRule: boolean;
   readonly script: boolean;
+  readonly forbiddenValue: boolean;
 }
 
-export function cssResources(text: string): CssResources {
-  const plain = cssPlain(text);
-  const lower = plain.toLowerCase();
-  const urls: string[] = [];
-  const source = lower.length === plain.length ? plain : lower;
-  for (const match of lower.matchAll(URL_FUNCTION_RE)) {
-    const start = match.index + match[0].indexOf("(") + 1;
-    const rawArg = source.slice(start, start + match[1]!.length);
-    urls.push(unquoteCssUrlArg(rawArg));
+function parseUrlFunctionArg(rawArg: string): string {
+  const cleaned = stripCssCommentsOutsideStrings(rawArg).trim();
+  if (cleaned.length === 0) return "";
+  const first = cleaned[0]!;
+  if (first === '"' || first === "'") {
+    let i = 1;
+    let body = "";
+    while (i < cleaned.length) {
+      const ch = cleaned[i]!;
+      if (ch === "\\") {
+        body += ch;
+        if (i + 1 < cleaned.length) body += cleaned[++i]!;
+        i++;
+        continue;
+      }
+      if (ch === first) {
+        // Reject any trailing tokens/modifiers after the closing quote (e.g. `url("#ok" https://evil)`).
+        const rest = cleaned.slice(i + 1).trim();
+        if (rest.length > 0) return "__invalid_url_modifier__";
+        return decodeCssEscapes(body).trim();
+      }
+      body += ch;
+      i++;
+    }
+    return "__unterminated_url__";
   }
-  const compact = lower.replace(/[\s\p{C}]/gu, "");
-  return {
-    urls,
-    resourceFunction: RESOURCE_FUNCTION_RE.test(lower),
-    atRule: /@(?:import|font-face|namespace|property|layer|page|charset)/.test(lower),
-    script: /expression\s*\(/.test(lower) || DANGEROUS_CSS_SCHEME_RE.test(compact),
-  };
+  return decodeCssEscapes(cleaned).trim();
+}
+
+/**
+ * Single-pass, quote-aware CSS token inspector (defeats `"/*"` / `"\2f*"` string-comment masking,
+ * CSS escapes inside `url(...)`, `base-select`, `anchor()`, `attr(... type(<url>))`, and
+ * `"url(".repeat(4000)` string-interior scanning DoS).
+ */
+export function cssResources(text: string): CssResources {
+  const urls: string[] = [];
+  let resourceFunction = false;
+  let atRule = false;
+  let script = false;
+  let forbiddenValue = false;
+
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const ch = text[i]!;
+    // Skip quoted string literals completely (they cannot start comments or invoke functions).
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < len) {
+        const c = text[i]!;
+        if (c === "\\") {
+          i += text[i + 1] === "\r" && text[i + 2] === "\n" ? 3 : 2;
+          continue;
+        }
+        if (isNewline(c) || c === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    // Skip real CSS comments outside strings.
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    if (ch === "@") {
+      let j = i + 1;
+      while (j < len && (isIdentChar(text[j]) || text[j] === "\\")) {
+        if (text[j] === "\\") j += 2;
+        else j++;
+      }
+      const kw = decodeCssEscapes(text.slice(i + 1, j)).toLowerCase();
+      if (
+        kw === "import" ||
+        kw === "font-face" ||
+        kw === "namespace" ||
+        kw === "property" ||
+        kw === "layer" ||
+        kw === "page" ||
+        kw === "charset"
+      ) {
+        atRule = true;
+      }
+      i = j;
+      continue;
+    }
+    if (isIdentStart(ch) || ch === "\\") {
+      const start = i;
+      while (i < len && (isIdentChar(text[i]) || text[i] === "\\")) {
+        if (text[i] === "\\") {
+          i += text[i + 1] === "\r" && text[i + 2] === "\n" ? 3 : 2;
+        } else {
+          i++;
+        }
+      }
+      const ident = decodeCssEscapes(text.slice(start, i)).toLowerCase();
+      // Skip whitespace/comments to check if this ident is a function token `ident(`
+      let next = i;
+      while (next < len) {
+        if (isSpace(text[next])) {
+          next++;
+        } else if (text[next] === "/" && text[next + 1] === "*") {
+          const end = text.indexOf("*/", next + 2);
+          if (end < 0) {
+            next = len;
+            break;
+          }
+          next = end + 2;
+        } else {
+          break;
+        }
+      }
+      if (text[next] === "(") {
+        if (ident === "url") {
+          // Consume balanced `url(...)` respecting quoted strings & comments.
+          let k = next + 1;
+          let depth = 1;
+          let q = "";
+          while (k < len && depth > 0) {
+            const c = text[k]!;
+            if (q) {
+              if (c === "\\") k += 2;
+              else {
+                if (c === q || isNewline(c)) q = "";
+                k++;
+              }
+            } else if (c === '"' || c === "'") {
+              q = c;
+              k++;
+            } else if (c === "/" && text[k + 1] === "*") {
+              const end = text.indexOf("*/", k + 2);
+              if (end < 0) {
+                k = len;
+                break;
+              }
+              k = end + 2;
+            } else if (c === "(") {
+              depth++;
+              k++;
+            } else if (c === ")") {
+              depth--;
+              k++;
+            } else {
+              k++;
+            }
+          }
+          if (depth !== 0) {
+            urls.push("__unclosed_url__");
+          } else {
+            const target = parseUrlFunctionArg(text.slice(next + 1, k - 1));
+            urls.push(target);
+            if (DANGEROUS_CSS_SCHEME_RE.test(target.replace(/[\s\p{C}]/gu, ""))) {
+              script = true;
+            }
+          }
+          i = k;
+          continue;
+        }
+        if (ident === "expression") {
+          script = true;
+        } else if (RESOURCE_FUNCTION_SET.has(ident)) {
+          resourceFunction = true;
+        } else if (ident === "attr") {
+          // Block CSS Values 5 `attr(data-x type(<url>))` / `attr(... url)` while keeping plain `attr(title)`.
+          let k = next + 1;
+          let depth = 1;
+          while (k < len && depth > 0) {
+            if (text[k] === "(") depth++;
+            else if (text[k] === ")") depth--;
+            k++;
+          }
+          const attrBody = decodeCssEscapes(text.slice(next + 1, k - 1)).toLowerCase();
+          if (/\burl\b/.test(attrBody)) resourceFunction = true;
+        }
+        i = next + 1;
+        continue;
+      }
+      if (FORBIDDEN_CSS_IDENT_VALUES.has(ident)) {
+        forbiddenValue = true;
+      }
+      // Check bare `javascript:` / `vbscript:` / `data:text/html` outside strings
+      if (text[next] === ":" && (ident === "javascript" || ident === "vbscript")) {
+        script = true;
+      } else if (
+        text[next] === ":" &&
+        ident === "data" &&
+        DANGEROUS_CSS_SCHEME_RE.test(text.slice(start, Math.min(len, next + 32)).replace(/[\s\p{C}]/gu, ""))
+      ) {
+        script = true;
+      }
+      continue;
+    }
+    i++;
+  }
+
+  return { urls, resourceFunction, atRule, script, forbiddenValue };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -262,7 +482,9 @@ function readStaticImageSize(
         at += 2;
         continue;
       }
-      at += 2 + ((b[at + 2]! << 8) | b[at + 3]!);
+      const segLen = (b[at + 2]! << 8) | b[at + 3]!;
+      if (segLen < 2) return null;
+      at += 2 + segLen;
     }
     return null;
   }
@@ -319,50 +541,76 @@ export function inlineImage(value: string): string | undefined {
 
 /**
  * CSS properties forbidden in both inline `style` and `<style>` blocks because they can
- * escape card paint containment or interfere with host document state (View Transitions,
- * CSS Anchor Positioning, legacy script bindings).
+ * escape card paint containment, spoof password masking, hijack Electron/window dragging,
+ * or interfere with host document state (View Transitions, CSS Anchor Positioning, Scroll Timelines).
  */
 export const FORBIDDEN_CSS_PROPERTIES: ReadonlySet<string> = new Set([
   "view-transition-name",
   "view-transition-class",
   "anchor-name",
+  "anchor-scope",
   "position-anchor",
   "position-area",
+  "inset-area",
   "position-try",
   "position-try-fallbacks",
   "position-try-order",
   "position-visibility",
+  "timeline-scope",
+  "app-region",
+  "-webkit-app-region",
+  "text-security",
+  "-webkit-text-security",
   "behavior",
   "-moz-binding",
+  "css-text",
 ]);
 
-const STYLE_PROP_KEY_RE = /^(?:--[A-Za-z0-9_-]{1,58}|[A-Za-z][A-Za-z0-9-]{0,59})$/;
+/** Explicit pseudo-element allowlist (defeats `::picker(select)`, `::view-transition*`, `::backdrop`, etc.). */
+export const ALLOWED_PSEUDO_ELEMENTS: ReadonlySet<string> = new Set([
+  "before",
+  "after",
+  "placeholder",
+  "marker",
+  "selection",
+  "first-line",
+  "first-letter",
+]);
+
+const STYLE_PROP_KEY_RE =
+  /^(?:--[A-Za-z0-9_-]{1,58}|-(?:webkit|moz|ms|o)-[A-Za-z][A-Za-z0-9-]{0,50}|[A-Za-z][A-Za-z0-9-]{0,59})$/i;
 const LOCAL_HASH_REF_RE = /^#([A-Za-z_][A-Za-z0-9_-]{0,63})$/;
 const LOCAL_URL_FUNC_RE = /^url\(\s*['"]?#([A-Za-z_][A-Za-z0-9_-]{0,63})['"]?\s*\)$/i;
 const LOCAL_URL_GLOBAL_RE = /url\(\s*['"]?#([A-Za-z_][A-Za-z0-9_-]{0,63})['"]?\s*\)/gi;
 
-function toKebabCssProp(prop: string): string {
-  if (prop.startsWith("--")) return prop.toLowerCase();
+function normalizeCssProp(prop: string, allowCamelCase: boolean): string {
+  if (!allowCamelCase || prop.includes("-")) return prop.toLowerCase();
   return prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`).toLowerCase();
 }
 
-export function isForbiddenCssProperty(prop: string): boolean {
-  const kebab = toKebabCssProp(prop);
+export function isForbiddenCssProperty(prop: string, allowCamelCase = true): boolean {
+  const kebab = normalizeCssProp(prop, allowCamelCase);
   if (FORBIDDEN_CSS_PROPERTIES.has(kebab)) return true;
-  if (kebab.startsWith("-webkit-view-transition") || kebab.startsWith("position-try-")) return true;
+  if (
+    kebab.startsWith("-webkit-view-transition") ||
+    kebab.startsWith("position-try-") ||
+    kebab.endsWith("-text-security")
+  ) {
+    return true;
+  }
   return false;
 }
 
 /**
  * Returns `true` if a CSS declaration or value is unsafe (escapes outside strings,
  * unterminated/unbalanced tokens, script/at-rule injection, remote resource functions,
- * or non-inline / non-local `url(...)`).
+ * forbidden identifier values like `base-select`, or non-inline / non-local `url(...)`).
  */
 export function hasUnsafeCssValue(value: string, allowLocalHash = true): boolean {
   const shape = cssShape(value);
   if (shape.escapeOutsideString || shape.unterminated || shape.unbalanced) return true;
   const found = cssResources(value);
-  if (found.script || found.atRule || found.resourceFunction) return true;
+  if (found.script || found.atRule || found.resourceFunction || found.forbiddenValue) return true;
   return found.urls.some((target) => {
     if (allowLocalHash && LOCAL_HASH_REF_RE.test(target)) return false;
     return inlineImage(target) === undefined;
@@ -375,7 +623,8 @@ export function renameAnimations(
   prefix: string,
 ): string {
   if (names.length === 0) return value;
-  return value.replace(/[A-Za-z_][\w-]*/g, (word) => (names.includes(word) ? `${prefix}${word}` : word));
+  const set = new Set(names);
+  return value.replace(/[A-Za-z_][\w-]*/g, (word) => (set.has(word) ? `${prefix}${word}` : word));
 }
 
 export interface SanitizeStyleOptions {
@@ -431,7 +680,7 @@ export function sanitizeStyleObject(
       dropped.push(k);
       continue;
     }
-    if (!STYLE_PROP_KEY_RE.test(k) || isForbiddenCssProperty(k)) {
+    if (!STYLE_PROP_KEY_RE.test(k) || isForbiddenCssProperty(k, true)) {
       dropped.push(k);
       continue;
     }
@@ -440,7 +689,7 @@ export function sanitizeStyleObject(
       else dropped.push(k);
       continue;
     }
-    if (typeof val !== "string" || val.length > MAX_STYLE_VALUE_CHARS) {
+    if (typeof val !== "string" || val.length > MAX_STYLE_VALUE_CHARS || /[;!]/.test(val)) {
       dropped.push(k);
       continue;
     }
@@ -478,8 +727,8 @@ export interface ScopedCss {
 const NESTING_AT_RULES_RE = /^@(media|supports|container)\b/i;
 const MAX_CSS_NESTING_DEPTH = 8;
 const KEYFRAMES_RE = /^@(?:-webkit-)?keyframes\s+([A-Za-z_][\w-]*)\s*$/i;
-const FORBIDDEN_PSEUDO_RE = /::(?:view-transition(?:-group|-image-pair|-old|-new)?|backdrop)\b/i;
 const LAYER_GUEST_PRELUDE_RE = /^@layer\s+sprout-guest$/i;
+const LAYER_ORDER_STMT_RE = /^@layer\s+sprout-host\s*,\s*sprout-guest$/i;
 
 interface CssRule {
   readonly prelude: string;
@@ -501,7 +750,7 @@ function topLevelRules(text: string, stats?: { droppedCount: number }): CssRule[
       const ch = text[k]!;
       if (quote) {
         if (ch === "\\") k++;
-        else if (ch === quote) quote = "";
+        else if (isNewline(ch) || ch === quote) quote = "";
       } else if (ch === '"' || ch === "'") {
         quote = ch;
       } else if (ch === ";" && semicolon < 0) {
@@ -513,7 +762,8 @@ function topLevelRules(text: string, stats?: { droppedCount: number }): CssRule[
       }
     }
     if (semicolon >= 0) {
-      if (stats && text.slice(i, semicolon).trim().length > 0) stats.droppedCount++;
+      const stmt = text.slice(i, semicolon).trim();
+      if (stats && stmt.length > 0 && !LAYER_ORDER_STMT_RE.test(stmt)) stats.droppedCount++;
       i = semicolon + 1;
       continue;
     }
@@ -529,7 +779,7 @@ function topLevelRules(text: string, stats?: { droppedCount: number }): CssRule[
       const ch = text[j]!;
       if (quote) {
         if (ch === "\\") j++;
-        else if (ch === quote) quote = "";
+        else if (isNewline(ch) || ch === quote) quote = "";
       } else if (ch === '"' || ch === "'") {
         quote = ch;
       } else if (ch === "{") {
@@ -557,7 +807,7 @@ function splitOutside(text: string, separator: string): string[] {
     const ch = text[i]!;
     if (quote) {
       if (ch === "\\") i++;
-      else if (ch === quote) quote = "";
+      else if (isNewline(ch) || ch === quote) quote = "";
     } else if (ch === '"' || ch === "'") {
       quote = ch;
     } else if (ch === "(" || ch === "[" || ch === "{") {
@@ -571,6 +821,39 @@ function splitOutside(text: string, separator: string): string[] {
   }
   out.push(text.slice(start));
   return out.map((part) => part.trim()).filter(Boolean);
+}
+
+/**
+ * Verifies that every `::pseudo` in a selector (outside strings and `[...]`) is in the
+ * strict non-functional `ALLOWED_PSEUDO_ELEMENTS` allowlist.
+ */
+function hasOnlyAllowedPseudoElements(selector: string): boolean {
+  let quote = "";
+  let brackets = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote || isNewline(ch)) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "[") {
+      brackets++;
+    } else if (ch === "]") {
+      brackets = Math.max(0, brackets - 1);
+    } else if (brackets === 0 && ch === ":" && selector[i + 1] === ":") {
+      let j = i + 2;
+      while (j < selector.length && isIdentChar(selector[j])) j++;
+      const name = selector.slice(i + 2, j).toLowerCase();
+      if (!name || selector[j] === "(" || !ALLOWED_PSEUDO_ELEMENTS.has(name)) {
+        return false;
+      }
+      i = j - 1;
+    }
+  }
+  return true;
 }
 
 function renameSelectorClassesAndIds(
@@ -624,14 +907,21 @@ function scopeSingleSelector(
   classOf?: (name: string) => string,
   idScope?: (id: string) => string,
 ): string | null {
-  if (FORBIDDEN_PSEUDO_RE.test(cssPlain(rawSelector))) return null;
+  if (!hasOnlyAllowedPseudoElements(rawSelector)) return null;
   const selector = renameSelectorClassesAndIds(rawSelector, classOf, idScope);
-  if (!scopeClass) return selector;
-  const rooted = selector.replace(/^(?::root|html|body)\b/i, "").trim();
-  if (rooted !== selector.trim()) {
-    return rooted ? `.${scopeClass} ${rooted}` : `.${scopeClass}`;
+  const trimmed = selector.trim();
+  if (!trimmed) return null;
+  // Never emit root sibling combinators (`:root ~ *`, `html + div`, `body ~ *`).
+  const rootedMatch = /^(?::root|html|body)\b/i.exec(trimmed);
+  if (rootedMatch) {
+    const rooted = trimmed.slice(rootedMatch[0].length).trim();
+    if (rooted.startsWith("~") || rooted.startsWith("+")) return null;
+    if (!scopeClass) return trimmed;
+    if (!rooted) return `.${scopeClass}`;
+    return `.${scopeClass} ${rooted}`;
   }
-  return `.${scopeClass} ${selector}`;
+  if (!scopeClass) return trimmed;
+  return `.${scopeClass} ${trimmed}`;
 }
 
 function selectorIsWhole(prelude: string): boolean {
@@ -657,7 +947,7 @@ function sanitizeDeclarations(
     const rawValue = rawDecl.slice(colon + 1).trim();
     if (
       !STYLE_PROP_KEY_RE.test(property) ||
-      isForbiddenCssProperty(property) ||
+      isForbiddenCssProperty(property, false) ||
       !rawValue ||
       hasUnsafeCssValue(rawValue, true)
     ) {
@@ -671,9 +961,10 @@ function sanitizeDeclarations(
     if (prefix && /^(?:-webkit-)?animation(?:-name)?$/i.test(property)) {
       val = renameAnimations(val, names, prefix);
     }
-    kept.push(`${property}: ${val}`);
+    const outProp = property.startsWith("--") ? property : property.toLowerCase();
+    kept.push(`${outProp}:${val}`);
   }
-  return kept.join("; ");
+  return kept.join(";");
 }
 
 function collectKeyframesFromRules(rules: readonly CssRule[], into: string[], depth = 0): void {
@@ -696,8 +987,19 @@ function rewriteRules(
   classOf?: (name: string) => string,
   idScope?: (id: string) => string,
   depth = 0,
+  maxOutputChars?: number,
 ): string {
   const out: string[] = [];
+  let totalLen = 0;
+  const pushRule = (chunk: string) => {
+    const added = out.length > 0 ? chunk.length + 1 : chunk.length;
+    if (maxOutputChars !== undefined && totalLen + added > maxOutputChars) {
+      stats.droppedCount++;
+      return;
+    }
+    out.push(chunk);
+    totalLen += added;
+  };
   for (const rule of rules) {
     const kf = KEYFRAMES_RE.exec(rule.prelude);
     if (kf) {
@@ -708,10 +1010,10 @@ function rewriteRules(
           continue;
         }
         const decls = sanitizeDeclarations(step.body, names, prefix, idScope, stats);
-        if (decls) steps.push(`${step.prelude} { ${decls} }`);
+        if (decls) steps.push(`${step.prelude}{${decls}}`);
       }
       if (steps.length > 0) {
-        out.push(`@keyframes ${prefix}${kf[1]!} { ${steps.join(" ")} }`);
+        pushRule(`@keyframes ${prefix}${kf[1]!}{${steps.join("")}}`);
       }
     } else if (rule.prelude.startsWith("@")) {
       if (
@@ -729,7 +1031,7 @@ function rewriteRules(
           idScope,
           depth + 1,
         );
-        if (inner) out.push(`${rule.prelude} { ${inner} }`);
+        if (inner) pushRule(`${rule.prelude}{${inner}}`);
       } else {
         stats.droppedCount++;
       }
@@ -742,7 +1044,7 @@ function rewriteRules(
       }
       const decls = sanitizeDeclarations(rule.body, names, prefix, idScope, stats);
       if (selectors.length > 0 && decls) {
-        out.push(`${selectors.join(", ")} { ${decls} }`);
+        pushRule(`${selectors.join(",")}{${decls}}`);
       }
     } else {
       stats.droppedCount++;
@@ -751,13 +1053,20 @@ function rewriteRules(
   return out.join("\n");
 }
 
+function stripClosingStyleTags(text: string): string {
+  let out = text;
+  while (/<\/?style/i.test(out)) {
+    out = out.replace(/<\/?style/gi, "");
+  }
+  return out;
+}
+
 function preprocessStyleText(text: string, stats?: { droppedCount: number }): CssRule[] {
   const truncated = text.length > MAX_STYLE_TEXT;
   if (truncated && stats) stats.droppedCount++;
-  const source = text
-    .slice(0, MAX_STYLE_TEXT)
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
-    .replace(/<\/?style/gi, "");
+  const source = stripClosingStyleTags(
+    stripCssCommentsOutsideStrings(text.slice(0, MAX_STYLE_TEXT)),
+  );
   const rules = topLevelRules(source, stats);
   if (rules.length === 1 && LAYER_GUEST_PRELUDE_RE.test(rules[0]!.prelude)) {
     return topLevelRules(rules[0]!.body, stats);
@@ -778,7 +1087,7 @@ export function extractStyleKeyframes(text: string): string[] {
 /**
  * Sanitizes and scopes a guest `<style>` block into `.scopeClass` with prefixed IDs, classes,
  * and `@keyframes`. Passing `scopeClass = ""` and `prefix = ""` sanitizes CSS into canonical
- * logical form (used by `sanitizeV2Frame` so cached snapshots remain portable across mounts).
+ * logical form (guaranteed <= `MAX_STYLE_TEXT` and idempotent for `validateVNodeTree`).
  */
 export function scopeCss(
   text: string,
@@ -792,6 +1101,16 @@ export function scopeCss(
   const keyframes: string[] = [];
   collectKeyframesFromRules(rules, keyframes);
   const effectiveIdScope = idScope ?? (prefix ? (id: string) => `${prefix}${id}` : undefined);
-  const css = rewriteRules(rules, scopeClass, keyframes, prefix, stats, classOf, effectiveIdScope);
+  const css = rewriteRules(
+    rules,
+    scopeClass,
+    keyframes,
+    prefix,
+    stats,
+    classOf,
+    effectiveIdScope,
+    0,
+    scopeClass ? undefined : MAX_STYLE_TEXT,
+  );
   return { css, keyframes, droppedCount: stats.droppedCount };
 }

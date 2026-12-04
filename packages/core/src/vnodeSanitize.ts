@@ -19,12 +19,15 @@ import {
   FORBIDDEN_IDENTIFIER_NAMES,
   ID_LIST_HTML_ATTRS,
   MAX_STYLE_TEXT,
+  MAX_SVG_USE_EXPANDED,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
   MAX_VNODE_KEYS_PER_MAP,
+  NAME_SCOPED_HTML_TAGS,
   SVG_FRAGMENT_REF_TAGS,
   TEXT_ONLY_HTML_TAGS,
   VOID_HTML_TAGS,
+  findUnsafeSvgUseNodes,
   hasLoneSurrogate,
   inlineImage,
   isSafeHtmlAttrKey,
@@ -574,6 +577,11 @@ export function sanitizeV2Frame(
         addDiag("STYLE_DROPPED", `Dropped unsafe or forbidden CSS rule in "<style>"`, rawId);
       }
       if (!cleaned.css.trim()) return null;
+      if (totalTextChars + cleaned.css.length > maxFrameTextChars) {
+        addDiag("TREE_LIMIT", `Stylesheet exceeded frame text budget (${maxFrameTextChars} chars)`, rawId);
+        return null;
+      }
+      totalTextChars += cleaned.css.length;
       return { id: rawId, tag: "style", children: [cleaned.css] };
     }
 
@@ -660,6 +668,19 @@ export function sanitizeV2Frame(
             }
             continue;
           }
+          if (k === "name") {
+            if (!NAME_SCOPED_HTML_TAGS.has(rawTag)) {
+              addDiag("PROP_DROPPED", `Dropped disallowed name attribute on <${rawTag}>`, rawId);
+              continue;
+            }
+            const scoped = typeof v === "string" ? scopeElementId(scopePrefix, v) : null;
+            if (scoped) {
+              setCleanProp("name", scoped);
+            } else {
+              addDiag("PROP_DROPPED", `Dropped invalid name on <${rawTag}>`, rawId);
+            }
+            continue;
+          }
           if (ID_LIST_HTML_ATTRS.has(k)) {
             if (typeof v === "string") {
               const cleanIds = scopeIdList(v, scopePrefix);
@@ -703,7 +724,12 @@ export function sanitizeV2Frame(
               if (options.resolveResource) {
                 const candidate = guestResourceUrl(trimmed, options.resourcePolicy);
                 if (candidate) {
-                  const resolved = options.resolveResource(candidate, "image");
+                  let resolved: string | null | undefined;
+                  try {
+                    resolved = options.resolveResource(candidate, "image");
+                  } catch {
+                    resolved = null;
+                  }
                   const safe = checkResolvedResource(resolved, "image", options.resourcePolicy);
                   if (safe) {
                     setCleanProp("src", safe);
@@ -951,6 +977,51 @@ export function sanitizeV2Frame(
     }
     const clean = walk(item, 0, false, null, []);
     if (clean !== null) root.push(clean);
+  }
+
+  // Prune any nested/cyclic/over-limit SVG `<use>` references across the card so emitted frames
+  // cannot trigger exponential SVG expansion bombs and always pass `validateVNodeTree`.
+  const useCheck = findUnsafeSvgUseNodes(root);
+  if (useCheck.count > 0) {
+    addDiag(
+      "TREE_LIMIT",
+      `Dropped ${useCheck.count} unsafe SVG <use> reference(s) (nested or exceeding ${MAX_SVG_USE_EXPANDED} expanded nodes)`,
+    );
+    const pruneUnsafeUses = (list: ProtocolVNode[]): ProtocolVNode[] => {
+      const next: ProtocolVNode[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i]!;
+        if (typeof entry === "string") {
+          next.push(entry);
+          continue;
+        }
+        if (useCheck.unsafe.has(entry)) continue;
+        let updated: ProtocolVElement = entry;
+        if (entry.children) {
+          const nextKids = pruneUnsafeUses(entry.children as ProtocolVNode[]);
+          if (nextKids.length !== entry.children.length || nextKids.some((c, idx) => c !== entry.children![idx])) {
+            updated = { ...updated, children: nextKids };
+          }
+        }
+        if (entry.slots) {
+          let slotsChanged = false;
+          const nextSlots: Record<string, readonly ProtocolVNode[]> = {};
+          for (const [sn, sl] of Object.entries(entry.slots)) {
+            const pruned = pruneUnsafeUses(sl as ProtocolVNode[]);
+            if (pruned.length !== sl.length || pruned.some((c, idx) => c !== sl[idx])) {
+              slotsChanged = true;
+            }
+            nextSlots[sn] = pruned;
+          }
+          if (slotsChanged) updated = { ...updated, slots: nextSlots };
+        }
+        next.push(updated);
+      }
+      return next;
+    };
+    const prunedRoot = pruneUnsafeUses(root);
+    root.length = 0;
+    root.push(...prunedRoot);
   }
 
   const safeRevision =

@@ -35,6 +35,7 @@ import {
   MAX_STAGE_NAME_CHARS,
   formatStageConfirmTitle,
   formatStageFallbackAction,
+  quoteHostToken,
   sanitizeHostDisplayText,
 } from "./hostText";
 
@@ -101,12 +102,12 @@ export function formatRejectCodeMessage(
   ctx: RejectMessageContext = {},
 ): string {
   if (code === "stage_locked") {
-    const who = sanitizeHostDisplayText(ctx.closedBy, MAX_HOST_NAME_CHARS);
+    const who = quoteHostToken(ctx.closedBy, MAX_HOST_NAME_CHARS, locale);
     if (locale === "zh") {
       if (who) {
         return ctx.isPoll
-          ? `${who} 截止了投票，你的选择没有计入。`
-          : `${who} 已截止，你的更改没有计入。`;
+          ? `${who}截止了投票，你的选择没有计入。`
+          : `${who}已截止，你的更改没有计入。`;
       }
       return ctx.isPoll ? "投票已截止，你的选择没有计入。" : "已截止，你的更改没有计入。";
     }
@@ -411,34 +412,6 @@ const TRANSPORT_ROW: CSSProperties = {
   backgroundColor: "var(--sprout-bg-raised, rgba(180,83,9,0.06))",
 };
 
-const INLINE_REMOVED_ROW: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 6,
-  padding: "6px 8px",
-  fontSize: 12,
-  lineHeight: 1.4,
-  borderRadius: 6,
-  color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
-  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.05))",
-};
-
-const INLINE_CONFLICT_ROW: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: 8,
-  marginTop: 6,
-  padding: "6px 10px",
-  fontSize: 12,
-  lineHeight: 1.4,
-  borderRadius: 6,
-  color: "var(--sprout-fg-muted, #475569)",
-  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
-  border: "1px solid var(--sprout-border, rgba(128,128,128,0.25))",
-};
-
 const TRANSPARENCY_ROW: CSSProperties = {
   display: "flex",
   flexWrap: "wrap",
@@ -447,6 +420,7 @@ const TRANSPARENCY_ROW: CSSProperties = {
   fontSize: 12,
   lineHeight: 1.4,
   color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
+  backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
   borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.2))",
 };
 
@@ -505,7 +479,7 @@ const DIALOG_PANEL: CSSProperties = {
   boxShadow: "0 12px 32px rgba(0,0,0,0.2)",
 };
 
-/** Inline host placeholder spliced into the removed item's exact list position (`Removed · Undo`). */
+/** Full-bleed out-of-box host row for delayed `list.remove` (`已移除「项名」· 撤销`). */
 export function DefaultInlineRemoved({
   item,
   locale,
@@ -517,41 +491,44 @@ export function DefaultInlineRemoved({
   readonly readOnly?: boolean;
   readonly onUndo: (opId: string) => void;
 }): ReactNode {
+  const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
+  const label = itemQ
+    ? locale === "zh"
+      ? `已移除${itemQ}`
+      : `Removed ${itemQ}`
+    : locale === "zh"
+      ? "已移除一项"
+      : "Removed an item";
   return (
     <div
       key={`rm_${item.opId}`}
       data-sprout-delayed-remove={item.opId}
-      data-sprout-inline-remove=""
       role="status"
-      style={INLINE_REMOVED_ROW}
+      style={{ ...NEUTRAL_ROW, borderTop: "none" }}
       onClick={(e) => e.stopPropagation()}
     >
-      <span>{locale === "zh" ? "已移除" : "Removed"}</span>
+      <span>{label}</span>
       {!readOnly ? (
-        <>
-          <span aria-hidden="true">·</span>
-          <button
-            type="button"
-            data-sprout-undo-remove={item.opId}
-            style={{ ...BTN_GHOST, padding: "0 4px", fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onUndo(item.opId);
-            }}
-          >
-            {locale === "zh" ? "撤销" : "Undo"}
-          </button>
-        </>
+        <button
+          type="button"
+          data-sprout-undo-remove={item.opId}
+          style={BTN_NEUTRAL}
+          onClick={(e) => {
+            e.stopPropagation();
+            onUndo(item.opId);
+          }}
+        >
+          {locale === "zh" ? "撤销" : "Undo"}
+        </button>
       ) : null}
     </div>
   );
 }
 
 /**
- * Inline host conflict row rendered directly beneath the conflicting input control.
- * Truncates long remote values to a single line via CSS ellipsis (click to toggle full text)
- * with two equal neutral buttons (`Use mine` / `用我的` and `Use {name}'s` / `用 {name} 的`
- * or `Use the new one` / `用新的` when unnamed). In read-only mode, buttons are omitted.
+ * Full-bleed out-of-box host conflict row rendered strictly outside `[data-sprout-content]`.
+ * Sanitizes, truncates, and quotes item name (<= 48), other person's name (<= 40), and remote
+ * value (<= 200) so untrusted content can never impersonate host phrasing.
  */
 export function DefaultInlineConflict({
   conflict,
@@ -569,21 +546,28 @@ export function DefaultInlineConflict({
   const conflictKey = `${conflict.state}:${conflict.conflict.currentSeq}`;
   const [expandedKey, setExpandedKey] = useState("");
   const expanded = expandedKey === conflictKey;
-  const remoteVal = formatConflictValue(conflict.conflict.currentValue);
-  const otherName = sanitizeHostDisplayText(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS);
+  const itemQ = quoteHostToken(conflict.itemLabel || conflict.state, MAX_STAGE_NAME_CHARS, locale);
+  const remoteClean = formatConflictValue(conflict.conflict.currentValue);
+  const remoteQ = locale === "zh" ? `「${remoteClean}」` : `"${remoteClean}"`;
+  const otherQ = quoteHostToken(conflict.conflict.updatedBy, MAX_HOST_NAME_CHARS, locale);
 
-  const summary = otherName
+  const changePhrase = otherQ
     ? locale === "zh"
-      ? `${otherName} 刚把它改成了「${remoteVal}」`
-      : `${otherName} just changed this to "${remoteVal}"`
+      ? `${otherQ}刚改成${remoteQ}`
+      : `${otherQ} just changed this to ${remoteQ}`
     : locale === "zh"
-      ? `刚被改成了「${remoteVal}」`
-      : `Just changed to "${remoteVal}"`;
-
-  const theirsLabel = otherName
+      ? `刚被改成${remoteQ}`
+      : `Just changed to ${remoteQ}`;
+  const summary = itemQ
     ? locale === "zh"
-      ? `用 ${otherName} 的`
-      : `Use ${otherName}'s`
+      ? `${itemQ}：${changePhrase}`
+      : `${itemQ}: ${changePhrase}`
+    : changePhrase;
+
+  const theirsLabel = otherQ
+    ? locale === "zh"
+      ? `用${otherQ}的`
+      : `Use ${otherQ}'s`
     : locale === "zh"
       ? "用新的"
       : "Use the new one";
@@ -591,10 +575,9 @@ export function DefaultInlineConflict({
   return (
     <div
       data-sprout-conflict=""
-      data-sprout-inline-conflict=""
       data-conflict-state={conflict.state}
       role="status"
-      style={INLINE_CONFLICT_ROW}
+      style={{ ...NEUTRAL_ROW, borderTop: "none" }}
       onClick={(e) => e.stopPropagation()}
     >
       <button
@@ -652,14 +635,14 @@ export function DefaultInlineConflict({
   );
 }
 
+const MAX_VISIBLE_HOST_ROWS = 3;
+
 /**
- * Accessible zero-dependency default host chrome implementing Kirby's `raft-design#1608` rules:
- * - Irreversible `stage.advance`: modal dialog (`role="alertdialog"`) with question-form 2-line title,
- *   plain consequence, action-named primary button, and host `sourceFooter` attribution (closed when read-only).
- * - Rule rejections: neutral gray, `role="status"`, single line, no toast (`conflict` never routed here).
- * - Transport failures: amber/orange + per-op Retry (same `opId`); Retry omitted while read-only.
- * - Fallback conflict / delayed-remove rows ONLY when unanchored (same styling as inline rows).
- * - Transparency row: read visibility, honest anonymity phrasing, and agent wake logs (`foreground-hint`).
+ * Accessible zero-dependency default host chrome implementing `raft-design#1616`:
+ * - ALL host status/action rows render strictly outside `[data-sprout-content]` on full-bleed
+ *   `--sprout-bg-raised` strips, one item per row, with item/actor/value sanitized & quoted.
+ * - When more than 3 status/action rows are active simultaneously, rows past the first 3 fold
+ *   behind a clickable `"还有 N 项"` / `"N more"` row.
  */
 export function DefaultHostChrome({
   locale,
@@ -681,6 +664,7 @@ export function DefaultHostChrome({
   onConfirmStage,
   onCancelStage,
 }: HostChromeRenderProps): ReactNode {
+  const [showAllRows, setShowAllRows] = useState(false);
   const resolvedRule =
     ruleRejection !== undefined
       ? ruleRejection
@@ -723,6 +707,86 @@ export function DefaultHostChrome({
   const confirmActionLabel = activeStageConfirm
     ? formatStageFallbackAction(activeStageConfirm.targetStage, locale)
     : "";
+
+  const statusRows: ReactNode[] = [];
+  for (const item of delayedRemoves) {
+    statusRows.push(
+      <DefaultInlineRemoved
+        key={`rm_${item.opId}`}
+        item={item}
+        locale={locale}
+        readOnly={readOnly}
+        onUndo={onUndoDelayedRemove}
+      />,
+    );
+  }
+  for (const c of resolvedConflicts) {
+    statusRows.push(
+      <DefaultInlineConflict
+        key={`cf_${c.state}`}
+        conflict={c}
+        locale={locale}
+        readOnly={readOnly}
+        onUseMine={() => onConflictKeepMine(c.state)}
+        onUseTheirs={() => onConflictUseTheirs(c.state)}
+      />,
+    );
+  }
+  if (resolvedRule) {
+    const itemQ = quoteHostToken(resolvedRule.itemLabel || resolvedRule.state, MAX_STAGE_NAME_CHARS, locale);
+    const ruleText = itemQ
+      ? locale === "zh"
+        ? `${itemQ}：${resolvedRule.message}`
+        : `${itemQ}: ${resolvedRule.message}`
+      : resolvedRule.message;
+    statusRows.push(
+      <div
+        key={`rule_${resolvedRule.code}_${resolvedRule.state}`}
+        data-sprout-rejection=""
+        data-rejection-kind="rule"
+        data-reject-code={resolvedRule.code}
+        role="status"
+        style={{ ...NEUTRAL_ROW, borderTop: "none" }}
+      >
+        <span>{ruleText}</span>
+      </div>,
+    );
+  }
+  for (const item of resolvedTransports) {
+    const itemQ = quoteHostToken(item.itemLabel || item.state, MAX_STAGE_NAME_CHARS, locale);
+    const transportText = itemQ
+      ? locale === "zh"
+        ? `${itemQ}：${item.message}`
+        : `${itemQ}: ${item.message}`
+      : item.message;
+    statusRows.push(
+      <div
+        key={`tr_${item.retryOp.opId}`}
+        data-sprout-rejection=""
+        data-rejection-kind="transport"
+        data-op-id={item.retryOp.opId}
+        role="status"
+        style={{ ...TRANSPORT_ROW, borderTop: "none" }}
+      >
+        <span>{transportText}</span>
+        {!readOnly ? (
+          <button
+            type="button"
+            data-sprout-retry={item.retryOp.opId}
+            style={BTN_NEUTRAL}
+            onClick={() => onRetryTransport(item.retryOp.opId)}
+          >
+            {locale === "zh" ? "重试" : "Retry"}
+          </button>
+        ) : null}
+      </div>,
+    );
+  }
+
+  const needsFold = statusRows.length > MAX_VISIBLE_HOST_ROWS;
+  const expanded = showAllRows && needsFold;
+  const visibleRows = needsFold && !expanded ? statusRows.slice(0, MAX_VISIBLE_HOST_ROWS) : statusRows;
+  const hiddenCount = statusRows.length - visibleRows.length;
 
   return (
     <>
@@ -775,6 +839,7 @@ export function DefaultHostChrome({
                 padding: "8px 16px",
                 fontSize: 12,
                 color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
+                backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
                 borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.22))",
               }}
             >
@@ -785,63 +850,27 @@ export function DefaultHostChrome({
         </div>
       ) : null}
 
-      {delayedRemoves.map((item) => (
-        <div key={item.opId} style={{ padding: "4px 12px" }}>
-          <DefaultInlineRemoved
-            item={item}
-            locale={locale}
-            readOnly={readOnly}
-            onUndo={onUndoDelayedRemove}
-          />
-        </div>
-      ))}
+      {visibleRows}
 
-      {resolvedConflicts.map((c) => (
-        <div key={c.state} style={{ padding: "4px 12px" }}>
-          <DefaultInlineConflict
-            conflict={c}
-            locale={locale}
-            readOnly={readOnly}
-            onUseMine={() => onConflictKeepMine(c.state)}
-            onUseTheirs={() => onConflictUseTheirs(c.state)}
-          />
-        </div>
-      ))}
-
-      {resolvedRule ? (
-        <div
-          data-sprout-rejection=""
-          data-rejection-kind="rule"
-          data-reject-code={resolvedRule.code}
-          role="status"
-          style={{ ...NEUTRAL_ROW, borderTop: "none" }}
-        >
-          <span>{resolvedRule.message}</span>
+      {needsFold ? (
+        <div style={{ ...NEUTRAL_ROW, borderTop: "none", justifyContent: "flex-start" }}>
+          <button
+            type="button"
+            data-sprout-host-more=""
+            aria-expanded={expanded}
+            style={{ ...BTN_GHOST, padding: 0, fontWeight: 600, color: "var(--sprout-fg, inherit)" }}
+            onClick={() => setShowAllRows((v) => !v)}
+          >
+            {expanded
+              ? locale === "zh"
+                ? "收起"
+                : "Show less"
+              : locale === "zh"
+                ? `还有 ${hiddenCount} 项`
+                : `${hiddenCount} more`}
+          </button>
         </div>
       ) : null}
-
-      {resolvedTransports.map((item) => (
-        <div
-          key={item.retryOp.opId}
-          data-sprout-rejection=""
-          data-rejection-kind="transport"
-          data-op-id={item.retryOp.opId}
-          role="status"
-          style={{ ...TRANSPORT_ROW, borderTop: "none" }}
-        >
-          <span>{item.message}</span>
-          {!readOnly ? (
-            <button
-              type="button"
-              data-sprout-retry={item.retryOp.opId}
-              style={BTN_NEUTRAL}
-              onClick={() => onRetryTransport(item.retryOp.opId)}
-            >
-              {locale === "zh" ? "重试" : "Retry"}
-            </button>
-          ) : null}
-        </div>
-      ))}
 
       {hasTransparency ? (
         <div data-sprout-transparency-list="" style={{ ...TRANSPARENCY_ROW, borderTop: "none" }}>

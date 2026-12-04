@@ -17,6 +17,7 @@ import {
   formatCanonicalNumber,
   formatSharedStateForAgent,
   generateOrderKey,
+  findUnsafeSvgUseNodes,
   hasLoneSurrogate,
   hasPersonalizedVisibility,
   inlineImage,
@@ -27,6 +28,7 @@ import {
   renderPlainTextFallback,
   sanitizeStyleObject,
   scopeCss,
+  scopeStyleChildren,
   snapshotVNodeList,
   snapshotVNodeTree,
   toWireOp,
@@ -781,15 +783,15 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       "sp_r1_",
       (c) => `sp_r1_c-${c}`,
     );
-    expect(scoped.css).toContain(".sp_r1_root { --accent: #2563eb }");
+    expect(scoped.css).toContain(".sp_r1_root{--accent:#2563eb}");
     expect(scoped.css).toContain(".sp_r1_root .sp_r1_c-card");
     expect(scoped.css).toContain("url(#sp_r1_grad)");
-    expect(scoped.css).toContain("animation: sp_r1_pulse 1s ease");
+    expect(scoped.css).toContain("animation:sp_r1_pulse 1s ease");
     expect(scoped.css).toContain("@keyframes sp_r1_pulse");
-    expect(scoped.css).toContain(".sp_r1_root #sp_r1_sec { padding: 8px }");
-    expect(scoped.css).toContain("@container sprout-card (max-width: 400px) { .sp_r1_root .sp_r1_c-card { gap: 4px } }");
-    expect(scoped.css).toContain(".sp_r1_root .sp_r1_c-nest { color: green }");
-    expect(scoped.css).not.toContain("background: blue");
+    expect(scoped.css).toContain(".sp_r1_root #sp_r1_sec{padding:8px}");
+    expect(scoped.css).toContain("@container sprout-card (max-width: 400px){.sp_r1_root .sp_r1_c-card{gap:4px}}");
+    expect(scoped.css).toContain(".sp_r1_root .sp_r1_c-nest{color:green}");
+    expect(scoped.css).not.toContain("background:blue");
     expect(scoped.css).not.toContain("@import");
     expect(scoped.css).not.toContain("@font-face");
     expect(scoped.css).not.toContain("@property");
@@ -799,9 +801,85 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(scoped.css).not.toContain("position-try");
     expect(scoped.css).not.toContain("backdrop");
     expect(scoped.css).not.toContain("evil.test");
-    expect(scoped.css).toContain('.sp_r1_root a { content: "}" }');
-    expect(scoped.css).toContain(".sp_r1_root { position: fixed; top: 0 }");
+    expect(scoped.css).toContain('.sp_r1_root a{content:"}"}');
+    expect(scoped.css).toContain(".sp_r1_root{position:fixed;top:0}");
     expect(scoped.droppedCount).toBeGreaterThan(0);
+
+    // Round-2 security regressions (Tenny PR #38 must-fix #1-#5 + should-fix):
+    // #1: string-comment masking (`"/*"`, `"\2f*"`, `"/\*"`) CANNOT hide following `url(...)` or `image-set(...)`
+    expect(scopeCss('li::before{content:"\\2f*" url(http://127.0.0.1:9/x.png)}', "r", "p_").css).toBe("");
+    expect(scopeCss('li{list-style:"/\\*" url(http://127.0.0.1:9/y.png)}', "r", "p_").css).toBe("");
+    expect(scopeCss('a{background:"\\2f*" image-set("http://e/x" 1x)}', "r", "p_").css).toBe("");
+    expect(scopeCss('a{content:"\\2f*"} @import "http://e/x.css";', "r", "p_").css).not.toContain("@import");
+    expect(sanitizeStyleObject({ listStyle: '"/*" url(http://127.0.0.1:9/z.png)' })!.style).toEqual({});
+    // #2: mixed-case forbidden properties in `<style>` & inline `style` + text-security + app-region + timeline-scope + anchor()
+    expect(
+      scopeCss(
+        "a{View-Transition-Name:pwn;VIEW-TRANSITION-NAME:pwn;-webkit-text-security:disc;app-region:drag;-webkit-app-region:drag;timeline-scope:--x;anchor-scope:all;inset-area:top;top:anchor(--h bottom);color:red}",
+        "r",
+        "p_",
+      ).css,
+    ).toBe(".r a{color:red}");
+    expect(
+      sanitizeStyleObject({
+        "View-Transition-Name": "pwn",
+        WebkitTextSecurity: "disc",
+        cssText: "position:fixed",
+        color: "red; view-transition-name: x",
+        animation: "x 1s !important",
+        borderRadius: 8,
+      })!.style,
+    ).toEqual({ borderRadius: 8 });
+    // Vendor-prefixed safe properties work in `<style>` AND pass `validateVNodeTree`
+    const vendorCss = ".clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;-webkit-background-clip:text;overflow:hidden}";
+    expect(scopeCss(vendorCss, "", "").droppedCount).toBe(0);
+    expect(validateVNodeTree({ id: "vs", tag: "style", children: [vendorCss] }, TEST_CATALOG).ok).toBe(true);
+    // #3: `name` dropped on `<form>`/`<img>`, scoped on controls & `<details>`; autoComplete="off" enforced; orphan submit downgraded
+    expect(prepareHtmlRenderProps("form", { name: "getElementById" }, { scopePrefix: "sp_r1_" }).props).toEqual({ autoComplete: "off" });
+    expect(prepareHtmlRenderProps("img", { name: "createElement", src: TINY_PNG }, { scopePrefix: "sp_r1_" }).props.name).toBeUndefined();
+    expect(prepareHtmlRenderProps("input", { type: "radio", name: "plan" }, { scopePrefix: "sp_r1_" }).props).toEqual({
+      type: "radio",
+      name: "sp_r1_plan",
+      autoComplete: "off",
+    });
+    expect(prepareHtmlRenderProps("details", { name: "grp" }, { scopePrefix: "sp_r1_" }).props).toEqual({ name: "sp_r1_grp" });
+    expect(prepareHtmlRenderProps("button", { type: "submit" }, { scopePrefix: "sp_r1_", inForm: false }).props.type).toBe("button");
+    expect(prepareHtmlRenderProps("button", { type: "submit" }, { scopePrefix: "sp_r1_", inForm: true }).props.type).toBe("submit");
+    expect(prepareHtmlRenderProps("div", { "aria-details": "d1", "aria-errormessage": "e1", "aria-flowto": "f1" }, { scopePrefix: "sp_r1_" }).props).toEqual({
+      "aria-details": "sp_r1_d1",
+      "aria-errormessage": "sp_r1_e1",
+      "aria-flowto": "sp_r1_f1",
+    });
+    // #4: SVG `<use>` billion-laughs exponential nesting & wide fanout rejected
+    const useBomb = {
+      id: "svg_b",
+      tag: "svg",
+      children: [
+        {
+          id: "d",
+          tag: "defs",
+          children: [
+            { id: "l0", tag: "g", props: { id: "l0" }, children: [{ id: "r0", tag: "rect" }] },
+            { id: "l1", tag: "g", props: { id: "l1" }, children: [{ id: "u0", tag: "use", props: { href: "#l0" } }] },
+          ],
+        },
+        { id: "u1", tag: "use", props: { href: "#l1" } },
+      ],
+    };
+    expect(findUnsafeSvgUseNodes(useBomb).count).toBeGreaterThan(0);
+    expect(validateVNodeTree(useBomb, TEST_CATALOG).ok).toBe(false);
+    // #5: `<select>` `appearance: base-select` + `::picker(select)` blocked via pseudo-element allowlist & forbidden value
+    expect(scopeCss("select,::picker(select){appearance:base-select} ::picker(select){width:800px;height:600px}", "r", "p_").css).toBe("");
+    expect(scopeCss(".x{--a:base-select;appearance:var(--a)}", "r", "p_").css).not.toContain("base-select");
+    expect(scopeCss(":root ~ *{display:none} html + div{color:red}", "r", "p_").css).toBe("");
+    // Should-fix #3 & #4: 14,970-char stylesheet stays idempotent <= 20 KB; `@layer sprout-host,sprout-guest;` always emitted
+    const longBenign = ".a{color:red}".repeat(1150) + ".z{color:rgb(1,2,3)}";
+    const normLong = scopeCss(longBenign, "", "");
+    expect(normLong.css.length).toBeLessThanOrEqual(20_000);
+    expect(normLong.css).toContain(".z{color:rgb(1,2,3)}");
+    expect(scopeCss(normLong.css, "", "").droppedCount).toBe(0);
+    expect(scopeCss(normLong.css, "", "").css).toBe(normLong.css);
+    expect(scopeStyleChildren([".a{color:red}"], "sp_r1_")).toMatch(/^@layer sprout-host,sprout-guest;\n@layer sprout-guest\{/);
 
     // Inline style sanitization & keyframe renaming
     const cleanStyle = sanitizeStyleObject(
@@ -842,7 +920,12 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     );
     expect(prepText.dropElement).toBe(false);
     expect(prepText.isTextInput).toBe(true);
-    expect(prepText.props).toEqual({ id: "sp_r1_email", className: "sp_r1_c-fld", type: "email" });
+    expect(prepText.props).toEqual({
+      id: "sp_r1_email",
+      className: "sp_r1_c-fld",
+      type: "email",
+      autoComplete: "off",
+    });
 
     // Deeply nested `@media` DoS (> 8 levels) & unterminated comment safely bounded/stripped
     const deepNested = `${"@media all { ".repeat(30)}.a { color: red; }${" }".repeat(30)} /* unterminated`;

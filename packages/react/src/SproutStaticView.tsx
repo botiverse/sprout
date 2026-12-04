@@ -2,22 +2,20 @@
  * Zero-QuickJS static renderer (`<SproutStaticView>`) for Path A cached snapshots,
  * historical cards, and read-only previews. Never imports `@sprout/core` or QuickJS.
  */
-import { useMemo } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { useId, useMemo } from "react";
+import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { isPlainObject as isPlainRecord, isSafeHttpUrl } from "@sprout/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
 } from "@sprout/protocol";
-import { SproutViewContext, nextSvgScopePrefix } from "./context";
+import { SproutViewContext } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
 import type { RenderStaticTreeOptions } from "./renderStaticTree";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import { SproutErrorBoundary, SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type {
-  HostConflictNotice,
-  HostDelayedRemoveItem,
   HostStageHeaderBadge,
   SproutCatalog,
   SproutLocale,
@@ -56,12 +54,8 @@ export interface SproutStaticViewProps {
   readonly pendingStates?: ReadonlySet<string>;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  readonly conflictNodeIds?: ReadonlySet<string>;
   readonly lockedStates?: ReadonlySet<string>;
-  readonly inlineDelayedRemoves?: readonly HostDelayedRemoveItem[];
-  readonly renderInlineRemoved?: (item: HostDelayedRemoveItem) => ReactNode;
-  readonly inlineConflict?: HostConflictNotice | null;
-  readonly inlineConflicts?: readonly HostConflictNotice[];
-  readonly renderInlineConflict?: (conflict: HostConflictNotice) => ReactNode;
   readonly fallbackText?: string;
   readonly onUpdateApp?: () => void;
   readonly locale?: SproutLocale;
@@ -101,13 +95,25 @@ function StaticTreeBody({
   readonly options: RenderStaticTreeOptions;
   readonly fadeIn: boolean;
 }): ReactNode {
-  const elements = renderStaticTree(rootNodes, options);
   return (
     <div
       className={options.scopePrefix ? `${options.scopePrefix}root` : undefined}
       data-sprout-hydrated-fade={fadeIn ? "" : undefined}
+      onKeyDown={(ev: KeyboardEvent<HTMLDivElement>) => {
+        const t = ev.target as Element | null;
+        if (ev.key === "Enter" && t?.tagName === "INPUT" && !t.closest("[data-sprout-content] form")) {
+          ev.preventDefault();
+        }
+      }}
+      onClick={(ev: MouseEvent<HTMLDivElement>) => {
+        const href = (ev.target as Element | null)?.closest?.("a[href]")?.getAttribute("href");
+        if (!href?.startsWith("#")) return;
+        ev.preventDefault();
+        const id = href.slice(1);
+        if (id) ev.currentTarget.querySelector(`[id="${id.replace(/["\\]/g, "\\$&")}"]`)?.scrollIntoView?.({ block: "nearest" });
+      }}
     >
-      {elements}
+      {renderStaticTree(rootNodes, options)}
     </div>
   );
 }
@@ -124,15 +130,11 @@ export function SproutStaticView({
   allowedImageOrigins,
   sourceName,
   sourceIcon,
-  pendingStates,
-  pendingNodeIds,
-  stagePendingNodeIds,
+  pendingStates = EMPTY_SET,
+  pendingNodeIds = EMPTY_SET,
+  stagePendingNodeIds = EMPTY_SET,
+  conflictNodeIds,
   lockedStates,
-  inlineDelayedRemoves,
-  renderInlineRemoved,
-  inlineConflict,
-  inlineConflicts,
-  renderInlineConflict,
   fallbackText,
   onUpdateApp,
   locale = "en",
@@ -143,7 +145,7 @@ export function SproutStaticView({
   ...frameProps
 }: SproutStaticViewProps): ReactNode {
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
-  const scopePrefix = useMemo(() => nextSvgScopePrefix(), []);
+  const scopePrefix = `sp_${useId().replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "") || "0"}_`;
 
   // Defensively validate outer frame/snapshot shapes via data-only reads (malformed/getter input never crashes host).
   const safeFrame = isPlainRecord(frame) ? (frame as Record<string, unknown>) : null;
@@ -160,8 +162,7 @@ export function SproutStaticView({
     const out = new Set<string>();
     try {
       if (!Array.isArray(rawLocked)) return EMPTY_SET;
-      const lim = Math.min(rawLocked.length, 256);
-      for (let i = 0; i < lim; i++) {
+      for (let i = 0, lim = Math.min(rawLocked.length, 256); i < lim; i++) {
         const v = readOwnData(rawLocked, i);
         if (typeof v === "string") out.add(v);
       }
@@ -170,9 +171,6 @@ export function SproutStaticView({
     }
     return out.size > 0 ? out : EMPTY_SET;
   }, [lockedStates, rawLocked]);
-  const resolvedPendingStates = pendingStates ?? EMPTY_SET;
-  const resolvedPendingNodes = pendingNodeIds ?? EMPTY_SET;
-  const resolvedStagePendingNodes = stagePendingNodeIds ?? EMPTY_SET;
 
   const ctxValue = useMemo(
     () => ({
@@ -180,11 +178,12 @@ export function SproutStaticView({
       readOnly: effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
+      scopeClass: `${scopePrefix}root`,
       sourceName,
       sourceIcon,
-      pendingStates: resolvedPendingStates,
-      pendingNodeIds: resolvedPendingNodes,
-      stagePendingNodeIds: resolvedStagePendingNodes,
+      pendingStates,
+      pendingNodeIds,
+      stagePendingNodeIds,
       lockedStates: resolvedLocked,
       linkProps: (href: string, target = "_blank") =>
         effectiveReadOnly || linksHeld || !isSafeHttpUrl(href)
@@ -196,11 +195,12 @@ export function SproutStaticView({
       effectiveReadOnly,
       offlineReadOnly,
       reducedMotion,
+      scopePrefix,
       sourceName,
       sourceIcon,
-      resolvedPendingStates,
-      resolvedPendingNodes,
-      resolvedStagePendingNodes,
+      pendingStates,
+      pendingNodeIds,
+      stagePendingNodeIds,
       resolvedLocked,
       linksHeld,
     ],
@@ -244,13 +244,9 @@ export function SproutStaticView({
     linksHeld,
     scopePrefix,
     allowedImageOrigins,
-    pendingNodeIds: resolvedPendingNodes,
-    stagePendingNodeIds: resolvedStagePendingNodes,
-    inlineDelayedRemoves,
-    renderInlineRemoved,
-    inlineConflict,
-    inlineConflicts,
-    renderInlineConflict,
+    pendingNodeIds,
+    stagePendingNodeIds,
+    conflictNodeIds,
   };
 
   const resetKey = errorResetKey ?? safeFrame ?? safeSnapshot;

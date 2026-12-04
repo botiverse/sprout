@@ -17,8 +17,6 @@ import {
   RAFT_UI_V1_COMPONENTS,
   RAFT_UI_V1_POLICY,
   RaftUiHostChrome,
-  RaftUiInlineConflict,
-  RaftUiInlineRemoved,
   buildV2AgentGuide,
 } from "../src/index";
 import { SproutStaticView } from "@sprout/react/static";
@@ -172,12 +170,6 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           hydrateMode="eager"
           loadCore={async () => sproutCore}
           renderHostChrome={(p) => <RaftUiHostChrome {...p} />}
-          renderInlineRemoved={(item, onUndo, loc) => (
-            <RaftUiInlineRemoved key={item.opId} item={item} locale={loc} onUndo={onUndo} />
-          )}
-          renderInlineConflict={(c, onMine, onTheirs, loc) => (
-            <RaftUiInlineConflict conflict={c} locale={loc} onUseMine={onMine} onUseTheirs={onTheirs} />
-          )}
           onSharedOp={async (w) => {
             emitted.push(w);
             if (w.state === "vote" && w.op.type === "set") {
@@ -262,12 +254,6 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           hydrateMode="eager"
           loadCore={async () => sproutCore}
           renderHostChrome={(p) => <RaftUiHostChrome {...p} />}
-          renderInlineRemoved={(item, onUndo, loc) => (
-            <RaftUiInlineRemoved key={item.opId} item={item} locale={loc} onUndo={onUndo} />
-          )}
-          renderInlineConflict={(c, onMine, onTheirs, loc) => (
-            <RaftUiInlineConflict conflict={c} locale={loc} onUseMine={onMine} onUseTheirs={onTheirs} />
-          )}
         />,
       );
     });
@@ -597,7 +583,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(mountNode.querySelector("[data-sprout-your-choice]")?.textContent).toBe("你的选择");
     expect(mountNode.textContent).toContain("Final text");
 
-    // 2. Interactive mode with pending node -> zh-CN shows "保存中…"
+    // 2. Interactive mode with pending & conflict nodes -> passive in-card markers only (ZERO host text/buttons inside [data-sprout-content])
     await act(async () => {
       root.render(
         <SproutStaticView
@@ -607,10 +593,15 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           dispatch={() => true}
           locale="zh"
           pendingNodeIds={new Set(["btn_1"])}
+          conflictNodeIds={new Set(["in_1"])}
         />,
       );
     });
-    expect(mountNode.querySelector("[data-sprout-saving]")?.textContent).toBe("保存中…");
+    expect(mountNode.querySelector("[data-sprout-saving]")).toBeNull();
+    expect(mountNode.querySelector("button[data-sprout-pending]")).not.toBeNull();
+    const conflictIn = mountNode.querySelector("input[data-sprout-conflict-field]");
+    expect(conflictIn).not.toBeNull();
+    expect(conflictIn?.getAttribute("aria-invalid")).toBe("true");
 
     // 3. RaftUiHostChrome: sourceFooter ONLY on dialog attribution; readOnly removes buttons; unnamed conflict copy
     const hostProps = {
@@ -660,15 +651,39 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     expect(mountNode.querySelector("[data-sprout-retry]")).toBeNull();
     expect(mountNode.querySelector("[data-sprout-conflict-mine]")).toBeNull();
     expect(mountNode.querySelector("[data-sprout-conflict-theirs]")).toBeNull();
-    expect(mountNode.textContent).toContain("刚被改成了「新标题」");
+    expect(mountNode.textContent).toContain("「title」：刚被改成「新标题」");
     expect(mountNode.textContent).not.toContain("他人");
 
-    // Re-render online (`readOnly: false`) -> Retry + Use mine + "用新的" appear cleanly
+    // Re-render online (`readOnly: false`) with 4 rows -> folds to 3 + "还有 1 项" toggle
     await act(async () => {
-      root.render(<RaftUiHostChrome {...hostProps} readOnly={false} />);
+      root.render(
+        <RaftUiHostChrome
+          {...hostProps}
+          readOnly={false}
+          delayedRemoves={[
+            {
+              opId: "rm_1",
+              state: "items",
+              itemId: "i1",
+              itemLabel: "买牛奶",
+              enqueuedAt: 1,
+              expiresAt: 5001,
+            },
+          ]}
+        />,
+      );
+    });
+    expect(mountNode.querySelector("[data-sprout-delayed-remove]")?.textContent).toContain("已移除「买牛奶」");
+    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用新的");
+    const moreBtn = mountNode.querySelector("[data-sprout-host-more]") as HTMLButtonElement;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.textContent).toBe("还有 1 项");
+    expect(mountNode.querySelector("[data-sprout-retry]")).toBeNull();
+    await act(async () => {
+      moreBtn.click();
     });
     expect(mountNode.querySelector("[data-sprout-retry]")?.textContent).toBe("重试");
-    expect(mountNode.querySelector("[data-sprout-conflict-theirs]")?.textContent).toBe("用新的");
+    expect(moreBtn.textContent).toBe("收起");
     // Kirby msg=1bec7329: fallback rows & transparency use `cardRecipe.inset()` and recipe font size (no hand-written `px-3`/`pb-2`/`text-caption`)
     const transEl = mountNode.querySelector("[data-sprout-transparency-list]") as HTMLElement;
     expect(transEl.className).not.toContain("px-3");
@@ -762,8 +777,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
           sourceName="Poll App"
           dispatch={() => true}
           pendingNodeIds={new Set(["si1"])}
-          inlineConflicts={[{ state: "x", anchorNodeId: "si2", conflict: { currentSeq: 1, currentValue: "z", updatedBy: "Bob" }, originalOp: { messageId: "m", state: "x", op: { type: "set", value: "a" }, opId: "o1" } }]}
-          renderInlineConflict={() => <div key="c" data-conf-leak="">CONFLICT</div>}
+          conflictNodeIds={new Set(["si2"])}
           snapshot={{
             protocolVersion: 2,
             catalogVersion: "raft-ui@1",
@@ -902,7 +916,7 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
                   style={{ maxWidth: "9999px" }}
                   className="spoof-portal"
                   trigger={<Button data-testid="pop-t">Open</Button>}
-                  content={<Text>Inside</Text>}
+                  content={<Text className="pop-note" data-testid="pop-note">Inside</Text>}
                 />
               </Stack>
             </CardContent>
@@ -928,19 +942,22 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     await flushMicrotasks();
 
     const card = mountNode.querySelector('[data-testid="styled-card"]') as HTMLElement;
-    expect(card.className).toMatch(/sp_r\d+_c-hero-card/);
+    expect(card.className).toMatch(/sp_[A-Za-z0-9_]+_c-hero-card/);
     expect(card.style.borderRadius).toBe("16px");
     expect(card.style.getPropertyValue("view-transition-name")).toBe("");
 
     const stack = mountNode.querySelector('[data-testid="styled-stack"]') as HTMLElement;
-    expect(stack.className).toMatch(/sp_r\d+_c-inner-stack/);
+    expect(stack.className).toMatch(/sp_[A-Za-z0-9_]+_c-inner-stack/);
     expect(stack.style.backgroundColor).toBe("rgb(1, 2, 3)");
 
     const btn = mountNode.querySelector('[data-testid="styled-btn"]') as HTMLElement;
-    expect(btn.className).toMatch(/sp_r\d+_c-cta/);
+    expect(btn.className).toMatch(/sp_[A-Za-z0-9_]+_c-cta/);
     expect(btn.style.letterSpacing).toBe("0.04em");
 
-    // Open Popover and verify author style/className NEVER reach the PopoverContent portal or sourceFooter
+    // Open Popover: [data-sprout-popover-body] carries the card root scopeClass so author scoped
+    // CSS applies inside popover content, while PopoverContent & sourceFooter remain host-bounded.
+    const rootWrap = mountNode.querySelector("[data-sprout-content] [class*='_root']") as HTMLElement;
+    const scopeRootClass = rootWrap.className;
     await act(async () => {
       (mountNode!.querySelector('[data-testid="pop-t"]') as HTMLButtonElement).click();
     });
@@ -948,8 +965,14 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
     const popOverlay = document.body.querySelector('[data-sprout-card-overlay="popover"]') as HTMLElement | null;
     expect(popOverlay).not.toBeNull();
     expect(popOverlay!.className).not.toContain("spoof-portal");
+    expect(popOverlay!.className).not.toContain(scopeRootClass);
     expect(popOverlay!.style.maxWidth).toContain("400px");
-    expect(popOverlay!.querySelector("[data-sprout-source-footer]")?.textContent).toContain("Demo App");
+    const popBody = popOverlay!.querySelector("[data-sprout-popover-body]") as HTMLElement;
+    expect(popBody.className).toContain(scopeRootClass);
+    expect(popBody.querySelector('[data-testid="pop-note"]')?.className).toMatch(/sp_[A-Za-z0-9_]+_c-pop-note/);
+    const popFooter = popOverlay!.querySelector("[data-sprout-source-footer]") as HTMLElement;
+    expect(popFooter.textContent).toContain("Demo App");
+    expect(popFooter.className).not.toContain(scopeRootClass);
 
     await act(async () => {
       root.unmount();

@@ -330,6 +330,20 @@ export function sanitizeHostDisplayText(
   return out;
 }
 
+/**
+ * Sanitizes, truncates, and wraps an untrusted value (item name, person name, or remote field
+ * value) in locale quotes (`「…」` / `"…"`) for safe rendering inside out-of-box host rows.
+ */
+export function quoteHostToken(
+  raw: string | null | undefined,
+  maxChars: number = MAX_STAGE_NAME_CHARS,
+  locale: SproutLocale = "en",
+): string {
+  const clean = sanitizeHostDisplayText(raw, maxChars);
+  if (!clean) return "";
+  return locale === "zh" ? `「${clean}」` : `"${clean}"`;
+}
+
 /** Host-generated confirmation title (`进入「{stage}」？` / `Move to "{stage}"?`), never card text. */
 export function formatStageConfirmTitle(targetStage: string, locale: SproutLocale = "en"): string {
   const stage = sanitizeHostDisplayText(targetStage, MAX_STAGE_NAME_CHARS);

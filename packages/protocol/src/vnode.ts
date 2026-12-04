@@ -4,6 +4,7 @@ import {
   MAX_VNODE_DEPTH,
 } from "./constants.js";
 import {
+  ALLOWED_PSEUDO_ELEMENTS,
   FORBIDDEN_CSS_PROPERTIES,
   MAX_DATA_IMAGE_CHARS,
   MAX_INLINE_IMAGE_PIXELS,
@@ -21,6 +22,7 @@ import {
   renameAnimations,
   sanitizeStyleObject,
   scopeCss,
+  stripCssCommentsOutsideStrings,
 } from "./css.js";
 import type {
   CssResources,
@@ -41,6 +43,7 @@ import type {
 import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
 
 export {
+  ALLOWED_PSEUDO_ELEMENTS,
   FORBIDDEN_CSS_PROPERTIES,
   MAX_DATA_IMAGE_CHARS,
   MAX_INLINE_IMAGE_PIXELS,
@@ -59,6 +62,7 @@ export {
   renameAnimations,
   sanitizeStyleObject,
   scopeCss,
+  stripCssCommentsOutsideStrings,
 };
 export type {
   CssResources,
@@ -279,6 +283,20 @@ export const ALLOWED_INPUT_TYPES: ReadonlySet<string> = new Set([
   "reset",
 ]);
 
+/** HTML tags permitted to carry a scoped `name` attribute (form controls & `<details>` only; blocks `<form name>` / `<img name>` DOM clobbering). */
+export const NAME_SCOPED_HTML_TAGS: ReadonlySet<string> = new Set([
+  "input",
+  "textarea",
+  "select",
+  "button",
+  "fieldset",
+  "output",
+  "details",
+]);
+
+/** Max total expanded DOM instances permitted from SVG `<use>` references inside a single `<svg>`. */
+export const MAX_SVG_USE_EXPANDED = 500;
+
 export const ID_LIST_HTML_ATTRS: ReadonlySet<string> = new Set([
   "htmlFor",
   "aria-labelledby",
@@ -286,6 +304,9 @@ export const ID_LIST_HTML_ATTRS: ReadonlySet<string> = new Set([
   "aria-controls",
   "aria-owns",
   "aria-activedescendant",
+  "aria-details",
+  "aria-errormessage",
+  "aria-flowto",
   "headers",
 ]);
 
@@ -712,6 +733,7 @@ export function isSafeHtmlPropValue(
     return CITE_TAGS.has(tag) && isSafeHttpUrl(value);
   }
   if (key === "id") return SAFE_ELEMENT_ID_RE.test(value);
+  if (key === "name") return NAME_SCOPED_HTML_TAGS.has(tag) && SAFE_ELEMENT_ID_RE.test(value);
   if (key === "className") return value.length <= 2_048;
   if (ID_LIST_HTML_ATTRS.has(key)) {
     return (
@@ -739,6 +761,8 @@ export interface PrepareHtmlPropsOptions {
   readonly keyframes?: readonly string[];
   readonly readOnly?: boolean;
   readonly linksBlocked?: boolean;
+  /** Whether this element is nested inside an author `<form>` (orphan submit/reset downgrade to `button`). */
+  readonly inForm?: boolean;
   readonly allowedImageOrigins?: readonly string[];
 }
 
@@ -822,6 +846,13 @@ export function prepareHtmlRenderProps(
         }
         continue;
       }
+      if (k === "name") {
+        if (NAME_SCOPED_HTML_TAGS.has(tag) && typeof v === "string") {
+          const scoped = scopeElementId(prefix, v);
+          if (scoped) out.name = scoped;
+        }
+        continue;
+      }
       if (ID_LIST_HTML_ATTRS.has(k)) {
         if (typeof v === "string") {
           const scoped = scopeIdList(v, prefix);
@@ -867,7 +898,15 @@ export function prepareHtmlRenderProps(
     }
   }
 
-  if (tag === "button" && out.type === undefined) out.type = "button";
+  if (tag === "button") {
+    if (out.type === undefined) out.type = "button";
+    else if (!opts.inForm && (out.type === "submit" || out.type === "reset")) out.type = "button";
+  } else if (tag === "input" && !opts.inForm && (out.type === "submit" || out.type === "reset")) {
+    out.type = "button";
+  }
+  if (tag === "input" || tag === "textarea" || tag === "form") {
+    out.autoComplete = "off";
+  }
   if (opts.readOnly && READONLY_HTML_FORM_TAGS.has(tag)) {
     out.disabled = true;
     out.tabIndex = -1;
@@ -876,6 +915,109 @@ export function prepareHtmlRenderProps(
     tag === "textarea" ||
     (tag === "input" && TEXT_INPUT_TYPES_SET.has(typeof out.type === "string" ? out.type : ""));
   return { props: out, dropElement: false, blockedImage, imageAlt, isTextInput };
+}
+
+/**
+ * Analyzes `<use href="#id">` reference graphs across an entire card tree (including
+ * cross-`<svg>` references and `slots`) and returns the exact set of unsafe `<use>` element
+ * references (cycles, nested `<use>` inside any `<use>` target, or `<use>` instances that
+ * would push total expanded nodes past `maxExpanded`).
+ */
+export function findUnsafeSvgUseNodes(
+  roots: unknown,
+  maxExpanded = MAX_SVG_USE_EXPANDED,
+): { readonly unsafe: WeakSet<object>; readonly count: number } {
+  const unsafe = new WeakSet<object>();
+  let count = 0;
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const uses: Array<{ readonly el: Record<string, unknown>; readonly targetId: string }> = [];
+
+  const indexTree = (node: unknown, depth: number, inSvg: boolean): void => {
+    if (depth > MAX_VNODE_DEPTH || !isPlainObject(node)) return;
+    if (hasAnyOwnAccessor(node) !== null) return;
+    const tag = typeof node.tag === "string" ? node.tag : "";
+    const nowSvg = inSvg || tag === "svg";
+    if (nowSvg) {
+      const props = isPlainObject(node.props) ? node.props : null;
+      if (props && hasAnyOwnAccessor(props) === null) {
+        const id = props.id;
+        if (typeof id === "string" && SAFE_ELEMENT_ID_RE.test(id) && !byId.has(id)) {
+          byId.set(id, node);
+        }
+        if (tag === "use") {
+          const href = props.href;
+          if (typeof href === "string" && SAFE_LOCAL_HASH_RE.test(href.trim())) {
+            uses.push({ el: node, targetId: href.trim().slice(1) });
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
+      for (let i = 0; i < lim; i++) {
+        if (!hasArrayIndexAccessor(node.children, i)) indexTree(node.children[i], depth + 1, nowSvg);
+      }
+    }
+    if (!nowSvg && isPlainObject(node.slots) && hasAnyOwnAccessor(node.slots) === null) {
+      for (const list of Object.values(node.slots)) {
+        if (Array.isArray(list)) {
+          const lim = Math.min(list.length, MAX_VNODE_COUNT);
+          for (let i = 0; i < lim; i++) {
+            if (!hasArrayIndexAccessor(list, i)) indexTree(list[i], depth + 1, false);
+          }
+        }
+      }
+    }
+  };
+  if (Array.isArray(roots)) {
+    const lim = Math.min(roots.length, MAX_VNODE_COUNT);
+    for (let i = 0; i < lim; i++) {
+      if (!hasArrayIndexAccessor(roots, i)) indexTree(roots[i], 0, false);
+    }
+  } else {
+    indexTree(roots, 0, false);
+  }
+  if (uses.length === 0) return { unsafe, count };
+
+  const measureTarget = (node: Record<string, unknown>, depth: number): { hasUse: boolean; size: number } => {
+    if (depth > MAX_VNODE_DEPTH) return { hasUse: false, size: maxExpanded + 1 };
+    if (node.tag === "use") return { hasUse: true, size: 1 };
+    let size = 1;
+    let hasUse = false;
+    if (Array.isArray(node.children)) {
+      const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
+      for (let i = 0; i < lim; i++) {
+        if (hasArrayIndexAccessor(node.children, i)) continue;
+        const c = node.children[i];
+        if (!isPlainObject(c)) continue;
+        const sub = measureTarget(c, depth + 1);
+        if (sub.hasUse) hasUse = true;
+        size += sub.size;
+        if (size > maxExpanded) break;
+      }
+    }
+    return { hasUse, size };
+  };
+
+  const targetInfo = new Map<string, { hasUse: boolean; size: number }>();
+  let totalExpanded = 0;
+  for (const u of uses) {
+    const target = byId.get(u.targetId);
+    if (!target) continue;
+    let info = targetInfo.get(u.targetId);
+    if (!info) {
+      info = measureTarget(target, 0);
+      targetInfo.set(u.targetId, info);
+    }
+    if (info.hasUse || totalExpanded + info.size > maxExpanded) {
+      unsafe.add(u.el);
+      count++;
+    } else {
+      totalExpanded += info.size;
+    }
+  }
+  return { unsafe, count };
 }
 
 /** Pre-scans a cloned VNode tree to collect all valid `@keyframes` names from `<style>` elements. */
@@ -961,7 +1103,7 @@ export function scopeStyleChildren(
   const idScope = (id: string) => scopeElementId(scopePrefix, id) ?? `${scopePrefix}${id}`;
   const scoped = scopeCss(rawCss, `${scopePrefix}root`, scopePrefix, classOf, idScope);
   if (!scoped.css.trim()) return "";
-  return `@layer sprout-guest {\n${scoped.css}\n}`;
+  return `@layer sprout-host,sprout-guest;\n@layer sprout-guest{\n${scoped.css}\n}`;
 }
 
 const SVG_URL_PROPS_SET: ReadonlySet<string> = new Set([
@@ -1757,6 +1899,13 @@ export function validateVNodeTree(
 
   try {
     visit(root, "$", 0, false, null, []);
+    if (diagnostics.length < 20 && findUnsafeSvgUseNodes(root).count > 0) {
+      diagnostics.push({
+        path: "$",
+        code: "VNODE_MAX_NODES",
+        message: `SVG tree contains nested or over-limit <use> expansion (max ${MAX_SVG_USE_EXPANDED} expanded nodes).`,
+      });
+    }
   } catch {
     diagnostics.push({
       path: "$",

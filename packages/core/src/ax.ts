@@ -24,7 +24,7 @@ Write one self-contained React component with \`export default function Name()\`
 - No \`import\` statements. React hooks, \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered catalog components are globals.
 - Put static declarations (\`export const shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\`) as JSON literals at the very top of the file before any code (only comments/\`type\`/\`interface\` may precede them).
 - Use standard HTML, CSS (\`<style>\`, inline \`style\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline SVG, inline PNG/JPEG/WebP, and registered catalog components (prefer catalog components when they fit).
-- Never use \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or external URLs.`;
+- Never use \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or remote image/CSS URLs (\`<a href="https://...">\` links are allowed).`;
 
 export const CONTRACT_V2_B2 = `## Shared State & Host Actions (User Events Only)
 Call \`useShared(name)\` methods (\`set\`, \`clear\`, \`add\`, \`remove\`, \`append\`, \`update\`, \`move\`, \`advance\`) and \`host.*\` (\`host.chat.draft(text)\`, \`host.openLink(url)\`) ONLY inside user event handlers (\`onClick\`, \`onSubmit\`, \`onChange\`) — never during render, \`useEffect\`, or timers.

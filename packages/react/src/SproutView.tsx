@@ -56,8 +56,6 @@ import type {
 } from "@sprout/core";
 import {
   DefaultHostChrome,
-  DefaultInlineConflict,
-  DefaultInlineRemoved,
   deriveHostTransparency,
   deriveStageBadge,
   formatRejectCodeMessage,
@@ -65,8 +63,11 @@ import {
   formatTransportErrorMessage,
 } from "./hostState";
 import {
+  MAX_STAGE_NAME_CHARS,
   formatStageConfirmTitle,
   formatStageFallbackAction,
+  quoteHostToken,
+  sanitizeHostDisplayText,
 } from "./hostText";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
@@ -151,14 +152,14 @@ export interface SproutViewProps {
   readonly allowedImageOrigins?: readonly string[];
   readonly hydrateMode?: "auto" | "eager" | "on-interaction";
   readonly renderHostChrome?: (props: HostChromeRenderProps) => ReactNode;
-  /** Optional custom renderer for in-place list `"Removed · Undo"` placeholders. */
+  /** @deprecated All host action rows now render strictly outside `[data-sprout-content]` via `renderHostChrome`. */
   readonly renderInlineRemoved?: (
     item: HostDelayedRemoveItem,
     onUndo: (opId: string) => void,
     locale: SproutLocale,
     readOnly?: boolean,
   ) => ReactNode;
-  /** Optional custom renderer for inline under-input `ifSeq` conflict bars. */
+  /** @deprecated All host action rows now render strictly outside `[data-sprout-content]` via `renderHostChrome`. */
   readonly renderInlineConflict?: (
     conflict: HostConflictNotice,
     onUseMine: () => void,
@@ -197,13 +198,6 @@ interface PendingActivationClick {
   readonly sourceNodeId: string;
   readonly seenRootJson: string;
   readonly seenSeq: number;
-}
-
-interface RemovedAnchor {
-  readonly anchorParentId?: string;
-  readonly anchorPrevSiblingId?: string | null;
-  readonly anchorNextSiblingId?: string | null;
-  readonly anchorIndex?: number;
 }
 
 interface ActiveStageConfirm extends HostPendingStageConfirm {
@@ -374,66 +368,114 @@ function isStageConfirmStillValid(
   return rt.getPendingOps().some((o) => o.opId === pending.opId);
 }
 
-function treeContainsId(nodes: readonly ProtocolVNode[] | undefined, id: string | undefined): boolean {
-  if (!nodes || !id) return false;
-  for (const n of nodes) {
-    if (typeof n === "string") continue;
-    if (n.id === id) return true;
-    if (n.children && treeContainsId(n.children, id)) return true;
-    if (n.slots) {
-      for (const slotNodes of Object.values(n.slots)) {
-        if (treeContainsId(slotNodes, id)) return true;
+function findVNodeItemLabel(
+  nodes: readonly ProtocolVNode[] | undefined,
+  targetNodeId?: string,
+): string | undefined {
+  if (!nodes || !targetNodeId) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): string | undefined => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (n.id === targetNodeId) {
+        const props = isPlainRecord(n.props) ? n.props : null;
+        if (props) {
+          for (const k of ["label", "aria-label", "placeholder"] as const) {
+            const v = readOwnData(props, k);
+            if (typeof v === "string") {
+              const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+              if (clean) return clean;
+            }
+          }
+        }
+        return undefined;
+      }
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const hit = walk(slotNodes);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes);
+}
+
+function extractVNodeDisplayText(node: ProtocolVNode): string {
+  if (typeof node === "string") return node;
+  if (node.tag === "button" || node.tag === "Button") return "";
+  if (node.children) {
+    for (const c of node.children) {
+      const text = extractVNodeDisplayText(c);
+      const clean = sanitizeHostDisplayText(text, MAX_STAGE_NAME_CHARS);
+      if (clean) return clean;
+    }
+  }
+  return "";
+}
+
+function resolveRemovedItemLabel(
+  rt: SproutRuntime,
+  preDispatchRoot: readonly ProtocolVNode[] | undefined,
+  stateName: string,
+  itemId: string,
+): string | undefined {
+  const st = rt.confirmedViewerSnapshot.states[stateName];
+  if (st && st.kind === "list" && Array.isArray(st.items)) {
+    const found = st.items.find((it) => it.id === itemId);
+    if (found) {
+      const val = found.value;
+      if (typeof val === "string") {
+        const clean = sanitizeHostDisplayText(val, MAX_STAGE_NAME_CHARS);
+        if (clean) return clean;
+      } else if (isPlainRecord(val)) {
+        for (const k of ["text", "title", "label", "name"] as const) {
+          const v = readOwnData(val, k);
+          if (typeof v === "string") {
+            const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+            if (clean) return clean;
+          }
+        }
+        for (const k of Object.keys(val)) {
+          const v = readOwnData(val, k);
+          if (typeof v === "string") {
+            const clean = sanitizeHostDisplayText(v, MAX_STAGE_NAME_CHARS);
+            if (clean) return clean;
+          }
+        }
       }
     }
   }
-  return false;
-}
-
-function locateRemovedListItemAnchor(
-  nodes: readonly ProtocolVNode[] | undefined,
-  itemId: string,
-  sourceNodeId?: string,
-): RemovedAnchor {
-  if (!nodes) return {};
-  const keySuffix = `:k_${itemId}`;
-
-  let keyMatch: RemovedAnchor | null = null;
-  let sourceAncestorMatch: RemovedAnchor | null = null;
-
-  const walk = (list: readonly ProtocolVNode[], parentId?: string): boolean => {
-    let subtreeHasSource = false;
-    for (let i = 0; i < list.length; i++) {
-      const n = list[i]!;
-      if (typeof n === "string") continue;
-      const isSource = sourceNodeId !== undefined && n.id === sourceNodeId;
-      let childHasSource = false;
-      if (n.children) childHasSource = walk(n.children, n.id) || childHasSource;
-      if (n.slots) {
-        for (const slotNodes of Object.values(n.slots)) {
-          childHasSource = walk(slotNodes, n.id) || childHasSource;
+  if (preDispatchRoot && itemId) {
+    const keySuffix = `:k_${itemId}`;
+    const walk = (list: readonly ProtocolVNode[]): string | undefined => {
+      for (const n of list) {
+        if (typeof n === "string") continue;
+        if (n.id.endsWith(keySuffix) || n.id === `k_${itemId}`) {
+          const text = extractVNodeDisplayText(n);
+          if (text) return text;
+        }
+        if (n.children) {
+          const hit = walk(n.children);
+          if (hit) return hit;
+        }
+        if (n.slots) {
+          for (const slotNodes of Object.values(n.slots)) {
+            const hit = walk(slotNodes);
+            if (hit) return hit;
+          }
         }
       }
-      const prevEl = i > 0 ? list[i - 1] : undefined;
-      const nextEl = i + 1 < list.length ? list[i + 1] : undefined;
-      const anchor: RemovedAnchor = {
-        anchorParentId: parentId,
-        anchorPrevSiblingId: prevEl && typeof prevEl !== "string" ? prevEl.id : null,
-        anchorNextSiblingId: nextEl && typeof nextEl !== "string" ? nextEl.id : null,
-        anchorIndex: i,
-      };
-      if (parentId && (n.id.endsWith(keySuffix) || n.id === `k_${itemId}`)) {
-        keyMatch = anchor;
-      }
-      if (parentId && (isSource || childHasSource) && !sourceAncestorMatch) {
-        sourceAncestorMatch = anchor;
-      }
-      if (isSource || childHasSource) subtreeHasSource = true;
-    }
-    return subtreeHasSource;
-  };
-
-  walk(nodes);
-  return keyMatch ?? sourceAncestorMatch ?? {};
+      return undefined;
+    };
+    const found = walk(preDispatchRoot);
+    if (found) return found;
+  }
+  return sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined;
 }
 
 function locateConflictInputAnchor(
@@ -545,8 +587,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     allowedImageOrigins,
     hydrateMode = "auto",
     renderHostChrome,
-    renderInlineRemoved,
-    renderInlineConflict,
+    renderInlineRemoved: _renderInlineRemoved,
+    renderInlineConflict: _renderInlineConflict,
     loadCore = defaultLoadCore,
     onSharedOp,
     onDraft,
@@ -1199,8 +1241,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const next = rt.rejectSharedOp(opId, code, _message, conflict);
       applyRuntimeMutationFrame(rt, next);
       const stateName = rec?.state ?? pendingBefore?.state ?? "";
-      // Per raft-design#1608: `conflict` NEVER goes into the rejection row; it anchors inline under the input,
-      // and multiple fields can hold independent conflict drafts simultaneously.
+      // Per raft-design#1616: `conflict` renders strictly outside `[data-sprout-content]`
+      // in host chrome (one row per conflicting field, with passive marker on the in-card input).
       if (code === "conflict") {
         setRuleRejection(null);
         if (rec) {
@@ -1210,12 +1252,14 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             currentValue: curState && "value" in curState ? curState.value : null,
             updatedBy: curState && "updatedBy" in curState ? curState.updatedBy : null,
           };
-          const anchorNodeId = locateConflictInputAnchor(
-            lastRenderedRootRef.current ?? preDispatchRootRef.current,
-            rec.sourceNodeId,
-          );
+          const rootForLookup = lastRenderedRootRef.current ?? preDispatchRootRef.current;
+          const anchorNodeId = locateConflictInputAnchor(rootForLookup, rec.sourceNodeId);
+          const itemLabel =
+            findVNodeItemLabel(rootForLookup, anchorNodeId ?? rec.sourceNodeId) ??
+            (sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined);
           const entry: HostConflictNotice = {
             state: stateName,
+            itemLabel,
             conflict: fallbackConflict,
             originalOp: rec.wireOp,
             sourceNodeId: rec.sourceNodeId,
@@ -1230,11 +1274,15 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         }
         return;
       }
+      const ruleItemLabel =
+        findVNodeItemLabel(lastRenderedRootRef.current ?? preDispatchRootRef.current, rec?.sourceNodeId) ??
+        (sanitizeHostDisplayText(stateName, MAX_STAGE_NAME_CHARS) || undefined);
       // Never wipe unrelated open conflict drafts on a non-conflict rule rejection.
       setRuleRejection({
         kind: "rule",
         code,
         state: stateName,
+        itemLabel: ruleItemLabel,
         message: buildRuleRejectionMessage(code, stateName),
       });
     },
@@ -1262,9 +1310,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       applyRuntimeMutationFrame(rt, next);
       if (!rec) return;
       // Never wipe open conflict drafts or prior failed transport ops (preserve each independently).
+      const transportItemLabel =
+        findVNodeItemLabel(lastRenderedRootRef.current ?? preDispatchRootRef.current, rec.sourceNodeId) ??
+        (sanitizeHostDisplayText(rec.state, MAX_STAGE_NAME_CHARS) || undefined);
       const entry: HostTransportFailureNotice = {
         kind: "transport",
         state: rec.state,
+        itemLabel: transportItemLabel,
         message: formatTransportErrorMessage(cbRef.current.locale),
         retryOp: rec.wireOp,
         sourceNodeId: rec.sourceNodeId,
@@ -1605,13 +1657,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                 return;
               }
               // Never clear open conflict drafts or transport failures on an unrelated rule rejection.
+              const localItemLabel =
+                findVNodeItemLabel(preDispatchRootRef.current ?? lastRenderedRootRef.current, sourceNodeId) ??
+                (sanitizeHostDisplayText(rej.state, MAX_STAGE_NAME_CHARS) || undefined);
               setRuleRejection({
                 kind: "rule",
                 code: rej.code,
                 state: rej.state,
+                itemLabel: localItemLabel,
                 message: buildRuleRejectionMessage(rej.code, rej.state),
               });
-              void sourceNodeId;
             },
             onDelayedRemoveQueued: (localOp: LocalPendingOp) => {
               if (
@@ -1624,18 +1679,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
               const itemId =
                 localOp.op.type === "remove" && "id" in localOp.op ? localOp.op.id : "";
               const delay = Math.max(0, cbRef.current.delayedRemoveMs);
-              const anchor = locateRemovedListItemAnchor(
+              const itemLabel = resolveRemovedItemLabel(
+                rt,
                 preDispatchRootRef.current ?? lastRenderedRootRef.current,
+                localOp.state,
                 itemId,
-                localOp.sourceNodeId,
               );
               const entry: HostDelayedRemoveItem = {
                 opId: localOp.opId,
                 state: localOp.state,
                 itemId,
+                itemLabel,
                 enqueuedAt: localOp.enqueuedAt,
                 expiresAt: localOp.enqueuedAt + delay,
-                ...anchor,
               };
               setDelayedRemoves((prev) => [...prev.filter((d) => d.opId !== localOp.opId), entry]);
               const timer = setTimeout(() => {
@@ -2092,6 +2148,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           );
           const restored: HostConflictNotice = {
             state: notice.state,
+            itemLabel: notice.itemLabel,
             conflict: {
               currentSeq: latest && "seq" in latest && typeof latest.seq === "number" ? latest.seq : 0,
               currentValue: latest && "value" in latest ? latest.value : null,
@@ -2115,6 +2172,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             kind: "rule",
             code: res.rejection.code,
             state: res.rejection.state,
+            itemLabel: notice.itemLabel,
             message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
           });
         }
@@ -2184,6 +2242,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             kind: "rule",
             code: res.rejection.code,
             state: res.rejection.state,
+            itemLabel: c.itemLabel,
             message: buildRuleRejectionMessage(res.rejection.code, res.rejection.state),
           });
         }
@@ -2276,35 +2335,17 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [streaming, effectiveReadOnly, isPreHydrationWarmCache],
   );
 
-  // Split inline-anchored items (rendered in place inside the tree) from unanchored fallbacks
-  const activeRootNodes = useMemo<readonly ProtocolVNode[] | undefined>(
-    () =>
-      effectiveFrame?.root ??
-      (effectiveEvictedSnapshot
-        ? [effectiveEvictedSnapshot.root]
-        : canUseWarmCache && initialSnapshot
-          ? [initialSnapshot.root]
-          : undefined),
-    [effectiveFrame, effectiveEvictedSnapshot, canUseWarmCache, initialSnapshot],
-  );
-
-  const inlineDelayedRemoves = useMemo(
-    () => effectiveDelayedRemoves.filter((d) => treeContainsId(activeRootNodes, d.anchorParentId)),
-    [effectiveDelayedRemoves, activeRootNodes],
-  );
-  const unanchoredDelayedRemoves = useMemo(
-    () => effectiveDelayedRemoves.filter((d) => !treeContainsId(activeRootNodes, d.anchorParentId)),
-    [effectiveDelayedRemoves, activeRootNodes],
-  );
-
-  const inlineConflicts = useMemo(
-    () => effectiveConflictNotices.filter((c) => treeContainsId(activeRootNodes, c.anchorNodeId)),
-    [effectiveConflictNotices, activeRootNodes],
-  );
-  const unanchoredConflicts = useMemo(
-    () => effectiveConflictNotices.filter((c) => !treeContainsId(activeRootNodes, c.anchorNodeId)),
-    [effectiveConflictNotices, activeRootNodes],
-  );
+  // Per raft-design#1616: ALL host actions (conflicts, delayed removes, rejections, retries)
+  // render strictly outside `[data-sprout-content]` in `[data-sprout-frame-footer]`. Inside the
+  // card we pass only passive `conflictNodeIds` so conflicting inputs keep user text + outline.
+  const conflictNodeIds = useMemo<ReadonlySet<string>>(() => {
+    if (effectiveConflictNotices.length === 0) return new Set();
+    const out = new Set<string>();
+    for (const c of effectiveConflictNotices) {
+      if (c.anchorNodeId) out.add(c.anchorNodeId);
+    }
+    return out;
+  }, [effectiveConflictNotices]);
 
   const effectiveDeclaration = effectiveDeclarationState ?? propDeclaration ?? null;
   const matchedLiveRuntime =
@@ -2350,9 +2391,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     rejection: primaryRejection,
     ruleRejection: effectiveRuleRejection,
     transportFailures: effectiveTransportFailures,
-    conflict: unanchoredConflicts[0] ?? null,
-    conflicts: unanchoredConflicts,
-    delayedRemoves: unanchoredDelayedRemoves,
+    conflict: effectiveConflictNotices[0] ?? null,
+    conflicts: effectiveConflictNotices,
+    delayedRemoves: effectiveDelayedRemoves,
     pendingStageConfirm: effectivePendingStageConfirm,
     transparency,
     onRetryTransport: handleRetryTransport,
@@ -2377,51 +2418,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         {footer}
       </>
     ) : undefined;
-
-  const renderRemovedNode = useCallback(
-    (item: HostDelayedRemoveItem) =>
-      renderInlineRemoved ? (
-        renderInlineRemoved(item, handleUndoDelayedRemove, locale, effectiveReadOnly)
-      ) : (
-        <DefaultInlineRemoved
-          key={`rm_${item.opId}`}
-          item={item}
-          locale={locale}
-          readOnly={effectiveReadOnly}
-          onUndo={handleUndoDelayedRemove}
-        />
-      ),
-    [renderInlineRemoved, handleUndoDelayedRemove, locale, effectiveReadOnly],
-  );
-
-  const renderConflictNode = useCallback(
-    (c: HostConflictNotice) =>
-      renderInlineConflict ? (
-        renderInlineConflict(
-          c,
-          () => handleConflictKeepMine(c.state),
-          () => handleConflictUseTheirs(c.state),
-          locale,
-          effectiveReadOnly,
-        )
-      ) : (
-        <DefaultInlineConflict
-          key={`cf_${c.state}`}
-          conflict={c}
-          locale={locale}
-          readOnly={effectiveReadOnly}
-          onUseMine={() => handleConflictKeepMine(c.state)}
-          onUseTheirs={() => handleConflictUseTheirs(c.state)}
-        />
-      ),
-    [
-      renderInlineConflict,
-      handleConflictKeepMine,
-      handleConflictUseTheirs,
-      locale,
-      effectiveReadOnly,
-    ],
-  );
 
   if (isUnknownCatalogVersion) {
     return (
@@ -2473,13 +2469,41 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     );
   }
 
-  const statusNode = effectiveHostNotice
-    ? effectiveHostNotice
-    : streaming
-      ? locale === "zh"
-        ? "生成预览中…"
-        : "Streaming preview…"
-      : null;
+  // Per raft-design#1616: host status messages (streaming, >1s pending saves naming the item,
+  // host errors) live strictly outside `[data-sprout-content]` on the full-bleed raised bar.
+  const statusParts: string[] = [];
+  if (effectiveHostNotice) {
+    statusParts.push(effectiveHostNotice);
+  } else if (streaming) {
+    statusParts.push(locale === "zh" ? "生成预览中…" : "Streaming preview…");
+  }
+  if (
+    visiblePendingStates.size > 0 ||
+    visiblePendingNodeIds.size > 0 ||
+    visibleStagePendingNodeIds.size > 0
+  ) {
+    const pendingLabels: string[] = [];
+    for (const stName of visiblePendingStates) {
+      const q = quoteHostToken(stName, MAX_STAGE_NAME_CHARS, locale);
+      if (q) pendingLabels.push(q);
+    }
+    if (pendingLabels.length > 0) {
+      const shown = pendingLabels.slice(0, 3);
+      const extra = pendingLabels.length - shown.length;
+      statusParts.push(
+        locale === "zh"
+          ? extra > 0
+            ? `${shown.join("、")}等 ${pendingLabels.length} 项保存中…`
+            : `${shown.join("、")}保存中…`
+          : extra > 0
+            ? `Saving ${shown.join(", ")} (+${extra} more)…`
+            : `Saving ${shown.join(", ")}…`,
+      );
+    } else {
+      statusParts.push(locale === "zh" ? "有改动正在保存…" : "Saving changes…");
+    }
+  }
+  const statusNode = statusParts.length > 0 ? statusParts.join(" · ") : null;
 
   return (
     <div ref={containerRef} onClick={handleLinkClick} onAuxClick={handleLinkClick}>
@@ -2502,11 +2526,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         pendingStates={visiblePendingStates}
         pendingNodeIds={visiblePendingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
-        inlineDelayedRemoves={inlineDelayedRemoves}
-        renderInlineRemoved={renderRemovedNode}
-        inlineConflict={inlineConflicts[0] ?? null}
-        inlineConflicts={inlineConflicts}
-        renderInlineConflict={renderConflictNode}
+        conflictNodeIds={conflictNodeIds}
         fallbackText={fallbackText || computedFallbackRef.current || undefined}
         onUpdateApp={onUpdateApp}
         locale={locale}

@@ -57,12 +57,16 @@ export interface HostRuleRejectionNotice {
   readonly kind: "rule";
   readonly code: SproutOpRejectCode;
   readonly state: string;
+  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  readonly itemLabel?: string;
   readonly message: string;
 }
 
 export interface HostTransportFailureNotice {
   readonly kind: "transport";
   readonly state: string;
+  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  readonly itemLabel?: string;
   readonly message: string;
   readonly retryOp: SharedOpRequest;
   readonly sourceNodeId?: string;
@@ -72,10 +76,12 @@ export type HostRejectionNotice = HostRuleRejectionNotice | HostTransportFailure
 
 export interface HostConflictNotice {
   readonly state: string;
+  /** Author-declared item/field label for out-of-box host row attribution (sanitized & quoted at render). */
+  readonly itemLabel?: string;
   readonly conflict: OpConflictDetail;
   readonly originalOp: SharedOpRequest;
   readonly sourceNodeId?: string;
-  /** VNode ID of the input/textarea (or control) this conflict row renders directly underneath. */
+  /** VNode ID of the conflicting input/textarea (used strictly for passive in-card conflict marking). */
   readonly anchorNodeId?: string;
 }
 
@@ -83,9 +89,10 @@ export interface HostDelayedRemoveItem {
   readonly opId: string;
   readonly state: string;
   readonly itemId: string;
+  /** Author-declared item label for out-of-box host row attribution (sanitized & quoted at render). */
+  readonly itemLabel?: string;
   readonly enqueuedAt: number;
   readonly expiresAt: number;
-  /** Original list container VNode ID where `"Removed · Undo"` splices back in place. */
   readonly anchorParentId?: string;
   readonly anchorPrevSiblingId?: string | null;
   readonly anchorNextSiblingId?: string | null;

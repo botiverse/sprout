@@ -3,11 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
+import type { SharedSnapshot } from "@sprout/protocol";
 import { ScriptedProvider } from "../src/server/providers";
 import { createPlaygroundServer, deriveChatTitle } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
 import {
   StickToEnd,
+  applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
   mergeChatsSnapshot,
@@ -17,8 +19,8 @@ import {
 } from "../src/web/chat/chatSync";
 import type { WireChat } from "../src/web/chat/chatSync";
 
-describe("@sprout/playground server", () => {
-  it("supports creating, renaming, switching DS, isolating messages/state, and deleting chats", async () => {
+describe("@sprout/playground server (V2)", () => {
+  it("supports creating, renaming, switching DS, authoritative V2 shared ops + wake, isolating chats, and deleting", async () => {
     const server = createPlaygroundServer({
       provider: new ScriptedProvider(0, 64),
       accessToken: "secret-token",
@@ -51,7 +53,7 @@ describe("@sprout/playground server", () => {
       expect(pikaChat.designSystem).toBe("pika");
       expect(pikaChat.id).not.toBe(firstId);
 
-      // Send a message in the Pika chat -> auto-titles and returns user + assistant messages synchronously.
+      // Send a message in the Pika chat -> auto-titles and streams a V2 poll card.
       const sendRes = await fetch(`${url}/api/chats/${pikaChat.id}/messages`, {
         method: "POST",
         headers,
@@ -71,7 +73,7 @@ describe("@sprout/playground server", () => {
 
       await new Promise((r) => setTimeout(r, 80));
 
-      // Rename chat and save surface state inside Pika chat.
+      // Rename chat and submit a real V2 SharedOpRequest (`vote.set("Ramen")`) on segment 1 (`${assistantId}-1`).
       const patchRes = await fetch(`${url}/api/chats/${pikaChat.id}`, {
         method: "PATCH",
         headers,
@@ -79,12 +81,60 @@ describe("@sprout/playground server", () => {
       });
       expect(patchRes.status).toBe(200);
 
-      const stateRes = await fetch(`${url}/api/chats/${pikaChat.id}/surfaces/m2-0/state`, {
+      const surfaceId = `${sendBody.assistantMessage.id}-1`;
+      const voteRes = (await fetch(`${url}/api/chats/${pikaChat.id}/surfaces/${surfaceId}/op`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ state: { votes: { Ramen: 5 } } }),
-      });
-      expect(stateRes.status).toBe(200);
+        body: JSON.stringify({
+          op: {
+            messageId: surfaceId,
+            state: "vote",
+            op: { type: "set", value: "Ramen" },
+            opId: "op_vote_1",
+          },
+          actor: { actorId: "u_you", isAuthor: true, isChannelMember: true, name: "You" },
+        }),
+      }).then((r) => r.json())) as { ok: boolean; snapshot?: SharedSnapshot; triggeredWakes?: unknown[] };
+      expect(voteRes.ok).toBe(true);
+      expect(voteRes.snapshot?.seq).toBe(1);
+      expect(voteRes.triggeredWakes).toEqual([]);
+
+      // Advancing `phase` to `closed` as author triggers the declared V2 wake rule and locks `vote`.
+      const closeRes = (await fetch(`${url}/api/chats/${pikaChat.id}/surfaces/${surfaceId}/op`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          op: {
+            messageId: surfaceId,
+            state: "phase",
+            op: { type: "advance", to: "closed" },
+            opId: "op_close_1",
+          },
+          actor: { actorId: "u_you", isAuthor: true, isChannelMember: true, name: "You" },
+        }),
+      }).then((r) => r.json())) as { ok: boolean; snapshot?: SharedSnapshot; wakeMessage?: { id: string } };
+      expect(closeRes.ok).toBe(true);
+      expect(closeRes.snapshot?.seq).toBe(2);
+      expect(closeRes.wakeMessage?.id).toBeDefined();
+
+      // Voting after stage lock is rejected by @sprout/protocol reducer.
+      const lockedVote = (await fetch(`${url}/api/chats/${pikaChat.id}/surfaces/${surfaceId}/op`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          op: {
+            messageId: surfaceId,
+            state: "vote",
+            op: { type: "set", value: "Sushi" },
+            opId: "op_vote_locked",
+          },
+          actor: { actorId: "u_mate", isAuthor: false, isChannelMember: true, name: "Teammate" },
+        }),
+      }).then((r) => r.json())) as { ok: boolean; code?: string };
+      expect(lockedVote.ok).toBe(false);
+      expect(lockedVote.code).toBe("stage_locked");
+
+      await new Promise((r) => setTimeout(r, 80));
 
       const snapshot = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
         chats: ChatThread[];
@@ -93,12 +143,13 @@ describe("@sprout/playground server", () => {
       const savedPika = snapshot.chats.find((c) => c.id === pikaChat.id)!;
       const savedFirst = snapshot.chats.find((c) => c.id === firstId)!;
       expect(savedPika.title).toBe("Team Poll");
-      expect(savedPika.messages).toHaveLength(2);
+      expect(savedPika.messages).toHaveLength(3); // user + poll + wake summary
       expect(savedPika.messages[1]!.content).toContain("LinearProgress");
-      expect(savedPika.surfaceStates["m2-0"]).toEqual({ votes: { Ramen: 5 } });
+      expect(savedPika.messages[1]!.content).toContain("export const shared");
+      expect(savedPika.cardSnapshots[surfaceId]?.seq).toBe(2);
       // First chat remains completely isolated and empty.
       expect(savedFirst.messages).toHaveLength(0);
-      expect(savedFirst.surfaceStates).toEqual({});
+      expect(savedFirst.cardSnapshots).toEqual({});
 
       // Deleting both chats leaves a fresh replacement chat so workspace is never empty.
       await fetch(`${url}/api/chats/${pikaChat.id}`, { method: "DELETE", headers });
@@ -122,7 +173,6 @@ describe("@sprout/playground server", () => {
             { id: "m1", role: "user", content: "raft 风格报表", designSystem: "raft-ui", createdAt: 1000 },
             { id: "m2", role: "assistant", content: "done", status: "done", designSystem: "raft-ui", createdAt: 1001 },
           ],
-          surfaceStates: { "m2-0": { tab: "month" } },
           nextId: 3,
         }),
         "utf8",
@@ -141,7 +191,7 @@ describe("@sprout/playground server", () => {
         expect(snap.chats).toHaveLength(1);
         expect(snap.chats[0]!.title).toBe("raft 风格报表");
         expect(snap.chats[0]!.messages).toHaveLength(2);
-        expect(snap.chats[0]!.surfaceStates["m2-0"]).toEqual({ tab: "month" });
+        expect(snap.chats[0]!.cardSnapshots).toEqual({});
       } finally {
         await server.close();
       }
@@ -193,6 +243,7 @@ describe("@sprout/playground server", () => {
       };
       expect(done.status).toBe("done");
       expect(done.content).toContain("```sprout");
+      expect(done.content).toContain("useShared(");
     } finally {
       ws.close();
       await server.close();
@@ -201,7 +252,7 @@ describe("@sprout/playground server", () => {
 });
 
 describe("chatSync & StickToEnd", () => {
-  it("merges multi-chat updates without losing streamed chunks or message object identity", () => {
+  it("merges multi-chat updates and V2 cardSnapshots without losing streamed chunks or object identity", () => {
     expect(deriveChatTitle("  hello\nworld  ")).toBe("hello world");
 
     const chatA: WireChat = {
@@ -212,12 +263,11 @@ describe("chatSync & StickToEnd", () => {
         { id: "m1", role: "user", content: "hi", createdAt: 1 },
         { id: "m2", role: "assistant", content: "Hello ", streaming: true, status: "streaming", createdAt: 2 },
       ],
-      surfaceStates: {},
+      cardSnapshots: {},
       createdAt: 1,
       updatedAt: 2,
     };
 
-    // Late HTTP echo with empty content must not wipe already-streamed prefix.
     const afterLate = upsertChatMessage(
       [chatA],
       "c1",
@@ -227,27 +277,29 @@ describe("chatSync & StickToEnd", () => {
     expect(afterLate[0]!.title).toBe("hi");
     expect(afterLate[0]!.messages[1]!.content).toBe("Hello ");
 
-    // Overlapping chunk only appends unseen suffix.
     const afterOverlap = applyChatChunk(afterLate, "c1", "m2", "lo world", 3);
     expect(afterOverlap[0]!.messages[1]!.content).toBe("Hello world");
 
-    // Authoritative done heals any missed suffix.
     const afterDone = applyChatDone(afterOverlap, "c1", "m2", "done", undefined, "Hello world!");
     expect(afterDone[0]!.messages[1]!.content).toBe("Hello world!");
     expect(afterDone[0]!.messages[1]!.streaming).toBe(false);
 
-    // Snapshot preserves identical chat/message object references.
-    const snap = mergeChatsSnapshot(afterDone, [{ ...afterDone[0]!, messages: afterDone[0]!.messages.map((m) => ({ ...m })) }]);
-    expect(snap[0]).toBe(afterDone[0]);
+    const cardSnap: SharedSnapshot = { protocolVersion: 2, seq: 1, states: {} };
+    const afterCard = applyChatCardSnapshot(afterDone, "c1", "m2-1", cardSnap);
+    expect(afterCard[0]!.cardSnapshots["m2-1"]?.seq).toBe(1);
 
-    // Adding and removing a second chat works cleanly.
+    const snap = mergeChatsSnapshot(afterCard, [
+      { ...afterCard[0]!, messages: afterCard[0]!.messages.map((m) => ({ ...m })) },
+    ]);
+    expect(snap[0]).toBe(afterCard[0]);
+
     const newer = Date.now() + 1000;
     const chatB: WireChat = {
       id: "c2",
       title: "Second",
       designSystem: "pika",
       messages: [],
-      surfaceStates: {},
+      cardSnapshots: {},
       createdAt: newer,
       updatedAt: newer,
     };

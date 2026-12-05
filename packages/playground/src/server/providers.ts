@@ -1,11 +1,13 @@
 /**
- * Pluggable LLM providers for demo-server:
+ * Pluggable LLM providers for @sprout/playground (Sprout V2):
  * - ScriptedProvider (deterministic, zero network — supports raft-ui, pika, and free HTML/CSS)
  * - AnthropicProvider (Messages API streaming)
  * - OarProvider (@botiverse/oar — Claude Code / Antigravity runtimes)
  */
-import { buildAuthoringContract, formatSurfaceInbound } from "@sprout/core/ax";
-import type { ChatSendPayload, JsonValue } from "@sprout/core/types";
+import { buildV2AgentGuide } from "@sprout/catalog-raft-ui/guide";
+import { RAFT_UI_CATALOG_VERSION, RAFT_UI_V1_COMPONENT_NAMES } from "@sprout/catalog-raft-ui/policy";
+import { buildV2AuthoringContract } from "@sprout/core/ax";
+import type { SharedSnapshot } from "@sprout/protocol";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -18,11 +20,19 @@ export interface ProviderMessage {
   content: string;
 }
 
+export interface WakeTurnContext {
+  readonly surfaceId: string;
+  readonly state: string;
+  readonly summary: string;
+  readonly inboundText: string;
+  readonly actor: string;
+}
+
 export interface TurnContext {
   messages: readonly ProviderMessage[];
-  surfaceStates: Readonly<Record<string, Record<string, JsonValue>>>;
+  cardSnapshots: Readonly<Record<string, SharedSnapshot>>;
   designSystem: DesignSystemId;
-  action?: { surfaceId: string; payload: ChatSendPayload };
+  wake?: WakeTurnContext;
   signal: AbortSignal;
   onChunk(text: string): void;
 }
@@ -32,14 +42,6 @@ export interface ModelProvider {
   readonly model: string | null;
   runTurn(ctx: TurnContext): Promise<void>;
 }
-
-export const RAFT_UI_COMPONENT_NAMES = [
-  "Stack", "Row", "Grid", "Box", "Text", "Heading", "Divider",
-  "Button", "Badge", "Card", "CardHeader", "CardTitle", "CardDescription", "CardContent", "CardFooter",
-  "Input", "Checkbox", "Switch", "Tabs", "TabsList", "TabsTab", "TabsPanel",
-  "Progress", "Table", "TableHeader", "TableBody", "TableRow", "TableHead", "TableCell",
-  "Avatar", "Separator", "Link",
-] as const;
 
 export const PIKA_COMPONENT_NAMES = [
   "Card", "Button", "ButtonGroup", "Badge", "Banner",
@@ -53,20 +55,22 @@ export const PIKA_COMPONENT_NAMES = [
 const OUTPUT_FORMAT_NOTE = `## Output Format
 When an interactive UI helps the user, wrap your React component in a fenced code block:
 \`\`\`sprout
+export const catalogVersion = "...";
+export const shared = { ... }; // optional declarative shared state
 export default function App() { ... }
 \`\`\`
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {
   if (designSystem === "pika") {
-    return buildAuthoringContract({
+    return buildV2AuthoringContract({
       componentNames: PIKA_COMPONENT_NAMES,
-      hostNotes: `## Host Design System Convention: Pika (@pika-lab/react)
-This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write any HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG for everything outside those controls.
+      hostNotes: `## Host Design System Convention: Pika (@pika-lab/react, \`catalogVersion = "pika@1"\`)
+This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG for everything outside those controls.
 Key Pika props:
 - \`<Card title="..." size="small"|"medium"|"large" embedded?>\`
 - \`<Button type="default"|"primary"|"accent"|"success"|"warning"|"error" secondary? ghost? round? size="small"|"medium"|"large">\`
-- \`<Badge value={n} type="default"|"primary"|"info"|"success"|"warning"|"error">\` (or wrap an element)
+- \`<Badge value={n} type="default"|"primary"|"info"|"success"|"warning"|"error">\`
 - \`<Banner type="info"|"success"|"warning"|"error" title="...">\`
 - \`<LinearProgress percentage={0..100} status="default"|"success"|"warning"|"error" processing? />\`
 - \`<Slider value={n} min={0} max={100} step={1} onUpdateValue={(v) => ...} />\`
@@ -79,31 +83,51 @@ ${OUTPUT_FORMAT_NOTE}`,
   }
 
   if (designSystem === "open") {
-    return buildAuthoringContract({
+    return buildV2AuthoringContract({
       componentNames: [],
-      hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG
-No component library is registered in this host. Build crisp, responsive interactive UIs directly with standard HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), and inline SVG.
+      hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG (\`catalogVersion = "open@1"\`)
+No component library is registered in this host. Build crisp, responsive interactive UIs directly with standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), and inline SVG.
 
 ${OUTPUT_FORMAT_NOTE}`,
     });
   }
 
-  return buildAuthoringContract({
-    componentNames: RAFT_UI_COMPONENT_NAMES,
-    hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui)
-This host is a **Raft Design** environment. Prefer the registered Raft components above for standard controls (cards, buttons, inputs, tabs, badges, progress) so the card blends seamlessly with Raft; outside them, freely use any standard HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG.
+  return buildV2AgentGuide({
+    componentNames: RAFT_UI_V1_COMPONENT_NAMES,
+    hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui, \`catalogVersion = "${RAFT_UI_CATALOG_VERSION}"\`)
+Prefer the registered Raft components above for standard controls (cards, buttons, inputs, tabs, badges, progress) so the card blends seamlessly with Raft; outside them, freely use allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG.
 
 ${OUTPUT_FORMAT_NOTE}`,
   });
 }
 
-const CANNED_POLL_RAFT = `Here is an interactive shared poll styled with **Raft Design** + custom CSS Grid bars:
+const CANNED_POLL_RAFT = `Here is an interactive shared V2 poll styled with **Raft Design** + custom CSS Grid bars:
 
 \`\`\`sprout
+export const catalogVersion = "${RAFT_UI_CATALOG_VERSION}";
+export const shared = {
+  vote: {
+    kind: "perUser",
+    value: { enum: ["Ramen", "Tacos", "Sushi"] },
+    aggregate: "count",
+    write: "channelMembers",
+    read: "all",
+  },
+  phase: {
+    kind: "stage",
+    stages: ["open", "closed"],
+    initial: "open",
+    advance: { "open->closed": "author" },
+    locks: { closed: ["vote"] },
+  },
+};
+export const wake = [{ on: "advance", state: "phase", to: "closed" }];
+
 export default function LunchPoll() {
-  const [votes, setVotes] = useSharedState("votes", { Ramen: 2, Tacos: 1, Sushi: 3 });
-  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
-  const vote = (name) => setVotes((v) => ({ ...v, [name]: (v[name] || 0) + 1 }));
+  const vote = useShared("vote");
+  const phase = useShared("phase");
+  const options = ["Ramen", "Tacos", "Sushi"];
+  const total = vote.total || 0;
   return (
     <div className="poll">
       <style>{\`
@@ -116,40 +140,80 @@ export default function LunchPoll() {
         <Heading level={3}>Team Lunch Poll</Heading>
         <Badge variant="primary">{total} votes</Badge>
       </Row>
-      {Object.entries(votes).map(([name, n]) => (
-        <div key={name} className="poll-row">
-          <strong>{name}</strong>
-          <div className="bar-track"><div className="bar-fill" style={{ width: Math.round((n / total) * 100) + "%" }} /></div>
-          <Button size="sm" variant="outline" onClick={() => vote(name)}>+1 ({n})</Button>
-        </div>
-      ))}
+      {options.map((name) => {
+        const n = vote.counts?.[name] ?? 0;
+        const pct = total > 0 ? Math.round((n / total) * 100) : 0;
+        const chosen = vote.mine === name;
+        return (
+          <div key={name} className="poll-row">
+            <strong>{name}</strong>
+            <div className="bar-track"><div className="bar-fill" style={{ width: pct + "%" }} /></div>
+            {vote.canWrite ? (
+              <Button size="sm" variant={chosen ? "primary" : "outline"} onClick={() => vote.set(name)}>
+                {chosen ? "Voted" : "Vote"} ({n})
+              </Button>
+            ) : (
+              <Badge variant={chosen ? "primary" : "muted"}>{n} ({pct}%)</Badge>
+            )}
+          </div>
+        );
+      })}
       <Row gap="sm" justify="end">
         <Button size="sm" variant="ghost" onClick={() => host.chat.draft("Let's go with the current poll leader!")}>Draft Reply</Button>
-        <Button size="sm" variant="primary" onClick={() => host.chat.send({ action: "summarize_poll", data: { votes } })}>Ask Agent to Summarize</Button>
+        {phase.canAdvanceTo("closed") ? (
+          <Button size="sm" variant="primary" onClick={() => phase.advance("closed")}>Close &amp; Summarize</Button>
+        ) : null}
       </Row>
     </div>
   );
 }
 \`\`\``;
 
-const CANNED_POLL_PIKA = `Here is an interactive shared poll styled with **Pika** (\`@pika-lab/react\`) components:
+const CANNED_POLL_PIKA = `Here is an interactive shared V2 poll styled with **Pika** (\`@pika-lab/react\`) components:
 
 \`\`\`sprout
+export const catalogVersion = "pika@1";
+export const shared = {
+  vote: {
+    kind: "perUser",
+    value: { enum: ["Ramen", "Tacos", "Sushi"] },
+    aggregate: "count",
+    write: "channelMembers",
+    read: "all",
+  },
+  phase: {
+    kind: "stage",
+    stages: ["open", "closed"],
+    initial: "open",
+    advance: { "open->closed": "author" },
+    locks: { closed: ["vote"] },
+  },
+};
+export const wake = [{ on: "advance", state: "phase", to: "closed" }];
+
 export default function PikaLunchPoll() {
-  const [votes, setVotes] = useSharedState("votes", { Ramen: 3, Tacos: 1, Sushi: 4 });
+  const vote = useShared("vote");
+  const phase = useShared("phase");
   const [spice, setSpice] = useState(2);
-  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
-  const vote = (name) => setVotes((v) => ({ ...v, [name]: (v[name] || 0) + 1 }));
+  const options = ["Ramen", "Tacos", "Sushi"];
+  const total = vote.total || 0;
   return (
     <Card title="Team Lunch Poll (Pika)" size="small">
       <Flex vertical size="medium">
-        {Object.entries(votes).map(([name, n]) => (
-          <div key={name} style={{ display: "grid", gridTemplateColumns: "72px 1fr auto", gap: 10, alignItems: "center" }}>
-            <Text strong>{name}</Text>
-            <LinearProgress percentage={Math.round((n / total) * 100)} />
-            <Button size="small" secondary onClick={() => vote(name)}>+1 ({n})</Button>
-          </div>
-        ))}
+        {options.map((name) => {
+          const n = vote.counts?.[name] ?? 0;
+          const pct = total > 0 ? Math.round((n / total) * 100) : 0;
+          const chosen = vote.mine === name;
+          return (
+            <div key={name} style={{ display: "grid", gridTemplateColumns: "72px 1fr auto", gap: 10, alignItems: "center" }}>
+              <Text strong>{name}</Text>
+              <LinearProgress percentage={pct} />
+              <Button size="small" type={chosen ? "primary" : "default"} secondary={!chosen} disabled={!vote.canWrite} onClick={() => vote.set(name)}>
+                {chosen ? "Voted" : "Vote"} ({n})
+              </Button>
+            </div>
+          );
+        })}
         <Separator />
         <Flex align="center" justify="space-between" size="small">
           <Text depth={3}>Spice tolerance: {spice}/5</Text>
@@ -157,7 +221,9 @@ export default function PikaLunchPoll() {
         </Flex>
         <Flex justify="flex-end" size="small">
           <Button size="small" ghost onClick={() => host.chat.draft("Let's go with the current poll leader!")}>Draft Reply</Button>
-          <Button size="small" type="primary" onClick={() => host.chat.send({ action: "summarize_poll", data: { votes, spice } })}>Summarize</Button>
+          {phase.canAdvanceTo("closed") ? (
+            <Button size="small" type="primary" onClick={() => phase.advance("closed")}>Close &amp; Summarize</Button>
+          ) : null}
         </Flex>
       </Flex>
     </Card>
@@ -165,13 +231,33 @@ export default function PikaLunchPoll() {
 }
 \`\`\``;
 
-const CANNED_POLL_OPEN = `Here is an interactive shared poll crafted with **pure HTML & CSS** (no host component library):
+const CANNED_POLL_OPEN = `Here is an interactive shared V2 poll crafted with **pure HTML & CSS** (no host component library):
 
 \`\`\`sprout
+export const catalogVersion = "open@1";
+export const shared = {
+  vote: {
+    kind: "perUser",
+    value: { enum: ["Ramen", "Tacos", "Sushi"] },
+    aggregate: "count",
+    write: "channelMembers",
+    read: "all",
+  },
+  phase: {
+    kind: "stage",
+    stages: ["open", "closed"],
+    initial: "open",
+    advance: { "open->closed": "author" },
+    locks: { closed: ["vote"] },
+  },
+};
+export const wake = [{ on: "advance", state: "phase", to: "closed" }];
+
 export default function OpenLunchPoll() {
-  const [votes, setVotes] = useSharedState("votes", { Ramen: 3, Tacos: 2, Sushi: 4 });
-  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
-  const vote = (name) => setVotes((v) => ({ ...v, [name]: (v[name] || 0) + 1 }));
+  const vote = useShared("vote");
+  const phase = useShared("phase");
+  const options = ["Ramen", "Tacos", "Sushi"];
+  const total = vote.total || 0;
   return (
     <section className="card">
       <style>{\`
@@ -182,26 +268,35 @@ export default function OpenLunchPoll() {
         .track { height: 10px; border-radius: 999px; background: var(--sprout-bg-raised); overflow: hidden; }
         .fill { height: 100%; background: linear-gradient(90deg, #0ea5e9, #6366f1); transition: width 220ms ease; }
         .btn { padding: 5px 11px; border-radius: 8px; border: 1px solid var(--sprout-border); background: var(--sprout-bg-raised); color: var(--sprout-fg); font-weight: 600; cursor: pointer; }
-        .btn.primary { background: var(--sprout-accent); border-color: var(--sprout-accent); color: #fff; }
+        .btn.primary { background: var(--sprout-accent); border-color: var(--sprout-accent); color: var(--sprout-accent-fg, #fff); }
       \`}</style>
       <div className="head"><strong>Team Lunch Poll (Pure HTML/CSS)</strong><span className="pill">{total} votes</span></div>
-      {Object.entries(votes).map(([name, n]) => (
-        <div key={name} className="row">
-          <span>{name}</span>
-          <div className="track"><div className="fill" style={{ width: Math.round((n / total) * 100) + "%" }} /></div>
-          <button type="button" className="btn" onClick={() => vote(name)}>+1 ({n})</button>
-        </div>
-      ))}
+      {options.map((name) => {
+        const n = vote.counts?.[name] ?? 0;
+        const pct = total > 0 ? Math.round((n / total) * 100) : 0;
+        const chosen = vote.mine === name;
+        return (
+          <div key={name} className="row">
+            <span>{name}</span>
+            <div className="track"><div className="fill" style={{ width: pct + "%" }} /></div>
+            <button type="button" className={chosen ? "btn primary" : "btn"} disabled={!vote.canWrite} onClick={() => vote.set(name)}>
+              {chosen ? "Voted" : "Vote"} ({n})
+            </button>
+          </div>
+        );
+      })}
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
         <button type="button" className="btn" onClick={() => host.chat.draft("Let's go with the current poll leader!")}>Draft Reply</button>
-        <button type="button" className="btn primary" onClick={() => host.chat.send({ action: "summarize_poll", data: { votes } })}>Summarize</button>
+        {phase.canAdvanceTo("closed") ? (
+          <button type="button" className="btn primary" onClick={() => phase.advance("closed")}>Close &amp; Summarize</button>
+        ) : null}
       </div>
     </section>
   );
 }
 \`\`\``;
 
-const CANNED_DASHBOARD = `Here is a custom HTML/CSS Grid + SVG dashboard (no rigid layout restrictions):
+const CANNED_DASHBOARD = `Here is a custom HTML/CSS Grid + SVG dashboard (allowlisted HTML/CSS/SVG directly inside Sprout V2):
 
 \`\`\`sprout
 export default function MetricsCard() {
@@ -219,8 +314,8 @@ export default function MetricsCard() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <strong style={{ fontSize: 15 }}>Latency &amp; Throughput</strong>
         <div style={{ display: "flex", gap: 6 }}>
-          <button type="button" onClick={() => setRange("7d")} style={{ padding: "4px 10px", borderRadius: 6, border: "1px solid var(--sprout-border)", background: range === "7d" ? "var(--sprout-accent)" : "transparent", color: range === "7d" ? "#fff" : "inherit", cursor: "pointer" }}>7d</button>
-          <button type="button" onClick={() => setRange("30d")} style={{ padding: "4px 10px", borderRadius: 6, border: "1px solid var(--sprout-border)", background: range === "30d" ? "var(--sprout-accent)" : "transparent", color: range === "30d" ? "#fff" : "inherit", cursor: "pointer" }}>30d</button>
+          <button type="button" onClick={() => setRange("7d")} style={{ padding: "4px 10px", borderRadius: 6, border: "1px solid var(--sprout-border)", background: range === "7d" ? "var(--sprout-accent)" : "transparent", color: range === "7d" ? "var(--sprout-accent-fg, #fff)" : "inherit", cursor: "pointer" }}>7d</button>
+          <button type="button" onClick={() => setRange("30d")} style={{ padding: "4px 10px", borderRadius: 6, border: "1px solid var(--sprout-border)", background: range === "30d" ? "var(--sprout-accent)" : "transparent", color: range === "30d" ? "var(--sprout-accent-fg, #fff)" : "inherit", cursor: "pointer" }}>30d</button>
         </div>
       </div>
       <div className="kpis">
@@ -251,9 +346,8 @@ export class ScriptedProvider implements ModelProvider {
 
   async runTurn(ctx: TurnContext): Promise<void> {
     let reply: string;
-    if (ctx.action) {
-      const state = ctx.surfaceStates[ctx.action.surfaceId] ?? ctx.action.payload.data ?? {};
-      reply = `Received action \`${ctx.action.payload.action ?? "message"}\`.\n\nCurrent snapshot:\n\`\`\`json\n${JSON.stringify(state, null, 2)}\n\`\`\``;
+    if (ctx.wake) {
+      reply = `Wake triggered on \`${ctx.wake.state}\` by ${ctx.wake.actor}.\n\nCurrent summary:\n\n\`\`\`text\n${ctx.wake.summary || "(empty)"}\n\`\`\``;
     } else {
       const last = ctx.messages[ctx.messages.length - 1]?.content.toLowerCase() ?? "";
       if (/dash|chart|metric|graph|css|grid/.test(last)) {
@@ -282,23 +376,8 @@ export class AnthropicProvider implements ModelProvider {
     const { default: Anthropic } = await import("@anthropic-ai/sdk");
     const client = new Anthropic({ apiKey: this.apiKey, ...(this.baseURL ? { baseURL: this.baseURL } : {}) });
     const messages = ctx.messages.map((m) => ({ role: m.role, content: m.content }));
-    if (ctx.action) {
-      messages.push({
-        role: "user",
-        content: formatSurfaceInbound({
-          id: ctx.action.surfaceId,
-          rev: 1,
-          state: "active",
-          unreadSubmits: [
-            {
-              action: ctx.action.payload.action ?? "send",
-              data: ctx.action.payload.data,
-              by: "@user",
-            },
-          ],
-          data: ctx.surfaceStates[ctx.action.surfaceId],
-        }),
-      });
+    if (ctx.wake) {
+      messages.push({ role: "user", content: ctx.wake.inboundText });
     }
     const stream = client.messages.stream(
       { model: this.model, max_tokens: 4096, system: buildSystemPrompt(ctx.designSystem), messages },
@@ -327,22 +406,8 @@ export class OarProvider implements ModelProvider {
       "--- Conversation ---",
       ...ctx.messages.slice(-8).map((m) => `${m.role}: ${m.content}`),
     ];
-    if (ctx.action) {
-      promptLines.push(
-        formatSurfaceInbound({
-          id: ctx.action.surfaceId,
-          rev: 1,
-          state: "active",
-          unreadSubmits: [
-            {
-              action: ctx.action.payload.action ?? "send",
-              data: ctx.action.payload.data,
-              by: "@user",
-            },
-          ],
-          data: ctx.surfaceStates[ctx.action.surfaceId],
-        }),
-      );
+    if (ctx.wake) {
+      promptLines.push(ctx.wake.inboundText);
     }
     const session = await runtime.session(install, {
       model: this.model,

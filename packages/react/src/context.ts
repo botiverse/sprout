@@ -49,7 +49,6 @@ const CTX_SINGLETON_KEY = Symbol.for("@sprout/react/contexts/v2");
 export type SlowVerifyTask = (done: () => void) => void;
 
 interface SproutContextSingletons {
-  readonly surface: Context<SproutSurfaceContextValue | null>;
   readonly view: Context<SproutViewContextValue | null>;
   readonly node: Context<SproutNodeContextValue>;
   svgSeq: number;
@@ -60,7 +59,6 @@ interface SproutContextSingletons {
 }
 const globalRegistry = globalThis as unknown as Record<symbol, SproutContextSingletons | undefined>;
 const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
-  surface: createContext<SproutSurfaceContextValue | null>(null),
   view: createContext<SproutViewContextValue | null>(null),
   node: createContext<SproutNodeContextValue>(DEFAULT_NODE_STATE),
   svgSeq: 0,
@@ -142,7 +140,6 @@ export function enqueueSlowVerify(task: SlowVerifyTask): () => void {
   };
 }
 
-export const SproutSurfaceContext = singletons.surface;
 export const SproutViewContext = singletons.view;
 export const SproutNodeContext = singletons.node;
 
@@ -155,11 +152,8 @@ export function useSproutNodeState(): SproutNodeContextValue {
 }
 
 /**
- * Returns the nearest Sprout surface context (supports both V2 `<SproutView>` / `<SproutStaticView>`
- * and legacy V1 `<Sprout>` / `<SproutTree>`).
+ * Returns the nearest Sprout surface context (`readOnly` + `linkProps`) from `<SproutView>` / `<SproutStaticView>`.
  */
 export function useSproutSurface(): SproutSurfaceContextValue | null {
-  const v2 = useContext(SproutViewContext);
-  const v1 = useContext(SproutSurfaceContext);
-  return v2 ?? v1;
+  return useContext(SproutViewContext);
 }

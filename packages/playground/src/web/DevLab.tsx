@@ -1,26 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { RAFT_UI_COMPONENTS } from "@sprout/catalog-raft-ui";
-import { Sprout, SproutTree } from "@sprout/react";
-import type { Diagnostic, JsonValue, SurfaceFrame } from "@sprout/react";
-import { DESIGN_SYSTEM_META, PIKA_COMPONENTS, PikaSurfaceHost } from "./pikaCatalog";
+import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
+import {
+  applySharedOp,
+  createInitialSnapshot,
+  projectSnapshotForViewer,
+} from "@sprout/protocol";
+import type { ActorIdentity, SharedOpRequest, SharedSnapshot, StaticTreeSnapshot } from "@sprout/protocol";
+import { SproutStaticView } from "@sprout/react/static";
+import { SproutView } from "@sprout/react/view";
+import type { SproutViewHandle } from "@sprout/react/view";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "./pikaCatalog";
 import type { DesignSystemId } from "./pikaCatalog";
 import { DEMO_SAMPLES } from "./samples";
 
 const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
 
+const AUTHOR_ACTOR: ActorIdentity = {
+  actorId: "u_author",
+  isAuthor: true,
+  isChannelMember: true,
+  isAgent: false,
+};
+
+const MEMBER_ACTOR: ActorIdentity = {
+  actorId: "u_member",
+  isAuthor: false,
+  isChannelMember: true,
+  isAgent: false,
+};
+
 export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [designSystem, setDesignSystem] = useState<DesignSystemId>(DEMO_SAMPLES[0]!.designSystem);
+  const [viewerRole, setViewerRole] = useState<"author" | "member">("author");
   const [reducedMotion, setReducedMotion] = useState(false);
   const [sampleId, setSampleId] = useState(DEMO_SAMPLES[0]!.id);
   const [source, setSource] = useState(DEMO_SAMPLES[0]!.source);
   const [streamLen, setStreamLen] = useState<number | null>(null);
-  const [labSharedState, setLabSharedState] = useState<Record<string, JsonValue>>({});
-  const [labFrame, setLabFrame] = useState<SurfaceFrame | null>(null);
+  const [storedSnapshot, setStoredSnapshot] = useState<SharedSnapshot | null>(null);
+  const [labFrame, setLabFrame] = useState<V2SurfaceFrame | null>(null);
+  const [staticSnap, setStaticSnap] = useState<StaticTreeSnapshot | null>(null);
   const [labDiagnostics, setLabDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [labEvents, setLabEvents] = useState<string[]>([]);
   const [showSnapshot, setShowSnapshot] = useState(false);
+  const viewRef = useRef<SproutViewHandle | null>(null);
   const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const pushLabEvent = useCallback((line: string) => {
@@ -58,48 +83,98 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
     setSampleId(id);
     setDesignSystem(found.designSystem);
     setSource(found.source);
-    setLabSharedState({});
+    setStoredSnapshot(null);
+    setStaticSnap(null);
     setLabDiagnostics([]);
     setLabEvents([]);
   };
 
   const liveSource = streamLen !== null ? source.slice(0, streamLen) : source;
   const isStreaming = streamLen !== null;
-  const activeComponents = designSystem === "pika" ? PIKA_COMPONENTS : designSystem === "open" ? undefined : RAFT_UI_COMPONENTS;
+  const activeCatalog = catalogForDesignSystem(designSystem);
   const dsLabel = DESIGN_SYSTEM_META[designSystem].label;
+  const actor = viewerRole === "author" ? AUTHOR_ACTOR : MEMBER_ACTOR;
+
+  const extracted = useMemo(() => extractSproutDeclaration(liveSource), [liveSource]);
+  const declaration = extracted.ok ? extracted.declaration : null;
+
+  const viewerSnapshot = useMemo(() => {
+    if (!declaration) return undefined;
+    const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+    return projectSnapshotForViewer(declaration.shared, base, {
+      viewerId: actor.actorId,
+      isAuthor: actor.isAuthor,
+      isAgent: actor.isAgent,
+    });
+  }, [declaration, storedSnapshot, actor]);
+
+  const handleSharedOp = useCallback(
+    (wireOp: SharedOpRequest) => {
+      if (!declaration) return;
+      const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+      const res = applySharedOp(declaration.shared, base, wireOp, {
+        actorId: actor.actorId,
+        isAuthor: actor.isAuthor,
+        isChannelMember: actor.isChannelMember,
+        isAgent: actor.isAgent,
+        timestamp: Date.now(),
+        wakeRules: declaration.wake,
+      });
+      if (!res.ok) {
+        viewRef.current?.rejectSharedOp(wireOp.opId, res.code, res.message, res.conflict);
+        pushLabEvent(`op rejected [${res.code}]: ${res.message}`);
+        return;
+      }
+      setStoredSnapshot(res.snapshot);
+      const nextViewer = projectSnapshotForViewer(declaration.shared, res.snapshot, {
+        viewerId: actor.actorId,
+        isAuthor: actor.isAuthor,
+        isAgent: actor.isAgent,
+      });
+      viewRef.current?.confirmSharedOp(wireOp.opId, nextViewer);
+      pushLabEvent(
+        `sharedOp ${wireOp.state}.${wireOp.op.type} (seq ${res.snapshot.seq})${res.triggeredWakes.length > 0 ? " [wake triggered]" : ""}`,
+      );
+    },
+    [actor, declaration, pushLabEvent, storedSnapshot],
+  );
 
   const sproutNode = (
-    <Sprout
+    <SproutView
+      ref={viewRef}
+      messageId={`devlab_${sampleId}_${designSystem}`}
       source={liveSource}
       streaming={isStreaming}
-      components={activeComponents}
-      sharedState={labSharedState}
-      onSharedStateChange={(next) => {
-        setLabSharedState(next);
-        pushLabEvent(`sharedState -> ${JSON.stringify(next)}`);
-      }}
+      catalog={activeCatalog}
+      actor={actor}
+      snapshot={viewerSnapshot}
+      declaration={declaration}
+      hydrateMode="eager"
+      onSharedOp={handleSharedOp}
       onDraft={(text) => pushLabEvent(`host.chat.draft("${text}")`)}
-      onSend={(payload) => pushLabEvent(`host.chat.send(${JSON.stringify(payload)})`)}
       onOpenLink={(url) => pushLabEvent(`host.openLink("${url}")`)}
       reducedMotion={reducedMotion}
       theme={theme}
-      label={`Live Surface · ${dsLabel} (${labFrame ? `${labFrame.stats.nodes} nodes, rev ${labFrame.revision}` : "loading"})`}
+      label={`Live V2 Surface · ${dsLabel} (${labFrame ? `${labFrame.stats.nodes} nodes, rev ${labFrame.revision}` : "loading"})`}
       onFrame={setLabFrame}
+      onStaticSnapshot={setStaticSnap}
       onDiagnostics={setLabDiagnostics}
       onLog={(lvl, msg) => pushLabEvent(`console.${lvl}: ${msg}`)}
     />
   );
 
-  const snapshotNode = showSnapshot && labFrame ? (
-    <SproutTree
-      frame={labFrame}
-      components={activeComponents}
-      readOnly
-      theme={theme}
-      reducedMotion={reducedMotion}
-      label={`Zero-QuickJS Static Snapshot · ${dsLabel} (@sprout/react/tree)`}
-    />
-  ) : null;
+  const snapshotNode =
+    showSnapshot && (staticSnap || labFrame) ? (
+      <SproutStaticView
+        snapshot={staticSnap}
+        frame={staticSnap ? null : labFrame}
+        catalog={activeCatalog}
+        readOnly
+        theme={theme}
+        reducedMotion={reducedMotion}
+        label={`Zero-QuickJS Static Snapshot · ${dsLabel} (@sprout/react/static)`}
+      />
+    ) : null;
 
   return (
     <div className="app" data-theme={theme}>
@@ -108,8 +183,8 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
           <a href={chatHref} style={{ color: "inherit", textDecoration: "none", fontSize: 13, fontWeight: 600 }}>
             ← Back to chat
           </a>
-          <span>🌱 Sprout Developer Tools</span>
-          <span className="pill">JSX → QuickJS → JSON → React</span>
+          <span>🌱 Sprout V2 Developer Tools</span>
+          <span className="pill">JSX → QuickJS → V2 VNode → React</span>
         </div>
         <div className="controls">
           {DS_OPTIONS.map((ds) => (
@@ -122,6 +197,13 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
               {DESIGN_SYSTEM_META[ds].label}
             </button>
           ))}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setViewerRole((r) => (r === "author" ? "member" : "author"))}
+          >
+            Viewer: {viewerRole}
+          </button>
           <button type="button" className="btn" onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}>
             Theme: {theme}
           </button>
@@ -152,7 +234,11 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
             className="editor"
             aria-label="JSX Source"
             value={source}
-            onChange={(e) => { stopStream(); setSource(e.target.value); }}
+            onChange={(e) => {
+              stopStream();
+              setSource(e.target.value);
+              setStoredSnapshot(null);
+            }}
             spellCheck={false}
           />
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -173,7 +259,7 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
             <strong style={{ fontSize: 12.5 }}>Host Events</strong>
             <div className="log-box">
               {labEvents.length === 0
-                ? "Interact with the card to see host.chat / sharedState callbacks."
+                ? "Interact with the card to see V2 shared ops, wake rules, and host.chat.draft callbacks."
                 : labEvents.map((l, i) => (
                     // oxlint-disable-next-line react/no-array-index-key -- Append-only local event log.
                     <div key={i}>{l}</div>

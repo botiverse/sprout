@@ -1,7 +1,7 @@
 /**
  * Statistical helpers, contract ablation builder, and unified Sprout code-block parser.
  */
-import { buildAuthoringContract, measureContract } from "@sprout/core/ax";
+import { buildV2AuthoringContract, measureContract } from "@sprout/core/ax";
 import type { ContractMetrics } from "@sprout/core/ax";
 import type { AblationVariant, WilsonInterval } from "./types";
 
@@ -32,7 +32,7 @@ export function buildVariantContract(
   variant: AblationVariant,
   opts: { componentNames?: readonly string[]; includeOutputFormat?: boolean } = {},
 ): { prompt: string; contractOnly: string; metrics: ContractMetrics } {
-  const contractOnly = buildAuthoringContract({
+  const contractOnly = buildV2AuthoringContract({
     includeWhenToRender: variant !== "V0" && variant !== "V1-no-B1",
     includeHostComm: variant !== "V0" && variant !== "V1-no-B2",
     includeStylingFloor: variant !== "V0" && variant !== "V1-no-B3",

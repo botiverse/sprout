@@ -1,11 +1,18 @@
 import { build } from "esbuild";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dist = join(root, "dist");
 mkdirSync(dist, { recursive: true });
+
+// Copy QuickJS WASM binary alongside harness.js so `new URL("emscripten-module.wasm", import.meta.url)`
+// resolves cleanly in headless Chromium (Sprout V2 is WASM-only with zero asm.js fallback).
+const coreRequire = createRequire(join(root, "../../packages/core/package.json"));
+const wasmSrc = coreRequire.resolve("@jitl/quickjs-wasmfile-release-sync/wasm");
+copyFileSync(wasmSrc, join(dist, "emscripten-module.wasm"));
 
 // 1. Bundle browser verification harness (Sprout + React + QuickJS)
 const nodeBuiltinsShim = {

@@ -17,7 +17,6 @@ import {
   GUEST_RUNTIME_SOURCE,
   SandboxPool,
   SproutRuntime,
-  SproutSurface,
   formatDiagnosticsForAgent,
   initEngine,
   installGuestRuntime,
@@ -121,7 +120,6 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let armed: string | null = null;
     const deniedCalls: string[] = [];
     const mockG: GuestGlobal = {
-      __mode: "v2",
       __log: () => {},
       __now: () => 100,
       __enter: (name) => {
@@ -278,18 +276,6 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(formatted).toContain("top of the file");
     expect(formatted).toContain("Next:");
     runtime.dispose();
-
-    // Legacy preview controller also surfaces DECLARATION_AFTER_HEADER
-    const legacy = new SproutSurface({ scopeId: "hdr_v1_" });
-    const lr = legacy.updateSource(`
-      const helper = 1;
-      export const shared = { count: { kind: "counter", write: "author" } };
-      export default function App() { return <div>{helper}</div>; }
-    `);
-    expect(lr.error).toBeUndefined();
-    expect(lr.diagnostics.some((d) => d.code === "DECLARATION_AFTER_HEADER")).toBe(true);
-    expect(lr.frame!.diagnostics?.some((d) => d.code === "DECLARATION_AFTER_HEADER")).toBe(true);
-    legacy.dispose();
   });
 
   it("drives all 6 shared state kinds end-to-end with optimistic projection, wire hygiene, stage non-optimism, conflicts, and 5s delayed remove", () => {
@@ -1422,7 +1408,6 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // `Object.prototype` is NOT locked (direct Node unit test with mock global).
     let armed: string | null = null;
     const mockG: GuestGlobal = {
-      __mode: "v2",
       __log: () => {},
       __now: () => 100,
       __enter: (name) => {
@@ -3165,5 +3150,43 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect(ctlStyle).not.toContain("ctl_R_p");
     expect(ctlStyle).toContain("ctlbox");
     rtCtl.dispose();
+
+    // Mixed-case tag and attribute bypass attempts are strictly blocked/dropped under V2 allowlists
+    const rtCase = new SproutRuntime({
+      messageId: "m_mixed_case",
+      catalog: TEST_CATALOG,
+      catalogVersion: "test@1",
+      actor: AUTHOR_ACTOR,
+      pool: null,
+    });
+    const caseRes = rtCase.updateSource(`
+      export default function MixedCaseBypass() {
+        return (
+          <div id="hero">
+            {React.createElement("sTyle", null, "body { display: none; }")}
+            {React.createElement("iMg", { SRC: "https://evil.test/leak.png", ALT: "blocked-mixed" })}
+            {React.createElement("a", { HREF: "javascript:alert(1)" }, "bad")}
+            {React.createElement("button", { FormAction: "https://evil.test/steal" }, "btn")}
+            {React.createElement("aNimate", { attributeName: "HREF", to: "https://evil.test" })}
+          </div>
+        );
+      }
+    `);
+    expect(caseRes.error).toBeUndefined();
+    expect(validateVNodeTree(caseRes.frame!.root[0]!, TEST_CATALOG)).toEqual({ ok: true, diagnostics: [] });
+    expect(collectV2ByTag(caseRes.frame!.root, "style")).toHaveLength(0);
+    expect(collectV2ByTag(caseRes.frame!.root, "sTyle")).toHaveLength(0);
+    expect(collectV2ByTag(caseRes.frame!.root, "iMg")).toHaveLength(0);
+    expect(collectV2ByTag(caseRes.frame!.root, "img")).toHaveLength(0);
+    expect(collectV2ByTag(caseRes.frame!.root, "aNimate")).toHaveLength(0);
+    const caseLink = collectV2ByTag(caseRes.frame!.root, "a")[0]!;
+    expect(caseLink.props?.HREF).toBeUndefined();
+    expect(caseLink.props?.href).toBeUndefined();
+    const caseBtn = collectV2ByTag(caseRes.frame!.root, "button")[0]!;
+    expect(caseBtn.props?.FormAction).toBeUndefined();
+    expect(caseBtn.props?.formAction).toBeUndefined();
+    expect(caseRes.diagnostics.some((d) => d.code === "TAG_BLOCKED")).toBe(true);
+    expect(caseRes.diagnostics.some((d) => d.code === "PROP_DROPPED")).toBe(true);
+    rtCase.dispose();
   });
 });

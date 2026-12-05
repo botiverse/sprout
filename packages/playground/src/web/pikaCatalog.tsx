@@ -1,6 +1,8 @@
 /**
- * Pika (@pika-lab/react) host component catalog for multi-design-system Sprout experiments.
- * Coexists cleanly with @botiverse/raft-ui because Pika styles are strictly `.p-*` / `--p-*` scoped.
+ * Multi-design-system V2 catalogs for @sprout/playground:
+ * - Raft Design (`raft-ui@1`, from `@sprout/catalog-raft-ui`)
+ * - Pika (`pika@1`, wrapping `@pika-lab/react`, strictly `.p-*` / `--p-*` scoped)
+ * - Free HTML / CSS (`open@1`, empty component policy — pure allowlisted HTML/CSS/SVG)
  */
 import "@pika-lab/react/pika.css";
 import type { CSSProperties, ReactNode } from "react";
@@ -34,8 +36,10 @@ import {
   TabsList,
   Text,
 } from "@pika-lab/react";
-import { useSproutSurface } from "@sprout/react/tree";
-import type { ComponentMap } from "@sprout/react/tree";
+import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
+import type { VNodeCatalogPolicy } from "@sprout/protocol";
+import { useSproutSurface } from "@sprout/react/static";
+import type { SproutCatalog, V2ComponentMap } from "@sprout/react/static";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -263,7 +267,7 @@ function PikaLink({ href, children, ...rest }: P) {
   return <Link {...rest} {...(surface ? surface.linkProps(String(href ?? "")) : {})}>{children}</Link>;
 }
 
-export const PIKA_COMPONENTS: ComponentMap = {
+export const PIKA_COMPONENTS: V2ComponentMap = {
   Card,
   Button: PikaButton,
   ButtonGroup,
@@ -294,3 +298,92 @@ export const PIKA_COMPONENTS: ComponentMap = {
   Code,
   Kbd,
 };
+
+export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
+  Card: { title: "string", size: { enum: ["small", "medium", "large"] }, embedded: "boolean", bordered: "boolean" },
+  Button: {
+    type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error", "button", "submit", "reset"] },
+    variant: { enum: ["default", "primary", "secondary", "outline", "ghost", "accent", "destructive", "danger"] },
+    attrType: { enum: ["button", "submit", "reset"] },
+    size: { enum: ["tiny", "small", "medium", "large", "xs", "sm", "md", "lg"] },
+    secondary: "boolean",
+    ghost: "boolean",
+    round: "boolean",
+    disabled: "boolean",
+  },
+  ButtonGroup: { size: { enum: ["tiny", "small", "medium", "large"] }, vertical: "boolean" },
+  Badge: {
+    value: "number",
+    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
+    dot: "boolean",
+  },
+  Banner: {
+    type: { enum: ["default", "info", "success", "warning", "error"] },
+    title: "string",
+  },
+  Input: { value: "string", placeholder: "string", disabled: "boolean", size: { enum: ["small", "medium", "large"] } },
+  Checkbox: { checked: "boolean", value: "boolean", disabled: "boolean" },
+  Switch: { value: "boolean", checked: "boolean", disabled: "boolean", size: { enum: ["small", "medium", "large"] } },
+  Slider: { value: "number", min: "number", max: "number", step: "number", disabled: "boolean" },
+  Tabs: { value: "string", defaultValue: "string", type: { enum: ["bar", "line", "segment", "card"] } },
+  TabsList: {},
+  Tab: { value: "string", disabled: "boolean" },
+  TabPanel: { value: "string" },
+  LinearProgress: {
+    percentage: "number",
+    status: { enum: ["default", "info", "success", "warning", "error"] },
+    processing: "boolean",
+    showIndicator: "boolean",
+  },
+  CircularProgress: {
+    percentage: "number",
+    status: { enum: ["default", "info", "success", "warning", "error"] },
+  },
+  Separator: { vertical: "boolean" },
+  Heading: { level: "number" },
+  Text: { strong: "boolean", depth: "number", code: "boolean", italic: "boolean" },
+  Paragraph: { depth: "number" },
+  Flex: {
+    vertical: "boolean",
+    wrap: "boolean",
+    size: { enum: ["small", "medium", "large"] },
+    justify: { enum: ["flex-start", "flex-end", "center", "space-between", "space-around", "start", "end", "between", "around"] },
+    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+  },
+  Row: {
+    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
+    justify: { enum: ["flex-start", "flex-end", "center", "space-between", "space-around", "start", "end", "between", "around"] },
+    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+  },
+  Stack: {
+    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
+    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+  },
+  Grid: { cols: "number", xGap: "number", yGap: "number" },
+  Avatar: { size: { enum: ["small", "medium", "large"] }, round: "boolean" },
+  Rate: { value: "number", count: "number", readonly: "boolean" },
+  Empty: { description: "string" },
+  Link: { href: "url" },
+  Code: {},
+  Kbd: {},
+};
+
+export const PIKA_V2_CATALOG: SproutCatalog = {
+  version: "pika@1",
+  componentNames: Object.keys(PIKA_V2_POLICY),
+  policy: PIKA_V2_POLICY,
+  components: PIKA_COMPONENTS,
+};
+
+export const OPEN_V2_CATALOG: SproutCatalog = {
+  version: "open@1",
+  componentNames: [],
+  policy: {},
+  components: {},
+};
+
+export function catalogForDesignSystem(ds: DesignSystemId): SproutCatalog {
+  if (ds === "pika") return PIKA_V2_CATALOG;
+  if (ds === "open") return OPEN_V2_CATALOG;
+  return RAFT_UI_V1_CATALOG;
+}

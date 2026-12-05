@@ -28,9 +28,9 @@ export interface SuiteACase {
 export type CommsExpectation =
   | "none"
   | "draft_only"
-  | "quiet_send"
-  | "shared_and_quiet_send"
-  | "public_send_with_text";
+  | "shared_quiet"
+  | "shared_and_wake"
+  | "shared_stage_wake";
 
 export interface SuiteBCase {
   readonly id: string;
@@ -53,7 +53,7 @@ export interface SuiteCSeedCase {
   readonly requiredStructureTags?: readonly string[];
   /** Lightweight rendered-tree check: rendered text/labels must match this pattern. */
   readonly requiredTextRe: RegExp;
-  /** Optional source-level check when the fix must preserve a specific API (e.g. useSharedState / host.chat.send). */
+  /** Optional source-level check when the fix must preserve a specific API (e.g. useShared / host.chat.draft). */
   readonly requiredSourceRe?: RegExp;
 }
 

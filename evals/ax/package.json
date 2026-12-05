@@ -14,6 +14,7 @@
     "@sprout/catalog-raft-ui": "workspace:*",
     "@sprout/compiler": "workspace:*",
     "@sprout/core": "workspace:*",
+    "@sprout/protocol": "workspace:*",
     "@sprout/react": "workspace:*"
   },
   "devDependencies": {

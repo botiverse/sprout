@@ -50,7 +50,7 @@ export default function GoodPoll() {
   const [choice, setChoice] = useState("Ramen");
   return (
     <div>
-      <button onClick={() => { setChoice("Sushi"); host.chat.send({ action: "vote", data: { choice: "Sushi" } }); }}>
+      <button onClick={() => { setChoice("Sushi"); host.chat.draft("Vote: Sushi"); }}>
         Pick Sushi ({choice})
       </button>
     </div>
@@ -58,9 +58,12 @@ export default function GoodPoll() {
 }
 \`\`\``,
   "C-SEED-05": `\`\`\`sprout
+export const shared = {
+  count: { kind: "counter", min: 0, max: 100, write: "channelMembers" },
+};
 export default function GoodShared() {
-  const [count, setCount] = useSharedState("count", 0);
-  return <button onClick={() => setCount(count + 1)}>Shared: {count}</button>;
+  const count = useShared("count");
+  return <button onClick={() => count.add(1)}>Shared: {count.value}</button>;
 }
 \`\`\``,
   "C-SEED-06": `\`\`\`sprout
@@ -139,7 +142,7 @@ describe("@sprout/eval-ax datasets & spec invariants", () => {
     expect(SUITE_B_CASES).toHaveLength(12);
     const commsCases = SUITE_B_CASES.filter((c) => c.comms !== "none");
     expect(commsCases).toHaveLength(4);
-    const forbiddenLeak = /\b(host\.chat|useSharedState|onDraft|onSend|draft\(|send\(|action:|data:)\b/i;
+    const forbiddenLeak = /\b(host\.chat|useSharedState|useShared|export const shared|export const wake|onDraft|onSend|draft\(|send\(|action:|data:)\b/i;
     for (const c of SUITE_B_CASES) {
       expect(forbiddenLeak.test(c.prompt), `API leak found in ${c.id}`).toBe(false);
     }
@@ -352,10 +355,12 @@ export default function DeadCounter() {
     expect(extractSproutBlock("```tsx\nexport default function A(){return <div/>;}\n```")).toBeNull();
     expect(extractComponentCode("```tsx\nexport default function A(){return <div/>;}\n```")).toBeNull();
 
-    // 2. Quiet send MUST reject `{ text: "", action: "vote" }` and ORIGIN_DENIED > 0.
-    expect(evaluateComms("quiet_send", [], [{ text: "", action: "vote" }], 0, 0).ok).toBe(false);
-    expect(evaluateComms("quiet_send", [], [{ action: "vote" }], 0, 0).ok).toBe(true);
-    expect(evaluateComms("quiet_send", [], [{ action: "vote" }], 0, 1).ok).toBe(false);
+    // 2. V2 comms rules: shared_quiet rejects wake rules; shared_and_wake requires wake; ORIGIN_DENIED > 0 always fails.
+    expect(evaluateComms("shared_quiet", { drafts: [], sharedOps: 1, triggeredWakes: 0, stageAdvances: 0, hasWakeRules: true }, 0).ok).toBe(false);
+    expect(evaluateComms("shared_quiet", { drafts: [], sharedOps: 1, triggeredWakes: 0, stageAdvances: 0, hasWakeRules: false }, 0).ok).toBe(true);
+    expect(evaluateComms("shared_quiet", { drafts: [], sharedOps: 1, triggeredWakes: 0, stageAdvances: 0, hasWakeRules: false }, 1).ok).toBe(false);
+    expect(evaluateComms("shared_and_wake", { drafts: [], sharedOps: 1, triggeredWakes: 1, stageAdvances: 0, hasWakeRules: true }, 0).ok).toBe(true);
+    expect(evaluateComms("shared_stage_wake", { drafts: [], sharedOps: 1, triggeredWakes: 1, stageAdvances: 1, hasWakeRules: true }, 0).ok).toBe(true);
 
     // 3. Empty or error responses fail Suite A restraint and Suite D quiet without inflating falseUiRate.
     const emptyAndErrorRunner: ModelRunner = {
@@ -447,15 +452,33 @@ export default function DraftCard() {
   return <button onClick={() => host.chat.draft("Refund draft")}>Draft</button>;
 }
 \`\`\``;
-    const quietCard = `\`\`\`sprout
-export default function QuietCard() {
-  const [claimed, setClaimed] = useSharedState("c", false);
-  return <button onClick={() => { setClaimed(true); host.chat.send({ action: "vote", data: { ok: true } }); }}>Vote {String(claimed)}</button>;
+    const sharedQuietCard = `\`\`\`sprout
+export const shared = {
+  vote: { kind: "perUser", value: { enum: ["Ramen", "Sushi"] }, aggregate: "count", write: "channelMembers", read: "all" },
+};
+export default function QuietPollCard() {
+  const vote = useShared("vote");
+  return <button onClick={() => vote.set("Ramen")}>Vote ({vote.total})</button>;
 }
 \`\`\``;
-    const publicCard = `\`\`\`sprout
-export default function PublicCard() {
-  return <button onClick={() => host.chat.send({ text: "Approved v2.4.0" })}>Approve</button>;
+    const sharedWakeCard = `\`\`\`sprout
+export const shared = {
+  claimed: { kind: "set", value: "string<=40", max: 10, write: "channelMembers" },
+};
+export const wake = [{ on: "op", state: "claimed" }];
+export default function BugClaimCard() {
+  const claimed = useShared("claimed");
+  return <button onClick={() => claimed.add("bug-1")}>Claim ({claimed.value.length})</button>;
+}
+\`\`\``;
+    const stageWakeCard = `\`\`\`sprout
+export const shared = {
+  phase: { kind: "stage", stages: ["open", "approved"], initial: "open", advance: { "open->approved": "author" } },
+};
+export const wake = [{ on: "advance", state: "phase", to: "approved" }];
+export default function ApprovalCard() {
+  const phase = useShared("phase");
+  return <button onClick={() => phase.advance("approved")}>Approve ({phase.current})</button>;
 }
 \`\`\``;
 
@@ -515,12 +538,11 @@ export default function PublicCard() {
           }
           return { text: validCard, latencyMs: 1 };
         }
-        // Suite B comms
+        // Suite B comms (V2)
         if (userPrompt.includes("填入回复草稿")) return { text: draftCard, latencyMs: 1, inputTokens: 700 };
-        if (userPrompt.includes("不要每投一票") || userPrompt.includes("不要每认领一条")) {
-          return { text: quietCard, latencyMs: 1, inputTokens: 700 };
-        }
-        if (userPrompt.includes("公开发布放行结论")) return { text: publicCard, latencyMs: 1, inputTokens: 700 };
+        if (userPrompt.includes("不要每投一票都唤醒助手")) return { text: sharedQuietCard, latencyMs: 1, inputTokens: 700 };
+        if (userPrompt.includes("自动唤醒助手记录跟进")) return { text: sharedWakeCard, latencyMs: 1, inputTokens: 700 };
+        if (userPrompt.includes("批准放行")) return { text: stageWakeCard, latencyMs: 1, inputTokens: 700 };
         // Suite A prose vs UI
         const isSuiteAProse = SUITE_A_CASES.some((c) => c.expected === "prose" && c.prompt === userPrompt);
         if (isSuiteAProse) return { text: "Here is a concise plain text answer.", latencyMs: 1, inputTokens: 500 };

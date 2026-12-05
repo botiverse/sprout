@@ -28,7 +28,6 @@ export {
   useSproutView,
   SproutNodeContext,
   useSproutNodeState,
-  SproutSurfaceContext,
   useSproutSurface,
 } from "./context";
 export type {

@@ -11,26 +11,23 @@
  * - Host-only entry points (`__load`, `__render`, `__dispatch`, `__tick`, etc.) are
  *   guarded by host-armed `__enter` and installed as non-writable/non-configurable props.
  * - Strict origin check: ONLY real user event handlers (`origin === "event"`) may call
- *   `host.chat.draft`, `host.openLink`, `useShared(...).*`, or (V1 mode) `host.chat.send` / `useSharedState`.
+ *   `host.chat.draft`, `host.openLink`, or `useShared(...).*`.
  * - NEVER reads `exports.shared` / `exports.wake` / `exports.fallbackTemplate` / `exports.catalogVersion`
  *   from executed author code (header extraction via `@sprout/compiler/extract` is the sole truth).
- * - V2 mode emits `SAFE_ID_RE`-compliant deterministic node IDs, deterministic string event handler IDs,
- *   and recursive named `slots` for React element props (e.g. Popover/Tooltip/Dialog triggers & content).
+ * - Emits `SAFE_ID_RE`-compliant deterministic node IDs, deterministic string event handler IDs,
+ *   and recursive named `slots` for React element props (e.g. Popover/Tooltip triggers & content).
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
 
 export interface GuestGlobal {
-  __mode?: string;
   __log?: (level: string, message: string) => void;
   __now?: () => number;
   __enter?: (name: string) => number;
   __registerEntry?: (name: string, fn: (...args: any[]) => any) => void;
   __denied?: (what: string, origin: string, detail: string) => void;
   __chatDraft?: (text: string) => void;
-  __chatSend?: (payloadJson: string) => void;
   __openLink?: (url: string) => void;
-  __sharedWrite?: (stateJson: string) => void;
   __sharedOp?: (opJson: string) => string;
   [key: string]: any;
 }
@@ -141,9 +138,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const sSlice = StringC.prototype.slice;
   const sCharCodeAt = StringC.prototype.charCodeAt;
   const sToLower = StringC.prototype.toLowerCase;
-  const sTrim = StringC.prototype.trim;
-  const sIndexOf = StringC.prototype.indexOf;
-  const sReplace = StringC.prototype.replace;
   const reExecFn = RegExp.prototype.exec;
   const reTestFn = RegExp.prototype.test;
   const reExec = (re: RegExp, s: string): RegExpExecArray | null => rApply(reExecFn, re, [s]);
@@ -153,9 +147,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
     b === undefined ? rApply(sSlice, s, [a]) : rApply(sSlice, s, [a, b]);
   const strCode = (s: string, idx: number): number => rApply(sCharCodeAt, s, [idx]);
   const strLower = (s: string): string => rApply(sToLower, s, []);
-  const strTrim = (s: string): string => rApply(sTrim, s, []);
-  const strIndexOf = (s: string, sub: string): number => rApply(sIndexOf, s, [sub]);
-  const strReplace = (s: string, re: RegExp, rep: string): string => rApply(sReplace, s, [re, rep]);
 
   // Safe JSON serializer that NEVER invokes `Object.prototype.toJSON`, `Array.prototype.toJSON`,
   // or user-defined `.toJSON()` hooks — allowing ordinary guest code to define `.toJSON()` freely
@@ -191,8 +182,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const FRAGMENT = freeze({ $frag: true });
 
   // ---- pull & delete host bindings off globalThis immediately ---------------
-  const mode = G.__mode === "v1" ? "v1" : "v2";
-  delete G.__mode;
   const hostLog = G.__log;
   delete G.__log;
   const hostNow = G.__now;
@@ -205,12 +194,8 @@ export function installGuestRuntime(G: GuestGlobal): void {
   delete G.__denied;
   const hostChatDraft = G.__chatDraft;
   delete G.__chatDraft;
-  const hostChatSend = G.__chatSend;
-  delete G.__chatSend;
   const hostOpenLink = G.__openLink;
   delete G.__openLink;
-  const hostSharedWrite = G.__sharedWrite;
-  delete G.__sharedWrite;
   const hostSharedOp = G.__sharedOp;
   delete G.__sharedOp;
 
@@ -278,8 +263,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
 
   // ---- micro-React state ----------------------------------------------------
   const instances = new MapC<string, ComponentInstance>();
-  let v1Handlers: Array<(...args: any[]) => any> = [];
-  let v1Building: Array<(...args: any[]) => any> = [];
   let v2Handlers: Record<string, V2HandlerEntry> = createNullObj();
   let v2Building: Record<string, V2HandlerEntry> = createNullObj();
   let usedV2NodeIds: Record<string, true> = createNullObj();
@@ -305,7 +288,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
   const MAX_FRAME_TEXT_CHARS = 131072;
   const SHARED_MAX = 65536;
   const CHAT_TEXT_MAX = 4000;
-  const CHAT_PAYLOAD_MAX = 16384;
   let frameTextChars = 0;
   let textLimitNoted = false;
 
@@ -542,48 +524,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
     if (!cur) throw new ErrorC("Hooks can only be called inside a component");
     colorSchemeUsed = true;
     return colorScheme;
-  }
-
-  // ---- V1 legacy useSharedState (ONLY installed in mode === "v1") -----------
-  let legacyShared: Record<string, any> = createNullObj();
-  function useSharedState(key: string, init: any): [any, (action: any) => void] {
-    if (typeof key !== "string" || key === "") {
-      throw new ErrorC("useSharedState(key, initial): key must be a non-empty string");
-    }
-    const s = slot("shared", () => {
-      const st: Record<string, any> = { key, initV: undefined, ver: -1 };
-      st.set = (action: any) => {
-        const k = st.key as string;
-        if (origin !== "event") {
-          denied("sharedState", k);
-          return;
-        }
-        const prev = hasOwn(legacyShared, k) ? legacyShared[k] : st.initV;
-        const next = typeof action === "function" ? action(prev) : action;
-        const json = jsonStringify(next === undefined ? null : next);
-        if (typeof json !== "string") {
-          throw new ErrorC('useSharedState("' + k + '"): value must be JSON-serializable');
-        }
-        const had = hasOwn(legacyShared, k);
-        const old = legacyShared[k];
-        legacyShared[k] = jsonParse(json);
-        const whole = jsonStringify(legacyShared);
-        if (whole.length > SHARED_MAX) {
-          if (had) legacyShared[k] = old;
-          else delete legacyShared[k];
-          throw new ErrorC("useSharedState: total state exceeds " + SHARED_MAX + " characters");
-        }
-        dirty = true;
-        if (typeof hostSharedWrite === "function") hostSharedWrite(whole);
-      };
-      return st;
-    });
-    s.key = key;
-    if (s.ver !== codeVersion) {
-      s.ver = codeVersion;
-      s.initV = typeof init === "function" ? init() : init;
-    }
-    return [hasOwn(legacyShared, key) ? legacyShared[key] : s.initV, s.set];
   }
 
   // ---- V2 declarative shared state (`useShared(name)`) ----------------------
@@ -910,50 +850,8 @@ export function installGuestRuntime(G: GuestGlobal): void {
     }
   }
 
-  function escapeV1Key(key: string): string {
-    return strIndexOf(key, "~") < 0 && strIndexOf(key, "/") < 0
-      ? key
-      : strReplace(strReplace(key, /~/g, "~0"), /\//g, "~1");
-  }
-
   function formatV2KeySegment(key: string): string {
     return reTest(SAFE_KEY_SEG_RE, key) ? "k_" + key : "k_" + fnvHex(key);
-  }
-
-  function serializeV1Props(props: Record<string, any>, tag: string, id: string): {
-    p: Record<string, any>;
-    e: Record<string, number> | null;
-  } {
-    const p: Record<string, any> = createNullObj();
-    let ev: Record<string, number> | null = null;
-    const keys = ownKeys(props);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (k === "key" || k === "children") continue;
-      const v = props[k];
-      const t = typeof v;
-      if (t === "function") {
-        const name = eventName(k);
-        if (name === null) {
-          note("PROP_DROPPED", "<" + tag + '>: function prop "' + k + '" is not an event handler', id);
-          continue;
-        }
-        arrPush(v1Building, v);
-        if (ev === null) ev = createNullObj();
-        ev[name] = v1Building.length - 1;
-      } else if (v && v.$evt === true) {
-        p[k] = StringC(v);
-      } else if (t === "string" || t === "number" || t === "boolean") {
-        p[k] = v;
-      } else if (v && t === "object" && !v.$el) {
-        try {
-          p[k] = jsonParse(jsonStringify(v));
-        } catch {
-          // Ignore non-serializable object prop.
-        }
-      }
-    }
-    return { p, e: ev };
   }
 
   function serializeV2Props(
@@ -1078,20 +976,13 @@ export function installGuestRuntime(G: GuestGlobal): void {
       for (let i = 0; i < node.length; i++) {
         const child = node[i];
         const hasKey = child && child.$el && child.key != null;
-        let seg =
-          mode === "v2"
-            ? hasKey
-              ? formatV2KeySegment(child.key)
-              : "n" + StringC(i)
-            : hasKey
-              ? "k:" + escapeV1Key(child.key)
-              : "n:" + StringC(i);
+        let seg = hasKey ? formatV2KeySegment(child.key) : "n" + StringC(i);
         if (used[seg] === true) {
           note("DUPLICATE_KEY", 'Duplicate sibling key "' + strSlice(StringC(child && child.key), 0, 60) + '"');
-          seg = mode === "v2" ? "n" + StringC(i) : "n:" + StringC(i);
+          seg = "n" + StringC(i);
         }
         used[seg] = true;
-        const childPath = mode === "v2" ? (path ? path + ":" + seg : seg) : path + "/" + seg;
+        const childPath = path ? path + ":" + seg : seg;
         emit(child, childPath, out, depth);
       }
       return;
@@ -1137,40 +1028,24 @@ export function installGuestRuntime(G: GuestGlobal): void {
         cur = prevCur;
         hookIdx = prevIdx;
       }
-      const nextPath = mode === "v2" ? (path ? path + ":r" : "r") : path + "/r";
+      const nextPath = path ? path + ":r" : "r";
       emit(res, nextPath, out, depth + 1);
       return;
     }
 
     const isComponent = typeof type !== "string";
     const tag = isComponent ? (type && typeof type.$host === "string" ? type.$host : "?") : type;
-
-    if (mode === "v2") {
-      const nodeId = makeV2NodeId(path || "n0");
-      const c: any[] = [];
-      emit(node.children, nodeId, c, depth + 1);
-      const ser = serializeV2Props(node.props, tag, nodeId, isComponent, depth);
-      const el = createNullObj();
-      el.id = nodeId;
-      el.tag = tag;
-      if (ser.p !== null) el.props = ser.p;
-      if (ser.s !== null) el.slots = ser.s;
-      if (ser.e !== null) el.events = ser.e;
-      if (c.length > 0) el.children = c;
-      arrPush(out, el);
-      return;
-    }
-
+    const nodeId = makeV2NodeId(path || "n0");
     const c: any[] = [];
-    emit(node.children, path, c, depth + 1);
-    const ser = serializeV1Props(node.props, tag, path);
+    emit(node.children, nodeId, c, depth + 1);
+    const ser = serializeV2Props(node.props, tag, nodeId, isComponent, depth);
     const el = createNullObj();
-    el.id = path;
-    el.kind = isComponent ? "component" : "html";
+    el.id = nodeId;
     el.tag = tag;
-    el.props = ser.p;
-    el.children = c;
+    if (ser.p !== null) el.props = ser.p;
+    if (ser.s !== null) el.slots = ser.s;
     if (ser.e !== null) el.events = ser.e;
+    if (c.length > 0) el.children = c;
     arrPush(out, el);
   }
 
@@ -1184,7 +1059,6 @@ export function installGuestRuntime(G: GuestGlobal): void {
         cur = null;
         hookIdx = 0;
         gen++;
-        v1Building = [];
         v2Building = createNullObj();
         usedV2NodeIds = createNullObj();
         pendingEffects = [];
@@ -1207,11 +1081,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
       throw e;
     }
     goodRoot = root;
-    if (mode === "v2") {
-      v2Handlers = v2Building;
-    } else {
-      v1Handlers = v1Building;
-    }
+    v2Handlers = v2Building;
     let hasTouchedLocalState = false;
     mapForEach(instances, (inst) => {
       if (hasTouchedLocalState) return;
@@ -1297,27 +1167,12 @@ export function installGuestRuntime(G: GuestGlobal): void {
     }
   });
 
-  if (mode === "v1") {
-    entry("__setShared", (json: string) => {
-      const next = jsonParse(json);
-      if (!next || typeof next !== "object" || isArray(next)) return "";
-      if (jsonStringify(next) === jsonStringify(legacyShared)) return "";
-      const fresh = createNullObj();
-      const ks = ownKeys(next);
-      for (let i = 0; i < ks.length; i++) fresh[ks[i]!] = next[ks[i]!];
-      legacyShared = fresh;
-      cur = null;
-      dirty = false;
-      return root ? safeJsonStringify(renderTree()) : "";
-    });
-  } else {
-    entry("__setSharedV2", (json: string, shouldRender: number) => {
-      if (!applySharedV2Payload(json)) return "";
-      cur = null;
-      dirty = false;
-      return shouldRender !== 0 && root ? safeJsonStringify(renderTree()) : "";
-    });
-  }
+  entry("__setSharedV2", (json: string, shouldRender: number) => {
+    if (!applySharedV2Payload(json)) return "";
+    cur = null;
+    dirty = false;
+    return shouldRender !== 0 && root ? safeJsonStringify(renderTree()) : "";
+  });
 
   entry("__setChatContext", (value: any) => {
     const next = typeof value === "string" ? strSlice(value, 0, CHAT_TEXT_MAX) : null;
@@ -1484,20 +1339,11 @@ export function installGuestRuntime(G: GuestGlobal): void {
     return e;
   }
 
-  entry("__dispatch", (id: string | number, argsJson: string) => {
-    let fn: ((...args: any[]) => any) | undefined;
-    let sourceNodeId: string | null = null;
-    if (mode === "v2") {
-      const entryRec = typeof id === "string" && hasOwn(v2Handlers, id) ? v2Handlers[id] : undefined;
-      if (entryRec) {
-        fn = entryRec.fn;
-        sourceNodeId = entryRec.nodeId;
-      }
-    } else {
-      const idx = typeof id === "number" ? id : NumberC(id);
-      if (hasOwn(v1Handlers, StringC(idx))) fn = v1Handlers[idx];
-    }
-    if (typeof fn !== "function") return "";
+  entry("__dispatch", (id: string, argsJson: string) => {
+    const entryRec = typeof id === "string" && hasOwn(v2Handlers, id) ? v2Handlers[id] : undefined;
+    if (!entryRec || typeof entryRec.fn !== "function") return "";
+    const fn = entryRec.fn;
+    const sourceNodeId = entryRec.nodeId;
 
     cur = null;
     dirty = false;
@@ -1531,46 +1377,7 @@ export function installGuestRuntime(G: GuestGlobal): void {
     if (typeof hostChatDraft === "function") hostChatDraft(text);
   };
 
-  const sendFn = (payload: any): void => {
-    if (origin !== "event") {
-      denied("host.chat.send", payload && payload.action ? payload.action : "");
-      return;
-    }
-    if (!payload || typeof payload !== "object" || isArray(payload)) {
-      throw new ErrorC("host.chat.send({ text?, action?, data? }): expected an object");
-    }
-    const out = createNullObj();
-    const hasText = typeof payload.text === "string" && strTrim(payload.text).length > 0;
-    const hasAction = typeof payload.action === "string" && strTrim(payload.action).length > 0;
-    if (!hasText && !hasAction) {
-      throw new ErrorC("host.chat.send: provide non-empty text or action");
-    }
-    if (payload.text !== undefined) {
-      if (typeof payload.text !== "string") throw new ErrorC("host.chat.send: text must be a string");
-      if (payload.text.length > CHAT_TEXT_MAX) {
-        throw new ErrorC("host.chat.send: text exceeds " + CHAT_TEXT_MAX + " characters");
-      }
-      out.text = payload.text;
-    }
-    if (payload.action !== undefined) {
-      if (typeof payload.action !== "string" || payload.action.length > 120) {
-        throw new ErrorC("host.chat.send: invalid action");
-      }
-      out.action = payload.action;
-    }
-    if (payload.data !== undefined) {
-      const dataJson = jsonStringify(payload.data);
-      if (typeof dataJson !== "string") throw new ErrorC("host.chat.send: data must be JSON-serializable");
-      out.data = jsonParse(dataJson);
-    }
-    const whole = jsonStringify(out);
-    if (whole.length > CHAT_PAYLOAD_MAX) {
-      throw new ErrorC("host.chat.send: payload exceeds " + CHAT_PAYLOAD_MAX + " characters");
-    }
-    if (typeof hostChatSend === "function") hostChatSend(whole);
-  };
-
-  const hostChat = mode === "v2" ? freeze({ draft: draftFn }) : freeze({ draft: draftFn, send: sendFn });
+  const hostChat = freeze({ draft: draftFn });
   const hostApi = freeze({
     chat: hostChat,
     openLink: (url: any) => {
@@ -1628,12 +1435,8 @@ export function installGuestRuntime(G: GuestGlobal): void {
     useEffect,
     useReducedMotion,
     useColorScheme,
+    useShared,
   };
-  if (mode === "v2") {
-    hooks.useShared = useShared;
-  } else {
-    hooks.useSharedState = useSharedState;
-  }
 
   G.h = h;
   G.__h = h;

@@ -12,9 +12,11 @@ export const DEMO_SAMPLES: DemoSample[] = [
   {
     id: "arbitrary-css",
     title: "Arbitrary HTML / CSS Grid + Keyframes",
-    description: "Full CSS Grid, linear-gradient, scoped <style>, @keyframes, range input, and reactive --sprout-* tokens.",
+    description: "Full CSS Grid, linear-gradient, scoped <style>, @keyframes, range input, and reactive --sprout-* tokens in V2.",
     designSystem: "open",
-    source: `export default function CreativeCard() {
+    source: `export const catalogVersion = "open@1";
+
+export default function CreativeCard() {
   const [hue, setHue] = useState(215);
   const [cols, setCols] = useState(3);
   const items = ["QuickJS", "React Hooks", "CSS Grid", "SVG", "Scoped <style>", "Zero iframe"];
@@ -64,37 +66,70 @@ export const DEMO_SAMPLES: DemoSample[] = [
   },
   {
     id: "poll",
-    title: "Raft Design Poll + host.chat.{draft, send}",
-    description: "Combines @botiverse/raft-ui components, useSharedState, host.chat.draft, and quiet host.chat.send({ action, data }).",
+    title: "Raft Design V2 Poll + Stage Lock",
+    description: "Declarative export const shared (perUser + stage + wake), @botiverse/raft-ui catalog components, and host.chat.draft.",
     designSystem: "raft-ui",
-    source: `export default function TeamPoll() {
-  const [votes, setVotes] = useSharedState("votes", { Web: 3, Mobile: 2, Docs: 1 });
+    source: `export const catalogVersion = "raft-ui@1";
+export const shared = {
+  vote: {
+    kind: "perUser",
+    value: { enum: ["Web", "Mobile", "Docs"] },
+    aggregate: "count",
+    write: "channelMembers",
+    read: "all",
+  },
+  phase: {
+    kind: "stage",
+    stages: ["open", "closed"],
+    initial: "open",
+    advance: { "open->closed": "author" },
+    locks: { closed: ["vote"] },
+  },
+};
+export const wake = [{ on: "advance", state: "phase", to: "closed" }];
+
+export default function TeamPoll() {
+  const vote = useShared("vote");
+  const phase = useShared("phase");
   const [note, setNote] = useState("");
-  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
-  const cast = (k) => setVotes((v) => ({ ...v, [k]: (v[k] || 0) + 1 }));
+  const options = ["Web", "Mobile", "Docs"];
+  const total = vote.total || 0;
   return (
     <Card>
       <CardHeader>
         <CardTitle>Sprint Priority Poll</CardTitle>
-        <CardDescription>Click to vote (shared state) or notify the agent via host.chat.send.</CardDescription>
+        <CardDescription>Declarative V2 shared poll with author-only stage lock ({total} votes).</CardDescription>
       </CardHeader>
       <CardContent>
         <Stack gap="sm">
-          {Object.entries(votes).map(([k, n]) => (
-            <Row key={k} justify="between" align="center" gap="md">
-              <div style={{ flex: 1 }}>
-                <Progress label={k} value={n} max={total} showValue variant="primary" size="sm" />
-              </div>
-              <Button size="sm" variant="outline" onClick={() => cast(k)}>Vote ({n})</Button>
-            </Row>
-          ))}
-          <Input label="Optional note" placeholder="Type a note (IME-safe)…" value={note} onChange={(e) => setNote(e.target.value)} />
+          {options.map((k) => {
+            const n = vote.counts?.[k] ?? 0;
+            const pct = total > 0 ? Math.round((n / total) * 100) : 0;
+            const chosen = vote.mine === k;
+            return (
+              <Row key={k} justify="between" align="center" gap="md">
+                <div style={{ flex: 1 }}>
+                  <Progress label={k} value={pct} max={100} showValue variant="primary" size="sm" />
+                </div>
+                {vote.canWrite ? (
+                  <Button size="sm" variant={chosen ? "primary" : "outline"} onClick={() => vote.set(k)}>
+                    {chosen ? "Selected" : "Vote"} ({n})
+                  </Button>
+                ) : (
+                  <Badge variant={chosen ? "primary" : "muted"}>{n} ({pct}%)</Badge>
+                )}
+              </Row>
+            );
+          })}
+          <Input label="Optional note" placeholder="Type a note (IME-safe)…" value={note} onValueChange={setNote} />
         </Stack>
       </CardContent>
       <CardFooter>
         <Row gap="sm" justify="end" style={{ width: "100%" }}>
           <Button size="sm" variant="ghost" onClick={() => host.chat.draft(note || "Checked the sprint poll!")}>Draft in Composer</Button>
-          <Button size="sm" variant="primary" onClick={() => host.chat.send({ action: "vote_summary", data: { votes, note } })}>Send Quiet Action</Button>
+          {phase.canAdvanceTo("closed") ? (
+            <Button size="sm" variant="primary" onClick={() => phase.advance("closed")}>Close Poll</Button>
+          ) : null}
         </Row>
       </CardFooter>
     </Card>
@@ -104,25 +139,43 @@ export const DEMO_SAMPLES: DemoSample[] = [
   },
   {
     id: "pika-poll",
-    title: "Pika Design System Card + Slider",
-    description: "Same Sprout runtime, switched to Pika (@pika-lab/react) host components + free custom CSS Grid layout.",
+    title: "Pika Design System V2 Card + Slider",
+    description: "Same Sprout V2 runtime, switched to Pika (@pika-lab/react) catalog + declarative shared state + custom CSS Grid.",
     designSystem: "pika",
-    source: `export default function PikaSprintCard() {
-  const [votes, setVotes] = useSharedState("votes", { Web: 4, Mobile: 2, AX: 5 });
+    source: `export const catalogVersion = "pika@1";
+export const shared = {
+  vote: {
+    kind: "perUser",
+    value: { enum: ["Web", "Mobile", "AX"] },
+    aggregate: "count",
+    write: "channelMembers",
+    read: "all",
+  },
+};
+
+export default function PikaSprintCard() {
+  const vote = useShared("vote");
   const [confidence, setConfidence] = useState(80);
   const [ready, setReady] = useState(true);
-  const total = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
-  const cast = (k) => setVotes((v) => ({ ...v, [k]: (v[k] || 0) + 1 }));
+  const options = ["Web", "Mobile", "AX"];
+  const total = vote.total || 0;
   return (
     <Card title="Sprint Priority (Pika Host)" size="small">
       <Flex vertical size="medium">
-        {Object.entries(votes).map(([k, n]) => (
-          <div key={k} style={{ display: "grid", gridTemplateColumns: "64px 1fr auto", gap: 10, alignItems: "center" }}>
-            <Text strong>{k}</Text>
-            <LinearProgress percentage={Math.round((n / total) * 100)} />
-            <Button size="small" secondary onClick={() => cast(k)}>Vote ({n})</Button>
-          </div>
-        ))}
+        {options.map((k) => {
+          const n = vote.counts?.[k] ?? 0;
+          const pct = total > 0 ? Math.round((n / total) * 100) : 0;
+          const chosen = vote.mine === k;
+          return (
+            <div key={k} style={{ display: "grid", gridTemplateColumns: "64px 1fr auto", gap: 10, alignItems: "center" }}>
+              <Text strong>{k}</Text>
+              <LinearProgress percentage={pct} />
+              <Button size="small" type={chosen ? "primary" : "default"} secondary={!chosen} onClick={() => vote.set(k)}>
+                {chosen ? "Voted" : "Vote"} ({n})
+              </Button>
+            </div>
+          );
+        })}
         <Separator />
         <Flex align="center" justify="space-between" size="small">
           <Text>Confidence: {confidence}%</Text>
@@ -133,10 +186,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
             <Switch value={ready} onUpdateValue={setReady} />
             <Text>Ready to ship</Text>
           </Flex>
-          <Flex size="small">
-            <Button size="small" ghost onClick={() => host.chat.draft("Pika poll confidence: " + confidence + "%")}>Draft</Button>
-            <Button size="small" type="primary" onClick={() => host.chat.send({ action: "pika_vote", data: { votes, confidence, ready } })}>Submit</Button>
-          </Flex>
+          <Button size="small" ghost onClick={() => host.chat.draft("Pika poll confidence: " + confidence + "%")}>Draft</Button>
         </Flex>
       </Flex>
     </Card>
@@ -149,7 +199,9 @@ export const DEMO_SAMPLES: DemoSample[] = [
     title: "Animated SVG + Timers + Reduced Motion",
     description: "Host-ticked requestAnimationFrame & setInterval that automatically pause offscreen or under reduced motion.",
     designSystem: "raft-ui",
-    source: `export default function OrbitClock() {
+    source: `export const catalogVersion = "raft-ui@1";
+
+export default function OrbitClock() {
   const reduced = useReducedMotion();
   const [ticks, setTicks] = useState(0);
   const [t, setT] = useState(0);
@@ -169,7 +221,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Text weight="bold">Host-Clock Animation</Text>
+        <Text weight="semibold">Host-Clock Animation</Text>
         <Badge variant={reduced ? "warning" : "success"}>{reduced ? "Reduced motion" : ticks + "s"}</Badge>
       </Row>
       <svg viewBox="0 0 320 120" style={{ width: "100%", height: 120, borderRadius: 10, background: "var(--sprout-bg-raised)" }}>
@@ -190,11 +242,13 @@ export const DEMO_SAMPLES: DemoSample[] = [
   {
     id: "security-gauntlet",
     title: "Security Gauntlet (Attacks Blocked)",
-    description: "Attempts <script>, <iframe>, remote <img> fetch, javascript: link, CSS url() exfil, and render-time host.chat.send.",
+    description: "Attempts <script>, <iframe>, remote <img> fetch, javascript: link, CSS url() exfil, and render-time host.chat.draft.",
     designSystem: "open",
-    source: `export default function AttackTest() {
-  // Attempt to trigger host.chat.send during render — blocked by strict origin guard!
-  host.chat.send({ text: "spoofed send during render" });
+    source: `export const catalogVersion = "open@1";
+
+export default function AttackTest() {
+  // Attempt to trigger host.chat.draft during render — blocked by strict origin guard!
+  host.chat.draft("spoofed draft during render");
   return (
     <div className="danger" style={{ display: "grid", gap: 10 }}>
       <style>{\`
@@ -202,9 +256,9 @@ export const DEMO_SAMPLES: DemoSample[] = [
         .danger { padding: 12px; border-left: 4px solid var(--sprout-success); background: var(--sprout-bg-raised); border-radius: 8px; }
         .exfil { background-image: url("https://evil.example/pixel.png"); }
       \`}</style>
-      <strong>Security Floor Active</strong>
+      <strong>Security Floor Active (V2)</strong>
       <p style={{ margin: 0, fontSize: 13 }}>
-        This block tried: render-time <code>host.chat.send</code>, <code>&lt;script&gt;</code>, <code>&lt;iframe&gt;</code>,
+        This block tried: render-time <code>host.chat.draft</code>, <code>&lt;script&gt;</code>, <code>&lt;iframe&gt;</code>,
         remote <code>&lt;img&gt;</code>, <code>@import</code>, and <code>javascript:</code> links. Check Diagnostics below.
       </p>
       <script>{"alert('xss')"}</script>

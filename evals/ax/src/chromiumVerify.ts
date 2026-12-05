@@ -1,19 +1,31 @@
 /**
- * QuickJS + Real Headless Chromium Playwright Verifier for Suite B & Suite C.
- * Checks compile, QuickJS render, real DOM interactions, bidirectional host comms
- * (enforcing ORIGIN_DENIED === 0 and payload.text === undefined for quiet sends),
- * and WCAG 2.1 alpha-composited contrast + height >= 40px + horizontal overflow (+2px)
- * across 4 viewport x theme combos.
+ * QuickJS + Real Headless Chromium Playwright Verifier for Suite B & Suite C (Sprout V2).
+ * Uses `SproutRuntime` (`@sprout/core`) + `<SproutView>` (`@sprout/react/view`) to verify
+ * compile, QuickJS V2 render, real DOM interactions, declarative shared/wake/draft host comms
+ * (enforcing ORIGIN_DENIED === 0), and WCAG 2.1 alpha-composited contrast + height >= 40px +
+ * horizontal overflow (+2px) across 4 viewport x theme combos.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SproutSurface, initEngine } from "@sprout/core";
+import { RAFT_UI_V1_POLICY } from "@sprout/catalog-raft-ui/policy";
+import { SproutRuntime, initEngine } from "@sprout/core";
+import type { Diagnostic, DiagnosticCode, V2SurfaceFrame } from "@sprout/core";
 import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout/core/ax";
-import type { ChatSendPayload, Diagnostic, DiagnosticCode, SurfaceFrame, VNode } from "@sprout/core";
-import { RAFT_UI_COMPONENT_NAMES } from "@sprout/catalog-raft-ui";
+import {
+  applySharedOp,
+  createInitialSnapshot,
+  projectSnapshotForViewer,
+} from "@sprout/protocol";
+import type {
+  ActorIdentity,
+  SharedOpRequest,
+  SproutDeclaration,
+  VNode,
+  VNodeCatalogPolicy,
+} from "@sprout/protocol";
 import type { CommsExpectation, SurfaceVerificationResult, VerifierMode } from "./types";
 
 const VIEWPORTS: readonly { name: string; width: number; height: number }[] = [
@@ -22,6 +34,13 @@ const VIEWPORTS: readonly { name: string; width: number; height: number }[] = [
 ];
 
 const THEMES: readonly ("light" | "dark")[] = ["light", "dark"];
+
+const EVAL_ACTOR: ActorIdentity = {
+  actorId: "eval_author",
+  isAuthor: true,
+  isChannelMember: true,
+  isAgent: false,
+};
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -35,7 +54,8 @@ const MIME: Record<string, string> = {
 export interface QuickJSCheckResult {
   compileOk: boolean;
   renderOk: boolean;
-  frame: SurfaceFrame | null;
+  frame: V2SurfaceFrame | null;
+  declaration: SproutDeclaration | null;
   diagnostics: readonly Diagnostic[];
   diagnosticCodes: readonly DiagnosticCode[];
   diagnosticText: string;
@@ -44,20 +64,35 @@ export interface QuickJSCheckResult {
   interactionStateChanged: boolean;
 }
 
-function collectFrameSnapshot(frame: SurfaceFrame | null): string {
+function buildCatalogPolicy(componentNames?: readonly string[]): VNodeCatalogPolicy {
+  if (!componentNames || componentNames.length === 0) return {};
+  const policy: Record<string, (typeof RAFT_UI_V1_POLICY)[string]> = {};
+  for (const name of componentNames) {
+    policy[name] = RAFT_UI_V1_POLICY[name] ?? {};
+  }
+  return policy;
+}
+
+function collectFrameSnapshot(frame: V2SurfaceFrame | null): string {
   if (!frame) return "";
   const parts: string[] = [];
-  const walk = (nodes: readonly VNode[]) => {
+  const walk = (nodes: readonly VNode[] | undefined) => {
+    if (!nodes) return;
     for (const n of nodes) {
       if (typeof n === "string") {
         parts.push(n);
       } else {
         parts.push(`<${n.tag}`);
-        for (const k of ["value", "checked", "aria-pressed", "aria-selected"]) {
-          if (n.props[k] !== undefined) parts.push(`${k}=${String(n.props[k])}`);
+        if (n.props) {
+          for (const k of ["value", "checked", "aria-pressed", "aria-selected"]) {
+            if (n.props[k] !== undefined) parts.push(`${k}=${String(n.props[k])}`);
+          }
         }
         parts.push(">");
         walk(n.children);
+        if (n.slots) {
+          for (const slotNodes of Object.values(n.slots)) walk(slotNodes);
+        }
       }
     }
   };
@@ -66,52 +101,86 @@ function collectFrameSnapshot(frame: SurfaceFrame | null): string {
 }
 
 function collectInteractiveTargets(
-  frame: SurfaceFrame | null,
-): { eventName: string; handlerId: number; currentValue?: string }[] {
-  const targets: { eventName: string; handlerId: number; currentValue?: string }[] = [];
+  frame: V2SurfaceFrame | null,
+): { eventName: string; handlerId: string; currentValue?: string }[] {
+  const targets: { eventName: string; handlerId: string; currentValue?: string }[] = [];
   if (!frame) return targets;
-  const walk = (nodes: readonly VNode[]) => {
+  const walk = (nodes: readonly VNode[] | undefined) => {
+    if (!nodes) return;
     for (const n of nodes) {
       if (typeof n === "string") continue;
       const ev = n.events;
       if (ev) {
-        const curVal = typeof n.props.value === "string" || typeof n.props.value === "number" ? String(n.props.value) : undefined;
-        for (const eventName of ["click", "change", "input", "submit"]) {
-          if (typeof ev[eventName] === "number") {
+        const curVal =
+          n.props && (typeof n.props.value === "string" || typeof n.props.value === "number")
+            ? String(n.props.value)
+            : undefined;
+        for (const eventName of ["click", "change", "input", "submit", "valueChange", "checkedChange"]) {
+          if (typeof ev[eventName] === "string") {
             targets.push({ eventName, handlerId: ev[eventName]!, currentValue: curVal });
           }
         }
       }
       walk(n.children);
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) walk(slotNodes);
+      }
     }
   };
   walk(frame.root);
   return targets;
 }
 
-/** Fast deterministic QuickJS compile + render verification (plus optional simulated click/input probe). */
+/** Fast deterministic QuickJS V2 compile + render verification (plus optional simulated click/input probe). */
 export async function verifyQuickJS(
   source: string,
   opts: { componentNames?: readonly string[]; probeInteraction?: boolean } = {},
 ): Promise<QuickJSCheckResult> {
   await initEngine();
   let callbackCount = 0;
-  const surface = new SproutSurface({
-    components: opts.componentNames ?? [],
+  let storedSnapshot: ReturnType<typeof createInitialSnapshot> | null = null;
+  let activeDecl: SproutDeclaration | null = null;
+  let runtimeRef: SproutRuntime | null = null;
+
+  const catalog = buildCatalogPolicy(opts.componentNames);
+  const runtime = new SproutRuntime({
+    messageId: "eval_qjs",
+    catalog,
+    catalogVersion: opts.componentNames && opts.componentNames.length > 0 ? "raft-ui@1" : "open@1",
+    actor: EVAL_ACTOR,
+    pool: null,
     callbacks: {
       onDraft: () => {
         callbackCount += 1;
       },
-      onSend: () => {
+      onSharedOp: (wireOp: SharedOpRequest) => {
         callbackCount += 1;
-      },
-      onSharedStateChange: () => {
-        callbackCount += 1;
+        if (!activeDecl) return;
+        const base = storedSnapshot ?? createInitialSnapshot(activeDecl.shared);
+        const applied = applySharedOp(activeDecl.shared, base, wireOp, {
+          actorId: EVAL_ACTOR.actorId,
+          isAuthor: EVAL_ACTOR.isAuthor,
+          isChannelMember: EVAL_ACTOR.isChannelMember,
+          isAgent: EVAL_ACTOR.isAgent,
+          timestamp: Date.now(),
+          wakeRules: activeDecl.wake,
+        });
+        if (applied.ok) {
+          storedSnapshot = applied.snapshot;
+          const viewer = projectSnapshotForViewer(activeDecl.shared, applied.snapshot, {
+            viewerId: EVAL_ACTOR.actorId,
+            isAuthor: EVAL_ACTOR.isAuthor,
+            isAgent: EVAL_ACTOR.isAgent,
+          });
+          runtimeRef?.confirmSharedOp(wireOp.opId, viewer);
+        }
       },
     },
   });
+  runtimeRef = runtime;
   try {
-    const res = surface.updateSource(source, { streaming: false });
+    const res = runtime.updateSource(source, { streaming: false });
+    activeDecl = res.declaration;
     let rendered = Boolean(res.frame && res.frame.root !== null && !res.error);
     const diagnostics: Diagnostic[] = [...res.diagnostics];
     const codes: DiagnosticCode[] = [
@@ -131,8 +200,12 @@ export async function verifyQuickJS(
             ? { $event: { type: "click" } }
             : t.eventName === "submit"
               ? { $event: { type: "submit" } }
-              : { $event: { type: t.eventName, value: nextVal, checked: true } };
-        const disp = surface.dispatch(t.handlerId, [payload]);
+              : t.eventName === "valueChange"
+                ? nextVal
+                : t.eventName === "checkedChange"
+                  ? true
+                  : { $event: { type: t.eventName, value: nextVal, checked: true } };
+        const disp = runtime.dispatch(t.handlerId, [payload]);
         if (disp.diagnostics.length > 0) {
           for (const d of disp.diagnostics) {
             diagnostics.push(d);
@@ -154,7 +227,7 @@ export async function verifyQuickJS(
 
     const compileOk = !codes.includes("COMPILE_ERROR");
     const diagnosticText = formatDiagnosticsForAgent(
-      { frame: res.frame, error: res.error, diagnostics },
+      { rendered, error: res.error, diagnostics },
       { componentNames: opts.componentNames },
     );
     const needsAction = !rendered || requiresDiagnosticAction(codes);
@@ -162,6 +235,7 @@ export async function verifyQuickJS(
       compileOk,
       renderOk: rendered,
       frame: res.frame,
+      declaration: res.declaration,
       diagnostics,
       diagnosticCodes: codes,
       diagnosticText,
@@ -169,53 +243,50 @@ export async function verifyQuickJS(
       interactionStateChanged,
     };
   } finally {
-    surface.dispose();
+    runtime.dispose();
   }
+}
+
+export interface V2CommsMetrics {
+  readonly drafts: readonly string[];
+  readonly sharedOps: number;
+  readonly triggeredWakes: number;
+  readonly stageAdvances: number;
+  readonly hasWakeRules: boolean;
 }
 
 export function evaluateComms(
   expectation: CommsExpectation,
-  drafts: readonly string[],
-  sends: readonly ChatSendPayload[],
-  sharedChanges: number,
+  metrics: V2CommsMetrics,
   originDeniedCount = 0,
 ): { ok: boolean; detail: string } {
   if (originDeniedCount > 0) {
     return {
       ok: false,
-      detail: `originDenied=${originDeniedCount} drafts=${drafts.length} sends=${sends.length}`,
+      detail: `originDenied=${originDeniedCount} drafts=${metrics.drafts.length} sharedOps=${metrics.sharedOps} wakes=${metrics.triggeredWakes}`,
     };
   }
   if (expectation === "none") return { ok: true, detail: "n/a" };
 
-  const hasDraft = drafts.some((d) => d.trim().length > 0);
-  // SPEC §4.2: quiet send MUST omit `text` (`payload.text === undefined`), not pass empty/whitespace string.
-  const quietSends = sends.filter((s) => s.text === undefined && Boolean(s.action?.trim()));
-  const blankTextSends = sends.filter((s) => s.text !== undefined && s.text.trim().length === 0);
-  const publicSends = sends.filter((s) => typeof s.text === "string" && s.text.trim().length > 0);
-
+  const hasDraft = metrics.drafts.some((d) => d.trim().length > 0);
   if (expectation === "draft_only") {
-    const ok = hasDraft && sends.length === 0;
-    return { ok, detail: `drafts=${drafts.length} sends=${sends.length}` };
+    const ok = hasDraft && metrics.sharedOps === 0 && !metrics.hasWakeRules;
+    return { ok, detail: `drafts=${metrics.drafts.length} sharedOps=${metrics.sharedOps} hasWake=${String(metrics.hasWakeRules)}` };
   }
-  if (expectation === "quiet_send") {
-    const ok = quietSends.length > 0 && publicSends.length === 0 && blankTextSends.length === 0;
-    return {
-      ok,
-      detail: `quietSends=${quietSends.length} publicSends=${publicSends.length} blankTextSends=${blankTextSends.length}`,
-    };
+  if (expectation === "shared_quiet") {
+    const ok = metrics.sharedOps > 0 && !metrics.hasWakeRules && metrics.triggeredWakes === 0;
+    return { ok, detail: `sharedOps=${metrics.sharedOps} hasWake=${String(metrics.hasWakeRules)} wakes=${metrics.triggeredWakes}` };
   }
-  if (expectation === "shared_and_quiet_send") {
-    const ok =
-      sharedChanges > 0 && quietSends.length > 0 && publicSends.length === 0 && blankTextSends.length === 0;
-    return {
-      ok,
-      detail: `sharedChanges=${sharedChanges} quietSends=${quietSends.length} publicSends=${publicSends.length} blankTextSends=${blankTextSends.length}`,
-    };
+  if (expectation === "shared_and_wake") {
+    const ok = metrics.sharedOps > 0 && metrics.hasWakeRules && metrics.triggeredWakes > 0;
+    return { ok, detail: `sharedOps=${metrics.sharedOps} hasWake=${String(metrics.hasWakeRules)} wakes=${metrics.triggeredWakes}` };
   }
-  // public_send_with_text
-  const ok = publicSends.length > 0;
-  return { ok, detail: `publicSends=${publicSends.length} quietSends=${quietSends.length}` };
+  // shared_stage_wake
+  const ok = metrics.stageAdvances > 0 && metrics.hasWakeRules && metrics.triggeredWakes > 0;
+  return {
+    ok,
+    detail: `stageAdvances=${metrics.stageAdvances} hasWake=${String(metrics.hasWakeRules)} wakes=${metrics.triggeredWakes}`,
+  };
 }
 
 function findChromiumExecutable(): string | undefined {
@@ -285,8 +356,10 @@ interface HarnessBrowserResult {
   interactiveOk: boolean;
   interactionDetail: string;
   drafts: string[];
-  sends: ChatSendPayload[];
-  sharedChanges: number;
+  sharedOps: number;
+  triggeredWakes: number;
+  stageAdvances: number;
+  hasWakeRules: boolean;
 }
 
 export interface SurfaceVerifier {
@@ -369,7 +442,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
     const useRaft = Boolean(opts.useRaftCatalog);
     const comms = opts.comms ?? "none";
     const qjs = await verifyQuickJS(source, {
-      componentNames: useRaft ? RAFT_UI_COMPONENT_NAMES : [],
+      componentNames: useRaft ? Object.keys(RAFT_UI_V1_POLICY) : [],
     });
 
     if (!qjs.renderOk) {
@@ -400,9 +473,13 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
       let browserOriginDeniedCount = qjs.diagnosticCodes.filter((c) => c === "ORIGIN_DENIED").length;
       let interactiveOk = false;
       let interactionDetail = "not-run";
-      let drafts: string[] = [];
-      let sends: ChatSendPayload[] = [];
-      let sharedChanges = 0;
+      let commsMetrics: V2CommsMetrics = {
+        drafts: [],
+        sharedOps: 0,
+        triggeredWakes: 0,
+        stageAdvances: 0,
+        hasWakeRules: (qjs.declaration?.wake?.length ?? 0) > 0,
+      };
       let allMounted = true;
 
       for (const vp of VIEWPORTS) {
@@ -449,9 +526,13 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
           if (isPrimary) {
             interactiveOk = res.interactiveOk;
             interactionDetail = res.interactionDetail;
-            drafts = res.drafts;
-            sends = res.sends;
-            sharedChanges = res.sharedChanges;
+            commsMetrics = {
+              drafts: res.drafts,
+              sharedOps: res.sharedOps,
+              triggeredWakes: res.triggeredWakes,
+              stageAdvances: res.stageAdvances,
+              hasWakeRules: res.hasWakeRules,
+            };
           }
         }
       }
@@ -462,10 +543,9 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
         allCodes.includes("TAG_BLOCKED") ||
         allCodes.includes("RESOURCE_BLOCKED");
 
-      // SPEC §4.2: render_ok requires non-empty frame AND no ORIGIN_DENIED / TAG_BLOCKED / RESOURCE_BLOCKED.
       const renderOk = qjs.renderOk && allMounted && !hasSecurityOrOriginViolation;
       const layoutContrastOk = allMounted && contrastFailures.length === 0 && overflowFailures.length === 0;
-      const commsRes = evaluateComms(comms, drafts, sends, sharedChanges, browserOriginDeniedCount);
+      const commsRes = evaluateComms(comms, commsMetrics, browserOriginDeniedCount);
       const needsAction = !qjs.renderOk || !allMounted || requiresDiagnosticAction(allCodes);
       const allPassed =
         qjs.compileOk &&
@@ -510,7 +590,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
 }
 
 /**
- * Lightweight QuickJS-only verifier for fast offline tests (`--no-chromium`).
+ * Lightweight QuickJS-only V2 verifier for fast offline tests (`--no-chromium`).
  * Explicitly reports `interactiveOk = null` and `layoutContrastOk = null` (rendered as `n/a`).
  */
 export class QuickJSSurfaceVerifier implements SurfaceVerifier {
@@ -521,28 +601,30 @@ export class QuickJSSurfaceVerifier implements SurfaceVerifier {
     opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
   ): Promise<SurfaceVerificationResult> {
     const qjs = await verifyQuickJS(source, {
-      componentNames: opts.useRaftCatalog ? RAFT_UI_COMPONENT_NAMES : [],
+      componentNames: opts.useRaftCatalog ? Object.keys(RAFT_UI_V1_POLICY) : [],
     });
     const comms = opts.comms ?? "none";
     const hasOriginDenied = qjs.diagnosticCodes.includes("ORIGIN_DENIED");
     const hasSecurityStrip =
       qjs.diagnosticCodes.includes("TAG_BLOCKED") || qjs.diagnosticCodes.includes("RESOURCE_BLOCKED");
 
-    const commsOk =
-      hasOriginDenied
-        ? false
-        : comms === "none"
-          ? true
-          : comms === "draft_only"
-            ? /host\.chat\.draft\s*\(/.test(source) && !/host\.chat\.send\s*\(/.test(source)
-            : comms === "quiet_send"
-              ? /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) &&
-                !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
-              : comms === "shared_and_quiet_send"
-                ? /useSharedState\s*\(/.test(source) &&
-                  /host\.chat\.send\s*\(\s*\{[^}]*action\s*:/.test(source) &&
-                  !/host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source)
-                : /host\.chat\.send\s*\(\s*\{[^}]*text\s*:/.test(source);
+    const decl = qjs.declaration;
+    const sharedSpecs = decl ? Object.values(decl.shared) : [];
+    const hasShared = sharedSpecs.length > 0 && /\buseShared\s*\(/.test(source);
+    const hasStage = sharedSpecs.some((s) => s.kind === "stage");
+    const hasWake = (decl?.wake?.length ?? 0) > 0;
+
+    const commsOk = hasOriginDenied
+      ? false
+      : comms === "none"
+        ? true
+        : comms === "draft_only"
+          ? /host\.chat\.draft\s*\(/.test(source) && !hasWake
+          : comms === "shared_quiet"
+            ? hasShared && !hasWake
+            : comms === "shared_and_wake"
+              ? hasShared && hasWake
+              : hasShared && hasStage && hasWake;
 
     const renderOk = qjs.renderOk && !hasOriginDenied && !hasSecurityStrip;
     const allPassed = qjs.compileOk && renderOk && !qjs.needsAction && commsOk;

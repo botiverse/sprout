@@ -20,6 +20,8 @@ import * as sproutCore from "@sprout/core";
 import { computeSourceHash } from "@sprout/protocol/vnode";
 import { formatHostToken, formatStageConfirmTitle, quoteHostToken, sanitizeHostDisplayText } from "../src/hostText";
 import {
+  DARK_THEME,
+  LIGHT_THEME,
   SproutStaticView,
   useSproutNodeState,
   useSproutView,
@@ -5188,6 +5190,34 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.unmount();
       });
       slowEl.remove();
+    }
+  });
+
+  it("ensures LIGHT_THEME and DARK_THEME default tokens meet WCAG AA >= 4.5:1 across bg, bgRaised, and accent fills", () => {
+    const parseHex = (hex: string) => {
+      const n = parseInt(hex.slice(1), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255] as const;
+    };
+    const lum = (hex: string) => {
+      const [r, g, b] = parseHex(hex).map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    const ratio = (a: string, b: string) => {
+      const l1 = lum(a);
+      const l2 = lum(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    for (const theme of [LIGHT_THEME, DARK_THEME]) {
+      for (const surface of [theme.bg, theme.bgRaised]) {
+        for (const role of [theme.fg, theme.fgMuted, theme.accent, theme.success, theme.warning, theme.danger]) {
+          expect(ratio(role, surface), `${theme.mode} ${role} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      expect(ratio(theme.accentFg, theme.accent), `${theme.mode} accentFg on accent`).toBeGreaterThanOrEqual(4.5);
     }
   });
 });

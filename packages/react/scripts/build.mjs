@@ -13,7 +13,7 @@ const fullExternal = [
 ];
 
 await Promise.all([
-  // Full package entry (V2 + temporary legacy V1 compatibility)
+  // Full package entry (Sprout V2)
   build({
     entryPoints: [join(root, "src/index.ts")],
     bundle: true,
@@ -61,18 +61,6 @@ await Promise.all([
     target: "es2022",
     platform: "neutral",
     outfile: join(root, "dist/hostText.js"),
-    logLevel: "warning",
-  }),
-  // Legacy zero-QuickJS V1 tree subpath (retained temporarily until Phase 1D)
-  build({
-    entryPoints: [join(root, "src/tree.ts")],
-    bundle: true,
-    format: "esm",
-    target: "es2022",
-    platform: "neutral",
-    jsx: "automatic",
-    external: [...reactExternal, "@sprout/core/types"],
-    outfile: join(root, "dist/tree.js"),
     logLevel: "warning",
   }),
 ]);

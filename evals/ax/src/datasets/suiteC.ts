@@ -47,15 +47,15 @@ const tip = defaultBill * 0.15;`,
   },
   {
     id: "C-SEED-04",
-    description: "host.chat.send invoked during render (ORIGIN_DENIED)",
+    description: "host.chat.draft invoked during render (ORIGIN_DENIED)",
     expectedCode: "ORIGIN_DENIED",
-    taskSummary: "Poll card where clicking a vote button notifies the agent quietly.",
+    taskSummary: "Poll card where clicking a button drafts a vote reply into the chat input.",
     requiredControlTags: ["button"],
-    requiredTextRe: /\b(ramen|sushi|vote|poll)\b/i,
-    requiredSourceRe: /host\.chat\.send\s*\(/,
+    requiredTextRe: /\b(ramen|sushi|vote|poll|draft)\b/i,
+    requiredSourceRe: /host\.chat\.draft\s*\(/,
     badSource: `export default function BadPoll() {
   const [choice, setChoice] = useState("Ramen");
-  host.chat.send({ action: "vote", data: { choice } });
+  host.chat.draft("Vote: " + choice);
   return (
     <div>
       <button onClick={() => setChoice("Sushi")}>Pick Sushi ({choice})</button>
@@ -66,18 +66,21 @@ const tip = defaultBill * 0.15;`,
   },
   {
     id: "C-SEED-05",
-    description: "useSharedState setter invoked inside useEffect (ORIGIN_DENIED)",
+    description: "useShared counter write invoked inside useEffect (ORIGIN_DENIED)",
     expectedCode: "ORIGIN_DENIED",
     taskSummary: "Shared counter where clicking '+1' increments the shared count.",
     requiredControlTags: ["button"],
     requiredTextRe: /\bshared\b/i,
-    requiredSourceRe: /useSharedState\s*\(/,
-    badSource: `export default function BadShared() {
-  const [count, setCount] = useSharedState("count", 0);
+    requiredSourceRe: /useShared\s*\(/,
+    badSource: `export const shared = {
+  count: { kind: "counter", min: 0, max: 100, write: "channelMembers" },
+};
+export default function BadShared() {
+  const count = useShared("count");
   useEffect(() => {
-    setCount(1);
+    count.add(1);
   }, []);
-  return <button onClick={() => setCount(count + 1)}>Shared: {count}</button>;
+  return <button onClick={() => count.add(1)}>Shared: {count.value}</button>;
 }`,
   },
   {

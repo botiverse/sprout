@@ -7,10 +7,8 @@
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
 import { GUEST_RUNTIME_SOURCE } from "./guest/bundle.generated";
-import type { ChatSendPayload, JsonValue, VNode } from "./types";
 
 export type EngineKind = "wasm";
-export type SandboxMode = "v2" | "v1";
 
 export interface EngineInfo {
   kind: EngineKind;
@@ -26,13 +24,6 @@ export interface RawGuestFrame {
   root: unknown[];
   usesColorScheme?: boolean;
   hasTouchedLocalState?: boolean;
-  diagnostics?: { code: string; message: string; nodeId?: string }[];
-}
-
-export interface RawLegacyGuestFrame {
-  revision: number;
-  root: VNode[];
-  usesColorScheme?: boolean;
   diagnostics?: { code: string; message: string; nodeId?: string }[];
 }
 
@@ -71,9 +62,7 @@ export interface GuestSharedOpIntent {
 export interface SandboxCallbacks {
   onLog(level: string, message: string): void;
   onDraft(text: string): void;
-  onSend?(payload: ChatSendPayload): void;
   onOpenLink(url: string): void;
-  onSharedWrite?(state: Record<string, JsonValue>): void;
   /**
    * V2 declarative shared-state op intent emitted synchronously from `useShared(name).*`.
    * May return an updated `GuestSharedStatePayload` JSON string so multiple ops in one
@@ -84,8 +73,6 @@ export interface SandboxCallbacks {
 }
 
 export interface SandboxOptions {
-  /** Runtime mode: `"v2"` (declarative `useShared`, slots, string handler IDs) or legacy `"v1"`. Default: `"v2"`. */
-  mode?: SandboxMode;
   now?: () => number;
   isolated?: boolean;
   memoryLimit?: number;
@@ -94,18 +81,15 @@ export interface SandboxOptions {
 }
 
 export interface Sandbox {
-  readonly mode: SandboxMode;
   defineComponents(names: readonly string[]): void;
   setChatContext(text: string | null): RawGuestFrame | null;
   setReducedMotion(reduce: boolean): RawGuestFrame | null;
   setColorScheme(scheme: "light" | "dark"): RawGuestFrame | null;
-  /** Legacy V1 whole-object shared state sync (no-op in V2 mode). */
-  setSharedState(state: Record<string, JsonValue>): RawGuestFrame | null;
   /** V2 viewer-projected + optimistic shared state sync (JSON payload). */
   setSharedV2(payloadJson: string, renderIfLoaded?: boolean): RawGuestFrame | null;
   load(compiledCode: string, requireDefault?: boolean): void;
   render(): RawGuestFrame;
-  dispatch(handlerId: string | number, args: readonly unknown[]): RawGuestFrame | null;
+  dispatch(handlerId: string, args: readonly unknown[]): RawGuestFrame | null;
   tick(nowMs: number): TickOutput;
   schedule(): ScheduleInfo;
   memory(): { used: number; limit: number };
@@ -290,7 +274,6 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   if (!quickjs || !sharedRuntime) {
     throw new Error("Sprout engine not initialized: await initEngine() first");
   }
-  const mode: SandboxMode = opts.mode === "v1" ? "v1" : "v2";
   const isolated = opts.isolated === true;
   const memoryLimit = opts.memoryLimit ?? DEFAULT_MEMORY_LIMIT;
   const deadline: Deadline = isolated ? { at: Number.POSITIVE_INFINITY, hit: false } : sharedDeadline;
@@ -341,10 +324,6 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     h.dispose();
   };
 
-  const modeHandle = ctx.newString(mode);
-  ctx.setProp(ctx.global, "__mode", modeHandle);
-  modeHandle.dispose();
-
   bindFn("__log", (lvl, msg) => {
     callbacks.onLog(ctx.getString(lvl), ctx.getString(msg));
   });
@@ -375,37 +354,18 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     callbacks.onOpenLink(ctx.getString(urlHandle));
   });
 
-  if (mode === "v1") {
-    bindFn("__chatSend", (jsonHandle) => {
-      try {
-        const parsed = JSON.parse(ctx.getString(jsonHandle)) as ChatSendPayload;
-        callbacks.onSend?.(parsed);
-      } catch {
-        // Ignore malformed payload.
-      }
-    });
-    bindFn("__sharedWrite", (jsonHandle) => {
-      try {
-        const parsed = JSON.parse(ctx.getString(jsonHandle)) as Record<string, JsonValue>;
-        callbacks.onSharedWrite?.(parsed);
-      } catch {
-        // Ignore malformed payload.
-      }
-    });
-  } else {
-    bindFn("__sharedOp", (jsonHandle) => {
-      try {
-        const parsed = JSON.parse(ctx.getString(jsonHandle)) as unknown;
-        if (!isPlainObject(parsed) || typeof parsed.state !== "string") {
-          return ctx.newString("");
-        }
-        const nextPayload = callbacks.onSharedOp?.(parsed as unknown as GuestSharedOpIntent) ?? "";
-        return ctx.newString(nextPayload);
-      } catch {
+  bindFn("__sharedOp", (jsonHandle) => {
+    try {
+      const parsed = JSON.parse(ctx.getString(jsonHandle)) as unknown;
+      if (!isPlainObject(parsed) || typeof parsed.state !== "string") {
         return ctx.newString("");
       }
-    });
-  }
+      const nextPayload = callbacks.onSharedOp?.(parsed as unknown as GuestSharedOpIntent) ?? "";
+      return ctx.newString(nextPayload);
+    } catch {
+      return ctx.newString("");
+    }
+  });
 
   // Evaluate compiled TypeScript guest runtime inside QuickJS with startup budget.
   const initRun = runWithBudget(() => ctx.evalCode(GUEST_RUNTIME_SOURCE, "sprout-runtime.js"), STARTUP_BUDGET_MS);
@@ -454,7 +414,6 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     raw ? validateGuestFrame(parseJsonSafe(raw, label)) : null;
 
   return {
-    mode,
     defineComponents(names) {
       callEntry("__defineHosts", [JSON.stringify(names)]);
     },
@@ -467,12 +426,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
     setColorScheme(scheme) {
       return parseOptionalFrame(callEntry("__setColorScheme", [scheme]), "setColorScheme");
     },
-    setSharedState(state) {
-      if (mode !== "v1") return null;
-      return parseOptionalFrame(callEntry("__setShared", [JSON.stringify(state)]), "setSharedState");
-    },
     setSharedV2(payloadJson, renderIfLoaded = true) {
-      if (mode !== "v2") return null;
       return parseOptionalFrame(
         callEntry("__setSharedV2", [payloadJson, renderIfLoaded ? 1 : 0]),
         "setSharedV2",

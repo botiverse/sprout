@@ -66,6 +66,7 @@ await Promise.all([
     format: "esm",
     target: "es2022",
     platform: "neutral",
+    external: ["@sprout/protocol", "@sprout/protocol/vnode"],
     outfile: join(root, "dist/ax.js"),
     logLevel: "warning",
   }),

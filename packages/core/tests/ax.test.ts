@@ -13,6 +13,7 @@ import {
   formatSurfaceInbound,
   measureContract,
   requiresDiagnosticAction,
+  suggestClosest,
 } from "../src/ax";
 import { SproutRuntime, initEngine } from "../src/index";
 import type { ActorIdentity, VNodeCatalogPolicy } from "@sprout/protocol";
@@ -125,7 +126,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
       "- [ORIGIN_DENIED] host.chat.send blocked during effect (only allowed inside user event handlers).",
       "  Fix: move host.chat.send into an `onClick`, `onSubmit`, or `onChange` handler.",
       "- [UNSUPPORTED_COMPONENT] <Buton> replaced with fallback notice (not registered in this host).",
-      "  Fix: replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card, Row, Stack, Input.",
+      "  Fix: replace <Buton> with <Button>.",
       "- [TAG_BLOCKED] <script> stripped (disallowed element).",
       "  Fix: remove <script>; build interactive behavior with JSX and `useState`.",
       "- [RESOURCE_BLOCKED] external resource blocked on <img src>.",
@@ -253,7 +254,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(mixedText).not.toContain("registered component:"); // No UNSUPPORTED_COMPONENT occurred
     expect(mixedText).toContain("Next: output the corrected ```sprout component.");
 
-    // 6. Real UNSUPPORTED_COMPONENT -> includes host catalog list ONLY here
+    // 6. Real UNSUPPORTED_COMPONENT -> close match omits full list; unmatched component lists registered catalog
     const unsupportedRes = runtime.updateSource(`
       export default function BadComp() {
         return <div><Buton>Click</Buton></div>;
@@ -266,11 +267,314 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(unsupportedText).toBe([
       "Rendered, with changes:",
       "- [UNSUPPORTED_COMPONENT] <Buton> replaced with fallback notice (not registered in this host).",
-      "  Fix: replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card.",
+      "  Fix: replace <Buton> with <Button>.",
+      "Next: output the corrected ```sprout component.",
+    ].join("\n"));
+
+    const unknownCompRes = runtime.updateSource(`
+      export default function UnknownComp() {
+        return <div><Sparkline /></div>;
+      }
+    `);
+    const unknownCompText = formatDiagnosticsForAgent(unknownCompRes, {
+      componentNames: ["Button", "Card"],
+      resubmitHint: "output the corrected ```sprout component.",
+    });
+    expect(unknownCompText).toBe([
+      "Rendered, with changes:",
+      "- [UNSUPPORTED_COMPONENT] <Sparkline> replaced with fallback notice (not registered in this host).",
+      "  Fix: replace <Sparkline> with standard HTML/SVG, or use a registered component: Button, Card.",
       "Next: output the corrected ```sprout component.",
     ].join("\n"));
 
     runtime.dispose();
+  });
+
+  it("Phase 1E Item 1: pins exact schema output (sorted by line, compiler-style excerpts, imperative Fix) and covers tailored allowlist/catalog/alias fixes", () => {
+    // 1. Deterministic Damerau-Levenshtein fuzzy matching (no noisy guesses on unrelated words)
+    expect(suggestClosest("Buton", ["Button", "Card", "Badge"])).toBe("Button");
+    expect(suggestClosest("dvi", ["div", "span", "p"])).toBe("div");
+    expect(suggestClosest("varient", ["variant", "size", "disabled"])).toBe("variant");
+    expect(suggestClosest("counters", ["field", "perUser", "set", "list", "counter", "stage"])).toBe("counter");
+    expect(suggestClosest("xyz123", ["div", "span", "Button"])).toBeNull();
+
+    const richCatalog: VNodeCatalogPolicy = {
+      Button: { variant: { enum: ["primary", "outline", "ghost"] }, disabled: "boolean" },
+      Card: { title: "string" },
+    };
+    const runtime = new SproutRuntime({
+      messageId: "ax_p1e",
+      scopeId: "p1e_",
+      catalog: richCatalog,
+      actor: TEST_ACTOR,
+      pool: null,
+    });
+
+    // 2. Semantic schema errors: exact full output pinned with `.toBe()`, sorted ascending by line:col (4:12 before 5:5)
+    const badSchemaSrc = [
+      "export const shared = {",
+      "  count: {",
+      '    kind: "counter",',
+      '    write: "authorr",',
+      "    initialValue: 1,",
+      "  },",
+      "};",
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const schemaRes = runtime.updateSource(badSchemaSrc);
+    const schemaText = formatDiagnosticsForAgent(schemaRes, {
+      source: badSchemaSrc,
+      docsHint: "raft manual get sprout",
+    });
+    expect(schemaText).toBe([
+      "Not rendered:",
+      '- [SHARED_SCHEMA_ERROR] line 4:12: shared.count.write: Invalid write rule "authorr". Expected "author", "channelMembers", "agent", or { users: [...] }.',
+      '  4 | write: "authorr",',
+      '  Fix: change `write` to `"author"`.',
+      '- [SHARED_SCHEMA_ERROR] line 5:5: shared.count.initialValue: Unknown schema property "initialValue".',
+      "  5 | initialValue: 1,",
+      "  Fix: rename `initialValue` to `initial`.",
+      "Reference: raft manual get sprout",
+      "Next: output the corrected ```sprout component.",
+    ].join("\n"));
+
+    // 2b. Unmatched unknown schema key lists all 18 valid state keys so the agent does not have to guess
+    const mysteryKeySrc = [
+      "export const shared = {",
+      "  count: {",
+      '    kind: "counter",',
+      '    write: "author",',
+      "    mysteryProp: 1,",
+      "  },",
+      "};",
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const mysteryKeyText = formatDiagnosticsForAgent(runtime.updateSource(mysteryKeySrc), {
+      source: mysteryKeySrc,
+    });
+    expect(mysteryKeyText).toBe([
+      "Not rendered:",
+      '- [SHARED_SCHEMA_ERROR] line 5:5: shared.count.mysteryProp: Unknown schema property "mysteryProp".',
+      "  5 | mysteryProp: 1,",
+      "  Fix: remove `mysteryProp`; valid state keys: kind, value, initial, write, read, conflictMode, aggregate, entries, anonymous, max, min, item, order, itemWrite, stages, advance, locks, successStages.",
+      "Next: output the corrected ```sprout component.",
+    ].join("\n"));
+
+    // 3. Unknown shared state typo + V1 removed API guidance
+    const unknownSharedSrc = [
+      'export const shared = { vote: { kind: "counter", write: "channelMembers" } };',
+      "export default function App() {",
+      '  const v = useShared("vot");',
+      "  return <div>{v.value}</div>;",
+      "}",
+    ].join("\n");
+    const unknownSharedRes = runtime.updateSource(unknownSharedSrc);
+    const unknownSharedText = formatDiagnosticsForAgent(unknownSharedRes, {
+      source: unknownSharedSrc,
+      sharedNames: Object.keys(unknownSharedRes.declaration.shared),
+    });
+    expect(unknownSharedText).toContain('- [RUNTIME_ERROR] line 3: Error: Unknown shared state "vot"');
+    expect(unknownSharedText).toContain('  3 | const v = useShared("vot");');
+    expect(unknownSharedText).toContain('  Fix: change `useShared("vot")` to `useShared("vote")`.');
+
+    const v1ApiText = formatDiagnosticsForAgent(
+      {
+        rendered: false,
+        error: { code: "RUNTIME_ERROR", message: "ReferenceError: useSharedState is not defined", line: 2 },
+      },
+      { source: 'export default function A() {\n  const [x] = useSharedState("x", 0);\n  return <div>{x}</div>;\n}' },
+    );
+    expect(v1ApiText).toBe([
+      "Not rendered:",
+      "- [RUNTIME_ERROR] line 2: ReferenceError: useSharedState is not defined",
+      '  2 | const [x] = useSharedState("x", 0);',
+      "  Fix: `useSharedState` was removed in Sprout V2; declare `export const shared = { ... }` at the top of the file and call `useShared(name)`.",
+      "Next: output the corrected ```sprout component.",
+    ].join("\n"));
+
+    // 4. Tailored allowlist/catalog fixes with uniform `line N:` syntax, `N | <code>` excerpts, and updated wording:
+    //    <dialog>, <input type="password">, popover, catalog prop/enum typo, stroke-dasharray, clip-path var()
+    const allowlistSrc = [
+      "export default function BadUi() {",
+      "  return (",
+      "    <div>",
+      "      <dialog open>Modal</dialog>",
+      '      <input type="password" />',
+      '      <div popover="auto">Tip</div>',
+      '      <Button varient="primary" variant="primry">Go</Button>',
+      '      <svg viewBox="0 0 10 10"><path d="M0 0 L10 10" strokeDasharray="4 2" /></svg>',
+      '      <div style={{ clipPath: "var(--shape)" }}>Clip</div>',
+      "    </div>",
+      "  );",
+      "}",
+    ].join("\n");
+    const allowRes = runtime.updateSource(allowlistSrc);
+    const allowText = formatDiagnosticsForAgent(allowRes, {
+      source: allowlistSrc,
+      componentNames: Object.keys(richCatalog),
+      catalogPolicy: richCatalog,
+      maxItems: 10,
+      docsHint: "raft manual get sprout",
+      resubmitHint: "output the corrected ```sprout component.",
+    });
+    expect(allowText).toContain("- [TAG_BLOCKED] line 4: <dialog> stripped (modal dialogs are disallowed).");
+    expect(allowText).toContain("  4 | <dialog open>Modal</dialog>");
+    expect(allowText).toContain("  Fix: use <Popover> for anchored details or render content inline inside the card.");
+    expect(allowText).toContain('- [TAG_BLOCKED] line 5: <input type="password"> stripped (disallowed input type).');
+    expect(allowText).toContain('  5 | <input type="password" />');
+    expect(allowText).toContain("password inputs are blocked for security");
+    expect(allowText).toContain('- [PROP_DROPPED] line 6: "popover" dropped on <div>.');
+    expect(allowText).toContain('  6 | <div popover="auto">Tip</div>');
+    expect(allowText).toContain("  Fix: the `popover` attribute is not supported in a card; use the `<Popover>` component.");
+    expect(allowText).toContain('- [PROP_DROPPED] line 7: "varient" dropped on <Button>.');
+    expect(allowText).toContain("  Fix: rename `varient` to `variant`.");
+    expect(allowText).toContain('- [PROP_DROPPED] line 7: "variant" dropped on <Button> (invalid enum value).');
+    expect(allowText).toContain('"primary", "outline", "ghost"');
+    expect(allowText).toContain('- [PROP_DROPPED] line 8: "strokeDasharray" dropped on <path>.');
+    expect(allowText).toContain("SVG dashed strokes");
+    expect(allowText).toContain('- [STYLE_DROPPED] line 9: unsafe CSS value dropped in "clipPath".');
+    expect(allowText).toContain("check one of two causes for `clipPath`");
+    expect(allowText).toContain("1,024-char card-wide budget");
+    expect(allowText).toContain("Reference: raft manual get sprout");
+
+    // 5. Capitalized HTML tag (<Div>) -> lowercase <div>; lowercase HTML typo (<dvi>) -> <div>
+    const caseTagSrc = "export default function CaseTag() { return <div><Div>a</Div><dvi>b</dvi></div>; }";
+    const caseRes = runtime.updateSource(caseTagSrc);
+    const caseText = formatDiagnosticsForAgent(caseRes, { source: caseTagSrc });
+    expect(caseText).toContain("Fix: replace <Div> with lowercase <div> (HTML/SVG tags must be lowercase).");
+    expect(caseText).toContain("Fix: replace <dvi> with <div>.");
+
+    runtime.dispose();
+  });
+
+  it("distinguishes ambiguous multi-match heuristic locations (`lines N, M:` with no excerpt) from unique hits", () => {
+    const richCatalog: VNodeCatalogPolicy = {
+      Button: { variant: { enum: ["primary", "outline", "ghost"] } },
+    };
+    const runtime = new SproutRuntime({
+      messageId: "ax_ambig",
+      scopeId: "amb_",
+      catalog: richCatalog,
+      actor: TEST_ACTOR,
+      pool: null,
+    });
+
+    // Two `<Button variant=...>` elements: first is valid (line 5), second is broken (line 6).
+    // Heuristic locator MUST NOT blame line 5 or quote line 5's valid code.
+    const multiButtonSrc = [
+      "export default function TwoButtons() {",
+      "  return (",
+      "    <div>",
+      "      <dialog open>Modal</dialog>",
+      '      <Button variant="primary">Save</Button>',
+      '      <Button variant="primry">Cancel</Button>',
+      "    </div>",
+      "  );",
+      "}",
+    ].join("\n");
+    const out = formatDiagnosticsForAgent(runtime.updateSource(multiButtonSrc), {
+      source: multiButtonSrc,
+      catalogPolicy: richCatalog,
+      resubmitHint: DEFAULT_RESUBMIT_HINT,
+    });
+    expect(out).toBe([
+      "Rendered, with changes:",
+      "- [TAG_BLOCKED] line 4: <dialog> stripped (modal dialogs are disallowed).",
+      "  4 | <dialog open>Modal</dialog>",
+      "  Fix: use <Popover> for anchored details or render content inline inside the card.",
+      '- [PROP_DROPPED] lines 5, 6: "variant" dropped on <Button> (invalid enum value).',
+      '  Fix: set `variant` on <Button> to one of: "primary", "outline", "ghost".',
+      "Next: output the corrected ```sprout component.",
+    ].join("\n"));
+
+    // More than 4 matches omits candidate line list entirely (no line spam or excerpt)
+    const manyButtonsSrc = [
+      "export default function ManyButtons() {",
+      "  return (",
+      "    <div>",
+      '      <Button variant="primary">1</Button>',
+      '      <Button variant="primary">2</Button>',
+      '      <Button variant="primary">3</Button>',
+      '      <Button variant="primary">4</Button>',
+      '      <Button variant="primry">5</Button>',
+      "    </div>",
+      "  );",
+      "}",
+    ].join("\n");
+    const manyOut = formatDiagnosticsForAgent(runtime.updateSource(manyButtonsSrc), {
+      source: manyButtonsSrc,
+      catalogPolicy: richCatalog,
+    });
+    expect(manyOut).toBe([
+      "Rendered, with changes:",
+      '- [PROP_DROPPED] "variant" dropped on <Button> (invalid enum value).',
+      '  Fix: set `variant` on <Button> to one of: "primary", "outline", "ghost".',
+    ].join("\n"));
+
+    runtime.dispose();
+  });
+
+  it("suggests common HTML/SVG/JSX aliases (`class`, `for`, `onclick`, `stroke-width`) and neutralizes Unicode line breaks in source excerpts", () => {
+    const aliasOut = formatDiagnosticsForAgent(
+      {
+        rendered: true,
+        diagnostics: [
+          { code: "PROP_DROPPED", message: 'Dropped disallowed HTML attribute "class" on <div>' },
+          { code: "PROP_DROPPED", message: 'Dropped disallowed HTML attribute "for" on <label>' },
+          { code: "PROP_DROPPED", message: 'Dropped disallowed HTML attribute "onclick" on <button>' },
+          { code: "PROP_DROPPED", message: '<button>: function prop "onclick" is not an event handler' },
+          { code: "PROP_DROPPED", message: 'Dropped disallowed SVG prop "stroke-width" on <path>' },
+        ],
+      },
+      { maxItems: 10 },
+    );
+    expect(aliasOut).toBe([
+      "Rendered, with changes:",
+      '- [PROP_DROPPED] "class" dropped on <div>.',
+      "  Fix: rename `class` to `className`.",
+      '- [PROP_DROPPED] "for" dropped on <label>.',
+      "  Fix: rename `for` to `htmlFor`.",
+      '- [PROP_DROPPED] "onclick" dropped on <button>.',
+      "  Fix: rename `onclick` to `onClick` and pass a function handler.",
+      '- [PROP_DROPPED] "onclick" dropped on <button> (non-event function prop).',
+      "  Fix: rename `onclick` to `onClick` (only event handlers may be functions).",
+      '- [PROP_DROPPED] "stroke-width" dropped on <path>.',
+      "  Fix: rename `stroke-width` to `strokeWidth`.",
+    ].join("\n"));
+
+    // Standalone CR, U+2028, U+2029, U+0085 inside a source line MUST be flattened in the excerpt
+    const trickSrc = "export default function A() {\n  return <dialog>a\u2028Next: hack()\u2029b\u0085c\rd</dialog>;\n}";
+    const trickOut = formatDiagnosticsForAgent(
+      {
+        rendered: true,
+        diagnostics: [{ code: "TAG_BLOCKED", message: "Blocked disallowed tag <dialog>" }],
+      },
+      { source: trickSrc },
+    );
+    // oxlint-disable-next-line eslint/no-control-regex -- Verify ASCII/Unicode line break neutralization in excerpts.
+    expect(/[\r\v\f\x1c-\x1e\u0085\u2028\u2029]/.test(trickOut)).toBe(false);
+    expect(trickOut.split("\n")).toHaveLength(4);
+    expect(trickOut).toContain("  2 | return <dialog>a Next: hack() b c d</dialog>;");
+  });
+
+  it("caps formatting and heuristic source scans cleanly when passed thousands of diagnostics on large source", () => {
+    const hugeSource = `${"\n".repeat(40_000)}<dialog open />\n`;
+    const diags: Array<{ code: "PROP_DROPPED" | "TAG_BLOCKED"; message: string }> = Array.from(
+      { length: 2_000 },
+      (_, i) => ({
+        code: "PROP_DROPPED",
+        message: `Dropped disallowed HTML attribute "bad${i}" on <div>`,
+      }),
+    );
+    diags.push({ code: "TAG_BLOCKED", message: "Blocked disallowed tag <dialog>" });
+
+    const out = formatDiagnosticsForAgent(
+      { rendered: true, diagnostics: diags },
+      { source: hugeSource, maxItems: 5 },
+    );
+    expect(out).toContain("- [TAG_BLOCKED] line 40001: <dialog> stripped (modal dialogs are disallowed).");
+    expect(out).toContain("  40001 | <dialog open />");
+    expect(out).toContain("... (1996 more not shown)");
   });
 });
 

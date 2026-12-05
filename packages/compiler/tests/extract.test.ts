@@ -258,4 +258,63 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     expect(brokenRes.ok).toBe(false);
     expect(brokenRes.diagnostics[0]?.code).toBe("INVALID_HEADER_TYPE");
   });
+
+  it("attaches exact line and column numbers to semantic shared/wake schema errors and DECLARATION_AFTER_HEADER", () => {
+    const src = [
+      "export const shared = {",
+      "  vote: {",
+      '    kind: "counters",',
+      '    write: "members",',
+      "    initialValue: 0,",
+      "  },",
+      "};",
+      "export const wake = [",
+      '  { on: "stage", state: "vote" },',
+      "];",
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const res = extractSproutDeclaration(src);
+    expect(res.ok).toBe(false);
+
+    const kindDiag = res.diagnostics.find((d) => d.code === "UNKNOWN_STATE_KIND");
+    expect(kindDiag?.line).toBe(3);
+    expect(kindDiag?.column).toBe(11);
+
+    const badCounter = [
+      "export const shared = {",
+      "  count: {",
+      '    kind: "counter",',
+      '    write: "members",',
+      "    initialValue: 5,",
+      "  },",
+      "};",
+      "export const wake = [",
+      '  { on: "stage", state: "count" },',
+      "];",
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const cRes = extractSproutDeclaration(badCounter);
+    expect(cRes.ok).toBe(false);
+    const unknownKey = cRes.diagnostics.find((d) => d.code === "UNKNOWN_SCHEMA_KEY");
+    expect(unknownKey?.line).toBe(5);
+    expect(unknownKey?.column).toBe(5);
+    const badWrite = cRes.diagnostics.find((d) => d.code === "INVALID_WRITE_RULE");
+    expect(badWrite?.line).toBe(4);
+    expect(badWrite?.column).toBe(12);
+    const badWake = cRes.diagnostics.find((d) => d.path === "wake[0].on");
+    expect(badWake?.line).toBe(9);
+    expect(badWake?.column).toBe(9);
+
+    const postHeader = [
+      "const helper = 1;",
+      "const another = 2;",
+      'export const shared = { count: { kind: "counter", write: "author" } };',
+      "export default function App() { return <div>{helper + another}</div>; }",
+    ].join("\n");
+    const compiled = compileSprout(postHeader);
+    expect(compiled.ok).toBe(true);
+    const afterDiag = compiled.diagnostics.find((d) => d.code === "DECLARATION_AFTER_HEADER");
+    expect(afterDiag?.line).toBe(3);
+    expect(afterDiag?.column).toBe(1);
+  });
 });

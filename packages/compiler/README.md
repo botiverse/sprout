@@ -1,24 +1,32 @@
-# @genui/compiler
+# @sprout/compiler
 
-The tolerant streaming JSX compiler: source text -> the JavaScript the sandbox runs.
-Pure string -> string (no DOM, no Node APIs). The parser is a fork of sucrase 3.35.1's
-(`src/sucrase`, see `VENDORED.txt` and `LICENSE` there).
+The tolerant incremental TSX streaming compiler for Sprout V2: source text -> QuickJS-ready
+JavaScript, plus a zero-exec static file-header extractor (`@sprout/compiler/extract`).
+Pure string -> string (no DOM, no Node APIs). The parser is a fork of sucrase 3.35.1's parser
+(`src/sucrase`, see `VENDORED.txt` and `LICENSE` there), hardened with strictly deterministic
+counting-only compile budgets (`src/budget.ts`, zero wall-clock gating).
 
 ```ts
-import { StreamCompiler, compileStrict, compileTolerant, streamDisplayText } from "@genui/compiler";
+import {
+  StreamCompiler,
+  compileSprout,
+  compileStrict,
+  compileTolerant,
+  extractSproutDeclaration,
+  sourcePositionOf,
+  streamDisplayText,
+} from "@sprout/compiler";
 
+compileSprout(source);            // header extraction + strict compile + post-header advisory diagnostics
 compileStrict(source);            // a finished block; completes nothing; throws SyntaxError "(line:column)"
 compileTolerant(prefix);          // one compile of a source that may stop anywhere
 const c = new StreamCompiler();   // incremental: statements that cannot change are read once
-c.update(sourceSoFar);            // -> { code, appended, tail, reset, frozenCount, parsedChars, hasDefault, staleCells, cells }
+c.update(sourceSoFar);            // -> { code, appended, tail, reset, frozenCount, parsedChars, hasDefault, changed, staleCells, cells }
 ```
-
-`dist/compiler.iife.js` (and `.min.js`) is the same code as one IIFE that sets the global
-`GenUICompiler`; a host that is not JavaScript loads it into a QuickJS runtime of its own.
 
 ## What is rewritten
 
-- JSX -> `h(Tag, props, ...children)`.
+- JSX -> `__h(Tag, props, ...children)` and `<>` -> `__h(__F, null, ...)`.
 - TypeScript-only tokens are left out.
 - `export default X` -> `exports.default = X`; other `export`s lose the keyword;
   `export { a } from "m"` / `export * from "m"` -> `require("m");`.

@@ -485,19 +485,57 @@ export class SproutRuntime {
 
     if (wantStreaming) {
       const prevStreaming = this.streaming;
+      const prevDecl = this.currentDeclaration;
       this.streaming = true;
       const extracted = extractSproutDeclaration(source);
       const schemaCancelEffects: Array<() => void> = [];
       if (extracted.ok) {
         this.applyDeclaration(extracted.declaration, [], schemaCancelEffects);
       }
-      const compiled = this.streamCompiler.update(source);
+      let compiled;
+      try {
+        compiled = this.streamCompiler.update(source);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const pos = /\((\d+):(\d+)\)/.exec(message);
+        const error = {
+          code: "COMPILE_ERROR" as const,
+          message,
+          ...(pos ? { line: Number(pos[1]), column: Number(pos[2]) } : {}),
+        };
+        this.streaming = this.compiledCode === null ? true : prevStreaming;
+        this.flushCallbacks(schemaCancelEffects, { stopOnDispose: true });
+        return {
+          frame: this.lastFrame,
+          declaration: this.currentDeclaration,
+          error,
+          diagnostics: [
+            ...this.flushPendingDiagnostics(),
+            { code: error.code, message: error.message },
+          ],
+        };
+      }
       if (!compiled.hasDefault || !compiled.code) {
         this.flushCallbacks(schemaCancelEffects, { stopOnDispose: true });
         return {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
           diagnostics: this.flushPendingDiagnostics(),
+        };
+      }
+      if (
+        prevStreaming &&
+        !compiled.changed &&
+        this.lastFrame !== null &&
+        this.compiledCode === compiled.code &&
+        this.currentDeclaration === prevDecl &&
+        !this.staleWhileEvicted &&
+        schemaCancelEffects.length === 0
+      ) {
+        return {
+          frame: this.lastFrame,
+          declaration: this.currentDeclaration,
+          diagnostics: this.lastFrame.diagnostics ?? [],
         };
       }
       const prevCompiledCode = this.compiledCode;

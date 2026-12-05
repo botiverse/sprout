@@ -1,11 +1,25 @@
 /**
- * @sprout/compiler V2: stateless TSX compiler (upstream sucrase), zero-exec static
- * declaration extractor (@sprout/compiler/extract), and lightweight streaming completion.
+ * @sprout/compiler V2: tolerant incremental TSX streaming compiler (vendored Sucrase 3.35.1
+ * parser fork with deterministic counting-only compile budgets) and zero-exec static
+ * file-header declaration extractor (`@sprout/compiler/extract`).
  */
-export { compileSprout, compileStrict, isCompileBudgetError, sourcePositionOf } from "./compile.js";
-export type { CompileSproutResult, CompileStrictOptions, SourcePosition } from "./compile.js";
+export { compileSprout } from "./compile.js";
+export type { CompileSproutResult } from "./compile.js";
+export { isCompileBudgetError } from "./budget.js";
+export type { CompileStrictOptions } from "./budget.js";
 export { extractSproutDeclaration } from "./extract.js";
 export type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
-export { StreamCompiler, compileTolerant, completeStreamingSource } from "./streaming.js";
-export type { StreamCompileResult, StreamCompletion } from "./streaming.js";
+export {
+  StreamCompiler,
+  compileStrict,
+  compileTolerant,
+  sourcePositionOf,
+} from "./streamCompiler.js";
+export type {
+  CellDefinition,
+  CellOptions,
+  CompiledStatement,
+  SourcePosition,
+  StreamCompileResult,
+} from "./streamCompiler.js";
 export { streamDisplayText } from "./streamText.js";

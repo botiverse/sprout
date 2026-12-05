@@ -178,14 +178,22 @@ export interface FormatDiagnosticsOptions {
   /** Optional declared shared-state keys for `useShared("typo")` suggestions. */
   sharedNames?: readonly string[];
   /**
-   * Optional original TSX/JSX source text. When supplied, diagnostics without compiler line
-   * numbers are deterministically located in source and shown with `line N` plus a compact
-   * single-line `Source:` excerpt (unless `includeSourceSnippets` is false).
+   * Optional original TSX/JSX source text. When supplied, diagnostics with exact compiler line
+   * numbers or a unique deterministic match in source include `line N[:C]:` and a compact
+   * `  N | <code>` excerpt (unless `includeSourceSnippets` is false). Multi-match heuristic hits
+   * report candidate lines (`lines N, M:`) without an excerpt to avoid misleading guesses.
    */
   source?: string;
-  /** Include a compact single-line `Source:` excerpt when `source` and `line` are available. Default: true. */
+  /** Include a compact `  N | <code>` source excerpt when `source` and an exact/unique line are available. Default: true. */
   includeSourceSnippets?: boolean;
-  /** Optional reference pointer appended once when allowlist/schema/catalog rules reject something. */
+  /**
+   * Optional reference pointer appended once (`Reference: <docsHint>`) when allowlist/schema/catalog
+   * rules reject something.
+   *
+   * MUST be something the reading agent can actually open or execute (e.g., an accessible URL or
+   * host CLI command such as `raft manual get sprout`), NOT a repo-local relative file path like
+   * `docs/allowlist.md` that remote/hosted agents cannot read.
+   */
   docsHint?: string;
   /** Host-supplied next step for submitting the fix (e.g. CLI edit command or sprout fence). */
   resubmitHint?: string;
@@ -236,12 +244,35 @@ function firstLineOf(text: string): string {
   return first.trim();
 }
 
-function formatLocation(line?: number, column?: number): string {
-  if (typeof line !== "number" || !Number.isFinite(line) || line < 1) return "";
-  if (typeof column === "number" && Number.isFinite(column) && column >= 1) {
-    return ` line ${line}:${column}`;
+type DiagnosticLocation =
+  | { readonly kind: "none" }
+  | { readonly kind: "exact"; readonly line: number; readonly column?: number }
+  | { readonly kind: "multiple"; readonly lines: readonly number[] };
+
+function formatLocation(loc: DiagnosticLocation): string {
+  if (loc.kind === "exact") {
+    if (typeof loc.column === "number" && Number.isFinite(loc.column) && loc.column >= 1) {
+      return ` line ${loc.line}:${loc.column}:`;
+    }
+    return ` line ${loc.line}:`;
   }
-  return ` line ${line}`;
+  if (loc.kind === "multiple") {
+    return ` lines ${loc.lines.join(", ")}:`;
+  }
+  return "";
+}
+
+function locationSortLine(loc: DiagnosticLocation): number {
+  if (loc.kind === "exact") return loc.line;
+  if (loc.kind === "multiple") return loc.lines[0] ?? Number.POSITIVE_INFINITY;
+  return Number.POSITIVE_INFINITY;
+}
+
+function locationSortCol(loc: DiagnosticLocation): number {
+  if (loc.kind === "exact" && typeof loc.column === "number" && Number.isFinite(loc.column)) {
+    return loc.column;
+  }
+  return Number.POSITIVE_INFINITY;
 }
 
 const SCHEMA_STATE_KINDS = ["field", "perUser", "set", "list", "counter", "stage"] as const;
@@ -289,6 +320,16 @@ const SCHEMA_READ_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const SCHEMA_WAKE_KEYS = ["on", "state", "to", "op"] as const;
+const SCHEMA_VALUE_SPEC_KEYS = [
+  "type",
+  "enum",
+  "minLength",
+  "maxLength",
+  "min",
+  "max",
+  "integer",
+  "optional",
+] as const;
 const SCHEMA_ALL_STATE_KEYS = [
   "kind",
   "value",
@@ -322,6 +363,72 @@ const COMMON_REACT_EVENTS = [
   "onValueChange",
   "onCheckedChange",
 ] as const;
+
+const JSX_EVENT_ATTR_ALIASES: Readonly<Record<string, string>> = {
+  onclick: "onClick",
+  onchange: "onChange",
+  oninput: "onInput",
+  onsubmit: "onSubmit",
+  onkeydown: "onKeyDown",
+  onkeyup: "onKeyUp",
+  onfocus: "onFocus",
+  onblur: "onBlur",
+  ondblclick: "onDoubleClick",
+  onmousedown: "onMouseDown",
+  onmouseup: "onMouseUp",
+  onmouseenter: "onMouseEnter",
+  onmouseleave: "onMouseLeave",
+};
+
+const JSX_HTML_ATTR_ALIASES: Readonly<Record<string, string>> = {
+  class: "className",
+  for: "htmlFor",
+  tabindex: "tabIndex",
+  readonly: "readOnly",
+  maxlength: "maxLength",
+  minlength: "minLength",
+  colspan: "colSpan",
+  rowspan: "rowSpan",
+  autocomplete: "autoComplete",
+  inputmode: "inputMode",
+  novalidate: "noValidate",
+  datetime: "dateTime",
+  defaultvalue: "defaultValue",
+  defaultchecked: "defaultChecked",
+};
+
+const JSX_SVG_PROP_ALIASES: Readonly<Record<string, string>> = {
+  class: "className",
+  "stroke-width": "strokeWidth",
+  "stroke-linecap": "strokeLinecap",
+  "stroke-linejoin": "strokeLinejoin",
+  "fill-opacity": "fillOpacity",
+  "stroke-opacity": "strokeOpacity",
+  "fill-rule": "fillRule",
+  "clip-rule": "clipRule",
+  "clip-path": "clipPath",
+  "start-offset": "startOffset",
+  "text-anchor": "textAnchor",
+  "dominant-baseline": "dominantBaseline",
+  "font-size": "fontSize",
+  "font-weight": "fontWeight",
+  "font-family": "fontFamily",
+  "font-style": "fontStyle",
+  "letter-spacing": "letterSpacing",
+  "stop-color": "stopColor",
+  "stop-opacity": "stopOpacity",
+  "gradient-units": "gradientUnits",
+  "preserve-aspect-ratio": "preserveAspectRatio",
+  viewbox: "viewBox",
+  "xlink:href": "href",
+};
+
+/** Cap on distinct diagnostics fully formatted during deduplication (overflow is counted in `N more`). */
+const MAX_FORMAT_DIAGNOSTICS = 64;
+/** Cap on heuristic source-line scans per `formatDiagnosticsForAgent` call. */
+const MAX_SOURCE_LOCATE_DIAGNOSTICS = 32;
+/** Max candidate lines shown for ambiguous heuristic hits (`lines 7, 12:`); more than this omits line numbers. */
+const MAX_REPORTED_MATCH_LINES = 4;
 
 const DOCS_HINT_CODES: ReadonlySet<DiagnosticCode> = new Set([
   "SHARED_SCHEMA_ERROR",
@@ -414,45 +521,47 @@ function isCommentOnlyLine(line: string): boolean {
   return t.startsWith("//") || t.startsWith("*") || t.startsWith("/*");
 }
 
-function findMatchingLine(lines: readonly string[], re: RegExp, skipRe?: RegExp): number | undefined {
-  let fallback: number | undefined;
+function findMatchingLines(lines: readonly string[], re: RegExp, skipRe?: RegExp): number[] {
+  const primary: number[] = [];
+  const fallback: number[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (isCommentOnlyLine(line)) continue;
+    if (line.length === 0 || isCommentOnlyLine(line)) continue;
     if (!re.test(line)) continue;
     if (skipRe && skipRe.test(line)) {
-      if (fallback === undefined) fallback = i + 1;
+      if (fallback.length <= MAX_REPORTED_MATCH_LINES) fallback.push(i + 1);
       continue;
     }
-    return i + 1;
+    primary.push(i + 1);
+    if (primary.length > MAX_REPORTED_MATCH_LINES) return primary;
   }
-  return fallback;
+  return primary.length > 0 ? primary : fallback;
 }
 
-function locateDiagnosticLine(lines: readonly string[], entry: RawDiagEntry): number | undefined {
-  if (lines.length === 0) return undefined;
+function locateDiagnosticLines(lines: readonly string[], entry: RawDiagEntry): number[] {
+  if (lines.length === 0) return [];
   const msg = firstLineOf(entry.message);
 
   switch (entry.code) {
     case "UNSUPPORTED_COMPONENT": {
       const tag = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg)?.[1];
-      if (!tag) return undefined;
-      return findMatchingLine(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
+      if (!tag) return [];
+      return findMatchingLines(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
     }
 
     case "TAG_BLOCKED": {
       const inputType = /<input\s+type="([^"]+)"/i.exec(msg)?.[1];
       if (inputType) {
-        const hit = findMatchingLine(
+        const hits = findMatchingLines(
           lines,
           new RegExp(`type\\s*=\\s*(?:["']${escapeRegExp(inputType)}["']|\\{\\s*["']${escapeRegExp(inputType)}["']\\s*\\})`, "i"),
         );
-        if (hit !== undefined) return hit;
-        return findMatchingLine(lines, /<input(?=[\s/>])/i);
+        if (hits.length > 0) return hits;
+        return findMatchingLines(lines, /<input(?=[\s/>])/i);
       }
       const tag = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg)?.[1];
-      if (!tag) return undefined;
-      return findMatchingLine(
+      if (!tag) return [];
+      return findMatchingLines(
         lines,
         new RegExp(`(?:<${escapeRegExp(tag)}(?=[\\s/>])|createElement\\(\\s*["']${escapeRegExp(tag)}["'])`),
       );
@@ -464,91 +573,104 @@ function locateDiagnosticLine(lines: readonly string[], entry: RawDiagEntry): nu
       const prop = sanitizeMatch ? sanitizeMatch[1] : fnPropMatch ? fnPropMatch[2] : undefined;
       const tag = sanitizeMatch ? sanitizeMatch[2] : fnPropMatch ? fnPropMatch[1] : undefined;
       if (prop) {
-        const propRe = new RegExp(`\\b${escapeRegExp(prop)}\\s*(?:=|:)`);
+        const escProp = escapeRegExp(prop);
+        const propRe = new RegExp(`\\b${escProp}\\s*(?:=|:)`);
+        const tagPropRe = new RegExp(`(?:\\b${escProp}\\s*(?:=|:)|(?:^|\\s)${escProp}(?=[\\s/>]|$))`);
         if (tag) {
           const tagRe = new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`);
+          const tagMatches: number[] = [];
+          const seen = new Set<number>();
           for (let i = 0; i < lines.length; i++) {
-            if (isCommentOnlyLine(lines[i]!)) continue;
-            if (!tagRe.test(lines[i]!)) continue;
+            const line = lines[i]!;
+            if (line.length === 0 || isCommentOnlyLine(line)) continue;
+            if (!tagRe.test(line)) continue;
             for (let j = i; j < Math.min(lines.length, i + 6); j++) {
-              if (propRe.test(lines[j]!)) return j + 1;
+              const candLine = lines[j]!;
+              if (j > i && /<\/?[A-Za-z]/.test(candLine)) break;
+              if (tagPropRe.test(candLine) && !seen.has(j + 1)) {
+                seen.add(j + 1);
+                tagMatches.push(j + 1);
+                if (tagMatches.length > MAX_REPORTED_MATCH_LINES) return tagMatches;
+              }
             }
           }
+          if (tagMatches.length > 0) return tagMatches;
         }
-        const direct = findMatchingLine(lines, propRe);
-        if (direct !== undefined) return direct;
+        return findMatchingLines(lines, propRe);
       }
       if (/duplicate element id/i.test(msg)) {
         const idVal = /"([^"]+)"/.exec(msg)?.[1];
         if (idVal) {
-          return findMatchingLine(lines, new RegExp(`\\bid\\s*=\\s*["']${escapeRegExp(idVal)}["']`));
+          return findMatchingLines(lines, new RegExp(`\\bid\\s*=\\s*["']${escapeRegExp(idVal)}["']`));
         }
       }
-      return undefined;
+      return [];
     }
 
     case "STYLE_DROPPED": {
       const prop = /in\s+"([^"]+)"/.exec(msg)?.[1];
-      if (!prop) return undefined;
-      if (prop === "<style>") return findMatchingLine(lines, /<style(?=[\s>])/);
+      if (!prop) return [];
+      if (prop === "<style>") return findMatchingLines(lines, /<style(?=[\s>])/);
       const kebab = camelToKebab(prop);
-      return findMatchingLine(
+      return findMatchingLines(
         lines,
         new RegExp(`\\b(?:${escapeRegExp(prop)}|${escapeRegExp(kebab)})\\s*:`),
       );
     }
 
     case "RESOURCE_BLOCKED": {
-      if (/host\.openLink/i.test(msg)) return findMatchingLine(lines, /\bhost\.openLink\s*\(/);
+      if (/host\.openLink/i.test(msg)) return findMatchingLines(lines, /\bhost\.openLink\s*\(/);
       const tag = /on\s+<([A-Za-z][A-Za-z0-9]*)/.exec(msg)?.[1];
-      if (tag) return findMatchingLine(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
-      return undefined;
+      if (tag) return findMatchingLines(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
+      return [];
     }
 
     case "ORIGIN_DENIED": {
       const skipEvent = /\bon[A-Z][A-Za-z0-9]*\s*=/;
       if (/host\.chat\.draft/i.test(msg)) {
-        return findMatchingLine(lines, /\bhost\.chat\.draft\s*\(/, skipEvent);
+        return findMatchingLines(lines, /\bhost\.chat\.draft\s*\(/, skipEvent);
       }
       if (/host\.openLink/i.test(msg)) {
-        return findMatchingLine(lines, /\bhost\.openLink\s*\(/, skipEvent);
+        return findMatchingLines(lines, /\bhost\.openLink\s*\(/, skipEvent);
       }
       const opMatch = /useShared\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)/.exec(msg);
       if (opMatch) {
-        return findMatchingLine(lines, new RegExp(`\\.${escapeRegExp(opMatch[2]!)}\\s*\\(`), skipEvent);
+        return findMatchingLines(lines, new RegExp(`\\.${escapeRegExp(opMatch[2]!)}\\s*\\(`), skipEvent);
       }
-      return undefined;
+      return [];
     }
 
     case "RUNTIME_ERROR": {
       const unknownState = /Unknown shared state "([^"]+)"/.exec(msg)?.[1];
       if (unknownState) {
-        return findMatchingLine(lines, new RegExp(`\\buseShared\\(\\s*["']${escapeRegExp(unknownState)}["']\\s*\\)`));
+        return findMatchingLines(lines, new RegExp(`\\buseShared\\(\\s*["']${escapeRegExp(unknownState)}["']\\s*\\)`));
       }
-      if (/\buseSharedState\b/.test(msg)) return findMatchingLine(lines, /\buseSharedState\b/);
-      if (/host\.chat\.send|chat\.send/i.test(msg)) return findMatchingLine(lines, /\bhost\.chat\.send\b/);
-      return undefined;
+      if (/\buseSharedState\b/.test(msg)) return findMatchingLines(lines, /\buseSharedState\b/);
+      if (/host\.chat\.send|chat\.send/i.test(msg)) return findMatchingLines(lines, /\bhost\.chat\.send\b/);
+      return [];
     }
 
     case "DUPLICATE_KEY": {
       const key = /key\s+"([^"]+)"/i.exec(msg)?.[1];
       if (key) {
-        return findMatchingLine(lines, new RegExp(`\\bkey\\s*=\\s*(?:["']${escapeRegExp(key)}["']|\\{\\s*["']${escapeRegExp(key)}["']\\s*\\})`));
+        return findMatchingLines(lines, new RegExp(`\\bkey\\s*=\\s*(?:["']${escapeRegExp(key)}["']|\\{\\s*["']${escapeRegExp(key)}["']\\s*\\})`));
       }
-      return undefined;
+      return [];
     }
 
     default:
-      return undefined;
+      return [];
   }
 }
 
-function formatSourceExcerpt(lines: readonly string[], line?: number): string {
-  if (line === undefined || line < 1 || line > lines.length) return "";
+function formatSourceExcerpt(lines: readonly string[], loc: DiagnosticLocation): string {
+  if (loc.kind !== "exact") return "";
+  const { line } = loc;
+  if (line < 1 || line > lines.length) return "";
   const raw = singleLine(lines[line - 1] ?? "");
   if (!raw) return "";
   const clipped = raw.length > 100 ? `${raw.slice(0, 99)}…` : raw;
-  return `\n  Source: ${clipped}`;
+  return `\n  ${line} | ${clipped}`;
 }
 
 function formatSharedSchemaFix(msg: string): string {
@@ -560,20 +682,41 @@ function formatSharedSchemaFix(msg: string): string {
       ? fullPath.slice(0, -(key.length + 1))
       : fullPath;
     const isWake = fullPath.startsWith("wake");
-    const cand =
-      (!isWake ? SCHEMA_KEY_ALIASES[key.toLowerCase()] : undefined) ??
-      suggestClosest(key, isWake ? SCHEMA_WAKE_KEYS : SCHEMA_ALL_STATE_KEYS);
-    if (cand) {
-      return `did you mean \`${cand}\`? Replace unknown property \`${key}\` in \`${parentPath}\`.`;
+    const isWriteObj = parentPath.endsWith(".write");
+    const isValueSpec = /\.value(?:\.[^.]+)?$/.test(parentPath) || /\.item\.[^.]+$/.test(parentPath);
+
+    let validKeys: readonly string[];
+    let keysLabel: string;
+    let alias: string | undefined;
+    if (isWake) {
+      validKeys = SCHEMA_WAKE_KEYS;
+      keysLabel = "valid wake keys";
+    } else if (isWriteObj) {
+      validKeys = ["users"];
+      keysLabel = "valid write object key";
+    } else if (isValueSpec) {
+      validKeys = SCHEMA_VALUE_SPEC_KEYS;
+      keysLabel = "valid value spec keys";
+    } else {
+      validKeys = SCHEMA_ALL_STATE_KEYS;
+      keysLabel = "valid state keys";
+      alias = SCHEMA_KEY_ALIASES[key.toLowerCase()];
     }
-    return `remove unknown property \`${key}\` from \`${parentPath}\`.`;
+
+    const cand = (alias && alias !== key ? alias : undefined) ?? suggestClosest(key, validKeys);
+    if (cand) {
+      return `rename \`${key}\` to \`${cand}\`.`;
+    }
+    return `remove \`${key}\`; ${keysLabel}: ${validKeys.join(", ")}.`;
   }
 
   const unknownKind = /Unknown shared state kind "([^"]+)"/.exec(msg);
   if (unknownKind) {
     const cand = suggestClosest(unknownKind[1]!, SCHEMA_STATE_KINDS);
-    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
-    return `${prefix}Set \`kind\` to one of: ${SCHEMA_STATE_KINDS.map((k) => `"${k}"`).join(", ")}.`;
+    if (cand) {
+      return `change \`kind\` to \`"${cand}"\`.`;
+    }
+    return `set \`kind\` to one of: ${SCHEMA_STATE_KINDS.map((k) => `"${k}"`).join(", ")}.`;
   }
 
   const badWrite = /Invalid write rule "([^"]+)"/.exec(msg);
@@ -582,8 +725,10 @@ function formatSharedSchemaFix(msg: string): string {
     const cand =
       SCHEMA_WRITE_ALIASES[rawWrite.toLowerCase()] ??
       suggestClosest(rawWrite, SCHEMA_WRITE_RULES);
-    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
-    return `${prefix}Set \`write\` to "author", "channelMembers", "agent", or \`{ users: [...] }\`.`;
+    if (cand) {
+      return `change \`write\` to \`"${cand}"\`.`;
+    }
+    return 'set `write` to "author", "channelMembers", "agent", or `{ users: [...] }`.';
   }
   if (/Write rule must be/.test(msg)) {
     return 'set `write` to "author", "channelMembers", "agent", or `{ users: [...] }`.';
@@ -593,8 +738,10 @@ function formatSharedSchemaFix(msg: string): string {
     const cand = badRead
       ? (SCHEMA_READ_ALIASES[badRead[1]!.toLowerCase()] ?? suggestClosest(badRead[1]!, SCHEMA_READ_RULES))
       : null;
-    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
-    return `${prefix}Set \`read\` to one of: ${SCHEMA_READ_RULES.map((r) => `"${r}"`).join(", ")}.`;
+    if (cand) {
+      return `change \`read\` to \`"${cand}"\`.`;
+    }
+    return `set \`read\` to one of: ${SCHEMA_READ_RULES.map((r) => `"${r}"`).join(", ")}.`;
   }
   if (/Wake rule `on` must be/.test(msg)) {
     return 'use `{ on: "advance", state: "<stage>", to: "<target>" }` or `{ on: "op", state: "<name>", op: "<op>" }`.';
@@ -627,34 +774,41 @@ interface RawDiagEntry {
   column?: number;
 }
 
+function extractExplicitLineCol(entry: RawDiagEntry): { line?: number; column?: number } {
+  let line = entry.line;
+  let column = entry.column;
+  if (entry.code === "COMPILE_ERROR" && (line === undefined || column === undefined)) {
+    const posMatch = /\s*\((\d+):(\d+)\)\s*$/.exec(firstLineOf(entry.message));
+    if (posMatch) {
+      if (line === undefined) line = Number(posMatch[1]);
+      if (column === undefined) column = Number(posMatch[2]);
+    }
+  }
+  return {
+    line: typeof line === "number" && Number.isFinite(line) && line >= 1 ? line : undefined,
+    column: typeof column === "number" && Number.isFinite(column) && column >= 1 ? column : undefined,
+  };
+}
+
 function formatSingleDiagnostic(
   entry: RawDiagEntry,
   options: FormatDiagnosticsOptions,
   sourceLines: readonly string[],
+  location: DiagnosticLocation,
 ): string {
   const msg = firstLineOf(entry.message);
   const showSnippet = sourceLines.length > 0 && options.includeSourceSnippets !== false;
-  let resolvedLine = entry.line;
-  let resolvedCol = entry.column;
-  if (resolvedLine === undefined && sourceLines.length > 0) {
-    resolvedLine = locateDiagnosticLine(sourceLines, entry);
-  }
-  const snippet = showSnippet ? formatSourceExcerpt(sourceLines, resolvedLine) : "";
+  const loc = formatLocation(location);
+  const snippet = showSnippet ? formatSourceExcerpt(sourceLines, location) : "";
 
   switch (entry.code) {
     case "COMPILE_ERROR": {
-      let line = resolvedLine;
-      let column = resolvedCol;
       let cleanMsg = msg;
       const posMatch = /\s*\((\d+):(\d+)\)\s*$/.exec(cleanMsg);
       if (posMatch) {
-        if (line === undefined) line = Number(posMatch[1]);
-        if (column === undefined) column = Number(posMatch[2]);
         cleanMsg = cleanMsg.slice(0, posMatch.index).trim();
       }
-      const loc = formatLocation(line, column);
-      const lineSnippet = showSnippet ? formatSourceExcerpt(sourceLines, line) : "";
-      const header = `- [COMPILE_ERROR]${loc}: ${cleanMsg || "syntax error"}${lineSnippet}`;
+      const header = `- [COMPILE_ERROR]${loc} ${cleanMsg || "syntax error"}${snippet}`;
       // Only attach a deterministic Fix for explicit import/budget/size errors; never guess syntax-error causes.
       if (/\bimport\b/i.test(cleanMsg)) {
         return `${header}\n  Fix: remove all import statements; React hooks, host, and registered components are globals.`;
@@ -669,19 +823,16 @@ function formatSingleDiagnostic(
     }
 
     case "SHARED_SCHEMA_ERROR": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const clean = singleLine(msg) || "invalid static declaration";
-      return `- [SHARED_SCHEMA_ERROR]${loc}: ${clean}${snippet}\n  Fix: ${formatSharedSchemaFix(clean)}`;
+      return `- [SHARED_SCHEMA_ERROR]${loc} ${clean}${snippet}\n  Fix: ${formatSharedSchemaFix(clean)}`;
     }
 
     case "DECLARATION_AFTER_HEADER": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       return `- [DECLARATION_AFTER_HEADER]${loc} ${singleLine(msg) || "static declaration placed after runtime statements and ignored."}${snippet}\n  Fix: move \`export const shared\`, \`wake\`, \`fallbackTemplate\`, and \`catalogVersion\` to the very top of the file (only comments and \`type\`/\`interface\` declarations may precede them).`;
     }
 
     case "RUNTIME_ERROR": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
-      const header = `- [RUNTIME_ERROR]${loc}: ${msg || "runtime error"}${snippet}`;
+      const header = `- [RUNTIME_ERROR]${loc} ${msg || "runtime error"}${snippet}`;
       if (/import is not supported|tried to import/i.test(msg)) {
         return `${header}\n  Fix: remove all import statements; React hooks, host, and registered components are globals.`;
       }
@@ -701,7 +852,7 @@ function formatSingleDiagnostic(
         const declared = [...declaredSet];
         const cand = suggestClosest(unknownShared, declared);
         if (cand) {
-          return `${header}\n  Fix: did you mean \`useShared("${cand}")\`? Declared shared states: ${declared.join(", ")}.`;
+          return `${header}\n  Fix: change \`useShared("${unknownShared}")\` to \`useShared("${cand}")\`.`;
         }
         if (declared.length > 0) {
           return `${header}\n  Fix: declare "${unknownShared}" in \`export const shared\` at the top of the file, or use a declared state: ${declared.join(", ")}.`;
@@ -723,7 +874,7 @@ function formatSingleDiagnostic(
     case "INTERRUPTED": {
       const msMatch = /(\d+)\s*ms/i.exec(msg);
       const budgetMs = msMatch ? Number(msMatch[1]) : (options.budgetMs ?? 50);
-      return `- [INTERRUPTED] execution exceeded ${budgetMs}ms CPU limit.\n  Fix: remove infinite loops or unbounded recursion/re-renders.`;
+      return `- [INTERRUPTED]${loc} execution exceeded ${budgetMs}ms CPU limit.${snippet}\n  Fix: remove infinite loops or unbounded recursion/re-renders.`;
     }
 
     case "ORIGIN_DENIED": {
@@ -747,7 +898,6 @@ function formatSingleDiagnostic(
       if (/^sharedState$/i.test(what) || /^shared state writes?$/i.test(what)) {
         what = "useShared write";
       }
-      const loc = formatLocation(resolvedLine, resolvedCol);
       return `- [ORIGIN_DENIED]${loc} ${what} blocked during ${origin} (only allowed inside user event handlers).${snippet}\n  Fix: move ${what} into an \`onClick\`, \`onSubmit\`, or \`onChange\` handler.`;
     }
 
@@ -755,14 +905,13 @@ function formatSingleDiagnostic(
       const tagMatch = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       const tag = tagMatch ? tagMatch[1]! : "Component";
       const comps = (options.componentNames ?? []).map((c) => c.trim()).filter(Boolean);
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const lower = tag.toLowerCase();
       const closestComp = comps.length > 0 ? suggestClosest(tag, comps) : null;
       let fix: string;
       if (closestComp) {
-        fix = `did you mean <${closestComp}>? Replace <${tag}> with standard HTML/SVG, or use a registered component: ${comps.join(", ")}.`;
+        fix = `replace <${tag}> with <${closestComp}>.`;
       } else if (ALLOWED_HTML_TAGS.has(lower) || CONTROLLED_SVG_TAGS.has(lower)) {
-        fix = `did you mean lowercase <${lower}>? Standard HTML/SVG tags must be lowercase.`;
+        fix = `replace <${tag}> with lowercase <${lower}> (HTML/SVG tags must be lowercase).`;
       } else if (comps.length > 0) {
         fix = `replace <${tag}> with standard HTML/SVG, or use a registered component: ${comps.join(", ")}.`;
       } else {
@@ -772,7 +921,6 @@ function formatSingleDiagnostic(
     }
 
     case "TAG_BLOCKED": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const inputTypeMatch = /<input\s+type="([^"]+)"/i.exec(msg);
       if (inputTypeMatch) {
         const badType = inputTypeMatch[1]!;
@@ -803,7 +951,7 @@ function formatSingleDiagnostic(
         }
         const cand = suggestClosest(tag, [...ALLOWED_HTML_TAGS, ...CONTROLLED_SVG_TAGS]);
         if (cand) {
-          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (not in HTML/SVG allowlist).${snippet}\n  Fix: did you mean <${cand}>? Otherwise use an allowlisted HTML/SVG tag or registered component.`;
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (not in HTML/SVG allowlist).${snippet}\n  Fix: replace <${tag}> with <${cand}>.`;
         }
         return `- [TAG_BLOCKED]${loc} <${tag}> stripped (disallowed element).${snippet}\n  Fix: remove <${tag}>; build interactive behavior with JSX and \`useState\`.`;
       }
@@ -812,7 +960,6 @@ function formatSingleDiagnostic(
     }
 
     case "PROP_DROPPED": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       if (/duplicate element id/i.test(msg)) {
         return `- [PROP_DROPPED]${loc} ${singleLine(msg)}.${snippet}\n  Fix: make every \`id\` unique across the card (add a suffix inside loops).`;
       }
@@ -826,15 +973,28 @@ function formatSingleDiagnostic(
       const lowerProp = prop.toLowerCase();
 
       if (lowerProp === "popover" || lowerProp === "popovertarget" || lowerProp === "popovertargetaction") {
-        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: native \`popover\` attributes cannot escape card containment; use the catalog \`<Popover>\` component instead.`;
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: the \`${prop}\` attribute is not supported in a card; use the \`<Popover>\` component.`;
       }
-      if (lowerProp === "strokedasharray" || lowerProp === "strokedashoffset") {
+      if (
+        lowerProp === "strokedasharray" ||
+        lowerProp === "stroke-dasharray" ||
+        lowerProp === "strokedashoffset" ||
+        lowerProp === "stroke-dashoffset"
+      ) {
         return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: SVG dashed strokes (\`strokeDasharray\`/\`strokeDashoffset\`) are disabled; use solid SVG strokes or HTML \`border-style: dashed\`.`;
       }
       if (fnPropMatch) {
-        const evCand = suggestClosest(prop, COMMON_REACT_EVENTS);
-        const evHint = evCand ? `did you mean \`${evCand}\`? ` : "";
-        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (non-event function prop).${snippet}\n  Fix: ${evHint}Only event handlers (\`onClick\`, \`onChange\`, \`onSubmit\`, etc.) may be functions; pass JSX via children or named slots.`;
+        const evCand = JSX_EVENT_ATTR_ALIASES[lowerProp] ?? suggestClosest(prop, COMMON_REACT_EVENTS);
+        if (evCand && evCand !== prop) {
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (non-event function prop).${snippet}\n  Fix: rename \`${prop}\` to \`${evCand}\` (only event handlers may be functions).`;
+        }
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (non-event function prop).${snippet}\n  Fix: remove function prop \`${prop}\`; only event handlers (\`onClick\`, \`onChange\`, \`onSubmit\`, etc.) may be functions, and pass JSX via children or named slots.`;
+      }
+
+      // Lowercase DOM event attribute (e.g. `onclick="..."`) on HTML, SVG, or catalog elements
+      const eventAlias = JSX_EVENT_ATTR_ALIASES[lowerProp];
+      if (eventAlias && eventAlias !== prop) {
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${eventAlias}\` and pass a function handler.`;
       }
 
       // Catalog component prop & enum suggestions when policy is supplied
@@ -842,10 +1002,16 @@ function formatSingleDiagnostic(
       if (compPolicy) {
         const allowedProps = Object.keys(compPolicy).filter((k) => !k.startsWith("$"));
         if (/undeclared prop|unsupported prop/i.test(msg)) {
-          const cand = suggestClosest(prop, [...allowedProps, "className", "style"]);
-          const prefix = cand ? `did you mean \`${cand}\`? ` : "";
+          const catalogCandidates = [...allowedProps, "className", "style"];
+          const htmlAlias = JSX_HTML_ATTR_ALIASES[lowerProp];
+          const cand =
+            (htmlAlias && htmlAlias !== prop && catalogCandidates.includes(htmlAlias) ? htmlAlias : undefined) ??
+            suggestClosest(prop, catalogCandidates);
+          if (cand) {
+            return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${cand}\`.`;
+          }
           const list = allowedProps.length > 0 ? ` Allowed props on <${tag}>: ${allowedProps.join(", ")}.` : "";
-          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: ${prefix}Remove undeclared prop \`${prop}\`.${list}`;
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: remove undeclared prop \`${prop}\`.${list}`;
         }
         const propSchema = compPolicy[prop];
         if (/invalid enum prop/i.test(msg) && propSchema && typeof propSchema === "object" && "enum" in propSchema) {
@@ -858,15 +1024,19 @@ function formatSingleDiagnostic(
         }
       }
 
-      // HTML / SVG attribute typo suggestion
+      // HTML / SVG attribute alias & typo suggestions
+      const isSvgTag = CONTROLLED_SVG_TAGS.has(tag);
+      const attrAlias = isSvgTag ? JSX_SVG_PROP_ALIASES[lowerProp] : JSX_HTML_ATTR_ALIASES[lowerProp];
+      if (attrAlias && attrAlias !== prop) {
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${attrAlias}\`.`;
+      }
       if (/disallowed (HTML|SVG) (attribute|prop)/i.test(msg)) {
-        const isSvgTag = CONTROLLED_SVG_TAGS.has(tag);
         const cand = suggestClosest(
           prop,
           isSvgTag ? ALLOWED_SVG_PROPS : [...ALLOWED_HTML_ATTRS, "className", "style", "id", "name", "htmlFor", "href", "src"],
         );
         if (cand) {
-          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: did you mean \`${cand}\`? Remove unsupported attribute \`${prop}\` on <${tag}>.`;
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${cand}\`.`;
         }
       }
 
@@ -874,7 +1044,6 @@ function formatSingleDiagnostic(
     }
 
     case "RESOURCE_BLOCKED": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const targetMatch = /on\s+<([^>]+)>/.exec(msg);
       if (targetMatch) {
         return `- [RESOURCE_BLOCKED]${loc} external resource blocked on <${targetMatch[1]!}>.${snippet}\n  Fix: external URLs are not fetched; use inline SVG/CSS or omit remote media.`;
@@ -889,7 +1058,6 @@ function formatSingleDiagnostic(
     }
 
     case "STYLE_DROPPED": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const propMatch = /in\s+"([^"]+)"/.exec(msg);
       const prop = propMatch ? propMatch[1]! : "style";
       const kebab = camelToKebab(prop).toLowerCase();
@@ -903,7 +1071,7 @@ function formatSingleDiagnostic(
         kebab === "offset" ||
         kebab === "shape-outside"
       ) {
-        return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: CSS shape functions cannot use \`var()\`/\`attr()\`/\`env()\` and share a 1,024-char card-wide budget; use short literal \`path()\`/\`polygon()\` values.`;
+        return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: check one of two causes for \`${prop}\`: remove \`var()\`/\`attr()\`/\`env()\` from the shape value, or shorten literal \`path()\`/\`polygon()\` values to fit the 1,024-char card-wide budget.`;
       }
       return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: avoid \`@import\`, remote \`url(...)\`, or \`javascript:\`; use CSS colors, gradients, or inline SVG.`;
     }
@@ -911,16 +1079,15 @@ function formatSingleDiagnostic(
     case "TREE_LIMIT": {
       const maxNodes = options.maxNodes ?? DEFAULT_MAX_NODES;
       const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
-      return `- [TREE_LIMIT] tree truncated (exceeded ${maxNodes} nodes or depth ${maxDepth}).\n  Fix: paginate, filter, or summarize large lists.`;
+      return `- [TREE_LIMIT]${loc} tree truncated (exceeded ${maxNodes} nodes or depth ${maxDepth}).${snippet}\n  Fix: paginate, filter, or summarize large lists.`;
     }
 
     case "RATE_LIMITED": {
       const clean = singleLine(msg).replace(/\.+$/, "");
-      return `- [RATE_LIMITED] ${clean || "per-event host action limit exceeded"}.\n  Fix: emit at most one host action or a bounded batch of \`useShared\` operations per user event.`;
+      return `- [RATE_LIMITED]${loc} ${clean || "per-event host action limit exceeded"}.${snippet}\n  Fix: emit at most one host action or a bounded batch of \`useShared\` operations per user event.`;
     }
 
     case "DUPLICATE_KEY": {
-      const loc = formatLocation(resolvedLine, resolvedCol);
       const keyMatch = /key\s+"([^"]*)"/i.exec(msg);
       const key = keyMatch ? keyMatch[1]! : "";
       return `- [DUPLICATE_KEY]${loc} duplicate sibling key "${key}" fell back to array index.${snippet}\n  Fix: give each sibling item a unique stable \`key\`.`;
@@ -962,37 +1129,109 @@ export function formatDiagnosticsForAgent(
 
   if (rawEntries.length === 0) return "";
 
-  const sourceLines =
-    typeof options.source === "string" && options.source.length > 0
-      ? options.source.slice(0, 128_000).split(/\r?\n/)
-      : [];
-
   const codes = rawEntries.map((e) => e.code);
   const hasBlockingCode = codes.some((c) => BLOCKING_DIAGNOSTIC_CODES.has(c));
   const notRendered = input.rendered !== undefined
     ? !input.rendered
     : Boolean(input.error) || hasBlockingCode;
 
-  // Sort by severity tier before deduplicating & capping so critical errors are never hidden in `N more`.
-  const indexed = rawEntries.map((entry, idx) => ({
-    entry,
-    idx,
-    priority: DIAGNOSTIC_PRIORITY[entry.code] ?? 99,
-  }));
-  indexed.sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+  // Cheap O(N) raw deduplication + severity/line ordering before any formatting or source scanning.
+  const seenRaw = new Set<string>();
+  const indexed: Array<{
+    entry: RawDiagEntry;
+    idx: number;
+    priority: number;
+    explicitLine?: number;
+    explicitCol?: number;
+  }> = [];
 
-  const seen = new Set<string>();
-  const formatted: string[] = [];
-  for (const item of indexed) {
-    const line = formatSingleDiagnostic(item.entry, options, sourceLines);
-    if (seen.has(line)) continue;
-    seen.add(line);
-    formatted.push(line);
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const entry = rawEntries[idx]!;
+    const { line: explicitLine, column: explicitCol } = extractExplicitLineCol(entry);
+    const rawKey = `${entry.code}\0${firstLineOf(entry.message)}\0${explicitLine ?? ""}\0${explicitCol ?? ""}`;
+    if (seenRaw.has(rawKey)) continue;
+    seenRaw.add(rawKey);
+    indexed.push({
+      entry,
+      idx,
+      priority: DIAGNOSTIC_PRIORITY[entry.code] ?? 99,
+      explicitLine,
+      explicitCol,
+    });
   }
 
+  indexed.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      (a.explicitLine ?? Number.POSITIVE_INFINITY) - (b.explicitLine ?? Number.POSITIVE_INFINITY) ||
+      (a.explicitCol ?? Number.POSITIVE_INFINITY) - (b.explicitCol ?? Number.POSITIVE_INFINITY) ||
+      a.idx - b.idx,
+  );
+
   const maxItems = Math.max(1, options.maxItems ?? 5);
-  const shown = formatted.slice(0, maxItems);
-  const hiddenCount = formatted.length - shown.length;
+  const processLimit = Math.max(MAX_FORMAT_DIAGNOSTICS, maxItems);
+  const candidates = indexed.slice(0, processLimit);
+  const overflowCount = indexed.length - candidates.length;
+
+  // Deduplicate formatted bodies without heuristic source scans (bounded to `processLimit`).
+  const seenKey = new Set<string>();
+  const uniqueItems: typeof candidates = [];
+  for (const item of candidates) {
+    const baseLoc: DiagnosticLocation =
+      item.explicitLine !== undefined
+        ? { kind: "exact", line: item.explicitLine, column: item.explicitCol }
+        : { kind: "none" };
+    const key = formatSingleDiagnostic(item.entry, options, [], baseLoc);
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    uniqueItems.push(item);
+  }
+
+  const shownItems = uniqueItems.slice(0, maxItems);
+  const hiddenCount = uniqueItems.length - shownItems.length + overflowCount;
+
+  // Resolve heuristic line locations and source excerpts ONLY for the final displayed items.
+  const hasSource = typeof options.source === "string" && options.source.length > 0;
+  const needSourceScan =
+    hasSource &&
+    shownItems.some(
+      (item) => item.explicitLine === undefined || options.includeSourceSnippets !== false,
+    );
+  const sourceLines = needSourceScan ? options.source!.slice(0, 128_000).split(/\r?\n/) : [];
+
+  let locateBudget = MAX_SOURCE_LOCATE_DIAGNOSTICS;
+  const located = shownItems.map((item) => {
+    let loc: DiagnosticLocation;
+    if (item.explicitLine !== undefined) {
+      loc = { kind: "exact", line: item.explicitLine, column: item.explicitCol };
+    } else if (sourceLines.length > 0 && locateBudget > 0) {
+      locateBudget--;
+      const matches = locateDiagnosticLines(sourceLines, item.entry);
+      if (matches.length === 1) {
+        loc = { kind: "exact", line: matches[0]! };
+      } else if (matches.length >= 2 && matches.length <= MAX_REPORTED_MATCH_LINES) {
+        loc = { kind: "multiple", lines: matches };
+      } else {
+        loc = { kind: "none" };
+      }
+    } else {
+      loc = { kind: "none" };
+    }
+    return { ...item, loc };
+  });
+
+  // Final display order: severity tier primary, ascending source line:col within each tier.
+  located.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      locationSortLine(a.loc) - locationSortLine(b.loc) ||
+      locationSortCol(a.loc) - locationSortCol(b.loc) ||
+      a.idx - b.idx,
+  );
+
+  const shown = located.map((item) =>
+    formatSingleDiagnostic(item.entry, options, sourceLines, item.loc),
+  );
 
   const lines: string[] = [
     notRendered ? "Not rendered:" : "Rendered, with changes:",

@@ -576,7 +576,14 @@ export class SproutRuntime {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
           error,
-          diagnostics: [...this.flushPendingDiagnostics(), { code: error.code, message: error.message }],
+          diagnostics: [
+            ...this.flushPendingDiagnostics(),
+            {
+              code: error.code,
+              message: error.message,
+              ...(error.line !== undefined ? { line: error.line, column: error.column } : {}),
+            },
+          ],
         };
       }
     }
@@ -594,8 +601,15 @@ export class SproutRuntime {
           ? compiled.diagnostics.map((d) => ({
               code: errInfo.code,
               message: `${d.path}: ${d.message}`,
+              ...(d.line !== undefined ? { line: d.line, column: d.column } : {}),
             }))
-          : [{ code: errInfo.code, message: errInfo.message }];
+          : [
+              {
+                code: errInfo.code,
+                message: errInfo.message,
+                ...(errInfo.line !== undefined ? { line: errInfo.line, column: errInfo.column } : {}),
+              },
+            ];
       return {
         frame: this.lastFrame,
         declaration: this.currentDeclaration,
@@ -607,6 +621,7 @@ export class SproutRuntime {
     const advisoryDiags: Diagnostic[] = compiled.diagnostics.map((d) => ({
       code: d.code === "DECLARATION_AFTER_HEADER" ? "DECLARATION_AFTER_HEADER" : "SHARED_SCHEMA_ERROR",
       message: d.message,
+      ...(d.line !== undefined ? { line: d.line, column: d.column } : {}),
     }));
 
     // Snapshot committed host state so failed load/render rolls back atomically.
@@ -648,7 +663,11 @@ export class SproutRuntime {
       const failedDiags: Diagnostic[] = [
         ...this.compileDiagnostics,
         ...this.flushPendingDiagnostics(),
-        { code: error.code, message: error.message },
+        {
+          code: error.code,
+          message: error.message,
+          ...(error.line !== undefined ? { line: error.line, column: error.column } : {}),
+        },
       ];
       this.currentDeclaration = prevState.declaration;
       this.compileDiagnostics = prevState.compileDiagnostics;

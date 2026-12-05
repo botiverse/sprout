@@ -13,6 +13,7 @@ import {
   formatSurfaceInbound,
   measureContract,
   requiresDiagnosticAction,
+  suggestClosest,
 } from "../src/ax";
 import { SproutRuntime, initEngine } from "../src/index";
 import type { ActorIdentity, VNodeCatalogPolicy } from "@sprout/protocol";
@@ -125,7 +126,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
       "- [ORIGIN_DENIED] host.chat.send blocked during effect (only allowed inside user event handlers).",
       "  Fix: move host.chat.send into an `onClick`, `onSubmit`, or `onChange` handler.",
       "- [UNSUPPORTED_COMPONENT] <Buton> replaced with fallback notice (not registered in this host).",
-      "  Fix: replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card, Row, Stack, Input.",
+      "  Fix: did you mean <Button>? Replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card, Row, Stack, Input.",
       "- [TAG_BLOCKED] <script> stripped (disallowed element).",
       "  Fix: remove <script>; build interactive behavior with JSX and `useState`.",
       "- [RESOURCE_BLOCKED] external resource blocked on <img src>.",
@@ -266,9 +267,129 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(unsupportedText).toBe([
       "Rendered, with changes:",
       "- [UNSUPPORTED_COMPONENT] <Buton> replaced with fallback notice (not registered in this host).",
-      "  Fix: replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card.",
+      "  Fix: did you mean <Button>? Replace <Buton> with standard HTML/SVG, or use a registered component: Button, Card.",
       "Next: output the corrected ```sprout component.",
     ].join("\n"));
+
+    runtime.dispose();
+  });
+
+  it("Phase 1E Item 1: emits exact line:col, source excerpts, Did-you-mean suggestions, tailored allowlist/schema/V1-migration fixes, and docsHint", () => {
+    // 1. Deterministic Damerau-Levenshtein fuzzy matching (no noisy guesses on unrelated words)
+    expect(suggestClosest("Buton", ["Button", "Card", "Badge"])).toBe("Button");
+    expect(suggestClosest("dvi", ["div", "span", "p"])).toBe("div");
+    expect(suggestClosest("varient", ["variant", "size", "disabled"])).toBe("variant");
+    expect(suggestClosest("counters", ["field", "perUser", "set", "list", "counter", "stage"])).toBe("counter");
+    expect(suggestClosest("xyz123", ["div", "span", "Button"])).toBeNull();
+
+    const richCatalog: VNodeCatalogPolicy = {
+      Button: { variant: { enum: ["primary", "outline", "ghost"] }, disabled: "boolean" },
+      Card: { title: "string" },
+    };
+    const runtime = new SproutRuntime({
+      messageId: "ax_p1e",
+      scopeId: "p1e_",
+      catalog: richCatalog,
+      actor: TEST_ACTOR,
+      pool: null,
+    });
+
+    // 2. Semantic schema errors carry exact line:col + source excerpt + targeted Did-you-mean fixes
+    const badSchemaSrc = [
+      "export const shared = {",
+      "  count: {",
+      '    kind: "counter",',
+      '    write: "authorr",',
+      "    initialValue: 1,",
+      "  },",
+      "};",
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const schemaRes = runtime.updateSource(badSchemaSrc);
+    const schemaText = formatDiagnosticsForAgent(schemaRes, {
+      source: badSchemaSrc,
+      docsHint: "docs/allowlist.md",
+    });
+    expect(schemaText).toContain("Not rendered:");
+    expect(schemaText).toContain("[SHARED_SCHEMA_ERROR] line 4:12:");
+    expect(schemaText).toContain('did you mean `"author"`?');
+    expect(schemaText).toContain("[SHARED_SCHEMA_ERROR] line 5:5:");
+    expect(schemaText).toContain("did you mean `initial`?");
+    expect(schemaText).toContain("Source: initialValue: 1,");
+    expect(schemaText).toContain("Reference: docs/allowlist.md");
+    expect(schemaText).toContain("Next:");
+
+    // 3. Unknown shared state typo + V1 removed API guidance
+    const unknownSharedSrc = [
+      'export const shared = { vote: { kind: "counter", write: "channelMembers" } };',
+      "export default function App() {",
+      '  const v = useShared("vot");',
+      "  return <div>{v.value}</div>;",
+      "}",
+    ].join("\n");
+    const unknownSharedRes = runtime.updateSource(unknownSharedSrc);
+    const unknownSharedText = formatDiagnosticsForAgent(unknownSharedRes, {
+      source: unknownSharedSrc,
+      sharedNames: Object.keys(unknownSharedRes.declaration.shared),
+    });
+    expect(unknownSharedText).toContain("line 3");
+    expect(unknownSharedText).toContain('did you mean `useShared("vote")`?');
+
+    const v1ApiText = formatDiagnosticsForAgent(
+      {
+        rendered: false,
+        error: { code: "RUNTIME_ERROR", message: "ReferenceError: useSharedState is not defined", line: 2 },
+      },
+      { source: 'export default function A() {\n  const [x] = useSharedState("x", 0);\n  return <div>{x}</div>;\n}' },
+    );
+    expect(v1ApiText).toContain("`useSharedState` was removed in Sprout V2");
+    expect(v1ApiText).toContain("`useShared(name)`");
+
+    // 4. Tailored allowlist/catalog fixes with source line location:
+    //    <dialog>, <input type="password">, popover, catalog prop/enum typo, stroke-dasharray, clip-path var()
+    const allowlistSrc = [
+      "export default function BadUi() {",
+      "  return (",
+      "    <div>",
+      "      <dialog open>Modal</dialog>",
+      '      <input type="password" />',
+      '      <div popover="auto">Tip</div>',
+      '      <Button varient="primary" variant="primry">Go</Button>',
+      '      <svg viewBox="0 0 10 10"><path d="M0 0 L10 10" strokeDasharray="4 2" /></svg>',
+      '      <div style={{ clipPath: "var(--shape)" }}>Clip</div>',
+      "    </div>",
+      "  );",
+      "}",
+    ].join("\n");
+    const allowRes = runtime.updateSource(allowlistSrc);
+    const allowText = formatDiagnosticsForAgent(allowRes, {
+      source: allowlistSrc,
+      componentNames: Object.keys(richCatalog),
+      catalogPolicy: richCatalog,
+      maxItems: 10,
+      docsHint: "docs/allowlist.md",
+      resubmitHint: "output the corrected ```sprout component.",
+    });
+    expect(allowText).toContain("[TAG_BLOCKED] line 4 <dialog>");
+    expect(allowText).toContain("use <Popover>");
+    expect(allowText).toContain('[TAG_BLOCKED] line 5 <input type="password">');
+    expect(allowText).toContain("password inputs are blocked for security");
+    expect(allowText).toContain('[PROP_DROPPED] line 6 "popover" dropped on <div>');
+    expect(allowText).toContain("use the catalog `<Popover>` component");
+    expect(allowText).toContain('[PROP_DROPPED] line 7 "varient" dropped on <Button>');
+    expect(allowText).toContain("did you mean `variant`?");
+    expect(allowText).toContain('[PROP_DROPPED] line 7 "variant" dropped on <Button> (invalid enum value)');
+    expect(allowText).toContain('"primary", "outline", "ghost"');
+    expect(allowText).toContain("SVG dashed strokes");
+    expect(allowText).toContain("1,024-char card-wide budget");
+    expect(allowText).toContain("Reference: docs/allowlist.md");
+
+    // 5. Capitalized HTML tag (<Div>) suggests lowercase <div>; lowercase HTML typo (<dvi>) suggests <div>
+    const caseTagSrc = "export default function CaseTag() { return <div><Div>a</Div><dvi>b</dvi></div>; }";
+    const caseRes = runtime.updateSource(caseTagSrc);
+    const caseText = formatDiagnosticsForAgent(caseRes, { source: caseTagSrc });
+    expect(caseText).toContain("did you mean lowercase <div>?");
+    expect(caseText).toContain("did you mean <div>?");
 
     runtime.dispose();
   });

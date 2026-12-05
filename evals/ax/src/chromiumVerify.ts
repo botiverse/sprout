@@ -228,7 +228,12 @@ export async function verifyQuickJS(
     const compileOk = !codes.includes("COMPILE_ERROR");
     const diagnosticText = formatDiagnosticsForAgent(
       { rendered, error: res.error, diagnostics },
-      { componentNames: opts.componentNames },
+      {
+        componentNames: opts.componentNames,
+        catalogPolicy: catalog,
+        sharedNames: Object.keys(res.declaration.shared),
+        source,
+      },
     );
     const needsAction = !rendered || requiresDiagnosticAction(codes);
     return {

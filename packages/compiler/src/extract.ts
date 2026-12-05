@@ -139,6 +139,8 @@ class LiteralParser {
   readonly src: string;
   pos: number;
   nodeCount = 0;
+  readonly keyOffsets = new Map<string, number>();
+  readonly valOffsets = new Map<string, number>();
 
   constructor(src: string, startPos: number) {
     this.src = src;
@@ -186,7 +188,7 @@ class LiteralParser {
     throw { code, message, line, column };
   }
 
-  parseValue(depth = 0): unknown {
+  parseValue(depth = 0, path = ""): unknown {
     if (depth > MAX_LITERAL_DEPTH) {
       this.fail("SHARED_SCHEMA_DEPTH", `Literal nesting exceeds max depth ${MAX_LITERAL_DEPTH}.`);
     }
@@ -202,9 +204,12 @@ class LiteralParser {
     if (this.pos >= this.src.length) {
       this.fail("SHARED_SCHEMA_NON_LITERAL", "Unexpected end of input while parsing literal declaration.");
     }
+    if (path) {
+      this.valOffsets.set(path, this.pos);
+    }
     const ch = this.src[this.pos]!;
-    if (ch === "{") return this.parseObject(depth + 1);
-    if (ch === "[") return this.parseArray(depth + 1);
+    if (ch === "{") return this.parseObject(depth + 1, path);
+    if (ch === "[") return this.parseArray(depth + 1, path);
     if (ch === '"' || ch === "'") return this.parseQuotedString(ch);
     if (ch === "`") return this.parseStaticTemplate();
     if (ch === "-" || (ch >= "0" && ch <= "9")) return this.parseNumber();
@@ -227,7 +232,7 @@ class LiteralParser {
     return true;
   }
 
-  private parseObject(depth: number): Record<string, unknown> {
+  private parseObject(depth: number, path: string): Record<string, unknown> {
     this.pos++; // '{'
     const obj: Record<string, unknown> = {};
     const seen = new Set<string>();
@@ -262,6 +267,9 @@ class LiteralParser {
       }
       seen.add(key);
 
+      const childPath = path ? `${path}.${key}` : key;
+      this.keyOffsets.set(childPath, keyPos);
+
       this.skipTrivia();
       if (this.src[this.pos] !== ":") {
         this.fail(
@@ -271,7 +279,7 @@ class LiteralParser {
       }
       this.pos++; // ':'
       Object.defineProperty(obj, key, {
-        value: this.parseValue(depth),
+        value: this.parseValue(depth, childPath),
         writable: true,
         enumerable: true,
         configurable: true,
@@ -289,7 +297,7 @@ class LiteralParser {
     }
   }
 
-  private parseArray(depth: number): unknown[] {
+  private parseArray(depth: number, path: string): unknown[] {
     this.pos++; // '['
     const arr: unknown[] = [];
     while (true) {
@@ -304,7 +312,8 @@ class LiteralParser {
       if (this.src.startsWith("...", this.pos)) {
         this.fail("SHARED_SCHEMA_NON_LITERAL", "Spread elements are not allowed in declarations.");
       }
-      arr.push(this.parseValue(depth));
+      const elemPath = `${path}[${arr.length}]`;
+      arr.push(this.parseValue(depth, elemPath));
       this.skipTrivia();
       if (this.src[this.pos] === ",") {
         this.pos++;
@@ -926,7 +935,11 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
 
   let rawShared: unknown;
   let hasSharedExport = false;
+  let sharedKeyOffsets: Map<string, number> | null = null;
+  let sharedValOffsets: Map<string, number> | null = null;
   let rawWake: unknown;
+  let wakeKeyOffsets: Map<string, number> | null = null;
+  let wakeValOffsets: Map<string, number> | null = null;
   let fallbackTemplate: string | undefined;
   let catalogVersion: string | undefined;
 
@@ -1102,7 +1115,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       const parser = new LiteralParser(source, eqPos + 1);
       let value: unknown;
       try {
-        value = parser.parseValue();
+        value = parser.parseValue(0, varName.name);
         parser.assertStatementEnd();
       } catch (err) {
         const e = err as { code?: string; message?: string; line?: number; column?: number };
@@ -1118,8 +1131,12 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       if (varName.name === "shared") {
         hasSharedExport = true;
         rawShared = value;
+        sharedKeyOffsets = parser.keyOffsets;
+        sharedValOffsets = parser.valOffsets;
       } else if (varName.name === "wake") {
         rawWake = value;
+        wakeKeyOffsets = parser.keyOffsets;
+        wakeValOffsets = parser.valOffsets;
       } else if (varName.name === "fallbackTemplate") {
         if (
           typeof value !== "string" ||
@@ -1181,11 +1198,41 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     break;
   }
 
+  const attachLocation = (
+    diag: SchemaDiagnostic,
+    keyMap: Map<string, number> | null,
+    valMap: Map<string, number> | null,
+  ): ExtractDiagnostic => {
+    if (!keyMap && !valMap) return diag;
+    const preferKey =
+      diag.code === "UNKNOWN_SCHEMA_KEY" ||
+      diag.code === "FORBIDDEN_IDENTIFIER" ||
+      diag.code === "INVALID_STATE_KEY" ||
+      diag.code === "INVALID_STAGE_TRANSITION";
+    let curPath = diag.path;
+    while (curPath) {
+      const off = preferKey
+        ? (keyMap?.get(curPath) ?? valMap?.get(curPath))
+        : (valMap?.get(curPath) ?? keyMap?.get(curPath));
+      if (off !== undefined) {
+        return { ...diag, ...lineColAt(source, off) };
+      }
+      const bracketIdx = curPath.lastIndexOf("[");
+      const dotIdx = curPath.lastIndexOf(".");
+      const cut = Math.max(bracketIdx, dotIdx);
+      if (cut <= 0) break;
+      curPath = curPath.slice(0, cut);
+    }
+    return diag;
+  };
+
   let shared: SharedSchema = {};
   if (hasSharedExport) {
     const schemaCheck = validateSharedSchema(rawShared);
     if (!schemaCheck.ok) {
-      diagnostics.push(...schemaCheck.diagnostics);
+      for (const d of schemaCheck.diagnostics) {
+        diagnostics.push(attachLocation(d, sharedKeyOffsets, sharedValOffsets));
+      }
     } else {
       shared = rawShared as SharedSchema;
     }
@@ -1195,7 +1242,9 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
   if (rawWake !== undefined) {
     const wakeCheck = validateWakeRules(shared, rawWake);
     if (!wakeCheck.ok) {
-      diagnostics.push(...wakeCheck.diagnostics);
+      for (const d of wakeCheck.diagnostics) {
+        diagnostics.push(attachLocation(d, wakeKeyOffsets, wakeValOffsets));
+      }
     } else {
       wake = rawWake as readonly WakeRule[];
     }

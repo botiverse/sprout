@@ -31,6 +31,8 @@ export interface Diagnostic {
   code: DiagnosticCode;
   message: string;
   nodeId?: string;
+  line?: number;
+  column?: number;
 }
 
 export type ResourceKind = "image" | "media" | "embed";

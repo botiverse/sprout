@@ -6,6 +6,14 @@
  * 2. `formatDiagnosticsForAgent` — short, self-healable diagnostics (`Not rendered:` vs `Rendered, with changes:`)
  * 3. `formatSurfaceInbound` — token-efficient, prompt-injection-fenced inbound projection
  */
+import {
+  ALLOWED_HTML_ATTRS,
+  ALLOWED_HTML_TAGS,
+  ALLOWED_INPUT_TYPES,
+  ALLOWED_SVG_PROPS,
+  CONTROLLED_SVG_TAGS,
+} from "@sprout/protocol/vnode";
+import type { VNodeCatalogPolicy } from "@sprout/protocol";
 import type { Diagnostic, DiagnosticCode, JsonValue } from "./types";
 import { DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES } from "./types";
 import type { V2SurfaceFrame } from "./vnodeSanitize";
@@ -165,6 +173,20 @@ export interface DiagnosticsInput {
 export interface FormatDiagnosticsOptions {
   /** Host-registered component names (ONLY printed when `UNSUPPORTED_COMPONENT` occurs). */
   componentNames?: readonly string[];
+  /** Optional catalog prop policy for per-component prop/enum "Did you mean?" suggestions. */
+  catalogPolicy?: VNodeCatalogPolicy;
+  /** Optional declared shared-state keys for `useShared("typo")` suggestions. */
+  sharedNames?: readonly string[];
+  /**
+   * Optional original TSX/JSX source text. When supplied, diagnostics without compiler line
+   * numbers are deterministically located in source and shown with `line N` plus a compact
+   * single-line `Source:` excerpt (unless `includeSourceSnippets` is false).
+   */
+  source?: string;
+  /** Include a compact single-line `Source:` excerpt when `source` and `line` are available. Default: true. */
+  includeSourceSnippets?: boolean;
+  /** Optional reference pointer appended once when allowlist/schema/catalog rules reject something. */
+  docsHint?: string;
   /** Host-supplied next step for submitting the fix (e.g. CLI edit command or sprout fence). */
   resubmitHint?: string;
   /** If true, emit `Next:` even when only minor notices (`DUPLICATE_KEY`/`STYLE_DROPPED`/`PROP_DROPPED`) exist. */
@@ -222,6 +244,382 @@ function formatLocation(line?: number, column?: number): string {
   return ` line ${line}`;
 }
 
+const SCHEMA_STATE_KINDS = ["field", "perUser", "set", "list", "counter", "stage"] as const;
+const SCHEMA_WRITE_RULES = ["author", "channelMembers", "agent"] as const;
+const SCHEMA_READ_RULES = ["all", "own", "author", "afterClose"] as const;
+const SCHEMA_KEY_ALIASES: Readonly<Record<string, string>> = {
+  initialvalue: "initial",
+  defaultvalue: "initial",
+  default: "initial",
+  type: "kind",
+  permissions: "write",
+  writers: "write",
+  visibility: "read",
+  readers: "read",
+  maxitems: "max",
+  limit: "max",
+  maxvalue: "max",
+  minvalue: "min",
+  transitions: "advance",
+  transition: "advance",
+  locked: "locks",
+};
+
+const SCHEMA_WRITE_ALIASES: Readonly<Record<string, string>> = {
+  members: "channelMembers",
+  channel: "channelMembers",
+  everyone: "channelMembers",
+  all: "channelMembers",
+  anyone: "channelMembers",
+  public: "channelMembers",
+  creator: "author",
+  owner: "author",
+};
+
+const SCHEMA_READ_ALIASES: Readonly<Record<string, string>> = {
+  everyone: "all",
+  public: "all",
+  channel: "all",
+  channelmembers: "all",
+  self: "own",
+  mine: "own",
+  private: "own",
+  creator: "author",
+  owner: "author",
+};
+
+const SCHEMA_WAKE_KEYS = ["on", "state", "to", "op"] as const;
+const SCHEMA_ALL_STATE_KEYS = [
+  "kind",
+  "value",
+  "initial",
+  "write",
+  "read",
+  "conflictMode",
+  "aggregate",
+  "entries",
+  "anonymous",
+  "max",
+  "min",
+  "item",
+  "order",
+  "itemWrite",
+  "stages",
+  "advance",
+  "locks",
+  "successStages",
+] as const;
+
+const COMMON_REACT_EVENTS = [
+  "onClick",
+  "onChange",
+  "onInput",
+  "onSubmit",
+  "onKeyDown",
+  "onKeyUp",
+  "onFocus",
+  "onBlur",
+  "onValueChange",
+  "onCheckedChange",
+] as const;
+
+const DOCS_HINT_CODES: ReadonlySet<DiagnosticCode> = new Set([
+  "SHARED_SCHEMA_ERROR",
+  "DECLARATION_AFTER_HEADER",
+  "UNSUPPORTED_COMPONENT",
+  "TAG_BLOCKED",
+  "PROP_DROPPED",
+  "STYLE_DROPPED",
+  "RESOURCE_BLOCKED",
+]);
+
+function damerauLevenshtein(a: string, b: string, limit: number): number {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > limit) return limit + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  const d: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) d[i]![0] = i;
+  for (let j = 0; j <= n; j++) d[0]![j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    let rowMin = limit + 1;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(
+        d[i - 1]![j]! + 1,
+        d[i]![j - 1]! + 1,
+        d[i - 1]![j - 1]! + cost,
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, d[i - 2]![j - 2]! + 1);
+      }
+      d[i]![j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > limit) return limit + 1;
+  }
+  return d[m]![n]!;
+}
+
+/**
+ * Deterministic typo suggester using Damerau-Levenshtein distance (adjacent transposition = 1).
+ * Returns `null` when no candidate is close enough, preventing noisy/misleading guesses.
+ */
+export function suggestClosest(
+  input: string,
+  candidates: Iterable<string>,
+  maxDistance = 2,
+): string | null {
+  const raw = input.trim();
+  if (raw.length < 2 || raw.length > 48) return null;
+  const lower = raw.toLowerCase();
+  const limit = raw.length <= 3 ? 1 : Math.min(maxDistance, Math.floor(raw.length / 2));
+
+  let best: string | null = null;
+  let bestDist = limit + 1;
+  let bestCasePenalty = 2;
+
+  for (const cand of candidates) {
+    if (!cand || cand === raw || cand.length > 48) continue;
+    const candLower = cand.toLowerCase();
+    const dist = candLower === lower ? 0 : damerauLevenshtein(lower, candLower, limit);
+    if (dist > limit) continue;
+    const casePenalty = cand[0] === raw[0] ? 0 : 1;
+    if (
+      dist < bestDist ||
+      (dist === bestDist && casePenalty < bestCasePenalty) ||
+      (dist === bestDist && casePenalty === bestCasePenalty && best !== null && candLower < best.toLowerCase())
+    ) {
+      best = cand;
+      bestDist = dist;
+      bestCasePenalty = casePenalty;
+    }
+  }
+  return best;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function camelToKebab(prop: string): string {
+  return prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+function isCommentOnlyLine(line: string): boolean {
+  const t = line.trim();
+  return t.startsWith("//") || t.startsWith("*") || t.startsWith("/*");
+}
+
+function findMatchingLine(lines: readonly string[], re: RegExp, skipRe?: RegExp): number | undefined {
+  let fallback: number | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (isCommentOnlyLine(line)) continue;
+    if (!re.test(line)) continue;
+    if (skipRe && skipRe.test(line)) {
+      if (fallback === undefined) fallback = i + 1;
+      continue;
+    }
+    return i + 1;
+  }
+  return fallback;
+}
+
+function locateDiagnosticLine(lines: readonly string[], entry: RawDiagEntry): number | undefined {
+  if (lines.length === 0) return undefined;
+  const msg = firstLineOf(entry.message);
+
+  switch (entry.code) {
+    case "UNSUPPORTED_COMPONENT": {
+      const tag = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg)?.[1];
+      if (!tag) return undefined;
+      return findMatchingLine(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
+    }
+
+    case "TAG_BLOCKED": {
+      const inputType = /<input\s+type="([^"]+)"/i.exec(msg)?.[1];
+      if (inputType) {
+        const hit = findMatchingLine(
+          lines,
+          new RegExp(`type\\s*=\\s*(?:["']${escapeRegExp(inputType)}["']|\\{\\s*["']${escapeRegExp(inputType)}["']\\s*\\})`, "i"),
+        );
+        if (hit !== undefined) return hit;
+        return findMatchingLine(lines, /<input(?=[\s/>])/i);
+      }
+      const tag = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg)?.[1];
+      if (!tag) return undefined;
+      return findMatchingLine(
+        lines,
+        new RegExp(`(?:<${escapeRegExp(tag)}(?=[\\s/>])|createElement\\(\\s*["']${escapeRegExp(tag)}["'])`),
+      );
+    }
+
+    case "PROP_DROPPED": {
+      const sanitizeMatch = /"([^"]+)"\s+on\s+<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
+      const fnPropMatch = /<([A-Za-z][A-Za-z0-9]*)>:\s*function prop "([^"]+)"/.exec(msg);
+      const prop = sanitizeMatch ? sanitizeMatch[1] : fnPropMatch ? fnPropMatch[2] : undefined;
+      const tag = sanitizeMatch ? sanitizeMatch[2] : fnPropMatch ? fnPropMatch[1] : undefined;
+      if (prop) {
+        const propRe = new RegExp(`\\b${escapeRegExp(prop)}\\s*(?:=|:)`);
+        if (tag) {
+          const tagRe = new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`);
+          for (let i = 0; i < lines.length; i++) {
+            if (isCommentOnlyLine(lines[i]!)) continue;
+            if (!tagRe.test(lines[i]!)) continue;
+            for (let j = i; j < Math.min(lines.length, i + 6); j++) {
+              if (propRe.test(lines[j]!)) return j + 1;
+            }
+          }
+        }
+        const direct = findMatchingLine(lines, propRe);
+        if (direct !== undefined) return direct;
+      }
+      if (/duplicate element id/i.test(msg)) {
+        const idVal = /"([^"]+)"/.exec(msg)?.[1];
+        if (idVal) {
+          return findMatchingLine(lines, new RegExp(`\\bid\\s*=\\s*["']${escapeRegExp(idVal)}["']`));
+        }
+      }
+      return undefined;
+    }
+
+    case "STYLE_DROPPED": {
+      const prop = /in\s+"([^"]+)"/.exec(msg)?.[1];
+      if (!prop) return undefined;
+      if (prop === "<style>") return findMatchingLine(lines, /<style(?=[\s>])/);
+      const kebab = camelToKebab(prop);
+      return findMatchingLine(
+        lines,
+        new RegExp(`\\b(?:${escapeRegExp(prop)}|${escapeRegExp(kebab)})\\s*:`),
+      );
+    }
+
+    case "RESOURCE_BLOCKED": {
+      if (/host\.openLink/i.test(msg)) return findMatchingLine(lines, /\bhost\.openLink\s*\(/);
+      const tag = /on\s+<([A-Za-z][A-Za-z0-9]*)/.exec(msg)?.[1];
+      if (tag) return findMatchingLine(lines, new RegExp(`<${escapeRegExp(tag)}(?=[\\s/>])`));
+      return undefined;
+    }
+
+    case "ORIGIN_DENIED": {
+      const skipEvent = /\bon[A-Z][A-Za-z0-9]*\s*=/;
+      if (/host\.chat\.draft/i.test(msg)) {
+        return findMatchingLine(lines, /\bhost\.chat\.draft\s*\(/, skipEvent);
+      }
+      if (/host\.openLink/i.test(msg)) {
+        return findMatchingLine(lines, /\bhost\.openLink\s*\(/, skipEvent);
+      }
+      const opMatch = /useShared\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)/.exec(msg);
+      if (opMatch) {
+        return findMatchingLine(lines, new RegExp(`\\.${escapeRegExp(opMatch[2]!)}\\s*\\(`), skipEvent);
+      }
+      return undefined;
+    }
+
+    case "RUNTIME_ERROR": {
+      const unknownState = /Unknown shared state "([^"]+)"/.exec(msg)?.[1];
+      if (unknownState) {
+        return findMatchingLine(lines, new RegExp(`\\buseShared\\(\\s*["']${escapeRegExp(unknownState)}["']\\s*\\)`));
+      }
+      if (/\buseSharedState\b/.test(msg)) return findMatchingLine(lines, /\buseSharedState\b/);
+      if (/host\.chat\.send|chat\.send/i.test(msg)) return findMatchingLine(lines, /\bhost\.chat\.send\b/);
+      return undefined;
+    }
+
+    case "DUPLICATE_KEY": {
+      const key = /key\s+"([^"]+)"/i.exec(msg)?.[1];
+      if (key) {
+        return findMatchingLine(lines, new RegExp(`\\bkey\\s*=\\s*(?:["']${escapeRegExp(key)}["']|\\{\\s*["']${escapeRegExp(key)}["']\\s*\\})`));
+      }
+      return undefined;
+    }
+
+    default:
+      return undefined;
+  }
+}
+
+function formatSourceExcerpt(lines: readonly string[], line?: number): string {
+  if (line === undefined || line < 1 || line > lines.length) return "";
+  const raw = singleLine(lines[line - 1] ?? "");
+  if (!raw) return "";
+  const clipped = raw.length > 100 ? `${raw.slice(0, 99)}…` : raw;
+  return `\n  Source: ${clipped}`;
+}
+
+function formatSharedSchemaFix(msg: string): string {
+  const unknownKey = /^([^:]+):\s*Unknown schema property "([^"]+)"/.exec(msg);
+  if (unknownKey) {
+    const fullPath = unknownKey[1]!.trim();
+    const key = unknownKey[2]!;
+    const parentPath = fullPath.endsWith(`.${key}`)
+      ? fullPath.slice(0, -(key.length + 1))
+      : fullPath;
+    const isWake = fullPath.startsWith("wake");
+    const cand =
+      (!isWake ? SCHEMA_KEY_ALIASES[key.toLowerCase()] : undefined) ??
+      suggestClosest(key, isWake ? SCHEMA_WAKE_KEYS : SCHEMA_ALL_STATE_KEYS);
+    if (cand) {
+      return `did you mean \`${cand}\`? Replace unknown property \`${key}\` in \`${parentPath}\`.`;
+    }
+    return `remove unknown property \`${key}\` from \`${parentPath}\`.`;
+  }
+
+  const unknownKind = /Unknown shared state kind "([^"]+)"/.exec(msg);
+  if (unknownKind) {
+    const cand = suggestClosest(unknownKind[1]!, SCHEMA_STATE_KINDS);
+    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
+    return `${prefix}Set \`kind\` to one of: ${SCHEMA_STATE_KINDS.map((k) => `"${k}"`).join(", ")}.`;
+  }
+
+  const badWrite = /Invalid write rule "([^"]+)"/.exec(msg);
+  if (badWrite) {
+    const rawWrite = badWrite[1]!;
+    const cand =
+      SCHEMA_WRITE_ALIASES[rawWrite.toLowerCase()] ??
+      suggestClosest(rawWrite, SCHEMA_WRITE_RULES);
+    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
+    return `${prefix}Set \`write\` to "author", "channelMembers", "agent", or \`{ users: [...] }\`.`;
+  }
+  if (/Write rule must be/.test(msg)) {
+    return 'set `write` to "author", "channelMembers", "agent", or `{ users: [...] }`.';
+  }
+  const badRead = /Invalid read rule "([^"]+)"/.exec(msg);
+  if (badRead || /Read rule must be/.test(msg)) {
+    const cand = badRead
+      ? (SCHEMA_READ_ALIASES[badRead[1]!.toLowerCase()] ?? suggestClosest(badRead[1]!, SCHEMA_READ_RULES))
+      : null;
+    const prefix = cand ? `did you mean \`"${cand}"\`? ` : "";
+    return `${prefix}Set \`read\` to one of: ${SCHEMA_READ_RULES.map((r) => `"${r}"`).join(", ")}.`;
+  }
+  if (/Wake rule `on` must be/.test(msg)) {
+    return 'use `{ on: "advance", state: "<stage>", to: "<target>" }` or `{ on: "op", state: "<name>", op: "<op>" }`.';
+  }
+  if (/Invalid stage transition|Lock stage|Lock target/.test(msg)) {
+    return "ensure stage names exist in `stages` and lock targets match declared non-stage keys in `shared`.";
+  }
+  if (/`conflictMode` must be/.test(msg)) {
+    return 'set `conflictMode` to "ifSeq" or "lww".';
+  }
+  if (/`aggregate` must be/.test(msg)) {
+    return 'set `aggregate` to "count" or "none".';
+  }
+  if (/`entries` must be/.test(msg)) {
+    return 'set `entries` to "none", "recent", or "all".';
+  }
+  if (/`itemWrite` must be/.test(msg)) {
+    return 'set `itemWrite` to "ownerOrAuthor" or "writers".';
+  }
+  if (/pure JSON-style literal|Computed property|Spread |shorthand properties|static literal/i.test(msg)) {
+    return "replace variables, spreads, and expressions in `export const shared` / `wake` with plain JSON literals at the top of the file.";
+  }
+  return "declare `export const shared` / `wake` / `fallbackTemplate` / `catalogVersion` as valid plain JSON literals at the very top of the file.";
+}
+
 interface RawDiagEntry {
   code: DiagnosticCode;
   message: string;
@@ -229,13 +627,24 @@ interface RawDiagEntry {
   column?: number;
 }
 
-function formatSingleDiagnostic(entry: RawDiagEntry, options: FormatDiagnosticsOptions): string {
+function formatSingleDiagnostic(
+  entry: RawDiagEntry,
+  options: FormatDiagnosticsOptions,
+  sourceLines: readonly string[],
+): string {
   const msg = firstLineOf(entry.message);
+  const showSnippet = sourceLines.length > 0 && options.includeSourceSnippets !== false;
+  let resolvedLine = entry.line;
+  let resolvedCol = entry.column;
+  if (resolvedLine === undefined && sourceLines.length > 0) {
+    resolvedLine = locateDiagnosticLine(sourceLines, entry);
+  }
+  const snippet = showSnippet ? formatSourceExcerpt(sourceLines, resolvedLine) : "";
 
   switch (entry.code) {
     case "COMPILE_ERROR": {
-      let line = entry.line;
-      let column = entry.column;
+      let line = resolvedLine;
+      let column = resolvedCol;
       let cleanMsg = msg;
       const posMatch = /\s*\((\d+):(\d+)\)\s*$/.exec(cleanMsg);
       if (posMatch) {
@@ -244,31 +653,69 @@ function formatSingleDiagnostic(entry: RawDiagEntry, options: FormatDiagnosticsO
         cleanMsg = cleanMsg.slice(0, posMatch.index).trim();
       }
       const loc = formatLocation(line, column);
-      const header = `- [COMPILE_ERROR]${loc}: ${cleanMsg || "syntax error"}`;
-      // Only attach a deterministic Fix for explicit import errors; never guess syntax-error causes.
+      const lineSnippet = showSnippet ? formatSourceExcerpt(sourceLines, line) : "";
+      const header = `- [COMPILE_ERROR]${loc}: ${cleanMsg || "syntax error"}${lineSnippet}`;
+      // Only attach a deterministic Fix for explicit import/budget/size errors; never guess syntax-error causes.
       if (/\bimport\b/i.test(cleanMsg)) {
         return `${header}\n  Fix: remove all import statements; React hooks, host, and registered components are globals.`;
+      }
+      if (/compile budget exceeded/i.test(cleanMsg)) {
+        return `${header}\n  Fix: simplify deeply nested TypeScript types or oversized expressions.`;
+      }
+      if (/exceeds maximum allowed length/i.test(cleanMsg)) {
+        return `${header}\n  Fix: keep component source compact and within the source size limit.`;
       }
       return header;
     }
 
     case "SHARED_SCHEMA_ERROR": {
-      const loc = formatLocation(entry.line, entry.column);
-      return `- [SHARED_SCHEMA_ERROR]${loc}: ${singleLine(msg) || "invalid static declaration"}\n  Fix: declare \`export const shared\` / \`wake\` / \`fallbackTemplate\` / \`catalogVersion\` as valid plain JSON literals at the very top of the file.`;
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      const clean = singleLine(msg) || "invalid static declaration";
+      return `- [SHARED_SCHEMA_ERROR]${loc}: ${clean}${snippet}\n  Fix: ${formatSharedSchemaFix(clean)}`;
     }
 
     case "DECLARATION_AFTER_HEADER": {
-      return `- [DECLARATION_AFTER_HEADER] ${singleLine(msg) || "static declaration placed after runtime statements and ignored."}\n  Fix: move \`export const shared\`, \`wake\`, \`fallbackTemplate\`, and \`catalogVersion\` to the very top of the file (only comments and \`type\`/\`interface\` declarations may precede them).`;
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      return `- [DECLARATION_AFTER_HEADER]${loc} ${singleLine(msg) || "static declaration placed after runtime statements and ignored."}${snippet}\n  Fix: move \`export const shared\`, \`wake\`, \`fallbackTemplate\`, and \`catalogVersion\` to the very top of the file (only comments and \`type\`/\`interface\` declarations may precede them).`;
     }
 
     case "RUNTIME_ERROR": {
-      const loc = formatLocation(entry.line, entry.column);
-      const header = `- [RUNTIME_ERROR]${loc}: ${msg || "runtime error"}`;
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      const header = `- [RUNTIME_ERROR]${loc}: ${msg || "runtime error"}${snippet}`;
       if (/import is not supported|tried to import/i.test(msg)) {
         return `${header}\n  Fix: remove all import statements; React hooks, host, and registered components are globals.`;
       }
       if (/no root component|waiting for default export|default export/i.test(msg)) {
         return `${header}\n  Fix: export one root component with \`export default function App() { ... }\`.`;
+      }
+      const unknownShared = /Unknown shared state "([^"]+)"/.exec(msg)?.[1];
+      if (unknownShared) {
+        const inlineDeclared = /Declared:\s*([^.]+)\./.exec(msg)?.[1]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean) ?? [];
+        const declaredSet = new Set<string>([
+          ...(options.sharedNames ?? []).map((s) => s.trim()).filter(Boolean),
+          ...inlineDeclared,
+        ]);
+        const declared = [...declaredSet];
+        const cand = suggestClosest(unknownShared, declared);
+        if (cand) {
+          return `${header}\n  Fix: did you mean \`useShared("${cand}")\`? Declared shared states: ${declared.join(", ")}.`;
+        }
+        if (declared.length > 0) {
+          return `${header}\n  Fix: declare "${unknownShared}" in \`export const shared\` at the top of the file, or use a declared state: ${declared.join(", ")}.`;
+        }
+        return `${header}\n  Fix: declare "${unknownShared}" in \`export const shared = { ${unknownShared}: { ... } }\` at the top of the file.`;
+      }
+      if (/\buseSharedState\b/.test(msg)) {
+        return `${header}\n  Fix: \`useSharedState\` was removed in Sprout V2; declare \`export const shared = { ... }\` at the top of the file and call \`useShared(name)\`.`;
+      }
+      if (/host\.chat\.send|chat\.send/i.test(msg)) {
+        return `${header}\n  Fix: \`host.chat.send\` was removed in Sprout V2; use \`useShared(name)\` (with \`export const wake\` if needed) or \`host.chat.draft(text)\`.`;
+      }
+      if (/Hooks can only be called inside a component/i.test(msg)) {
+        return `${header}\n  Fix: call React hooks and \`useShared\` at the top level of your component function, not inside callbacks or conditions.`;
       }
       return header;
     }
@@ -300,58 +747,165 @@ function formatSingleDiagnostic(entry: RawDiagEntry, options: FormatDiagnosticsO
       if (/^sharedState$/i.test(what) || /^shared state writes?$/i.test(what)) {
         what = "useShared write";
       }
-      return `- [ORIGIN_DENIED] ${what} blocked during ${origin} (only allowed inside user event handlers).\n  Fix: move ${what} into an \`onClick\`, \`onSubmit\`, or \`onChange\` handler.`;
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      return `- [ORIGIN_DENIED]${loc} ${what} blocked during ${origin} (only allowed inside user event handlers).${snippet}\n  Fix: move ${what} into an \`onClick\`, \`onSubmit\`, or \`onChange\` handler.`;
     }
 
     case "UNSUPPORTED_COMPONENT": {
       const tagMatch = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       const tag = tagMatch ? tagMatch[1]! : "Component";
       const comps = (options.componentNames ?? []).map((c) => c.trim()).filter(Boolean);
-      const fix = comps.length > 0
-        ? `replace <${tag}> with standard HTML/SVG, or use a registered component: ${comps.join(", ")}.`
-        : `replace <${tag}> with standard HTML/SVG or define ${tag} in this file.`;
-      return `- [UNSUPPORTED_COMPONENT] <${tag}> replaced with fallback notice (not registered in this host).\n  Fix: ${fix}`;
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      const lower = tag.toLowerCase();
+      const closestComp = comps.length > 0 ? suggestClosest(tag, comps) : null;
+      let fix: string;
+      if (closestComp) {
+        fix = `did you mean <${closestComp}>? Replace <${tag}> with standard HTML/SVG, or use a registered component: ${comps.join(", ")}.`;
+      } else if (ALLOWED_HTML_TAGS.has(lower) || CONTROLLED_SVG_TAGS.has(lower)) {
+        fix = `did you mean lowercase <${lower}>? Standard HTML/SVG tags must be lowercase.`;
+      } else if (comps.length > 0) {
+        fix = `replace <${tag}> with standard HTML/SVG, or use a registered component: ${comps.join(", ")}.`;
+      } else {
+        fix = `replace <${tag}> with standard HTML/SVG or define ${tag} in this file.`;
+      }
+      return `- [UNSUPPORTED_COMPONENT]${loc} <${tag}> replaced with fallback notice (not registered in this host).${snippet}\n  Fix: ${fix}`;
     }
 
     case "TAG_BLOCKED": {
+      const loc = formatLocation(resolvedLine, resolvedCol);
+      const inputTypeMatch = /<input\s+type="([^"]+)"/i.exec(msg);
+      if (inputTypeMatch) {
+        const badType = inputTypeMatch[1]!;
+        const allowedTypes = [...ALLOWED_INPUT_TYPES].join(", ");
+        const extra = badType.toLowerCase() === "password"
+          ? "password inputs are blocked for security; "
+          : "";
+        return `- [TAG_BLOCKED]${loc} <input type="${badType}"> stripped (disallowed input type).${snippet}\n  Fix: ${extra}use an allowed input type: ${allowedTypes}.`;
+      }
+
+      const parentMatch = /<([A-Za-z][A-Za-z0-9]*)>\s+outside required (parent|ancestor)\s+\(([^)]+)\)/.exec(msg);
+      if (parentMatch) {
+        return `- [TAG_BLOCKED]${loc} <${parentMatch[1]!}> stripped (outside required ${parentMatch[2]!}: ${parentMatch[3]!}).${snippet}\n  Fix: render <${parentMatch[1]!}> inside ${parentMatch[3]!}.`;
+      }
+
       const tagMatch = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       if (tagMatch) {
         const tag = tagMatch[1]!;
-        return `- [TAG_BLOCKED] <${tag}> stripped (disallowed element).\n  Fix: remove <${tag}>; build interactive behavior with JSX and \`useState\`.`;
+        const lower = tag.toLowerCase();
+        if (lower === "dialog") {
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (modal dialogs are disallowed).${snippet}\n  Fix: use <Popover> for anchored details or render content inline inside the card.`;
+        }
+        if (lower === "title") {
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (only allowed inside <svg>).${snippet}\n  Fix: move <title> inside <svg>, or use <h3> / <CardTitle> for card headings.`;
+        }
+        if (lower === "script" || lower === "iframe" || lower === "object" || lower === "embed") {
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (disallowed element).${snippet}\n  Fix: remove <${tag}>; build interactive behavior with JSX and \`useState\`.`;
+        }
+        const cand = suggestClosest(tag, [...ALLOWED_HTML_TAGS, ...CONTROLLED_SVG_TAGS]);
+        if (cand) {
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (not in HTML/SVG allowlist).${snippet}\n  Fix: did you mean <${cand}>? Otherwise use an allowlisted HTML/SVG tag or registered component.`;
+        }
+        return `- [TAG_BLOCKED]${loc} <${tag}> stripped (disallowed element).${snippet}\n  Fix: remove <${tag}>; build interactive behavior with JSX and \`useState\`.`;
       }
       const fallback = singleLine(msg).replace(/\.+$/, "") || "disallowed element stripped";
-      return `- [TAG_BLOCKED] ${fallback}.\n  Fix: remove disallowed elements; build interactive behavior with JSX and \`useState\`.`;
+      return `- [TAG_BLOCKED]${loc} ${fallback}.${snippet}\n  Fix: remove disallowed elements; build interactive behavior with JSX and \`useState\`.`;
     }
 
     case "PROP_DROPPED": {
+      const loc = formatLocation(resolvedLine, resolvedCol);
       if (/duplicate element id/i.test(msg)) {
-        return `- [PROP_DROPPED] ${singleLine(msg)}.\n  Fix: make every \`id\` unique across the card (add a suffix inside loops).`;
+        return `- [PROP_DROPPED]${loc} ${singleLine(msg)}.${snippet}\n  Fix: make every \`id\` unique across the card (add a suffix inside loops).`;
+      }
+      if (/invalid or overlong id/i.test(msg)) {
+        return `- [PROP_DROPPED]${loc} ${singleLine(msg)}.${snippet}\n  Fix: use a unique \`id\` matching \`[A-Za-z_][A-Za-z0-9_-]*\` (max 64 chars, never starting with \`ctl_\`).`;
       }
       const sanitizeMatch = /"([^"]+)"\s+on\s+<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       const fnPropMatch = /<([A-Za-z][A-Za-z0-9]*)>:\s*function prop "([^"]+)"/.exec(msg);
       const prop = sanitizeMatch ? sanitizeMatch[1]! : fnPropMatch ? fnPropMatch[2]! : "prop";
       const tag = sanitizeMatch ? sanitizeMatch[2]! : fnPropMatch ? fnPropMatch[1]! : "element";
-      return `- [PROP_DROPPED] "${prop}" dropped on <${tag}>.\n  Fix: omit \`dangerouslySetInnerHTML\`, \`srcDoc\`, \`formAction\`, dangerous URLs, and non-event function props.`;
+      const lowerProp = prop.toLowerCase();
+
+      if (lowerProp === "popover" || lowerProp === "popovertarget" || lowerProp === "popovertargetaction") {
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: native \`popover\` attributes cannot escape card containment; use the catalog \`<Popover>\` component instead.`;
+      }
+      if (lowerProp === "strokedasharray" || lowerProp === "strokedashoffset") {
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: SVG dashed strokes (\`strokeDasharray\`/\`strokeDashoffset\`) are disabled; use solid SVG strokes or HTML \`border-style: dashed\`.`;
+      }
+      if (fnPropMatch) {
+        const evCand = suggestClosest(prop, COMMON_REACT_EVENTS);
+        const evHint = evCand ? `did you mean \`${evCand}\`? ` : "";
+        return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (non-event function prop).${snippet}\n  Fix: ${evHint}Only event handlers (\`onClick\`, \`onChange\`, \`onSubmit\`, etc.) may be functions; pass JSX via children or named slots.`;
+      }
+
+      // Catalog component prop & enum suggestions when policy is supplied
+      const compPolicy = options.catalogPolicy?.[tag];
+      if (compPolicy) {
+        const allowedProps = Object.keys(compPolicy).filter((k) => !k.startsWith("$"));
+        if (/undeclared prop|unsupported prop/i.test(msg)) {
+          const cand = suggestClosest(prop, [...allowedProps, "className", "style"]);
+          const prefix = cand ? `did you mean \`${cand}\`? ` : "";
+          const list = allowedProps.length > 0 ? ` Allowed props on <${tag}>: ${allowedProps.join(", ")}.` : "";
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: ${prefix}Remove undeclared prop \`${prop}\`.${list}`;
+        }
+        const propSchema = compPolicy[prop];
+        if (/invalid enum prop/i.test(msg) && propSchema && typeof propSchema === "object" && "enum" in propSchema) {
+          const vals = propSchema.enum.map((v) => `"${v}"`).join(", ");
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (invalid enum value).${snippet}\n  Fix: set \`${prop}\` on <${tag}> to one of: ${vals}.`;
+        }
+        const typeMatch = /invalid (string|number|boolean|array) prop/i.exec(msg);
+        if (typeMatch) {
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (invalid ${typeMatch[1]} value).${snippet}\n  Fix: pass a valid ${typeMatch[1]} value for \`${prop}\` on <${tag}>.`;
+        }
+      }
+
+      // HTML / SVG attribute typo suggestion
+      if (/disallowed (HTML|SVG) (attribute|prop)/i.test(msg)) {
+        const isSvgTag = CONTROLLED_SVG_TAGS.has(tag);
+        const cand = suggestClosest(
+          prop,
+          isSvgTag ? ALLOWED_SVG_PROPS : [...ALLOWED_HTML_ATTRS, "className", "style", "id", "name", "htmlFor", "href", "src"],
+        );
+        if (cand) {
+          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: did you mean \`${cand}\`? Remove unsupported attribute \`${prop}\` on <${tag}>.`;
+        }
+      }
+
+      return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: omit \`dangerouslySetInnerHTML\`, \`srcDoc\`, \`formAction\`, dangerous URLs, and non-event function props.`;
     }
 
     case "RESOURCE_BLOCKED": {
+      const loc = formatLocation(resolvedLine, resolvedCol);
       const targetMatch = /on\s+<([^>]+)>/.exec(msg);
       if (targetMatch) {
-        return `- [RESOURCE_BLOCKED] external resource blocked on <${targetMatch[1]!}>.\n  Fix: external URLs are not fetched; use inline SVG/CSS or omit remote media.`;
+        return `- [RESOURCE_BLOCKED]${loc} external resource blocked on <${targetMatch[1]!}>.${snippet}\n  Fix: external URLs are not fetched; use inline SVG/CSS or omit remote media.`;
       }
       if (/host\.openLink/i.test(msg)) {
-        return `- [RESOURCE_BLOCKED] external resource blocked on host.openLink.\n  Fix: pass a valid \`https://\` URL to \`host.openLink\`.`;
+        return `- [RESOURCE_BLOCKED]${loc} external resource blocked on host.openLink.${snippet}\n  Fix: pass a valid \`https://\` URL to \`host.openLink\`.`;
       }
       if (/<use>/i.test(msg)) {
-        return `- [RESOURCE_BLOCKED] external resource blocked on <use>.\n  Fix: external URLs are not fetched; use local \`#id\` references or inline SVG.`;
+        return `- [RESOURCE_BLOCKED]${loc} external resource blocked on <use>.${snippet}\n  Fix: external URLs are not fetched; use local \`#id\` references or inline SVG.`;
       }
-      return `- [RESOURCE_BLOCKED] external resource blocked (${singleLine(msg) || "disallowed URL"}).\n  Fix: external URLs are not fetched; use inline SVG/CSS or omit remote media.`;
+      return `- [RESOURCE_BLOCKED]${loc} external resource blocked (${singleLine(msg) || "disallowed URL"}).${snippet}\n  Fix: external URLs are not fetched; use inline SVG/CSS or omit remote media.`;
     }
 
     case "STYLE_DROPPED": {
+      const loc = formatLocation(resolvedLine, resolvedCol);
       const propMatch = /in\s+"([^"]+)"/.exec(msg);
       const prop = propMatch ? propMatch[1]! : "style";
-      return `- [STYLE_DROPPED] unsafe CSS value dropped in "${prop}".\n  Fix: avoid \`@import\`, remote \`url(...)\`, or \`javascript:\`; use CSS colors, gradients, or inline SVG.`;
+      const kebab = camelToKebab(prop).toLowerCase();
+      if (kebab === "stroke-dasharray" || kebab === "stroke-dashoffset") {
+        return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: SVG dashed strokes (\`stroke-dasharray\`/\`stroke-dashoffset\`) are disabled; use solid strokes or HTML \`border-style: dashed\`.`;
+      }
+      if (
+        kebab === "clip-path" ||
+        kebab === "-webkit-clip-path" ||
+        kebab === "offset-path" ||
+        kebab === "offset" ||
+        kebab === "shape-outside"
+      ) {
+        return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: CSS shape functions cannot use \`var()\`/\`attr()\`/\`env()\` and share a 1,024-char card-wide budget; use short literal \`path()\`/\`polygon()\` values.`;
+      }
+      return `- [STYLE_DROPPED]${loc} unsafe CSS value dropped in "${prop}".${snippet}\n  Fix: avoid \`@import\`, remote \`url(...)\`, or \`javascript:\`; use CSS colors, gradients, or inline SVG.`;
     }
 
     case "TREE_LIMIT": {
@@ -366,9 +920,10 @@ function formatSingleDiagnostic(entry: RawDiagEntry, options: FormatDiagnosticsO
     }
 
     case "DUPLICATE_KEY": {
+      const loc = formatLocation(resolvedLine, resolvedCol);
       const keyMatch = /key\s+"([^"]*)"/i.exec(msg);
       const key = keyMatch ? keyMatch[1]! : "";
-      return `- [DUPLICATE_KEY] duplicate sibling key "${key}" fell back to array index.\n  Fix: give each sibling item a unique stable \`key\`.`;
+      return `- [DUPLICATE_KEY]${loc} duplicate sibling key "${key}" fell back to array index.${snippet}\n  Fix: give each sibling item a unique stable \`key\`.`;
     }
   }
 }
@@ -389,7 +944,7 @@ export function formatDiagnosticsForAgent(
   }
 
   for (const diag of input.diagnostics ?? []) {
-    // Avoid duplicating the primary `input.error` entry which SproutSurface also appends to `diagnostics`.
+    // Avoid duplicating the primary `input.error` entry which SproutRuntime also appends to `diagnostics`.
     if (
       input.error &&
       diag.code === input.error.code &&
@@ -397,10 +952,20 @@ export function formatDiagnosticsForAgent(
     ) {
       continue;
     }
-    rawEntries.push({ code: diag.code, message: diag.message });
+    rawEntries.push({
+      code: diag.code,
+      message: diag.message,
+      line: diag.line,
+      column: diag.column,
+    });
   }
 
   if (rawEntries.length === 0) return "";
+
+  const sourceLines =
+    typeof options.source === "string" && options.source.length > 0
+      ? options.source.slice(0, 128_000).split(/\r?\n/)
+      : [];
 
   const codes = rawEntries.map((e) => e.code);
   const hasBlockingCode = codes.some((c) => BLOCKING_DIAGNOSTIC_CODES.has(c));
@@ -419,7 +984,7 @@ export function formatDiagnosticsForAgent(
   const seen = new Set<string>();
   const formatted: string[] = [];
   for (const item of indexed) {
-    const line = formatSingleDiagnostic(item.entry, options);
+    const line = formatSingleDiagnostic(item.entry, options, sourceLines);
     if (seen.has(line)) continue;
     seen.add(line);
     formatted.push(line);
@@ -435,6 +1000,11 @@ export function formatDiagnosticsForAgent(
   ];
   if (hiddenCount > 0) {
     lines.push(`... (${hiddenCount} more not shown)`);
+  }
+
+  if (options.docsHint && codes.some((c) => DOCS_HINT_CODES.has(c))) {
+    const ref = singleLine(options.docsHint);
+    if (ref) lines.push(`Reference: ${ref}`);
   }
 
   const needsMandatoryNext = notRendered || requiresDiagnosticAction(codes);

@@ -648,10 +648,14 @@ export function installGuestRuntime(G: GuestGlobal): void {
   function useShared(name: string): Record<string, any> {
     if (!cur) throw new ErrorC("Hooks can only be called inside a component");
     if (typeof name !== "string" || !hasOwn(v2Kinds, name)) {
+      const declared = ownKeys(v2Kinds);
+      const avail = declared.length > 0 ? " Declared: " + arrJoin(declared, ", ") + "." : "";
       throw new ErrorC(
         'Unknown shared state "' +
           StringC(name) +
-          '". Declare it in `export const shared = { ... }` at the top of the file.',
+          '".' +
+          avail +
+          ' Declare it in `export const shared = { ... }` at the top of the file.',
       );
     }
     const kind = v2Kinds[name]!;

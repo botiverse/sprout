@@ -37,7 +37,25 @@ const DECLARATION_NAMES = ["shared", "wake", "fallbackTemplate", "catalogVersion
  * extraction result (`extractSproutDeclaration`) is always the single source of truth and
  * neither the server nor the host runtime ever reads `exports.<decl>` from executed code.
  */
+function findExportLineCol(source: string, name: string): { line: number; column: number } | null {
+  const re = new RegExp(`(?:\\bexport\\s+(?:const|let|var|function|class)\\s+${name}\\b|\\bexports\\.${name}\\s*=)`);
+  const match = re.exec(source);
+  if (!match) return null;
+  let line = 1;
+  let column = 1;
+  for (let i = 0; i < match.index; i++) {
+    if (source.charCodeAt(i) === 10) {
+      line++;
+      column = 1;
+    } else {
+      column++;
+    }
+  }
+  return { line, column };
+}
+
 function detectIgnoredPostHeaderExports(
+  source: string,
   compiledCode: string,
   exportedNames: ReadonlySet<string>,
   extracted: ExtractDeclarationResult,
@@ -58,10 +76,12 @@ function detectIgnoredPostHeaderExports(
       directAssign.test(compiledCode) ||
       defineProp.test(compiledCode)
     ) {
+      const lc = findExportLineCol(source, name);
       advisory.push({
         path: name,
         code: "DECLARATION_AFTER_HEADER",
         message: `\`${name}\` was exported after the file header and is ignored; declare \`export const ${name} = <literal>\` at the top of the file (only comments, imports, and type/interface declarations may precede it).`,
+        ...(lc ? { line: lc.line, column: lc.column } : {}),
       });
     }
   }
@@ -98,7 +118,7 @@ export function compileSprout(source: string): CompileSproutResult {
 
   try {
     const { code, exportedNames } = compileStrictWithExports(source);
-    const advisory = detectIgnoredPostHeaderExports(code, exportedNames, extracted);
+    const advisory = detectIgnoredPostHeaderExports(source, code, exportedNames, extracted);
     return {
       ok: true,
       code,

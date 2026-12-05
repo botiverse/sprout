@@ -36,6 +36,7 @@ import {
   TabsList,
   Text,
 } from "@pika-lab/react";
+import type { ThemeMode } from "@pika-lab/react";
 import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
 import type { VNodeCatalogPolicy } from "@sprout/protocol";
 import { useSproutSurface } from "@sprout/react/static";
@@ -65,7 +66,7 @@ const PIKA_THEME_BRIDGE: CSSProperties = {
   // Map Pika's semantic tokens onto --sprout-* so custom HTML/CSS blends seamlessly inside a Pika host.
   ["--sprout-fg" as string]: "var(--pw-alias-label-primary, #18181b)",
   ["--sprout-fg-muted" as string]: "var(--pw-alias-label-secondary, #71717a)",
-  ["--sprout-bg" as string]: "var(--pw-alias-bg-card, #ffffff)",
+  ["--sprout-bg" as string]: "var(--pw-alias-bg-panel, #ffffff)",
   ["--sprout-bg-raised" as string]: "var(--pw-alias-surface-neutral, #f4f4f5)",
   ["--sprout-border" as string]: "var(--pw-alias-border-neutral, #e4e4e7)",
   ["--sprout-accent" as string]: "var(--pw-alias-fill-primary, #18a058)",
@@ -74,9 +75,15 @@ const PIKA_THEME_BRIDGE: CSSProperties = {
   ["--sprout-danger" as string]: "var(--pw-alias-fill-error, #d03050)",
 };
 
-export function PikaSurfaceHost({ children }: { children: ReactNode }): ReactNode {
+export function PikaSurfaceHost({
+  children,
+  themeMode,
+}: {
+  children?: ReactNode;
+  themeMode?: ThemeMode;
+}): ReactNode {
   return (
-    <ConfigProvider>
+    <ConfigProvider themeMode={themeMode}>
       <div className="sprout-pika-host" style={PIKA_THEME_BRIDGE}>
         {children}
       </div>
@@ -97,16 +104,31 @@ const GAP_MAP: Record<string, "small" | "medium" | "large"> = {
   large: "large",
 };
 
-const JUSTIFY_MAP: Record<string, "flex-start" | "flex-end" | "center" | "space-between" | "space-around"> = {
-  start: "flex-start",
-  end: "flex-end",
+const ALIGN_MAP: Record<string, "start" | "end" | "center" | "baseline" | "stretch"> = {
+  start: "start",
+  end: "end",
+  "flex-start": "start",
+  "flex-end": "end",
+  center: "center",
+  baseline: "baseline",
+  stretch: "stretch",
+};
+
+const JUSTIFY_MAP: Record<
+  string,
+  "start" | "end" | "center" | "flex-start" | "flex-end" | "space-between" | "space-around" | "space-evenly"
+> = {
+  start: "start",
+  end: "end",
   center: "center",
   between: "space-between",
   around: "space-around",
+  evenly: "space-evenly",
   "flex-start": "flex-start",
   "flex-end": "flex-end",
   "space-between": "space-between",
   "space-around": "space-around",
+  "space-evenly": "space-evenly",
 };
 
 const BTN_SIZE: Record<string, "tiny" | "small" | "medium" | "large"> = {
@@ -151,12 +173,13 @@ function PikaButton({ variant, type, attrType, size, onClick, disabled, ...rest 
   );
 }
 
-function PikaInput({ value, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
+function PikaInput({ value, defaultValue, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
   return (
     <Input
       {...rest}
-      value={value ?? ""}
+      defaultValue={value === undefined ? defaultValue : undefined}
+      value={value === undefined && defaultValue !== undefined ? undefined : (value ?? "")}
       disabled={Boolean(disabled) || readOnly}
       onUpdateValue={(next: string) => {
         if (readOnly) return;
@@ -168,16 +191,29 @@ function PikaInput({ value, onUpdateValue, onValueChange, onChange, disabled, ..
   );
 }
 
-function PikaSwitch({ value, checked, onUpdateValue, onChange, onCheckedChange, disabled, ...rest }: P) {
+function PikaSwitch({
+  value,
+  checked,
+  defaultValue,
+  onUpdateValue,
+  onUpdateChecked,
+  onChange,
+  onCheckedChange,
+  disabled,
+  ...rest
+}: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
+  const controlled = value !== undefined || checked !== undefined;
   return (
     <Switch
       {...rest}
-      value={Boolean(value ?? checked)}
+      defaultValue={!controlled && defaultValue !== undefined ? Boolean(defaultValue) : undefined}
+      value={controlled || defaultValue === undefined ? Boolean(value ?? checked) : undefined}
       disabled={Boolean(disabled) || readOnly}
       onUpdateValue={(next: boolean) => {
         if (readOnly) return;
         onUpdateValue?.(next);
+        onUpdateChecked?.(next);
         onCheckedChange?.(next);
         onChange?.({ $event: { type: "change", checked: next, value: String(next) } });
       }}
@@ -185,15 +221,29 @@ function PikaSwitch({ value, checked, onUpdateValue, onChange, onCheckedChange, 
   );
 }
 
-function PikaCheckbox({ checked, value, onCheckedChange, onUpdateValue, onChange, onClick, disabled, ...rest }: P) {
+function PikaCheckbox({
+  checked,
+  value,
+  defaultChecked,
+  onUpdateChecked,
+  onCheckedChange,
+  onUpdateValue,
+  onChange,
+  onClick,
+  disabled,
+  ...rest
+}: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
+  const controlled = checked !== undefined || value !== undefined;
   return (
     <Checkbox
       {...rest}
-      checked={Boolean(checked ?? value)}
+      defaultChecked={!controlled && defaultChecked !== undefined ? Boolean(defaultChecked) : undefined}
+      checked={controlled || defaultChecked === undefined ? Boolean(checked ?? value) : undefined}
       disabled={Boolean(disabled) || readOnly}
-      onCheckedChange={(next: boolean) => {
+      onUpdateChecked={(next: boolean) => {
         if (readOnly) return;
+        onUpdateChecked?.(next);
         onCheckedChange?.(next);
         onUpdateValue?.(next);
         onChange?.({ $event: { type: "change", checked: next, value: String(next) } });
@@ -203,12 +253,23 @@ function PikaCheckbox({ checked, value, onCheckedChange, onUpdateValue, onChange
   );
 }
 
-function PikaSlider({ value, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
+function PikaSlider({ value, defaultValue, onUpdateValue, onValueChange, onChange, disabled, ...rest }: P) {
   const readOnly = useSproutSurface()?.readOnly ?? false;
+  const controlled = value !== undefined;
   return (
     <Slider
       {...rest}
-      value={typeof value === "number" ? value : Number(value ?? 0)}
+      range={false}
+      defaultValue={!controlled && typeof defaultValue === "number" ? defaultValue : undefined}
+      value={
+        controlled
+          ? typeof value === "number"
+            ? value
+            : Number(value ?? 0)
+          : defaultValue !== undefined
+            ? undefined
+            : 0
+      }
       disabled={Boolean(disabled) || readOnly}
       onUpdateValue={(next: number) => {
         if (readOnly) return;
@@ -236,13 +297,29 @@ function PikaTabs({ onUpdateValue, onValueChange, onChange, ...rest }: P) {
   );
 }
 
+function PikaSeparator({ vertical, orientation, ...rest }: P) {
+  return <Separator {...rest} orientation={orientation ?? (vertical ? "vertical" : "horizontal")} />;
+}
+
+function PikaFlex({ justify, align, children, ...rest }: P) {
+  return (
+    <Flex
+      {...rest}
+      justify={justify !== undefined ? (JUSTIFY_MAP[String(justify)] ?? "start") : undefined}
+      align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
+    >
+      {children}
+    </Flex>
+  );
+}
+
 function PikaRow({ gap, justify, align, children, ...rest }: P) {
   return (
     <Flex
       {...rest}
       size={GAP_MAP[String(gap ?? "medium")] ?? "medium"}
       justify={JUSTIFY_MAP[String(justify ?? "flex-start")] ?? "flex-start"}
-      align={align === "center" || align === "flex-start" || align === "flex-end" || align === "stretch" ? align : undefined}
+      align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
       {children}
     </Flex>
@@ -255,10 +332,27 @@ function PikaStack({ gap, align, children, ...rest }: P) {
       {...rest}
       vertical
       size={GAP_MAP[String(gap ?? "medium")] ?? "medium"}
-      align={align === "center" || align === "flex-start" || align === "flex-end" || align === "stretch" ? align : undefined}
+      align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
       {children}
     </Flex>
+  );
+}
+
+function PikaRate({ onUpdateValue, onValueChange, onChange, readonly, disabled, ...rest }: P) {
+  const surfaceReadOnly = useSproutSurface()?.readOnly ?? false;
+  return (
+    <Rate
+      {...rest}
+      disabled={Boolean(disabled)}
+      readonly={Boolean(readonly) || surfaceReadOnly}
+      onUpdateValue={(next: number | null) => {
+        if (surfaceReadOnly) return;
+        onUpdateValue?.(next);
+        onValueChange?.(next);
+        onChange?.(next);
+      }}
+    />
   );
 }
 
@@ -283,16 +377,16 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
   TabPanel,
   LinearProgress,
   CircularProgress,
-  Separator,
+  Separator: PikaSeparator,
   Heading,
   Text,
   Paragraph,
-  Flex,
+  Flex: PikaFlex,
   Row: PikaRow,
   Stack: PikaStack,
   Grid,
   Avatar,
-  Rate,
+  Rate: PikaRate,
   Empty,
   Link: PikaLink,
   Code,
@@ -300,72 +394,197 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
 };
 
 export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
-  Card: { title: "string", size: { enum: ["small", "medium", "large"] }, embedded: "boolean", bordered: "boolean" },
+  Card: {
+    title: "string",
+    size: { enum: ["small", "medium", "large", "huge"] },
+    embedded: "boolean",
+    bordered: "boolean",
+    hoverable: "boolean",
+    segmented: "boolean",
+  },
   Button: {
-    type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error", "button", "submit", "reset"] },
+    type: { enum: ["default", "tertiary", "primary", "accent", "info", "success", "warning", "error", "button", "submit", "reset"] },
     variant: { enum: ["default", "primary", "secondary", "outline", "ghost", "accent", "destructive", "danger"] },
     attrType: { enum: ["button", "submit", "reset"] },
     size: { enum: ["tiny", "small", "medium", "large", "xs", "sm", "md", "lg"] },
     secondary: "boolean",
+    tertiary: "boolean",
+    quaternary: "boolean",
     ghost: "boolean",
+    dashed: "boolean",
+    text: "boolean",
     round: "boolean",
+    circle: "boolean",
+    block: "boolean",
+    strong: "boolean",
+    loading: "boolean",
     disabled: "boolean",
   },
   ButtonGroup: { size: { enum: ["tiny", "small", "medium", "large"] }, vertical: "boolean" },
   Badge: {
     value: "number",
-    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
+    max: "number",
+    type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error"] },
     dot: "boolean",
+    processing: "boolean",
+    showZero: "boolean",
   },
   Banner: {
     type: { enum: ["default", "info", "success", "warning", "error"] },
     title: "string",
+    bordered: "boolean",
+    showIcon: "boolean",
   },
-  Input: { value: "string", placeholder: "string", disabled: "boolean", size: { enum: ["small", "medium", "large"] } },
-  Checkbox: { checked: "boolean", value: "boolean", disabled: "boolean" },
-  Switch: { value: "boolean", checked: "boolean", disabled: "boolean", size: { enum: ["small", "medium", "large"] } },
-  Slider: { value: "number", min: "number", max: "number", step: "number", disabled: "boolean" },
-  Tabs: { value: "string", defaultValue: "string", type: { enum: ["bar", "line", "segment", "card"] } },
-  TabsList: {},
+  Input: {
+    value: "string",
+    defaultValue: "string",
+    placeholder: "string",
+    disabled: "boolean",
+    clearable: "boolean",
+    round: "boolean",
+    type: { enum: ["text", "textarea", "password"] },
+    status: { enum: ["success", "warning", "error"] },
+    size: { enum: ["tiny", "small", "medium", "large"] },
+  },
+  Checkbox: {
+    checked: "boolean",
+    defaultChecked: "boolean",
+    value: "boolean",
+    label: "string",
+    indeterminate: "boolean",
+    disabled: "boolean",
+    size: { enum: ["small", "medium", "large"] },
+  },
+  Switch: {
+    value: "boolean",
+    checked: "boolean",
+    defaultValue: "boolean",
+    disabled: "boolean",
+    loading: "boolean",
+    round: "boolean",
+    size: { enum: ["small", "medium", "large"] },
+  },
+  Slider: {
+    value: "number",
+    defaultValue: "number",
+    min: "number",
+    max: "number",
+    step: "number",
+    disabled: "boolean",
+    tooltip: "boolean",
+    vertical: "boolean",
+    reverse: "boolean",
+  },
+  Tabs: {
+    value: "string",
+    defaultValue: "string",
+    type: { enum: ["soft", "line", "card"] },
+    size: { enum: ["small", "medium", "large"] },
+    placement: { enum: ["top", "bottom", "left", "right"] },
+  },
+  TabsList: {
+    justify: { enum: ["start", "center", "end", "space-between", "stretch"] },
+  },
   Tab: { value: "string", disabled: "boolean" },
-  TabPanel: { value: "string" },
+  TabPanel: { value: "string", keepMounted: "boolean" },
   LinearProgress: {
     percentage: "number",
     status: { enum: ["default", "info", "success", "warning", "error"] },
     processing: "boolean",
     showIndicator: "boolean",
+    indicatorPlacement: { enum: ["inside", "outside"] },
+    height: "number",
   },
   CircularProgress: {
     percentage: "number",
     status: { enum: ["default", "info", "success", "warning", "error"] },
+    showIndicator: "boolean",
+    size: "number",
+    strokeWidth: "number",
+    mini: "boolean",
+    miniShape: { enum: ["ring", "pie"] },
   },
-  Separator: { vertical: "boolean" },
-  Heading: { level: "number" },
-  Text: { strong: "boolean", depth: "number", code: "boolean", italic: "boolean" },
+  Separator: {
+    orientation: { enum: ["horizontal", "vertical"] },
+    vertical: "boolean",
+    dashed: "boolean",
+    decorative: "boolean",
+    labelPlacement: { enum: ["left", "center", "right"] },
+  },
+  Heading: {
+    level: "number",
+    prefix: { enum: ["bar"] },
+    alignText: "boolean",
+    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
+  },
+  Text: {
+    strong: "boolean",
+    depth: "number",
+    code: "boolean",
+    italic: "boolean",
+    underline: "boolean",
+    delete: "boolean",
+    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
+  },
   Paragraph: { depth: "number" },
   Flex: {
     vertical: "boolean",
+    inline: "boolean",
+    reverse: "boolean",
     wrap: "boolean",
     size: { enum: ["small", "medium", "large"] },
-    justify: { enum: ["flex-start", "flex-end", "center", "space-between", "space-around", "start", "end", "between", "around"] },
-    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+    justify: { enum: ["start", "end", "center", "flex-start", "flex-end", "space-between", "space-around", "space-evenly", "between", "around"] },
+    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
   Row: {
     gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    justify: { enum: ["flex-start", "flex-end", "center", "space-between", "space-around", "start", "end", "between", "around"] },
-    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+    justify: { enum: ["start", "end", "center", "flex-start", "flex-end", "space-between", "space-around", "space-evenly", "between", "around"] },
+    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
   Stack: {
     gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    align: { enum: ["flex-start", "flex-end", "center", "stretch"] },
+    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
   Grid: { cols: "number", xGap: "number", yGap: "number" },
-  Avatar: { size: { enum: ["small", "medium", "large"] }, round: "boolean" },
-  Rate: { value: "number", count: "number", readonly: "boolean" },
-  Empty: { description: "string" },
-  Link: { href: "url" },
-  Code: {},
-  Kbd: {},
+  Avatar: { size: { enum: ["small", "medium", "large"] }, round: "boolean", bordered: "boolean", alt: "string" },
+  Rate: {
+    value: "number",
+    defaultValue: "number",
+    count: "number",
+    allowHalf: "boolean",
+    clearable: "boolean",
+    readonly: "boolean",
+    disabled: "boolean",
+    size: { enum: ["small", "medium", "large"] },
+  },
+  Empty: {
+    description: "string",
+    title: "string",
+    size: { enum: ["tiny", "small", "medium", "large", "huge"] },
+    showIcon: "boolean",
+    showDescription: "boolean",
+  },
+  Link: {
+    href: "url",
+    type: { enum: ["primary", "neutral"] },
+    underline: { enum: ["auto", "hover", "always", "none"] },
+    variant: { enum: ["plain", "marker", "wave", "line"] },
+    color: { enum: ["yellow", "blue", "green", "pink"] },
+  },
+  Code: {
+    code: "string",
+    language: "string",
+    inline: "boolean",
+    copyable: "boolean",
+    showLineNumbers: "boolean",
+    wordWrap: "boolean",
+    trim: "boolean",
+  },
+  Kbd: {
+    keys: { arrayOf: "string" },
+    separator: "string",
+    size: { enum: ["small", "medium"] },
+  },
 };
 
 export const PIKA_V2_CATALOG: SproutCatalog = {

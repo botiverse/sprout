@@ -11,3 +11,4 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@botiverse/raft-ui@0.102.2'
   - '@botiverse/lint@0.1.0'
+  - '@pika-lab/react@0.1.0'

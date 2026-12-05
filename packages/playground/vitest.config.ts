@@ -24,6 +24,11 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    server: {
+      deps: {
+        inline: ["@pika-lab/react"],
+      },
+    },
     include: ["tests/**/*.test.ts"],
     pool: "forks",
     maxWorkers: 1,

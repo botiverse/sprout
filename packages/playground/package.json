@@ -16,7 +16,7 @@
     "@anthropic-ai/sdk": "^1.8.0",
     "@botiverse/oar": "0.109.0",
     "@botiverse/raft-ui": "0.102.2",
-    "@pika-lab/react": "0.0.3",
+    "@pika-lab/react": "0.1.0",
     "@sprout/catalog-raft-ui": "workspace:*",
     "@sprout/compiler": "workspace:*",
     "@sprout/core": "workspace:*",

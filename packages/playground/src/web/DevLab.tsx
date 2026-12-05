@@ -252,8 +252,10 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
         </section>
 
         <section className="panel">
-          {designSystem === "pika" ? <PikaSurfaceHost>{sproutNode}</PikaSurfaceHost> : sproutNode}
-          {snapshotNode ? (designSystem === "pika" ? <PikaSurfaceHost>{snapshotNode}</PikaSurfaceHost> : snapshotNode) : null}
+          {designSystem === "pika" ? <PikaSurfaceHost themeMode={theme}>{sproutNode}</PikaSurfaceHost> : sproutNode}
+          {snapshotNode ? (
+            designSystem === "pika" ? <PikaSurfaceHost themeMode={theme}>{snapshotNode}</PikaSurfaceHost> : snapshotNode
+          ) : null}
 
           <div>
             <strong style={{ fontSize: 12.5 }}>Host Events</strong>

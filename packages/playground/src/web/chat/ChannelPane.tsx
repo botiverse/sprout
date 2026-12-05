@@ -38,6 +38,7 @@ import {
   MessageListNotice,
   Switch,
   toast,
+  useTheme,
 } from "@botiverse/raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
@@ -125,6 +126,7 @@ function SproutCardBlock({
   const [staticSnap, setStaticSnap] = useState<StaticTreeSnapshot | null>(null);
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [showSnapshot, setShowSnapshot] = useState(false);
+  const { resolvedMode } = useTheme();
   const viewRef = useRef<SproutViewHandle | null>(null);
   const catalog = catalogForDesignSystem(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
@@ -184,6 +186,7 @@ function SproutCardBlock({
       }}
       onDraft={onDraft}
       onOpenLink={onOpenLink}
+      theme={resolvedMode}
       label={
         <span className="chat-frame-label">
           <span>Generated interface</span>
@@ -204,6 +207,7 @@ function SproutCardBlock({
         frame={staticSnap ? null : frame}
         catalog={catalog}
         readOnly
+        theme={resolvedMode}
         label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/static)`}
       />
     ) : null;
@@ -215,7 +219,7 @@ function SproutCardBlock({
       data-design-system={designSystem}
       data-testid="sprout-block"
     >
-      {designSystem === "pika" ? <PikaSurfaceHost>{cardNode}</PikaSurfaceHost> : cardNode}
+      {designSystem === "pika" ? <PikaSurfaceHost themeMode={resolvedMode}>{cardNode}</PikaSurfaceHost> : cardNode}
       <div className="chat-block-foot">
         <details className="chat-details">
           <summary>
@@ -265,7 +269,9 @@ function SproutCardBlock({
                 </Button>
               </div>
             ) : null}
-            {snapshotNode ? (designSystem === "pika" ? <PikaSurfaceHost>{snapshotNode}</PikaSurfaceHost> : snapshotNode) : null}
+            {snapshotNode ? (
+              designSystem === "pika" ? <PikaSurfaceHost themeMode={resolvedMode}>{snapshotNode}</PikaSurfaceHost> : snapshotNode
+            ) : null}
             <div className="chat-codeblock">
               <div className="chat-codeblock-head">
                 <span>tsx sprout</span>

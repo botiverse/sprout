@@ -70,13 +70,14 @@ This host is a **Pika** environment. Use the registered Pika components above fo
 Key Pika props:
 - \`<Card title="..." size="small"|"medium"|"large" embedded?>\`
 - \`<Button type="default"|"primary"|"accent"|"success"|"warning"|"error" secondary? ghost? round? size="small"|"medium"|"large">\`
-- \`<Badge value={n} type="default"|"primary"|"info"|"success"|"warning"|"error">\`
+- \`<Badge value={n} type="default"|"primary"|"accent"|"info"|"success"|"warning"|"error">\`
 - \`<Banner type="info"|"success"|"warning"|"error" title="...">\`
 - \`<LinearProgress percentage={0..100} status="default"|"success"|"warning"|"error" processing? />\`
 - \`<Slider value={n} min={0} max={100} step={1} onUpdateValue={(v) => ...} />\`
-- \`<Switch value={bool} onUpdateValue={(v) => ...} />\` · \`<Checkbox checked={bool} onCheckedChange={(v) => ...}>Label</Checkbox>\`
+- \`<Switch value={bool} onUpdateValue={(v) => ...} />\` · \`<Checkbox checked={bool} onUpdateChecked={(v) => ...}>Label</Checkbox>\`
 - \`<Input value={str} placeholder="..." onUpdateValue={(v) => ...} />\` (also accepts \`onChange\`)
-- \`<Flex vertical? justify="space-between"|"center"|"flex-end" align="center" size="small"|"medium"|"large">\` · \`<Row>\` · \`<Stack>\`
+- \`<Tabs defaultValue="a" type="soft"|"line"|"card"><TabsList><Tab value="a">A</Tab></TabsList><TabPanel value="a">...</TabPanel></Tabs>\`
+- \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Row>\` · \`<Stack>\`
 
 ${OUTPUT_FORMAT_NOTE}`,
     });

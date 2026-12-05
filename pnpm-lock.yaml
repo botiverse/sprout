@@ -327,8 +327,8 @@ importers:
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@pika-lab/react':
-        specifier: 0.0.3
-        version: 0.0.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 0.1.0
+        version: 0.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@sprout/catalog-raft-ui':
         specifier: workspace:*
         version: link:../catalog-raft-ui
@@ -959,6 +959,18 @@ packages:
   '@juggle/resize-observer@3.4.0':
     resolution: {integrity: sha512-dfLbk+PwWvFzSxwk3n5ySL0hfBog779o8h68wK/7/APo/7cgyWp5jcXockbxdk5kFRkbeXWm4Fbi9FrdN381sA==}
 
+  '@lylajs/core@3.1.0':
+    resolution: {integrity: sha512-oI5oHEAUag4NAntrL+stSKuqooPILu8gDFaqiCaLq5ZGazMXCpRIXiZ5PU6wjx57YselB/g2yb3mAlPFEDBLpQ==}
+
+  '@lylajs/web-fetch@3.1.0':
+    resolution: {integrity: sha512-GREKZ1hdgIXzWEvUJMEQLcx0he9mJVp7kiawYyK5UOkjOCPysmLSSPeD3Wk7Sz+JLhLUozK+Ikm3KOKNM2lYbQ==}
+
+  '@lylajs/web-xhr@3.1.0':
+    resolution: {integrity: sha512-+OyrjBc+QEWHZwrAzQdkdbrHTko7hxGwSwiJR9fUW3zB8A93D6DwXyeqviSc6XHUAnfPO3bS2/nV100ctpSozg==}
+
+  '@lylajs/web@3.1.0':
+    resolution: {integrity: sha512-jt5PHLu16g5TDqplpL+DLMIl4Evixl04ojEwymtkYJHBscZtvk6ssC3djLYfS1SJ5JBglJo/xl5cR0VofMCbNw==}
+
   '@napi-rs/wasm-runtime@1.2.6':
     resolution: {integrity: sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=23.5.0}
@@ -1095,8 +1107,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@pika-lab/react@0.0.3':
-    resolution: {integrity: sha512-NwG7U/mSEktspmCvH3vm4OtxUETIm5ix1NcsOrENvfFCx0kTAvJYqlr3FnSPhTL9urzy7CaedkQbKOrPh95gkw==}
+  '@pika-lab/react@0.1.0':
+    resolution: {integrity: sha512-q+8QehIIYNDrafq1nLKOxkVnU57er1djnNTDRwJ4a3uGCclSgiK/yBFeTg/KfoJ53jlaJV/+zASWprzjkDoeLg==}
     peerDependencies:
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -1600,6 +1612,9 @@ packages:
 
   es-module-lexer@2.3.2:
     resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
+
+  es-toolkit@1.53.2:
+    resolution: {integrity: sha512-iUqZ+NlwH4jUgRmXZUxFBsV/9762TQEa1O4IXLFBmDEjVHScBytKuseX23I0+v9ShZ5MYxEx6WKNzm6IPnex8g==}
 
   esbuild@0.28.2:
     resolution: {integrity: sha512-HKVLS8dvII+xoKW9kmqxbRKrnWEXfJJr/FZhhJmiqIB0e053QNYFqOBouTMO/k5sID4MvCiUCvv8b9M4h32wIA==}
@@ -3042,6 +3057,22 @@ snapshots:
 
   '@juggle/resize-observer@3.4.0': {}
 
+  '@lylajs/core@3.1.0': {}
+
+  '@lylajs/web-fetch@3.1.0':
+    dependencies:
+      '@lylajs/core': 3.1.0
+
+  '@lylajs/web-xhr@3.1.0':
+    dependencies:
+      '@lylajs/core': 3.1.0
+
+  '@lylajs/web@3.1.0':
+    dependencies:
+      '@lylajs/core': 3.1.0
+      '@lylajs/web-fetch': 3.1.0
+      '@lylajs/web-xhr': 3.1.0
+
   '@napi-rs/wasm-runtime@1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)':
     dependencies:
       '@emnapi/core': 2.0.0-beta.2
@@ -3110,12 +3141,14 @@ snapshots:
   '@oxlint/binding-win32-x64-msvc@1.94.0':
     optional: true
 
-  '@pika-lab/react@0.0.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@pika-lab/react@0.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/react': 0.27.20(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@juggle/resize-observer': 3.4.0
+      '@lylajs/web': 3.1.0
       '@types/mdast': 4.0.4
       clsx: 2.1.1
+      es-toolkit: 1.53.2
       github-slugger: 2.0.0
       mdast-util-from-markdown: 2.1.0
       mdast-util-gfm: 3.1.0
@@ -3499,6 +3532,8 @@ snapshots:
   entities@9.0.0: {}
 
   es-module-lexer@2.3.2: {}
+
+  es-toolkit@1.53.2: {}
 
   esbuild@0.28.2:
     optionalDependencies:

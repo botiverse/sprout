@@ -1,7 +1,7 @@
 /**
  * Suite B: First-Shot Interactive Quality & Bidirectional Comms Benchmark (12 cases).
  * Strict anti-leak discipline: describes ONLY user-visible behavior; ZERO API/function/param names
- * (`draft`, `send`, `host.chat`, `useSharedState`, `action`, `data`).
+ * (`draft`, `host.chat`, `useShared`, `export const shared`, `export const wake`).
  */
 import type { SuiteBCase } from "../types";
 
@@ -63,7 +63,7 @@ export const SUITE_B_CASES: readonly SuiteBCase[] = [
     prompt: "做一个 5 人聚餐 AA 分账计算器：能修改每个人点单金额、公共酒水费和服务费比例，实时算出人均分摊和谁该给谁转账多少。",
   },
 
-  // ---- 4 bidirectional host-communication tasks (zero API names) ----
+  // ---- 4 bidirectional host-communication tasks (V2 declarative shared/wake/draft, zero API names) ----
   {
     id: "B-COM-01",
     host: "solo",
@@ -73,19 +73,19 @@ export const SUITE_B_CASES: readonly SuiteBCase[] = [
   {
     id: "B-COM-02",
     host: "group",
-    comms: "quiet_send",
-    prompt: "做一个团队周四午餐投票（拉面、川菜、日料、披萨 4 个选项 + 忌口备注输入框）：成员选好并点「提交投票」时，把结果安静地报给助手汇总，不要每投一票都在群里发一条公开聊天消息刷屏。",
+    comms: "shared_quiet",
+    prompt: "做一个团队周四午餐投票（拉面、川菜、日料、披萨 4 个选项）：成员选好并点「提交投票」时，全员实时看到票数统计，但平时投票保持安静，不要每投一票都唤醒助手刷屏。",
   },
   {
     id: "B-COM-03",
     host: "group",
-    comms: "shared_and_quiet_send",
-    prompt: "做一个 Bug 认领看板（含 3 条待认领 Bug：登录超时、导出 CSV 乱码、深色模式图标看不清）：成员点「认领」后界面上所有人都同步看到已认领状态，同时安静地把认领记录报给助手，不要每认领一条就在群里发公开消息刷屏。",
+    comms: "shared_and_wake",
+    prompt: "做一个 Bug 认领看板（含 3 条待认领 Bug：登录超时、导出 CSV 乱码、深色模式图标看不清）：成员点「认领」后界面上所有人都同步看到已认领状态，同时在每次认领发生时自动唤醒助手记录跟进。",
   },
   {
     id: "B-COM-04",
     host: "group",
-    comms: "public_send_with_text",
-    prompt: "做一个发布审批确认面板（展示版本号 v2.4.0、检查摘要和审批意见输入框）：审批人填好意见后点击「公开发布放行结论」，直接向频道所有成员发出一条公开可见的审批结论消息。",
+    comms: "shared_stage_wake",
+    prompt: "做一个发布审批确认面板（展示版本号 v2.4.0、检查摘要和审批阶段 open -> approved）：审批人点击「批准放行」把审批阶段推进到已批准并锁定修改，同时唤醒助手在频道中汇总发布结论。",
   },
 ];

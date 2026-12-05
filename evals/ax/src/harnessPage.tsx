@@ -1,22 +1,45 @@
 /**
- * Browser-side Sprout verification harness for `@sprout/eval-ax`.
- * Exposes `window.__verifySprout(req)` for Playwright Chromium to execute real QuickJS rendering,
- * WCAG 2.1 alpha-composited contrast checks (text + input values + placeholders + selects),
- * responsive height & overflow checks (SPEC §4.2: height >= 40px, scrollWidth <= clientWidth + 2),
- * DOM interaction probes, diagnostic capture (incl. click-time ORIGIN_DENIED), and host comms checks.
+ * Browser-side Sprout V2 verification harness for `@sprout/eval-ax`.
+ * Exposes `window.__verifySprout(req)` for Playwright Chromium to execute real QuickJS V2 rendering
+ * via `<SproutView>`, WCAG 2.1 alpha-composited contrast checks, responsive height & overflow checks,
+ * DOM interaction probes, diagnostic capture, and V2 shared-op/wake/draft checks.
  */
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Sprout } from "@sprout/react";
-import { RAFT_UI_COMPONENTS } from "@sprout/catalog-raft-ui";
-import type { ChatSendPayload, Diagnostic, JsonValue, SurfaceFrame } from "@sprout/react";
+import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
+import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
+import {
+  applySharedOp,
+  createInitialSnapshot,
+  projectSnapshotForViewer,
+} from "@sprout/protocol";
+import type { ActorIdentity, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
+import type { SproutCatalog } from "@sprout/react/static";
+import { SproutView } from "@sprout/react/view";
+import type { SproutViewHandle } from "@sprout/react/view";
+import type { CommsExpectation } from "./types";
+
+const OPEN_CATALOG: SproutCatalog = {
+  version: "open@1",
+  componentNames: [],
+  policy: {},
+  components: {},
+};
+
+const HARNESS_ACTOR: ActorIdentity = {
+  actorId: "eval_author",
+  isAuthor: true,
+  isChannelMember: true,
+  isAgent: false,
+};
 
 interface VerifyRequest {
   source: string;
   theme: "light" | "dark";
   useRaftCatalog?: boolean;
   probeInteraction?: boolean;
-  probeComms?: "none" | "draft_only" | "quiet_send" | "shared_and_quiet_send" | "public_send_with_text";
+  probeComms?: CommsExpectation;
 }
 
 interface ContrastIssue {
@@ -37,8 +60,10 @@ interface VerifyResponse {
   interactiveOk: boolean;
   interactionDetail: string;
   drafts: string[];
-  sends: ChatSendPayload[];
-  sharedChanges: number;
+  sharedOps: number;
+  triggeredWakes: number;
+  stageAdvances: number;
+  hasWakeRules: boolean;
 }
 
 declare global {
@@ -134,7 +159,6 @@ function auditLayoutAndContrast(rootEl: HTMLElement, theme: "light" | "dark"): {
   const tree = rootEl.querySelector("[data-sprout-content]");
   if (!tree) return { overflowIssues, contrastIssues };
 
-  // SPEC §4.2: rendered component height must be >= 40px (measure the sandbox content, not outer frame header).
   const contentBox = (tree.firstElementChild as HTMLElement | null) ?? tree;
   const contentRect = contentBox.getBoundingClientRect();
   if (contentRect.height < 40) {
@@ -239,17 +263,16 @@ function sleep(ms: number): Promise<void> {
 
 async function driveInteractions(
   rootEl: HTMLElement,
-  probeComms: VerifyRequest["probeComms"],
-  getSnapshot: () => { drafts: number; sends: number; shared: number },
+  probeComms: CommsExpectation | undefined,
+  getSnapshot: () => { drafts: number; sharedOps: number; wakes: number; stageAdvances: number },
 ): Promise<{ ok: boolean; detail: string }> {
   const tree = rootEl.querySelector("[data-sprout-content]");
   if (!tree) return { ok: false, detail: "no rendered tree" };
 
   const beforeText = (tree.textContent ?? "").trim();
-  const beforeShared = getSnapshot().shared;
+  const beforeOps = getSnapshot().sharedOps;
   const actions: string[] = [];
 
-  // 1. Adjust range sliders / number inputs / text inputs / selects.
   const inputs = [...tree.querySelectorAll<HTMLInputElement>("input")];
   for (const inp of inputs) {
     if (inp.disabled) continue;
@@ -314,9 +337,6 @@ async function driveInteractions(
     await sleep(30);
   }
 
-  // 2. Click buttons dynamically inside the sandbox tree:
-  //    - Re-query DOM after every click so newly enabled submit buttons (e.g. `disabled={!selected}`) are clicked.
-  //    - Prioritize action buttons over filter tabs so tabs do not hide actionable rows before clicking them.
   const ACTION_BTN_RE = /(提交|投票|认领|发送|草稿|发布|批准|放行|确认|生成|submit|vote|claim|send|draft|approve|publish|confirm)/i;
   const FILTER_TAB_RE = /^(全部|待认领|已认领|已解决|未解决|已完成|all|open|pending|claimed|resolved|closed)(\s*[(\uff08]\d+[)\uff09])?$/i;
 
@@ -324,8 +344,9 @@ async function driveInteractions(
     if (!probeComms || probeComms === "none") return false;
     const snap = getSnapshot();
     if (probeComms === "draft_only") return snap.drafts > 0;
-    if (probeComms === "quiet_send" || probeComms === "public_send_with_text") return snap.sends > 0;
-    if (probeComms === "shared_and_quiet_send") return snap.sends > 0 && snap.shared > 0;
+    if (probeComms === "shared_quiet") return snap.sharedOps > 0;
+    if (probeComms === "shared_and_wake") return snap.sharedOps > 0 && snap.wakes > 0;
+    if (probeComms === "shared_stage_wake") return snap.stageAdvances > 0 && snap.wakes > 0;
     return false;
   };
 
@@ -337,12 +358,11 @@ async function driveInteractions(
     btn.click();
     actions.push(`btn:${(btn.textContent ?? "").trim().slice(0, 18)}`);
     await sleep(45);
-    const confirmBar = rootEl.querySelector("[data-sprout-confirm]");
-    if (confirmBar) {
-      const confirmButtons = [...confirmBar.querySelectorAll<HTMLButtonElement>("button")];
-      const sendBtn = confirmButtons.find((b) => !/cancel/i.test(b.textContent ?? "")) ?? confirmButtons[0];
-      sendBtn?.click();
-      actions.push("confirm-send");
+    const stageModal = rootEl.querySelector("[data-sprout-stage-confirm]");
+    if (stageModal) {
+      const confirmBtn = stageModal.querySelector<HTMLButtonElement>("[data-sprout-stage-confirm-ok]");
+      confirmBtn?.click();
+      actions.push("confirm-stage");
       await sleep(45);
     }
   };
@@ -375,8 +395,7 @@ async function driveInteractions(
   const changed =
     afterText !== beforeText ||
     afterSnap.drafts > 0 ||
-    afterSnap.sends > 0 ||
-    afterSnap.shared > beforeShared;
+    afterSnap.sharedOps > beforeOps;
 
   return {
     ok: actions.length > 0 && changed,
@@ -407,31 +426,48 @@ function HarnessApp() {
   }, []);
 
   if (!job) return <div id="harness-idle">ready</div>;
-  return <HarnessRunner key={job.id} req={job.req} onDone={job.resolve} />;
+  return <HarnessRunner key={job.id} jobId={job.id} req={job.req} onDone={job.resolve} />;
 }
 
 function HarnessRunner({
+  jobId,
   req,
   onDone,
 }: {
+  jobId: number;
   req: VerifyRequest;
   onDone: (res: VerifyResponse) => void;
 }) {
-  const [sharedState, setSharedState] = useState<Record<string, JsonValue>>({});
-  const [frame, setFrame] = useState<SurfaceFrame | null>(null);
+  const extracted = useMemo(() => extractSproutDeclaration(req.source), [req.source]);
+  const declaration = extracted.ok ? extracted.declaration : null;
+  const [storedSnapshot, setStoredSnapshot] = useState<SharedSnapshot | null>(null);
+  const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
+  const viewRef = useRef<SproutViewHandle | null>(null);
+  const snapshotRef = useRef<SharedSnapshot | null>(null);
+  snapshotRef.current = storedSnapshot;
+
+  const viewerSnapshot = useMemo(() => {
+    if (!declaration) return undefined;
+    const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+    return projectSnapshotForViewer(declaration.shared, base, {
+      viewerId: HARNESS_ACTOR.actorId,
+      isAuthor: HARNESS_ACTOR.isAuthor,
+      isAgent: HARNESS_ACTOR.isAgent,
+    });
+  }, [declaration, storedSnapshot]);
 
   useEffect(() => {
     let cancelled = false;
     const drafts: string[] = [];
-    const sends: ChatSendPayload[] = [];
     const accumulatedDiags: Diagnostic[] = [];
-    let sharedChanges = 0;
+    const counters = { sharedOps: 0, wakes: 0, stageAdvances: 0 };
 
     (window as unknown as Record<string, unknown>).__jobCallbacks = {
       onDraft: (t: string) => drafts.push(t),
-      onSend: (p: ChatSendPayload) => sends.push(p),
-      onShared: () => {
-        sharedChanges += 1;
+      onSharedOpResult: (opType: string, wakeCount: number) => {
+        counters.sharedOps += 1;
+        counters.wakes += wakeCount;
+        if (opType === "advance") counters.stageAdvances += 1;
       },
       onDiagnostics: (ds: readonly Diagnostic[]) => {
         for (const d of ds) accumulatedDiags.push(d);
@@ -443,8 +479,10 @@ function HarnessRunner({
         await sleep(50);
         if (cancelled) return;
         const container = document.getElementById("harness-stage");
-        const statusText = container?.querySelector("[data-sprout-frame-status]")?.textContent?.trim() ?? "";
-        if (container?.querySelector("[data-sprout-content] > div > *") || statusText.startsWith("Error:")) {
+        if (
+          container?.querySelector("[data-sprout-root] > *") ||
+          container?.querySelector("[data-sprout-fallback]")
+        ) {
           break;
         }
       }
@@ -452,10 +490,9 @@ function HarnessRunner({
       if (cancelled) return;
 
       const stage = document.getElementById("harness-stage")!;
-      const rawStatus = stage.querySelector("[data-sprout-frame-status]")?.textContent?.trim() ?? "";
-      const errorText = rawStatus.startsWith("Error:") ? rawStatus : null;
-      const treeEl = stage.querySelector("[data-sprout-content]");
-      const mounted = Boolean(treeEl?.querySelector("div > *") && !errorText);
+      const fallbackEl = stage.querySelector("[data-sprout-fallback]");
+      const errorText = fallbackEl ? (fallbackEl.textContent?.trim() ?? "fallback") : null;
+      const mounted = Boolean(stage.querySelector("[data-sprout-root] > *") && !fallbackEl);
 
       const { overflowIssues, contrastIssues } = mounted
         ? auditLayoutAndContrast(stage, req.theme)
@@ -466,14 +503,15 @@ function HarnessRunner({
       if (mounted && req.probeInteraction) {
         const res = await driveInteractions(stage, req.probeComms, () => ({
           drafts: drafts.length,
-          sends: sends.length,
-          shared: sharedChanges,
+          sharedOps: counters.sharedOps,
+          wakes: counters.wakes,
+          stageAdvances: counters.stageAdvances,
         }));
         interactiveOk = res.ok;
         interactionDetail = res.detail;
       }
 
-      const latestFrame = (window as unknown as Record<string, SurfaceFrame | null>).__latestFrame ?? null;
+      const latestFrame = (window as unknown as Record<string, V2SurfaceFrame | null>).__latestFrame ?? null;
       onDone({
         mounted,
         errorText,
@@ -484,15 +522,17 @@ function HarnessRunner({
         interactiveOk,
         interactionDetail,
         drafts,
-        sends,
-        sharedChanges,
+        sharedOps: counters.sharedOps,
+        triggeredWakes: counters.wakes,
+        stageAdvances: counters.stageAdvances,
+        hasWakeRules: (declaration?.wake?.length ?? 0) > 0,
       });
     };
     void run();
     return () => {
       cancelled = true;
     };
-  }, [req, onDone]);
+  }, [declaration, req, onDone]);
 
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__latestFrame = frame;
@@ -514,23 +554,46 @@ function HarnessRunner({
       }}
     >
       <div style={{ maxWidth: 780, margin: "0 auto" }}>
-        <Sprout
+        <SproutView
+          ref={viewRef}
+          messageId={`harness_${jobId}`}
           source={req.source}
-          components={req.useRaftCatalog ? RAFT_UI_COMPONENTS : undefined}
+          catalog={req.useRaftCatalog ? RAFT_UI_V1_CATALOG : OPEN_CATALOG}
+          actor={HARNESS_ACTOR}
+          snapshot={viewerSnapshot}
+          declaration={declaration}
           theme={req.theme}
-          sharedState={sharedState}
-          onSharedStateChange={(next) => {
-            setSharedState(next);
-            const cb = (window as unknown as Record<string, { onShared?: () => void }>).__jobCallbacks;
-            cb?.onShared?.();
+          hydrateMode="eager"
+          slowCardMs={0}
+          confirmIrreversibleStage={false}
+          onSharedOp={(wireOp: SharedOpRequest) => {
+            if (!declaration) return;
+            const base = snapshotRef.current ?? createInitialSnapshot(declaration.shared);
+            const applied = applySharedOp(declaration.shared, base, wireOp, {
+              actorId: HARNESS_ACTOR.actorId,
+              isAuthor: HARNESS_ACTOR.isAuthor,
+              isChannelMember: HARNESS_ACTOR.isChannelMember,
+              isAgent: HARNESS_ACTOR.isAgent,
+              timestamp: Date.now(),
+              wakeRules: declaration.wake,
+            });
+            if (applied.ok) {
+              setStoredSnapshot(applied.snapshot);
+              const nextViewer = projectSnapshotForViewer(declaration.shared, applied.snapshot, {
+                viewerId: HARNESS_ACTOR.actorId,
+                isAuthor: HARNESS_ACTOR.isAuthor,
+                isAgent: HARNESS_ACTOR.isAgent,
+              });
+              viewRef.current?.confirmSharedOp(wireOp.opId, nextViewer);
+              const cb = (window as unknown as Record<string, { onSharedOpResult?: (t: string, w: number) => void }>).__jobCallbacks;
+              cb?.onSharedOpResult?.(wireOp.op.type, applied.triggeredWakes.length);
+            } else {
+              viewRef.current?.rejectSharedOp(wireOp.opId, applied.code, applied.message, applied.conflict);
+            }
           }}
           onDraft={(text) => {
             const cb = (window as unknown as Record<string, { onDraft?: (t: string) => void }>).__jobCallbacks;
             cb?.onDraft?.(text);
-          }}
-          onSend={(payload) => {
-            const cb = (window as unknown as Record<string, { onSend?: (p: ChatSendPayload) => void }>).__jobCallbacks;
-            cb?.onSend?.(payload);
           }}
           onFrame={setFrame}
           onDiagnostics={(ds) => {

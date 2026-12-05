@@ -14,7 +14,6 @@ const external = [
   "@sprout/react",
   "@sprout/react/static",
   "@sprout/react/host-text",
-  "@sprout/react/tree",
 ];
 
 await Promise.all([

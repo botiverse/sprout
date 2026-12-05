@@ -20,6 +20,7 @@
     "@sprout/catalog-raft-ui": "workspace:*",
     "@sprout/compiler": "workspace:*",
     "@sprout/core": "workspace:*",
+    "@sprout/protocol": "workspace:*",
     "@sprout/react": "workspace:*",
     "mdast-util-from-markdown": "2.0.3",
     "mdast-util-gfm": "3.1.0",

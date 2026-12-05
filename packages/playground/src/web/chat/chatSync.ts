@@ -1,7 +1,7 @@
 /**
- * Pure multi-chat synchronization and bottom-stick scroll helpers for @sprout/playground.
+ * Pure multi-chat synchronization and bottom-stick scroll helpers for @sprout/playground (Sprout V2).
  */
-import type { JsonValue } from "@sprout/react";
+import type { SharedSnapshot } from "@sprout/protocol";
 
 export type ChatDesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -24,7 +24,7 @@ export interface WireChat {
   title: string;
   designSystem: ChatDesignSystemId;
   messages: WireMessage[];
-  surfaceStates: Record<string, Record<string, JsonValue>>;
+  cardSnapshots: Record<string, SharedSnapshot>;
   createdAt: number;
   updatedAt: number;
 }
@@ -167,20 +167,20 @@ export function mergeChatsSnapshot(
     const held = byId.get(incoming.id);
     if (!held) return incoming;
     const nextMessages = mergeSnapshot(held.messages, incoming.messages);
-    const statesSame = JSON.stringify(held.surfaceStates) === JSON.stringify(incoming.surfaceStates);
+    const snapsSame = JSON.stringify(held.cardSnapshots) === JSON.stringify(incoming.cardSnapshots);
     if (
       held.title === incoming.title &&
       held.designSystem === incoming.designSystem &&
       held.updatedAt === incoming.updatedAt &&
       nextMessages === held.messages &&
-      statesSame
+      snapsSame
     ) {
       return held;
     }
     return {
       ...incoming,
       messages: nextMessages,
-      surfaceStates: statesSame ? held.surfaceStates : incoming.surfaceStates,
+      cardSnapshots: snapsSame ? held.cardSnapshots : incoming.cardSnapshots,
     };
   });
   return sortChatsDesc(merged);
@@ -198,7 +198,7 @@ export function upsertChat(prev: readonly WireChat[], chat: WireChat): WireChat[
     ...held,
     ...chat,
     messages: nextMessages,
-    surfaceStates: { ...held.surfaceStates, ...chat.surfaceStates },
+    cardSnapshots: { ...held.cardSnapshots, ...chat.cardSnapshots },
   };
   const out = [...prev];
   out[idx] = updated;
@@ -272,17 +272,21 @@ export function applyChatDone(
   return sortChatsDesc(out);
 }
 
-export function applyChatSurfaceState(
+export function applyChatCardSnapshot(
   prev: readonly WireChat[],
   chatId: string,
   surfaceId: string,
-  state: Record<string, JsonValue>,
+  snapshot: SharedSnapshot,
 ): WireChat[] {
   const idx = prev.findIndex((c) => c.id === chatId);
   if (idx === -1) return prev as WireChat[];
   const held = prev[idx]!;
+  const existing = held.cardSnapshots[surfaceId];
+  if (existing && existing.seq >= snapshot.seq && JSON.stringify(existing) === JSON.stringify(snapshot)) {
+    return prev as WireChat[];
+  }
   const out = [...prev];
-  out[idx] = { ...held, surfaceStates: { ...held.surfaceStates, [surfaceId]: state } };
+  out[idx] = { ...held, cardSnapshots: { ...held.cardSnapshots, [surfaceId]: snapshot } };
   return out;
 }
 

@@ -1,8 +1,8 @@
 /**
  * Raft UI catalog guide helpers — delegates the host-agnostic authoring contract
- * to `@sprout/core/ax` (`buildV2AuthoringContract` for V2, `buildAuthoringContract` for V1).
+ * to `@sprout/core/ax` (`buildV2AuthoringContract`).
  */
-import { buildAuthoringContract, buildV2AuthoringContract } from "@sprout/core/ax";
+import { buildV2AuthoringContract } from "@sprout/core/ax";
 import { RAFT_UI_CATALOG_VERSION, RAFT_UI_V1_COMPONENT_NAMES } from "./policy";
 
 export interface GuideOptions {
@@ -149,36 +149,5 @@ export function buildV2AgentGuide(options: GuideOptions = {}): string {
   return buildV2AuthoringContract({
     componentNames: options.componentNames ?? RAFT_UI_V1_COMPONENT_NAMES,
     hostNotes: notes,
-  });
-}
-
-// Legacy V1 guide exports retained temporarily for `evals/ax` until Phase 1D completes.
-export const EXAMPLE_COUNTER = `export default function Counter() {
-  const [count, setCount] = useSharedState("count", 0);
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Shared Counter</CardTitle>
-        <CardDescription>Synced across all viewers.</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <Row gap="sm" align="center">
-          <Button variant="outline" onClick={() => setCount((n) => n - 1)}>-1</Button>
-          <Badge variant="primary">{count}</Badge>
-          <Button variant="primary" onClick={() => setCount((n) => n + 1)}>+1</Button>
-          <Button variant="ghost" onClick={() => host.chat.send({ action: "summarize", data: { count } })}>
-            Notify Agent
-          </Button>
-        </Row>
-      </CardContent>
-    </Card>
-  );
-}
-`;
-
-export function buildAgentGuide(options: GuideOptions = {}): string {
-  return buildAuthoringContract({
-    componentNames: options.componentNames,
-    hostNotes: options.hostNotes,
   });
 }

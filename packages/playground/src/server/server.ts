@@ -1,7 +1,8 @@
 /**
- * Multi-chat HTTP + WebSocket playground server for Sprout.
+ * Multi-chat HTTP + WebSocket playground server for Sprout V2.
  * Supports creating/switching/renaming/deleting independent chats, per-chat streaming turns,
- * shared-state sync across viewers, WS keepalive heartbeats, and static file hosting.
+ * authoritative V2 `@sprout/protocol` shared-state reduction (`applySharedOp`), declarative
+ * `wake` triggers via zero-QuickJS `@sprout/compiler/extract`, WS keepalive heartbeats, and static file hosting.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -10,9 +11,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
-import type { ChatSendPayload, JsonValue } from "@sprout/core/types";
+import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import {
+  applySharedOp,
+  createInitialSnapshot,
+  formatSharedStateForAgent,
+  projectSnapshotForViewer,
+  renderPlainTextFallback,
+} from "@sprout/protocol";
+import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
 import { normalizeDesignSystem } from "./providers";
-import type { DesignSystemId, ModelProvider } from "./providers";
+import type { DesignSystemId, ModelProvider, WakeTurnContext } from "./providers";
 
 export const DEFAULT_CHAT_TITLE = "New chat";
 
@@ -35,7 +44,7 @@ export interface ChatThread {
   title: string;
   designSystem: DesignSystemId;
   messages: ChatMessage[];
-  surfaceStates: Record<string, Record<string, JsonValue>>;
+  cardSnapshots: Record<string, SharedSnapshot>;
   createdAt: number;
   updatedAt: number;
 }
@@ -77,7 +86,36 @@ export function deriveChatTitle(text: string): string {
   return chars.length > 36 ? `${chars.slice(0, 36).join("")}…` : clean;
 }
 
-function readBody(req: IncomingMessage, maxBytes = 65536): Promise<string> {
+function extractSproutSegment(content: string, segmentIndex: number): string | null {
+  const fenceOpen = /```(?:tsx\s+sprout|jsx\s+sprout|sprout|genui)[^\n]*\n/g;
+  let cursor = 0;
+  let idx = 0;
+  for (const match of content.matchAll(fenceOpen)) {
+    const start = match.index;
+    if (start < cursor) continue;
+    if (start > cursor) idx++;
+    const codeStart = start + match[0].length;
+    const closeIdx = content.indexOf("\n```", codeStart);
+    const code = closeIdx >= 0 ? content.slice(codeStart, closeIdx) : content.slice(codeStart);
+    if (idx === segmentIndex) return code;
+    idx++;
+    cursor = closeIdx >= 0 ? closeIdx + 4 : content.length;
+  }
+  return null;
+}
+
+function findSurfaceSource(chat: ChatThread, surfaceId: string): string | null {
+  const dash = surfaceId.lastIndexOf("-");
+  if (dash <= 0) return null;
+  const msgId = surfaceId.slice(0, dash);
+  const segIdx = Number(surfaceId.slice(dash + 1));
+  if (!Number.isInteger(segIdx) || segIdx < 0) return null;
+  const msg = chat.messages.find((m) => m.id === msgId);
+  if (!msg) return null;
+  return extractSproutSegment(msg.content, segIdx);
+}
+
+function readBody(req: IncomingMessage, maxBytes = 131072): Promise<string> {
   return new Promise((resolveBody, reject) => {
     let total = 0;
     const chunks: Buffer[] = [];
@@ -113,6 +151,17 @@ function sanitizeMessages(raw: unknown): ChatMessage[] {
   }));
 }
 
+function sanitizeCardSnapshots(raw: unknown): Record<string, SharedSnapshot> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, SharedSnapshot> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v && typeof v === "object" && (v as SharedSnapshot).protocolVersion === 2) {
+      out[k] = v as SharedSnapshot;
+    }
+  }
+  return out;
+}
+
 export function createPlaygroundServer(options: PlaygroundServerOptions): PlaygroundServer {
   const token = options.accessToken ?? randomBytes(24).toString("hex");
   const tokenBuf = Buffer.from(token);
@@ -131,7 +180,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       title: opts.title?.trim() || DEFAULT_CHAT_TITLE,
       designSystem: opts.designSystem ?? "raft-ui",
       messages: [],
-      surfaceStates: {},
+      cardSnapshots: {},
       createdAt: now,
       updatedAt: now,
     };
@@ -161,7 +210,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             title: typeof c.title === "string" && c.title.trim() ? c.title : DEFAULT_CHAT_TITLE,
             designSystem: normalizeDesignSystem(c.designSystem),
             messages: sanitizeMessages(c.messages),
-            surfaceStates: c.surfaceStates && typeof c.surfaceStates === "object" ? { ...c.surfaceStates } : {},
+            cardSnapshots: sanitizeCardSnapshots(c.cardSnapshots),
             createdAt: typeof c.createdAt === "number" ? c.createdAt : Date.now(),
             updatedAt: typeof c.updatedAt === "number" ? c.updatedAt : Date.now(),
           });
@@ -177,7 +226,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     try {
       const saved = JSON.parse(readFileSync(legacyFile, "utf8")) as {
         messages?: ChatMessage[];
-        surfaceStates?: Record<string, Record<string, JsonValue>>;
+        cardSnapshots?: Record<string, SharedSnapshot>;
         nextId?: number;
       };
       const migrated = sanitizeMessages(saved.messages);
@@ -188,7 +237,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         title: firstUser ? deriveChatTitle(firstUser.content) : DEFAULT_CHAT_TITLE,
         designSystem: normalizeDesignSystem(lastMsg?.designSystem),
         messages: migrated,
-        surfaceStates: saved.surfaceStates && typeof saved.surfaceStates === "object" ? { ...saved.surfaceStates } : {},
+        cardSnapshots: sanitizeCardSnapshots(saved.cardSnapshots),
         createdAt: migrated[0]?.createdAt ?? Date.now(),
         updatedAt: lastMsg?.createdAt ?? Date.now(),
       };
@@ -240,7 +289,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
   const startAssistantTurn = (
     chat: ChatThread,
     opts: {
-      action?: { surfaceId: string; payload: ChatSendPayload; actor?: string };
+      wake?: WakeTurnContext;
       delivery?: "stream" | "oneshot";
       designSystem?: DesignSystemId;
     } = {},
@@ -259,12 +308,12 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       streaming: true,
       status: "streaming",
       delivery,
-      ...(opts.action
+      ...(opts.wake
         ? {
             actionContext: {
-              surfaceId: opts.action.surfaceId,
-              action: opts.action.payload.action ?? "message",
-              actor: opts.action.actor ?? "You",
+              surfaceId: opts.wake.surfaceId,
+              action: `wake:${opts.wake.state}`,
+              actor: opts.wake.actor,
             },
           }
         : {}),
@@ -274,15 +323,15 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     chat.updatedAt = now;
     broadcast({ type: "message", chatId: chat.id, message: msg });
     const historySnapshot = chat.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }));
-    const statesSnapshot = { ...chat.surfaceStates };
+    const snapshotsCopy = { ...chat.cardSnapshots };
 
     void (async () => {
       try {
         await options.provider.runTurn({
           messages: historySnapshot,
-          surfaceStates: statesSnapshot,
+          cardSnapshots: snapshotsCopy,
           designSystem,
-          action: opts.action ? { surfaceId: opts.action.surfaceId, payload: opts.action.payload } : undefined,
+          wake: opts.wake,
           signal: ac.signal,
           onChunk: (chunk) => {
             if (!chats.has(chat.id)) return;
@@ -460,66 +509,83 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         return json(res, 200, { ok: true });
       }
 
-      const chatSurfaceStateMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/state$/.exec(url.pathname);
-      if (req.method === "POST" && chatSurfaceStateMatch) {
-        const chatId = decodeURIComponent(chatSurfaceStateMatch[1]!);
-        const surfaceId = decodeURIComponent(chatSurfaceStateMatch[2]!);
+      const chatSurfaceOpMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/op$/.exec(url.pathname);
+      if (req.method === "POST" && chatSurfaceOpMatch) {
+        const chatId = decodeURIComponent(chatSurfaceOpMatch[1]!);
+        const surfaceId = decodeURIComponent(chatSurfaceOpMatch[2]!);
         const chat = chats.get(chatId);
         if (!chat) return json(res, 404, { error: "Chat not found" });
         try {
-          const body = JSON.parse(await readBody(req)) as { state?: Record<string, JsonValue> };
-          if (!body.state || typeof body.state !== "object" || Array.isArray(body.state)) {
-            return json(res, 400, { error: "state must be an object" });
-          }
-          chat.surfaceStates[surfaceId] = body.state;
-          broadcast({ type: "state", chatId: chat.id, surfaceId, state: body.state });
-          persist();
-          return json(res, 200, { ok: true });
-        } catch {
-          return json(res, 400, { error: "Invalid JSON" });
-        }
-      }
-
-      const chatSurfaceSendMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/send$/.exec(url.pathname);
-      if (req.method === "POST" && chatSurfaceSendMatch) {
-        const chatId = decodeURIComponent(chatSurfaceSendMatch[1]!);
-        const surfaceId = decodeURIComponent(chatSurfaceSendMatch[2]!);
-        const chat = chats.get(chatId);
-        if (!chat) return json(res, 404, { error: "Chat not found" });
-        try {
-          const raw = JSON.parse(await readBody(req)) as ChatSendPayload & { author?: string; designSystem?: unknown };
-          const actor = typeof raw.author === "string" && raw.author.trim() ? raw.author.trim().slice(0, 40) : "You";
-          const designSystem = raw.designSystem !== undefined ? normalizeDesignSystem(raw.designSystem) : chat.designSystem;
-          const payload: ChatSendPayload = {
-            ...(raw.text !== undefined ? { text: raw.text } : {}),
-            ...(raw.action !== undefined ? { action: raw.action } : {}),
-            ...(raw.data !== undefined ? { data: raw.data } : {}),
+          const body = JSON.parse(await readBody(req)) as {
+            op?: SharedOpRequest;
+            source?: string;
+            actor?: { actorId?: string; isAuthor?: boolean; isChannelMember?: boolean; isAgent?: boolean; name?: string };
+            designSystem?: unknown;
           };
-          let userMsg: ChatMessage | undefined;
-          if (payload.text && payload.text.trim()) {
-            const now = Date.now();
-            userMsg = {
-              id: `m${nextMsgSeq++}`,
-              role: "user",
-              author: actor,
-              designSystem,
-              content: payload.text.trim(),
-              createdAt: now,
-            };
-            chat.messages.push(userMsg);
-            chat.updatedAt = now;
-            broadcast({ type: "message", chatId: chat.id, message: userMsg });
+          if (!body.op || typeof body.op !== "object") {
+            return json(res, 400, { error: "Missing op" });
           }
-          persist();
-          const assistantMsg = startAssistantTurn(chat, {
-            action: { surfaceId, payload, actor },
-            designSystem,
+          const source = findSurfaceSource(chat, surfaceId) ?? (typeof body.source === "string" ? body.source : null);
+          if (!source) return json(res, 404, { error: "Surface source not found" });
+
+          const extracted = extractSproutDeclaration(source);
+          if (!extracted.ok) {
+            return json(res, 400, { ok: false, code: "invalid_op", message: extracted.diagnostics[0]?.message ?? "Invalid schema" });
+          }
+          const { shared, wake } = extracted.declaration;
+          const current = chat.cardSnapshots[surfaceId] ?? createInitialSnapshot(shared);
+          const actorId = typeof body.actor?.actorId === "string" && body.actor.actorId.trim() ? body.actor.actorId.trim() : "u_you";
+          const actorName = typeof body.actor?.name === "string" && body.actor.name.trim() ? body.actor.name.trim() : actorId;
+          const result = applySharedOp(shared, current, body.op, {
+            actorId,
+            isAuthor: body.actor?.isAuthor !== false,
+            isChannelMember: body.actor?.isChannelMember !== false,
+            isAgent: Boolean(body.actor?.isAgent),
+            timestamp: Date.now(),
+            wakeRules: wake,
           });
-          return json(res, 202, {
+          if (!result.ok) {
+            return json(res, 200, {
+              ok: false,
+              code: result.code,
+              message: result.message,
+              conflict: result.conflict,
+            });
+          }
+
+          chat.cardSnapshots[surfaceId] = result.snapshot;
+          broadcast({ type: "surface_snapshot", chatId: chat.id, surfaceId, snapshot: result.snapshot });
+          persist();
+
+          let wakeMessage: ChatMessage | undefined;
+          if (result.triggeredWakes.length > 0) {
+            const agentView = projectSnapshotForViewer(shared, result.snapshot, {
+              viewerId: "agent",
+              isAuthor: true,
+              isAgent: true,
+            });
+            const summary = renderPlainTextFallback(shared, agentView, {
+              template: extracted.declaration.fallbackTemplate,
+            });
+            const inboundText = formatSharedStateForAgent(shared, agentView, { messageId: surfaceId });
+            const designSystem = body.designSystem !== undefined ? normalizeDesignSystem(body.designSystem) : chat.designSystem;
+            wakeMessage = startAssistantTurn(chat, {
+              designSystem,
+              wake: {
+                surfaceId,
+                state: body.op.state,
+                summary,
+                inboundText,
+                actor: actorName,
+              },
+            });
+          }
+
+          return json(res, 200, {
             ok: true,
-            chatId: chat.id,
-            userMessage: userMsg,
-            assistantMessage: assistantMsg,
+            snapshot: result.snapshot,
+            triggeredWakes: result.triggeredWakes,
+            ...(wakeMessage ? { wakeMessage } : {}),
           });
         } catch {
           return json(res, 400, { error: "Invalid JSON" });

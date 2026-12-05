@@ -14,7 +14,6 @@ export type {
   RawGuestFrame,
   Sandbox,
   SandboxCallbacks,
-  SandboxMode,
   SandboxOptions,
   ScheduleInfo,
   TickOutput,
@@ -42,13 +41,5 @@ export { installGuestRuntime } from "./guest/runtime";
 export type { GuestGlobal } from "./guest/runtime";
 export { GUEST_RUNTIME_SOURCE } from "./guest/bundle.generated";
 export * from "./ax";
-
-// Legacy V1 exports retained temporarily for @sprout/react & evals/ax until Phase 1C/1D completes.
-export { sanitizeFrame, scopeClassName, NEVER_ELEMENTS, NEVER_ATTRIBUTES } from "./sanitize";
-export type { SanitizeOptions } from "./sanitize";
-export { SproutSurface } from "./surface";
-export type { SurfaceOptions, SurfaceUpdateResult } from "./surface";
-export { scopeCss, hasUnsafeCssValue, renameAnimations, MAX_STYLE_TEXT } from "./scopeCss";
-export type { ScopedCss } from "./scopeCss";
 export { checkResolvedResource, guestResourceUrl, inlineImage } from "./resources";
 export type { ResourcePolicy } from "./resources";

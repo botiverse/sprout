@@ -1771,7 +1771,6 @@ export class SproutRuntime {
         },
       },
       {
-        mode: "v2",
         now: this.now,
         isolated: this.sandboxOpts.isolated,
         budgetMs: this.sandboxOpts.budgetMs,

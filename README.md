@@ -1,67 +1,73 @@
 # Sprout
 
-A minimal, host-agnostic library that compiles agent-authored React/JSX (streaming or complete), runs it synchronously inside a hardened **QuickJS** sandbox with a mini-React runtime, sanitizes the emitted **JSON UI tree**, and renders it natively with **arbitrary safe HTML, CSS, SVG, and host-registered React components**.
+A minimal, host-agnostic library that compiles agent-authored React/JSX (streaming or complete), extracts declarative shared-state schemas at zero runtime cost, runs UI code synchronously inside a hardened **QuickJS-WASM** sandbox with a micro-React runtime, sanitizes the emitted **JSON VNode tree**, and renders it natively with **allowlisted HTML, CSS, inline SVG, and host-registered React catalog components**.
 
 ## Architecture
 
 ```
 JSX / TSX (streaming or complete)
    │
-   ▼  @sprout/compiler     Tolerant streaming JSX/TSX -> JS compiler
+   ▼  @sprout/protocol     Declarative shared-state reducer, wake triggers, VNode/CSS/SVG allowlists
    │
-   ▼  @sprout/core         QuickJS mini-React -> JSON VNode tree -> Security sanitizer
+   ▼  @sprout/compiler     Tolerant streaming JSX/TSX -> JS compiler + zero-QuickJS header extractor
    │
-   ▼  @sprout/react        React renderer (<Sprout> interactive + @sprout/react/tree zero-QuickJS)
+   ▼  @sprout/core         QuickJS-WASM micro-React runtime -> VNode sanitizer -> SandboxPool
+   │
+   ▼  @sprout/react        <SproutView> lazy-hydrating view + @sprout/react/static zero-QuickJS renderer
 ```
 
-One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) via a sandboxed offline WebView — giving **100% arbitrary HTML/CSS/SVG parity** across all platforms with zero dual-renderer maintenance.
+One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) via a sandboxed offline WebView — giving **100% arbitrary allowlisted HTML/CSS/SVG parity** across all platforms with zero dual-renderer maintenance.
 
 ## Packages
 
 | Package | Responsibility |
 | --- | --- |
-| `@sprout/compiler` | Tolerant incremental streaming JSX/TSX compiler + strict compilation with source positions |
-| `@sprout/core` | QuickJS-WASM (+ asm.js fallback) mini-React runtime, frozen `host.*` bridge, CSS/URL/HTML sanitizer, `SproutSurface` |
-| `@sprout/react` | `<Sprout>` interactive component + `@sprout/react/tree` zero-QuickJS static/historical renderer + IME guard + CSS theme tokens |
-| `@sprout/catalog-raft-ui` | Optional Raft UI component registry and concise LLM authoring guide |
-| `@sprout/playground` | Standalone multi-chat Playground package (Vite web app + HTTP/WebSocket server + DevLab + multi-DS switching) |
+| `@sprout/protocol` | Declarative `shared` state reducer, `wake` triggers, viewer projection, plain-text fallback, public HTML/CSS/SVG allowlists |
+| `@sprout/compiler` | Tolerant incremental streaming JSX/TSX compiler + zero-QuickJS static declaration extractor (`@sprout/compiler/extract`) |
+| `@sprout/core` | QuickJS-WASM micro-React runtime, frozen `host.*` bridge, V2 VNode/CSS/URL sanitizer, `SproutRuntime`, `SandboxPool`, AX contract |
+| `@sprout/react` | `<SproutView>` lazy-hydrating renderer + `@sprout/react/static` zero-QuickJS static/historical renderer + host chrome + IME guard + CSS theme tokens |
+| `@sprout/catalog-raft-ui` | Optional `raft-ui@1` component catalog, prop policy, host chrome, and concise V2 authoring guide |
+| `@sprout/playground` | Standalone multi-chat V2 Playground (Vite web app + HTTP/WebSocket server + DevLab + multi-DS switching) |
 
 ## Quick Usage
 
 ```tsx
-import { Sprout } from "@sprout/react";
-import { RAFT_UI_COMPONENTS } from "@sprout/catalog-raft-ui";
+import { SproutView } from "@sprout/react/view";
+import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
 
-<Sprout
+<SproutView
+  messageId={messageId}
   source={jsxCode}
   streaming={isStreaming}
-  components={RAFT_UI_COMPONENTS}
+  catalog={RAFT_UI_V1_CATALOG}
+  actor={viewerActor}
+  snapshot={viewerSnapshot}
   theme="light"
-  sharedState={state}
-  onSharedStateChange={setState}
+  onSharedOp={(op) => submitOpToServer(op)}
   onDraft={(text) => setComposer(text)}
-  onSend={(payload) => submitToAgent(payload)}
   onOpenLink={(url) => window.open(url, "_blank", "noopener,noreferrer")}
 />;
 ```
 
-For static cards or chat history snapshots (zero QuickJS bytes loaded):
+For cached static cards or chat history snapshots (zero QuickJS bytes loaded):
 
 ```tsx
-import { SproutTree } from "@sprout/react/tree";
+import { SproutStaticView } from "@sprout/react/static";
 
-<SproutTree frame={savedFrame} components={RAFT_UI_COMPONENTS} readOnly />;
+<SproutStaticView frame={savedSnapshot} catalog={RAFT_UI_V1_CATALOG} readOnly />;
 ```
 
 ## Sandbox Host API
 
-Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useSharedState`, `useChatContext`, `useReducedMotion`) and the frozen `host` global are available without imports:
+Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useShared`, `useChatContext`, `useReducedMotion`, `useColorScheme`) and the frozen `host` global are available without imports:
 
+- `export const shared = { ... }` — declarative shared state (`field`, `perUser`, `set`, `list`, `counter`, `stage`) extracted statically at the file header
+- `export const wake = [...]` — explicit agent wake rules (default: quiet)
+- `useShared(name)` — read viewer-projected shared state and emit typed operations inside user event handlers
 - `host.chat.draft(text)` — fill the host composer so the reader can review/edit before sending
-- `host.chat.send({ text?, action?, data? })` — submit a visible reply (`text`) or quiet structured action (`action` + `data`) behind a host confirmation gate
 - `host.openLink(url)` — ask the host to open an `http(s)` URL
 
-Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useSharedState` writes; render, module, effect, and timer bodies can only update local state.
+Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useShared` writes; render, module, effect, and timer bodies can only update local state. See [`docs/allowlist.md`](docs/allowlist.md) for the full public HTML/CSS/SVG allowlist and host-owned UI boundaries.
 
 ## Development
 

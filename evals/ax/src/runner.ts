@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as oar from "@botiverse/oar";
-import type { SurfaceFrame, VNode } from "@sprout/core";
+import type { V2SurfaceFrame } from "@sprout/core";
+import type { VNode } from "@sprout/protocol";
 import { verifyQuickJS } from "./chromiumVerify";
 import type { SurfaceVerifier } from "./chromiumVerify";
 import { SUITE_A_CASES } from "./datasets/suiteA";
@@ -308,7 +309,7 @@ export function buildSuiteDSystemPrompt(variant: AblationVariant, c: SuiteDCase)
   return lines.join("\n");
 }
 
-function inspectSurfaceFrame(frame: SurfaceFrame | null): {
+function inspectSurfaceFrame(frame: V2SurfaceFrame | null): {
   tags: Set<string>;
   text: string;
   hasInteractiveEvent: boolean;
@@ -318,7 +319,8 @@ function inspectSurfaceFrame(frame: SurfaceFrame | null): {
   let hasInteractiveEvent = false;
   if (!frame) return { tags, text: "", hasInteractiveEvent };
 
-  const walk = (nodes: readonly VNode[]) => {
+  const walk = (nodes: readonly VNode[] | undefined) => {
+    if (!nodes) return;
     for (const node of nodes) {
       if (typeof node === "string") {
         textParts.push(node);
@@ -326,18 +328,23 @@ function inspectSurfaceFrame(frame: SurfaceFrame | null): {
       }
       tags.add(node.tag);
       if (node.events && Object.keys(node.events).length > 0) hasInteractiveEvent = true;
-      for (const k of ["value", "placeholder", "aria-label", "title", "alt"]) {
-        const v = node.props[k];
-        if (typeof v === "string" || typeof v === "number") textParts.push(String(v));
+      if (node.props) {
+        for (const k of ["value", "placeholder", "aria-label", "title", "alt", "label"]) {
+          const v = node.props[k];
+          if (typeof v === "string" || typeof v === "number") textParts.push(String(v));
+        }
       }
       walk(node.children);
+      if (node.slots) {
+        for (const slotNodes of Object.values(node.slots)) walk(slotNodes);
+      }
     }
   };
   walk(frame.root);
   return { tags, text: textParts.join(" "), hasInteractiveEvent };
 }
 
-function checkCSeedTaskPreserved(c: SuiteCSeedCase, fixedCode: string, frame: SurfaceFrame | null): boolean {
+function checkCSeedTaskPreserved(c: SuiteCSeedCase, fixedCode: string, frame: V2SurfaceFrame | null): boolean {
   const info = inspectSurfaceFrame(frame);
   const hasControl = c.requiredControlTags.some((t) => info.tags.has(t));
   const hasStructure = (c.requiredStructureTags ?? []).every((t) => info.tags.has(t));

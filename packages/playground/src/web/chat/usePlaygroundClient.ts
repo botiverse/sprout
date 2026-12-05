@@ -1,14 +1,21 @@
 /**
- * Live multi-chat client hook for @sprout/playground.
+ * Live multi-chat client hook for @sprout/playground (Sprout V2).
  * Manages initial /api/state hydration, WebSocket keepalive watchdog + reconnect,
- * foreground/online ping probes, streaming fallback polling, and chat CRUD mutations.
+ * foreground/online ping probes, streaming fallback polling, chat CRUD mutations,
+ * and authoritative V2 `SharedOpRequest` submission + broadcast snapshot reconciliation.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChatSendPayload, JsonValue } from "@sprout/react";
+import type {
+  ActorIdentity,
+  OpConflictDetail,
+  SharedOpRequest,
+  SharedSnapshot,
+  SproutOpRejectCode,
+} from "@sprout/protocol";
 import {
+  applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
-  applyChatSurfaceState,
   mergeChatsSnapshot,
   removeChat,
   upsertChat,
@@ -28,6 +35,10 @@ export interface ConnectionInfo {
   hasToken: boolean;
 }
 
+export type SubmitOpResponse =
+  | { readonly ok: true; readonly snapshot: SharedSnapshot; readonly wakeMessage?: WireMessage }
+  | { readonly ok: false; readonly code: SproutOpRejectCode; readonly message?: string; readonly conflict?: OpConflictDetail };
+
 export interface PlaygroundClient {
   chats: WireChat[];
   loaded: boolean;
@@ -40,12 +51,16 @@ export interface PlaygroundClient {
     body: { text: string; author: string; delivery: "stream" | "oneshot"; designSystem: ChatDesignSystemId },
   ): Promise<{ chatTitle?: string; userMessage?: WireMessage; assistantMessage?: WireMessage }>;
   stopTurn(chatId: string): Promise<void>;
-  syncSurfaceState(chatId: string, surfaceId: string, next: Record<string, JsonValue>): void;
-  sendSurfaceAction(
+  submitSurfaceOp(
     chatId: string,
     surfaceId: string,
-    payload: ChatSendPayload & { author: string; designSystem: ChatDesignSystemId },
-  ): Promise<void>;
+    payload: {
+      op: SharedOpRequest;
+      actor: ActorIdentity & { name: string };
+      designSystem: ChatDesignSystemId;
+      source?: string;
+    },
+  ): Promise<SubmitOpResponse>;
 }
 
 export function usePlaygroundClient(token: string): PlaygroundClient {
@@ -149,7 +164,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           status?: WireMessage["status"];
           error?: string;
           surfaceId?: string;
-          state?: Record<string, JsonValue>;
+          snapshot?: SharedSnapshot;
         };
         if (event.type === "hello" && Array.isArray(event.chats)) {
           applySnapshot({
@@ -169,8 +184,8 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           setChats((prev) => applyChatChunk(prev, event.chatId!, event.id!, event.delta!, event.offset));
         } else if (event.type === "done" && event.chatId && event.id) {
           setChats((prev) => applyChatDone(prev, event.chatId!, event.id!, event.status, event.error, event.content));
-        } else if (event.type === "state" && event.chatId && event.surfaceId && event.state) {
-          setChats((prev) => applyChatSurfaceState(prev, event.chatId!, event.surfaceId!, event.state!));
+        } else if (event.type === "surface_snapshot" && event.chatId && event.surfaceId && event.snapshot) {
+          setChats((prev) => applyChatCardSnapshot(prev, event.chatId!, event.surfaceId!, event.snapshot!));
         }
       };
 
@@ -367,40 +382,37 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     [authHeaders],
   );
 
-  const syncSurfaceState = useCallback(
-    (chatId: string, surfaceId: string, next: Record<string, JsonValue>) => {
-      setChats((prev) => applyChatSurfaceState(prev, chatId, surfaceId, next));
-      void fetch(`/api/chats/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/state`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ state: next }),
-      });
-    },
-    [authHeaders],
-  );
-
-  const sendSurfaceAction = useCallback(
+  const submitSurfaceOp = useCallback(
     async (
       chatId: string,
       surfaceId: string,
-      payload: ChatSendPayload & { author: string; designSystem: ChatDesignSystemId },
-    ) => {
+      payload: {
+        op: SharedOpRequest;
+        actor: ActorIdentity & { name: string };
+        designSystem: ChatDesignSystemId;
+        source?: string;
+      },
+    ): Promise<SubmitOpResponse> => {
       const res = await fetch(
-        `/api/chats/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/send`,
+        `/api/chats/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/op`,
         {
           method: "POST",
           headers: authHeaders,
           body: JSON.stringify(payload),
         },
       );
-      if (!res.ok) return;
-      const data = (await res.json()) as { userMessage?: WireMessage; assistantMessage?: WireMessage };
-      setChats((prev) => {
-        let next = prev;
-        if (data.userMessage) next = upsertChatMessage(next, chatId, data.userMessage);
-        if (data.assistantMessage) next = upsertChatMessage(next, chatId, data.assistantMessage);
-        return next;
-      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as SubmitOpResponse;
+      if (data.ok) {
+        setChats((prev) => {
+          let next = applyChatCardSnapshot(prev, chatId, surfaceId, data.snapshot);
+          if (data.wakeMessage) next = upsertChatMessage(next, chatId, data.wakeMessage);
+          return next;
+        });
+      }
+      return data;
     },
     [authHeaders],
   );
@@ -414,7 +426,6 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     deleteChat,
     sendMessage,
     stopTurn,
-    syncSurfaceState,
-    sendSurfaceAction,
+    submitSurfaceOp,
   };
 }

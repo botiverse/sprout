@@ -39,17 +39,21 @@ import {
   Switch,
   toast,
 } from "@botiverse/raft-ui";
-import { RAFT_UI_COMPONENTS } from "@sprout/catalog-raft-ui";
-import { Sprout, SproutTree } from "@sprout/react";
-import type { ChatSendPayload, ComponentMap, Diagnostic, JsonValue, SurfaceFrame } from "@sprout/react";
-import { DESIGN_SYSTEM_META, PIKA_COMPONENTS, PikaSurfaceHost } from "../pikaCatalog";
+import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
+import { createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
+import type { ActorIdentity, SharedOpRequest, SharedSnapshot, StaticTreeSnapshot } from "@sprout/protocol";
+import { SproutStaticView } from "@sprout/react/static";
+import { SproutView } from "@sprout/react/view";
+import type { SproutViewHandle } from "@sprout/react/view";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { StickToEnd } from "./chatSync";
 import type { WireChat, WireMessage } from "./chatSync";
 import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
-import type { PlaygroundClient } from "./usePlaygroundClient";
+import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
 interface ParsedSegment {
   kind: "text" | "sprout";
@@ -66,7 +70,7 @@ const SUGGESTIONS = [
 
 const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
 const EMPTY_MESSAGES: readonly WireMessage[] = [];
-const EMPTY_SURFACE_STATES: Record<string, Record<string, JsonValue>> = {};
+const EMPTY_CARD_SNAPSHOTS: Record<string, SharedSnapshot> = {};
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
@@ -94,22 +98,16 @@ function parseMessageContent(text: string): ParsedSegment[] {
   return segments;
 }
 
-function componentsFor(ds: DesignSystemId): ComponentMap | undefined {
-  if (ds === "pika") return PIKA_COMPONENTS;
-  if (ds === "open") return undefined;
-  return RAFT_UI_COMPONENTS;
-}
-
 function SproutCardBlock({
   surfaceId,
   source,
   designSystem,
   building,
   tolerantStreaming,
-  sharedState,
-  onSharedStateChange,
+  actor,
+  storedSnapshot,
+  onSubmitOp,
   onDraft,
-  onSend,
   onOpenLink,
 }: {
   surfaceId: string;
@@ -117,27 +115,74 @@ function SproutCardBlock({
   designSystem: DesignSystemId;
   building: boolean;
   tolerantStreaming: boolean;
-  sharedState?: Record<string, JsonValue>;
-  onSharedStateChange(next: Record<string, JsonValue>): void;
+  actor: ActorIdentity;
+  storedSnapshot?: SharedSnapshot;
+  onSubmitOp(op: SharedOpRequest): Promise<SubmitOpResponse>;
   onDraft(text: string): void;
-  onSend(payload: ChatSendPayload): void;
   onOpenLink(url: string): void;
 }): ReactNode {
-  const [frame, setFrame] = useState<SurfaceFrame | null>(null);
+  const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
+  const [staticSnap, setStaticSnap] = useState<StaticTreeSnapshot | null>(null);
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [showSnapshot, setShowSnapshot] = useState(false);
-  const components = componentsFor(designSystem);
+  const viewRef = useRef<SproutViewHandle | null>(null);
+  const catalog = catalogForDesignSystem(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
 
+  const extracted = useMemo(() => extractSproutDeclaration(source), [source]);
+  const declaration = extracted.ok ? extracted.declaration : null;
+
+  const viewerSnapshot = useMemo(() => {
+    if (!declaration) return undefined;
+    const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+    return projectSnapshotForViewer(declaration.shared, base, {
+      viewerId: actor.actorId,
+      isAuthor: actor.isAuthor,
+      isAgent: actor.isAgent,
+    });
+  }, [actor, declaration, storedSnapshot]);
+
+  const handleSharedOp = useCallback(
+    async (wireOp: SharedOpRequest) => {
+      try {
+        const res = await onSubmitOp(wireOp);
+        if (res.ok) {
+          const nextViewer = declaration
+            ? projectSnapshotForViewer(declaration.shared, res.snapshot, {
+                viewerId: actor.actorId,
+                isAuthor: actor.isAuthor,
+                isAgent: actor.isAgent,
+              })
+            : undefined;
+          viewRef.current?.confirmSharedOp(wireOp.opId, nextViewer);
+        } else {
+          viewRef.current?.rejectSharedOp(wireOp.opId, res.code, res.message, res.conflict);
+        }
+      } catch (err) {
+        viewRef.current?.failSharedOpTransport(
+          wireOp.opId,
+          err instanceof Error ? err.message : "Network error",
+        );
+      }
+    },
+    [actor, declaration, onSubmitOp],
+  );
+
   const cardNode = (
-    <Sprout
+    <SproutView
+      ref={viewRef}
+      messageId={surfaceId}
       source={source}
       streaming={tolerantStreaming}
-      components={components}
-      sharedState={sharedState}
-      onSharedStateChange={onSharedStateChange}
+      catalog={catalog}
+      actor={actor}
+      snapshot={viewerSnapshot}
+      declaration={declaration}
+      hydrateMode="eager"
+      onSharedOp={(wireOp) => {
+        void handleSharedOp(wireOp);
+      }}
       onDraft={onDraft}
-      onSend={onSend}
       onOpenLink={onOpenLink}
       label={
         <span className="chat-frame-label">
@@ -147,17 +192,19 @@ function SproutCardBlock({
         </span>
       }
       onFrame={setFrame}
+      onStaticSnapshot={setStaticSnap}
       onDiagnostics={setDiagnostics}
     />
   );
 
   const snapshotNode =
-    showSnapshot && frame ? (
-      <SproutTree
-        frame={frame}
-        components={components}
+    showSnapshot && (staticSnap || frame) ? (
+      <SproutStaticView
+        snapshot={staticSnap}
+        frame={staticSnap ? null : frame}
+        catalog={catalog}
         readOnly
-        label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/tree)`}
+        label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/static)`}
       />
     ) : null;
 
@@ -259,10 +306,19 @@ export function ChannelPane({
   onChangeDesignSystem,
 }: ChannelPaneProps): ReactNode {
   const actorName = role === "you" ? "You" : "Teammate";
+  const actor = useMemo<ActorIdentity>(
+    () => ({
+      actorId: role === "you" ? "u_you" : "u_mate",
+      isAuthor: role === "you",
+      isChannelMember: true,
+      isAgent: false,
+    }),
+    [role],
+  );
   const chatId = chat?.id ?? "";
   const designSystem: DesignSystemId = chat?.designSystem ?? "raft-ui";
   const messages = chat?.messages ?? EMPTY_MESSAGES;
-  const surfaceStates = chat?.surfaceStates ?? EMPTY_SURFACE_STATES;
+  const cardSnapshots = chat?.cardSnapshots ?? EMPTY_CARD_SNAPSHOTS;
 
   const [optimistic, setOptimistic] = useState<{ chatId: string; user: WireMessage; assistant: WireMessage } | null>(null);
   const [draft, setDraft] = useState("");
@@ -427,7 +483,7 @@ export function ChannelPane({
       {split ? (
         <div className="chat-pane-title">
           <b>{actorName}</b>
-          <span>Separate live client — shared state and messages stay in sync</span>
+          <span>Separate live client — shared V2 ops and messages stay in sync</span>
         </div>
       ) : null}
 
@@ -452,7 +508,7 @@ export function ChannelPane({
                   </EmptyStateIcon>
                   <EmptyStateTitle>{chat?.title && chat.title !== "New chat" ? chat.title : "Start a new chat"}</EmptyStateTitle>
                   <EmptyStateDescription>
-                    Ask for any interactive card, dashboard, or mini-tool — Sprout renders safe HTML/CSS/SVG + your chosen host design system right inside the reply.
+                    Ask for any interactive card, dashboard, or mini-tool — Sprout V2 renders safe HTML/CSS/SVG + your chosen host design system right inside the reply.
                   </EmptyStateDescription>
                   {onChangeDesignSystem ? (
                     <div className="chat-empty-ds" role="group" aria-label="Host Design System">
@@ -556,7 +612,7 @@ export function ChannelPane({
                           <div className="chat-context">
                             <ReplyIcon width={13} height={13} />
                             <span>
-                              Reply to <q>{m.actionContext.action}</q>, pressed by {m.actionContext.actor}
+                              Reply to <q>{m.actionContext.action}</q>, triggered by {m.actionContext.actor}
                             </span>
                           </div>
                         ) : null}
@@ -592,20 +648,23 @@ export function ChannelPane({
                               designSystem={m.designSystem ?? "raft-ui"}
                               building={open && !seg.closed}
                               tolerantStreaming={open || !seg.closed}
-                              sharedState={surfaceStates[`${m.id}-${idx}`]}
-                              onSharedStateChange={(next) => client.syncSurfaceState(chatId, `${m.id}-${idx}`, next)}
-                              onDraft={handleDraftFromSurface}
-                              onSend={(payload) => {
-                                stickRef.current.stuck = true;
-                                setAtBottom(true);
-                                void client
-                                  .sendSurfaceAction(chatId, `${m.id}-${idx}`, {
-                                    ...payload,
-                                    author: actorName,
-                                    designSystem: m.designSystem ?? "raft-ui",
-                                  })
-                                  .then(() => scrollToEnd());
+                              actor={actor}
+                              storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
+                              onSubmitOp={async (op) => {
+                                const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
+                                  op,
+                                  actor: { ...actor, name: actorName },
+                                  designSystem: m.designSystem ?? "raft-ui",
+                                  source: seg.content,
+                                });
+                                if (res.ok && res.wakeMessage) {
+                                  stickRef.current.stuck = true;
+                                  setAtBottom(true);
+                                  scrollToEnd();
+                                }
+                                return res;
                               }}
+                              onDraft={handleDraftFromSurface}
                               onOpenLink={(url) => setPendingLink({ url, from: "guest" })}
                             />
                           ),
@@ -758,7 +817,7 @@ export function ChannelPane({
                 Reconnecting to playground server…
               </>
             ) : client.conn.provider === "scripted" ? (
-              <span>Scripted server (no model): try asking for a lunch poll or CSS Grid latency dashboard.</span>
+              <span>Scripted V2 server (no model): try asking for a lunch poll or CSS Grid latency dashboard.</span>
             ) : (
               <span>
                 Enter to send · Shift+Enter for a new line · {DESIGN_SYSTEM_META[designSystem].label}

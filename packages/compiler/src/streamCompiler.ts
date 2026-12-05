@@ -263,9 +263,9 @@ export class StreamCompiler {
         };
       });
     } catch (err) {
+      const hadFrozen = this.frozenCount > 0 || reset;
+      this.reset();
       if (isCompileBudgetError(err) || err instanceof RangeError) {
-        const hadFrozen = this.frozenCount > 0 || reset;
-        this.reset();
         return {
           code: "",
           appended: [],

@@ -581,9 +581,17 @@ function accessedNames(from: number, to: number): string[] {
   return [...names];
 }
 
+function hasNewlineBetween(start: number, end: number): boolean {
+  for (let k = start; k < end; k++) {
+    if (src.charCodeAt(k) === 10) return true;
+  }
+  return false;
+}
+
 function skipToken(t: Token): void {
   // Leaving a token out must not join two lines into one statement.
-  if (src.indexOf("\n", last) !== -1 && src.lastIndexOf("\n", t.start) >= last) pushOut("\n");
+  // Scan only [last, t.start) so disjoint token gaps stay strictly O(n) total across the file.
+  if (t.start > last && hasNewlineBetween(last, t.start)) pushOut("\n");
   last = t.end;
   i++;
 }

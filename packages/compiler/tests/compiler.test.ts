@@ -198,6 +198,28 @@ describe("@sprout/compiler V2", () => {
       expect(b.code + b.cells.map((c) => c.code).join("")).toContain('"Omega"');
       expect(b.code + b.cells.map((c) => c.code).join("")).not.toContain('"Alpha"');
     }
+
+    // Recovery after a failed update: S1 valid -> S2 non-append edit with closed JSX + mid-file
+    // SyntaxError -> S3 = S1 + valid append must NOT stay wedged on stale ElementMemo/state.
+    for (const cellsOpt of [null, {}] as const) {
+      const scRecover = new StreamCompiler(true, cellsOpt);
+      const s1 =
+        'export default function A() { return <Stack><Row><Text>one</Text><Badge>1</Badge></Row><Row>';
+      const r1 = scRecover.update(s1);
+      expect(r1.hasDefault).toBe(true);
+      expect(isValidJs(r1.code)).toBe(true);
+
+      const s2Bad =
+        'export default function A() { const x = <Row><Text>two</Text><Badge>2</Badge></Row>; const broken = ) + 1; return x; }';
+      expect(() => scRecover.update(s2Bad)).toThrow(SyntaxError);
+
+      const s3 = `${s1}<Text>three</Text><Badge>3</Badge></Row></Stack>; }`;
+      const r3 = scRecover.update(s3);
+      const freshR3 = new StreamCompiler(true, cellsOpt).update(s3);
+      expect(r3.code).toBe(freshR3.code);
+      expect(r3.hasDefault).toBe(true);
+      expect(isValidJs(r3.code)).toBe(true);
+    }
   });
 
   it("stays bounded on 510 KB adversarial streaming inputs and enforces the 512 KB cap", () => {
@@ -221,6 +243,24 @@ describe("@sprout/compiler V2", () => {
         threwSyntax = err instanceof SyntaxError;
         expect(threwSyntax, `${label}: unexpected error ${String(err)}`).toBe(true);
       }
+    }
+
+    // 512 KB single-line type union (`skipToken` must stay strictly O(n), never scanning to EOF
+    // on every skipped type token): must complete linearly in bounded output or hit compile budget.
+    const singleLineUnion = `let b: ${"A|".repeat(255_950)}A = 1; export default function F() { return <Text>{b}</Text>; }\n`;
+    expect(singleLineUnion.length).toBeGreaterThan(500_000);
+    expect(singleLineUnion.length).toBeLessThanOrEqual(512_000);
+    try {
+      const strictOut = compileStrict(singleLineUnion);
+      expect(strictOut).toContain("let b = 1;");
+      expect(strictOut).toContain("exports.default = F;");
+    } catch (err) {
+      expect(isCompileBudgetError(err)).toBe(true);
+    }
+    const streamUnion = new StreamCompiler().update(singleLineUnion);
+    expect(streamUnion.code.length).toBeLessThanOrEqual(64_000);
+    if (streamUnion.code.length > 0) {
+      expect(streamUnion.code).toContain("let b = 1;");
     }
 
     // Inputs exceeding the 512 KB cap are rejected immediately before touching the parser.

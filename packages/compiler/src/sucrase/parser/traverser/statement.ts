@@ -60,12 +60,14 @@ import {type TokenType, TokenType as tt} from "../tokenizer/types";
 import {charCodes} from "../util/charcodes";
 import {
   dropFrom,
+  getIncompleteRestorePos,
   getNextContextId,
   input,
   isFlowEnabled,
   isIncompleteError,
   isTypeScriptEnabled,
   realLength,
+  setIncompleteRestorePos,
   state,
   tolerant,
 } from "./base";
@@ -130,12 +132,18 @@ export function parseStatement(declaration: boolean): void {
   const start = state.start;
   const scopeDepth = state.scopeDepth;
   const isType = state.isType;
-  parseStatementStrict(declaration);
-  if (isIncompleteError()) {
-    dropFrom(tokensLength, scopesLength, start, scopeDepth, isType);
-    nextToken();
-    // Where a statement is required (the body of an `if`), an empty one takes its place.
-    if (!declaration && synthesize(";")) next();
+  const prevIncompleteRestorePos = getIncompleteRestorePos();
+  setIncompleteRestorePos(-1);
+  try {
+    parseStatementStrict(declaration);
+    if (isIncompleteError()) {
+      dropFrom(tokensLength, scopesLength, start, scopeDepth, isType);
+      nextToken();
+      // Where a statement is required (the body of an `if`), an empty one takes its place.
+      if (!declaration && synthesize(";")) next();
+    }
+  } finally {
+    setIncompleteRestorePos(prevIncompleteRestorePos);
   }
 }
 

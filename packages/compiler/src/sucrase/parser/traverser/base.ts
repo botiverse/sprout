@@ -58,6 +58,7 @@ export function initParser(
   nextContextId = 1;
   tolerant = false;
   elementMemo = null;
+  incompleteRestorePos = -1;
   realLength = inputCode.length;
   isJSXEnabled = isJSXEnabledArg;
   isTypeScriptEnabled = isTypeScriptEnabledArg;
@@ -81,6 +82,12 @@ export let tolerant = false;
 export let realLength = 0;
 /** How many more synthetic pieces this parse may write (ends a runaway completion). */
 let synthBudget = 0;
+/**
+ * Earliest snapshot start where a speculative parse branch reached EOF cleanly before
+ * being abandoned (e.g. a typed arrow return annotation `: T` awaiting `=>`). A fallback
+ * error at or after this position still represents an incomplete prefix, not a real syntax error.
+ */
+let incompleteRestorePos = -1;
 
 const SYNTH_BUDGET = 4096;
 
@@ -94,6 +101,22 @@ export function initTolerantParser(inputCode: string, existingState: State | nul
   tolerant = true;
   realLength = inputCode.length;
   synthBudget = SYNTH_BUDGET;
+  incompleteRestorePos = -1;
+}
+
+export function noteIncompleteRestore(pos: number): void {
+  if (!tolerant) return;
+  if (incompleteRestorePos === -1 || pos < incompleteRestorePos) {
+    incompleteRestorePos = pos;
+  }
+}
+
+export function getIncompleteRestorePos(): number {
+  return incompleteRestorePos;
+}
+
+export function setIncompleteRestorePos(pos: number): void {
+  incompleteRestorePos = pos;
 }
 
 /**
@@ -142,6 +165,7 @@ export function isIncompleteError(): boolean {
   if (!tolerant || state.error === null) return false;
   const pos: number = (state.error as any).pos;
   if (pos >= realLength) return true;
+  if (incompleteRestorePos !== -1 && pos >= incompleteRestorePos) return true;
   // An operator that is still being typed (`..` of `...`) fails just before the end.
   if (pos < realLength - 3) return false;
   for (let i = pos; i < realLength; i++) {
@@ -161,6 +185,7 @@ export function dropFrom(tokensLength: number, scopesLength: number, start: numb
   state.scopes.length = scopesLength;
   truncateInput(start);
   state.error = null;
+  incompleteRestorePos = -1;
   state.scopeDepth = scopeDepth;
   state.isType = isType;
   state.potentialArrowAt = -1;

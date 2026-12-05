@@ -1,6 +1,6 @@
 import {checkRestore} from "../../../budget";
 import type {Token} from "./index";
-import {dropSyntheticAfter, input} from "../traverser/base";
+import {dropSyntheticAfter, input, isIncompleteError, noteIncompleteRestore} from "../traverser/base";
 import {ContextualKeyword} from "./keywords";
 import {type TokenType, TokenType as tt} from "./types";
 
@@ -94,6 +94,9 @@ export default class State {
 
   restoreFromSnapshot(snapshot: StateSnapshot): void {
     checkRestore();
+    if (isIncompleteError()) {
+      noteIncompleteRestore(snapshot.start);
+    }
     this.potentialArrowAt = snapshot.potentialArrowAt;
     this.noAnonFunctionType = snapshot.noAnonFunctionType;
     this.inDisallowConditionalTypesContext = snapshot.inDisallowConditionalTypesContext;

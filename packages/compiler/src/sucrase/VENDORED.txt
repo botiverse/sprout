@@ -25,6 +25,9 @@ Changed against upstream (about 40 places; search the files for "olerant", atInp
   compile budgets (`checkRestore()` in `restoreFromSnapshot`, `checkToken()` in
   `nextToken` / `nextTemplateToken`) so adversarial parser backtracking or token work
   fails fast with `COMPILE_BUDGET_EXCEEDED` without wall-clock gating; `tolerant.ts`
-  clears `elementMemo` in `finally`.
+  clears `elementMemo` in `finally`; `traverser/base.ts` + `tokenizer/state.ts` +
+  `traverser/statement.ts` remember speculative EOF restores (`incompleteRestorePos`) so
+  incomplete typed/generic arrow return annotations (`<T,>(v: T): T`, `(v: number): number`,
+  `async <T,>(v: T): Promise<T>`) drop cleanly instead of throwing mid-stream.
 With tolerant mode off (parser/index.ts `parse`, parser/tolerant.ts `parseStrict`) the
 parser behaves as upstream's.

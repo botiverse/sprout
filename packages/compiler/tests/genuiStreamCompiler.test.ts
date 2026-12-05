@@ -5,6 +5,7 @@ const SOURCES: Record<string, string> = {
   counter: `export default function Counter() { const [n, setN] = useState(0); return <div className="box"><button onClick={() => setN(n + 1)}>{n}</button></div>; }`,
   poll: `const OPTIONS = ["A", "B"];\nexport default function Poll() { const [v, setV] = useSharedState("v", [1, 2]); return <section>{OPTIONS.map((o, i) => <button key={o} onClick={() => setV(v.map((x, j) => j === i ? x + 1 : x))}>{o}: {v[i]}</button>)}</section>; }`,
   styled: `export default function Card() { const [open, setOpen] = useState(true); return <div><style>{".card { display: grid; gap: 8px; }"}</style>{open ? <p>Hello &amp; welcome</p> : null}</div>; }`,
+  typedArrows: `const id = <T,>(v: T): T => v;\nconst double = (n: number): number => n * 2;\nconst fetchVal = async <T,>(v: T): Promise<T> => v;\nexport default function Typed() {\n  const x = ok ? (double(1)) : (id(2));\n  return <Card><Text>{x}</Text>{((v: number): number => v + 1)(x)}</Card>;\n}`,
 };
 
 /** The syntax check of a real engine, in the wrapper the sandbox puts around the code. */
@@ -68,6 +69,8 @@ describe("compileTolerant: what is completed and what is dropped", () => {
 
   it("throws for a syntax error that is not at the end", () => {
     expect(() => compileTolerant("const a = ) + 1;\nconst b = <Stack>")).toThrow(SyntaxError);
+    expect(() => compileTolerant("const f = <T,>(v: T): T + 1;\nconst c = 2;")).toThrow(SyntaxError);
+    expect(() => compileTolerant("const a = ok ? (b) : ) + 1;\nconst c = 2;")).toThrow(SyntaxError);
   });
 
   it("strict mode completes nothing", () => {

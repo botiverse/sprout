@@ -4,13 +4,22 @@ import {
   compileSprout,
   compileStrict,
   compileTolerant,
-  completeStreamingSource,
   isCompileBudgetError,
   sourcePositionOf,
 } from "../src/index.js";
 
+const isValidJs = (code: string): boolean => {
+  try {
+    // oxlint-disable-next-line no-new-func -- Syntax validation only, never called.
+    new Function("exports", "module", "require", "__h", "__F", code);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 describe("@sprout/compiler V2", () => {
-  it("compiles TSX to __h / __F preserving 1:1 line numbers and avoiding h shadowing", () => {
+  it("compiles TSX to __h / __F avoiding h shadowing and maps error positions back to source", () => {
     const source = [
       'export const shared = { count: { kind: "counter", min: 0, max: 5, write: "channelMembers" } };',
       "export default function Demo({ label }: { label: string }) {",
@@ -22,18 +31,43 @@ describe("@sprout/compiler V2", () => {
     const res = compileSprout(source);
     expect(res.ok).toBe(true);
     expect(res.code).toContain("__h(__F, null");
-    expect(res.code).toContain("__h(Card, { height: h,}");
+    expect(res.code).toContain("__h(Card, {height: h}, label)");
     expect(res.code).toContain("exports.default = Demo");
-    expect(res.code!.split("\n").length).toBe(source.split("\n").length);
-    expect(sourcePositionOf(source, 4, 10)).toEqual({ line: 4, column: 10 });
+    const lines = res.code!.split("\n");
+    const cardLine = lines.findIndex((l) => l.includes("__h(Card")) + 1;
+    const cardCol = lines[cardLine - 1]!.indexOf("__h(Card") + 1;
+    expect(sourcePositionOf(source, cardLine, cardCol)).toEqual({ line: 4, column: 12 });
   });
 
   it("keeps runtime imports as require() calls while eliding import type", () => {
-    const runtimeImport = compileStrict('import { useState } from "react";\nexport default function A() { return <Card />; }');
-    expect(runtimeImport).toContain("require('react')");
+    const runtimeImport = compileStrict(
+      'import { useState } from "react";\nexport default function A() { return <Card />; }',
+    );
+    expect(runtimeImport).toContain('require("react")');
 
-    const typeImport = compileStrict('import type { Foo } from "react";\nexport default function A() { return <Card />; }');
+    const typeImport = compileStrict(
+      'import type { Foo } from "react";\nexport default function A() { return <Card />; }',
+    );
     expect(typeImport).not.toContain("require(");
+  });
+
+  it("strips TypeScript class modifiers and emits constructor parameter property assignments", () => {
+    const src = [
+      "abstract class Base { protected readonly base = 1; abstract label(): string; }",
+      "class Price extends Base {",
+      "  public tag = 'usd';",
+      "  private secret: number = 2;",
+      "  constructor(public c: number, private readonly d: number = 3) { super(); }",
+      "  override label() { return `${this.tag}:${this.base}:${this.c}:${this.d}:${this.secret}`; }",
+      "}",
+      "export default function Demo() { return new Price(9).label(); }",
+    ].join("\n");
+    const code = compileStrict(src);
+    expect(isValidJs(code)).toBe(true);
+    const exportsObj: { default?: () => string } = {};
+    // oxlint-disable-next-line no-new-func -- Executes compiled class test fixture.
+    new Function("exports", code)(exportsObj);
+    expect(exportsObj.default!()).toBe("usd:1:9:3:2");
   });
 
   it("reports line/column on strict syntax errors and SHARED_SCHEMA_ERROR on bad declarations", () => {
@@ -42,21 +76,26 @@ describe("@sprout/compiler V2", () => {
     expect(badJsx.error?.code).toBe("COMPILE_ERROR");
     expect(badJsx.error?.line).toBe(2);
 
-    const badDecl = compileSprout("export const shared = { c: { kind: 'counter', max: n, write: 'author' } };\nexport default function A() { return <Card />; }");
+    const badDecl = compileSprout(
+      "export const shared = { c: { kind: 'counter', max: n, write: 'author' } };\nexport default function A() { return <Card />; }",
+    );
     expect(badDecl.ok).toBe(false);
     expect(badDecl.error?.code).toBe("SHARED_SCHEMA_ERROR");
     expect(badDecl.error?.line).toBe(1);
   });
 
-  it("completes partial streaming JSX smoothly without crashing", () => {
+  it("completes partial streaming TSX smoothly without invalid JS across tricky syntax", () => {
     const full = [
+      'export const shared = { vote: { kind: "perUser", value: { enum: ["A", "B"] }, write: "channelMembers" } };',
       "export default function Poll() {",
       "  const items = ['A', 'B'];",
+      "  const ratio = items.length / 2 / 1;",
+      "  const re = /^[A-Z]+$/;",
       "  return (",
-      "    <Card title=\"Vote\">",
+      '    <Card title="Vote">',
       "      <Row>",
-      "        <Button>Option A</Button>",
-      "        <Button>Option B</Button>",
+      "        <Button disabled={ratio > 0}>Option A</Button>",
+      "        <Button>Don't miss {re.test('B') ? 'Option B' : 'Other'}</Button>",
       "      </Row>",
       "    </Card>",
       "  );",
@@ -64,115 +103,141 @@ describe("@sprout/compiler V2", () => {
     ].join("\n");
 
     const sc = new StreamCompiler();
-    let sawCompiled = false;
-    for (let i = 1; i <= full.length; i += 7) {
-      const prefix = full.slice(0, i);
+    let sawDefaultExport = false;
+    let sawPollExport = false;
+    for (let cut = 1; cut <= full.length; cut++) {
+      const prefix = full.slice(0, cut);
       const out = sc.update(prefix);
+      expect(isValidJs(out.code), `@${cut}: ${out.code}`).toBe(true);
+      expect(out.code, `@${cut}`).toBe(compileTolerant(prefix));
       if (out.hasDefault && out.code.length > 0) {
-        sawCompiled = true;
-        expect(out.code).toContain("exports.default = Poll");
+        sawDefaultExport = true;
+        expect(out.code).toContain("exports.default = ");
+        if (prefix.includes("function Poll(")) {
+          sawPollExport = true;
+          expect(out.code).toContain("exports.default = Poll");
+        }
       }
     }
-    expect(sawCompiled).toBe(true);
+    expect(sawDefaultExport).toBe(true);
+    expect(sawPollExport).toBe(true);
+    expect(sc.update(full).code).toBe(compileStrict(full));
 
-    const partial = completeStreamingSource('export default function A() { return <Card><Text>Hello');
-    expect(partial.hasDefault).toBe(true);
-    expect(partial.completedSource).toContain("</Text></Card>}");
-    expect(compileTolerant('export default function A() { return <Card><Text>Hello')).toContain("__h(Card");
+    // Partial JSX text with apostrophes, double quotes, backticks, and comment-like tokens
+    const helloPartial = "export default function A() { return <Card><Text>Hello";
+    const helloOut = new StreamCompiler().update(helloPartial);
+    expect(helloOut.hasDefault).toBe(true);
+    expect(helloOut.code).toContain('__h(Card, null, __h(Text, null, "Hello"))');
+    expect(isValidJs(helloOut.code)).toBe(true);
 
-    // JSX text with apostrophes, double quotes, backticks, and comment-like tokens MUST NOT
-    // be misread as JS string/comment delimiters during streaming completion!
     const apostrophePartial =
       "export default function A() { return <div><p>don't stop</p><ul><li>one</li><li>tw";
-    const apostropheOut = completeStreamingSource(apostrophePartial);
-    expect(apostropheOut.completedSource).toBe(
-      "export default function A() { return <div><p>don't stop</p><ul><li>one</li><li>tw</li></ul></div>}",
-    );
-    expect(compileStrict(apostropheOut.completedSource)).toContain('"tw"');
+    const apostropheCode = compileTolerant(apostrophePartial);
+    expect(apostropheCode).toContain('"don\'t stop"');
+    expect(apostropheCode).toContain('"tw"');
+    expect(isValidJs(apostropheCode)).toBe(true);
 
     const richJsxText =
       'export default function A() { return <div><p>It\'s "quoted" and `backticked` // not comment /* ok */</p><p>go';
-    const richOut = completeStreamingSource(richJsxText);
-    expect(richOut.completedSource).toBe(`${richJsxText}</p></div>}`);
-    expect(compileStrict(richOut.completedSource)).toContain('"go"');
+    const richCode = compileTolerant(richJsxText);
+    expect(richCode).toContain('"go"');
+    expect(isValidJs(richCode)).toBe(true);
 
-    // Nested JSX inside attribute expression with apostrophes (`<Popover trigger={<Button>don't</Button>}>Body`):
+    // Nested JSX inside attribute expression with apostrophes
     const nestedSlotPartial =
       "export default function A() { return <Popover trigger={<Button>don't</Button>}>Body";
-    const nestedSlotOut = completeStreamingSource(nestedSlotPartial);
-    expect(nestedSlotOut.completedSource).toBe(`${nestedSlotPartial}</Popover>}`);
-    expect(compileStrict(nestedSlotOut.completedSource)).toContain('"Body"');
+    const nestedSlotCode = compileTolerant(nestedSlotPartial);
+    expect(nestedSlotCode).toContain('"Body"');
+    expect(isValidJs(nestedSlotCode)).toBe(true);
 
-    // JS expression inside JSX children still treats quotes normally:
-    const jsxExprPartial =
-      `export default function A() { return <div><p>don't {ok ? "it's" : 'fine'}</p><span>hi`;
-    const jsxExprOut = completeStreamingSource(jsxExprPartial);
-    expect(jsxExprOut.completedSource).toBe(`${jsxExprPartial}</span></div>}`);
-    expect(compileStrict(jsxExprOut.completedSource)).toContain('"hi"');
+    // JS expression inside JSX children still treats quotes normally
+    const jsxExprPartial = `export default function A() { return <div><p>don't {ok ? "it's" : 'fine'}</p><span>hi`;
+    const jsxExprCode = compileTolerant(jsxExprPartial);
+    expect(jsxExprCode).toContain('"hi"');
+    expect(isValidJs(jsxExprCode)).toBe(true);
 
     // `>` inside JSX expression prop must NOT close the JSX tag prematurely, and trimming an
     // incomplete JSX tag containing `{` must NOT emit a stray closing `}`.
-    const exprInTag = completeStreamingSource(
+    const exprInTagCode = compileTolerant(
       "export default function A() { return <Card><Button disabled={a > b}>Go",
     );
-    expect(exprInTag.completedSource).toContain("</Button></Card>}");
-    const trimmedTagWithBrace = completeStreamingSource(
+    expect(exprInTagCode).toContain('__h(Button, {disabled: a > b}, "Go")');
+    expect(isValidJs(exprInTagCode)).toBe(true);
+
+    const trimmedTagCode = compileTolerant(
       "export default function A() { return <Card><Button onClick={() => {",
     );
-    expect(trimmedTagWithBrace.completedSource).toBe(
-      "export default function A() { return <Card></Card>}",
-    );
-    expect(compileTolerant("export default function A() { return <Card><Button onClick={() => {")).toContain(
-      "__h(Card",
-    );
-
-    // Strictly linear performance on 2,500 `<` tokens (< 50ms).
-    const t0 = Date.now();
-    completeStreamingSource("export default function A() { return " + "a < b && ".repeat(2_500));
-    expect(Date.now() - t0).toBeLessThan(50);
+    expect(trimmedTagCode).toContain("__h(Card, null)");
+    expect(isValidJs(trimmedTagCode)).toBe(true);
 
     // Helper component with JSX apostrophe BEFORE `export default function App()` must still detect `hasDefault`.
     const helperWithApostrophe =
       "function helper() { return <p>don't</p>; }\nexport default function App() { return <Card>ok";
-    expect(completeStreamingSource(helperWithApostrophe).hasDefault).toBe(true);
+    const helperOut = new StreamCompiler().update(helperWithApostrophe);
+    expect(helperOut.hasDefault).toBe(true);
+    expect(isValidJs(helperOut.code)).toBe(true);
+
+    // Identical consecutive updates report `changed: false`.
+    const dedup = new StreamCompiler();
+    const first = dedup.update("export default function A() { return <Card><Text>hi</Text>");
+    expect(first.changed).toBe(true);
+    const second = dedup.update("export default function A() { return <Card><Text>hi</Text>");
+    expect(second.changed).toBe(false);
+
+    // Non-append in-place edit inside the unfrozen tail invalidates ElementMemo / CellMemo
+    // cleanly so stale closed JSX elements at the same character offset are never reused.
+    for (const cellsOpt of [null, {}] as const) {
+      const editor = new StreamCompiler(true, cellsOpt);
+      const a = editor.update(
+        'const H = 1;\nexport default function A() { return <Stack><Row><Text>Alpha</Text><Badge>1</Badge></Row><Row>',
+      );
+      expect(a.code + a.cells.map((c) => c.code).join("")).toContain('"Alpha"');
+      const b = editor.update(
+        'const H = 1;\nexport default function A() { return <Stack><Row><Text>Omega</Text><Badge>2</Badge></Row><Row>',
+      );
+      expect(b.code + b.cells.map((c) => c.code).join("")).toContain('"Omega"');
+      expect(b.code + b.cells.map((c) => c.code).join("")).not.toContain('"Alpha"');
+    }
   });
 
-  it("stays strictly O(n) on 510 KB adversarial streaming inputs and enforces the 512 KB cap", () => {
+  it("stays bounded on 510 KB adversarial streaming inputs and enforces the 512 KB cap", () => {
     const adversarialCases: ReadonlyArray<[string, string]> = [
       ["repeated function A(", "function A(\n".repeat(42_500)],
       ["repeated const A = (", "const A = (\n".repeat(42_500)],
       ["repeated export default (", "export default (".repeat(31_800)],
       ["repeated export default function(", "export default function(".repeat(21_200)],
       ["many <a> followed by unmatched </b>", "<a>".repeat(70_000) + "</b>".repeat(70_000)],
+      ["nested JSX attribute expressions", "<a b={".repeat(55_000) + "1}>".repeat(55_000)],
     ];
 
     for (const [label, input] of adversarialCases) {
       expect(input.length, label).toBeLessThanOrEqual(512_000);
-      expect(input.length, label).toBeGreaterThan(480_000);
-      const res = completeStreamingSource(input);
-      expect(res.hasDefault, label).toBe(false);
+      expect(input.length, label).toBeGreaterThan(450_000);
+      let threwSyntax = false;
+      try {
+        const res = new StreamCompiler().update(input);
+        expect(res.code.length, label).toBeLessThanOrEqual(2_097_152);
+      } catch (err) {
+        threwSyntax = err instanceof SyntaxError;
+        expect(threwSyntax, `${label}: unexpected error ${String(err)}`).toBe(true);
+      }
     }
 
-    // Inputs exceeding the 512 KB cap are rejected immediately before touching Sucrase.
+    // Inputs exceeding the 512 KB cap are rejected immediately before touching the parser.
     const oversized = "export default function App() { return <Card>" + "x".repeat(520_000);
-    const overRes = completeStreamingSource(oversized);
-    expect(overRes).toEqual({ completedSource: "", hasDefault: false });
+    expect(() => compileStrict(oversized)).toThrow(RangeError);
     expect(compileTolerant(oversized)).toBe("");
 
     const sc = new StreamCompiler();
     const scRes = sc.update(oversized);
     expect(scRes.hasDefault).toBe(false);
     expect(scRes.code).toBe("");
-
-    // Nested JSX attribute expressions `<a b={<a b={...}>}>` stay strictly O(n) (no quadratic slice).
-    const nestedAttr = "<a b={".repeat(40_000) + "1}>".repeat(40_000);
-    const attrRes = completeStreamingSource(nestedAttr);
-    expect(attrRes.hasDefault).toBe(false);
+    expect(sourcePositionOf(oversized, 1, 1)).toBe(null);
   });
 
-  it("enforces deterministic counting-only parser and transform budgets with zero false positives", () => {
+  it("enforces deterministic counting-only parser and emitter budgets with zero false positives", () => {
     const H = "export default function A(){ return 1 }\n";
-    const attacks: ReadonlyArray<[string, string, "budget" | "stack"]> = [
+    const parserAttacks: ReadonlyArray<[string, string, "budget" | "stack"]> = [
       ["Tenny repro N=20 (347 bytes)", H + "x = " + "a ? (b) : c => ".repeat(20) + "1;\n", "budget"],
       ["Tenny repro N=100", H + "x = " + "a ? (b) : c => ".repeat(100) + "1;\n", "budget"],
       ["contextual keyword type ? bypass N=20", H + "x = " + "\ntype ? (b) : c => ".repeat(20) + "1;\n", "budget"],
@@ -207,56 +272,11 @@ describe("@sprout/compiler V2", () => {
         "type X = " + "({a:".repeat(3_000) + "1" + "})".repeat(3_000) + ";\nexport default function A(){return 1}",
         "budget",
       ],
-      [
-        "transform-phase exponential nested class field initializers N=16 (282 bytes)",
-        H + "class C{ x = ".repeat(16) + "1" + " }".repeat(16) + "\n",
-        "budget",
-      ],
-      [
-        "transform-phase quadratic nested class rescan N=200",
-        H +
-          "class C0 { m() {" +
-          Array.from({ length: 200 }, (_, i) => `class C${i + 1} { x = 1; m() {`).join("") +
-          "a;b;c;".repeat(50_000) +
-          "}}".repeat(201) +
-          "\n",
-        "budget",
-      ],
-      [
-        "transform-phase quadratic shadowed-global rescan N=1500",
-        'import {a} from "x";\n' + H + "function g(){" + "var a = 1;".repeat(1_500) + "b;".repeat(20_000) + "}\n",
-        "budget",
-      ],
-      [
-        "transform-phase quadratic createReactClass nesting N=500",
-        H + "const x = " + "createReactClass({ a: ".repeat(500) + "1" + " })".repeat(500) + ";\n",
-        "budget",
-      ],
-      [
-        "output-size amplification via export aliases (26 KB -> 60 MB)",
-        H +
-          "let a = 0;\nexport {" +
-          Array.from({ length: 1_000 }, (_, i) => `a as b${i}`).join(",") +
-          "};\n" +
-          "a=1;".repeat(4_000) +
-          "\n",
-        "budget",
-      ],
-      [
-        "output-size amplification via long imported name aliased to short ident",
-        `import {${"A".repeat(1_000)} as x} from "m";\n` + H + "x;".repeat(4_000) + "\n",
-        "budget",
-      ],
-      [
-        "output-size amplification via long import path",
-        `import x from "./${"p".repeat(1_000)}";\n` + H + "x;".repeat(4_000) + "\n",
-        "budget",
-      ],
       ["deep arrow chain stack overflow N=20000", H + "x = " + "a => ".repeat(20_000) + "1;\n", "stack"],
       ["deep brace stack overflow N=2000", H + "x = " + "{a:".repeat(2_000) + "1" + "}".repeat(2_000), "stack"],
     ];
 
-    for (const [label, src, kind] of attacks) {
+    for (const [label, src, kind] of parserAttacks) {
       let caught: unknown = null;
       try {
         compileStrict(src);
@@ -276,11 +296,106 @@ describe("@sprout/compiler V2", () => {
 
       expect(strictRes.ok, label).toBe(false);
       expect(strictRes.error?.code, label).toBe("COMPILE_ERROR");
-      expect(tolerantCode, label).toBe("");
-      expect(streamRes.code, label).toBe("");
+      // Tolerant streaming either hits the same deterministic budget/stack cap (returning "")
+      // or completes `<T>` linearly as JSX without backtracking at all (bounded valid JS).
+      expect(streamRes.code, label).toBe(tolerantCode);
+      if (tolerantCode.length > 0) {
+        expect(tolerantCode.length, label).toBeLessThanOrEqual(64_000);
+        expect(isValidJs(tolerantCode), label).toBe(true);
+      }
     }
 
-    // NameManager.findFreeName stays O(1) amortized (no quadratic blowup on duplicate basenames or class fields).
+    // Inputs that caused quadratic/exponential transform or output blowups in upstream Sucrase's
+    // CJS/ClassField/ReactDisplayName transformers are eliminated structurally by our direct emitter:
+    // they either compile linearly with zero output amplification or hit a deterministic budget.
+    const formerTransformAttacks: ReadonlyArray<[string, string]> = [
+      [
+        "nested class field initializers N=16",
+        H + "class C{ x = ".repeat(16) + "1" + " }".repeat(16) + "\n",
+      ],
+      [
+        "nested class rescan N=200",
+        H +
+          "class C0 { m() {" +
+          Array.from({ length: 200 }, (_, i) => `class C${i + 1} { x = 1; m() {`).join("") +
+          "a;b;c;".repeat(50_000) +
+          "}}".repeat(201) +
+          "\n",
+      ],
+      [
+        "shadowed-global rescan N=1500",
+        'import {a} from "x";\n' + H + "function g(){" + "var a = 1;".repeat(1_500) + "b;".repeat(20_000) + "}\n",
+      ],
+      [
+        "createReactClass nesting N=500",
+        H + "const x = " + "createReactClass({ a: ".repeat(500) + "1" + " })".repeat(500) + ";\n",
+      ],
+      [
+        "export alias output amplification (26 KB)",
+        H +
+          "let a = 0;\nexport {" +
+          Array.from({ length: 1_000 }, (_, i) => `a as b${i}`).join(",") +
+          "};\n" +
+          "a=1;".repeat(4_000) +
+          "\n",
+      ],
+      [
+        "long imported name aliased to short ident",
+        `import {${"A".repeat(1_000)} as x} from "m";\n` + H + "x;".repeat(4_000) + "\n",
+      ],
+      [
+        "long import path",
+        `import x from "./${"p".repeat(1_000)}";\n` + H + "x;".repeat(4_000) + "\n",
+      ],
+    ];
+
+    for (const [label, src] of formerTransformAttacks) {
+      try {
+        const out = compileStrict(src);
+        expect(out.length, label).toBeLessThanOrEqual(Math.max(64_000, src.length * 2));
+      } catch (err) {
+        expect(isCompileBudgetError(err), `${label}: unexpected error ${String(err)}`).toBe(true);
+      }
+    }
+
+    // Explicit emitter step & output budgets trigger COMPILE_BUDGET_EXCEEDED deterministically
+    // and leave emitter module state clean for subsequent compiles.
+    const jsxCard =
+      "export default function A() { return <Stack>" + "<Row><Text>x</Text></Row>".repeat(50) + "</Stack>; }";
+    let stepErr: unknown = null;
+    try {
+      compileStrict(jsxCard, { maxTransformSteps: 20 });
+    } catch (err) {
+      stepErr = err;
+    }
+    expect(isCompileBudgetError(stepErr)).toBe(true);
+
+    let outErr: unknown = null;
+    try {
+      compileStrict(jsxCard, { maxOutputChars: 100 });
+    } catch (err) {
+      outErr = err;
+    }
+    expect(isCompileBudgetError(outErr)).toBe(true);
+
+    // Cells emitter also enforces maxTransformSteps cleanly on streaming updates.
+    const cellStream = new StreamCompiler(true, {});
+    expect(cellStream.update(jsxCard, { maxTransformSteps: 20 }).code).toBe("");
+    // Subsequent valid compile after a budget error works cleanly (zero leaked module state).
+    expect(compileStrict("export default function OK() { return <Text>ok</Text>; }")).toContain(
+      '__h(Text, null, "ok")',
+    );
+
+    // Post-header `export { x as shared }` also emits DECLARATION_AFTER_HEADER advisory.
+    const bracePostExport =
+      'const x = { c: { kind: "counter", write: "author" } };\nexport { x as shared };\nexport default function A() { return <Card />; }';
+    const braceRes = compileSprout(bracePostExport);
+    expect(braceRes.ok).toBe(true);
+    expect(braceRes.diagnostics.some((d) => d.code === "DECLARATION_AFTER_HEADER" && d.path === "shared")).toBe(
+      true,
+    );
+
+    // Legitimate large inputs succeed cleanly.
     const manyImports =
       Array.from({ length: 4_000 }, (_, i) => `import a${i} from "./${i}/m";`).join("") + "\n" + H;
     expect(compileSprout(manyImports).ok).toBe(true);

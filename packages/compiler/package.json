@@ -10,21 +10,17 @@
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./extract": { "types": "./dist/extract.d.ts", "default": "./dist/extract.js" }
   },
-  "imports": {
-    "#sucrase-budget": "./dist/sucrase-budget.js"
-  },
   "files": ["dist"],
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
-    "test": "node scripts/build.mjs --budget-only && vitest run"
+    "test": "vitest run"
   },
   "dependencies": {
     "@sprout/protocol": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "sucrase": "3.35.1",
     "typescript": "6.0.3",
     "vitest": "^5.0.3"
   }

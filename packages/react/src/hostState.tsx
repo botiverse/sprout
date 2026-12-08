@@ -13,7 +13,7 @@
  * - Transparency lines come exclusively from statically extracted `SproutDeclaration` + host `anonymityMode`;
  *   Tier A (`hmac_persistent`) NEVER claims "Anonymous" / "匿名", and missing names are never faked as "Agent"/"作者".
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import type {
   AnonymityMode,
@@ -742,34 +742,39 @@ export function DefaultInlineConflict({
 
 const MAX_VISIBLE_HOST_ROWS = 3;
 
+export interface HostChromeModel {
+  readonly ruleRejection: HostChromeRenderProps["ruleRejection"];
+  readonly transportFailures: readonly NonNullable<HostChromeRenderProps["transportFailures"]>[number][];
+  readonly conflicts: readonly HostConflictNotice[];
+  readonly delayedRemoves: readonly HostDelayedRemoveItem[];
+  readonly activeStageConfirm: HostChromeRenderProps["pendingStageConfirm"];
+  readonly hasTransparency: boolean;
+  readonly isEmpty: boolean;
+  readonly dialogSourceLabel: string;
+  readonly confirmTitleText: string;
+  readonly confirmStageToken: string;
+  readonly maxVisibleRows: number;
+}
+
 /**
- * Accessible zero-dependency default host chrome implementing `raft-design#1616`:
- * - ALL host status/action rows render strictly outside `[data-sprout-content]` on full-bleed
- *   `--sprout-bg-raised` strips, one item per row, with item/actor/value sanitized & quoted.
- * - When more than 3 status/action rows are active simultaneously, rows past the first 3 fold
- *   behind a clickable `"还有 N 项"` / `"N more"` row.
+ * Pure headless model shared by `DefaultHostChrome`, `RaftUiHostChrome`, and custom DS host chrome.
+ * Single source of truth for resolving rule vs transport rejections, conflicts, stage confirm tokens,
+ * transparency visibility, and >3 row folding thresholds.
  */
-export function DefaultHostChrome({
-  locale,
-  readOnly = false,
-  sourceName,
-  sourceIcon,
-  rejection,
-  ruleRejection,
-  transportFailures,
-  conflict,
-  conflicts,
-  delayedRemoves,
-  pendingStageConfirm,
-  transparency,
-  onRetryTransport,
-  onConflictKeepMine,
-  onConflictUseTheirs,
-  onUndoDelayedRemove,
-  onConfirmStage,
-  onCancelStage,
-}: HostChromeRenderProps): ReactNode {
-  const [showAllRows, setShowAllRows] = useState(false);
+export function buildHostChromeModel(props: HostChromeRenderProps): HostChromeModel {
+  const {
+    locale,
+    readOnly = false,
+    sourceName,
+    rejection,
+    ruleRejection,
+    transportFailures,
+    conflict,
+    conflicts,
+    delayedRemoves,
+    pendingStageConfirm,
+    transparency,
+  } = props;
   const resolvedRule =
     ruleRejection !== undefined
       ? ruleRejection
@@ -792,16 +797,13 @@ export function DefaultHostChrome({
     transparency.wakeLines.length > 0 ||
     transparency.wakeLogs.length > 0;
 
-  if (
+  const isEmpty =
     !resolvedRule &&
     resolvedTransports.length === 0 &&
     resolvedConflicts.length === 0 &&
     delayedRemoves.length === 0 &&
     !activeStageConfirm &&
-    !hasTransparency
-  ) {
-    return null;
-  }
+    !hasTransparency;
 
   const dialogSourceLabel =
     formatHostToken(sourceName, MAX_HOST_NAME_CHARS, true) ||
@@ -812,6 +814,198 @@ export function DefaultHostChrome({
   const confirmStageToken = activeStageConfirm
     ? formatHostToken(activeStageConfirm.targetStage, MAX_STAGE_NAME_CHARS, true)
     : "";
+
+  return {
+    ruleRejection: resolvedRule,
+    transportFailures: resolvedTransports,
+    conflicts: resolvedConflicts,
+    delayedRemoves,
+    activeStageConfirm,
+    hasTransparency,
+    isEmpty,
+    dialogSourceLabel,
+    confirmTitleText,
+    confirmStageToken,
+    maxVisibleRows: MAX_VISIBLE_HOST_ROWS,
+  };
+}
+
+function DefaultStageConfirmDialog({
+  locale,
+  confirmTitleText,
+  confirmTitleNode,
+  confirmActionNode,
+  consequence,
+  sourceIcon,
+  dialogSourceLabel,
+  onConfirmStage,
+  onCancelStage,
+}: {
+  readonly locale: SproutLocale;
+  readonly confirmTitleText: string;
+  readonly confirmTitleNode: ReactNode;
+  readonly confirmActionNode: ReactNode;
+  readonly consequence: string;
+  readonly sourceIcon?: ReactNode;
+  readonly dialogSourceLabel: string;
+  readonly onConfirmStage: () => void;
+  readonly onCancelStage: () => void;
+}): ReactNode {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const onCancelRef = useRef(onCancelStage);
+  onCancelRef.current = onCancelStage;
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const hasNativeModal = typeof dlg.showModal === "function";
+    if (hasNativeModal) {
+      if (!dlg.open) {
+        try {
+          dlg.showModal();
+        } catch {
+          dlg.setAttribute("open", "");
+        }
+      }
+    } else {
+      dlg.setAttribute("open", "");
+      cancelBtnRef.current?.focus?.();
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        onCancelRef.current();
+      }
+    };
+    if (!hasNativeModal && typeof document !== "undefined") {
+      document.addEventListener("keydown", onKeyDown);
+    }
+    return () => {
+      if (!hasNativeModal && typeof document !== "undefined") {
+        document.removeEventListener("keydown", onKeyDown);
+      }
+      if (dlg.open) {
+        try {
+          dlg.close?.();
+        } catch {
+          dlg.removeAttribute("open");
+        }
+      }
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-sprout-stage-confirm=""
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={confirmTitleText}
+      onCancel={(e) => {
+        e.preventDefault();
+        onCancelStage();
+      }}
+      style={{
+        ...DIALOG_BACKDROP,
+        margin: 0,
+        border: "none",
+        width: "100vw",
+        height: "100vh",
+        maxWidth: "none",
+        maxHeight: "none",
+      }}
+    >
+      <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
+        <div style={{ padding: 16 }}>
+          <div
+            style={{
+              fontSize: 14,
+              fontWeight: 700,
+              lineHeight: 1.5,
+              marginBottom: 6,
+              display: "-webkit-box",
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {confirmTitleNode}
+          </div>
+          <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
+            {consequence}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+            <button ref={cancelBtnRef} type="button" style={BTN_GHOST} onClick={onCancelStage}>
+              {locale === "zh" ? "取消" : "Cancel"}
+            </button>
+            <button
+              type="button"
+              data-sprout-stage-confirm-btn=""
+              style={BTN_PRIMARY}
+              onClick={onConfirmStage}
+            >
+              {confirmActionNode}
+            </button>
+          </div>
+        </div>
+        <div
+          data-sprout-source-footer=""
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "8px 16px",
+            fontSize: 12,
+            color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
+            backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
+            borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.22))",
+          }}
+        >
+          {sourceIcon ? <span style={{ display: "inline-flex", width: 16, height: 16 }}>{sourceIcon}</span> : null}
+          <bdi style={{ fontWeight: 600 }}>{dialogSourceLabel}</bdi>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+/**
+ * Accessible zero-dependency default host chrome implementing `raft-design#1616`:
+ * - ALL host status/action rows render strictly outside `[data-sprout-content]` on full-bleed
+ *   `--sprout-bg-raised` strips, one item per row, with item/actor/value sanitized & quoted.
+ * - When more than 3 status/action rows are active simultaneously, rows past the first 3 fold
+ *   behind a clickable `"还有 N 项"` / `"N more"` row.
+ */
+export function DefaultHostChrome(props: HostChromeRenderProps): ReactNode {
+  const {
+    locale,
+    readOnly = false,
+    sourceIcon,
+    delayedRemoves,
+    transparency,
+    onRetryTransport,
+    onConflictKeepMine,
+    onConflictUseTheirs,
+    onUndoDelayedRemove,
+    onConfirmStage,
+    onCancelStage,
+  } = props;
+  const [showAllRows, setShowAllRows] = useState(false);
+  const model = buildHostChromeModel(props);
+  if (model.isEmpty) return null;
+
+  const {
+    ruleRejection: resolvedRule,
+    transportFailures: resolvedTransports,
+    conflicts: resolvedConflicts,
+    activeStageConfirm,
+    hasTransparency,
+    dialogSourceLabel,
+    confirmTitleText,
+    confirmStageToken,
+  } = model;
   const confirmTitleNode: ReactNode = activeStageConfirm ? (
     confirmStageToken ? (
       locale === "zh" ? (
@@ -971,65 +1165,17 @@ export function DefaultHostChrome({
   return (
     <>
       {activeStageConfirm ? (
-        <div
-          data-sprout-stage-confirm=""
-          role="alertdialog"
-          aria-modal="true"
-          aria-label={confirmTitleText}
-          style={DIALOG_BACKDROP}
-        >
-          <div style={{ ...DIALOG_PANEL, padding: 0, overflow: "hidden" }}>
-            <div style={{ padding: 16 }}>
-              <div
-                style={{
-                  fontSize: 14,
-                  fontWeight: 700,
-                  lineHeight: 1.5,
-                  marginBottom: 6,
-                  display: "-webkit-box",
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: "vertical",
-                  overflow: "hidden",
-                  overflowWrap: "anywhere",
-                }}
-              >
-                {confirmTitleNode}
-              </div>
-              <div style={{ fontSize: 14, lineHeight: 1.5, color: "var(--sprout-fg-muted, #475569)" }}>
-                {activeStageConfirm.consequence}
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
-                <button type="button" style={BTN_GHOST} onClick={onCancelStage}>
-                  {locale === "zh" ? "取消" : "Cancel"}
-                </button>
-                <button
-                  type="button"
-                  data-sprout-stage-confirm-btn=""
-                  style={BTN_PRIMARY}
-                  onClick={onConfirmStage}
-                >
-                  {confirmActionNode}
-                </button>
-              </div>
-            </div>
-            <div
-              data-sprout-source-footer=""
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "8px 16px",
-                fontSize: 12,
-                color: "var(--foreground-hint, var(--sprout-fg-muted, #475569))",
-                backgroundColor: "var(--sprout-bg-raised, rgba(128,128,128,0.06))",
-                borderTop: "1px solid var(--sprout-border, rgba(128,128,128,0.22))",
-              }}
-            >
-              {sourceIcon ? <span style={{ display: "inline-flex", width: 16, height: 16 }}>{sourceIcon}</span> : null}
-              <bdi style={{ fontWeight: 600 }}>{dialogSourceLabel}</bdi>
-            </div>
-          </div>
-        </div>
+        <DefaultStageConfirmDialog
+          locale={locale}
+          confirmTitleText={confirmTitleText}
+          confirmTitleNode={confirmTitleNode}
+          confirmActionNode={confirmActionNode}
+          consequence={activeStageConfirm.consequence}
+          sourceIcon={sourceIcon}
+          dialogSourceLabel={dialogSourceLabel}
+          onConfirmStage={onConfirmStage}
+          onCancelStage={onCancelStage}
+        />
       ) : null}
 
       {visibleRows}
@@ -1068,20 +1214,23 @@ export function DefaultHostChrome({
           {transparency.wakeLogs.map((log, idx) => {
             const cleanName = formatHostToken(log.agentName, MAX_HOST_NAME_CHARS, true);
             const cleanTime = sanitizeHostDisplayText(log.time, 24);
+            const timeSuffix = cleanTime ? ` · ${cleanTime}` : "";
             const label: ReactNode = cleanName ? (
               locale === "zh" ? (
                 <>
-                  已告诉 <HostTokenChip>{cleanName}</HostTokenChip> · {cleanTime}
+                  已告诉 <HostTokenChip>{cleanName}</HostTokenChip>
+                  {timeSuffix}
                 </>
               ) : (
                 <>
-                  Told <HostTokenChip>{cleanName}</HostTokenChip> · {cleanTime}
+                  Told <HostTokenChip>{cleanName}</HostTokenChip>
+                  {timeSuffix}
                 </>
               )
             ) : locale === "zh" ? (
-              `已告诉 agent · ${cleanTime}`
+              `已告诉 agent${timeSuffix}`
             ) : (
-              `Told the agent · ${cleanTime}`
+              `Told the agent${timeSuffix}`
             );
             return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
           })}

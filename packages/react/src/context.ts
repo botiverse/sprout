@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Context, ReactNode } from "react";
+import type { CSSProperties, Context, ReactNode } from "react";
 import type { SproutLocale } from "./staticTypes";
 
 export interface SproutSurfaceContextValue {
@@ -15,6 +15,10 @@ export interface SproutViewContextValue extends SproutSurfaceContextValue {
   readonly scopeClass?: string;
   /** Per-mount unique ID scope prefix (or `""` during unseeded SSR so controls omit colliding IDs). */
   readonly scopePrefix?: string;
+  /** Active `--sprout-*` theme CSS custom properties for portaled overlays (`Popover`/`Select`/`Tooltip`). */
+  readonly themeStyle?: CSSProperties;
+  /** Controls currently queued while lazy QuickJS hydration is in flight. */
+  readonly activatingNodeIds?: ReadonlySet<string>;
   readonly sourceName?: string;
   readonly sourceIcon?: ReactNode;
   readonly pendingStates: ReadonlySet<string>;
@@ -56,6 +60,7 @@ interface SproutContextSingletons {
   slowObjs?: WeakSet<object>;
   slowQueue?: SlowVerifyTask[];
   slowRunning?: boolean;
+  boot?: number;
 }
 const globalRegistry = globalThis as unknown as Record<symbol, SproutContextSingletons | undefined>;
 const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
@@ -66,7 +71,13 @@ const singletons = (globalRegistry[CTX_SINGLETON_KEY] ??= {
   slowObjs: new WeakSet(),
   slowQueue: [],
   slowRunning: false,
+  boot: 0,
 });
+
+export const setEngineBooting = (active: boolean): void => {
+  singletons.boot = Math.max(0, (singletons.boot ?? 0) + (active ? 1 : -1));
+};
+export const isEngineBooting = (): boolean => (singletons.boot ?? 0) > 0;
 
 const slowKeys = (singletons.slowKeys ??= new Set());
 const slowObjs = (singletons.slowObjs ??= new WeakSet());

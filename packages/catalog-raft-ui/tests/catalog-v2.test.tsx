@@ -19,6 +19,7 @@ import {
   RAFT_UI_V1_POLICY,
   RaftUiHostChrome,
   buildV2AgentGuide,
+  createRaftThinRegistry,
 } from "../src/index";
 import { SproutStaticView } from "@sprout/react/static";
 import type { StaticRenderableFrame } from "@sprout/react/static";
@@ -1195,6 +1196,178 @@ describe("@sprout/catalog-raft-ui V2 (raft-ui@1)", () => {
         hr?.unmount();
       });
       hydHost.remove();
+    }
+  });
+
+  it("hardens V2Heading/V2Progress against NaN, V2Avatar against surrogate pairs, V2Input IME/modifiers, RaftUiHostChrome confirm race, and createRaftThinRegistry()", async () => {
+    const dispatched: Array<{ h: string; args: readonly unknown[] }> = [];
+    const edgeFrame: StaticRenderableFrame = {
+      protocolVersion: 2,
+      catalogVersion: RAFT_UI_CATALOG_VERSION,
+      stateSeq: 0,
+      root: [
+        {
+          id: "st_edge",
+          tag: "Stack",
+          props: { gap: "sm" },
+          children: [
+            { id: "h_nan", tag: "Heading", props: { level: Number.NaN, "data-testid": "h-nan" }, children: ["Safe Heading"] },
+            { id: "p_nan", tag: "Progress", props: { value: Number.NaN, max: Number.NaN, "data-testid": "p-nan" } },
+            { id: "av_emoji", tag: "Avatar", props: { name: "🚀 Alice", "data-testid": "av-emoji" } },
+            {
+              id: "in_ime",
+              tag: "Input",
+              props: { value: "", "data-testid": "in-ime" },
+              events: { keyDown: "h_kd" },
+            },
+          ],
+        },
+      ],
+    };
+
+    mountNode = document.createElement("div");
+    document.body.appendChild(mountNode);
+    const root = createRoot(mountNode);
+    try {
+      await act(async () => {
+        root.render(
+          <SproutStaticView
+            frame={edgeFrame}
+            catalog={RAFT_UI_V1_CATALOG}
+            readOnly={false}
+            theme="dark"
+            reducedMotion
+            dispatch={(h, args) => {
+              dispatched.push({ h, args });
+              return true;
+            }}
+          />,
+        );
+      });
+
+      // V2Heading NaN falls back to h3 (level 2) without crashing
+      expect(mountNode.querySelector('[data-testid="h-nan"]')?.tagName).toBe("H3");
+      expect(mountNode.querySelector('[data-testid="p-nan"]')).not.toBeNull();
+      // Surrogate-safe initials ("🚀A", no broken lone surrogate)
+      expect(mountNode.querySelector('[data-testid="av-emoji"]')?.textContent).toBe("🚀A");
+
+      // V2Input suppresses IME Enter (keyCode 229) and forwards modifier keys on normal keydown
+      const inp = mountNode.querySelector('[data-testid="in-ime"]') as HTMLInputElement;
+      await act(async () => {
+        inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true }));
+      });
+      expect(dispatched).toHaveLength(0);
+      await act(async () => {
+        inp.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, ctrlKey: true, bubbles: true }),
+        );
+      });
+      expect(dispatched).toHaveLength(1);
+      const evPayload = (dispatched[0]!.args[0] as { $event: Record<string, unknown> }).$event;
+      expect(evPayload.shiftKey).toBe(true);
+      expect(evPayload.ctrlKey).toBe(true);
+
+      // RaftUiHostChrome: clicking confirm button fires onConfirmStage without spurious onCancelStage race,
+      // and empty wakeLogs.time renders without dangling " · "
+      const onConfirm = vi.fn();
+      const onCancel = vi.fn();
+      await act(async () => {
+        root.render(
+          <RaftUiHostChrome
+            locale="en"
+            sourceName="Planner"
+            rejection={null}
+            conflict={null}
+            delayedRemoves={[]}
+            pendingStageConfirm={{
+              opId: "op_stage_1",
+              state: "phase",
+              targetStage: "closed",
+              actionLabel: "Move to closed",
+              consequence: "Cannot be undone.",
+              wireOp: {
+                opId: "op_stage_1",
+                messageId: "m_hc",
+                state: "phase",
+                op: { type: "advance", to: "closed" },
+              },
+              locksStates: [],
+            }}
+            transparency={{
+              visibilityLines: [],
+              anonymityLine: null,
+              wakeLines: [],
+              wakeLogs: [{ agentName: "Bob", time: "" }],
+            }}
+            onRetryTransport={vi.fn()}
+            onDismissRejection={vi.fn()}
+            onConflictKeepMine={vi.fn()}
+            onConflictUseTheirs={vi.fn()}
+            onUndoDelayedRemove={vi.fn()}
+            onConfirmStage={onConfirm}
+            onCancelStage={onCancel}
+          />,
+        );
+      });
+      const transText = mountNode.querySelector("[data-sprout-transparency-list]")?.textContent ?? "";
+      expect(transText).toBe("Told Bob");
+      expect(transText).not.toContain("·");
+
+      const confirmBtn = document.querySelector("[data-sprout-stage-confirm-btn]") as HTMLButtonElement;
+      expect(confirmBtn).not.toBeNull();
+      await act(async () => {
+        confirmBtn.click();
+      });
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+      expect(onCancel).not.toHaveBeenCalled();
+
+      // createRaftThinRegistry(): real @botiverse/raft-ui components + HostSecretInput via thin-passthrough
+      const thin = createRaftThinRegistry();
+      expect(thin.version).toBe("raft-ui@2");
+      expect(thin.catalog.policy.Button?.$passthrough).toBe(true);
+      expect(thin.catalog.policy.HostSecretInput?.$forbidEvents).toBe(true);
+      expect(thin.formatSignatures()).toContain("<Button>");
+      expect(thin.formatSignatures()).toContain("<HostSecretInput>");
+
+      const thinSrc = `
+        export default function App() {
+          const [n, setN] = useState(0);
+          return (
+            <Card>
+              <CardHeader><CardTitle>Thin Raft UI</CardTitle></CardHeader>
+              <CardContent>
+                <Button data-testid="thin-btn" onClick={() => setN((x) => x + 1)}>Clicks: {n}</Button>
+                <HostSecretInput name="api_token" label="Token" />
+              </CardContent>
+            </Card>
+          );
+        }
+      `;
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_thin_raft"
+            source={thinSrc}
+            catalog={thin.catalog}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      const thinBtn = mountNode.querySelector('[data-testid="thin-btn"]') as HTMLButtonElement;
+      expect(thinBtn.textContent).toBe("Clicks: 0");
+      await act(async () => {
+        thinBtn.click();
+      });
+      expect(mountNode.querySelector('[data-testid="thin-btn"]')?.textContent).toBe("Clicks: 1");
+      expect(mountNode.querySelector('[data-sprout-secret-name="api_token"]')).not.toBeNull();
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
     }
   });
 });

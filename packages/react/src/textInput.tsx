@@ -1,113 +1,156 @@
 /**
- * The input-method rule for text fields (design section 7):
- *   - during a composition the native field owns the text and the selection: nothing
- *     the guest (or a remote state update) renders overwrites it, and no change event
- *     is sent for the half-composed text;
- *   - at compositionend the field's value is sent once, through the field's own event;
- *   - a field that is unmounted mid-composition sends nothing;
- *   - a change the session refused (INVALID_EVENT: the text is over the limit) is not
- *     thrown away and not cut: the field keeps the text as an unsent draft (`unsent`)
- *     until a later change is delivered. Nothing limits typing or an input method.
- *
- * useTextInputGuard is the rule as a hook, for any text field: the renderer's own
- * web-open <input> / <textarea> use it (GuardedTextInput), and a catalog's text
- * component uses it the same way.
+ * The input-method & pre-activation draft rule for text fields:
+ * - Uncontrolled fields (`value === undefined`) ALWAYS stay uncontrolled (`undefined`).
+ * - During IME composition, the native field owns text & selection; `onKeyDown` suppresses
+ *   Enter while `composing || isComposing || keyCode === 229` so CJK candidate confirmation
+ *   never prematurely submits forms.
+ * - When `emit` returns `false` (refused) or `"queued"` (Path A async WASM hydration),
+ *   the field preserves the user's live text instead of wiping it back to `""`.
+ * - External prop transitions (`value !== prevProp`) reset stale `unsent` drafts and clear
+ *   `sent.current` so later identical pastes are never swallowed.
+ * - Controlled value updates while focused preserve caret selection proportionally.
  */
-import { createElement, useCallback, useRef, useState } from "react";
-import type { ChangeEvent, CompositionEvent, FormEvent, ReactNode } from "react";
+import { createElement, useCallback, useLayoutEffect, useRef, useState } from "react";
+import type { ChangeEvent, CompositionEvent, FormEvent, KeyboardEvent, ReactNode } from "react";
 
+export const isIme = (ev: { nativeEvent: unknown; keyCode?: number }): boolean =>
+  Boolean((ev.nativeEvent as { isComposing?: boolean } | null)?.isComposing) || ev.keyCode === 229;
 type TextElement = HTMLInputElement | HTMLTextAreaElement;
+const useIsoLayoutEffect = typeof document > "u" ? () => {} : useLayoutEffect;
 
 export interface TextInputGuard<E extends TextElement> {
-  /** What to give the field as `value`: the guest's value, or the native text while a
-   *  composition is open. `undefined` (an uncontrolled field) stays undefined. */
+  /** Controlled value (`undefined` stays `undefined` for uncontrolled fields). */
   value: string | undefined;
-  /** Whether a composition is open (for a host that wants to show it). */
+  /** True while an IME composition session is active. */
   composing: boolean;
-  /** The field holds text the guest did not get (its last change was refused). */
+  /** True when the last change was refused (`emit` returned `false`). */
   unsent: boolean;
   onChange(event: ChangeEvent<E>): void;
   onCompositionStart(event: CompositionEvent<E>): void;
   onCompositionEnd(event: CompositionEvent<E>): void;
 }
 
-/**
- * `value`: the value the tree gives the field (undefined: uncontrolled).
- * `emit(event)`: send the field's change to the guest; called for every change outside
- * a composition and once when a composition ends. It returns false when the change was
- * not delivered (what a renderer's event prop returns): the field then keeps the text.
- */
-export function useTextInputGuard<E extends TextElement = HTMLInputElement>(value: string | undefined, emit: (event: ChangeEvent<E> | CompositionEvent<E>) => boolean | void): TextInputGuard<E> {
-  const composing = useRef(false);
-  // The native text while a composition is open, or while the last change was refused; null otherwise.
-  const [draft, setDraft] = useState<string | null>(null);
-  const [unsent, setUnsent] = useState(false);
-  /** Send, and keep the text in the field when it was refused. */
-  const send = (event: ChangeEvent<E> | CompositionEvent<E>, text: string): void => {
-    const refused = emitRef.current(event) === false;
-    setUnsent(refused);
-    setDraft(refused ? text : null);
-  };
-  // The value sent at compositionend: some browsers fire one more input event with it.
-  const sent = useRef<string | null>(null);
-  const emitRef = useRef(emit);
-  emitRef.current = emit;
+export function useTextInputGuard<E extends TextElement = HTMLInputElement>(
+  value: string | undefined,
+  emit: (event: ChangeEvent<E> | CompositionEvent<E>) => boolean | "queued" | void,
+): TextInputGuard<E> {
+  // mode: 0 = synced, 1 = composing, 2 = unsent, 3 = queued
+  const r = useRef<{ c: boolean; s: string | null; p: string | undefined; e: typeof emit }>({
+    c: false,
+    s: null,
+    p: value,
+    e: emit,
+  });
+  r.current.e = emit;
+  const [st, setSt] = useState<[string | null, number]>([null, 0]);
 
-  const onCompositionStart = useCallback((event: CompositionEvent<E>) => {
-    composing.current = true;
-    sent.current = null;
-    setDraft(event.currentTarget.value);
+  if (r.current.p !== value) {
+    r.current.p = value;
+    r.current.s = null;
+    if (!r.current.c && st[0] !== null) setSt([null, 0]);
+  }
+
+  const send = (ev: ChangeEvent<E> | CompositionEvent<E>, t: string): void => {
+    const res = r.current.e(ev);
+    setSt(res === false ? [t, 2] : res === "queued" ? [t, 3] : [null, 0]);
+  };
+
+  const onCompositionStart = useCallback((ev: CompositionEvent<E>) => {
+    r.current.c = true;
+    r.current.s = null;
+    setSt([ev.currentTarget.value, 1]);
   }, []);
-  const onChange = useCallback((event: ChangeEvent<E>) => {
-    const text = event.currentTarget.value;
-    if (composing.current || (event.nativeEvent as { isComposing?: boolean }).isComposing === true) {
-      // The field keeps what the input method wrote; the guest is not told yet.
-      setDraft(text);
-      return;
-    }
-    if (sent.current !== null && sent.current === text) {
-      sent.current = null;
-      return;
-    }
-    sent.current = null;
-    send(event, text);
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- send only reads refs and setters.
+
+  const onChange = useCallback((ev: ChangeEvent<E>) => {
+    const t = ev.currentTarget.value;
+    if (r.current.c || isIme(ev)) return setSt([t, 1]);
+    if (r.current.s === t) return void (r.current.s = null);
+    r.current.s = null;
+    send(ev, t);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- send only reads ref and setSt.
   }, []);
-  const onCompositionEnd = useCallback((event: CompositionEvent<E>) => {
-    if (!composing.current) return;
-    composing.current = false;
-    sent.current = event.currentTarget.value;
-    // From here on the guest's value is the field's again; the update below and the
-    // tree the guest answers with are one commit (the dispatch flushes synchronously).
-    setDraft(null);
-    send(event, event.currentTarget.value);
+
+  const onCompositionEnd = useCallback((ev: CompositionEvent<E>) => {
+    if (!r.current.c) return;
+    r.current.c = false;
+    const v = ev.currentTarget.value;
+    r.current.s = v;
+    queueMicrotask(() => {
+      if (r.current.s === v) r.current.s = null;
+    });
+    send(ev, v);
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- As above.
   }, []);
-  return { value: draft ?? value, composing: draft !== null && !unsent, unsent, onChange, onCompositionStart, onCompositionEnd };
+
+  return {
+    value: value === undefined ? undefined : (st[0] ?? value),
+    composing: st[1] === 1,
+    unsent: st[1] === 2,
+    onChange,
+    onCompositionStart,
+    onCompositionEnd,
+  };
 }
 
 export interface GuardedTextInputProps {
   tag: "input" | "textarea";
-  /** The element's validated attributes (may hold `value`). */
   attributes: Record<string, unknown>;
-  /** The guest's handlers for the field's text events, when the node has them. */
-  onChange?: (event: ChangeEvent<TextElement> | CompositionEvent<TextElement>) => boolean | void;
-  onInput?: (event: FormEvent<TextElement> | CompositionEvent<TextElement>) => boolean | void;
+  onChange?: (event: ChangeEvent<TextElement> | CompositionEvent<TextElement>) => boolean | "queued" | void;
+  onInput?: (event: FormEvent<TextElement> | CompositionEvent<TextElement>) => boolean | "queued" | void;
 }
 
-/** An <input> or <textarea> of the tree, under the input-method rule. */
+/** An `<input>` or `<textarea>` of the tree, under IME, pre-activation draft, and caret rules. */
 export function GuardedTextInput({ tag, attributes, onChange, onInput }: GuardedTextInputProps): ReactNode {
-  const controlled = typeof attributes.value === "string" || typeof attributes.value === "number" ? String(attributes.value) : undefined;
-  const guard = useTextInputGuard<TextElement>(controlled, (event) => {
-    const input = onInput?.(event);
-    const change = onChange?.(event);
-    return input !== false && change !== false;
+  const ref = useRef<{ e: TextElement | null; s: [number, number, number] | null; c: boolean }>({
+    e: null,
+    s: null,
+    c: false,
   });
-  const props: Record<string, unknown> = { ...attributes, onChange: guard.onChange, onCompositionStart: guard.onCompositionStart, onCompositionEnd: guard.onCompositionEnd };
-  if (guard.value !== undefined) props.value = guard.value;
-  if (guard.composing) props["data-sprout-composing"] = "";
-  if (guard.unsent) {
-    props["data-sprout-unsent"] = "";
-  }
+  const ctrl = typeof attributes.value === "string" || typeof attributes.value === "number" ? String(attributes.value) : undefined;
+
+  const g = useTextInputGuard<TextElement>(ctrl, (ev) => {
+    const t = ev.currentTarget;
+    if (ctrl !== undefined && t.selectionStart != null && t.selectionEnd != null) {
+      ref.current.s = [t.selectionStart, t.selectionEnd, t.value.length];
+    }
+    const a = onInput?.(ev);
+    const b = onChange?.(ev);
+    return a === false || b === false ? false : a === "queued" || b === "queued" ? "queued" : true;
+  });
+
+  useIsoLayoutEffect(() => {
+    const { e: el, s } = ref.current;
+    if (!el || !s || g.composing || document.activeElement !== el) return;
+    ref.current.s = null;
+    const l = el.value.length;
+    const d = l - s[2];
+    const c = (n: number) => Math.max(0, Math.min(l, n + d));
+    try {
+      el.setSelectionRange?.(c(s[0]), c(s[1]));
+    } catch {
+      // Ignore non-selectable input types.
+    }
+  }, [g.value, g.composing]);
+
+  const kd = attributes.onKeyDown as ((e: KeyboardEvent<TextElement>) => unknown) | undefined;
+  const props: Record<string, unknown> = {
+    ...attributes,
+    ref: (el: TextElement | null) => {
+      ref.current.e = el;
+    },
+    onChange: g.onChange,
+    onCompositionStart: (ev: CompositionEvent<TextElement>) => {
+      ref.current.c = true;
+      g.onCompositionStart(ev);
+    },
+    onCompositionEnd: (ev: CompositionEvent<TextElement>) => {
+      ref.current.c = false;
+      g.onCompositionEnd(ev);
+    },
+  };
+  if (kd) props.onKeyDown = (ev: KeyboardEvent<TextElement>) => (ev.key === "Enter" && (ref.current.c || isIme(ev)) ? undefined : kd(ev));
+  if (g.value !== undefined) props.value = g.value;
+  if (g.composing) props["data-sprout-composing"] = "";
+  if (g.unsent) props["data-sprout-unsent"] = "";
   return createElement(tag, props);
 }

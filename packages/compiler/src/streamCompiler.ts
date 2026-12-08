@@ -15,19 +15,27 @@
 import {
   MAX_SOURCE_BYTES,
   SproutCompileBudgetError,
+  checkTransformStep,
   isCompileBudgetError,
+  isSourceOverLimit,
   resolveCompileBudget,
   runWithCompileBudget,
 } from "./budget.js";
 import type { CompileStrictOptions } from "./budget.js";
 import { emitStatement } from "./emit.js";
-import type { CellContext, CellDefinition, CellMemo, CompiledStatement } from "./emit.js";
+import type {
+  CellContext,
+  CellDefinition,
+  CellMemo,
+  CompiledStatement,
+  ImportDescriptor,
+} from "./emit.js";
 import { IdentifierRole } from "./sucrase/parser/tokenizer/index";
 import type { Token } from "./sucrase/parser/tokenizer/index";
 import { newTolerantSession, parseStrict, parseTolerant } from "./sucrase/parser/tolerant";
 import type { TolerantSession } from "./sucrase/parser/tolerant";
 
-export type { CellDefinition, CompiledStatement } from "./emit.js";
+export type { CellDefinition, CompiledStatement, ImportDescriptor } from "./emit.js";
 
 export interface StreamCompileResult {
   /** The whole program: every frozen statement, then the tail. */
@@ -56,6 +64,8 @@ export interface StreamCompileResult {
   /** With cells: the code of the cells this update made (see CellDefinition). The
    *  statements refer to them by id, so they go to the sandbox before or with them. */
   cells: CellDefinition[];
+  /** Complete module imports discovered so far (frozen + tail), for Multi-CDN streaming prefetch. */
+  imports: readonly ImportDescriptor[];
 }
 
 export interface CellOptions {
@@ -76,6 +86,7 @@ const topLevelNamesOf = (
   into: Set<string>,
 ): void => {
   for (let k = from; k < to; k++) {
+    checkTransformStep();
     const role = tokens[k]!.identifierRole;
     if (
       role === IdentifierRole.TopLevelDeclaration ||
@@ -91,6 +102,7 @@ export class StreamCompiler {
   private session: TolerantSession;
   private frozenCode = "";
   private frozenCount = 0;
+  private frozenImports: ImportDescriptor[] = [];
   // Cells (see emit.ts): what the finished statements declare and read, and the emitted
   // code of closed elements.
   private frozenTopLevel = new Set<string>();
@@ -101,6 +113,8 @@ export class StreamCompiler {
   private frozenDefault = false;
   private lastCode = "";
   private lastSource = "";
+  /** P0-7: sticky reset flag when a thrown SyntaxError cleared previously frozen statements. */
+  private pendingReset = false;
 
   /**
    * incremental = false parses the whole source on every update (for comparison).
@@ -117,6 +131,7 @@ export class StreamCompiler {
     this.session = newTolerantSession(this.incremental);
     this.frozenCode = "";
     this.frozenCount = 0;
+    this.frozenImports = [];
     this.frozenTopLevel = new Set();
     this.frozenAccessed = new Set();
     this.memo = new Map();
@@ -124,11 +139,13 @@ export class StreamCompiler {
     this.frozenDefault = false;
     this.lastCode = "";
     this.lastSource = "";
+    this.pendingReset = false;
   }
 
   update(source: string, opts: CompileStrictOptions = {}): StreamCompileResult {
-    if (typeof source !== "string" || source.length > MAX_SOURCE_BYTES) {
-      const hadFrozen = this.frozenCount > 0;
+    if (typeof source !== "string" || isSourceOverLimit(source)) {
+      const hadFrozen = this.frozenCount > 0 || this.pendingReset;
+      const hadCode = this.lastCode !== "";
       this.reset();
       return {
         code: "",
@@ -138,18 +155,22 @@ export class StreamCompiler {
         frozenCount: 0,
         parsedChars: 0,
         hasDefault: false,
-        changed: false,
+        changed: hadCode,
         staleCells: false,
         cells: [],
+        imports: [],
       };
     }
 
-    let reset = false;
+    let reset = this.pendingReset;
+    this.pendingReset = false;
+    let tailEdited = false;
     if (!this.incremental || !source.startsWith(this.session.frozenText)) {
-      reset = this.frozenCount > 0;
+      reset = reset || this.frozenCount > 0;
       this.session = newTolerantSession(this.incremental);
       this.frozenCode = "";
       this.frozenCount = 0;
+      this.frozenImports = [];
       this.frozenTopLevel = new Set();
       this.frozenAccessed = new Set();
       this.memo = new Map();
@@ -160,6 +181,7 @@ export class StreamCompiler {
       // previously cached closed JSX elements at the same offset are never reused stale.
       this.session.elements?.clear();
       this.memo.clear();
+      tailEdited = true;
     }
 
     const budget = resolveCompileBudget(source.length, opts);
@@ -169,9 +191,10 @@ export class StreamCompiler {
         const starts = parsed.statementStarts;
         const appended: CompiledStatement[] = [];
         const tail: CompiledStatement[] = [];
+        const tailImports: ImportDescriptor[] = [];
         let tailCode = "";
         const cells: CellDefinition[] = [];
-        let staleCells = this.lateInTail;
+        let staleCells = this.lateInTail || tailEdited;
         let lateInTail = false;
         let hasDefault = this.frozenDefault;
         // The names a statement can see at the top level: those of the statements before it.
@@ -212,6 +235,10 @@ export class StreamCompiler {
               for (const name of statement.accessed) this.frozenAccessed.add(name);
             }
           }
+          if (statement.imports) {
+            if (frozen) this.frozenImports.push(...statement.imports);
+            else tailImports.push(...statement.imports);
+          }
           if (statement.code === "") continue;
           if (statement.exportsDefault || !statement.declaration) {
             hasDefault = true;
@@ -226,7 +253,7 @@ export class StreamCompiler {
           }
           if (this.frozenCode.length + tailCode.length > budget.maxOutputChars) {
             throw new SproutCompileBudgetError(
-              "Sprout compile budget exceeded (output size limit).",
+              `Sprout compile budget exceeded: output size limit (${budget.maxOutputChars} chars).`,
             );
           }
         }
@@ -239,6 +266,14 @@ export class StreamCompiler {
               k + 1 < starts.length ? starts[k + 1]! : parsed.tokens.length,
               this.frozenTopLevel,
             );
+          }
+        }
+        // P2-2: Prune memo entries belonging to statements that are now frozen.
+        if (parsed.frozen > 0 && this.memo.size > 0) {
+          const frozenPos = this.session.frozenText.length;
+          for (const key of this.memo.keys()) {
+            const pos = key >= 0 ? key : -key - 1;
+            if (pos < frozenPos) this.memo.delete(key);
           }
         }
         // Until that statement is finished its value is new on every load, also on a load
@@ -260,10 +295,12 @@ export class StreamCompiler {
           changed,
           staleCells,
           cells,
+          imports: tailImports.length > 0 ? [...this.frozenImports, ...tailImports] : [...this.frozenImports],
         };
       });
     } catch (err) {
       const hadFrozen = this.frozenCount > 0 || reset;
+      const hadCode = this.lastCode !== "";
       this.reset();
       if (isCompileBudgetError(err) || err instanceof RangeError) {
         return {
@@ -274,11 +311,15 @@ export class StreamCompiler {
           frozenCount: 0,
           parsedChars: 0,
           hasDefault: false,
-          changed: false,
+          changed: hadCode,
           staleCells: false,
           cells: [],
+          imports: [],
         };
       }
+      // P0-7: Remember that frozen statements were wiped before rethrowing so the next valid
+      // update tells incremental hosts `reset: true`.
+      if (hadFrozen) this.pendingReset = true;
       throw err;
     }
   }
@@ -286,18 +327,21 @@ export class StreamCompiler {
 
 /** One tolerant compile of a source that may stop anywhere; nothing is kept. */
 export function compileTolerant(source: string, opts: CompileStrictOptions = {}): string {
-  if (typeof source !== "string" || source.length > MAX_SOURCE_BYTES) return "";
+  if (typeof source !== "string" || isSourceOverLimit(source)) return "";
   return new StreamCompiler(false).update(source, opts).code;
 }
 
 export interface StrictCompileOutput {
   readonly code: string;
   readonly exportedNames: ReadonlySet<string>;
+  readonly imports: readonly ImportDescriptor[];
+  /** Byte offsets of every top-level statement parsed strictly (used for header cross-check). */
+  readonly topLevelStatementOffsets: ReadonlySet<number>;
 }
 
 /**
- * Compile a finished block strictly and report all non-default exported names seen by the
- * emitter (used by `compileSprout` for post-header export diagnostics without re-parsing).
+ * Compile a finished block strictly and report all non-default exported names, structured
+ * imports, and top-level statement offsets seen by the parser/emitter.
  */
 export function compileStrictWithExports(
   source: string,
@@ -306,9 +350,9 @@ export function compileStrictWithExports(
   if (typeof source !== "string") {
     throw new TypeError("Sprout source must be a string.");
   }
-  if (source.length > MAX_SOURCE_BYTES) {
+  if (isSourceOverLimit(source)) {
     throw new RangeError(
-      `Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`,
+      `Sprout source exceeds maximum allowed size (${MAX_SOURCE_BYTES} bytes).`,
     );
   }
   const budget = resolveCompileBudget(source.length, opts);
@@ -316,22 +360,29 @@ export function compileStrictWithExports(
     const { tokens, statementStarts } = parseStrict(source);
     let code = "";
     const exportedNames = new Set<string>();
+    const imports: ImportDescriptor[] = [];
+    const topLevelStatementOffsets = new Set<number>();
     for (let k = 0; k < statementStarts.length; k++) {
+      const startTok = tokens[statementStarts[k]!];
+      if (startTok) topLevelStatementOffsets.add(startTok.start);
       const to = k + 1 < statementStarts.length ? statementStarts[k + 1]! : tokens.length;
       const statement = emitStatement(source, tokens, statementStarts[k]!, to);
       if (statement.exportedNames) {
         for (const name of statement.exportedNames) exportedNames.add(name);
       }
+      if (statement.imports) {
+        imports.push(...statement.imports);
+      }
       if (statement.code !== "") {
         code += `${statement.code}\n`;
         if (code.length > budget.maxOutputChars) {
           throw new SproutCompileBudgetError(
-            "Sprout compile budget exceeded (output size limit).",
+            `Sprout compile budget exceeded: output size limit (${budget.maxOutputChars} chars).`,
           );
         }
       }
     }
-    return { code, exportedNames };
+    return { code, exportedNames, imports, topLevelStatementOffsets };
   });
 }
 
@@ -360,35 +411,55 @@ export interface SourcePosition {
  *
  * It compiles `source` again (with the map): for an error path, not for every load.
  */
+export interface SourcePositionOptions {
+  readonly tolerant?: boolean;
+  readonly budget?: CompileStrictOptions;
+}
+
 export function sourcePositionOf(
   source: string,
   line: number,
   column?: number,
+  opts: SourcePositionOptions = {},
 ): SourcePosition | null {
   if (
     typeof source !== "string" ||
-    source.length > MAX_SOURCE_BYTES ||
+    isSourceOverLimit(source) ||
     !Number.isInteger(line) ||
     line < 1 ||
     (column !== undefined && (!Number.isInteger(column) || column < 1))
   ) {
     return null;
   }
-  const budget = resolveCompileBudget(source.length);
+  const budget = resolveCompileBudget(source.length, opts.budget);
   let compiledCode = "";
   const map: number[] = [];
   try {
     runWithCompileBudget(budget, () => {
-      const { tokens, statementStarts } = parseStrict(source);
+      let inputText = source;
+      let tokens: Token[];
+      let statementStarts: number[];
+      let realLen = Infinity;
+      if (opts.tolerant) {
+        const parsed = parseTolerant(source, newTolerantSession(false), false);
+        inputText = parsed.input;
+        tokens = parsed.tokens;
+        statementStarts = parsed.statementStarts;
+        realLen = parsed.realLength;
+      } else {
+        const parsed = parseStrict(source);
+        tokens = parsed.tokens;
+        statementStarts = parsed.statementStarts;
+      }
       for (let k = 0; k < statementStarts.length; k++) {
         const to = k + 1 < statementStarts.length ? statementStarts[k + 1]! : tokens.length;
         const own: number[] = [];
-        const statement = emitStatement(source, tokens, statementStarts[k]!, to, null, Infinity, own);
+        const statement = emitStatement(inputText, tokens, statementStarts[k]!, to, null, realLen, own);
         if (statement.code === "") continue;
         // A statement that copies nothing (an import) is still somewhere: at its first token.
-        map.push(compiledCode.length, tokens[statementStarts[k]!]!.start, 0);
+        map.push(compiledCode.length, Math.min(tokens[statementStarts[k]!]!.start, source.length), 0);
         for (let m = 0; m < own.length; m += 3) {
-          map.push(compiledCode.length + own[m]!, own[m + 1]!, own[m + 2]!);
+          map.push(compiledCode.length + own[m]!, Math.min(own[m + 1]!, source.length), own[m + 2]!);
         }
         compiledCode += `${statement.code}\n`;
       }
@@ -426,16 +497,23 @@ export function sourcePositionOf(
     }
   }
   if (found < 0) return null;
-  const offset = map[found * 3 + 1]! + Math.min(at - map[found * 3]!, map[found * 3 + 2]!);
+  const offset = Math.min(
+    map[found * 3 + 1]! + Math.min(at - map[found * 3]!, map[found * 3 + 2]!),
+    source.length,
+  );
+  // Count \r\n, \n, and standalone \r line endings cleanly (P1-7).
   let sourceLine = 1;
   let sourceLineStart = 0;
-  for (
-    let end = source.indexOf("\n");
-    end >= 0 && end < offset;
-    end = source.indexOf("\n", end + 1)
-  ) {
-    sourceLine++;
-    sourceLineStart = end + 1;
+  for (let idx = 0; idx < offset; idx++) {
+    const c = source.charCodeAt(idx);
+    if (c === 10) {
+      sourceLine++;
+      sourceLineStart = idx + 1;
+    } else if (c === 13) {
+      if (idx + 1 < offset && source.charCodeAt(idx + 1) === 10) idx++;
+      sourceLine++;
+      sourceLineStart = idx + 1;
+    }
   }
   return { line: sourceLine, column: offset - sourceLineStart + 1 };
 }

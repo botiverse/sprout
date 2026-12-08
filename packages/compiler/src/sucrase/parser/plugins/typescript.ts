@@ -13,7 +13,7 @@ import {
 } from "../tokenizer/index";
 import {ContextualKeyword} from "../tokenizer/keywords";
 import {TokenType, TokenType as tt} from "../tokenizer/types";
-import {isJSXEnabled, state, tolerant} from "../traverser/base";
+import {input, isIncompleteError, isJSXEnabled, state, tolerant} from "../traverser/base";
 import {
   atPossibleAsync,
   baseParseMaybeAssign,
@@ -35,6 +35,8 @@ import {
   baseParseMaybeDecoratorArguments,
   parseBlockBody,
   parseClass,
+  parseExportFrom,
+  parseExportSpecifiers,
   parseFunction,
   parseFunctionParams,
   parseStatement,
@@ -1321,10 +1323,23 @@ export function tsTryParseExport(): boolean {
     if (isContextual(ContextualKeyword._type)) {
       const nextType = lookaheadType();
       // export type {foo} from 'a';
-      // export type * from 'a';'
-      // export type * as ns from 'a';'
+      // export type {foo};
+      // export type * from 'a';
+      // export type * as ns from 'a';
       if (nextType === tt.braceL || nextType === tt.star) {
+        const oldIsType = pushTypeContext(1);
         next();
+        if (eat(tt.star)) {
+          if (eatContextual(ContextualKeyword._as)) {
+            parseIdentifier();
+          }
+          parseExportFrom();
+        } else {
+          parseExportSpecifiers();
+          parseExportFrom();
+        }
+        popTypeContext(oldIsType);
+        return true;
       }
     }
     return false;
@@ -1570,6 +1585,40 @@ export function tsParseMaybeAssignWithJSX(noIn: boolean, isWithinParens: boolean
   if (state.error) {
     state.restoreFromSnapshot(snapshot);
   } else {
+    // P0-1: In tolerant mode, `<T extends Foo>(x: T) => ...` parses as a synthetically closed
+    // JSX element `<T extends Foo>...</>` instead of erroring and backtracking. Whenever JSX
+    // only succeeded via synthetic `</>` and the opening tag contains `extends`, try the
+    // type-parameterized arrow parse first.
+    if (tolerant && input.length > snapshot.inputLength) {
+      let hasExtendsAttr = false;
+      for (let i = snapshot.tokensLength; i < state.tokens.length; i++) {
+        const t = state.tokens[i];
+        if (t.type === tt.jsxTagEnd) break;
+        if (
+          t.type === tt.jsxName &&
+          t.end - t.start === 7 &&
+          input.slice(t.start, t.end) === "extends"
+        ) {
+          hasExtendsAttr = true;
+          break;
+        }
+      }
+      if (hasExtendsAttr) {
+        state.restoreFromSnapshot(snapshot);
+        state.type = tt.typeParameterStart;
+        tsParseTypeParameters();
+        wasArrow = baseParseMaybeAssign(noIn, isWithinParens);
+        if (!wasArrow && !state.error) {
+          unexpected();
+        }
+        if (!state.error || isIncompleteError()) {
+          return wasArrow;
+        }
+        // Fallback: not a generic arrow, restore and keep JSX parse.
+        state.restoreFromSnapshot(snapshot);
+        return baseParseMaybeAssign(noIn, isWithinParens);
+      }
+    }
     return wasArrow;
   }
 

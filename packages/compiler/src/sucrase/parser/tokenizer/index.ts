@@ -1,6 +1,6 @@
 /* eslint max-len: 0 */
 
-import {checkToken} from "../../../budget";
+import {checkChars, checkToken} from "../../../budget";
 import {
   appendSynthetic,
   input,
@@ -317,7 +317,9 @@ export function nextTokenStart(): number {
 export function nextTokenStartSince(pos: number): number {
   skipWhiteSpace.lastIndex = pos;
   const skip = skipWhiteSpace.exec(input);
-  return pos + skip![0].length;
+  const len = skip![0].length;
+  if (len > 0) checkChars(len);
+  return pos + len;
 }
 
 export function lookaheadCharCode(): number {
@@ -351,11 +353,7 @@ export function nextToken(): void {
 function readToken(code: number): void {
   // Identifier or keyword. '\uXXXX' sequences are allowed in
   // identifiers, so '\' also dispatches to that.
-  if (
-    IS_IDENTIFIER_START[code] ||
-    code === charCodes.backslash ||
-    (code === charCodes.atSign && input.charCodeAt(state.pos + 1) === charCodes.atSign)
-  ) {
+  if (IS_IDENTIFIER_START[code] || code === charCodes.backslash) {
     readWord();
   } else {
     getTokenFromCode(code);
@@ -364,12 +362,14 @@ function readToken(code: number): void {
 
 function skipBlockComment(): void {
   const commentStart = state.pos - 2;
+  const scanStart = state.pos;
   while (
     input.charCodeAt(state.pos) !== charCodes.asterisk ||
     input.charCodeAt(state.pos + 1) !== charCodes.slash
   ) {
     state.pos++;
     if (state.pos > input.length) {
+      checkChars(state.pos - scanStart);
       if (tolerant) {
         // A comment that has not ended yet is dropped.
         truncateInput(commentStart);
@@ -381,9 +381,11 @@ function skipBlockComment(): void {
     }
   }
   state.pos += 2;
+  checkChars(state.pos - scanStart);
 }
 
 export function skipLineComment(startSkip: number): void {
+  const scanStart = state.pos;
   let ch = input.charCodeAt((state.pos += startSkip));
   if (state.pos < input.length) {
     while (
@@ -396,11 +398,13 @@ export function skipLineComment(startSkip: number): void {
       ch = input.charCodeAt(state.pos);
     }
   }
+  checkChars(state.pos - scanStart);
 }
 
 // Called at the start of the parse and after every token. Skips
 // whitespace and comments.
 export function skipSpace(): void {
+  const scanStart = state.pos;
   while (state.pos < input.length) {
     const ch = input.charCodeAt(state.pos);
     switch (ch) {
@@ -427,6 +431,7 @@ export function skipSpace(): void {
             break;
 
           default:
+            if (state.pos > scanStart) checkChars(state.pos - scanStart);
             return;
         }
         break;
@@ -435,10 +440,12 @@ export function skipSpace(): void {
         if (IS_WHITESPACE[ch]) {
           ++state.pos;
         } else {
+          if (state.pos > scanStart) checkChars(state.pos - scanStart);
           return;
         }
     }
   }
+  if (state.pos > scanStart) checkChars(state.pos - scanStart);
 }
 
 // Called at the end of every token. Sets various fields, and skips the space after the token, so
@@ -891,6 +898,7 @@ function readRegexp(): void {
   let inClass = false;
   for (;;) {
     if (state.pos >= input.length) {
+      checkChars(state.pos - start);
       if (tolerant) {
         // A regular expression that has not ended yet is dropped: the input ends before it.
         truncateInput(state.start);
@@ -902,6 +910,16 @@ function readRegexp(): void {
       return;
     }
     const code = input.charCodeAt(state.pos);
+    if (
+      code === charCodes.lineFeed ||
+      code === charCodes.carriageReturn ||
+      code === charCodes.lineSeparator ||
+      code === charCodes.paragraphSeparator
+    ) {
+      checkChars(state.pos - start);
+      unexpected("Unterminated regular expression", start);
+      return;
+    }
     if (escaped) {
       escaped = false;
     } else {
@@ -919,6 +937,7 @@ function readRegexp(): void {
   ++state.pos;
   // Need to use `skipWord` because '\uXXXX' sequences are allowed here (don't ask).
   skipWord();
+  checkChars(state.pos - start);
 
   finishToken(tt.regexp);
 }
@@ -940,7 +959,8 @@ function readInt(): void {
 }
 
 function readRadixNumber(): void {
-  state.pos += 2; // 0x
+  const digitsStart = state.pos + 2;
+  state.pos = digitsStart; // 0x / 0b / 0o
 
   // Walk to the end of the number, allowing hex digits.
   while (true) {
@@ -957,6 +977,16 @@ function readRadixNumber(): void {
     }
   }
 
+  // Tolerant mode: incomplete radix literal (`0x`, `0b`, `0o`, `0xff_`) at EOF would emit invalid JS.
+  if (
+    tolerant &&
+    state.pos >= input.length &&
+    (state.pos === digitsStart || input.charCodeAt(state.pos - 1) === charCodes.underscore) &&
+    dropUnfinishedToken()
+  ) {
+    return;
+  }
+
   const nextChar = input.charCodeAt(state.pos);
   if (nextChar === charCodes.lowercaseN) {
     ++state.pos;
@@ -970,6 +1000,7 @@ function readRadixNumber(): void {
 function readNumber(startsWithDot: boolean): void {
   let isBigInt = false;
   let isDecimal = false;
+  let incompleteExponent = false;
 
   if (!startsWithDot) {
     readInt();
@@ -987,8 +1018,22 @@ function readNumber(startsWithDot: boolean): void {
     if (nextChar === charCodes.plusSign || nextChar === charCodes.dash) {
       ++state.pos;
     }
+    const expDigitsStart = state.pos;
     readInt();
+    if (state.pos === expDigitsStart) {
+      incompleteExponent = true;
+    }
     nextChar = input.charCodeAt(state.pos);
+  }
+
+  // Tolerant mode: incomplete scientific/separator numbers (`1e`, `1e+`, `1_`, `1.5_`) at EOF.
+  if (
+    tolerant &&
+    state.pos >= input.length &&
+    (incompleteExponent || input.charCodeAt(state.pos - 1) === charCodes.underscore) &&
+    dropUnfinishedToken()
+  ) {
+    return;
   }
 
   if (nextChar === charCodes.lowercaseN) {
@@ -1013,9 +1058,11 @@ function readNumber(startsWithDot: boolean): void {
 }
 
 function readString(quote: number): void {
+  const scanStart = state.pos;
   state.pos++;
   for (;;) {
     if (state.pos >= input.length) {
+      checkChars(state.pos - scanStart);
       if (tolerant && closeLiteral(String.fromCharCode(quote))) continue;
       unexpected("Unterminated string constant");
       return;
@@ -1023,12 +1070,24 @@ function readString(quote: number): void {
     const ch = input.charCodeAt(state.pos);
     if (ch === charCodes.backslash) {
       state.pos++;
+      if (
+        state.pos < input.length &&
+        input.charCodeAt(state.pos) === charCodes.carriageReturn &&
+        input.charCodeAt(state.pos + 1) === charCodes.lineFeed
+      ) {
+        state.pos++;
+      }
     } else if (ch === quote) {
       break;
+    } else if (ch === charCodes.lineFeed || ch === charCodes.carriageReturn) {
+      checkChars(state.pos - scanStart);
+      unexpected("Unterminated string constant");
+      return;
     }
     state.pos++;
   }
   state.pos++;
+  checkChars(state.pos - scanStart);
   finishToken(tt.string);
 }
 
@@ -1040,9 +1099,57 @@ function closeLiteral(quote: string): boolean {
   if (state.pos > input.length) {
     truncateInput(input.length - 1);
   } else {
-    // So would half of a `\u00e9` or `\x41` escape make the literal invalid.
-    const escape = /(?:^|[^\\])(?:\\\\)*(\\(?:u\{[0-9a-fA-F]*|u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]?))$/.exec(input.slice(-12));
-    if (escape) truncateInput(input.length - escape[1].length);
+    // Strip an unfinished trailing `\u{...}`, `\uXXXX`, `\xXX`, or template octal `\1`..`\9`
+    // while counting exact consecutive backslashes back to `state.start` (no 12-char window bug).
+    const minPos = state.start + 1;
+    let bsPos = -1;
+    let i = input.length - 1;
+    // Check arbitrary-length unfinished `\u{hex*`
+    while (i >= minPos) {
+      const c = input.charCodeAt(i);
+      const isHex =
+        (c >= charCodes.digit0 && c <= charCodes.digit9) ||
+        (c >= charCodes.lowercaseA && c <= charCodes.lowercaseF) ||
+        (c >= charCodes.uppercaseA && c <= charCodes.uppercaseF);
+      if (!isHex) break;
+      i--;
+    }
+    if (
+      i >= minPos + 2 &&
+      input.charCodeAt(i) === charCodes.leftCurlyBrace &&
+      input.charCodeAt(i - 1) === charCodes.lowercaseU &&
+      input.charCodeAt(i - 2) === charCodes.backslash
+    ) {
+      bsPos = i - 2;
+    } else {
+      const hexCount = input.length - 1 - i;
+      if (
+        i >= minPos + 1 &&
+        input.charCodeAt(i - 1) === charCodes.backslash &&
+        ((input.charCodeAt(i) === charCodes.lowercaseU && hexCount <= 3) ||
+          (input.charCodeAt(i) === charCodes.lowercaseX && hexCount <= 1))
+      ) {
+        bsPos = i - 1;
+      } else if (
+        quote === "`" &&
+        input.length - 1 >= minPos + 1 &&
+        input.charCodeAt(input.length - 2) === charCodes.backslash &&
+        input.charCodeAt(input.length - 1) >= charCodes.digit1 &&
+        input.charCodeAt(input.length - 1) <= charCodes.digit9
+      ) {
+        bsPos = input.length - 2;
+      }
+    }
+    if (bsPos >= minPos) {
+      // Only strip if the backslash at `bsPos` is unescaped (even number of preceding backslashes).
+      let prevBs = 0;
+      for (let k = bsPos - 1; k >= minPos && input.charCodeAt(k) === charCodes.backslash; k--) {
+        prevBs++;
+      }
+      if (prevBs % 2 === 0) {
+        truncateInput(bsPos);
+      }
+    }
   }
   if (!appendSynthetic(quote)) return false;
   state.pos = input.length - 1;
@@ -1058,8 +1165,10 @@ export function rereadTemplateToken(): void {
 
 // Reads template string tokens.
 function readTmplToken(): void {
+  const scanStart = state.pos;
   for (;;) {
     if (state.pos >= input.length) {
+      checkChars(state.pos - scanStart);
       if (tolerant && closeLiteral("`")) continue;
       unexpected("Unterminated template");
       return;
@@ -1072,14 +1181,17 @@ function readTmplToken(): void {
       if (state.pos === state.start && match(tt.template)) {
         if (ch === charCodes.dollarSign) {
           state.pos += 2;
+          checkChars(state.pos - scanStart);
           finishToken(tt.dollarBraceL);
           return;
         } else {
           ++state.pos;
+          checkChars(state.pos - scanStart);
           finishToken(tt.backQuote);
           return;
         }
       }
+      checkChars(state.pos - scanStart);
       finishToken(tt.template);
       return;
     }

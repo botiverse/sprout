@@ -112,8 +112,11 @@ function processEntity(text: string, indexAfterAmpersand: number): {entity: stri
     if (text[i] === ";") {
       const numStr = text.slice(numStart, i);
       if (numStr) {
-        i++;
-        entity = String.fromCodePoint(parseInt(numStr, radix));
+        const cp = parseInt(numStr, radix);
+        if (cp >= 0 && cp <= 0x10ffff) {
+          i++;
+          entity = String.fromCodePoint(cp);
+        }
       }
     }
   } else {

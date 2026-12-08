@@ -7,16 +7,18 @@ import {
   compileStrictWithExports,
   sourcePositionOf,
 } from "./streamCompiler.js";
-import type { SourcePosition } from "./streamCompiler.js";
+import type { ImportDescriptor, SourcePosition, SourcePositionOptions } from "./streamCompiler.js";
 
 export { compileStrict, isCompileBudgetError, sourcePositionOf };
-export type { CompileStrictOptions, SourcePosition };
+export type { CompileStrictOptions, ImportDescriptor, SourcePosition, SourcePositionOptions };
 
 export interface CompileSproutResult {
   readonly ok: boolean;
   readonly code: string | null;
   readonly declaration: ExtractDeclarationResult["declaration"];
   readonly hasSharedExport: boolean;
+  /** Structured module imports discovered across the compiled program (for Multi-CDN loading). */
+  readonly imports?: readonly ImportDescriptor[];
   readonly error?: {
     readonly code: "COMPILE_ERROR" | "SHARED_SCHEMA_ERROR";
     readonly message: string;
@@ -69,11 +71,14 @@ function detectIgnoredPostHeaderExports(
 
   for (const name of DECLARATION_NAMES) {
     if (extractedPresent.has(name)) continue;
-    const directAssign = new RegExp(`\\bexports\\.${name}\\s*=`);
+    // Strip string literals before heuristic CJS `exports.<name> =` detection so `"exports.shared = {}"`
+    // and comparisons `exports.shared === undefined` never emit spurious advisories.
+    const codeNoStrings = compiledCode.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+    const directAssign = new RegExp(`\\bexports\\.${name}\\s*=(?!=)`);
     const defineProp = new RegExp(`Object\\.defineProperty\\(\\s*exports\\s*,\\s*["']${name}["']`);
     if (
       exportedNames.has(name) ||
-      directAssign.test(compiledCode) ||
+      directAssign.test(codeNoStrings) ||
       defineProp.test(compiledCode)
     ) {
       const lc = findExportLineCol(source, name);
@@ -98,7 +103,10 @@ function detectIgnoredPostHeaderExports(
  * Neither the Raft server nor the host runtime ever reads these four fields from the
  * executed module's `exports`.
  */
-export function compileSprout(source: string): CompileSproutResult {
+export function compileSprout(
+  source: string,
+  opts?: CompileStrictOptions,
+): CompileSproutResult {
   const extracted = extractSproutDeclaration(source);
   if (!extracted.ok) {
     const first = extracted.diagnostics[0];
@@ -117,13 +125,41 @@ export function compileSprout(source: string): CompileSproutResult {
   }
 
   try {
-    const { code, exportedNames } = compileStrictWithExports(source);
+    const { code, exportedNames, imports, topLevelStatementOffsets } = compileStrictWithExports(
+      source,
+      opts,
+    );
+    // P0-8 defense-in-depth: cross-verify every header declaration offset extracted by
+    // `extractSproutDeclaration` against the real top-level statements parsed by `parseStrict`.
+    if (extracted.declarationOffsets) {
+      for (const [name, offset] of Object.entries(extracted.declarationOffsets)) {
+        if (!topLevelStatementOffsets.has(offset)) {
+          const diag: ExtractDiagnostic = {
+            path: name,
+            code: "SHARED_SCHEMA_NON_LITERAL",
+            message: `Header declaration \`${name}\` did not align with a real top-level statement (parser mismatch).`,
+          };
+          return {
+            ok: false,
+            code: null,
+            declaration: { shared: {} },
+            hasSharedExport: false,
+            error: {
+              code: "SHARED_SCHEMA_ERROR",
+              message: `${diag.path}: ${diag.message}`,
+            },
+            diagnostics: [diag],
+          };
+        }
+      }
+    }
     const advisory = detectIgnoredPostHeaderExports(source, code, exportedNames, extracted);
     return {
       ok: true,
       code,
       declaration: extracted.declaration,
       hasSharedExport: extracted.hasSharedExport,
+      imports,
       diagnostics: advisory,
     };
   } catch (err) {

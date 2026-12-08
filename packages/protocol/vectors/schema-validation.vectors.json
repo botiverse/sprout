@@ -582,6 +582,57 @@
       },
       "expectOk": false,
       "expectCodes": ["INCOMPATIBLE_INITIAL_CHANGED"]
+    },
+    {
+      "id": "up-22-reject-new-stage-state-locking-existing-state",
+      "prev": {
+        "secretPoll": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "read": "afterClose", "write": "channelMembers" }
+      },
+      "next": {
+        "secretPoll": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "read": "afterClose", "write": "channelMembers" },
+        "trapPhase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": "author" },
+          "locks": { "open": ["secretPoll"], "closed": ["secretPoll"] }
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_LOCK_ADDED"]
+    },
+    {
+      "id": "up-23-reject-trap-stage-committee-bypass",
+      "prev": {
+        "secretPoll": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "read": "afterClose", "write": "channelMembers" },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed"],
+          "advance": { "open->closed": { "users": ["u_committee"] } },
+          "locks": { "closed": ["secretPoll"] }
+        }
+      },
+      "next": {
+        "secretPoll": { "kind": "perUser", "value": { "enum": ["a", "b"] }, "read": "afterClose", "write": "channelMembers" },
+        "phase": {
+          "kind": "stage",
+          "stages": ["open", "closed", "trap"],
+          "advance": { "open->closed": { "users": ["u_committee"] }, "open->trap": "author" },
+          "locks": { "closed": ["secretPoll"], "trap": ["secretPoll"] }
+        }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_LOCK_ADDED"]
+    },
+    {
+      "id": "up-24-reject-field-conflict-mode-change",
+      "prev": {
+        "title": { "kind": "field", "value": "string<=40", "write": "channelMembers", "conflictMode": "ifSeq" }
+      },
+      "next": {
+        "title": { "kind": "field", "value": "string<=40", "write": "channelMembers", "conflictMode": "lww" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INCOMPATIBLE_CONFLICT_MODE_CHANGE"]
     }
   ],
   "irreversible": [

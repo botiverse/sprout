@@ -1,5 +1,9 @@
 import {
   FORBIDDEN_IDENTIFIER_NAMES,
+  MAX_FRAME_TEXT_CHARS,
+  MAX_JSON_PROP_DEPTH,
+  MAX_JSON_PROP_NODES,
+  MAX_TEXT_NODE_CHARS,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
 } from "./constants.js";
@@ -43,12 +47,13 @@ import type {
   SchemaDiagnostic,
   SchemaValidationResult,
   VElement,
+  VJsonValue,
   VNode,
   VNodeCatalogPolicy,
   VNodeComponentPolicy,
   VNodePropSchema,
 } from "./types.js";
-import { compareCodePoints, hasLoneSurrogate, isPlainObject } from "./value.js";
+import { compareCodePoints, hasLoneSurrogate, isPlainObject, setOwnProp } from "./value.js";
 
 export {
   ALLOWED_PSEUDO_ELEMENTS,
@@ -441,11 +446,168 @@ export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "contenteditable",
   "ping",
   "download",
+  // Component-agnostic subversion props forbidden on passthrough real UI libs:
+  "as",
+  "aschild",
+  "render",
+  "container",
+  "portalprops",
+  "innerhtml",
+  "outerhtml",
 ]);
+
+/**
+ * Explicit bubble-only interaction event allowlist (P0-3 / Audit 3 P0-5):
+ * Strictly forbids all `*Capture` events (which would fire before `<HostSecretInput>` can
+ * `stopPropagation()`) AND auto-firing lifecycle events (`load`, `error`, `animationStart`,
+ * `animationEnd`, `animationIteration`, `transitionEnd`, `toggle`).
+ */
+export const ALLOWED_VNODE_EVENTS: ReadonlySet<string> = new Set([
+  "click",
+  "doubleClick",
+  "change",
+  "input",
+  "submit",
+  "focus",
+  "blur",
+  "keyDown",
+  "keyUp",
+  "pointerDown",
+  "pointerUp",
+  "mouseDown",
+  "mouseUp",
+  "mouseEnter",
+  "mouseLeave",
+  "select",
+  "scroll",
+  // Common real React UI library controlled callbacks (@botiverse/raft-ui, @pika-lab/react, Base UI, Radix):
+  "valueChange",
+  "checkedChange",
+  "pressedChange",
+  "openChange",
+  "selectedChange",
+  "tabChange",
+  "activeChange",
+  "sortChange",
+  "pageChange",
+  "filterChange",
+  "dateChange",
+  "colorChange",
+  "rangeChange",
+  "commit",
+  "cancel",
+  "confirm",
+  "dismiss",
+  "action",
+  "close",
+  "remove",
+  "reorder",
+]);
+
+export function isAllowedVNodeEvent(evKey: string): boolean {
+  if (typeof evKey !== "string" || evKey.length === 0 || evKey.length > 32) return false;
+  if (evKey.endsWith("Capture")) return false;
+  return ALLOWED_VNODE_EVENTS.has(evKey);
+}
+
+/** Strict allowlist of HTML attributes that accept numeric values (P1-8). */
+const NUMERIC_HTML_ATTRS: ReadonlySet<string> = new Set([
+  "tabIndex",
+  "width",
+  "height",
+  "min",
+  "max",
+  "step",
+  "minLength",
+  "maxLength",
+  "rows",
+  "cols",
+  "size",
+  "colSpan",
+  "rowSpan",
+  "start",
+  "low",
+  "high",
+  "optimum",
+  "value",
+  "defaultValue",
+]);
+
+/** Props treated as URL/image surfaces on passthrough components. */
+const PASSTHROUGH_URL_PROPS: ReadonlySet<string> = new Set(["href", "url", "to", "cite"]);
+const PASSTHROUGH_IMAGE_PROPS: ReadonlySet<string> = new Set(["src", "avatar", "avatarSrc", "image", "imageSrc"]);
+
+const FORBIDDEN_JSON_DATA_KEYS: ReadonlySet<string> = new Set([
+  "dangerouslysetinnerhtml",
+  "innerhtml",
+  "outerhtml",
+  "srcdoc",
+]);
+
+function cloneBoundedJsonValue(
+  raw: unknown,
+  budget: { nodes: number; chars: number },
+  depth: number,
+): VJsonValue | undefined {
+  if (depth > MAX_JSON_PROP_DEPTH || ++budget.nodes > MAX_JSON_PROP_NODES) return undefined;
+  if (raw === null || typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === "string") {
+    if (raw.length > MAX_VNODE_STRING_PROP_LENGTH || hasLoneSurrogate(raw) || raw.includes("\u0000")) {
+      return undefined;
+    }
+    if (budget.chars + raw.length > MAX_FRAME_PROP_CHARS) return undefined;
+    budget.chars += raw.length;
+    return raw;
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length > MAX_VNODE_ARRAY_PROP_LENGTH) return undefined;
+    const out: VJsonValue[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const entry = readPlainArrayItem(raw, i);
+      if (!entry.ok) return undefined;
+      const cloned = cloneBoundedJsonValue(entry.value, budget, depth + 1);
+      if (cloned === undefined && entry.value !== undefined) return undefined;
+      out.push(cloned === undefined ? null : cloned);
+    }
+    return out;
+  }
+  if (isPlainObject(raw)) {
+    const keys = Object.getOwnPropertyNames(raw);
+    if (keys.length > MAX_VNODE_KEYS_PER_MAP) return undefined;
+    const out: Record<string, VJsonValue> = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(raw, k);
+      if (!desc || !("value" in desc)) return undefined;
+      if (
+        FORBIDDEN_IDENTIFIER_NAMES.has(k) ||
+        FORBIDDEN_JSON_DATA_KEYS.has(k.toLowerCase()) ||
+        hasLoneSurrogate(k) ||
+        k.includes("\u0000")
+      ) {
+        continue;
+      }
+      const cloned = cloneBoundedJsonValue(desc.value, budget, depth + 1);
+      if (cloned === undefined && desc.value !== undefined) return undefined;
+      if (cloned !== undefined) setOwnProp(out, k, cloned);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function cloneBoundedJsonProp(raw: unknown): VJsonValue | undefined {
+  const budget = { nodes: 0, chars: 0 };
+  return cloneBoundedJsonValue(raw, budget, 0);
+}
+
+export function isValidBoundedJsonProp(raw: unknown): boolean {
+  return cloneBoundedJsonProp(raw) !== undefined;
+}
 
 const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 const SAFE_PROP_KEY_RE = /^(?:[a-zA-Z][a-zA-Z0-9]{0,47}|aria-[a-z][a-z0-9-]{0,31}|data-testid)$/;
-const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
 const SAFE_ELEMENT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
@@ -735,15 +897,9 @@ export function isSafeHtmlPropValue(
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return false;
-    return (
-      key !== "href" &&
-      key !== "src" &&
-      key !== "cite" &&
-      key !== "id" &&
-      key !== "className" &&
-      key !== "type" &&
-      !ID_LIST_HTML_ATTRS.has(key)
-    );
+    if (!NUMERIC_HTML_ATTRS.has(key)) return false;
+    if (key === "tabIndex") return value === 0 || value === -1;
+    return true;
   }
   if (typeof value === "boolean") {
     return (
@@ -877,6 +1033,12 @@ export function prepareHtmlRenderProps(
           return { props: {}, dropElement: true, blockedImage: false, imageAlt: "", isTextInput: false };
         }
         out.type = v.toLowerCase();
+        continue;
+      }
+      if (k === "type" && tag === "button") {
+        if (typeof v === "string" && BUTTON_TYPES.has(v.toLowerCase())) {
+          out.type = v.toLowerCase();
+        }
         continue;
       }
       if (k === "style") {
@@ -1088,7 +1250,13 @@ export function analyzeSvgRefGraph(
     inClipPath: boolean,
     parentEl: Record<string, unknown> | null,
   ): void => {
-    if (depth > MAX_VNODE_DEPTH || ++visited > MAX_VNODE_COUNT * 2 || !isPlainObject(node)) return;
+    if (depth > MAX_VNODE_DEPTH || ++visited > MAX_VNODE_COUNT * 2) {
+      // P0-1: Fail closed on tree/visited overflow so blinder nodes can never silence SVG ref checks.
+      hasUnsafeSvgRef = true;
+      issueCount++;
+      return;
+    }
+    if (!isPlainObject(node)) return;
     if (hasAnyOwnAccessor(node) !== null) return;
     const tag = typeof node.tag === "string" ? node.tag : "";
     const nowSvg = inSvg || tag === "svg";
@@ -1140,19 +1308,48 @@ export function analyzeSvgRefGraph(
       }
     }
 
-    if (Array.isArray(node.children)) {
+    if (Array.isArray(node.children) && !( !nowSvg && TEXT_ONLY_HTML_TAGS.has(tag) )) {
+      if (node.children.length > MAX_VNODE_COUNT) {
+        hasUnsafeSvgRef = true;
+        issueCount++;
+      }
       const lim = Math.min(node.children.length, MAX_VNODE_COUNT);
       for (let i = 0; i < lim; i++) {
+        if (visited > MAX_VNODE_COUNT * 2) {
+          hasUnsafeSvgRef = true;
+          issueCount++;
+          break;
+        }
         if (!hasArrayIndexAccessor(node.children, i)) {
           indexTree(node.children[i], depth + 1, nowSvg, nowClipPath, node);
         }
       }
     }
     if (!nowSvg && isPlainObject(node.slots) && hasAnyOwnAccessor(node.slots) === null) {
-      for (const list of Object.values(node.slots)) {
+      const allSlotValues = Object.values(node.slots);
+      if (allSlotValues.length > MAX_VNODE_KEYS_PER_MAP) {
+        hasUnsafeSvgRef = true;
+        issueCount++;
+      }
+      const slotLists = allSlotValues.slice(0, MAX_VNODE_KEYS_PER_MAP);
+      for (const list of slotLists) {
+        if (visited > MAX_VNODE_COUNT * 2) {
+          hasUnsafeSvgRef = true;
+          issueCount++;
+          break;
+        }
         if (Array.isArray(list)) {
+          if (list.length > MAX_VNODE_COUNT) {
+            hasUnsafeSvgRef = true;
+            issueCount++;
+          }
           const lim = Math.min(list.length, MAX_VNODE_COUNT);
           for (let i = 0; i < lim; i++) {
+            if (visited > MAX_VNODE_COUNT * 2) {
+              hasUnsafeSvgRef = true;
+              issueCount++;
+              break;
+            }
             if (!hasArrayIndexAccessor(list, i)) {
               indexTree(list[i], depth + 1, false, false, node);
             }
@@ -1163,6 +1360,10 @@ export function analyzeSvgRefGraph(
   };
 
   if (Array.isArray(roots)) {
+    if (roots.length > MAX_VNODE_COUNT) {
+      hasUnsafeSvgRef = true;
+      issueCount++;
+    }
     const lim = Math.min(roots.length, MAX_VNODE_COUNT);
     for (let i = 0; i < lim; i++) {
       if (!hasArrayIndexAccessor(roots, i)) indexTree(roots[i], 0, false, false, null);
@@ -1458,7 +1659,16 @@ export function analyzeSvgRefGraph(
         } else if (SVG_GRADIENT_TAGS.has(tag)) {
           if (!isGradientChainSafe(targetId)) markProp(el, "href");
         } else if (tag === "textPath") {
-          if (inClipPath || target.tag !== "path") markProp(el, "href");
+          // P1-11: Charge target path geometry + glyph count against expanded SVG ref budget.
+          const textLen = Array.isArray(el.children)
+            ? el.children.reduce((acc: number, c: unknown) => acc + (typeof c === "string" ? c.length : 0), 0)
+            : 0;
+          const tpCost = nodeGeometryCost(target.props) + Math.ceil(textLen / 2);
+          if (inClipPath || target.tag !== "path" || totalExpandedCost + tpCost > maxUseExpanded) {
+            markProp(el, "href");
+          } else {
+            totalExpandedCost += tpCost;
+          }
         } else {
           markProp(el, "href");
         }
@@ -1601,10 +1811,11 @@ export function capVNodeProps(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { key: id };
   for (const [k, v] of Object.entries(src)) {
+    if (FORBIDDEN_IDENTIFIER_NAMES.has(k)) continue;
     const chars = measureVNodePropChars(v);
     if (budget.pc + chars > MAX_FRAME_PROP_CHARS) continue;
     budget.pc += chars;
-    out[k] = v;
+    setOwnProp(out, k, v);
   }
   return out;
 }
@@ -1651,6 +1862,7 @@ export function scopeStyleChildren(
   scopePrefix: string,
   urlIdFilterOrBlocked?: ((rawId: string) => boolean) | ReadonlySet<string>,
   shapeBudget?: CssShapeBudget,
+  extraKeyframes?: readonly string[],
 ): string {
   if (!rawKids) return "";
   let rawCss = "";
@@ -1669,7 +1881,16 @@ export function scopeStyleChildren(
       : urlIdFilterOrBlocked
         ? (id: string) => !urlIdFilterOrBlocked.has(id)
         : undefined;
-  const scoped = scopeCss(rawCss, `${scopePrefix}root`, scopePrefix, classOf, idScope, urlIdFilter, shapeBudget);
+  const scoped = scopeCss(
+    rawCss,
+    `${scopePrefix}root`,
+    scopePrefix,
+    classOf,
+    idScope,
+    urlIdFilter,
+    shapeBudget,
+    extraKeyframes,
+  );
   if (!scoped.css.trim()) return "";
   return `@layer sprout-host,sprout-guest;\n@layer sprout-guest{\n${scoped.css}\n}`;
 }
@@ -1815,7 +2036,8 @@ export function inspectStaticFrameInput(
         const rawSlots = readOwn(node, "slots");
         if (isPlainObject(rawSlots)) {
           const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
-          for (const slotKey of Object.keys(rawSlots)) {
+          const slotKeys = Object.keys(rawSlots).slice(0, MAX_VNODE_KEYS_PER_MAP);
+          for (const slotKey of slotKeys) {
             if (hasUnsupportedComponent || seen >= MAX_VNODE_COUNT) break;
             if (allowedSlots !== null && !allowedSlots.includes(slotKey)) continue;
             scanList(readOwn(rawSlots, slotKey), depth + 1, false, rawTag, nextAnc, null);
@@ -1963,12 +2185,38 @@ export function prepareCatalogRenderProps(
   const unseededSsr = opts.dropAuthorStyle === true;
   const classOf = (c: string) => `${prefix}c-${c}`;
   const idScope = (id: string) => scopeElementId(prefix, id);
+  const dropId = unseededSsr || Boolean(opts.node && opts.svgRefs?.duplicateIdNodes.has(opts.node));
   const dropStyleKeys = opts.dropStyleKeys ?? (opts.node ? opts.svgRefs?.unsafeStyleProps.get(opts.node) : undefined);
+  const isPassthrough = schemaMap.$passthrough === true;
+  const forbidAuthorStyle = schemaMap.$forbidAuthorStyle === true;
 
   for (const [k, v] of Object.entries(rawProps)) {
     if (k.startsWith("$") || !isSafeVNodePropKey(k)) continue;
-    if (unseededSsr && (k === "id" || k === "name" || ID_LIST_HTML_ATTRS.has(k))) continue;
+    // Component-agnostic universal `type="password"` gate: untrusted cards can never render password inputs.
+    if (k === "type" && typeof v === "string" && v.toLowerCase() === "password") continue;
+    if (k === "id") {
+      if (!dropId && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, "id"))) {
+        const scoped = scopeElementId(prefix, v);
+        if (scoped) setOwnProp(out, "id", scoped);
+      }
+      continue;
+    }
+    if (k === "name") {
+      if (!unseededSsr && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, "name"))) {
+        const scoped = scopeElementId(prefix, v);
+        if (scoped) setOwnProp(out, "name", scoped);
+      }
+      continue;
+    }
+    if (ID_LIST_HTML_ATTRS.has(k)) {
+      if (!unseededSsr && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, k))) {
+        const scoped = scopeIdList(v, prefix);
+        if (scoped) setOwnProp(out, k, scoped);
+      }
+      continue;
+    }
     if (k === "style" && !Object.hasOwn(schemaMap, "style")) {
+      if (forbidAuthorStyle) continue;
       const res = sanitizeStyleObject(v, {
         scopePrefix: prefix,
         idScope,
@@ -1984,20 +2232,42 @@ export function prepareCatalogRenderProps(
             if (ck) delete res.style[ck];
           }
         }
-        if (Object.keys(res.style).length > 0) out.style = res.style;
+        if (Object.keys(res.style).length > 0) setOwnProp(out, "style", res.style);
       }
       continue;
     }
     if (k === "className" && !Object.hasOwn(schemaMap, "className")) {
+      if (forbidAuthorStyle) continue;
       if (typeof v === "string") {
         const cls = sanitizeClassName(v, classOf);
-        if (cls) out.className = cls;
+        if (cls) setOwnProp(out, "className", cls);
       }
+      continue;
+    }
+    if (isPassthrough && !Object.hasOwn(schemaMap, k)) {
+      // Component-agnostic boundary sanitization for thin-passthrough real UI library components.
+      if (PASSTHROUGH_URL_PROPS.has(k)) {
+        if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
+        setOwnProp(out, k, v);
+        continue;
+      }
+      if (PASSTHROUGH_IMAGE_PROPS.has(k)) {
+        if (typeof v === "string" && (inlineImage(v) !== undefined || (!opts.linksBlocked && isSafeHttpUrl(v)))) {
+          setOwnProp(out, k, v);
+        }
+        continue;
+      }
+      if (k === "tabIndex") {
+        if (v === 0 || v === -1) setOwnProp(out, k, v);
+        continue;
+      }
+      const cloned = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
+      if (cloned !== undefined) setOwnProp(out, k, cloned);
       continue;
     }
     if (!Object.hasOwn(schemaMap, k)) continue;
     const propSchema = schemaMap[k];
-    if (!propSchema || Array.isArray(propSchema)) continue;
+    if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") continue;
     if (propSchema === "url") {
       if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
     }
@@ -2008,7 +2278,12 @@ export function prepareCatalogRenderProps(
       ).ok;
       if (!ok) continue;
     }
-    out[k] = Array.isArray(v) ? [...v] : v;
+    if (propSchema === "json" || (isPlainObject(propSchema) && "arrayOf" in propSchema && propSchema.arrayOf === "json")) {
+      const cloned = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
+      if (cloned !== undefined) setOwnProp(out, k, cloned);
+    } else {
+      setOwnProp(out, k, Array.isArray(v) ? [...v] : v);
+    }
   }
   return out;
 }
@@ -2079,12 +2354,23 @@ function validateCatalogPropValue(
     return;
   }
 
+  if (propSchema === "json") {
+    if (!isValidBoundedJsonProp(value)) {
+      diagnostics.push({
+        path,
+        code: "INVALID_VNODE_PROP_VALUE",
+        message: `Prop "${key}" must be a bounded JSON-safe value (depth <= ${MAX_JSON_PROP_DEPTH}, nodes <= ${MAX_JSON_PROP_NODES}).`,
+      });
+    }
+    return;
+  }
+
   if (isPlainObject(propSchema) && "arrayOf" in propSchema && typeof propSchema.arrayOf === "string") {
     const elemType = propSchema.arrayOf;
     if (
       !Array.isArray(value) ||
       value.length > MAX_VNODE_ARRAY_PROP_LENGTH ||
-      (elemType !== "string" && elemType !== "number" && elemType !== "boolean")
+      (elemType !== "string" && elemType !== "number" && elemType !== "boolean" && elemType !== "json")
     ) {
       diagnostics.push({
         path,
@@ -2110,7 +2396,9 @@ function validateCatalogPropValue(
             !hasLoneSurrogate(item)
           : elemType === "number"
             ? typeof item === "number" && Number.isFinite(item)
-            : typeof item === "boolean";
+            : elemType === "boolean"
+              ? typeof item === "boolean"
+              : isValidBoundedJsonProp(item);
       if (!valid) {
         diagnostics.push({
           path: `${path}[${i}]`,
@@ -2161,6 +2449,9 @@ export function validateVNodeTree(
   const shapeBudget: CssShapeBudget = limits.shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
   const diagnostics: SchemaDiagnostic[] = [];
   let nodeCount = 0;
+  let frameTextChars = 0;
+  let frameStyleChars = 0;
+  let framePropChars = 0;
 
   function visit(
     node: unknown,
@@ -2198,6 +2489,20 @@ export function validateVNodeTree(
           code: "INVALID_VNODE",
           message: "Text VNode contains an unpaired UTF-16 surrogate.",
         });
+      } else if (node.length > MAX_TEXT_NODE_CHARS) {
+        diagnostics.push({
+          path,
+          code: "VNODE_MAX_TEXT",
+          message: `Text VNode exceeds max length (${MAX_TEXT_NODE_CHARS} chars).`,
+        });
+      } else if (frameTextChars + node.length > MAX_FRAME_TEXT_CHARS) {
+        diagnostics.push({
+          path,
+          code: "VNODE_MAX_TEXT",
+          message: `Card exceeds max total text budget (${MAX_FRAME_TEXT_CHARS} chars).`,
+        });
+      } else {
+        frameTextChars += node.length;
       }
       return;
     }
@@ -2311,6 +2616,14 @@ export function validateVNodeTree(
             });
           }
         }
+        if (policy.$forbidFormAncestor && inForm) {
+          parentOk = false;
+          diagnostics.push({
+            path: `${path}.tag`,
+            code: "INVALID_VNODE_PARENT",
+            message: `Component "${node.tag}" is not allowed inside an author <form>.`,
+          });
+        }
         if (parentOk) {
           validTagForAncestry = node.tag;
         }
@@ -2352,6 +2665,15 @@ export function validateVNodeTree(
             continue;
           }
           const val = node.props[key];
+          framePropChars += measureVNodePropChars(val);
+          if (framePropChars > MAX_FRAME_PROP_CHARS) {
+            diagnostics.push({
+              path: `${path}.props.${key}`,
+              code: "VNODE_MAX_PROPS",
+              message: `Card exceeds max total prop char budget (${MAX_FRAME_PROP_CHARS} chars).`,
+            });
+            break;
+          }
           if (isSvgTag) {
             if (!ALLOWED_SVG_PROPS.has(key) || (node.tag === "svg" && key === "transform")) {
               diagnostics.push({
@@ -2409,8 +2731,17 @@ export function validateVNodeTree(
             if (!componentPolicy) {
               continue;
             }
-            // All registered catalog components may accept optional sanitized `style` and `className`.
+            // Registered catalog components may accept optional sanitized `style` and `className`
+            // unless `$forbidAuthorStyle: true` (e.g. `<HostSecretInput>`).
             if (key === "style" && !Object.hasOwn(componentPolicy, "style")) {
+              if (componentPolicy.$forbidAuthorStyle) {
+                diagnostics.push({
+                  path: `${path}.props.style`,
+                  code: "FORBIDDEN_VNODE_PROP",
+                  message: `Author "style" is forbidden on <${String(node.tag)}>.`,
+                });
+                continue;
+              }
               const res = sanitizeStyleObject(val, { shapeBudget });
               if (!res || res.truncated || res.dropped.length > 0) {
                 diagnostics.push({
@@ -2422,11 +2753,77 @@ export function validateVNodeTree(
               continue;
             }
             if (key === "className" && !Object.hasOwn(componentPolicy, "className")) {
+              if (componentPolicy.$forbidAuthorStyle) {
+                diagnostics.push({
+                  path: `${path}.props.className`,
+                  code: "FORBIDDEN_VNODE_PROP",
+                  message: `Author "className" is forbidden on <${String(node.tag)}>.`,
+                });
+                continue;
+              }
               if (typeof val !== "string" || val.length > 2_048 || hasLoneSurrogate(val)) {
                 diagnostics.push({
                   path: `${path}.props.className`,
                   code: "INVALID_VNODE_PROP_VALUE",
                   message: `Prop "className" on <${String(node.tag)}> must be a valid string.`,
+                });
+              }
+              continue;
+            }
+            if (key === "type" && typeof val === "string" && val.toLowerCase() === "password") {
+              diagnostics.push({
+                path: `${path}.props.type`,
+                code: "FORBIDDEN_VNODE_PROP",
+                message: `type="password" is forbidden on <${String(node.tag)}>; use host-trusted <HostSecretInput>.`,
+              });
+              continue;
+            }
+            if (componentPolicy.$passthrough === true && !Object.hasOwn(componentPolicy, key)) {
+              if (PASSTHROUGH_URL_PROPS.has(key)) {
+                if (typeof val !== "string" || !isSafeHttpUrl(val)) {
+                  diagnostics.push({
+                    path: `${path}.props.${key}`,
+                    code: "UNSAFE_VNODE_URL",
+                    message: `Prop "${key}" on <${String(node.tag)}> requires a safe http(s) URL.`,
+                  });
+                }
+              } else if (PASSTHROUGH_IMAGE_PROPS.has(key)) {
+                const okImg =
+                  typeof val === "string" &&
+                  (inlineImage(val) !== undefined ||
+                    (limits.allowExternalImageUrls === true && isSafeHttpUrl(val)));
+                if (!okImg) {
+                  diagnostics.push({
+                    path: `${path}.props.${key}`,
+                    code: "UNSAFE_VNODE_URL",
+                    message: `Image prop "${key}" on <${String(node.tag)}> requires an inline or allowlisted image.`,
+                  });
+                }
+              } else if (key === "id" || key === "name") {
+                if (typeof val !== "string" || !isSafeElementId(val)) {
+                  diagnostics.push({
+                    path: `${path}.props.${key}`,
+                    code: "INVALID_VNODE_PROP_VALUE",
+                    message: `Prop "${key}" on <${String(node.tag)}> must be a safe element ID.`,
+                  });
+                }
+              } else if (ID_LIST_HTML_ATTRS.has(key)) {
+                if (
+                  typeof val !== "string" ||
+                  val.length > 1_024 ||
+                  !val.split(/\s+/).filter(Boolean).every((id) => isSafeElementId(id))
+                ) {
+                  diagnostics.push({
+                    path: `${path}.props.${key}`,
+                    code: "INVALID_VNODE_PROP_VALUE",
+                    message: `Prop "${key}" on <${String(node.tag)}> must list safe element IDs.`,
+                  });
+                }
+              } else if (!isValidBoundedJsonProp(val)) {
+                diagnostics.push({
+                  path: `${path}.props.${key}`,
+                  code: "INVALID_VNODE_PROP_VALUE",
+                  message: `Prop "${key}" on <${String(node.tag)}> must be a bounded JSON-safe value.`,
                 });
               }
               continue;
@@ -2440,7 +2837,7 @@ export function validateVNodeTree(
               continue;
             }
             const propSchema = componentPolicy[key];
-            if (!propSchema || Array.isArray(propSchema)) {
+            if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") {
               diagnostics.push({
                 path: `${path}.props.${key}`,
                 code: "INVALID_VNODE_CATALOG",
@@ -2461,7 +2858,13 @@ export function validateVNodeTree(
     }
 
     if (node.events !== undefined) {
-      if (!isPlainObject(node.events)) {
+      if (isSvgTag || node.tag === "style" || componentPolicy?.$forbidEvents) {
+        diagnostics.push({
+          path: `${path}.events`,
+          code: "FORBIDDEN_VNODE_EVENTS",
+          message: `Events are not allowed on <${String(node.tag)}>.`,
+        });
+      } else if (!isPlainObject(node.events)) {
         diagnostics.push({
           path: `${path}.events`,
           code: "INVALID_VNODE_EVENTS",
@@ -2490,7 +2893,7 @@ export function validateVNodeTree(
           }
           const handlerId = node.events[evKey];
           if (
-            !SAFE_EVENT_KEY_RE.test(evKey) ||
+            !isAllowedVNodeEvent(evKey) ||
             FORBIDDEN_IDENTIFIER_NAMES.has(evKey) ||
             typeof handlerId !== "string" ||
             !SAFE_ID_RE.test(handlerId)
@@ -2498,7 +2901,7 @@ export function validateVNodeTree(
             diagnostics.push({
               path: `${path}.events.${evKey}`,
               code: "INVALID_VNODE_EVENTS",
-              message: `Event "${evKey}" must map to a valid handlerId.`,
+              message: `Event "${evKey}" is not an allowed interaction event or maps to an invalid handlerId.`,
             });
           }
         }
@@ -2593,7 +2996,17 @@ export function validateVNodeTree(
       } else if (isHtmlTag && TEXT_ONLY_HTML_TAGS.has(String(node.tag))) {
         let cssCombined = "";
         for (let i = 0; i < node.children.length; i++) {
-          if (diagnostics.length >= 20 || nodeCount > maxNodes) break;
+          if (diagnostics.length >= 20) break;
+          // P0-1: Always charge TEXT_ONLY_HTML_TAGS children against `nodeCount` and text budgets!
+          nodeCount++;
+          if (nodeCount > maxNodes) {
+            diagnostics.push({
+              path: `${path}.children[${i}]`,
+              code: "VNODE_MAX_NODES",
+              message: `VNode tree exceeds max node count ${maxNodes}.`,
+            });
+            break;
+          }
           if (hasArrayIndexAccessor(node.children, i)) {
             diagnostics.push({
               path: `${path}.children[${i}]`,
@@ -2611,11 +3024,31 @@ export function validateVNodeTree(
             });
             continue;
           }
-          cssCombined += child;
+          if (node.tag === "style") {
+            cssCombined += child;
+            frameStyleChars += child.length;
+            if (cssCombined.length > MAX_STYLE_TEXT || frameStyleChars > MAX_STYLE_TEXT * 2) {
+              diagnostics.push({
+                path: `${path}.children`,
+                code: "INVALID_VNODE_STYLE",
+                message: "<style> exceeds stylesheet size budget.",
+              });
+              break;
+            }
+          } else {
+            if (child.length > MAX_TEXT_NODE_CHARS || frameTextChars + child.length > MAX_FRAME_TEXT_CHARS) {
+              diagnostics.push({
+                path: `${path}.children[${i}]`,
+                code: "VNODE_MAX_TEXT",
+                message: `Text inside <${String(node.tag)}> exceeds text budget.`,
+              });
+              break;
+            }
+            frameTextChars += child.length;
+          }
         }
-        if (node.tag === "style") {
+        if (node.tag === "style" && cssCombined.length > 0 && cssCombined.length <= MAX_STYLE_TEXT) {
           if (
-            cssCombined.length > MAX_STYLE_TEXT ||
             scopeCss(cssCombined, "", "", undefined, undefined, undefined, shapeBudget).droppedCount > 0
           ) {
             diagnostics.push({
@@ -2682,7 +3115,7 @@ export function validateVNodeTree(
   try {
     visit(root, "$", 0, false, false, null, []);
     if (diagnostics.length < 20 && !limits.skipSvgRefGraph) {
-      const svgGraph = analyzeSvgRefGraph(root);
+      const svgGraph = analyzeSvgRefGraph(root, limits.scopePrefix ?? "");
       if (svgGraph.hasDuplicateId) {
         diagnostics.push({
           path: "$",
@@ -2753,22 +3186,6 @@ function readPlainArrayItem(arr: readonly unknown[], idx: number): { ok: true; v
   return { ok: true, value: desc.value };
 }
 
-function clonePlainPrimitiveArray(raw: readonly unknown[]): unknown[] | null {
-  const len = Math.min(raw.length, MAX_VNODE_ARRAY_PROP_LENGTH);
-  const out: unknown[] = [];
-  for (let i = 0; i < len; i++) {
-    const entry = readPlainArrayItem(raw, i);
-    if (!entry.ok) return null;
-    const v = entry.value;
-    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
-      out.push(v);
-    } else {
-      return null;
-    }
-  }
-  return out;
-}
-
 export const MAX_VNODE_KEYS_PER_MAP = 256;
 
 function snapshotVNodeWithState(
@@ -2823,9 +3240,9 @@ function snapshotVNodeWithState(
               }
             }
             props.style = clonedStyle;
-          } else if (Array.isArray(v)) {
-            const clonedArr = clonePlainPrimitiveArray(v);
-            if (clonedArr !== null) props[k] = clonedArr;
+          } else if (Array.isArray(v) || isPlainObject(v)) {
+            const clonedJson = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
+            if (clonedJson !== undefined) setOwnProp(props, k, clonedJson);
           }
         }
         out.props = props;
@@ -2963,16 +3380,21 @@ export function snapshotVNodeList(
     if (cloned !== null) out.push(cloned);
   }
   const svgRefs = analyzeSvgRefGraph(out, limits.scopePrefix ?? "");
-  const cardShapeBudget: CssShapeBudget = limits.shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
+  // Clone validation shape budget separately so validation never double-counts against render budget (P2-5).
+  const validationShapeBudget: CssShapeBudget = {
+    used: 0,
+    limit: limits.shapeBudget?.limit ?? MAX_CSS_SHAPE_TOTAL_CHARS,
+  };
   const prevalidated = catalog
     ? out.map(
         (n) =>
           validateVNodeTree(n, catalog, {
             maxDepth,
             maxNodes,
+            scopePrefix: limits.scopePrefix,
             allowExternalImageUrls: limits.allowExternalImageUrls,
             skipSvgRefGraph: true,
-            shapeBudget: cardShapeBudget,
+            shapeBudget: validationShapeBudget,
           }).ok,
       )
     : [];
@@ -2992,21 +3414,41 @@ export interface StaticEventLike {
 }
 
 const STR_EV_KEYS = ["key", "code"] as const;
-const BOOL_EV_KEYS = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] as const;
+const BOOL_EV_KEYS = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat", "isComposing", "isTrusted"] as const;
 const NUM_EV_KEYS = ["button", "clientX", "clientY"] as const;
 
-/** Extracts safe scalar DOM event fields for sandbox dispatch (zero DOM/React globals). */
+function isSecretTarget(target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { type?: unknown; closest?: (sel: string) => unknown };
+  if (typeof el.type === "string" && el.type.toLowerCase() === "password") return true;
+  try {
+    if (typeof el.closest === "function" && el.closest("[data-sprout-secret]")) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+/** Extracts safe scalar DOM event fields for sandbox dispatch (zero DOM/React globals; blocks secret targets). */
 export function extractVNodeEventArgument(event: StaticEventLike): {
   readonly $event: Record<string, string | number | boolean>;
 } {
   const f: Record<string, string | number | boolean> = {};
-  const native = (event.nativeEvent ?? {}) as Record<string, unknown>;
-  const target = event.target as { value?: unknown; checked?: unknown } | null;
+  const native = (event.nativeEvent ?? event) as Record<string, unknown>;
+  const target = event.target as { value?: unknown; checked?: unknown; selectedOptions?: unknown } | null;
+  const secret = isSecretTarget(target);
   if (typeof event.type === "string") f.type = event.type;
-  if (typeof target?.value === "string") f.value = target.value;
-  if (typeof target?.checked === "boolean") f.checked = target.checked;
-  for (const k of STR_EV_KEYS) if (typeof native[k] === "string") f[k] = native[k] as string;
-  for (const k of BOOL_EV_KEYS) if (typeof native[k] === "boolean") f[k] = native[k] as boolean;
+  if (!secret) {
+    if (typeof target?.value === "string") f.value = target.value;
+    if (typeof target?.checked === "boolean") f.checked = target.checked;
+    for (const k of STR_EV_KEYS) if (typeof native[k] === "string") f[k] = native[k] as string;
+  }
+  for (const k of BOOL_EV_KEYS) {
+    if (typeof native[k] === "boolean") f[k] = native[k] as boolean;
+    else if (typeof (event as Record<string, unknown>)[k] === "boolean") {
+      f[k] = (event as Record<string, unknown>)[k] as boolean;
+    }
+  }
   for (const k of NUM_EV_KEYS) {
     const v = native[k];
     if (typeof v === "number" && Number.isFinite(v)) f[k] = v;
@@ -3014,19 +3456,49 @@ export function extractVNodeEventArgument(event: StaticEventLike): {
   return { $event: f };
 }
 
-export function toVNodeSandboxArgs(args: readonly unknown[]): unknown[] {
-  return args.map((a) =>
-    a !== null &&
-    typeof a === "object" &&
-    "nativeEvent" in a &&
-    "target" in a &&
-    typeof (a as StaticEventLike).type === "string"
-      ? extractVNodeEventArgument(a as StaticEventLike)
-      : a,
-  );
+function sanitizeSandboxCallbackArg(arg: unknown, depth = 0): unknown {
+  if (depth > 4) return undefined;
+  if (arg === null || typeof arg === "boolean" || typeof arg === "string") return arg;
+  if (typeof arg === "number") return Number.isFinite(arg) ? arg : null;
+  if (typeof arg !== "object") return undefined;
+  // React SyntheticEvent or native DOM Event
+  if (
+    ("nativeEvent" in arg && "target" in arg && typeof (arg as StaticEventLike).type === "string") ||
+    ("target" in arg && "currentTarget" in arg && typeof (arg as StaticEventLike).type === "string")
+  ) {
+    return extractVNodeEventArgument(arg as StaticEventLike);
+  }
+  // Drop DOM Nodes, Windows, Errors with host stacks, and non-plain objects (Base UI eventDetails, etc.)
+  if (Array.isArray(arg)) {
+    const lim = Math.min(arg.length, MAX_VNODE_ARRAY_PROP_LENGTH);
+    const out: unknown[] = [];
+    for (let i = 0; i < lim; i++) {
+      const item = sanitizeSandboxCallbackArg(arg[i], depth + 1);
+      if (item !== undefined) out.push(item);
+    }
+    return out;
+  }
+  if (!isPlainObject(arg)) return undefined;
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(arg).slice(0, 32);
+  for (const k of keys) {
+    if (FORBIDDEN_IDENTIFIER_NAMES.has(k) || k === "event" || k === "nativeEvent") continue;
+    const val = sanitizeSandboxCallbackArg((arg as Record<string, unknown>)[k], depth + 1);
+    if (val !== undefined) setOwnProp(out, k, val);
+  }
+  return out;
 }
 
-/** Binds safe VNode `events` entries to `on<Event>` callback functions for any renderer. */
+export function toVNodeSandboxArgs(args: readonly unknown[]): unknown[] {
+  const out: unknown[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const sanitized = sanitizeSandboxCallbackArg(args[i], 0);
+    if (sanitized !== undefined) out.push(sanitized);
+  }
+  return out;
+}
+
+/** Binds safe bubble-only VNode `events` entries to `on<Event>` callback functions for any renderer. */
 export function bindVNodeEvents(
   rawEvents: unknown,
   nodeId: string,
@@ -3035,7 +3507,7 @@ export function bindVNodeEvents(
   const out: Record<string, (...args: unknown[]) => boolean | void> = {};
   if (!dispatch || !isPlainObject(rawEvents)) return out;
   for (const [ev, handlerId] of Object.entries(rawEvents)) {
-    if (SAFE_EVENT_KEY_RE.test(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {
+    if (isAllowedVNodeEvent(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {
       out[`on${ev.charAt(0).toUpperCase()}${ev.slice(1)}`] = (...args: unknown[]) =>
         dispatch(handlerId, toVNodeSandboxArgs(args), nodeId);
     }

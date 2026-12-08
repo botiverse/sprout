@@ -15,6 +15,25 @@ export const MAX_SHARED_STATES = 16;
 /** Maximum canonical UTF-8 JSON byte size of a stored SharedSnapshot (64 KiB). */
 export const MAX_SNAPSHOT_BYTES = 65_536;
 
+/**
+ * Reserved byte headroom above `MAX_SNAPSHOT_BYTES` exclusively for `stage.advance`
+ * and size-reducing ops (`remove` / `clear` / `set(null)`) so filling a collection
+ * near 64 KiB can never deadlock closing/locking a Sprout (Issue #30).
+ */
+export const SNAPSHOT_STAGE_HEADROOM_BYTES = 2_048;
+
+/** Maximum Unicode code points allowed in a single text VNode and across an entire card frame. */
+export const MAX_TEXT_NODE_CHARS = 16_384;
+export const MAX_FRAME_TEXT_CHARS = 131_072;
+
+/** Maximum nesting depth and total nested nodes for bounded JSON object/array component props. */
+export const MAX_JSON_PROP_DEPTH = 6;
+export const MAX_JSON_PROP_NODES = 256;
+
+/** Bounds for author-supplied `fallbackTemplate` strings. */
+export const MAX_FALLBACK_TEMPLATE_CHARS = 1_000;
+export const MAX_FALLBACK_TEMPLATE_PLACEHOLDERS = 16;
+
 /** Rate-limit ceiling enforced by the server layer (ops / minute / actor / message). */
 export const MAX_OPS_PER_MINUTE_PER_ACTOR = 60;
 

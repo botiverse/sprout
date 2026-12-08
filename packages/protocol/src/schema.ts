@@ -21,7 +21,7 @@ import type {
 import {
   checkAllowedKeys,
   compareCodePoints,
-  hasLoneSurrogate,
+  hasForbiddenUnicode,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -30,6 +30,15 @@ import {
   normalizeScalarSpec,
   setOwnProp,
 } from "./value.js";
+
+const VALID_OPS_BY_KIND: Readonly<Record<SharedStateSpec["kind"], ReadonlySet<string>>> = {
+  field: new Set(["set"]),
+  perUser: new Set(["set", "clear"]),
+  set: new Set(["add", "remove"]),
+  list: new Set(["append", "update", "remove", "move"]),
+  counter: new Set(["add"]),
+  stage: new Set(["advance"]),
+};
 
 const VALID_READ_RULES = new Set<ReadRule>(["all", "own", "author", "afterClose"]);
 const VALID_WRITE_STRINGS = new Set(["author", "channelMembers", "agent"]);
@@ -70,7 +79,12 @@ function validateWriteRule(
     }
     for (let i = 0; i < raw.users.length; i++) {
       const u = raw.users[i];
-      if (typeof u !== "string" || u.trim().length === 0 || u.length > 128 || hasLoneSurrogate(u)) {
+      if (
+        typeof u !== "string" ||
+        u.trim().length === 0 ||
+        u.length > 128 ||
+        hasForbiddenUnicode(u)
+      ) {
         diagnostics.push({
           path: `${path}.users[${i}]`,
           code: "INVALID_WRITE_RULE",
@@ -484,14 +498,15 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
             });
             continue;
           }
-          if (!Array.isArray(targets)) {
+          if (!Array.isArray(targets) || targets.length > MAX_SHARED_STATES) {
             diagnostics.push({
               path: `${path}.locks.${stageName}`,
               code: "INVALID_STAGE_LOCKS",
-              message: `Lock targets for "${stageName}" must be an array of state keys.`,
+              message: `Lock targets for "${stageName}" must be an array of at most ${MAX_SHARED_STATES} unique state keys.`,
             });
             continue;
           }
+          const seenTargets = new Set<string>();
           for (let i = 0; i < targets.length; i++) {
             const target = targets[i];
             if (typeof target !== "string" || !validStateKeys.has(target)) {
@@ -506,6 +521,14 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
                 code: "INVALID_LOCK_TARGET",
                 message: `Stage "${key}" cannot lock stage state "${target}".`,
               });
+            } else if (seenTargets.has(target)) {
+              diagnostics.push({
+                path: `${path}.locks.${stageName}[${i}]`,
+                code: "INVALID_STAGE_LOCKS",
+                message: `Duplicate lock target "${target}" in stage "${stageName}".`,
+              });
+            } else {
+              seenTargets.add(target);
             }
           }
         }
@@ -515,12 +538,14 @@ export function validateSharedSchema(raw: unknown): SchemaValidationResult {
     if (spec.successStages !== undefined) {
       if (
         !Array.isArray(spec.successStages) ||
+        spec.successStages.length > MAX_STAGES ||
+        new Set(spec.successStages).size !== spec.successStages.length ||
         spec.successStages.some((s) => typeof s !== "string" || !stageSet.has(s))
       ) {
         diagnostics.push({
           path: `${path}.successStages`,
           code: "INVALID_STAGE_SPEC",
-          message: "`successStages` must be an array of declared stage names.",
+          message: `\`successStages\` must be an array of at most ${MAX_STAGES} unique declared stage names.`,
         });
       }
     }
@@ -621,12 +646,14 @@ export function validateWakeRules(
       if (
         !targets ||
         targets.length === 0 ||
+        targets.length > MAX_STAGES ||
+        new Set(targets).size !== targets.length ||
         targets.some((t) => typeof t !== "string" || !targetSpec.stages.includes(t))
       ) {
         diagnostics.push({
           path: `${path}.to`,
           code: "INVALID_WAKE_RULE",
-          message: "Wake rule `to` must reference declared stage name(s).",
+          message: "Wake rule `to` must reference unique declared stage name(s).",
         });
       }
     } else if (rule.on === "op") {
@@ -639,12 +666,16 @@ export function validateWakeRules(
         });
         continue;
       }
-      if (rule.op !== undefined && typeof rule.op !== "string") {
-        diagnostics.push({
-          path: `${path}.op`,
-          code: "INVALID_WAKE_RULE",
-          message: "Wake rule `op` filter must be a string when provided.",
-        });
+      if (rule.op !== undefined) {
+        const stateSpec = schema[rule.state]!;
+        const validOps = VALID_OPS_BY_KIND[stateSpec.kind];
+        if (typeof rule.op !== "string" || hasForbiddenUnicode(rule.op) || !validOps.has(rule.op)) {
+          diagnostics.push({
+            path: `${path}.op`,
+            code: "INVALID_WAKE_RULE",
+            message: `Wake rule \`op\` "${String(rule.op)}" is not valid for state kind "${stateSpec.kind}".`,
+          });
+        }
       }
     } else {
       diagnostics.push({
@@ -729,6 +760,59 @@ export function getLockedStates(schema: SharedSchema, snapshot: SharedSnapshot):
     }
   }
   return Array.from(locked).sort(compareCodePoints);
+}
+
+/**
+ * Returns `true` iff `stateKey` is locked in `snapshot` AND remains locked in EVERY
+ * stage reachable from the current stage of at least one locking `stage` state.
+ * Guarantees reversible locks (e.g. `open <-> paused`) NEVER trigger permanent HMAC key destruction.
+ */
+export function isStatePermanentlyLocked(
+  schema: SharedSchema,
+  snapshot: SharedSnapshot,
+  stateKey: string,
+): boolean {
+  for (const [key, spec] of Object.entries(schema)) {
+    if (spec.kind !== "stage" || !spec.locks) continue;
+    const stored = Object.hasOwn(snapshot.states, key) ? snapshot.states[key] : undefined;
+    if (!stored || stored.kind !== "stage") continue;
+
+    const locksState = (stageName: string): boolean => {
+      if (!spec.locks || !Object.hasOwn(spec.locks, stageName)) return false;
+      const targets = spec.locks[stageName];
+      return Array.isArray(targets) && targets.includes(stateKey);
+    };
+
+    if (!locksState(stored.current)) continue;
+
+    // BFS all stages reachable from `stored.current` (including itself).
+    const adj = new Map<string, string[]>();
+    for (const edge of Object.keys(spec.advance)) {
+      const [src, dst] = edge.split("->");
+      if (!src || !dst) continue;
+      const list = adj.get(src);
+      if (list) list.push(dst);
+      else adj.set(src, [dst]);
+    }
+    const visited = new Set<string>([stored.current]);
+    const queue: string[] = [stored.current];
+    let escaped = false;
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (!locksState(cur)) {
+        escaped = true;
+        break;
+      }
+      for (const nxt of adj.get(cur) ?? []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    if (!escaped) return true;
+  }
+  return false;
 }
 
 /**

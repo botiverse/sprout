@@ -33,7 +33,7 @@ function getIntegerPart(key: string): string {
 }
 
 export function validateOrderKey(key: string): boolean {
-  if (typeof key !== "string" || key.length < 2) return false;
+  if (typeof key !== "string" || key.length < 2 || key.length > 512) return false;
   if (key === SMALLEST_INTEGER) return false;
   const headCode = key.charCodeAt(0);
   const validHead = (headCode >= 65 && headCode <= 90) || (headCode >= 97 && headCode <= 122);
@@ -107,34 +107,44 @@ function decrementInteger(x: string): string | null {
   return prevHead + digs.join("");
 }
 
-function midpoint(a: string, b: string | null): string {
-  if (b !== null && a >= b) {
-    throw new Error(`Invalid midpoint bounds: ${a} >= ${b}`);
-  }
-
-  if (b !== null) {
-    let n = 0;
-    while ((a[n] ?? "0") === b[n]) {
-      n++;
+function midpoint(aInit: string, bInit: string | null): string {
+  let a = aInit;
+  let b = bInit;
+  let prefix = "";
+  while (true) {
+    if (b !== null && a >= b) {
+      throw new Error(`Invalid midpoint bounds: ${a} >= ${b}`);
     }
-    if (n > 0) {
-      return b.slice(0, n) + midpoint(a.slice(n), b.slice(n));
+
+    if (b !== null) {
+      let n = 0;
+      while ((a[n] ?? "0") === b[n]) {
+        n++;
+      }
+      if (n > 0) {
+        prefix += b.slice(0, n);
+        a = a.slice(n);
+        b = b.slice(n);
+        continue;
+      }
     }
+
+    const digitA = a.length > 0 ? DIGITS.indexOf(a[0]!) : 0;
+    const digitB = b !== null && b.length > 0 ? DIGITS.indexOf(b[0]!) : BASE;
+
+    if (digitB - digitA > 1) {
+      const mid = Math.floor((digitA + digitB) / 2);
+      return prefix + DIGITS[mid]!;
+    }
+
+    if (b !== null && b.length > 1) {
+      return prefix + b.slice(0, 1);
+    }
+
+    prefix += DIGITS[digitA]!;
+    a = a.slice(1);
+    b = null;
   }
-
-  const digitA = a.length > 0 ? DIGITS.indexOf(a[0]!) : 0;
-  const digitB = b !== null && b.length > 0 ? DIGITS.indexOf(b[0]!) : BASE;
-
-  if (digitB - digitA > 1) {
-    const mid = Math.floor((digitA + digitB) / 2);
-    return DIGITS[mid]!;
-  }
-
-  if (b !== null && b.length > 1) {
-    return b.slice(0, 1);
-  }
-
-  return DIGITS[digitA]! + midpoint(a.slice(1), null);
 }
 
 /**
@@ -163,8 +173,8 @@ export function generateOrderKey(before: string | null, after: string | null): s
       return ib;
     }
     const dec = decrementInteger(ib);
-    if (dec === null) {
-      throw new Error("Order key underflow");
+    if (dec === null || dec === SMALLEST_INTEGER) {
+      return SMALLEST_INTEGER + midpoint("", null);
     }
     return dec;
   }

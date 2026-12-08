@@ -671,7 +671,13 @@ function needsSpaceBetween(prev: CssToken, next: CssToken): boolean {
   if (prev.t === "delim" && prev.v === "<" && next.t === "delim" && (next.v === "/" || next.v === "!")) {
     return true;
   }
-  if (prev.t === "delim" && prev.v === "-" && next.t === "delim" && next.v === ">") return true;
+  if (
+    (prev.t === "delim" && prev.v === "-" || (prev.t === "ident" && prev.v.endsWith("-"))) &&
+    next.t === "delim" &&
+    next.v === ">"
+  ) {
+    return true;
+  }
   // Never turn `ident` + `(` (e.g. `and (min-width: 1px)`) into a `function` token `and(`
   if (prev.t === "ident" && next.t === "(") return true;
   // Never fuse an ident/hash/at-keyword/dimension/number with a following ident/function/url/number/`-`
@@ -932,7 +938,112 @@ export const FORBIDDEN_CSS_PROPERTIES: ReadonlySet<string> = new Set([
   "d",
   "stroke-dasharray",
   "stroke-dashoffset",
+  "zoom",
+  "backdrop-filter",
 ]);
+
+/**
+ * Properties forbidden when a selector targets `.sp_<id>_root` directly (`:root`, `html`, `body`),
+ * preventing author CSS from breaking containment/overflow/positioning on the card/popover root (P0-2).
+ */
+const ROOT_FORBIDDEN_CSS_PROPERTIES: ReadonlySet<string> = new Set([
+  "all",
+  "contain",
+  "container",
+  "container-type",
+  "container-name",
+  "overflow",
+  "overflow-x",
+  "overflow-y",
+  "overflow-inline",
+  "overflow-block",
+  "isolation",
+  "position",
+  "inset",
+  "inset-block",
+  "inset-block-start",
+  "inset-block-end",
+  "inset-inline",
+  "inset-inline-start",
+  "inset-inline-end",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "z-index",
+  "content-visibility",
+  "display",
+  "transform",
+  "translate",
+  "scale",
+  "rotate",
+  "clip-path",
+  "clip",
+  "pointer-events",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "margin-block",
+  "margin-inline",
+]);
+
+function isReservedHostCustomProperty(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.startsWith("--sprout-") || lower.startsWith("--raft-");
+}
+
+function countVarFunctions(tokens: readonly CssToken[]): number {
+  let count = 0;
+  for (const tk of tokens) {
+    if (tk.t === "function" && tk.v.toLowerCase() === "var") {
+      count++;
+    }
+  }
+  return count;
+}
+
+function isSafeShadowOrFilterValue(baseProp: string, tokens: readonly CssToken[]): boolean {
+  if (baseProp === "box-shadow" || baseProp === "text-shadow") {
+    let commas = 0;
+    for (const tk of tokens) {
+      if (tk.t === "comma") commas++;
+    }
+    return commas < 6;
+  }
+  if (baseProp === "filter") {
+    let fnCount = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const tk = tokens[i]!;
+      if (tk.t !== "function") continue;
+      fnCount++;
+      if (fnCount > 4) return false;
+      const fnName = tk.v.toLowerCase();
+      if (fnName === "blur" || fnName === "drop-shadow") {
+        // Bound blur/drop-shadow radii to <= 32px to prevent off-main-thread GPU raster stalls.
+        const close = findMatchingClose(tokens, i, "(");
+        if (close === -1) return false;
+        for (let k = i + 1; k < close; k++) {
+          const arg = tokens[k]!;
+          if (arg.t === "dimension") {
+            const num = Number(arg.v);
+            if (!Number.isFinite(num)) return false;
+            const unit = arg.unit.toLowerCase();
+            const px =
+              unit === "px"
+                ? Math.abs(num)
+                : unit === "rem" || unit === "em"
+                  ? Math.abs(num) * 16
+                  : Math.abs(num) * 96;
+            if (px > 32) return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
 
 const CSS_SUBSTITUTION_FUNCTIONS: ReadonlySet<string> = new Set(["var", "attr", "env", "if"]);
 const CSS_SHAPE_PROPERTIES: ReadonlySet<string> = new Set([
@@ -1014,6 +1125,7 @@ export function canonicalizeInlineStyleKey(
   rawKey: string,
 ): { readonly kebab: string; readonly outKey: string } | null {
   if (rawKey.startsWith("--")) {
+    if (isReservedHostCustomProperty(rawKey)) return null;
     return /^--[A-Za-z0-9_-]{1,64}$/.test(rawKey) ? { kebab: rawKey, outKey: rawKey } : null;
   }
   if (rawKey === "cssFloat") return { kebab: "float", outKey: "float" };
@@ -1056,7 +1168,7 @@ export function isForbiddenCssProperty(prop: string, allowCamelCase = true): boo
     return true;
   }
   const lower = normalizeCssPropName(prop, allowCamelCase);
-  if (lower.startsWith("--")) return false;
+  if (lower.startsWith("--")) return isReservedHostCustomProperty(lower);
   if (lower.startsWith("-") && !ALLOWED_VENDOR_PROP_RE.test(lower)) return true;
   const base = stripVendorPrefix(lower);
   if (FORBIDDEN_CSS_PROPERTIES.has(lower) || FORBIDDEN_CSS_PROPERTIES.has(base)) return true;
@@ -1994,8 +2106,18 @@ function rewriteSelectorFragment(
           const branches = splitTopLevelTokens(inner, "comma");
           const outInner: CssToken[] = [];
           for (let b = 0; b < branches.length; b++) {
+            const rawBranch = branches[b]!;
+            // P1-4: Reject leading sibling combinators (`+` / `~`) inside `:has(...)` so `:root:has(~ ...)` cannot probe sibling host chrome.
+            if (fnLower === "has") {
+              let k = 0;
+              while (k < rawBranch.length && rawBranch[k]!.t === "ws") k++;
+              const firstTok = rawBranch[k];
+              if (firstTok && firstTok.t === "delim" && (firstTok.v === "+" || firstTok.v === "~")) {
+                return null;
+              }
+            }
             const sub = rewriteSelectorFragment(
-              branches[b]!,
+              rawBranch,
               idPrefix,
               rewriteIds,
               idScope,
@@ -2008,29 +2130,79 @@ function rewriteSelectorFragment(
             outInner.push(...sub);
           }
           out.push({ t: "colon" }, { t: "function", v: fnLower }, ...outInner, { t: ")" });
-        } else {
-          // e.g. `:nth-child(2n+1)`, `:lang(en)` — validate no bad/url/pseudo-element/forbidden-fn tokens
+        } else if (fnLower === "nth-child" || fnLower === "nth-last-child") {
+          // P1-1: Validate `An+B` prefix and recursively scope any `of <selector-list>` tail.
+          let ofIdx = -1;
+          let pD = 0;
+          let bD = 0;
           for (let k = 0; k < inner.length; k++) {
             const it = inner[k]!;
-            if (
-              it.t === "bad-string" ||
-              it.t === "bad-url" ||
-              it.t === "url" ||
-              it.t === "{" ||
-              it.t === "}" ||
-              it.t === "semicolon" ||
-              it.t === "at-keyword" ||
-              (it.t === "delim" && (it.v === "<" || it.v === "\\" || it.v === "&")) ||
-              (it.t === "colon" && inner[k + 1]?.t === "colon") ||
-              (it.t === "function" && (hasUnsafeIdentChar(it.v) || isForbiddenCssFunction(it.v))) ||
-              (it.t === "ident" && hasUnsafeIdentChar(it.v)) ||
-              (it.t === "hash" && hasUnsafeIdentChar(it.v)) ||
-              (it.t === "dimension" && hasUnsafeIdentChar(it.unit))
-            ) {
-              return null;
+            if (it.t === "(" || it.t === "function") pD++;
+            else if (it.t === ")") pD = Math.max(0, pD - 1);
+            else if (it.t === "[") bD++;
+            else if (it.t === "]") bD = Math.max(0, bD - 1);
+            else if (pD === 0 && bD === 0 && it.t === "ident" && it.v.toLowerCase() === "of") {
+              ofIdx = k;
+              break;
             }
           }
+          const anbTokens = ofIdx === -1 ? inner : inner.slice(0, ofIdx);
+          for (const it of anbTokens) {
+            const okAnb =
+              it.t === "ws" ||
+              it.t === "number" ||
+              it.t === "dimension" ||
+              (it.t === "delim" && (it.v === "+" || it.v === "-")) ||
+              (it.t === "ident" && /^(?:odd|even|[+-]?n(?:[+-]\d+)?)$/i.test(it.v));
+            if (!okAnb) return null;
+          }
+          const outInner: CssToken[] = [...anbTokens];
+          if (ofIdx !== -1) {
+            if (!allowNestedPseudo) return null;
+            const ofTail = inner.slice(ofIdx + 1);
+            const branches = splitTopLevelTokens(ofTail, "comma");
+            if (branches.length === 0) return null;
+            outInner.push({ t: "ident", v: "of" }, { t: "ws" });
+            for (let b = 0; b < branches.length; b++) {
+              const sub = rewriteSelectorFragment(
+                branches[b]!,
+                idPrefix,
+                rewriteIds,
+                idScope,
+                classMapper,
+                true,
+                depth + 1,
+              );
+              if (!sub || sub.length === 0) return null;
+              if (b > 0) outInner.push({ t: "comma" });
+              outInner.push(...sub);
+            }
+          }
+          out.push({ t: "colon" }, { t: "function", v: fnLower }, ...outInner, { t: ")" });
+        } else if (fnLower === "nth-of-type" || fnLower === "nth-last-of-type") {
+          for (const it of inner) {
+            const okAnb =
+              it.t === "ws" ||
+              it.t === "number" ||
+              it.t === "dimension" ||
+              (it.t === "delim" && (it.v === "+" || it.v === "-")) ||
+              (it.t === "ident" && /^(?:odd|even|[+-]?n(?:[+-]\d+)?)$/i.test(it.v));
+            if (!okAnb) return null;
+          }
           out.push({ t: "colon" }, { t: "function", v: fnLower }, ...inner, { t: ")" });
+        } else if (fnLower === "lang" || fnLower === "dir") {
+          for (const it of inner) {
+            const okArg =
+              it.t === "ws" ||
+              it.t === "comma" ||
+              (it.t === "ident" && /^[A-Za-z0-9-]{1,32}$/.test(it.v)) ||
+              (it.t === "string" && /^[A-Za-z0-9*-]{1,32}$/.test(it.v));
+            if (!okArg) return null;
+          }
+          out.push({ t: "colon" }, { t: "function", v: fnLower }, ...inner, { t: ")" });
+        } else {
+          // Fail closed on unknown functional pseudo-classes (`:-webkit-any`, `:-moz-any`, `:matches`, etc.).
+          return null;
         }
         i = closeIdx;
         continue;
@@ -2042,7 +2214,8 @@ function rewriteSelectorFragment(
     if (tok.t === "delim" && tok.v === ".") {
       const next = tokens[i + 1];
       if (!next || next.t !== "ident") return null;
-      const mapped = idPrefix && CLASS_TOKEN_RE.test(next.v) ? classMapper(next.v) : next.v;
+      if (idPrefix && !CLASS_TOKEN_RE.test(next.v)) return null;
+      const mapped = idPrefix ? classMapper(next.v) : next.v;
       out.push({ t: "delim", v: "." }, { t: "ident", v: mapped });
       i++;
       continue;
@@ -2099,31 +2272,57 @@ function rewriteAttrSelectorTokens(
   if (nonWs.length === 0 || nonWs[0]!.t !== "ident") return null;
   const attrLower = nonWs[0]!.v.toLowerCase();
 
-  // Rewrite exact `=` matches on scoped attributes (`name`, `id`, `for`, `href="#..."`)
+  // P1-3: Block attribute selectors probing host markers (`[data-sprout-*]`) or raw `[class*=/~=/...]`.
+  if (attrLower.startsWith("data-sprout") || attrLower.startsWith("data-raft")) return null;
+  const isScopedAttr = attrLower === "name" || attrLower === "id" || attrLower === "for";
+  if (attrLower === "class") return null;
+  if (isScopedAttr && nonWs.length > 1) {
+    // Only exact `=` matching on valid scoped element IDs is allowed (blocks `[id="ctl_0"]` & `[id^="sp_"]`).
+    if (
+      nonWs.length < 3 ||
+      nonWs[1]!.t !== "delim" ||
+      nonWs[1]!.v !== "=" ||
+      (nonWs[2]!.t !== "string" && nonWs[2]!.t !== "ident")
+    ) {
+      return null;
+    }
+    const valTok = nonWs[2]!;
+    if (!isValidElementId(valTok.v)) return null;
+    const scoped = rewriteIds ? idScope(valTok.v) : valTok.v;
+    if (!scoped) return null;
+    const rebuilt: CssToken[] = [nonWs[0]!, nonWs[1]!, { t: valTok.t, v: scoped }];
+    if (nonWs.length > 3) {
+      if (
+        nonWs.length === 4 &&
+        nonWs[3]!.t === "ident" &&
+        (nonWs[3]!.v === "i" || nonWs[3]!.v === "I" || nonWs[3]!.v === "s" || nonWs[3]!.v === "S")
+      ) {
+        rebuilt.push({ t: "ws" }, nonWs[3]!);
+      } else {
+        return null;
+      }
+    }
+    return rebuilt;
+  }
+
+  // Rewrite exact `=` matches on `href="#..."`
   if (
     rewriteIds &&
+    attrLower === "href" &&
     nonWs.length >= 3 &&
     nonWs[1]!.t === "delim" &&
     nonWs[1]!.v === "=" &&
-    (nonWs[2]!.t === "string" || nonWs[2]!.t === "ident")
+    nonWs[2]!.t === "string"
   ) {
     const valTok = nonWs[2]!;
     let nextValTok: CssToken = valTok;
-    if (attrLower === "name" || attrLower === "id" || attrLower === "for") {
-      if (isValidElementId(valTok.v)) {
-        const scoped = idScope(valTok.v);
-        if (scoped) nextValTok = { t: valTok.t, v: scoped };
-      }
-    } else if (attrLower === "href" && valTok.t === "string") {
-      const m = SAFE_LOCAL_HASH_RE.exec(valTok.v);
-      if (m && isValidElementId(m[1]!)) {
-        const scoped = idScope(m[1]!);
-        if (scoped) nextValTok = { t: "string", v: `#${scoped}` };
-      }
+    const m = SAFE_LOCAL_HASH_RE.exec(valTok.v);
+    if (m && isValidElementId(m[1]!)) {
+      const scoped = idScope(m[1]!);
+      if (scoped) nextValTok = { t: "string", v: `#${scoped}` };
     }
     const rebuilt: CssToken[] = [nonWs[0]!, nonWs[1]!, nextValTok];
     if (nonWs.length > 3) {
-      // Optional case-sensitivity flag (`i` or `s`)
       if (
         nonWs.length === 4 &&
         nonWs[3]!.t === "ident" &&
@@ -2161,7 +2360,7 @@ function scopeSingleSelector(
   rewriteIds: boolean,
   idScope: (rawId: string) => string | null,
   classMapper: (rawClass: string) => string,
-): string | null {
+): { readonly selector: string; readonly targetsRootDirectly: boolean } | null {
   let start = 0;
   let end = rawTokens.length;
   while (start < end && rawTokens[start]!.t === "ws") start++;
@@ -2188,6 +2387,7 @@ function scopeSingleSelector(
     let j = rootLen;
     let pDepth = 0;
     let bDepth = 0;
+    let hasDescendantCombinator = false;
     while (j < rewritten.length) {
       const tk = rewritten[j]!;
       if (tk.t === "(" || tk.t === "function") pDepth++;
@@ -2200,20 +2400,41 @@ function scopeSingleSelector(
           while (k < rewritten.length && rewritten[k]!.t === "ws") k++;
           const next = rewritten[k];
           if (next && next.t === "delim" && (next.v === "+" || next.v === "~")) return null;
+          hasDescendantCombinator = true;
           break; // reached descendant / child combinator safely inside root
         }
         if (tk.t === "delim" && (tk.v === "+" || tk.v === "~")) return null;
-        if (tk.t === "delim" && tk.v === ">") break;
+        if (tk.t === "delim" && tk.v === ">") {
+          hasDescendantCombinator = true;
+          break;
+        }
       }
       j++;
     }
 
-    // Also reject nested `:root`/`html`/`body` later after a combinator (e.g. `html body` -> replace cleanly if `html > body`?)
-    // Keep `html` / `body` / `:root` at position 0 replaced with `.${scopeClass}`!
+    // Reject nested `:root`/`html`/`body` after a combinator (e.g. `html body` or `:root > html`)
+    if (hasDescendantCombinator) {
+      let np = 0;
+      let nb = 0;
+      for (let i = j; i < rewritten.length; i++) {
+        const tk = rewritten[i]!;
+        if (tk.t === "(" || tk.t === "function") np++;
+        else if (tk.t === ")") np = Math.max(0, np - 1);
+        else if (tk.t === "[") nb++;
+        else if (tk.t === "]") nb = Math.max(0, nb - 1);
+        else if (np === 0 && nb === 0 && i > 0) {
+          const prev = rewritten[i - 1]!;
+          const afterSep = prev.t === "ws" || (prev.t === "delim" && COMBINATORS.has(prev.v));
+          if (afterSep && isRootTargetAt(rewritten, i) > 0) return null;
+        }
+      }
+    }
+
     const rest = rewritten.slice(rootLen);
-    if (!scopeClass) return serializeTokens(rewritten);
-    const outToks: CssToken[] = [{ t: "delim", v: "." }, { t: "ident", v: scopeClass }, ...rest];
-    return serializeTokens(outToks);
+    const selector = !scopeClass
+      ? serializeTokens(rewritten)
+      : serializeTokens([{ t: "delim", v: "." }, { t: "ident", v: scopeClass }, ...rest]);
+    return { selector, targetsRootDirectly: !hasDescendantCombinator };
   }
 
   // Reject `:root`/`html`/`body` appearing after a combinator (e.g. `:not(.q) > html`)
@@ -2234,14 +2455,14 @@ function scopeSingleSelector(
     }
   }
 
-  if (!scopeClass) return serializeTokens(rewritten);
+  if (!scopeClass) return { selector: serializeTokens(rewritten), targetsRootDirectly: false };
   const prefixed: CssToken[] = [
     { t: "delim", v: "." },
     { t: "ident", v: scopeClass },
     { t: "ws" },
     ...rewritten,
   ];
-  return serializeTokens(prefixed);
+  return { selector: serializeTokens(prefixed), targetsRootDirectly: false };
 }
 
 function parseAndEmitDeclarations(
@@ -2251,6 +2472,7 @@ function parseAndEmitDeclarations(
   kfSet: ReadonlySet<string>,
   idPrefix: string,
   counters: { dropped: number; shapeBudget: { used: number; readonly limit: number } },
+  targetsRootDirectly = false,
 ): string {
   const decls = splitTopLevelTokens(blockTokens, "semicolon");
   const emitted: string[] = [];
@@ -2287,6 +2509,14 @@ function parseAndEmitDeclarations(
       continue;
     }
 
+    const isCustom = normProp.startsWith("--");
+    const baseProp = stripVendorPrefix(normProp);
+    // P0-2: Block containment/layout breakout properties on direct `:root`/`html`/`body` rules.
+    if (targetsRootDirectly && !isCustom && ROOT_FORBIDDEN_CSS_PROPERTIES.has(baseProp)) {
+      counters.dropped++;
+      continue;
+    }
+
     let cIdx = s + 1;
     while (cIdx < e && decl[cIdx]!.t === "ws") cIdx++;
     if (cIdx >= e || decl[cIdx]!.t !== "colon") {
@@ -2295,8 +2525,15 @@ function parseAndEmitDeclarations(
     }
 
     const valTokens = decl.slice(cIdx + 1, e);
-    const isCustom = normProp.startsWith("--");
-    const baseProp = stripVendorPrefix(normProp);
+    // P1-6: Prevent exponential CSS `var()` doubling bombs and off-main-thread raster stalls.
+    if (isCustom && countVarFunctions(valTokens) > 1) {
+      counters.dropped++;
+      continue;
+    }
+    if (!isCustom && !isSafeShadowOrFilterValue(baseProp, valTokens)) {
+      counters.dropped++;
+      continue;
+    }
     const isAnim = baseProp === "animation" || baseProp === "animation-name";
     const rewritten = validateAndRewriteValueTokens(valTokens, {
       allowLocalHash: true,
@@ -2598,14 +2835,27 @@ function scopeRuleListTokens(
 
     const rawSelectors = splitTopLevelTokens(selListTokens, "comma");
     const scopedSelectors: string[] = [];
+    let targetsRootDirectly = false;
     for (const selToks of rawSelectors) {
       const scoped = scopeSingleSelector(selToks, scopeClass, idPrefix, rewriteIds, idScope, classMapper);
-      if (scoped) scopedSelectors.push(scoped);
-      else counters.dropped++;
+      if (scoped) {
+        scopedSelectors.push(scoped.selector);
+        if (scoped.targetsRootDirectly) targetsRootDirectly = true;
+      } else {
+        counters.dropped++;
+      }
     }
     if (scopedSelectors.length === 0) continue;
 
-    const declStr = parseAndEmitDeclarations(declTokens, idScope, urlIdFilter, kfSet, idPrefix, counters);
+    const declStr = parseAndEmitDeclarations(
+      declTokens,
+      idScope,
+      urlIdFilter,
+      kfSet,
+      idPrefix,
+      counters,
+      targetsRootDirectly,
+    );
     if (!declStr) continue;
 
     out.push(`${scopedSelectors.join(",")}{${declStr}}`);
@@ -2643,6 +2893,7 @@ export function scopeCss(
   idScope?: (rawId: string) => string | null,
   urlIdFilter?: (rawId: string) => boolean,
   shapeBudget?: CssShapeBudget,
+  extraKeyframes?: readonly string[],
 ): ScopedCss {
   if (typeof text !== "string" || text.length === 0) {
     return { css: "", keyframes: [], droppedCount: 0 };
@@ -2662,6 +2913,9 @@ export function scopeCss(
   const effectiveIdScope = idScope ?? ((rawId: string) => defaultScopeId(idPrefix, rawId));
   const keyframes = collectKeyframesFromTokens(tokRes.tokens);
   const kfSet = new Set(keyframes);
+  if (extraKeyframes) {
+    for (const kf of extraKeyframes) kfSet.add(kf);
+  }
   const counters = { dropped: 0, shapeBudget: shapeBudget ?? { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS } };
 
   const rules = scopeRuleListTokens(

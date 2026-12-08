@@ -6,6 +6,7 @@ import {
   MAX_SNAPSHOT_BYTES,
   MIN_SAFE_INT,
   PROTOCOL_VERSION,
+  SNAPSHOT_STAGE_HEADROOM_BYTES,
 } from "./constants.js";
 import {
   compareOrderKeys,
@@ -13,7 +14,11 @@ import {
   generateSequentialOrderKeys,
   validateOrderKey,
 } from "./fractionalIndex.js";
-import { getLockedStates, resolveAdvanceWakeState } from "./schema.js";
+import {
+  getLockedStates,
+  isStatePermanentlyLocked,
+  resolveAdvanceWakeState,
+} from "./schema.js";
 import type {
   ActorIdentity,
   ApplyOpResult,
@@ -38,7 +43,7 @@ import type {
 import {
   canonicalJsonStringify,
   compareCodePoints,
-  hasLoneSurrogate,
+  hasForbiddenUnicode,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -92,7 +97,7 @@ function isNonEmptyId(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.length <= 128 &&
-    !hasLoneSurrogate(value)
+    !hasForbiddenUnicode(value)
   );
 }
 
@@ -155,7 +160,7 @@ export function validateRequestEnvelope(
     typeof raw.op.type !== "string" ||
     raw.op.type.length === 0 ||
     raw.op.type.length > 32 ||
-    hasLoneSurrogate(raw.op.type)
+    hasForbiddenUnicode(raw.op.type)
   ) {
     return { ok: false, message: "`op` must be a plain object with a valid string `type`." };
   }
@@ -164,7 +169,7 @@ export function validateRequestEnvelope(
       raw.sourceNodeId !== undefined &&
       (typeof raw.sourceNodeId !== "string" ||
         raw.sourceNodeId.length > 128 ||
-        hasLoneSurrogate(raw.sourceNodeId))
+        hasForbiddenUnicode(raw.sourceNodeId))
     ) {
       return { ok: false, message: "`sourceNodeId` must be a valid string when provided." };
     }
@@ -173,6 +178,9 @@ export function validateRequestEnvelope(
     }
     if (raw.delayedRemove !== undefined && typeof raw.delayedRemove !== "boolean") {
       return { ok: false, message: "`delayedRemove` must be a boolean when provided." };
+    }
+    if (raw.delayedRemove === true && raw.op.type !== "remove") {
+      return { ok: false, message: "`delayedRemove` may only be set on `list.remove` operations." };
     }
     if (raw.provisionalItemId !== undefined && !isNonEmptyId(raw.provisionalItemId)) {
       return { ok: false, message: "`provisionalItemId` must be a non-empty string when provided." };
@@ -406,9 +414,11 @@ export function applySharedOp(
     !isPlainObject(snapshot.states) ||
     !isSafeInt(snapshot.seq) ||
     snapshot.seq < 0 ||
+    snapshot.seq >= MAX_SAFE_INT ||
     !isPlainObject(ctx) ||
     !isNonEmptyId(ctx.actorId) ||
-    !isSafeInt(ctx.timestamp)
+    !isSafeInt(ctx.timestamp) ||
+    ctx.timestamp < 0
   ) {
     return {
       ok: false,
@@ -416,22 +426,11 @@ export function applySharedOp(
       message: "Invalid reducer schema, snapshot, or context arguments.",
     };
   }
+  const safeTimestamp = normalizeZero(ctx.timestamp);
 
   const env = validateRequestEnvelope(request, false);
   if (!env.ok) {
     return { ok: false, code: "validation_failed", message: env.message };
-  }
-
-  if (ctx.seenOpIds?.has(env.opId)) {
-    return {
-      ok: true,
-      snapshot,
-      seq: snapshot.seq,
-      idempotent: true,
-      newlyLockedStates: [],
-      destroyAnonymousKeysFor: [],
-      triggeredWakes: [],
-    };
   }
 
   if (!Object.hasOwn(schema, env.state)) {
@@ -443,6 +442,23 @@ export function applySharedOp(
   }
 
   const spec = schema[env.state]!;
+  // Verify actor authorization before returning idempotent ok so unauthorized actors cannot
+  // replay observed `opId`s from broadcasts.
+  if (spec.kind !== "stage" && !canWrite(spec.write, ctx)) {
+    return { ok: false, code: "not_writer", message: `Actor is not permitted to write "${env.state}".` };
+  }
+  if (ctx.seenOpIds?.has(env.opId)) {
+    return {
+      ok: true,
+      snapshot,
+      seq: normalizeZero(snapshot.seq),
+      idempotent: true,
+      newlyLockedStates: [],
+      destroyAnonymousKeysFor: [],
+      triggeredWakes: [],
+    };
+  }
+
   const prevLocked = new Set(getLockedStates(schema, snapshot));
   if (prevLocked.has(env.state)) {
     return {
@@ -520,6 +536,13 @@ export function applySharedOp(
           message: "Anonymous perUser op requires a valid server-derived `actorKey`.",
         };
       }
+      if (anonymousTarget && entryKey === ctx.actorId) {
+        return {
+          ok: false,
+          code: "validation_failed",
+          message: "Anonymous `actorKey` must be a derived opaque key, never the raw `actorId`.",
+        };
+      }
       const prev = currentStored as StoredPerUserState;
       const entries: Record<string, StoredPerUserEntry> = {};
       for (const [k, v] of Object.entries(prev.entries)) {
@@ -538,7 +561,7 @@ export function applySharedOp(
         setOwnProp(entries, entryKey, {
           value: cleanVal,
           seq: nextSeq,
-          updatedAt: ctx.timestamp,
+          updatedAt: anonymousTarget ? 0 : safeTimestamp,
         });
       } else if (env.opType === "clear") {
         if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_CLEAR)) {
@@ -626,8 +649,8 @@ export function applySharedOp(
           return { ok: false, code: "validation_failed", message: "List item fails schema validation." };
         }
         const itemId = ctx.generatedItemId ?? `item_${nextSeq}`;
-        if (!isNonEmptyId(itemId)) {
-          return { ok: false, code: "validation_failed", message: "Invalid `generatedItemId`." };
+        if (!isNonEmptyId(itemId) || prev.items.some((it) => it.id === itemId)) {
+          return { ok: false, code: "validation_failed", message: "Invalid or duplicate `generatedItemId`." };
         }
         generatedItemId = itemId;
 
@@ -763,13 +786,13 @@ export function applySharedOp(
         }
         const afterId = env.rawOp.afterId;
         const beforeId = env.rawOp.beforeId;
+        // Issue #31: `list.move` updates ONLY `orderKey` (preserving content `seq` and `updatedBy`)
+        // so collaborative drag-reordering never causes false `ifSeq` conflicts on item value edits.
         const placed = applyOrderedListPlacement(
           prev.items,
           (orderKey): StoredListItem => ({
             ...existing,
             orderKey,
-            seq: nextSeq,
-            updatedBy: ctx.actorId,
           }),
           afterId,
           beforeId,
@@ -805,6 +828,9 @@ export function applySharedOp(
       }
       const delta = normalizeZero(env.rawOp.delta);
       const prev = currentStored as StoredCounterState;
+      if (!isSafeInt(prev.value)) {
+        return { ok: false, code: "validation_failed", message: "Corrupt counter snapshot value." };
+      }
       const nextValue = prev.value + delta;
       const effectiveMax = spec.max !== undefined ? Math.min(spec.max, MAX_SAFE_INT) : MAX_SAFE_INT;
       const effectiveMin = spec.min !== undefined ? Math.max(spec.min, MIN_SAFE_INT) : MIN_SAFE_INT;
@@ -875,22 +901,40 @@ export function applySharedOp(
     states: nextStates,
   };
 
-  if (utf8ByteLength(canonicalJsonStringify(nextSnapshot)) > MAX_SNAPSHOT_BYTES) {
+  // Issue #30 / P0-7: Reserve headroom for `stage.advance` and size-reducing ops (`remove`, `clear`,
+  // `field.set(null)`) so a full collection near 64 KiB can never deadlock closing/locking a Sprout.
+  const isExemptFromGrowthCap =
+    spec.kind === "stage" ||
+    cleanOp.type === "remove" ||
+    cleanOp.type === "clear" ||
+    (cleanOp.type === "set" && cleanOp.value === null);
+  const nextBytes = utf8ByteLength(canonicalJsonStringify(nextSnapshot));
+  const byteCeiling = isExemptFromGrowthCap
+    ? MAX_SNAPSHOT_BYTES + SNAPSHOT_STAGE_HEADROOM_BYTES
+    : MAX_SNAPSHOT_BYTES;
+  if (nextBytes > byteCeiling) {
     return {
       ok: false,
       code: "snapshot_too_large",
-      message: `Canonical snapshot exceeds ${MAX_SNAPSHOT_BYTES} bytes.`,
+      message: `Canonical snapshot exceeds ${byteCeiling} bytes.`,
     };
   }
 
   const nextLocked = getLockedStates(schema, nextSnapshot);
   const newlyLockedStates = nextLocked.filter((k) => !prevLocked.has(k));
   const anonymityMode = ctx.anonymityMode ?? "hmac_until_lock";
+  // P1-15: Only signal permanent HMAC key destruction when the state is permanently locked
+  // (locked in the new stage AND every stage reachable from it; reversible locks preserve keys).
   const destroyAnonymousKeysFor =
     anonymityMode === "hmac_until_lock"
-      ? newlyLockedStates.filter((k) => {
+      ? nextLocked.filter((k) => {
           const target = Object.hasOwn(schema, k) ? schema[k] : undefined;
-          return target?.kind === "perUser" && target.anonymous === true;
+          return (
+            target?.kind === "perUser" &&
+            target.anonymous === true &&
+            !isStatePermanentlyLocked(schema, snapshot, k) &&
+            isStatePermanentlyLocked(schema, nextSnapshot, k)
+          );
         })
       : [];
 
@@ -910,7 +954,7 @@ export function applySharedOp(
     event: {
       seq: nextSeq,
       opId: env.opId,
-      timestamp: ctx.timestamp,
+      timestamp: anonymousTarget ? 0 : safeTimestamp,
       actorId: anonymousTarget ? null : ctx.actorId,
       state: env.state,
       op: cleanOp,

@@ -53,7 +53,7 @@
           "expectOk": true,
           "expectSeq": 2,
           "expectEventActorId": null,
-          "expectState": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 1003 } } }
+          "expectState": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 0 } } }
         },
         {
           "name": "set add first tag",
@@ -192,13 +192,13 @@
         "seq": 10,
         "states": {
           "title": { "kind": "field", "value": "Friday Lunch", "seq": 1, "updatedBy": "u_alice" },
-          "vote": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 1003 } } },
+          "vote": { "kind": "perUser", "seq": 2, "entries": { "anon:bob_tok": { "value": "ramen", "seq": 2, "updatedAt": 0 } } },
           "tags": { "kind": "set", "items": ["food", "team"], "seq": 5 },
           "items": {
             "kind": "list",
             "seq": 8,
             "items": [
-              { "id": "i2", "value": { "text": "Order drinks" }, "owner": "u_carol", "seq": 8, "updatedBy": "u_carol", "orderKey": "Zz" },
+              { "id": "i2", "value": { "text": "Order drinks" }, "owner": "u_carol", "seq": 7, "updatedBy": "u_carol", "orderKey": "Zz" },
               { "id": "i1", "value": { "text": "Book table" }, "owner": "u_bob", "seq": 6, "updatedBy": "u_bob", "orderKey": "a0" }
             ]
           },

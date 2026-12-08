@@ -1,3 +1,8 @@
+import {
+  MAX_FALLBACK_TEMPLATE_CHARS,
+  MAX_FALLBACK_TEMPLATE_PLACEHOLDERS,
+  PROTOCOL_VERSION,
+} from "./constants.js";
 import type {
   JsonPrimitive,
   SharedSchema,
@@ -47,7 +52,6 @@ const LOCK_SUFFIX = " [locked]";
 
 function isJsonPrimitive(v: unknown): v is JsonPrimitive {
   return (
-    v === null ||
     typeof v === "string" ||
     typeof v === "boolean" ||
     (typeof v === "number" && Number.isFinite(v))
@@ -196,12 +200,30 @@ export function renderPlainTextFallback(
       ? viewerSnapshot.states
       : {};
 
-  if (options.template && options.template.trim().length > 0) {
-    const rendered = options.template.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_m, key: string) => {
-      if (!Object.hasOwn(statesObj, key)) return "";
-      return truncateByCodePoints(formatStateInlineValue(statesObj[key] as ViewerStateValue), maxLineLength);
-    });
-    return rendered.trim();
+  if (typeof options.template === "string" && options.template.trim().length > 0) {
+    // P1-16: Escape literal template segments so author templates cannot inject ANSI escapes,
+    // newlines, bidi overrides, or cause quadratic placeholder expansion bombs.
+    const boundedTpl = truncateByCodePoints(options.template.trim(), MAX_FALLBACK_TEMPLATE_CHARS);
+    const placeholderRe = /\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g;
+    let out = "";
+    let lastIdx = 0;
+    let placeholders = 0;
+    let match: RegExpExecArray | null;
+    while ((match = placeholderRe.exec(boundedTpl)) !== null) {
+      out += escapeSingleLineText(boundedTpl.slice(lastIdx, match.index));
+      lastIdx = match.index + match[0].length;
+      if (++placeholders <= MAX_FALLBACK_TEMPLATE_PLACEHOLDERS) {
+        const key = match[1]!;
+        if (Object.hasOwn(statesObj, key)) {
+          out += truncateByCodePoints(
+            formatStateInlineValue(statesObj[key] as ViewerStateValue),
+            maxLineLength,
+          );
+        }
+      }
+    }
+    out += escapeSingleLineText(boundedTpl.slice(lastIdx));
+    return truncateByCodePoints(out.trim(), Math.max(maxLineLength * 4, MAX_FALLBACK_TEMPLATE_CHARS));
   }
 
   const locked = new Set(
@@ -240,16 +262,19 @@ export function formatSharedStateForAgent(
   viewerSnapshot: ViewerSnapshot,
   options: { readonly messageId?: string; readonly truncatedLogPointer?: string } = {},
 ): string {
-  const summaryLines = renderPlainTextFallback(schema, viewerSnapshot)
+  const safeSnap: ViewerSnapshot = isPlainObject(viewerSnapshot)
+    ? viewerSnapshot
+    : { protocolVersion: PROTOCOL_VERSION, seq: 0, lockedStates: [], states: {} };
+  const summaryLines = renderPlainTextFallback(schema, safeSnap)
     .split("\n")
     .filter((l) => l.length > 0);
 
   const payload: Record<string, unknown> = {
     kind: "sprout_shared_state_untrusted_data",
-    protocolVersion: viewerSnapshot.protocolVersion,
-    seq: viewerSnapshot.seq,
+    protocolVersion: safeSnap.protocolVersion,
+    seq: safeSnap.seq,
     summaryLines,
-    snapshot: viewerSnapshot,
+    snapshot: safeSnap,
   };
   if (options.messageId !== undefined) payload.messageId = options.messageId;
   if (options.truncatedLogPointer !== undefined) {

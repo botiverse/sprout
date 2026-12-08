@@ -14,7 +14,8 @@
     { "id": "fi-09-bisect-right", "before": "a0V", "after": "a1", "expected": "a0k" },
     { "id": "fi-10-between-neg-and-zero", "before": "Zz", "after": "a0", "expected": "ZzV" },
     { "id": "fi-11-prepend-before-fractional", "before": null, "after": "a0V", "expected": "a0" },
-    { "id": "fi-12-between-fractional-and-next-int", "before": "a0z", "after": "a1", "expected": "a0zV" }
+    { "id": "fi-12-between-fractional-and-next-int", "before": "a0z", "after": "a1", "expected": "a0zV" },
+    { "id": "fi-13-prepend-before-smallest-plus-one", "before": null, "after": "A00000000000000000000000001", "expected": "A00000000000000000000000000V" }
   ],
   "invalid": [
     { "id": "fi-inv-01-reversed", "before": "a1", "after": "a0" },

@@ -654,11 +654,11 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
         count: { kind: "counter", min: 0, max: 50, write: "channelMembers" },
       };
 
-      // Attempt prototype pollution before component renders
-      (Array.prototype as any).push = function () { throw new Error("polluted push"); };
-      (JSON as any).stringify = function () { return "polluted json"; };
-      (RegExp.prototype as any).test = function () { return true; };
-      (Object.prototype as any).click = "polluted_prop";
+      // Attempt prototype pollution before component renders (blocked by SES prototype freeze)
+      try { (Array.prototype as any).push = function () { throw new Error("polluted push"); }; } catch {}
+      try { (JSON as any).stringify = function () { return "polluted json"; }; } catch {}
+      try { (RegExp.prototype as any).test = function () { return true; }; } catch {}
+      try { (Object.prototype as any).click = "polluted_prop"; } catch {}
 
       export default function Hardened() {
         const count = useShared("count");

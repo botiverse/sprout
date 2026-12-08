@@ -1,12 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import type { SharedSnapshot } from "@sprout/protocol";
 import { ScriptedProvider } from "../src/server/providers";
-import { createPlaygroundServer, deriveChatTitle } from "../src/server/server";
+import type { ModelProvider, TurnContext } from "../src/server/providers";
+import { createPlaygroundServer, deriveChatTitle, projectHistoryForAgent } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
+import { extractSproutSegment, parseMessageSegments } from "../src/shared/parseMessage";
 import {
   StickToEnd,
   applyChatCardSnapshot,
@@ -248,6 +250,208 @@ describe("@sprout/playground server (V2)", () => {
       ws.close();
       await server.close();
     }
+  });
+
+  it("enforces P0-14..P0-19 security & AX invariants: blocks /op source injection & __proto__, blocks sibling static traversal, enforces WS ticket + Origin, projects Semantic View (zero raw JSX), and persists atomically", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "sprout-play-sec-"));
+    const webDir = join(tmpBase, "web");
+    const siblingDir = join(tmpBase, "web-secret");
+    const dataDir = join(tmpBase, "data");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(webDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    writeFileSync(join(webDir, "index.html"), "<html>ok</html>", "utf8");
+    writeFileSync(join(siblingDir, "leak.txt"), "TOP_SECRET_SIBLING", "utf8");
+
+    const capturedTurns: TurnContext["messages"][] = [];
+    const scripted = new ScriptedProvider(0, 256);
+    const spyProvider: ModelProvider = {
+      name: "spy",
+      model: "test-1",
+      async runTurn(ctx) {
+        capturedTurns.push(ctx.messages.map((m) => ({ ...m })));
+        await scripted.runTurn(ctx);
+      },
+    };
+
+    const server = createPlaygroundServer({
+      provider: spyProvider,
+      accessToken: "sec-token",
+      staticDir: webDir,
+      dataDir,
+      wsHeartbeatMs: 0,
+    });
+    const { url, port } = await server.listen(0);
+    const headers = { Authorization: "Bearer sec-token", "Content-Type": "application/json" };
+    try {
+      // 1. P0-15: Static sibling path-traversal blocked + security headers present
+      const travRes = await fetch(`${url}/..%2fweb-secret/leak.txt`);
+      const travBody = await travRes.text();
+      expect(travRes.status).toBe(403);
+      expect(travBody).not.toContain("TOP_SECRET_SIBLING");
+      expect(travRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(travRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(travRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      const init = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
+        chats: ChatThread[];
+      };
+      const chatId = init.chats[0]!.id;
+
+      // 2. P0-14: Rejects __proto__ / invalid surfaceId with 400 and ignores client-supplied body.source with 404
+      const protoRes = await fetch(`${url}/api/chats/${chatId}/surfaces/__proto__/op`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          op: { messageId: "__proto__", state: "x", op: { type: "set", value: "a" }, opId: "o1" },
+        }),
+      });
+      expect(protoRes.status).toBe(400);
+
+      const injectRes = await fetch(`${url}/api/chats/${chatId}/surfaces/m999-0/op`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          op: { messageId: "m999-0", state: "x", op: { type: "set", value: "pwn" }, opId: "o2" },
+          source: `export const shared = { x: { kind: "field", value: "string", write: "channelMembers" } }; export default function A(){return <div/>}`,
+        }),
+      });
+      expect(injectRes.status).toBe(404);
+
+      // 3. P0-16: WS Origin validation rejects evil origin (403); single-use ticket works once then fails (401)
+      const evilRejected = await new Promise<boolean>((resolve) => {
+        const evilWs = new WebSocket(`ws://127.0.0.1:${port}/api/ws?token=sec-token`, {
+          headers: { Origin: "https://evil.example" },
+        });
+        evilWs.once("unexpected-response", (_req, res) => {
+          resolve(res.statusCode === 403);
+        });
+        evilWs.once("open", () => {
+          evilWs.close();
+          resolve(false);
+        });
+      });
+      expect(evilRejected).toBe(true);
+
+      const ticketRes = (await fetch(`${url}/api/ws-ticket`, { method: "POST", headers }).then((r) =>
+        r.json(),
+      )) as { ticket: string };
+      expect(typeof ticketRes.ticket).toBe("string");
+
+      const firstTicketOk = await new Promise<boolean>((resolve) => {
+        const okWs = new WebSocket(`ws://127.0.0.1:${port}/api/ws`, ["sprout.v1", `ticket.${ticketRes.ticket}`]);
+        okWs.once("open", () => {
+          okWs.close();
+          resolve(true);
+        });
+        okWs.once("error", () => resolve(false));
+      });
+      expect(firstTicketOk).toBe(true);
+
+      const replayRejected = await new Promise<boolean>((resolve) => {
+        const replayWs = new WebSocket(`ws://127.0.0.1:${port}/api/ws`, ["sprout.v1", `ticket.${ticketRes.ticket}`]);
+        replayWs.once("unexpected-response", (_req, res) => {
+          resolve(res.statusCode === 401);
+        });
+        replayWs.once("open", () => {
+          replayWs.close();
+          resolve(false);
+        });
+      });
+      expect(replayRejected).toBe(true);
+
+      // 4. P0-18: Follow-up turn receives Same-Source Semantic View (ZERO raw JSX source in LLM history!)
+      const msg1 = (await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "create lunch poll" }),
+      }).then((r) => r.json())) as { assistantMessage: { id: string } };
+      await new Promise((r) => setTimeout(r, 40));
+
+      const surfId = `${msg1.assistantMessage.id}-1`;
+      const vote = await fetch(`${url}/api/chats/${chatId}/surfaces/${surfId}/op`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          op: { messageId: surfId, state: "vote", op: { type: "set", value: "Sushi" }, opId: "op_v1" },
+          actor: { actorId: "u_you", isAuthor: true, isChannelMember: true, name: "You" },
+        }),
+      }).then((r) => r.json());
+      expect((vote as { ok: boolean }).ok).toBe(true);
+
+      await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "what is winning?" }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(capturedTurns.length).toBeGreaterThanOrEqual(2);
+      const secondTurnHistory = capturedTurns[1]!;
+      const assistantHist = secondTurnHistory.find((m) => m.role === "assistant")!;
+      expect(assistantHist.content).not.toContain("export default function");
+      expect(assistantHist.content).not.toContain("<Button");
+      expect(assistantHist.content).toContain("Sushi");
+
+      // Direct unit check on projectHistoryForAgent for stateless cards too
+      const statelessProjected = projectHistoryForAgent({
+        id: "c_stateless",
+        title: "t",
+        designSystem: "open",
+        createdAt: 1,
+        updatedAt: 1,
+        cardSnapshots: Object.create(null) as Record<string, SharedSnapshot>,
+        messages: [
+          {
+            id: "m1",
+            role: "assistant",
+            content: "Here is your card:\n```sprout\nexport default function X(){return <div>hi</div>}\n```",
+            createdAt: 1,
+          },
+        ],
+      });
+      expect(statelessProjected[0]!.content).not.toContain("export default function");
+      expect(statelessProjected[0]!.content).toContain("[Interactive UI card m1-1");
+    } finally {
+      await server.close();
+    }
+
+    // 5. P0-19: Async atomic persistence flushed cleanly on close with zero leftover .tmp files
+    const files = readdirSync(dataDir);
+    expect(files).toContain("chats.json");
+    expect(files.some((f) => f.endsWith(".tmp"))).toBe(false);
+    const persisted = JSON.parse(readFileSync(join(dataDir, "chats.json"), "utf8")) as { chats: ChatThread[] };
+    expect(persisted.chats.length).toBeGreaterThanOrEqual(1);
+    rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  it("P1-8: CommonMark fence parser handles CRLF, nested fences, and quoted ```sprout inside markdown fences", () => {
+    const quotedDoc = [
+      "Example syntax:",
+      "````markdown",
+      "```sprout",
+      "export default function NotLive() { return <div />; }",
+      "```",
+      "````",
+      "Real card:",
+      "````sprout\r",
+      "export default function Live() {\r",
+      "  const sample = `\\n```\\ncode\\n```\\n`;\r",
+      "  return <pre>{sample}</pre>;\r",
+      "}\r",
+      "````\r",
+    ].join("\n");
+
+    const segs = parseMessageSegments(quotedDoc);
+    expect(segs.filter((s) => s.kind === "sprout")).toHaveLength(1);
+    const liveIdx = segs.findIndex((s) => s.kind === "sprout");
+    expect(liveIdx).toBe(1);
+    expect(segs[liveIdx]!.closed).toBe(true);
+    expect(segs[liveIdx]!.content).not.toContain("\r");
+    expect(segs[liveIdx]!.content).toContain("export default function Live()");
+    expect(extractSproutSegment(quotedDoc, liveIdx)).toBe(segs[liveIdx]!.content);
+    // No empty trailing newline segment emitted
+    expect(segs.length).toBe(2);
   });
 });
 

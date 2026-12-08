@@ -25,6 +25,8 @@ import type { ChatDesignSystemId, ServerSnapshot, WireChat, WireMessage } from "
 
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const WS_PING_TIMEOUT_MS = 5_000;
+const WS_BACKOFF_BASE_MS = 1_000;
+const WS_BACKOFF_MAX_MS = 15_000;
 const FALLBACK_POLL_INTERVAL_MS = 1000;
 const FALLBACK_STALE_WS_MS = 1500;
 
@@ -90,6 +92,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let pongTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
 
     const clearSocketTimers = () => {
       if (idleTimer !== null) {
@@ -102,12 +105,15 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       }
     };
 
-    const scheduleReconnect = (delayMs: number) => {
+    const scheduleReconnect = () => {
       if (closed || retryTimer !== null) return;
+      const base = Math.min(WS_BACKOFF_MAX_MS, WS_BACKOFF_BASE_MS * 2 ** Math.min(retryAttempt, 5));
+      const jitter = Math.floor(Math.random() * 400);
+      retryAttempt += 1;
       retryTimer = setTimeout(() => {
         retryTimer = null;
         connect();
-      }, delayMs);
+      }, base + jitter);
     };
 
     const armIdleWatchdog = (socket: WebSocket) => {
@@ -124,10 +130,21 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       setConn({ link: "live", provider: data.provider, model: data.model, hasToken: true });
     };
 
-    const openSocket = () => {
+    const openSocket = (wsTicket?: string) => {
       if (closed) return;
+      // P1-7: always close any prior socket before opening a new one so concurrent probes never leak sockets.
+      if (ws) {
+        const prevWs = ws;
+        ws = null;
+        clearSocketTimers();
+        prevWs.close();
+      }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(`${proto}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}`);
+      const wsUrl = `${proto}//${window.location.host}/api/ws`;
+      const protocols = wsTicket
+        ? ["sprout.v1", `ticket.${wsTicket}`]
+        : ["sprout.v1", `token.${token}`];
+      const socket = new WebSocket(wsUrl, protocols);
       ws = socket;
 
       socket.onopen = () => {
@@ -135,6 +152,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           socket.close();
           return;
         }
+        retryAttempt = 0;
         lastWsEventRef.current = Date.now();
         armIdleWatchdog(socket);
       };
@@ -148,7 +166,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         }
         armIdleWatchdog(socket);
 
-        const event = JSON.parse(String(ev.data)) as {
+        let event: {
           type: string;
           chats?: WireChat[];
           chat?: WireChat;
@@ -166,13 +184,27 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           surfaceId?: string;
           snapshot?: SharedSnapshot;
         };
+        try {
+          event = JSON.parse(String(ev.data)) as typeof event;
+        } catch {
+          return;
+        }
         if (event.type === "hello" && Array.isArray(event.chats)) {
           applySnapshot({
             chats: event.chats,
             provider: event.provider ?? "live",
             model: event.model ?? null,
           });
-        } else if (event.type === "beat" || event.type === "pong") {
+        } else if (event.type === "beat") {
+          // P1-7: reply at application layer so proxies that strip RFC 6455 ping frames keep connection alive.
+          if (socket.readyState === WebSocket.OPEN) {
+            try {
+              socket.send(JSON.stringify({ type: "pong", t: Date.now() }));
+            } catch {
+              // Ignore send failures; onclose will reconnect.
+            }
+          }
+        } else if (event.type === "pong") {
           // Keepalive acknowledged; idle watchdog already refreshed above.
         } else if ((event.type === "chat_created" || event.type === "chat_updated") && event.chat) {
           setChats((prev) => upsertChat(prev, event.chat!));
@@ -201,7 +233,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         }
         if (closed) return;
         setConn((prev) => ({ ...prev, link: "offline" }));
-        scheduleReconnect(1500);
+        scheduleReconnect();
       };
     };
 
@@ -216,15 +248,28 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", hasToken: true }));
       void fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((data: ServerSnapshot) => {
+        .then(async (data: ServerSnapshot) => {
           if (closed) return;
           applySnapshot(data);
-          openSocket();
+          let ticket: string | undefined;
+          try {
+            const tr = await fetch("/api/ws-ticket", {
+              method: "POST",
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (tr.ok) {
+              const tj = (await tr.json()) as { ticket?: string };
+              if (typeof tj.ticket === "string" && tj.ticket) ticket = tj.ticket;
+            }
+          } catch {
+            // Fall back to subprotocol token auth if ticket endpoint unavailable.
+          }
+          if (!closed) openSocket(ticket);
         })
         .catch(() => {
           if (closed) return;
           setConn((prev) => ({ ...prev, link: "offline" }));
-          scheduleReconnect(2000);
+          scheduleReconnect();
         });
     };
 
@@ -390,7 +435,6 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         op: SharedOpRequest;
         actor: ActorIdentity & { name: string };
         designSystem: ChatDesignSystemId;
-        source?: string;
       },
     ): Promise<SubmitOpResponse> => {
       const res = await fetch(
@@ -398,7 +442,11 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         {
           method: "POST",
           headers: authHeaders,
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            op: payload.op,
+            actor: payload.actor,
+            designSystem: payload.designSystem,
+          }),
         },
       );
       if (!res.ok) {

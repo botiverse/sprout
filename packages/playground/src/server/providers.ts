@@ -4,6 +4,9 @@
  * - AnthropicProvider (Messages API streaming)
  * - OarProvider (@botiverse/oar — Claude Code / Antigravity runtimes)
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildV2AgentGuide } from "@sprout/catalog-raft-ui/guide";
 import { RAFT_UI_CATALOG_VERSION, RAFT_UI_V1_COMPONENT_NAMES } from "@sprout/catalog-raft-ui/policy";
 import { buildV2AuthoringContract } from "@sprout/core/ax";
@@ -333,6 +336,120 @@ export default function MetricsCard() {
 }
 \`\`\``;
 
+const CANNED_CHECKLIST_RAFT = `Here is a collaborative shared **Release Checklist** with 5-second undoable deletes and real-time progress:
+
+\`\`\`sprout
+export const catalogVersion = "${RAFT_UI_CATALOG_VERSION}";
+export const shared = {
+  tasks: {
+    kind: "list",
+    item: { text: "string<=120", done: "boolean" },
+    max: 30,
+    write: "channelMembers",
+    read: "all",
+  },
+};
+
+export default function ReleaseChecklist() {
+  const tasks = useShared("tasks");
+  const [draft, setDraft] = useState("");
+  const items = tasks.items || [];
+  const doneCount = items.filter((it) => it.value?.done).length;
+  const pct = items.length > 0 ? Math.round((doneCount / items.length) * 100) : 0;
+  const add = () => {
+    const clean = draft.trim();
+    if (!clean) return;
+    tasks.append({ text: clean, done: false });
+    setDraft("");
+  };
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Today's Action Checklist</CardTitle>
+        <CardDescription>{doneCount} of {items.length} completed</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <Stack gap="sm">
+          <Progress value={pct} max={100} label="Progress" showValue size="sm" />
+          <Row gap="sm">
+            <div style={{ flex: 1 }}>
+              <Input
+                placeholder="Add a task and press Enter…"
+                value={draft}
+                onValueChange={setDraft}
+                onKeyDown={(e) => { if (e.key === "Enter") add(); }}
+              />
+            </div>
+            <Button size="sm" variant="primary" onClick={add}>Add</Button>
+          </Row>
+          {items.length === 0 ? (
+            <EmptyState title="No tasks yet" description="Add your first checklist item above." />
+          ) : (
+            items.map((it) => (
+              <Row key={it.id} justify="between" align="center" gap="sm">
+                <Checkbox
+                  label={it.value?.text || ""}
+                  checked={Boolean(it.value?.done)}
+                  onCheckedChange={(checked) => tasks.update(it.id, { text: it.value?.text || "", done: Boolean(checked) })}
+                />
+                <Button size="sm" variant="ghost" onClick={() => tasks.remove(it.id)}>Remove</Button>
+              </Row>
+            ))
+          )}
+        </Stack>
+      </CardContent>
+    </Card>
+  );
+}
+\`\`\``;
+
+const CANNED_SKILL_PICKER = `Here is a **Kaze Skill Recommendation Card** built with allowlisted HTML/CSS Grid + interactive toggles:
+
+\`\`\`sprout
+export const catalogVersion = "open@1";
+
+export default function SkillRecommendations() {
+  const skills = [
+    { id: "gh-pr", name: "GitHub PR Reviewer", tag: "Engineering", desc: "Inspect diffs, run CI checks, and post structured line reviews." },
+    { id: "figma-spec", name: "Figma Spec Reader", tag: "Design", desc: "Extract tokens, spacing, and component specs directly from frames." },
+    { id: "sql-safe", name: "Read-Only SQL Explorer", tag: "Data", desc: "Run bounded analytical queries with automatic PII masking." },
+  ];
+  const [installed, setInstalled] = useState({ "gh-pr": true });
+  return (
+    <section className="skills">
+      <style>{\`
+        .skills { display: grid; gap: 10px; font-family: system-ui, sans-serif; }
+        .sk-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
+        .sk-tag { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--sprout-border); color: var(--sprout-fg-muted); }
+        .sk-btn { padding: 5px 11px; border-radius: 8px; border: 1px solid var(--sprout-border); background: var(--sprout-bg); color: var(--sprout-fg); font-weight: 600; cursor: pointer; }
+        .sk-btn.on { background: var(--sprout-accent); border-color: var(--sprout-accent); color: var(--sprout-accent-fg, #fff); }
+      \`}</style>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <strong>Recommended Skills</strong>
+        <span style={{ fontSize: 12, color: "var(--sprout-fg-muted)" }}>{Object.values(installed).filter(Boolean).length} enabled</span>
+      </div>
+      {skills.map((sk) => {
+        const on = Boolean(installed[sk.id]);
+        return (
+          <div key={sk.id} className="sk-card">
+            <div style={{ display: "grid", gap: 3 }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <strong>{sk.name}</strong>
+                <span className="sk-tag">{sk.tag}</span>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--sprout-fg-muted)" }}>{sk.desc}</span>
+            </div>
+            <button type="button" className={on ? "sk-btn on" : "sk-btn"} onClick={() => setInstalled((m) => ({ ...m, [sk.id]: !on }))}>
+              {on ? "Installed" : "Install"}
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+\`\`\``;
+
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal.aborted) return reject(new Error("aborted"));
@@ -351,8 +468,12 @@ export class ScriptedProvider implements ModelProvider {
       reply = `Wake triggered on \`${ctx.wake.state}\` by ${ctx.wake.actor}.\n\nCurrent summary:\n\n\`\`\`text\n${ctx.wake.summary || "(empty)"}\n\`\`\``;
     } else {
       const last = ctx.messages[ctx.messages.length - 1]?.content.toLowerCase() ?? "";
-      if (/dash|chart|metric|graph|css|grid/.test(last)) {
+      if (/dash|chart|metric|graph|css|grid|报表|数据/.test(last)) {
         reply = CANNED_DASHBOARD;
+      } else if (/check|todo|task|事务|清单|待办/.test(last)) {
+        reply = CANNED_CHECKLIST_RAFT;
+      } else if (/skill|plugin|recommend|技能|推荐/.test(last)) {
+        reply = CANNED_SKILL_PICKER;
       } else if (ctx.designSystem === "pika") {
         reply = CANNED_POLL_PIKA;
       } else if (ctx.designSystem === "open") {
@@ -371,17 +492,33 @@ export class ScriptedProvider implements ModelProvider {
 
 export class AnthropicProvider implements ModelProvider {
   readonly name = "anthropic";
-  constructor(private readonly apiKey: string, readonly model: string, private readonly baseURL?: string) {}
+  private clientPromise: Promise<InstanceType<typeof import("@anthropic-ai/sdk").default>> | null = null;
+
+  constructor(
+    private readonly apiKey: string,
+    readonly model: string,
+    private readonly baseURL?: string,
+    private readonly maxTokens = 8192,
+  ) {}
+
+  private getClient() {
+    if (!this.clientPromise) {
+      this.clientPromise = import("@anthropic-ai/sdk").then(
+        ({ default: Anthropic }) =>
+          new Anthropic({ apiKey: this.apiKey, ...(this.baseURL ? { baseURL: this.baseURL } : {}) }),
+      );
+    }
+    return this.clientPromise;
+  }
 
   async runTurn(ctx: TurnContext): Promise<void> {
-    const { default: Anthropic } = await import("@anthropic-ai/sdk");
-    const client = new Anthropic({ apiKey: this.apiKey, ...(this.baseURL ? { baseURL: this.baseURL } : {}) });
+    const client = await this.getClient();
     const messages = ctx.messages.map((m) => ({ role: m.role, content: m.content }));
     if (ctx.wake) {
       messages.push({ role: "user", content: ctx.wake.inboundText });
     }
     const stream = client.messages.stream(
-      { model: this.model, max_tokens: 4096, system: buildSystemPrompt(ctx.designSystem), messages },
+      { model: this.model, max_tokens: this.maxTokens, system: buildSystemPrompt(ctx.designSystem), messages },
       { signal: ctx.signal },
     );
     for await (const ev of stream) {
@@ -410,9 +547,11 @@ export class OarProvider implements ModelProvider {
     if (ctx.wake) {
       promptLines.push(ctx.wake.inboundText);
     }
+    // P0-18: Run OAR in an isolated empty temp directory so repo files are never exposed.
+    const isolatedCwd = mkdtempSync(join(tmpdir(), "sprout-oar-"));
     const session = await runtime.session(install, {
       model: this.model,
-      cwd: process.cwd(),
+      cwd: isolatedCwd,
     });
     const unsub = session.events((ev) => {
       if (ev.kind === "text_delta") ctx.onChunk(ev.text);
@@ -422,6 +561,7 @@ export class OarProvider implements ModelProvider {
     } finally {
       unsub();
       await session.dispose().catch(() => {});
+      rmSync(isolatedCwd, { recursive: true, force: true });
     }
   }
 }

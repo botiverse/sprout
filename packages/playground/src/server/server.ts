@@ -2,16 +2,20 @@
  * Multi-chat HTTP + WebSocket playground server for Sprout V2.
  * Supports creating/switching/renaming/deleting independent chats, per-chat streaming turns,
  * authoritative V2 `@sprout/protocol` shared-state reduction (`applySharedOp`), declarative
- * `wake` triggers via zero-QuickJS `@sprout/compiler/extract`, WS keepalive heartbeats, and static file hosting.
+ * `wake` triggers via zero-QuickJS `@sprout/compiler/extract`, Same-Source Semantic View
+ * history projection (zero raw JSX fed back to LLMs), WS ticket + Origin validation,
+ * coalesced async atomic persistence, and hardened static file hosting.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { extname, join, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import { extractSemanticView, formatSemanticView } from "@sprout/core/ax";
 import {
   applySharedOp,
   createInitialSnapshot,
@@ -20,10 +24,22 @@ import {
   renderPlainTextFallback,
 } from "@sprout/protocol";
 import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
+import { extractSproutSegment, parseMessageSegments } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";
-import type { DesignSystemId, ModelProvider, WakeTurnContext } from "./providers";
+import type { DesignSystemId, ModelProvider, ProviderMessage, WakeTurnContext } from "./providers";
 
 export const DEFAULT_CHAT_TITLE = "New chat";
+
+const SAFE_SURFACE_ID_RE = /^m\d+-\d+$/;
+const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_TICKETS = 512;
+const PERSIST_DEBOUNCE_MS = 80;
+
+const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
 
 export interface ChatMessage {
   id: string;
@@ -56,6 +72,8 @@ export interface PlaygroundServerOptions {
   dataDir?: string;
   /** Interval for WebSocket ping + application beat frames (keeps tunnels alive). Default 20_000 ms. */
   wsHeartbeatMs?: number;
+  /** Optional explicit allowlist of WebSocket `Origin` headers (loopback & same-host are always allowed). */
+  allowedOrigins?: readonly string[];
 }
 
 export interface PlaygroundServer {
@@ -86,33 +104,71 @@ export function deriveChatTitle(text: string): string {
   return chars.length > 36 ? `${chars.slice(0, 36).join("")}…` : clean;
 }
 
-function extractSproutSegment(content: string, segmentIndex: number): string | null {
-  const fenceOpen = /```(?:tsx\s+sprout|jsx\s+sprout|sprout|genui)[^\n]*\n/g;
-  let cursor = 0;
-  let idx = 0;
-  for (const match of content.matchAll(fenceOpen)) {
-    const start = match.index;
-    if (start < cursor) continue;
-    if (start > cursor) idx++;
-    const codeStart = start + match[0].length;
-    const closeIdx = content.indexOf("\n```", codeStart);
-    const code = closeIdx >= 0 ? content.slice(codeStart, closeIdx) : content.slice(codeStart);
-    if (idx === segmentIndex) return code;
-    idx++;
-    cursor = closeIdx >= 0 ? closeIdx + 4 : content.length;
-  }
-  return null;
-}
-
 function findSurfaceSource(chat: ChatThread, surfaceId: string): string | null {
+  if (!SAFE_SURFACE_ID_RE.test(surfaceId)) return null;
   const dash = surfaceId.lastIndexOf("-");
   if (dash <= 0) return null;
   const msgId = surfaceId.slice(0, dash);
   const segIdx = Number(surfaceId.slice(dash + 1));
   if (!Number.isInteger(segIdx) || segIdx < 0) return null;
-  const msg = chat.messages.find((m) => m.id === msgId);
+  const msg = chat.messages.find((m) => m.id === msgId && m.role === "assistant");
   if (!msg) return null;
   return extractSproutSegment(msg.content, segIdx);
+}
+
+/**
+ * Projects conversation history for the LLM strictly using Same-Source Semantic Views:
+ * raw ```sprout JSX blocks are NEVER fed back into LLM context. Stateful cards project
+ * their live shared snapshot via `formatSemanticView(extractSemanticView(...))`; stateless
+ * cards collapse to a 1-line compact summary marker.
+ */
+export function projectHistoryForAgent(
+  chat: ChatThread,
+  messages: readonly ChatMessage[] = chat.messages,
+): ProviderMessage[] {
+  return messages.map((msg) => {
+    if (msg.role !== "assistant") {
+      return { role: msg.role, content: msg.content };
+    }
+    const segments = parseMessageSegments(msg.content);
+    if (!segments.some((s) => s.kind === "sprout")) {
+      return { role: msg.role, content: msg.content };
+    }
+    const parts: string[] = [];
+    for (let idx = 0; idx < segments.length; idx++) {
+      const seg = segments[idx]!;
+      if (seg.kind === "text") {
+        const trimmed = seg.content.trim();
+        if (trimmed) parts.push(trimmed);
+        continue;
+      }
+      const surfaceId = `${msg.id}-${idx}`;
+      const extracted = extractSproutDeclaration(seg.content);
+      if (extracted.ok && Object.keys(extracted.declaration.shared).length > 0) {
+        const stored = Object.hasOwn(chat.cardSnapshots, surfaceId)
+          ? chat.cardSnapshots[surfaceId]
+          : undefined;
+        const base = stored ?? createInitialSnapshot(extracted.declaration.shared);
+        const agentView = projectSnapshotForViewer(extracted.declaration.shared, base, {
+          viewerId: "agent",
+          isAuthor: true,
+          isAgent: true,
+        });
+        const sem = extractSemanticView(extracted.declaration, agentView, { id: surfaceId });
+        parts.push(formatSemanticView(sem));
+      } else {
+        const ver =
+          extracted.ok && extracted.declaration.catalogVersion
+            ? extracted.declaration.catalogVersion
+            : (msg.designSystem ?? chat.designSystem);
+        parts.push(`[Interactive UI card ${surfaceId} (${ver})]`);
+      }
+    }
+    return {
+      role: msg.role,
+      content: parts.join("\n\n").trim() || "[Interactive UI card]",
+    };
+  });
 }
 
 function readBody(req: IncomingMessage, maxBytes = 131072): Promise<string> {
@@ -136,6 +192,7 @@ function readBody(req: IncomingMessage, maxBytes = 131072): Promise<string> {
 function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
   });
@@ -151,15 +208,39 @@ function sanitizeMessages(raw: unknown): ChatMessage[] {
   }));
 }
 
+function createEmptySnapshotsMap(): Record<string, SharedSnapshot> {
+  return Object.create(null) as Record<string, SharedSnapshot>;
+}
+
 function sanitizeCardSnapshots(raw: unknown): Record<string, SharedSnapshot> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, SharedSnapshot> = {};
+  const out = createEmptySnapshotsMap();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!SAFE_SURFACE_ID_RE.test(k)) continue;
     if (v && typeof v === "object" && (v as SharedSnapshot).protocolVersion === 2) {
       out[k] = v as SharedSnapshot;
     }
   }
   return out;
+}
+
+function isAllowedWsOrigin(req: IncomingMessage, allowedOrigins?: readonly string[]): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-browser clients (CLI, tests, Node ws) omit Origin.
+  if (allowedOrigins && allowedOrigins.includes(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+      return true;
+    }
+    const reqHost = req.headers.host?.toLowerCase();
+    if (reqHost && parsed.host.toLowerCase() === reqHost) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function createPlaygroundServer(options: PlaygroundServerOptions): PlaygroundServer {
@@ -169,6 +250,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
   const clients = new Set<WebSocket>();
   const alive = new WeakMap<WebSocket, boolean>();
   const activeAborts = new Map<string, AbortController>();
+  const wsTickets = new Map<string, number>();
   const wsHeartbeatMs = options.wsHeartbeatMs ?? 20_000;
   let nextChatSeq = 1;
   let nextMsgSeq = 1;
@@ -180,7 +262,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       title: opts.title?.trim() || DEFAULT_CHAT_TITLE,
       designSystem: opts.designSystem ?? "raft-ui",
       messages: [],
-      cardSnapshots: {},
+      cardSnapshots: createEmptySnapshotsMap(),
       createdAt: now,
       updatedAt: now,
     };
@@ -252,31 +334,109 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     createEmptyChat();
   }
 
+  // Coalesced async atomic persistence (P0-19): unique temp file per write, zero event-loop blocking.
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistChain: Promise<void> = Promise.resolve();
+  let persistSeq = 0;
+  let persistDirty = false;
+
+  const flushPersist = (): Promise<void> => {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!storeFile || !dataRoot || !persistDirty) return persistChain;
+    persistDirty = false;
+    const payload = JSON.stringify({ chats: sortedChats(), nextChatSeq, nextMsgSeq });
+    const tmp = `${storeFile}.${process.pid}.${++persistSeq}.tmp`;
+    persistChain = persistChain
+      .then(async () => {
+        await mkdir(dataRoot, { recursive: true });
+        await writeFile(tmp, payload, "utf8");
+        await rename(tmp, storeFile);
+      })
+      .catch(async (err) => {
+        await unlink(tmp).catch(() => {});
+        console.error("[sprout/playground] persist failed:", err instanceof Error ? err.message : String(err));
+      });
+    return persistChain;
+  };
+
   const persist = () => {
     if (!storeFile || !dataRoot) return;
-    try {
-      mkdirSync(dataRoot, { recursive: true });
-      const tmp = `${storeFile}.tmp`;
-      writeFileSync(
-        tmp,
-        JSON.stringify({ chats: sortedChats(), nextChatSeq, nextMsgSeq }),
-        "utf8",
-      );
-      renameSync(tmp, storeFile);
-    } catch {
-      // Best-effort persistence for playground restarts.
-    }
+    persistDirty = true;
+    if (persistTimer !== null) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      void flushPersist();
+    }, PERSIST_DEBOUNCE_MS);
+    persistTimer.unref?.();
   };
 
   if (storeFile && !existsSync(storeFile)) persist();
+
+  const matchesMasterToken = (provided: string): boolean => {
+    if (!provided) return false;
+    const buf = Buffer.from(provided);
+    return buf.length === tokenBuf.length && timingSafeEqual(buf, tokenBuf);
+  };
+
+  const pruneWsTickets = (now: number) => {
+    for (const [k, exp] of wsTickets.entries()) {
+      if (exp <= now) wsTickets.delete(k);
+    }
+  };
+
+  const issueWsTicket = (): string => {
+    const now = Date.now();
+    pruneWsTickets(now);
+    while (wsTickets.size >= MAX_WS_TICKETS) {
+      const oldest = wsTickets.keys().next().value;
+      if (oldest === undefined) break;
+      wsTickets.delete(oldest);
+    }
+    const ticket = randomBytes(24).toString("hex");
+    wsTickets.set(ticket, now + WS_TICKET_TTL_MS);
+    return ticket;
+  };
+
+  const consumeWsTicket = (ticket: string): boolean => {
+    if (!ticket) return false;
+    const now = Date.now();
+    pruneWsTickets(now);
+    const exp = wsTickets.get(ticket);
+    if (exp === undefined || exp <= now) return false;
+    wsTickets.delete(ticket);
+    return true;
+  };
 
   const isAuthorized = (req: IncomingMessage): boolean => {
     const auth = req.headers.authorization;
     const provided = auth?.startsWith("Bearer ")
       ? auth.slice(7).trim()
       : new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("token") ?? "";
-    const buf = Buffer.from(provided);
-    return buf.length === tokenBuf.length && timingSafeEqual(buf, tokenBuf);
+    return matchesMasterToken(provided);
+  };
+
+  const isWsAuthorized = (req: IncomingMessage, url: URL): boolean => {
+    const auth = req.headers.authorization;
+    if (auth?.startsWith("Bearer ") && matchesMasterToken(auth.slice(7).trim())) return true;
+    const ticketParam = url.searchParams.get("ticket");
+    if (ticketParam && consumeWsTicket(ticketParam)) return true;
+    const protoHeader = req.headers["sec-websocket-protocol"];
+    if (typeof protoHeader === "string") {
+      for (const part of protoHeader.split(",")) {
+        const item = part.trim();
+        if (item.startsWith("ticket.")) {
+          if (consumeWsTicket(item.slice(7))) return true;
+        } else if (item.startsWith("token.")) {
+          if (matchesMasterToken(item.slice(6))) return true;
+        }
+      }
+    }
+    const tokenParam = url.searchParams.get("token");
+    if (tokenParam && matchesMasterToken(tokenParam)) return true;
+    return false;
   };
 
   const broadcast = (event: Record<string, unknown>) => {
@@ -322,8 +482,12 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     chat.messages.push(msg);
     chat.updatedAt = now;
     broadcast({ type: "message", chatId: chat.id, message: msg });
-    const historySnapshot = chat.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }));
-    const snapshotsCopy = { ...chat.cardSnapshots };
+    // P0-18: Project history strictly via Same-Source Semantic View (ZERO raw JSX sent back to LLM).
+    const historySnapshot = projectHistoryForAgent(chat, chat.messages.slice(0, -1));
+    const snapshotsCopy: Record<string, SharedSnapshot> = Object.assign(
+      createEmptySnapshotsMap(),
+      chat.cardSnapshots,
+    );
 
     void (async () => {
       try {
@@ -392,6 +556,10 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
     if (url.pathname.startsWith("/api/")) {
       if (!isAuthorized(req)) return json(res, 401, { error: "Unauthorized" });
+
+      if (req.method === "POST" && url.pathname === "/api/ws-ticket") {
+        return json(res, 200, { ticket: issueWsTicket(), expiresInMs: WS_TICKET_TTL_MS });
+      }
 
       if (req.method === "GET" && url.pathname === "/api/state") {
         return json(res, 200, {
@@ -511,21 +679,32 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatSurfaceOpMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/op$/.exec(url.pathname);
       if (req.method === "POST" && chatSurfaceOpMatch) {
-        const chatId = decodeURIComponent(chatSurfaceOpMatch[1]!);
-        const surfaceId = decodeURIComponent(chatSurfaceOpMatch[2]!);
+        let chatId: string;
+        let surfaceId: string;
+        try {
+          chatId = decodeURIComponent(chatSurfaceOpMatch[1]!);
+          surfaceId = decodeURIComponent(chatSurfaceOpMatch[2]!);
+        } catch {
+          return json(res, 400, { error: "Malformed path parameter" });
+        }
+        // P0-14: strictly validate surfaceId format (rejects __proto__, constructor, traversal, etc.).
+        if (!SAFE_SURFACE_ID_RE.test(surfaceId)) {
+          return json(res, 400, { error: "Invalid surfaceId" });
+        }
         const chat = chats.get(chatId);
         if (!chat) return json(res, 404, { error: "Chat not found" });
         try {
           const body = JSON.parse(await readBody(req)) as {
             op?: SharedOpRequest;
-            source?: string;
             actor?: { actorId?: string; isAuthor?: boolean; isChannelMember?: boolean; isAgent?: boolean; name?: string };
             designSystem?: unknown;
           };
           if (!body.op || typeof body.op !== "object") {
             return json(res, 400, { error: "Missing op" });
           }
-          const source = findSurfaceSource(chat, surfaceId) ?? (typeof body.source === "string" ? body.source : null);
+          // P0-14: NEVER fall back to client-supplied `body.source`; authoritative source comes
+          // strictly from the persisted assistant message in `chat.messages`.
+          const source = findSurfaceSource(chat, surfaceId);
           if (!source) return json(res, 404, { error: "Surface source not found" });
 
           const extracted = extractSproutDeclaration(source);
@@ -533,7 +712,10 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             return json(res, 400, { ok: false, code: "invalid_op", message: extracted.diagnostics[0]?.message ?? "Invalid schema" });
           }
           const { shared, wake } = extracted.declaration;
-          const current = chat.cardSnapshots[surfaceId] ?? createInitialSnapshot(shared);
+          const existing = Object.hasOwn(chat.cardSnapshots, surfaceId)
+            ? chat.cardSnapshots[surfaceId]
+            : undefined;
+          const current = existing ?? createInitialSnapshot(shared);
           const actorId = typeof body.actor?.actorId === "string" && body.actor.actorId.trim() ? body.actor.actorId.trim() : "u_you";
           const actorName = typeof body.actor?.name === "string" && body.actor.name.trim() ? body.actor.name.trim() : actorId;
           const result = applySharedOp(shared, current, body.op, {
@@ -595,17 +777,35 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       return json(res, 404, { error: "Not found" });
     }
 
-    // Optional static file serving for built dist/web
+    // Optional static file serving for built dist/web (P0-15: strict relative() containment + security headers)
     if (staticRoot) {
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(url.pathname);
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS).end("Bad Request");
+        return;
+      }
+      if (decodedPath.includes("\0")) {
+        res.writeHead(400, SECURITY_HEADERS).end("Bad Request");
+        return;
+      }
+      const rel = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
       const candidate = resolve(staticRoot, rel);
+      const relToRoot = relative(staticRoot, candidate);
+      const inside = relToRoot !== "" && !relToRoot.startsWith("..") && !isAbsolute(relToRoot);
+      if (!inside) {
+        res.writeHead(403, SECURITY_HEADERS).end("Forbidden");
+        return;
+      }
       const target =
-        candidate.startsWith(staticRoot) && existsSync(candidate) && statSync(candidate).isFile()
+        existsSync(candidate) && statSync(candidate).isFile()
           ? candidate
           : join(staticRoot, "index.html");
       if (existsSync(target)) {
         const data = readFileSync(target);
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           "Content-Type": MIME[extname(target)] ?? "application/octet-stream",
           "Content-Length": data.length,
         });
@@ -614,13 +814,27 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       }
     }
 
-    res.writeHead(404).end("Not found");
+    res.writeHead(404, SECURITY_HEADERS).end("Not found");
   });
 
-  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    handleProtocols: (protocols) => (protocols.has("sprout.v1") ? "sprout.v1" : false),
+  });
   httpServer.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    if (url.pathname !== "/api/ws" || !isAuthorized(req)) {
+    if (url.pathname !== "/api/ws") {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedWsOrigin(req, options.allowedOrigins)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (!isWsAuthorized(req, url)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -692,12 +906,13 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         });
       });
     },
-    close() {
+    async close() {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       for (const ac of activeAborts.values()) ac.abort();
       activeAborts.clear();
       for (const ws of clients) ws.close();
-      return new Promise((resolveClose) => httpServer.close(() => resolveClose()));
+      await flushPersist();
+      await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
     },
   };
 }

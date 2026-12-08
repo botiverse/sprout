@@ -17,6 +17,13 @@ function parseHash(): { route: "chat" | "dev"; token: string } {
   const fromHash = params.get("token");
   if (fromHash) {
     sessionStorage.setItem("sprout_token", fromHash);
+    // P0-16: immediately scrub access token from browser URL bar / history.
+    const cleanHash = isDev ? "#/dev" : "#";
+    try {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${cleanHash}`);
+    } catch {
+      // Ignore history API restrictions in sandboxed iframes.
+    }
     return { route: isDev ? "dev" : "chat", token: fromHash };
   }
   return { route: isDev ? "dev" : "chat", token: sessionStorage.getItem("sprout_token") ?? "" };
@@ -31,8 +38,10 @@ export function App(): ReactNode {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const devHref = state.token ? `#/dev&token=${encodeURIComponent(state.token)}` : "#/dev";
-  const chatHref = state.token ? `#token=${encodeURIComponent(state.token)}` : "#";
-
-  return state.route === "dev" ? <DevLab chatHref={chatHref} /> : <ChatApp token={state.token} devHref={devHref} />;
+  // Never put the access token back into navigation links; it lives strictly in sessionStorage.
+  return state.route === "dev" ? (
+    <DevLab chatHref="#" />
+  ) : (
+    <ChatApp token={state.token} devHref="#/dev" />
+  );
 }

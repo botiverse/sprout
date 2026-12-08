@@ -1676,7 +1676,7 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
       "ECharts",
       { id: "mychart", "aria-labelledby": "lbl1", option: { a: 1 }, asChild: true },
       EXT_CATALOG.ECharts!,
-      { scopePrefix: "sp_1_" },
+      { id: "e1", scopePrefix: "sp_1_" },
     );
     expect(preparedCat.id).toBe("sp_1_mychart");
     expect(preparedCat["aria-labelledby"]).toBe("sp_1_lbl1");
@@ -1814,13 +1814,15 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
     expect(rOwn.ok).toBe(true);
     if (!rOwn.ok) throw new Error("unreachable");
     ownSnap = rOwn.snapshot;
-    const bobView = projectSnapshotForViewer(ownSchema, ownSnap, { viewerId: "u_bob", isAuthor: false, isChannelMember: true });
+    const bobView = projectSnapshotForViewer(ownSchema, ownSnap, { viewerId: "u_bob", isAuthor: false, isAgent: false });
     expect((bobView.states.secretNote as { counts?: unknown }).counts).toBeUndefined();
     const preCounts = buildPerUserCounts(ownSnap.states.secretNote as Parameters<typeof buildPerUserCounts>[0]);
     expect(preCounts).toEqual({ "Alice private": 1 });
+    expect(rOwn.event).toBeDefined();
     const evBob = projectEventForViewer(
-      ownSchema, ownSnap, rOwn.event,
-      { viewerId: "u_bob", isAuthor: false, isChannelMember: true },
+      ownSchema, ownSnap, rOwn.event!,
+      { viewerId: "u_bob", isAuthor: false, isAgent: false },
+      undefined,
       preCounts,
     );
     expect((evBob as { counts?: unknown }).counts).toBeUndefined();
@@ -1912,7 +1914,7 @@ describe("wire hygiene, canonical JSON, lone surrogates, and never-throwing redu
         },
         vote: { kind: "perUser", seq: 0, entries: {} },
       },
-    }, { viewerId: "u_alice", isAuthor: true, isChannelMember: true });
+    }, { viewerId: "u_alice", isAuthor: true, isAgent: false });
     const optProj = projectOptimisticSnapshot(
       optSchema,
       optConfirmed,

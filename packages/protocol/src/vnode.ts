@@ -3411,6 +3411,8 @@ export interface StaticEventLike {
   readonly type?: unknown;
   readonly nativeEvent?: unknown;
   readonly target?: unknown;
+  readonly isTrusted?: unknown;
+  readonly isComposing?: unknown;
 }
 
 const STR_EV_KEYS = ["key", "code"] as const;

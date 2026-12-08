@@ -40,13 +40,22 @@ import {
   toast,
   useTheme,
 } from "@botiverse/raft-ui";
+import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
 import { createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
-import type { ActorIdentity, SharedOpRequest, SharedSnapshot, StaticTreeSnapshot } from "@sprout/protocol";
+import type {
+  ActorIdentity,
+  AnonymityMode,
+  SharedOpRequest,
+  SharedSnapshot,
+  StaticTreeSnapshot,
+} from "@sprout/protocol";
+import { SproutSecretVaultProvider } from "@sprout/react/registry";
 import { SproutStaticView } from "@sprout/react/static";
 import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
+import { parseMessageSegments } from "../../shared/parseMessage";
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { StickToEnd } from "./chatSync";
@@ -56,17 +65,11 @@ import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
 import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
-interface ParsedSegment {
-  kind: "text" | "sprout";
-  content: string;
-  closed: boolean;
-}
-
 const SUGGESTIONS = [
   "来个今天要做的事情的事务卡片",
   "Raft 风格经营数据报表",
   "A lunch poll for the team",
-  "A CSS Grid & SVG latency dashboard",
+  "Recommend useful Kaze skills",
 ] as const;
 
 const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
@@ -77,28 +80,6 @@ const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-d
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
 const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 
-function parseMessageContent(text: string): ParsedSegment[] {
-  const segments: ParsedSegment[] = [];
-  const fenceOpen = /```(?:tsx\s+sprout|jsx\s+sprout|sprout|genui)[^\n]*\n/g;
-  let cursor = 0;
-  for (const match of text.matchAll(fenceOpen)) {
-    const start = match.index;
-    if (start < cursor) continue;
-    if (start > cursor) segments.push({ kind: "text", content: text.slice(cursor, start), closed: true });
-    const codeStart = start + match[0].length;
-    const closeIdx = text.indexOf("\n```", codeStart);
-    if (closeIdx >= 0) {
-      segments.push({ kind: "sprout", content: text.slice(codeStart, closeIdx), closed: true });
-      cursor = closeIdx + 4;
-    } else {
-      segments.push({ kind: "sprout", content: text.slice(codeStart), closed: false });
-      cursor = text.length;
-    }
-  }
-  if (cursor < text.length) segments.push({ kind: "text", content: text.slice(cursor), closed: true });
-  return segments;
-}
-
 function SproutCardBlock({
   surfaceId,
   source,
@@ -106,6 +87,7 @@ function SproutCardBlock({
   building,
   tolerantStreaming,
   actor,
+  anonymityMode,
   storedSnapshot,
   onSubmitOp,
   onDraft,
@@ -117,6 +99,7 @@ function SproutCardBlock({
   building: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
+  anonymityMode: AnonymityMode;
   storedSnapshot?: SharedSnapshot;
   onSubmitOp(op: SharedOpRequest): Promise<SubmitOpResponse>;
   onDraft(text: string): void;
@@ -171,33 +154,38 @@ function SproutCardBlock({
   );
 
   const cardNode = (
-    <SproutView
-      ref={viewRef}
-      messageId={surfaceId}
-      source={source}
-      streaming={tolerantStreaming}
-      catalog={catalog}
-      actor={actor}
-      snapshot={viewerSnapshot}
-      declaration={declaration}
-      hydrateMode="eager"
-      onSharedOp={(wireOp) => {
-        void handleSharedOp(wireOp);
-      }}
-      onDraft={onDraft}
-      onOpenLink={onOpenLink}
-      theme={resolvedMode}
-      label={
-        <span className="chat-frame-label">
-          <span>Generated interface</span>
-          <span>{dsMeta.badge}</span>
-          {building ? <span className="chat-building">Building…</span> : null}
-        </span>
-      }
-      onFrame={setFrame}
-      onStaticSnapshot={setStaticSnap}
-      onDiagnostics={setDiagnostics}
-    />
+    <SproutSecretVaultProvider>
+      <SproutView
+        ref={viewRef}
+        messageId={surfaceId}
+        source={source}
+        streaming={tolerantStreaming}
+        catalog={catalog}
+        actor={actor}
+        anonymityMode={anonymityMode}
+        snapshot={viewerSnapshot}
+        declaration={declaration}
+        hydrateMode="eager"
+        renderHostChrome={designSystem === "raft-ui" ? (p) => <RaftUiHostChrome {...p} /> : undefined}
+        sourceName="Sprout Agent"
+        onSharedOp={(wireOp) => {
+          void handleSharedOp(wireOp);
+        }}
+        onDraft={onDraft}
+        onOpenLink={onOpenLink}
+        theme={resolvedMode}
+        label={
+          <span className="chat-frame-label">
+            <span>Generated interface</span>
+            <span>{dsMeta.badge}</span>
+            {building ? <span className="chat-building">Building…</span> : null}
+          </span>
+        }
+        onFrame={setFrame}
+        onStaticSnapshot={setStaticSnap}
+        onDiagnostics={setDiagnostics}
+      />
+    </SproutSecretVaultProvider>
   );
 
   const snapshotNode =
@@ -263,9 +251,27 @@ function SproutCardBlock({
               </div>
             ) : null}
             {frame ? (
-              <div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <Button type="button" variant="outline" size="sm" onClick={() => setShowSnapshot((v) => !v)}>
                   {showSnapshot ? "Hide read-only snapshot" : "Preview zero-QuickJS snapshot"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem(
+                        "sprout_devlab_handoff",
+                        JSON.stringify({ source, designSystem, surfaceId }),
+                      );
+                    } catch {
+                      // Ignore storage restrictions.
+                    }
+                    window.location.hash = "#/dev";
+                  }}
+                >
+                  Open in Inspector
                 </Button>
               </div>
             ) : null}
@@ -290,6 +296,8 @@ function SproutCardBlock({
 
 export interface ChannelPaneProps {
   role: "you" | "mate";
+  actorPreset?: "author" | "member" | "guest" | "agent";
+  anonymityMode?: AnonymityMode;
   token: string;
   client: PlaygroundClient;
   chat: WireChat | null;
@@ -302,6 +310,8 @@ export interface ChannelPaneProps {
 
 export function ChannelPane({
   role,
+  actorPreset,
+  anonymityMode = "hmac_persistent",
   token,
   client,
   chat,
@@ -311,22 +321,42 @@ export function ChannelPane({
   onStreaming,
   onChangeDesignSystem,
 }: ChannelPaneProps): ReactNode {
-  const actorName = role === "you" ? "You" : "Teammate";
+  const effectivePreset = actorPreset ?? (role === "you" ? "author" : "member");
+  const actorName =
+    effectivePreset === "author"
+      ? "You"
+      : effectivePreset === "guest"
+        ? "Guest"
+        : effectivePreset === "agent"
+          ? "Agent"
+          : "Teammate";
   const actor = useMemo<ActorIdentity>(
     () => ({
-      actorId: role === "you" ? "u_you" : "u_mate",
-      isAuthor: role === "you",
-      isChannelMember: true,
-      isAgent: false,
+      actorId:
+        effectivePreset === "author"
+          ? "u_you"
+          : effectivePreset === "guest"
+            ? "u_guest"
+            : effectivePreset === "agent"
+              ? "u_agent"
+              : "u_mate",
+      isAuthor: effectivePreset === "author",
+      isChannelMember: effectivePreset !== "guest",
+      isAgent: effectivePreset === "agent",
     }),
-    [role],
+    [effectivePreset],
   );
   const chatId = chat?.id ?? "";
   const designSystem: DesignSystemId = chat?.designSystem ?? "raft-ui";
   const messages = chat?.messages ?? EMPTY_MESSAGES;
   const cardSnapshots = chat?.cardSnapshots ?? EMPTY_CARD_SNAPSHOTS;
 
-  const [optimistic, setOptimistic] = useState<{ chatId: string; user: WireMessage; assistant: WireMessage } | null>(null);
+  const [optimistic, setOptimistic] = useState<{
+    chatId: string;
+    priorCount: number;
+    user: WireMessage;
+    assistant: WireMessage;
+  } | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ url: string; from: "message" | "guest" } | null>(null);
@@ -355,12 +385,9 @@ export function ChannelPane({
 
   const displayedMessages = useMemo(() => {
     if (!optimistic || optimistic.chatId !== chatId) return messages;
-    const echoed = messages.some(
-      (m) =>
-        m.role === "user" &&
-        m.content === optimistic.user.content &&
-        m.createdAt >= optimistic.user.createdAt - 5000,
-    );
+    const echoed = messages
+      .slice(optimistic.priorCount)
+      .some((m) => m.role === "user" && m.content === optimistic.user.content);
     return echoed ? messages : [...messages, optimistic.user, optimistic.assistant];
   }, [chatId, messages, optimistic]);
 
@@ -434,6 +461,7 @@ export function ChannelPane({
       setAtBottom(true);
       setOptimistic({
         chatId,
+        priorCount: messages.length,
         user: { id: `${echoId}-u`, role: "user", author: actorName, designSystem, content: text, createdAt: now },
         assistant: {
           id: `${echoId}-a`,
@@ -465,7 +493,7 @@ export function ChannelPane({
         setSending(false);
       }
     },
-    [actorName, busy, chatId, client, designSystem, scrollToEnd, sending, streaming, token],
+    [actorName, busy, chatId, client, designSystem, messages.length, scrollToEnd, sending, streaming, token],
   );
 
   const handleDraftFromSurface = useCallback((text: string) => {
@@ -578,7 +606,7 @@ export function ChannelPane({
               }
 
               const open = Boolean(m.streaming);
-              const segments = parseMessageContent(m.content);
+              const segments = parseMessageSegments(m.content);
               const proseAll = segments.filter((s) => s.kind === "text").map((s) => s.content).join("\n").trim();
               const statusWord = open
                 ? m.delivery === "oneshot"
@@ -653,15 +681,15 @@ export function ChannelPane({
                               source={seg.content}
                               designSystem={m.designSystem ?? "raft-ui"}
                               building={open && !seg.closed}
-                              tolerantStreaming={open || !seg.closed}
+                              tolerantStreaming={open}
                               actor={actor}
+                              anonymityMode={anonymityMode}
                               storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
                               onSubmitOp={async (op) => {
                                 const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
                                   op,
                                   actor: { ...actor, name: actorName },
                                   designSystem: m.designSystem ?? "raft-ui",
-                                  source: seg.content,
                                 });
                                 if (res.ok && res.wakeMessage) {
                                   stickRef.current.stuck = true;

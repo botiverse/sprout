@@ -12,6 +12,7 @@ import {
   PIKA_V2_CATALOG,
   PIKA_V2_POLICY,
   PikaSurfaceHost,
+  catalogForDesignSystem,
 } from "../src/web/pikaCatalog";
 import { DEMO_SAMPLES } from "../src/web/samples";
 
@@ -222,5 +223,31 @@ export default function PikaV010Card() {
     expect(prompt).toContain("onUpdateChecked");
     expect(prompt).not.toContain("onCheckedChange");
     expect(prompt).toContain('type="soft"|"line"|"card"');
+  });
+
+  it("P0-17: blocks type='password' in Pika Input policy and verifies all DEMO_SAMPLES compile & render cleanly", () => {
+    const pwdRes = validateVNodeTree(
+      { id: "p1", tag: "Input", props: { type: "password", value: "" } },
+      PIKA_V2_POLICY,
+    );
+    expect(pwdRes.ok).toBe(false);
+
+    for (const sample of DEMO_SAMPLES) {
+      const cat = catalogForDesignSystem(sample.designSystem);
+      const rt = new SproutRuntime({
+        messageId: `sample_${sample.id}`,
+        catalog: cat.policy,
+        catalogVersion: cat.version,
+        actor: TEST_ACTOR,
+        pool: null,
+      });
+      try {
+        const res = rt.updateSource(sample.source);
+        expect(res.error, `sample ${sample.id} error`).toBeUndefined();
+        expect(res.frame, `sample ${sample.id} frame`).not.toBeNull();
+      } finally {
+        rt.dispose();
+      }
+    }
   });
 });

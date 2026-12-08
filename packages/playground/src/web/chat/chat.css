@@ -160,19 +160,13 @@
   --sprout-frame-radius: var(--radius-container, 10px);
 }
 .chat-block [data-sprout-frame] { background: var(--layer-card, var(--layer-canvas)); border-color: var(--line-strong) !important; border-radius: var(--radius-container, 10px) !important; overflow: hidden; }
-.chat-block [data-sprout-frame-header] { background: var(--fill-subtle); color: var(--foreground-muted); font-size: 12px; line-height: 16px; padding: 6px 12px !important; }
+.chat-block [data-sprout-frame-label] { background: var(--fill-subtle); color: var(--foreground-muted); font-size: 12px; line-height: 16px; padding: 6px 12px !important; }
 .chat-block [data-sprout-frame-status] { background: var(--fill-subtle); color: var(--foreground-muted); }
-/* A preview that is still being written grows without the page jumping: room is kept. */
-.chat-block [data-sprout-frame][data-sprout-status="preview"] [data-sprout-content], .chat-block [data-sprout-frame][data-sprout-status="empty"] [data-sprout-content] { min-height: 96px; }
-/* Nothing drawn yet (the first frame that compiles may take a moment): a skeleton, not an empty box. */
-.chat-block [data-sprout-frame]:is([data-sprout-status="empty"], [data-sprout-status="preview"]) [data-sprout-content]:not(:has([data-sprout-tree] > *))::before { content: ""; display: block; height: 72px; margin: 4px 0 8px; border-radius: 8px; background: linear-gradient(100deg, var(--fill-subtle) 30%, var(--fill-muted, var(--line-hairline)) 50%, var(--fill-subtle) 70%); background-size: 220% 100%; animation: chat-shimmer 1.4s linear infinite; }
 /* While the source arrives: a word in the frame's label and a thin line running along its top. */
 .chat-frame-label > .chat-building { padding: 0; border: 0; border-radius: 0; font-size: 12px; color: var(--foreground-muted); }
 .chat-block[data-building] [data-sprout-frame] { position: relative; }
 .chat-block[data-building] [data-sprout-frame]::after { content: ""; position: absolute; left: 0; top: 0; width: 100%; height: 2px; background: linear-gradient(90deg, transparent, var(--foreground-link, currentColor), transparent) no-repeat; background-size: 45% 100%; opacity: 0.85; animation: chat-progress 1.15s ease-in-out infinite; pointer-events: none; }
 @keyframes chat-progress { from { background-position: -100% 0; } to { background-position: 200% 0; } }
-/* The frame's height while it is built: it slides to its content's height (ChatBlock, GrowBox). */
-.chat-grow[data-animate] { overflow: hidden; transition: height 0.18s ease-out; }
 /* Something the person did in the block was refused (blockNotice.ts): said under the frame, in the problems' colour. */
 .chat-block-notice[data-shown] { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 6px 4px 6px 10px; border: 1px solid var(--line-hairline); border-radius: var(--radius-control, 8px); font-size: 13px; line-height: 18px; color: var(--warning-strong, var(--foreground)); }
 .chat-block-notice > svg { flex: none; margin-top: 2px; }
@@ -229,8 +223,21 @@
 .dev-back { max-width: 1040px; margin: 0 auto; padding: 12px 16px 0; display: flex; gap: 12px; align-items: baseline; font-size: 12px; color: var(--foreground-muted); }
 .dev-back a { color: var(--foreground); font-weight: 600; }
 
+/* ---- mobile drawer & dual-viewer role selectors -------------------------------------------- */
+.chat-mobile-menu-btn { display: none; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--line-hairline); background: transparent; color: var(--foreground); font-size: 15px; cursor: pointer; flex: none; }
+.chat-mobile-drawer-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.48); display: flex; }
+.chat-mobile-drawer { width: min(300px, 85vw); height: 100%; background: var(--layer-canvas); color: var(--foreground); border-right: 1px solid var(--line-strong); padding: 14px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25); }
+.chat-mobile-drawer-head { display: flex; align-items: center; justify-content: space-between; font-size: 14px; }
+.chat-mobile-close { border: 1px solid var(--line-hairline); background: transparent; color: var(--foreground); border-radius: 6px; width: 28px; height: 28px; cursor: pointer; }
+.chat-mobile-section { display: flex; flex-direction: column; gap: 6px; }
+.chat-mobile-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--foreground-muted); }
+.chat-mobile-chat-btn { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; border: none; background: transparent; color: var(--foreground); font-size: 13px; text-align: left; cursor: pointer; }
+.chat-mobile-chat-btn[data-active] { background: var(--fill-subtle); font-weight: 600; }
+.chat-role-select { font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line-hairline); background: var(--layer-card, var(--layer-canvas)); color: var(--foreground); }
+
 /* ---- narrow --------------------------------------------------------------------------------- */
 @media (max-width: 767px) {
+  .chat-mobile-menu-btn { display: inline-flex; }
   /* The left column is gone (the shell hides it): the header carries the connection light. */
   .chat-header-status { display: inline-flex; }
   .chat-header-tools .chat-switch { display: none; }
@@ -247,8 +254,5 @@
   .chat-typing-label { animation: none; background: none; color: inherit; }
   .chat-caret { animation: none; opacity: 0.6; }
   .chat-block[data-building] [data-sprout-frame]::after { animation: none; background-size: 100% 100%; opacity: 0.35; }
-  .chat-block [data-sprout-frame] [data-sprout-content]::before { animation: none !important; }
-  .chat-grow[data-animate] { transition: none; }
-  .chat-details-chevron { transition: none; }
   .chat-actions { transition: none; }
 }

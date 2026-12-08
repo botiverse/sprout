@@ -29,6 +29,7 @@ import {
   ToastProvider,
   TooltipProvider,
 } from "@botiverse/raft-ui";
+import type { AnonymityMode } from "@sprout/protocol";
 import { DESIGN_SYSTEM_META } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { ChannelPane } from "./ChannelPane";
@@ -72,11 +73,15 @@ function TeammateViewer({
   token,
   activeChatId,
   streaming,
+  actorPreset,
+  anonymityMode,
   onStreaming,
 }: {
   token: string;
   activeChatId: string;
   streaming: boolean;
+  actorPreset: "member" | "guest" | "agent";
+  anonymityMode: AnonymityMode;
   onStreaming(on: boolean): void;
 }): ReactNode {
   const mateClient = usePlaygroundClient(token);
@@ -84,6 +89,8 @@ function TeammateViewer({
   return (
     <ChannelPane
       role="mate"
+      actorPreset={actorPreset}
+      anonymityMode={anonymityMode}
       token={token}
       client={mateClient}
       chat={mateChat}
@@ -101,6 +108,9 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   const [focusSeq, setFocusSeq] = useState(0);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState("");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [matePreset, setMatePreset] = useState<"member" | "guest" | "agent">("member");
+  const [anonymityMode, setAnonymityMode] = useState<AnonymityMode>("hmac_persistent");
   const wide = useMedia(WIDE);
   const [second, setSecond] = useState(false);
   const split = second && wide;
@@ -129,6 +139,7 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
 
   const handleSelectChat = (chatId: string) => {
     setSelectedChatId(chatId);
+    setMobileMenuOpen(false);
     setFocusSeq((n) => n + 1);
   };
 
@@ -251,7 +262,116 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
             </AppShellSidebarSlot>
 
             <AppShellMainSlot className="chat-main">
+              {mobileMenuOpen ? (
+                <div
+                  className="chat-mobile-drawer-backdrop"
+                  data-testid="mobile-drawer"
+                  onClick={() => setMobileMenuOpen(false)}
+                >
+                  <div className="chat-mobile-drawer" onClick={(e) => e.stopPropagation()}>
+                    <div className="chat-mobile-drawer-head">
+                      <strong>Sprout Playground</strong>
+                      <button
+                        type="button"
+                        className="chat-mobile-close"
+                        aria-label="Close navigation menu"
+                        onClick={() => setMobileMenuOpen(false)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="md"
+                      className="chat-new-btn"
+                      disabled={!token || client.conn.link !== "live"}
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        void handleNewChat();
+                      }}
+                    >
+                      <PlusIcon width={15} height={15} />
+                      <span>New chat</span>
+                    </Button>
+                    <div className="chat-mobile-section">
+                      <div className="chat-mobile-label">Design System</div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {DESIGN_SYSTEMS.map((id) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className="chat-ds-btn"
+                            data-active={activeDs === id ? "" : undefined}
+                            disabled={!activeChatId || !token}
+                            onClick={() => handleChangeDesignSystem(id)}
+                          >
+                            {DESIGN_SYSTEM_META[id].label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="chat-mobile-section" style={{ flex: 1, overflowY: "auto" }}>
+                      <div className="chat-mobile-label">Chats ({client.chats.length})</div>
+                      <div className="chat-list">
+                        {client.chats.map((c) => {
+                          const isActive = c.id === activeChatId;
+                          return (
+                            <div key={c.id} className="chat-list-row" data-active={isActive ? "" : undefined}>
+                              <button
+                                type="button"
+                                className="chat-mobile-chat-btn"
+                                data-active={isActive ? "" : undefined}
+                                onClick={() => handleSelectChat(c.id)}
+                              >
+                                <span className="truncate" data-label-value="" title={c.title}>
+                                  {c.title}
+                                </span>
+                                <span className="chat-list-ds">{DS_SHORT[c.designSystem]}</span>
+                              </button>
+                              {token ? (
+                                <button
+                                  type="button"
+                                  className="chat-list-delete"
+                                  aria-label={`Delete ${c.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteChat(c.id);
+                                  }}
+                                >
+                                  <TrashIcon width={13} height={13} />
+                                </button>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="chat-sidebar-foot">
+                      <div className="chat-status" data-link={client.conn.link}>
+                        <Status presence={line.presence} size="sm" aria-hidden />
+                        <span className="chat-status-text">{line.text}</span>
+                      </div>
+                      <div className="chat-foot-links">
+                        <a className="chat-link" href={devHref} onClick={() => setMobileMenuOpen(false)}>
+                          Developer tools
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               <PanelHeader className="chat-header">
+                <button
+                  type="button"
+                  className="chat-mobile-menu-btn"
+                  aria-label="Open navigation menu"
+                  data-testid="mobile-menu-btn"
+                  onClick={() => setMobileMenuOpen(true)}
+                >
+                  ☰
+                </button>
                 <PanelHeaderIcon>
                   <ChatIcon width={16} height={16} />
                 </PanelHeaderIcon>
@@ -318,6 +438,31 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                     ))}
                   </div>
 
+                  {split ? (
+                    <>
+                      <select
+                        aria-label="Second viewer role"
+                        className="chat-role-select"
+                        value={matePreset}
+                        onChange={(e) => setMatePreset(e.target.value as "member" | "guest" | "agent")}
+                      >
+                        <option value="member">Viewer 2: Member</option>
+                        <option value="guest">Viewer 2: Guest (RO)</option>
+                        <option value="agent">Viewer 2: Agent</option>
+                      </select>
+                      <select
+                        aria-label="Anonymity tier"
+                        className="chat-role-select"
+                        value={anonymityMode}
+                        onChange={(e) => setAnonymityMode(e.target.value as AnonymityMode)}
+                      >
+                        <option value="hmac_persistent">Tier A: HMAC</option>
+                        <option value="hmac_until_lock">Tier B: Until Lock</option>
+                        <option value="one_way">Tier C: One-Way</option>
+                      </select>
+                    </>
+                  ) : null}
+
                   <label
                     className="chat-switch"
                     data-disabled={wide ? undefined : ""}
@@ -346,6 +491,7 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
               <div className="chat-panes" data-split={split ? "" : undefined}>
                 <ChannelPane
                   role="you"
+                  anonymityMode={anonymityMode}
                   token={token}
                   client={client}
                   chat={activeChat}
@@ -360,6 +506,8 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                     token={token}
                     activeChatId={activeChatId}
                     streaming={streaming}
+                    actorPreset={matePreset}
+                    anonymityMode={anonymityMode}
                     onStreaming={setStreaming}
                   />
                 ) : null}

@@ -40,6 +40,7 @@ import type { ThemeMode } from "@pika-lab/react";
 import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
 import type { VNodeCatalogPolicy } from "@sprout/protocol";
 import { useSproutSurface } from "@sprout/react/static";
+import { HOST_SECRET_INPUT_POLICY, HostSecretInput } from "@sprout/react/registry";
 import type { SproutCatalog, V2ComponentMap } from "@sprout/react/static";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
@@ -442,7 +443,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     disabled: "boolean",
     clearable: "boolean",
     round: "boolean",
-    type: { enum: ["text", "textarea", "password"] },
+    // P0-17: NEVER allowlist `type="password"` on untrusted inputs; secrets use `<HostSecretInput>`.
+    type: { enum: ["text", "textarea"] },
     status: { enum: ["success", "warning", "error"] },
     size: { enum: ["tiny", "small", "medium", "large"] },
   },
@@ -594,15 +596,29 @@ export const PIKA_V2_CATALOG: SproutCatalog = {
   components: PIKA_COMPONENTS,
 };
 
+export const PIKA_PLAYGROUND_CATALOG: SproutCatalog = {
+  version: PIKA_V2_CATALOG.version,
+  componentNames: [...PIKA_V2_CATALOG.componentNames, "HostSecretInput"],
+  policy: { ...PIKA_V2_CATALOG.policy, HostSecretInput: HOST_SECRET_INPUT_POLICY },
+  components: { ...PIKA_V2_CATALOG.components, HostSecretInput },
+};
+
 export const OPEN_V2_CATALOG: SproutCatalog = {
   version: "open@1",
-  componentNames: [],
-  policy: {},
-  components: {},
+  componentNames: ["HostSecretInput"],
+  policy: { HostSecretInput: HOST_SECRET_INPUT_POLICY },
+  components: { HostSecretInput },
+};
+
+export const RAFT_PLAYGROUND_CATALOG: SproutCatalog = {
+  version: RAFT_UI_V1_CATALOG.version,
+  componentNames: [...RAFT_UI_V1_CATALOG.componentNames, "HostSecretInput"],
+  policy: { ...RAFT_UI_V1_CATALOG.policy, HostSecretInput: HOST_SECRET_INPUT_POLICY },
+  components: { ...RAFT_UI_V1_CATALOG.components, HostSecretInput },
 };
 
 export function catalogForDesignSystem(ds: DesignSystemId): SproutCatalog {
-  if (ds === "pika") return PIKA_V2_CATALOG;
+  if (ds === "pika") return PIKA_PLAYGROUND_CATALOG;
   if (ds === "open") return OPEN_V2_CATALOG;
-  return RAFT_UI_V1_CATALOG;
+  return RAFT_PLAYGROUND_CATALOG;
 }

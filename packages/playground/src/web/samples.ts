@@ -270,4 +270,174 @@ export default function AttackTest() {
 }
 `,
   },
+  {
+    id: "interactive-mortgage",
+    title: "Interactive Compound Explainer (SVG)",
+    description: "OpenAI-style interactive math & finance explainer: sliders, live amortization formula, and pure SVG stacked payoff curve.",
+    designSystem: "open",
+    source: `export const catalogVersion = "open@1";
+
+export default function MortgageExplainer() {
+  const [principal, setPrincipal] = useState(450000);
+  const [rate, setRate] = useState(6.2);
+  const [years, setYears] = useState(30);
+  const r = rate / 100 / 12;
+  const n = years * 12;
+  const monthly = r > 0 ? (principal * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1) : principal / n;
+  const totalPaid = monthly * n;
+  const totalInterest = Math.max(0, totalPaid - principal);
+  const pts = [];
+  let bal = principal;
+  for (let y = 0; y <= years; y++) {
+    const x = 16 + (y / years) * 288;
+    const py = 104 - (bal / principal) * 88;
+    pts.push(x.toFixed(1) + "," + py.toFixed(1));
+    for (let m = 0; m < 12; m++) {
+      const interest = bal * r;
+      bal = Math.max(0, bal - (monthly - interest));
+    }
+  }
+  const areaPts = "16,104 " + pts.join(" ") + " 304,104";
+  useSemanticValue("mortgage_summary", {
+    principal,
+    ratePct: rate,
+    years,
+    monthlyPayment: Math.round(monthly),
+    totalInterest: Math.round(totalInterest),
+  });
+  return (
+    <section className="fin">
+      <style>{\`
+        .fin { display: grid; gap: 12px; font-family: system-ui, sans-serif; }
+        .fin-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+        .fin-kpi { padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
+        .fin-num { font-size: 18px; font-weight: 800; color: var(--sprout-accent); }
+        .fin-ctrl { display: grid; gap: 6px; font-size: 12.5px; }
+        .fin-row { display: flex; justify-content: space-between; font-weight: 600; }
+      \`}</style>
+      <div className="fin-kpis">
+        <div className="fin-kpi"><div style={{ fontSize: 11, color: "var(--sprout-fg-muted)" }}>Monthly</div><div className="fin-num">\${Math.round(monthly).toLocaleString()}</div></div>
+        <div className="fin-kpi"><div style={{ fontSize: 11, color: "var(--sprout-fg-muted)" }}>Total Interest</div><div className="fin-num">\${Math.round(totalInterest).toLocaleString()}</div></div>
+        <div className="fin-kpi"><div style={{ fontSize: 11, color: "var(--sprout-fg-muted)" }}>Total Cost</div><div className="fin-num">\${Math.round(totalPaid).toLocaleString()}</div></div>
+      </div>
+      <svg viewBox="0 0 320 116" style={{ width: "100%", height: 116, borderRadius: 10, background: "var(--sprout-bg-raised)" }}>
+        <polygon points={areaPts} fill="var(--sprout-accent)" fillOpacity="0.16" />
+        <polyline points={pts.join(" ")} fill="none" stroke="var(--sprout-accent)" strokeWidth="2.5" strokeLinecap="round" />
+        <text x="16" y="14" fontSize="10" fill="var(--sprout-fg-muted)">Remaining Balance Curve ({years} yr)</text>
+      </svg>
+      <div className="fin-ctrl">
+        <div className="fin-row"><span>Loan Principal</span><span>\${principal.toLocaleString()}</span></div>
+        <input type="range" min="100000" max="1200000" step="10000" value={principal} onChange={(e) => setPrincipal(Number(e.target.value))} />
+        <div className="fin-row"><span>APR</span><span>{rate.toFixed(1)}%</span></div>
+        <input type="range" min="2" max="10" step="0.1" value={rate} onChange={(e) => setRate(Number(e.target.value))} />
+        <div className="fin-row"><span>Term</span><span>{years} years</span></div>
+        <input type="range" min="10" max="30" step="5" value={years} onChange={(e) => setYears(Number(e.target.value))} />
+      </div>
+    </section>
+  );
+}
+`,
+  },
+  {
+    id: "host-secret-vault",
+    title: "Encrypted Secret Vault (<HostSecretInput>)",
+    description: "Trusted-native secret input slot: plaintext never enters QuickJS and seals directly via WebCrypto P-256 ECDH-ES + AES-256-GCM.",
+    designSystem: "raft-ui",
+    source: `export const catalogVersion = "raft-ui@1";
+
+export default function SecretVaultCard() {
+  const [provider, setProvider] = useState("OpenAI");
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Connect API Credential</CardTitle>
+        <CardDescription>
+          Plaintext stays strictly inside the host trusted slot and is sealed with P-256 JWE before leaving your browser.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <Stack gap="sm">
+          <Row gap="sm">
+            {["OpenAI", "Anthropic", "Soniox"].map((p) => (
+              <Button key={p} size="sm" variant={provider === p ? "primary" : "outline"} onClick={() => setProvider(p)}>
+                {p}
+              </Button>
+            ))}
+          </Row>
+          <HostSecretInput
+            name="api_key"
+            label={provider + " API Key"}
+            placeholder="sk-..."
+            helperText="Zero sandbox access — verified by host policy ($forbidEvents, $forbidFormAncestor)."
+            required
+          />
+        </Stack>
+      </CardContent>
+      <CardFooter>
+        <Row justify="end" style={{ width: "100%" }}>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => host.invoke("seal_secret", { field: "api_key", provider })}
+          >
+            Seal &amp; Store ({provider})
+          </Button>
+        </Row>
+      </CardFooter>
+    </Card>
+  );
+}
+`,
+  },
+  {
+    id: "kaze-skills",
+    title: "Kaze Skill Recommendation Card",
+    description: "Real-world agent skill recommendation card reporting live enabled skills via Same-Source Semantic View.",
+    designSystem: "open",
+    source: `export const catalogVersion = "open@1";
+
+export default function SkillRecommendations() {
+  const skills = [
+    { id: "gh-pr", name: "GitHub PR Reviewer", tag: "Engineering", desc: "Inspect diffs, verify CI gates, and publish review evidence." },
+    { id: "figma-spec", name: "Figma Spec Reader", tag: "Design", desc: "Extract tokens, spacing, and component specs directly from frames." },
+    { id: "sql-safe", name: "Read-Only SQL Explorer", tag: "Data", desc: "Run bounded queries with automatic PII masking." },
+  ];
+  const [enabled, setEnabled] = useState({ "gh-pr": true });
+  const activeIds = skills.filter((s) => enabled[s.id]).map((s) => s.id);
+  useSemanticValue("selected_skills", activeIds);
+  return (
+    <section className="sk-wrap">
+      <style>{\`
+        .sk-wrap { display: grid; gap: 10px; font-family: system-ui, sans-serif; }
+        .sk-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
+        .sk-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--sprout-border); color: var(--sprout-fg-muted); }
+        .sk-btn { padding: 5px 11px; border-radius: 8px; border: 1px solid var(--sprout-border); background: var(--sprout-bg); color: var(--sprout-fg); font-weight: 600; cursor: pointer; }
+        .sk-btn.on { background: var(--sprout-accent); border-color: var(--sprout-accent); color: var(--sprout-accent-fg, #fff); }
+      \`}</style>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <strong>Recommended Skills</strong>
+        <span style={{ fontSize: 12, color: "var(--sprout-fg-muted)" }}>{activeIds.length} selected</span>
+      </div>
+      {skills.map((s) => {
+        const on = Boolean(enabled[s.id]);
+        return (
+          <div key={s.id} className="sk-item">
+            <div style={{ display: "grid", gap: 3 }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <strong>{s.name}</strong>
+                <span className="sk-pill">{s.tag}</span>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--sprout-fg-muted)" }}>{s.desc}</span>
+            </div>
+            <button type="button" className={on ? "sk-btn on" : "sk-btn"} onClick={() => setEnabled((m) => ({ ...m, [s.id]: !on }))}>
+              {on ? "Enabled" : "Enable"}
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+`,
+  },
 ];

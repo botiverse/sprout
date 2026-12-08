@@ -10,7 +10,7 @@
  * Blocks are keyed by their position, so a paragraph that grows is the same element from
  * frame to frame and only its last text node changes.
  */
-import { createElement, memo, useMemo, useState } from "react";
+import { createElement, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { InlineCode, MarkdownList, MarkdownListItem, MarkdownOrderedList, MarkdownParagraph } from "@botiverse/raft-ui";
 import type { Code, Nodes, PhrasingContent, RootContent, Table } from "mdast";
@@ -39,6 +39,17 @@ async function copy(text: string): Promise<boolean> {
 /** "Copy" that says "Copied" for a moment. */
 export function CopyButton({ text, label = "Copy", className = "chat-copy" }: { text: () => string; label?: string; className?: string }) {
   const [state, setState] = useState<"idle" | "done" | "failed">("idle");
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    };
+  }, []);
+
   return (
     <button
       type="button"
@@ -47,8 +58,13 @@ export function CopyButton({ text, label = "Copy", className = "chat-copy" }: { 
       data-state={state}
       onClick={() => {
         void copy(text()).then((ok) => {
+          if (!mountedRef.current) return;
           setState(ok ? "done" : "failed");
-          setTimeout(() => setState("idle"), 1500);
+          if (timerRef.current !== null) clearTimeout(timerRef.current);
+          timerRef.current = setTimeout(() => {
+            timerRef.current = null;
+            if (mountedRef.current) setState("idle");
+          }, 1500);
         });
       }}
     >

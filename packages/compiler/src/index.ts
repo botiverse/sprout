@@ -5,8 +5,15 @@
  */
 export { compileSprout } from "./compile.js";
 export type { CompileSproutResult } from "./compile.js";
-export { isCompileBudgetError } from "./budget.js";
+export {
+  MAX_OUTPUT_CHARS,
+  MAX_SOURCE_BYTES,
+  isCompileBudgetError,
+  isSourceOverLimit,
+  utf8ByteLength,
+} from "./budget.js";
 export type { CompileStrictOptions } from "./budget.js";
+export { decodeStringLiteral } from "./emit.js";
 export { extractSproutDeclaration } from "./extract.js";
 export type { ExtractDeclarationResult, ExtractDiagnostic } from "./extract.js";
 export {
@@ -19,7 +26,9 @@ export type {
   CellDefinition,
   CellOptions,
   CompiledStatement,
+  ImportDescriptor,
   SourcePosition,
+  SourcePositionOptions,
   StreamCompileResult,
 } from "./streamCompiler.js";
 export { streamDisplayText } from "./streamText.js";

@@ -1,3 +1,4 @@
+import {checkChars, checkToken} from "../../../../budget";
 import {
   eat,
   finishToken,
@@ -51,8 +52,10 @@ import {tsTryParseJSXTypeArgument} from "../typescript";
 function jsxReadToken(): void {
   let sawNewline = false;
   let sawNonWhitespace = false;
+  const scanStart = state.pos;
   while (true) {
     if (state.pos >= input.length) {
+      if (state.pos > scanStart) checkChars(state.pos - scanStart);
       if (tolerant && state.pos === state.start && appendSynthetic("</>")) {
         // Tolerant mode: the element is still open where the input ends, so it is closed
         // there. (sucrase does not compare the names of a tag pair.)
@@ -69,6 +72,7 @@ function jsxReadToken(): void {
 
     const ch = input.charCodeAt(state.pos);
     if (ch === charCodes.lessThan || ch === charCodes.leftCurlyBrace) {
+      if (state.pos > scanStart) checkChars(state.pos - scanStart);
       if (state.pos === state.start) {
         if (ch === charCodes.lessThan) {
           state.pos++;
@@ -97,9 +101,11 @@ function jsxReadToken(): void {
 }
 
 function jsxReadString(quote: number): void {
+  const scanStart = state.pos;
   state.pos++;
   for (;;) {
     if (state.pos >= input.length) {
+      checkChars(state.pos - scanStart);
       // (Tolerant mode: an error at the end of the input; the tag is dropped.)
       unexpected("Unterminated string constant", tolerant ? input.length : state.start);
       return;
@@ -112,6 +118,7 @@ function jsxReadString(quote: number): void {
     }
     state.pos++;
   }
+  checkChars(state.pos - scanStart);
   finishToken(tt.string);
 }
 
@@ -152,9 +159,10 @@ function jsxParseNamespacedName(identifierRole: IdentifierRole): void {
 }
 
 // Parses element name in any form - namespaced, member
-// or single identifier.
-function jsxParseElementName(): void {
+// or single identifier. Returns canonical name slice for matching-tag validation.
+function jsxParseElementName(): string {
   const firstTokenIndex = state.tokens.length;
+  const nameStart = state.start;
   jsxParseNamespacedName(IdentifierRole.Access);
   let hadDot = false;
   while (match(tt.dot)) {
@@ -162,6 +170,8 @@ function jsxParseElementName(): void {
     nextJSXTagToken();
     jsxParseIdentifier();
   }
+  const lastToken = state.tokens[state.tokens.length - 1];
+  const nameEnd = lastToken ? lastToken.end : nameStart;
   // For tags like <div> with a lowercase letter and no dots, the name is
   // actually *not* an identifier access, since it's referring to a built-in
   // tag name. Remove the identifier role in this case so that it's not
@@ -173,6 +183,7 @@ function jsxParseElementName(): void {
       firstToken.identifierRole = null;
     }
   }
+  return input.slice(nameStart, nameEnd);
 }
 
 // Parses any type of JSX attribute value.
@@ -182,6 +193,10 @@ function jsxParseAttributeValue(): void {
       next();
       parseExpression();
       jsxCloseTagExpression();
+      if (!match(tt.braceR)) {
+        unexpected('Unexpected token, expected "}"');
+        return;
+      }
       nextJSXTagToken();
       return;
 
@@ -216,14 +231,14 @@ function jsxParseSpreadChild(): void {
 }
 
 // Parses JSX opening tag starting after "<".
-// Returns true if the tag was self-closing.
+// Returns { isSelfClosing, name }.
 // Does not parse the last token.
-function jsxParseOpeningElement(initialTokenIndex: number): boolean {
+function jsxParseOpeningElement(initialTokenIndex: number): {isSelfClosing: boolean; name: string} {
   if (match(tt.jsxTagEnd)) {
     // This is an open-fragment.
-    return false;
+    return {isSelfClosing: false, name: ""};
   }
-  jsxParseElementName();
+  const name = jsxParseElementName();
   if (isTypeScriptEnabled) {
     tsTryParseJSXTypeArgument();
   }
@@ -235,6 +250,10 @@ function jsxParseOpeningElement(initialTokenIndex: number): boolean {
       parseMaybeAssign();
       // }
       jsxCloseTagExpression();
+      if (!match(tt.braceR)) {
+        unexpected('Unexpected token, expected "}"');
+        return {isSelfClosing: false, name};
+      }
       nextJSXTagToken();
       continue;
     }
@@ -258,17 +277,18 @@ function jsxParseOpeningElement(initialTokenIndex: number): boolean {
     // /
     nextJSXTagToken();
   }
-  return isSelfClosing;
+  return {isSelfClosing, name};
 }
 
 // Parses JSX closing tag starting after "</".
+// Returns canonical name slice ("" for fragment `</>`).
 // Does not parse the last token.
-function jsxParseClosingElement(): void {
+function jsxParseClosingElement(): string {
   if (match(tt.jsxTagEnd)) {
     // Fragment syntax, so we immediately have a tag end.
-    return;
+    return "";
   }
-  jsxParseElementName();
+  return jsxParseElementName();
 }
 
 // Parses entire JSX element, including its opening tag
@@ -280,7 +300,7 @@ function jsxParseElementAt(): boolean {
   const initialTokenIndex = state.tokens.length - 1;
   state.tokens[initialTokenIndex].jsxRole = JSXRole.NoChildren;
   let numExplicitChildren = 0;
-  const isSelfClosing = jsxParseOpeningElement(initialTokenIndex);
+  const {isSelfClosing, name: openName} = jsxParseOpeningElement(initialTokenIndex);
   if (tolerant && (state.error !== null ? isIncompleteError() : state.start >= realLength)) {
     // The `>` of the opening tag is not in the input (the parser wrote it, or failed
     // before it). An element appears once all its props are there, never earlier.
@@ -303,8 +323,20 @@ function jsxParseElementAt(): boolean {
           }
           nextJSXTagToken();
           if (match(tt.slash)) {
+            const closeStart = start;
             nextJSXTagToken();
-            jsxParseClosingElement();
+            const closeName = jsxParseClosingElement();
+            if (!match(tt.jsxTagEnd)) {
+              unexpected('Unexpected token, expected ">"');
+              return false;
+            }
+            // In strict mode (and for complete real closing tags in tolerant mode), enforce matching JSX tags.
+            // In tolerant mode, a half-typed closing tag like `</Te` gets synthetic `>` (`state.start >= realLength`).
+            const isSyntheticClose = tolerant && state.start >= realLength;
+            if (!isSyntheticClose && closeName !== openName) {
+              unexpected(`Expected corresponding JSX closing tag for <${openName || ""}>`, closeStart);
+              return false;
+            }
             // Key after prop spread takes precedence over number of children,
             // since it means we switch to createElement, which doesn't care
             // about number of children.
@@ -351,6 +383,10 @@ function jsxParseElementAt(): boolean {
             if (jsxDropOpenChildExpression(tokensLength, scopesLength, start, scopeDepth, isType, false)) {
               break;
             }
+            if (!match(tt.braceR)) {
+              unexpected('Unexpected token, expected "}"');
+              return false;
+            }
             nextJSXExprToken();
             // Spread children are a mechanism to explicitly mark children as
             // static, so count it as 2 children to satisfy the "more than one
@@ -368,6 +404,10 @@ function jsxParseElementAt(): boolean {
             if (jsxDropOpenChildExpression(tokensLength, scopesLength, start, scopeDepth, isType, true)) {
               if (counted) numExplicitChildren--;
               break;
+            }
+            if (!match(tt.braceR)) {
+              unexpected('Unexpected token, expected "}"');
+              return false;
             }
             nextJSXExprToken();
           }
@@ -443,6 +483,10 @@ export function jsxParseElement(): boolean {
 
 // Not in sucrase: a closed element is parsed once per session (traverser/base, ElementMemo).
 const MIN_REUSED_TOKENS = 12;
+// P0-9 Bypass C: cap total cached token slots across an ElementMemo map to prevent O(D * T) heap OOM
+// on deeply nested JSX wrappers (`<a>`.repeat(600) + `<x/>`.repeat(20_000)).
+const MAX_ELEMENT_MEMO_SLOTS = 120_000;
+const elementMemoSlots = new WeakMap<Map<number, unknown>, number>();
 
 /**
  * The current token is the `<` of an element. If the session has parsed this element
@@ -467,7 +511,12 @@ function reuseElement(): boolean {
 /** The element that started at `start` has just been parsed; the current token is its last `>`. */
 function rememberElement(start: number, tokenIndex: number, scopesLength: number, scopeDepth: number): void {
   if (elementMemo === null || state.error !== null || state.isType || state.type !== tt.jsxTagEnd || state.end > realLength) return;
-  if (state.tokens.length - tokenIndex < MIN_REUSED_TOKENS) return;
+  const tokLen = state.tokens.length - tokenIndex;
+  if (tokLen < MIN_REUSED_TOKENS) return;
+  const existing = elementMemo.get(start);
+  const currentSlots = elementMemo.size === 0 ? 0 : (elementMemoSlots.get(elementMemo) ?? 0);
+  const delta = tokLen - (existing ? existing.tokens.length : 0);
+  if (currentSlots + delta > MAX_ELEMENT_MEMO_SLOTS) return;
   elementMemo.set(start, {
     tokenIndex,
     scopeDepth,
@@ -476,6 +525,7 @@ function rememberElement(start: number, tokenIndex: number, scopesLength: number
     end: state.end,
     contextId: nextContextId,
   });
+  elementMemoSlots.set(elementMemo, Math.max(0, currentSlots + delta));
 }
 
 // ==================================
@@ -483,6 +533,7 @@ function rememberElement(start: number, tokenIndex: number, scopesLength: number
 // ==================================
 
 export function nextJSXTagToken(): void {
+  checkToken();
   state.tokens.push(new Token());
   skipSpace();
   state.start = state.pos;
@@ -534,6 +585,7 @@ export function nextJSXTagToken(): void {
 }
 
 function nextJSXExprToken(): void {
+  checkToken();
   state.tokens.push(new Token());
   state.start = state.pos;
   jsxReadToken();

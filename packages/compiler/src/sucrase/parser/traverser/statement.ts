@@ -160,6 +160,11 @@ function parseStatementStrict(declaration: boolean): void {
   }
   if (match(tt.at)) {
     parseDecorators();
+    if (tolerant && state.type === tt.eof) {
+      // P0-3 #9: unfinished `@decorator` at EOF cannot synthesize `null`.
+      unexpected();
+      return;
+    }
   }
   parseStatementContent(declaration);
 }
@@ -602,7 +607,7 @@ function parseEmptyStatement(): void {
 }
 
 function parseLabeledStatement(): void {
-  parseStatement(true);
+  parseStatement(false);
 }
 
 /**
@@ -681,17 +686,21 @@ function parseForIn(forAwait: boolean): void {
   parseExpression();
   expect(tt.parenR);
   parseStatement(false);
+  // A loop that is not all there is never run: closed early it may throw on synthetic `null`.
+  if (endsInSyntheticText()) unexpected();
 }
 
 // Parse a list of variable declarations.
 
 function parseVar(isFor: boolean, isBlockScope: boolean): void {
-  const kind = state.tokens[state.tokens.length - 1].type;
+  const kindToken = state.tokens[state.tokens.length - 1];
+  const kind = kindToken.type;
+  const isUsing = kind === tt.name && kindToken.contextualKeyword === ContextualKeyword._using;
   while (true) {
     const isPattern = match(tt.bracketL) || match(tt.braceL);
     parseVarHead(isBlockScope);
-    if (tolerant && !isFor && state.type === tt.eof && (kind === tt._const || isPattern)) {
-      // `const a` and `let [a, b]` are not statements without their `= value`.
+    if (tolerant && !isFor && state.type === tt.eof && (kind === tt._const || isUsing || isPattern)) {
+      // `const a`, `using r`, and `let [a, b]` are not statements without their `= value`.
       unexpected();
       return;
     }
@@ -845,6 +854,8 @@ function parseClassBody(classContextId: number): void {
 }
 
 function parseClassMember(memberStart: number, classContextId: number): void {
+  const memberTokenStart = state.tokens.length;
+  let isAmbientField = false;
   if (isTypeScriptEnabled) {
     tsParseModifiers([
       ContextualKeyword._declare,
@@ -853,6 +864,12 @@ function parseClassMember(memberStart: number, classContextId: number): void {
       ContextualKeyword._private,
       ContextualKeyword._override,
     ]);
+    for (let i = memberTokenStart; i < state.tokens.length; i++) {
+      if (state.tokens[i].contextualKeyword === ContextualKeyword._declare) {
+        isAmbientField = true;
+        break;
+      }
+    }
   }
   let isStatic = false;
   if (match(tt.name) && state.contextualKeyword === ContextualKeyword._static) {
@@ -877,7 +894,14 @@ function parseClassMember(memberStart: number, classContextId: number): void {
     }
   }
 
+  const beforeBody = state.tokens.length;
   parseClassMemberWithIsStatic(memberStart, isStatic, classContextId);
+  // P2-1 #4: `declare x: T;` class field declarations must be fully elided (never emit `x;`).
+  if (isAmbientField) {
+    for (let i = beforeBody; i < state.tokens.length; i++) {
+      state.tokens[i].isType = true;
+    }
+  }
 }
 
 function parseClassMemberWithIsStatic(
@@ -929,6 +953,7 @@ function parseClassMemberWithIsStatic(
       token.contextualKeyword === ContextualKeyword._set) &&
     !(isLineTerminator() && match(tt.star))
   ) {
+    const isSetter = token.contextualKeyword === ContextualKeyword._set;
     if (token.contextualKeyword === ContextualKeyword._get) {
       state.tokens[state.tokens.length - 1].type = tt._get;
     } else {
@@ -938,7 +963,7 @@ function parseClassMemberWithIsStatic(
     // a getter or setter
     // The so-called parsed name would have been "get/set": get the real name.
     parseClassPropertyName(classContextId);
-    parseClassMethod(memberStart, /* isConstructor */ false);
+    parseClassMethod(memberStart, /* isConstructor */ false, isSetter);
   } else if (token.contextualKeyword === ContextualKeyword._accessor && !isLineTerminator()) {
     parseClassPropertyName(classContextId);
     parseClassProperty();
@@ -950,7 +975,11 @@ function parseClassMemberWithIsStatic(
   }
 }
 
-function parseClassMethod(functionStart: number, isConstructor: boolean): void {
+function parseClassMethod(
+  functionStart: number,
+  isConstructor: boolean,
+  isSetter: boolean = false,
+): void {
   if (isTypeScriptEnabled) {
     tsTryParseTypeParameters();
   } else if (isFlowEnabled) {
@@ -958,7 +987,7 @@ function parseClassMethod(functionStart: number, isConstructor: boolean): void {
       flowParseTypeParameterDeclaration();
     }
   }
-  parseMethod(functionStart, isConstructor);
+  parseMethod(functionStart, isConstructor, isSetter);
 }
 
 // Return the name of the class property, if it is a simple identifier.
@@ -1004,6 +1033,10 @@ function parseClassId(isStatement: boolean, optionalId: boolean = false): void {
 
   if (match(tt.name)) {
     parseBindingIdentifier(true);
+  } else if (isStatement && !optionalId) {
+    // P0-3 #3: `class {}` without a name is invalid JS as a declaration statement.
+    unexpected();
+    return;
   }
 
   if (isTypeScriptEnabled) {

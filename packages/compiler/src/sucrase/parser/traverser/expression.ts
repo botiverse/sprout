@@ -217,11 +217,22 @@ function parseExprOp(startTokenIndex: number, minPrec: number, noIn: boolean): v
     isTypeScriptEnabled &&
     (tt._in & TokenType.PRECEDENCE_MASK) > minPrec &&
     !hasPrecedingLineBreak() &&
-    (eatContextual(ContextualKeyword._as) || eatContextual(ContextualKeyword._satisfies))
+    (isContextual(ContextualKeyword._as) || isContextual(ContextualKeyword._satisfies))
   ) {
+    const asStart = state.start;
+    const asSnapshot = tolerant ? state.snapshot() : null;
+    next();
     const oldIsType = pushTypeContext(1);
     tsParseType();
     popTypeContext(oldIsType);
+    if (tolerant && asSnapshot !== null && state.error !== null && isIncompleteError()) {
+      // P1-1: Truncate unfinished trailing `as ...` / `satisfies ...` instead of dropping the whole `return`.
+      state.restoreFromSnapshot(asSnapshot);
+      truncateInput(asStart);
+      state.pos = asStart;
+      nextToken();
+      return;
+    }
     rescan_gt();
     parseExprOp(startTokenIndex, minPrec, noIn);
     return;
@@ -266,7 +277,13 @@ export function parseMaybeUnary(): boolean {
     return false;
   }
   if (state.type & TokenType.IS_PREFIX) {
+    const op = state.type;
     next();
+    if (tolerant && op === tt.preIncDec && state.type === tt.eof) {
+      // P0-3 #2: `++ null` / `-- null` is invalid JS.
+      unexpected();
+      return false;
+    }
     parseMaybeUnary();
     return false;
   }
@@ -371,6 +388,7 @@ export function baseParseSubscript(
     parseExpression();
     expect(tt.bracketR);
   } else if (!noCalls && match(tt.parenL)) {
+    const isDynamicImport = state.tokens[startTokenIndex]?.type === tt._import;
     if (atPossibleAsync()) {
       // We see "async", but it's possible it's a usage of the name "async". Parse as if it's a
       // function call, and if we see an arrow later, backtrack and re-parse as a parameter list.
@@ -382,7 +400,11 @@ export function baseParseSubscript(
       const callContextId = getNextContextId();
 
       state.tokens[state.tokens.length - 1].contextId = callContextId;
+      const prevCoverDefault = sawCoverObjectDefault;
+      sawCoverObjectDefault = false;
       parseCallExpressionArguments();
+      const hadCoverDefault = sawCoverObjectDefault;
+      sawCoverObjectDefault = prevCoverDefault;
       state.tokens[state.tokens.length - 1].contextId = callContextId;
 
       if (shouldParseAsyncArrow()) {
@@ -393,13 +415,20 @@ export function baseParseSubscript(
 
         parseFunctionParams();
         parseAsyncArrowFromCallExpression(asyncStartTokenIndex);
+      } else if (hadCoverDefault) {
+        // P0-2: `async ({ a = 1 })` without `=>` is invalid JS cover grammar.
+        unexpected();
       }
     } else {
       next();
       state.tokens[state.tokens.length - 1].subscriptStartIndex = startTokenIndex;
       const callContextId = getNextContextId();
       state.tokens[state.tokens.length - 1].contextId = callContextId;
-      parseCallExpressionArguments();
+      const argCount = parseCallExpressionArguments();
+      if (isDynamicImport && argCount === 0) {
+        // P0-3 #6: `import()` with 0 args is invalid JS.
+        unexpected();
+      }
       state.tokens[state.tokens.length - 1].contextId = callContextId;
     }
   } else if (match(tt.backQuote)) {
@@ -436,8 +465,9 @@ export function atPossibleAsync(): boolean {
   );
 }
 
-export function parseCallExpressionArguments(): void {
+export function parseCallExpressionArguments(): number {
   let first = true;
+  let count = 0;
   while (!eat(tt.parenR) && !state.error) {
     if (first) {
       first = false;
@@ -449,7 +479,9 @@ export function parseCallExpressionArguments(): void {
     }
 
     parseExprListItem(false);
+    count++;
   }
+  return count;
 }
 
 function shouldParseAsyncArrow(): boolean {
@@ -537,7 +569,14 @@ export function parseExprAtom(): boolean {
         // import.meta
         state.tokens[state.tokens.length - 1].type = tt.name;
         next();
+        if (tolerant && (state.type as TokenType) === tt.eof) {
+          unexpected();
+          return false;
+        }
         parseIdentifier();
+      } else if (tolerant && !match(tt.parenL)) {
+        // P0-3 #7: bare `import` (e.g., `const u = import.` after trailing `.` dropped) is invalid JS.
+        unexpected();
       }
       return false;
 
@@ -680,6 +719,8 @@ export function parseParenExpression(): void {
   expect(tt.parenR);
 }
 
+let sawCoverObjectDefault = false;
+
 // Returns true if this was an arrow expression.
 function parseParenAndDistinguishExpression(canBeArrow: boolean): boolean {
   // Assume this is a normal parenthesized expression, but if we see an arrow, we'll bail and
@@ -690,6 +731,10 @@ function parseParenAndDistinguishExpression(canBeArrow: boolean): boolean {
   expect(tt.parenL);
 
   let first = true;
+  let sawRest = false;
+  let sawTrailingComma = false;
+  const prevCoverDefault = sawCoverObjectDefault;
+  sawCoverObjectDefault = false;
 
   while (!match(tt.parenR) && !state.error) {
     if (first) {
@@ -703,11 +748,13 @@ function parseParenAndDistinguishExpression(canBeArrow: boolean): boolean {
       }
       expect(tt.comma);
       if (match(tt.parenR)) {
+        sawTrailingComma = true;
         break;
       }
     }
 
     if (match(tt.ellipsis)) {
+      sawRest = true;
       parseRest(false /* isBlockScope */);
       parseParenItem();
       break;
@@ -715,6 +762,9 @@ function parseParenAndDistinguishExpression(canBeArrow: boolean): boolean {
       parseMaybeAssign(false, true);
     }
   }
+
+  const hadCoverDefault = sawCoverObjectDefault;
+  sawCoverObjectDefault = prevCoverDefault;
 
   expect(tt.parenR);
   if (tolerant && first && state.type === tt.eof) {
@@ -745,6 +795,12 @@ function parseParenAndDistinguishExpression(canBeArrow: boolean): boolean {
       }
       return true;
     }
+  }
+
+  // P0-2: Arrow-only cover grammar (`(...args)`, `(a, b,)`, `({ id = "x" })`) is invalid as a
+  // parenthesized expression when no `=>` follows (both at streaming EOF and in strict mode).
+  if (sawRest || sawTrailingComma || hadCoverDefault) {
+    unexpected();
   }
 
   return false;
@@ -919,8 +975,10 @@ function parseObjectMethod(isPattern: boolean, objectContextId: number): boolean
   }
 
   if (isGetterOrSetterMethod(isPattern)) {
+    const prevKw = state.tokens[state.tokens.length - 1]?.contextualKeyword;
+    const isSetter = prevKw === ContextualKeyword._set;
     parsePropertyName(objectContextId);
-    parseMethod(functionStart, /* isConstructor */ false);
+    parseMethod(functionStart, /* isConstructor */ false, isSetter);
     return true;
   }
   return false;
@@ -961,6 +1019,9 @@ function parseObjectProperty(isPattern: boolean, isBlockScope: boolean): void {
 
   // Regardless of whether we know this to be a pattern or if we're in an ambiguous context, allow
   // parsing as if there's a default value.
+  if (!isPattern && match(tt.eq)) {
+    sawCoverObjectDefault = true;
+  }
   parseMaybeDefault(isBlockScope, true);
 }
 
@@ -1002,13 +1063,21 @@ export function parsePropertyName(objectContextId: number): void {
 }
 
 // Parse object or class method.
-export function parseMethod(functionStart: number, isConstructor: boolean): void {
+export function parseMethod(
+  functionStart: number,
+  isConstructor: boolean,
+  isSetter: boolean = false,
+): void {
   const funcContextId = getNextContextId();
 
   state.scopeDepth++;
   const startTokenIndex = state.tokens.length;
   const allowModifiers = isConstructor; // For TypeScript parameter properties
   parseFunctionParams(allowModifiers, funcContextId);
+  // P0-3 #4: JS setters MUST have exactly 1 formal parameter; an empty synthetic `set v(){}` is invalid JS.
+  if (tolerant && isSetter && state.tokens.length - startTokenIndex <= 2 && input.length > realLength) {
+    unexpected();
+  }
   parseFunctionBodyAndFinish(functionStart, funcContextId);
   const endTokenIndex = state.tokens.length;
   state.scopes.push(new Scope(startTokenIndex, endTokenIndex, true));

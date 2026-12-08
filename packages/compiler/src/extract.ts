@@ -1,7 +1,9 @@
 import {
   FORBIDDEN_IDENTIFIER_NAMES,
   countCodePoints,
+  hasForbiddenUnicode,
   hasLoneSurrogate,
+  utf8ByteLength,
   validateSharedSchema,
   validateWakeRules,
 } from "@sprout/protocol";
@@ -22,6 +24,8 @@ export interface ExtractDeclarationResult {
   readonly declaration: SproutDeclaration;
   readonly hasSharedExport: boolean;
   readonly diagnostics: readonly ExtractDiagnostic[];
+  /** Byte offsets of each extracted header `export const <name>` statement (used for parser cross-check). */
+  readonly declarationOffsets?: Readonly<Record<string, number>>;
 }
 
 const DECLARATION_EXPORTS: ReadonlySet<string> = new Set([
@@ -37,13 +41,96 @@ const MAX_LITERAL_NODES = 2_000;
 const MAX_FALLBACK_TEMPLATE_CODE_POINTS = 4_000;
 const CATALOG_VERSION_RE = /^[a-zA-Z0-9._/@-]{1,128}$/;
 
-const STATEMENT_START_RE = /^(?:export|import|const|let|var|function|async|type|interface|class)\b/;
 const NUMBER_STICKY_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const IDENT_START_RE = /[A-Za-z_$]/;
 const IDENT_CONT_RE = /[A-Za-z0-9_$]/;
+const ASI_FORBIDDEN_CONTINUATION = new Set([
+  ".",
+  "[",
+  "(",
+  "+",
+  "-",
+  "*",
+  "/",
+  "%",
+  "?",
+  ":",
+  "&",
+  "|",
+  "^",
+  "=",
+  "<",
+  ">",
+  ",",
+  "`",
+]);
+const TYPE_PREFIX_KEYWORDS = new Set([
+  "extends",
+  "keyof",
+  "readonly",
+  "typeof",
+  "infer",
+  "unique",
+  "asserts",
+  "is",
+  "new",
+  "abstract",
+]);
+
+function isHorizontalWhitespace(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 11 ||
+    code === 12 ||
+    code === 0xa0 ||
+    code === 0xfeff ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
 
 function isLineBreakCode(code: number): boolean {
   return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
+/** Precomputed line-start table for O(log L) offset -> (line, column) lookup (P1-10). */
+class LineIndex {
+  private starts: number[] | null = null;
+  constructor(private readonly src: string) {}
+
+  private ensure(): number[] {
+    if (this.starts !== null) return this.starts;
+    const starts = [0];
+    const s = this.src;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c === 10) {
+        starts.push(i + 1);
+      } else if (c === 13) {
+        if (s.charCodeAt(i + 1) === 10) i++;
+        starts.push(i + 1);
+      }
+    }
+    this.starts = starts;
+    return starts;
+  }
+
+  at(index: number): { line: number; column: number } {
+    const starts = this.ensure();
+    const clamped = Math.max(0, Math.min(index, this.src.length));
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid]! <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    return { line: lo + 1, column: clamped - starts[lo]! + 1 };
+  }
 }
 
 function lineColAt(src: string, index: number): { line: number; column: number } {
@@ -60,13 +147,16 @@ function lineColAt(src: string, index: number): { line: number; column: number }
   return { line, column: col };
 }
 
-function skipTriviaAt(src: string, pos: number): { pos: number; sawNewline: boolean } {
+function skipTriviaAt(
+  src: string,
+  pos: number,
+): { pos: number; sawNewline: boolean; unterminatedComment: boolean } {
   const len = src.length;
   let i = pos;
   let sawNewline = false;
   while (i < len) {
     const ch = src.charCodeAt(i);
-    if (ch === 32 || ch === 9 || ch === 0xfeff) {
+    if (isHorizontalWhitespace(ch)) {
       i++;
     } else if (isLineBreakCode(ch)) {
       sawNewline = true;
@@ -76,16 +166,22 @@ function skipTriviaAt(src: string, pos: number): { pos: number; sawNewline: bool
       while (i < len && !isLineBreakCode(src.charCodeAt(i))) i++;
     } else if (ch === 47 && src.charCodeAt(i + 1) === 42) {
       i += 2;
-      while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) {
+      let closed = false;
+      while (i + 1 < len) {
+        if (src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47) {
+          i += 2;
+          closed = true;
+          break;
+        }
         if (isLineBreakCode(src.charCodeAt(i))) sawNewline = true;
         i++;
       }
-      i = Math.min(len, i + 2);
+      if (!closed) return { pos: len, sawNewline, unterminatedComment: true };
     } else {
       break;
     }
   }
-  return { pos: i, sawNewline };
+  return { pos: i, sawNewline, unterminatedComment: false };
 }
 
 function readIdentAt(
@@ -152,7 +248,7 @@ class LiteralParser {
     let sawNewline = false;
     while (this.pos < len) {
       const ch = this.src.charCodeAt(this.pos);
-      if (ch === 32 || ch === 9 || ch === 0xfeff) {
+      if (isHorizontalWhitespace(ch)) {
         this.pos++;
       } else if (isLineBreakCode(ch)) {
         sawNewline = true;
@@ -529,13 +625,15 @@ class LiteralParser {
   /** Verifies that no runtime expression operator trails the literal (e.g. `+ x`, `.map(...)`). */
   assertStatementEnd(): void {
     let sawNewline = this.skipTrivia();
-    if (this.matchKeyword("as")) {
+    // P1-9: TypeScript forbids a newline before `as` or `satisfies`, and allows chaining `as const satisfies T`.
+    if (!sawNewline && this.matchKeyword("as")) {
       this.skipTrivia();
       if (!this.matchKeyword("const")) {
         this.fail("SHARED_SCHEMA_NON_LITERAL", "Only `as const` is allowed after a literal declaration.");
       }
       sawNewline = this.skipTrivia();
-    } else if (this.matchKeyword("satisfies")) {
+    }
+    if (!sawNewline && this.matchKeyword("satisfies")) {
       this.skipTrivia();
       this.consumeSimpleTypeRef();
       sawNewline = this.skipTrivia();
@@ -547,8 +645,17 @@ class LiteralParser {
       this.pos++;
       return;
     }
-    if (sawNewline && STATEMENT_START_RE.test(this.src.slice(this.pos, this.pos + 16))) {
-      return;
+    if (sawNewline) {
+      const nextWord = readIdentAt(this.src, this.pos)?.name;
+      if (nextWord === "as" || nextWord === "satisfies") {
+        this.fail(
+          "SHARED_SCHEMA_NON_LITERAL",
+          `\`${nextWord}\` cannot follow a line break after a literal declaration.`,
+        );
+      }
+      if (!ASI_FORBIDDEN_CONTINUATION.has(next)) {
+        return;
+      }
     }
 
     this.fail(
@@ -624,6 +731,11 @@ function consumeBalanced(
       i = end;
       continue;
     }
+    // P1-8: `=>` inside `<T extends () => void>` must NOT decrement `< ... >` nesting!
+    if (openCh === "<" && closeCh === ">" && c === "=" && src[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
     if (c === openCh) nest++;
     else if (c === closeCh) nest--;
     i++;
@@ -684,8 +796,11 @@ function consumeHeaderImport(src: string, afterImportPos: number): number {
     if (!id) return -1;
     i = id.end;
     if (id.name === "from") {
-      seenFrom = true;
-      break;
+      const afterFrom = skipTriviaAt(src, i).pos;
+      if (src[afterFrom] === '"' || src[afterFrom] === "'") {
+        seenFrom = true;
+        break;
+      }
     }
   }
   if (!seenFrom) return -1;
@@ -796,20 +911,30 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): HeaderCon
   let paren = 0;
   let brace = 0;
   let bracket = 0;
+  let seenAtom = false;
   while (i < src.length) {
     const triv = skipTriviaAt(src, i);
+    if (triv.unterminatedComment) return { pos: -1 };
     i = triv.pos;
     if (i >= src.length) return { pos: i };
     const ch = src[i]!;
     if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
       if (ch === ";") return { pos: i + 1 };
-      if (triv.sawNewline && !("|&?:.[".includes(ch) || src.startsWith("=>", i))) {
-        if (STATEMENT_START_RE.test(src.slice(i, i + 16))) return { pos: i };
+      // P0-8: TypeScript types NEVER contain a bare `/` (RegExp/division). Stopping before `/`
+      // and before any non-continuation token after a newline closes RegExp/runtime smuggling.
+      if (ch === "/") return { pos: i };
+      if (triv.sawNewline && seenAtom) {
+        const nextWord = readIdentAt(src, i);
+        const isExtends = nextWord?.name === "extends";
+        if (!("|&?:.[".includes(ch) || src.startsWith("=>", i) || isExtends)) {
+          return { pos: i };
+        }
       }
     }
     if (ch === '"' || ch === "'") {
       const end = scanQuotedStringEnd(src, i);
       if (end === -1) return { pos: -1 };
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
       i = end;
       continue;
     }
@@ -822,21 +947,47 @@ function consumeHeaderTypeAlias(src: string, afterKeywordPos: number): HeaderCon
           errorPos: i,
         };
       }
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
       i = end;
       continue;
     }
     if (ch === "=" && src[i + 1] === ">") {
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = false;
       i += 2;
       continue;
     }
+    if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+      if ("|&?:".includes(ch)) {
+        seenAtom = false;
+        i++;
+        continue;
+      }
+      const word = readIdentAt(src, i);
+      if (word) {
+        seenAtom = !TYPE_PREFIX_KEYWORDS.has(word.name);
+        i = word.end;
+        continue;
+      }
+    }
     if (ch === "<") angle++;
-    else if (ch === ">" && angle > 0) angle--;
-    else if (ch === "(") paren++;
-    else if (ch === ")" && paren > 0) paren--;
-    else if (ch === "{") brace++;
-    else if (ch === "}" && brace > 0) brace--;
-    else if (ch === "[") bracket++;
-    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === ">" && angle > 0) {
+      angle--;
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
+    } else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) {
+      paren--;
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
+    } else if (ch === "{") brace++;
+    else if (ch === "}" && brace > 0) {
+      brace--;
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
+    } else if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) {
+      bracket--;
+      if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) seenAtom = true;
+    } else if (angle === 0 && paren === 0 && brace === 0 && bracket === 0 && ch >= "0" && ch <= "9") {
+      seenAtom = true;
+    }
     i++;
   }
   return { pos: i };
@@ -915,7 +1066,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       ],
     };
   }
-  if (source.length > MAX_SOURCE_BYTES) {
+  if (source.length > MAX_SOURCE_BYTES || utf8ByteLength(source) > MAX_SOURCE_BYTES) {
     return {
       ok: false,
       declaration: { shared: {} },
@@ -924,14 +1075,16 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
         {
           path: "source",
           code: "SOURCE_TOO_LARGE",
-          message: `Sprout source exceeds maximum allowed length (${MAX_SOURCE_BYTES} chars).`,
+          message: `Sprout source exceeds maximum allowed size (${MAX_SOURCE_BYTES} bytes).`,
         },
       ],
     };
   }
 
+  const lineIndex = new LineIndex(source);
   const diagnostics: ExtractDiagnostic[] = [];
   const seenNames = new Set<string>();
+  const declarationOffsets: Record<string, number> = {};
 
   let rawShared: unknown;
   let hasSharedExport = false;
@@ -945,11 +1098,23 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
 
   let pos = 0;
   const len = source.length;
+  // P1-9: Skip optional hashbang `#!...` line at file start (matching parseStrict/parseTolerant).
+  if (source.charCodeAt(0) === 35 && source.charCodeAt(1) === 33) {
+    pos = 2;
+    while (pos < len && !isLineBreakCode(source.charCodeAt(pos))) pos++;
+  }
 
   while (pos < len) {
-    pos = skipTriviaAt(source, pos).pos;
+    const startTriv = skipTriviaAt(source, pos);
+    if (startTriv.unterminatedComment) break;
+    pos = startTriv.pos;
     while (pos < len && source[pos] === ";") {
-      pos = skipTriviaAt(source, pos + 1).pos;
+      const semiTriv = skipTriviaAt(source, pos + 1);
+      if (semiTriv.unterminatedComment) {
+        pos = len;
+        break;
+      }
+      pos = semiTriv.pos;
     }
     if (pos >= len) break;
 
@@ -976,10 +1141,64 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       continue;
     }
 
+    if (kw.name === "declare") {
+      // Ambient header declaration (`declare const/let/var/function/type/interface ...;`)
+      const afterDecl = skipTriviaAt(source, kw.end);
+      if (afterDecl.unterminatedComment || afterDecl.sawNewline) break;
+      const declKw = readIdentAt(source, afterDecl.pos);
+      if (!declKw || declKw.hasEscape) break;
+      if (declKw.name === "type") {
+        const res = consumeHeaderTypeAlias(source, declKw.end);
+        if (res.pos === -1) break;
+        pos = res.pos;
+        continue;
+      }
+      if (declKw.name === "interface") {
+        const res = consumeHeaderInterface(source, declKw.end);
+        if (res.pos === -1) break;
+        pos = res.pos;
+        continue;
+      }
+      if (declKw.name === "const" || declKw.name === "let" || declKw.name === "var" || declKw.name === "function") {
+        // Consume ambient declaration up to `;` or balanced block end, without crossing bare `/`.
+        let j = declKw.end;
+        let depth = 0;
+        let ok = false;
+        while (j < len) {
+          const t = skipTriviaAt(source, j);
+          if (t.unterminatedComment) break;
+          j = t.pos;
+          if (j >= len) break;
+          const ch = source[j]!;
+          if (depth === 0 && ch === ";") {
+            j++;
+            ok = true;
+            break;
+          }
+          if (depth === 0 && ch === "/") break;
+          if (ch === '"' || ch === "'") {
+            const end = scanQuotedStringEnd(source, j);
+            if (end === -1) break;
+            j = end;
+            continue;
+          }
+          if (ch === "(" || ch === "{" || ch === "[" || ch === "<") depth++;
+          else if (ch === ")" || ch === "}" || ch === "]" || ch === ">") {
+            if (depth > 0) depth--;
+          }
+          j++;
+        }
+        if (!ok) break;
+        pos = j;
+        continue;
+      }
+      break;
+    }
+
     if (kw.name === "interface") {
       const res = consumeHeaderInterface(source, kw.end);
       if (res.error) {
-        const lc = lineColAt(source, res.errorPos ?? pos);
+        const lc = lineIndex.at(res.errorPos ?? pos);
         diagnostics.push({
           path: "header",
           code: "INVALID_HEADER_TYPE",
@@ -996,7 +1215,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     if (kw.name === "type") {
       const res = consumeHeaderTypeAlias(source, kw.end);
       if (res.error) {
-        const lc = lineColAt(source, res.errorPos ?? pos);
+        const lc = lineIndex.at(res.errorPos ?? pos);
         diagnostics.push({
           path: "header",
           code: "INVALID_HEADER_TYPE",
@@ -1023,7 +1242,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     if (sub && !sub.hasEscape && sub.name === "type") {
       const res = consumeHeaderTypeAlias(source, sub.end);
       if (res.error) {
-        const lc = lineColAt(source, res.errorPos ?? pos);
+        const lc = lineIndex.at(res.errorPos ?? pos);
         diagnostics.push({
           path: "header",
           code: "INVALID_HEADER_TYPE",
@@ -1039,7 +1258,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     if (sub && !sub.hasEscape && sub.name === "interface") {
       const res = consumeHeaderInterface(source, sub.end);
       if (res.error) {
-        const lc = lineColAt(source, res.errorPos ?? pos);
+        const lc = lineIndex.at(res.errorPos ?? pos);
         diagnostics.push({
           path: "header",
           code: "INVALID_HEADER_TYPE",
@@ -1065,7 +1284,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       if (!varName) break;
 
       if (varName.hasEscape) {
-        const lc = lineColAt(source, exportPos);
+        const lc = lineIndex.at(exportPos);
         diagnostics.push({
           path: "shared",
           code: "SHARED_SCHEMA_NON_LITERAL",
@@ -1081,7 +1300,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       }
 
       if (seenNames.has(varName.name)) {
-        const lc = lineColAt(source, exportPos);
+        const lc = lineIndex.at(exportPos);
         diagnostics.push({
           path: varName.name,
           code: "DUPLICATE_EXPORT",
@@ -1091,6 +1310,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
         break;
       }
       seenNames.add(varName.name);
+      declarationOffsets[varName.name] = exportPos;
 
       let eqPos = skipTriviaAt(source, varName.end).pos;
       let typeErr: string | undefined;
@@ -1100,7 +1320,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
         typeErr = scanned.error;
       }
       if (eqPos === -1 || source[eqPos] !== "=" || source[eqPos + 1] === "=") {
-        const lc = lineColAt(source, exportPos);
+        const lc = lineIndex.at(exportPos);
         diagnostics.push({
           path: varName.name,
           code: "SHARED_SCHEMA_NON_LITERAL",
@@ -1140,10 +1360,11 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       } else if (varName.name === "fallbackTemplate") {
         if (
           typeof value !== "string" ||
+          hasForbiddenUnicode(value) ||
           hasLoneSurrogate(value) ||
           countCodePoints(value) > MAX_FALLBACK_TEMPLATE_CODE_POINTS
         ) {
-          const lc = lineColAt(source, exportPos);
+          const lc = lineIndex.at(exportPos);
           diagnostics.push({
             path: "fallbackTemplate",
             code: "INVALID_FALLBACK_TEMPLATE",
@@ -1155,7 +1376,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
         }
       } else if (varName.name === "catalogVersion") {
         if (typeof value !== "string" || !CATALOG_VERSION_RE.test(value)) {
-          const lc = lineColAt(source, exportPos);
+          const lc = lineIndex.at(exportPos);
           diagnostics.push({
             path: "catalogVersion",
             code: "INVALID_CATALOG_VERSION",
@@ -1181,7 +1402,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       const targetPos = skipTriviaAt(source, sub.end).pos;
       const target = readIdentAt(source, targetPos);
       if (target && (target.hasEscape || DECLARATION_EXPORTS.has(target.name))) {
-        const lc = lineColAt(source, exportPos);
+        const lc = lineIndex.at(exportPos);
         diagnostics.push({
           path: target.hasEscape ? "shared" : target.name,
           code: "SHARED_SCHEMA_NON_LITERAL",
@@ -1215,7 +1436,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
         ? (keyMap?.get(curPath) ?? valMap?.get(curPath))
         : (valMap?.get(curPath) ?? keyMap?.get(curPath));
       if (off !== undefined) {
-        return { ...diag, ...lineColAt(source, off) };
+        return { ...diag, ...lineIndex.at(off) };
       }
       const bracketIdx = curPath.lastIndexOf("[");
       const dotIdx = curPath.lastIndexOf(".");
@@ -1262,5 +1483,6 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
     declaration,
     hasSharedExport,
     diagnostics,
+    ...(Object.keys(declarationOffsets).length > 0 ? { declarationOffsets } : {}),
   };
 }

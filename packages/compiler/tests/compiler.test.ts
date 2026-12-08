@@ -4,8 +4,10 @@ import {
   compileSprout,
   compileStrict,
   compileTolerant,
+  extractSproutDeclaration,
   isCompileBudgetError,
   sourcePositionOf,
+  streamDisplayText,
 } from "../src/index.js";
 
 const isValidJs = (code: string): boolean => {
@@ -481,5 +483,256 @@ describe("@sprout/compiler V2", () => {
       "}",
     ].join("\n");
     expect(compileSprout(validComplex).ok).toBe(true);
+  });
+
+  it("PR #48 security, streaming, cells, extract, and Multi-CDN ImportDescriptor hardening", () => {
+    // P0-1: `<T extends Foo>(x: T) => ...` in tolerant/streaming mode is NEVER misparsed as JSX
+    const genArrow1 = "const simple = <T extends Foo>(x: T) => x + 1;";
+    expect(compileTolerant(genArrow1)).toBe(compileStrict(genArrow1));
+    const genArrow2 = "const f = <T extends object>(x: T) => ({ ...x });";
+    expect(compileTolerant(genArrow2)).toBe(compileStrict(genArrow2));
+    expect(isValidJs(compileTolerant(genArrow2))).toBe(true);
+
+    // P0-2 & P0-3: Everyday mid-stream TS/JS prefixes MUST emit valid JS (never SyntaxError)
+    const trickyPrefixes = [
+      'export default function A({ items }: any) { return <ul>{items.map(({ id = "x"',
+      "const f = async ({ a = 1",
+      "const fn = (...args: number[])",
+      "const fn = (a: number, b: string,)",
+      "const a = 1e",
+      "const a = 1e+",
+      "const a = 1_",
+      "const a = 0x",
+      "const a = 0xff_",
+      "let x = 1; ++",
+      "class ",
+      "const o = { set v(",
+      "outer: for (let i = 0; ",
+      "const p = import(",
+      "const u = import.",
+      "using r ",
+      "@sealed ",
+      "const s = `a\\u{0000000000000000",
+      "const s = `a\\1",
+      'const s = "a' + "\\".repeat(25) + "u00",
+    ];
+    for (const prefix of trickyPrefixes) {
+      const out = compileTolerant(prefix);
+      expect(isValidJs(out), `invalid JS for prefix ${JSON.stringify(prefix)} => ${out}`).toBe(true);
+    }
+
+    // P0-4: invalid numeric HTML entity `&#x110000;` must NOT throw RangeError or blank streaming
+    expect(() => compileStrict("export default function A() { return <div>&#x110000;</div>; }")).not.toThrow();
+    expect(new StreamCompiler().update("export default function A() { return <div>&#x110000;</div>; }").code).toContain(
+      "&#x110000;",
+    );
+
+    // P0-5 & P2-1: invalid JSX child `{a b}`, mismatched tags `<div></span>`, raw `enum`, multiline strings/regex
+    expect(() => compileStrict("export default function A() { return <div>{a b}</div>; }")).toThrow(SyntaxError);
+    expect(() => compileStrict("export default function A() { return <div>hi</span>; }")).toThrow(SyntaxError);
+    expect(() => compileStrict("enum Color { Red = 1 }\nexport default function A() { return <div />; }")).toThrow(
+      SyntaxError,
+    );
+    expect(() => compileStrict('const s = "a\nb";')).toThrow(SyntaxError);
+    expect(() => compileStrict("const r = /a\nb/;")).toThrow(SyntaxError);
+    // `declare x: number;` class fields are elided (never overwrite inherited field!)
+    const declFieldCode = compileStrict(
+      "class Base { x = 42; }\nclass Sub extends Base { declare x: number; }\nexport default function A() { return <div />; }",
+    );
+    expect(declFieldCode).not.toMatch(/class Sub extends Base \{\s*x;/);
+    // `__proto__` JSX prop is quoted as computed key `["__proto__"]`
+    expect(compileStrict("const el = <div __proto__={obj} />;")).toContain('["__proto__"]: obj');
+
+    // P0-6 & P1-3..P1-6: Cells soundness (hooks blocked, initialized() fixed, mutations blocked, typed arrows tagged, same-span edit sets staleCells)
+    const hookInCell =
+      'export default function App() { return <Stack><Row><Text>{useState(0)[0]}</Text><Badge>{useShared("k")}</Badge></Row><Row><Text>tail</Text></Row></Stack>; }';
+    const hookRes = new StreamCompiler(true, {}).update(hookInCell);
+    expect(hookRes.cells.some((c) => c.code.includes("useState") || c.code.includes("useShared"))).toBe(false);
+
+    const localJsxCell =
+      "export default function App({ title }: any) { const header = <Row><Text>{title}</Text><Badge>1</Badge></Row>; return <Stack>{header}</Stack>; }";
+    const localJsxRes = new StreamCompiler(true, {}).update(localJsxCell);
+    expect(localJsxRes.cells.length).toBeGreaterThan(0);
+
+    const mutatedRefCell =
+      "export default function App() { const ref = { current: 0 }; ref.current++; return <Stack><Row><Text>{ref.current}</Text><Badge>1</Badge></Row></Stack>; }";
+    const mutatedRefRes = new StreamCompiler(true, {}).update(mutatedRefCell);
+    expect(mutatedRefRes.cells.some((c) => c.code.includes("ref.current"))).toBe(false);
+
+    const typedHandlerSrc =
+      "export default function App({ setN, n }: any) { const reset: () => void = () => setN(0); const inc = useCallback<() => void>(() => setN(n + 1), [n]); return <Stack><Row><Button onClick={reset}>r</Button><Button onClick={inc}>+</Button></Row></Stack>; }\n";
+    const typedHandlerRes = new StreamCompiler(true, {}).update(typedHandlerSrc);
+    expect(typedHandlerRes.code).toContain("__f(");
+
+    const editCell = new StreamCompiler(true, {});
+    editCell.update('const H = 1;\nexport default function A() { return <Stack><Row><Text>Alpha</Text><Badge>1</Badge></Row><Row>');
+    const editCell2 = editCell.update(
+      'const H = 1;\nexport default function A() { return <Stack><Row><Text>Omega</Text><Badge>2</Badge></Row><Row>',
+    );
+    expect(editCell2.staleCells).toBe(true);
+
+    // P0-7: StreamCompiler emits `reset: true` on the next valid update after a thrown SyntaxError
+    const scReset = new StreamCompiler(true);
+    const rs1 = scReset.update("const A = 1;\nconst B = ");
+    expect(rs1.frozenCount).toBe(1);
+    expect(() => scReset.update("const A = 1;\nconst B = ) + 1;")).toThrow(SyntaxError);
+    const rs3 = scReset.update("const A = 1;\nconst B = 2;\nconst C = ");
+    expect(rs3.reset).toBe(true);
+
+    // P0-8: RegExp / runtime declaration smuggling after semicolon-less `type` alias is completely blocked
+    const smuggle1 = [
+      "type X = number",
+      '/; export const shared = { fake: { kind: "counter", write: "author" } }; /',
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const exSmuggle = extractSproutDeclaration(smuggle1);
+    expect(exSmuggle.hasSharedExport).toBe(false);
+    expect(exSmuggle.declaration.shared).toEqual({});
+    const compSmuggle = compileSprout(smuggle1);
+    expect(compSmuggle.hasSharedExport).toBe(false);
+    expect(compSmuggle.declaration.shared).toEqual({});
+
+    const smuggle2 = [
+      "type X = number",
+      "(globalThis as any).pwned = true;",
+      'export const shared = { count: { kind: "counter", write: "author" } };',
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    expect(extractSproutDeclaration(smuggle2).hasSharedExport).toBe(false);
+
+    // P0-9: All 3 DoS bypasses (JSX token backtrack, huge comment backtrack, ElementMemo nesting) stay fast & bounded
+    const jsxBacktrack =
+      "export default function A(){return 1}\nx = " +
+      "a ? (b) : c => ".repeat(10) +
+      "<A>" +
+      "<x/>".repeat(40_000) +
+      "</A>;";
+    const t0 = Date.now();
+    let jsxErr: unknown = null;
+    try {
+      compileStrict(jsxBacktrack);
+    } catch (e) {
+      jsxErr = e;
+    }
+    expect(isCompileBudgetError(jsxErr)).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(1_500);
+
+    const commentBacktrack =
+      "export default function A(){return 1}\nx = " +
+      "a ? (b) : c => ".repeat(10) +
+      "/*" +
+      "a".repeat(300_000) +
+      "*/ 1;";
+    const t1 = Date.now();
+    let commentErr: unknown = null;
+    try {
+      compileStrict(commentBacktrack);
+    } catch (e) {
+      commentErr = e;
+    }
+    expect(isCompileBudgetError(commentErr)).toBe(true);
+    expect(Date.now() - t1).toBeLessThan(1_500);
+
+    const deepJsx = `export default function A() { return ${"<a>".repeat(250)}${"<x/>".repeat(5_000)}${"</a>".repeat(250)}; }`;
+    const deepRes = new StreamCompiler(true).update(deepJsx);
+    expect(deepRes.code.length).toBeGreaterThan(0);
+
+    // P0-10: `export type { T } from "m"`, `export type * from "m"`, `export type { T }` elide cleanly
+    const exportTypeOut = compileStrict(
+      'export type { Foo } from "m";\nexport type * from "n";\nexport type { Bar };\nexport default function A() { return <div />; }',
+    );
+    expect(isValidJs(exportTypeOut)).toBe(true);
+    expect(exportTypeOut).not.toContain("type {");
+    expect(exportTypeOut).not.toContain("type *");
+
+    // P1-1: `return (<Card>...</Card>) as ` preserves Card instead of blanking
+    const asPrefix = "export default function A() { return (<Card><Text>kept</Text></Card>) as ";
+    expect(compileTolerant(asPrefix)).toContain('"kept"');
+    expect(isValidJs(compileTolerant(asPrefix))).toBe(true);
+
+    // P1-2: `scheduleConstructorParamProps` handles `super().init()`, expression `super()`, arrow `super()`, conditional `super()`
+    const ctorClasses = [
+      "class Base { init() { return this; } }\nclass S1 extends Base { constructor(public a: number) { super().init(); } }",
+      "class Base {}\nclass S2 extends Base { constructor(public a: number) { const f = () => super(); super(); } }",
+      "class Base {}\nclass S3 extends Base { constructor(public a: number) { if (true) { super(); } } }",
+    ];
+    for (const cls of ctorClasses) {
+      const compiled = compileStrict(cls);
+      expect(isValidJs(compiled), compiled).toBe(true);
+    }
+    // oxlint-disable-next-line no-new-func -- Executing compiled class constructor test output in isolation.
+    const execCtor = new Function(
+      `${compileStrict("class Base { init() { return this; } }\nclass S extends Base { constructor(public a: number) { super().init(); } }")}\nreturn new S(42).a;`,
+    );
+    expect(execCtor()).toBe(42);
+
+    // P1-7: `sourcePositionOf` works on streaming prefixes & CR-only files
+    expect(sourcePositionOf("export default function A() { return <div>hi", 1, 1, { tolerant: true })).not.toBeNull();
+    expect(sourcePositionOf("const a = 1;\rconst b = boom;\r", 2, 11)).toEqual({ line: 2, column: 11 });
+
+    // P1-8, P1-9, P1-10: `extract.ts` generic arrows, NBSP, `#!`, `as const satisfies`, `\nas const`, `import from from`, fast lineIndex
+    const genericHeader = [
+      "#!/usr/bin/env node",
+      'import from from "m";',
+      "declare const ENV: string;",
+      "type Handler<T extends () => void> = T;",
+      "interface Foo<T extends () => { a: number }> { x: T; }",
+      'export\u00a0const shared = { c: { kind: "counter", write: "author" } } as const satisfies Record<string, unknown>',
+      "if (false) {}",
+      "export default function A() { return <div />; }",
+    ].join("\n");
+    const exGen = extractSproutDeclaration(genericHeader);
+    expect(exGen.ok).toBe(true);
+    expect(exGen.hasSharedExport).toBe(true);
+    expect(Object.keys(exGen.declaration.shared)).toEqual(["c"]);
+
+    // Newline before `as const` must fail extract (matching TS strict syntax)
+    expect(
+      extractSproutDeclaration('export const shared = {}\nas const;\nexport default function A() { return <div />; }').ok,
+    ).toBe(false);
+
+    // P1-11, P1-12 & Multi-CDN `ImportDescriptor[]`
+    expect(compileStrict('import from from "m";')).toBe('const from = require("m").default;\n');
+    const reexportDefault = compileStrict("function App() { return <div />; }\nexport { App as default };");
+    expect(reexportDefault).toContain("exports.default = App;");
+    const scImports = new StreamCompiler();
+    const impRes = scImports.update(
+      'import React, { useState, useMemo as memo } from "re\\u0061ct";\nconst p = import("dayjs");\nexport default function A() { return <div />; }',
+    );
+    expect(impRes.imports).toEqual([
+      {
+        specifier: "react",
+        kind: "static",
+        sideEffectOnly: false,
+        defaultBinding: "React",
+        namedImports: ["useState", "useMemo"],
+        complete: true,
+      },
+      {
+        specifier: "dayjs",
+        kind: "dynamic",
+        sideEffectOnly: false,
+        namedImports: [],
+        complete: true,
+      },
+    ]);
+    const strictImp = compileSprout(
+      'import { LineChart, XAxis } from "recharts";\nexport default function A() { return <div />; }',
+    );
+    expect(strictImp.ok).toBe(true);
+    expect(strictImp.imports).toEqual([
+      {
+        specifier: "recharts",
+        kind: "static",
+        sideEffectOnly: false,
+        namedImports: ["LineChart", "XAxis"],
+        complete: true,
+      },
+    ]);
+
+    // P2-1 #9: `streamDisplayText` tilde/4-backtick/hyphen fences
+    expect(streamDisplayText("hi\n~~~sprout-v2")).toBe("hi");
+    expect(streamDisplayText("hi\n````tsx title=demo")).toBe("hi");
+    expect(streamDisplayText("hi\n~~~genui\ncode\n~~")).toBe("hi\n~~~genui\ncode");
   });
 });

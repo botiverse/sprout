@@ -22,7 +22,9 @@ export function streamDisplayText(prefix: string): string {
     }
   }
   const t = last.trim();
-  const arriving = fence ? /^`{1,2}$/.test(t) && fence.char === "`" : /^(`{1,2}|`{3}[A-Za-z]*)$/.test(t);
+  const arriving = fence
+    ? t.length > 0 && t.length < fence.length && t === fence.char.repeat(t.length)
+    : /^(`{1,2}|~{1,2}|(`{3,}|~{3,})[^\n]*)$/.test(t);
   const closing = fence !== null && t.length >= fence.length && t === fence.char.repeat(t.length);
   const shown = arriving ? lines.join("\n") : [...lines, last].join("\n");
   return fence && !closing ? shown.trimEnd() : shown;

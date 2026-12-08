@@ -16,3 +16,5 @@ export {
   EXAMPLE_V2_CHECKLIST,
 } from "./guide";
 export type { GuideOptions } from "./guide";
+export { createRaftThinRegistry } from "./thinRegistry";
+export type { RaftThinRegistryOptions } from "./thinRegistry";

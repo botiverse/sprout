@@ -124,6 +124,7 @@ export const FRAME_WALL: CSSProperties = {
   containerName: "sprout-card",
   isolation: "isolate",
   overflow: "clip",
+  overflowClipMargin: "6px",
   position: "relative",
   minWidth: 0,
 };
@@ -154,6 +155,8 @@ export const REDUCED_MOTION_CSS =
   `@layer sprout-host,sprout-guest;@layer sprout-host{` +
   `[data-sprout-reduced-motion],[data-sprout-reduced-motion] *,[data-sprout-reduced-motion] *::before,[data-sprout-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
+const HOST_STYLE_PREC = "sprout";
+
 export function SproutFrame(p: SproutFrameProps): ReactNode {
   const { label, stageBadge, reducedMotion, theme, style, maxHeight } = p;
   return (
@@ -163,8 +166,8 @@ export function SproutFrame(p: SproutFrameProps): ReactNode {
       className={p.className}
       style={theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined}
     >
-      <style>{FRAME_BASE_CSS}</style>
-      {reducedMotion ? <style>{REDUCED_MOTION_CSS}</style> : null}
+      <style href="sp-frame" precedence={HOST_STYLE_PREC}>{FRAME_BASE_CSS}</style>
+      {reducedMotion ? <style href="sp-rm" precedence={HOST_STYLE_PREC}>{REDUCED_MOTION_CSS}</style> : null}
       {label !== null || stageBadge ? (
         <header data-sprout-frame-label="">
           <span>{label !== null ? (label ?? "Interactive UI") : null}</span>
@@ -179,7 +182,7 @@ export function SproutFrame(p: SproutFrameProps): ReactNode {
         <div data-sprout-body="">
           <div
             data-sprout-content=""
-            style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflowY: "auto" }}
+            style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflow: "auto" }}
           >
             <SproutErrorBoundary fallbackText={p.fallbackText} locale={p.locale} resetKey={p.errorResetKey}>
               {p.children}

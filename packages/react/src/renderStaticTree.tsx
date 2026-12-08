@@ -46,6 +46,7 @@ export interface RenderStaticTreeOptions {
   readonly allowedImageOrigins?: readonly string[];
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  readonly activatingNodeIds?: ReadonlySet<string>;
   /** Conflicting field node IDs marked passively inside the card (all action buttons live outside). */
   readonly conflictNodeIds?: ReadonlySet<string>;
   /** Optional map of conflicting field node ID -> out-of-box host conflict explanation element ID (`aria-describedby`). */
@@ -217,6 +218,10 @@ export function renderStaticTree(
       const htmlProps = capVNodeProps(prep.props, id, ctr);
       const nm = readNodeMeta(id);
       if (nm.pending || nm.stagePending) htmlProps["data-sprout-pending"] = "";
+      if (options.activatingNodeIds?.has(id)) {
+        htmlProps["data-sprout-activating"] = "";
+        htmlProps["aria-busy"] = true;
+      }
       const inConflict = (tag === "input" || tag === "textarea") && nm.conflict;
       if (inConflict) {
         htmlProps["data-sprout-conflict-field"] = "";
@@ -237,6 +242,9 @@ export function renderStaticTree(
           (ev as SyntheticEvent | undefined)?.preventDefault?.();
           (ev as SyntheticEvent | undefined)?.stopPropagation?.();
           return sub?.(ev);
+        };
+        handlers.onReset = (ev: unknown) => {
+          (ev as SyntheticEvent | undefined)?.preventDefault?.();
         };
       }
       if (prep.isTextInput) {
@@ -295,8 +303,12 @@ export function renderStaticTree(
         if (!SAFE_KEY_RE.test(slotName) || !Array.isArray(slotNodes) || (allowedSlots !== null && !allowedSlots.includes(slotName))) continue;
         const rendered = renderKids(slotNodes as readonly ProtocolVNode[], depth, preval, false, tag, nextAncestors, null);
         if (rendered.length > 0) {
+          const slotNode = rendered.length === 1 ? rendered[0] : rendered;
           slots ??= Object.create(null) as Record<string, ReactNode>;
-          slots[slotName] = rendered.length === 1 ? rendered[0] : rendered;
+          slots[slotName] = slotNode;
+          // Also pass rendered slot directly as a named prop so zero-wrapper React UI libs
+          // (`<Card extra={...}>`, `<EmptyState icon={...}>`) work without custom `slots` wrappers!
+          outProps[slotName] ??= slotNode;
         }
       }
       if (slots) outProps.slots = slots;

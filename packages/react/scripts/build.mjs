@@ -63,4 +63,16 @@ await Promise.all([
     outfile: join(root, "dist/hostText.js"),
     logLevel: "warning",
   }),
+  // Zero-QuickJS thin-passthrough component registry, portal bridge & `<HostSecretInput>` (`@sprout/react/registry`)
+  build({
+    entryPoints: [join(root, "src/registry.tsx")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    jsx: "automatic",
+    external: [...reactExternal, "@sprout/protocol", "@sprout/protocol/vnode"],
+    outfile: join(root, "dist/registry.js"),
+    logLevel: "warning",
+  }),
 ]);

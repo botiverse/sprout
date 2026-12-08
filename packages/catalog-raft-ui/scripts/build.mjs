@@ -13,6 +13,8 @@ const external = [
   "@sprout/protocol/vnode",
   "@sprout/react",
   "@sprout/react/static",
+  "@sprout/react/view",
+  "@sprout/react/registry",
   "@sprout/react/host-text",
 ];
 

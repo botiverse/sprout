@@ -26,11 +26,12 @@ export type V2EventDispatcher = (
   handlerId: string,
   args: readonly unknown[],
   sourceNodeId: string,
-) => boolean | void;
+) => boolean | "queued" | void;
 
 export interface StaticEventFields {
   type?: string;
   value?: string;
+  selectedValues?: readonly string[];
   checked?: boolean;
   key?: string;
   code?: string;
@@ -39,6 +40,8 @@ export interface StaticEventFields {
   metaKey?: boolean;
   shiftKey?: boolean;
   repeat?: boolean;
+  isComposing?: boolean;
+  isTrusted?: boolean;
   button?: number;
   clientX?: number;
   clientY?: number;

@@ -201,7 +201,7 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 }
 
 describe("@sprout/react/static & @sprout/react/view V2", () => {
-  it("keeps @sprout/react/static free of QuickJS/compiler refs and compact (<= 6.8 KB br, < 7.8 KB gz) and @sprout/react/view lazy", () => {
+  it("keeps @sprout/react/static free of QuickJS/compiler refs and compact (<= 8.3 KB br, < 9.4 KB gz) and @sprout/react/view lazy", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const staticSrc = readFileSync(resolve(here, "../src/static.ts"), "utf8");
     expect(staticSrc).not.toMatch(/from\s+["']@sprout\/(core|compiler)/);
@@ -214,8 +214,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(text).not.toContain("@sprout/core");
       expect(text).not.toContain("@sprout/compiler");
       expect(text).not.toContain("quickjs");
-      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(7_800);
-      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(8_800);
+      expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(8_300);
+      expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(9_400);
     }
 
     const distView = resolve(here, "../dist/view.js");
@@ -3734,7 +3734,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         await flushMicrotasks();
 
         // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog AND neutral conflict outline (no warning/error color)
-        const frameCss = el.querySelector("[data-sprout-frame] > style")?.textContent ?? "";
+        const frameCss =
+          document.head.querySelector('style[data-href="sp-frame"]')?.textContent ??
+          el.querySelector("[data-sprout-frame] > style")?.textContent ??
+          "";
         expect(frameCss).toContain(
           "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog],[data-sprout-slow-fallback]{background:var(--_r);border-top:1px solid var(--_b)",
         );

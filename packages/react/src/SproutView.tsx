@@ -51,7 +51,9 @@ import type {
 } from "@sprout/protocol";
 import type {
   Diagnostic,
+  HostManifest,
   LocalOpMeta,
+  ModulePolicy,
   ResolveResource,
   ResourcePolicy,
   SandboxPool,
@@ -74,7 +76,12 @@ import {
   formatStageFallbackAction,
   sanitizeHostDisplayText,
 } from "./hostText";
-import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "./context";
+import {
+  isSlowKeyPaused,
+  nextSvgScopePrefix,
+  setEngineBooting,
+  setSlowKeyPaused,
+} from "./context";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
@@ -176,6 +183,12 @@ export interface SproutViewProps {
     readOnly?: boolean,
   ) => ReactNode;
   readonly loadCore?: () => Promise<SproutCoreModule>;
+  /** Optional reverse HostManifest declaring host capabilities & catalog contract. */
+  readonly manifest?: HostManifest;
+  /** Optional Multi-CDN / virtual module resolution policy for sandboxed `import`s. */
+  readonly modulePolicy?: ModulePolicy;
+  /** Optional host handler for guest `host.invoke(action, params)` requests. */
+  readonly onHostAction?: (action: string, params: unknown) => void;
   readonly onSharedOp?: (
     wireOp: SharedOpRequest,
     meta: LocalOpMeta,
@@ -236,12 +249,68 @@ interface InFlightOpRecord extends InputOpBinding {
   timerId: ReturnType<typeof setTimeout> | null;
 }
 
-interface PendingActivationClick {
+interface PendingActivationEvent {
   readonly handlerId: string;
   readonly args: readonly unknown[];
   readonly sourceNodeId: string;
+  readonly eventKey?: string;
+  readonly isTextChange: boolean;
   readonly seenRootJson: string;
   readonly seenSeq: number;
+}
+
+const MAX_PRE_ACTIVATION_QUEUE = 16;
+const SPV2_PREFIX_GLOBAL_RE = /spv2_\d+_/g;
+const SPV2_PREFIX_CAPTURE_RE = /(spv2_\d+_)/;
+
+function normalizeScopePrefixesJson(root: readonly ProtocolVNode[]): string {
+  return JSON.stringify(root).replace(SPV2_PREFIX_GLOBAL_RE, "spv2__");
+}
+
+function detectSnapshotScopePrefix(
+  nodeOrList: ProtocolVNode | readonly ProtocolVNode[] | null | undefined,
+): string | undefined {
+  if (!nodeOrList) return undefined;
+  const walk = (list: readonly ProtocolVNode[]): string | undefined => {
+    for (const n of list) {
+      if (typeof n === "string") continue;
+      if (isPlainRecord(n.props)) {
+        for (const key of ["id", "name", "htmlFor", "href", "fill", "stroke", "clipPath", "mask", "filter"] as const) {
+          const val = readOwnData(n.props, key);
+          if (typeof val === "string") {
+            const m = SPV2_PREFIX_CAPTURE_RE.exec(val);
+            if (m) return m[1];
+          }
+        }
+      }
+      if (n.children) {
+        const hit = walk(n.children);
+        if (hit) return hit;
+      }
+      if (n.slots) {
+        for (const slotNodes of Object.values(n.slots)) {
+          const hit = walk(slotNodes);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+  return Array.isArray(nodeOrList) ? walk(nodeOrList) : walk([nodeOrList as ProtocolVNode]);
+}
+
+function hasMatchingTargetHandler(
+  nodes: readonly ProtocolVNode[] | undefined,
+  sourceNodeId: string,
+  handlerId: string,
+): boolean {
+  const el = findVNodeById(nodes, sourceNodeId);
+  if (!el || !isPlainRecord(el.events)) return false;
+  if (isPlainRecord(el.props) && readOwnData(el.props, "disabled") === true) return false;
+  for (const v of Object.values(el.events)) {
+    if (v === handlerId) return true;
+  }
+  return false;
 }
 
 interface ActiveStageConfirm extends HostPendingStageConfirm {
@@ -251,6 +320,7 @@ interface ActiveStageConfirm extends HostPendingStageConfirm {
 interface RuntimeBinding {
   readonly identityKey: string;
   onSharedOp: SproutViewProps["onSharedOp"];
+  onHostAction: SproutViewProps["onHostAction"];
   onDraft: SproutViewProps["onDraft"];
   onOpenLink: SproutViewProps["onOpenLink"];
   onStaticSnapshot: SproutViewProps["onStaticSnapshot"];
@@ -265,6 +335,7 @@ const CLIENT_TRUE = () => true;
 const CLIENT_FALSE = () => false;
 const INPUT_TAGS = new Set(["Input", "Textarea", "input", "textarea"]);
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_CONFLICTS: readonly HostConflictNotice[] = [];
 const EMPTY_TRANSPORTS: readonly HostTransportFailureNotice[] = [];
 const EMPTY_TRANSPARENCY = {
@@ -843,6 +914,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     renderInlineRemoved: _renderInlineRemoved,
     renderInlineConflict: _renderInlineConflict,
     loadCore = defaultLoadCore,
+    manifest,
+    modulePolicy,
+    onHostAction,
     onSharedOp,
     onDraft,
     onOpenLink,
@@ -869,6 +943,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const runtimeGenRef = useRef(0);
   const tickEpochRef = useRef(0);
   const tickCancelRef = useRef<(() => void) | null>(null);
+  const tickSuspendRef = useRef<(() => void) | null>(null);
   const tickArmRef = useRef<(() => void) | null>(null);
   const committedIdentityRef = useRef(cardIdentityKey);
   const isUnmountingRef = useRef(false);
@@ -876,7 +951,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const inViewportRef = useRef(typeof IntersectionObserver === "undefined");
   const evictedNeedsRefreshRef = useRef(false);
   const onlineRef = useRef(online);
-  const pendingActivationRef = useRef<PendingActivationClick | null>(null);
+  const pendingActivationQueueRef = useRef<PendingActivationEvent[]>([]);
+  const lastStreamSyncAtRef = useRef(0);
+  const initialSnapshotRef = useRef(initialSnapshot);
   const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
   const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
   const activeDispatchSuppressedOpsRef = useRef<string[] | null>(null);
@@ -964,6 +1041,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const [hydrationAttempt, setHydrationAttempt] = useState(0);
   const [hydrationFailed, setHydrationFailed] = useState(false);
   const [compileFailed, setCompileFailed] = useState(false);
+  const [strictFailAfterStream, setStrictFailAfterStream] = useState(false);
+  const [activatingNodeIds, setActivatingNodeIds] = useState<ReadonlySet<string>>(() => new Set());
   const [runtimeGen, setRuntimeGen] = useState(0);
   const [frame, setFrame] = useState<{
     readonly identityKey: string;
@@ -1010,6 +1089,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     setNeedsSourceSync(streaming);
     setHydrationFailed(false);
     setCompileFailed(false);
+    setStrictFailAfterStream(false);
+    setActivatingNodeIds(new Set());
     setRuntimeGen(0);
     setFrame(null);
     setEvictedSnapshot(null);
@@ -1028,12 +1109,16 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (streaming && !needsSourceSync) {
       setNeedsSourceSync(true);
     }
+    if (streaming && strictFailAfterStream) {
+      setStrictFailAfterStream(false);
+    }
     if (activeSource !== source) {
       // Per review #9 & r4 #5: when `source` updates after a catalogVersion mismatch, compile failure,
       // or an already-rendered live/finalized frame, reset stale state and re-sync the new source
       // even in `hydrateMode="on-interaction"`.
       setActiveSource(source);
       if (compileFailed) setCompileFailed(false);
+      if (strictFailAfterStream) setStrictFailAfterStream(false);
       if ((frame !== null || compileFailed || evictedSnapshot !== null) && !needsSourceSync) {
         setNeedsSourceSync(true);
       }
@@ -1073,6 +1158,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const effectiveTransportFailures = switchingCards ? EMPTY_TRANSPORTS : transportFailures;
   const effectiveHostNotice = switchingCards ? null : hostNotice;
   const effectiveCompileFailed = switchingCards || activeSource !== source ? false : compileFailed;
+  const effectiveStrictFailAfterStream =
+    switchingCards || activeSource !== source || streaming ? false : strictFailAfterStream;
+  const effectiveActivatingNodeIds = switchingCards ? EMPTY_STRING_SET : activatingNodeIds;
   const effectiveNeedsSourceSync = switchingCards ? streaming : needsSourceSync;
 
   const effectiveReadOnly = readOnly || offlineReadOnly;
@@ -1123,6 +1211,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
   const cbRef = useRef({
     loadCore,
+    manifest,
+    modulePolicy,
+    onHostAction,
     onSharedOp,
     onDraft,
     onOpenLink,
@@ -1164,9 +1255,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     initialColorSchemeRef.current = resolvedScheme;
     initialChatContextRef.current = chatContext;
     initialReducedMotionRef.current = reducedMotion;
+    initialSnapshotRef.current = initialSnapshot;
     actorRef.current = actor;
     cbRef.current = {
       loadCore,
+      manifest,
+      modulePolicy,
+      onHostAction,
       onSharedOp,
       onDraft,
       onOpenLink,
@@ -1189,6 +1284,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const binding = runtimeBindingsRef.current.get(liveRt);
       if (binding && binding.identityKey === cardIdentityKey) {
         binding.onSharedOp = onSharedOp;
+        binding.onHostAction = onHostAction;
         binding.onDraft = onDraft;
         binding.onOpenLink = onOpenLink;
         binding.onStaticSnapshot = onStaticSnapshot;
@@ -1203,6 +1299,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       tickEpochRef.current += 1;
       tickCancelRef.current?.();
       tickCancelRef.current = null;
+      tickSuspendRef.current = null;
       tickArmRef.current = null;
       if (delayedTimersRef.current.size > 0) {
         for (const [opId, timer] of delayedTimersRef.current.entries()) {
@@ -1220,8 +1317,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   });
 
   useEffect(() => {
-    pendingActivationRef.current = null;
+    pendingActivationQueueRef.current = [];
     pendingStageConfirmRef.current = null;
+    lastStreamSyncAtRef.current = 0;
     conflictNoticesRef.current = [];
     transportFailuresRef.current = [];
     lastStaticEmitKeyRef.current = null;
@@ -1322,6 +1420,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setFrame({ identityKey: binding.identityKey, frame: nextFrame });
       binding.onFrame?.(nextFrame);
       emitStaticSnapshotIfChanged(rt, nextFrame);
+      tickArmRef.current?.();
     },
     [emitStaticSnapshotIfChanged],
   );
@@ -1822,9 +1921,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     const io = new IntersectionObserver((entries) => {
       const visible = entries[0]?.isIntersecting !== false;
       inViewportRef.current = visible;
+      const rt = getLiveRuntime();
       if (visible) {
         setInViewport(true);
-        const rt = getLiveRuntime();
+        rt?.resume?.();
         if (evictedNeedsRefreshRef.current && rt && !rt.hydrated) {
           const refreshed = rt.refresh();
           if (refreshed) {
@@ -1833,6 +1933,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         }
         // Per review r5 #3: resume guest rAF/interval tick loop when card scrolls back into view.
         tickArmRef.current?.();
+      } else {
+        tickSuspendRef.current?.();
+        rt?.pause?.();
       }
     });
     io.observe(el);
@@ -1876,6 +1979,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     const binding: RuntimeBinding = {
       identityKey: capturedIdentityKey,
       onSharedOp: cbRef.current.onSharedOp,
+      onHostAction: cbRef.current.onHostAction,
       onDraft: cbRef.current.onDraft,
       onOpenLink: cbRef.current.onOpenLink,
       onStaticSnapshot: cbRef.current.onStaticSnapshot,
@@ -1890,14 +1994,23 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         if (cancelled || committedIdentityRef.current !== capturedIdentityKey) return;
         toStaticSnapshotRef.current = mod.toStaticTreeSnapshot;
         if (!mod.getEngine()) {
-          await mod.initEngine();
+          setEngineBooting(true);
+          try {
+            await mod.initEngine();
+          } finally {
+            setEngineBooting(false);
+          }
         }
         if (cancelled || committedIdentityRef.current !== capturedIdentityKey) return;
 
+        const preservedScopeId = detectSnapshotScopePrefix(initialSnapshotRef.current?.root);
         const rt = new mod.SproutRuntime({
           messageId,
+          ...(preservedScopeId ? { scopeId: preservedScopeId } : {}),
           catalog: catalogPolicyRef,
           catalogVersion: catalogVersionKey,
+          manifest: cbRef.current.manifest,
+          modulePolicy: cbRef.current.modulePolicy,
           actor: actorRef.current,
           snapshot: initialSnapshotPropRef.current,
           pool,
@@ -2097,6 +2210,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
                 binding.onOpenLink?.(url);
               }
             },
+            onHostAction: (action, params) => {
+              if (conflictProbeCaptureRef.current) return;
+              if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
+                binding.onHostAction?.(action, params);
+              }
+            },
             onLog: (level, msg) => {
               if (runtimeRef.current === rt && committedIdentityRef.current === capturedIdentityKey) {
                 binding.onLog?.(level, msg);
@@ -2136,7 +2255,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         setRuntimeGen(runtimeGenRef.current);
       } catch (err) {
         if (!cancelled && committedIdentityRef.current === capturedIdentityKey) {
-          pendingActivationRef.current = null;
+          pendingActivationQueueRef.current = [];
+          setActivatingNodeIds(new Set());
           setNeedsSourceSync(false);
           setShowColdSkeleton(false);
           setHydrationFailed(true);
@@ -2165,9 +2285,10 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       pendingStageConfirmRef.current = null;
       if (createdRuntime) {
         // Detach `runtimeRef` BEFORE `dispose()` so any genuine unmount flush of delayed removes
-        // emits without arming orphan pending-indicator timers, and clear `pendingActivationRef`
+        // emits without arming orphan pending-indicator timers, and clear `pendingActivationQueueRef`
         // only when tearing down an actual runtime (never when retrying a failed loadCore).
-        pendingActivationRef.current = null;
+        pendingActivationQueueRef.current = [];
+        setActivatingNodeIds(new Set());
         if (runtimeRef.current === createdRuntime) runtimeRef.current = null;
         // Per security review #1/#2: ONLY a genuine component unmount while online & writable
         // for the same committed card identity may flush held 5s delayed removes; card/actor/
@@ -2211,85 +2332,152 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   useEffect(() => {
     const rt = getLiveRuntime();
     if (runtimeGen === 0 || !rt) return;
-    const binding = runtimeBindingsRef.current.get(rt);
+    let rafId = 0;
 
-    const res = rt.updateSource(source, { streaming });
-    setDeclaration(res.declaration);
-    computedFallbackRef.current = safeRenderFallback(rt);
-    if (res.frame) {
-      applyFrameUpdate(rt, res.frame);
-    }
-    if (res.error && !streaming) {
-      setShowColdSkeleton(false);
-      if (!res.frame) {
-        setFrame(null);
-        setCompileFailed(true);
+    const runSync = () => {
+      const liveRt = getLiveRuntime();
+      if (!liveRt || liveRt !== rt) return;
+      const binding = runtimeBindingsRef.current.get(liveRt);
+      if (streaming) {
+        lastStreamSyncAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
       } else {
-        setHostNotice(
-          cbRef.current.locale === "zh"
-            ? "这张卡片暂时无法更新。"
-            : "This card couldn't update right now.",
-        );
+        lastStreamSyncAtRef.current = 0;
       }
-    } else if (!res.error) {
-      setCompileFailed(false);
-      setHostNotice(null);
-    }
-    if (res.diagnostics.length > 0) binding?.onDiagnostics?.(res.diagnostics);
 
-    // Source/stream sync complete: allow `on-interaction` mode to release the runtime once the
-    // final source has compiled & rendered into `frame` and emitted its clean static snapshot.
-    if (!streaming) {
-      setNeedsSourceSync(false);
-    }
-
-    const pendingClick = pendingActivationRef.current;
-    if (pendingClick) {
-      pendingActivationRef.current = null;
-      if (res.frame && !res.error) {
-        const sameSeq = res.frame.stateSeq === pendingClick.seenSeq;
-        const sameTree = JSON.stringify(res.frame.root) === pendingClick.seenRootJson;
-        if (sameSeq && sameTree && !cbRef.current.effectiveReadOnly && !streaming) {
-          preDispatchRootRef.current = res.frame.root;
-          const pendingEventKey = findEventKeyForHandler(
-            res.frame.root,
-            pendingClick.sourceNodeId,
-            pendingClick.handlerId,
-          );
-          activeDispatchInputRef.current = {
-            nodeId: pendingClick.sourceNodeId,
-            text: extractInputEventText(pendingClick.args),
-            handlerId: pendingClick.handlerId,
-            eventKey: pendingEventKey,
-            argsKind: detectInputArgsKind(pendingClick.args),
-            isTextChange: isTextChangeEvent(pendingClick.args, pendingEventKey),
-          };
-          let disp: ReturnType<SproutRuntime["dispatch"]>;
-          try {
-            disp = rt.dispatch(pendingClick.handlerId, pendingClick.args, {
-              expectedRevision: res.frame.revision,
-            });
-          } finally {
-            activeDispatchInputRef.current = null;
-          }
-          if (disp.frame) applyFrameUpdate(rt, disp.frame);
-          if (disp.diagnostics.length > 0) binding?.onDiagnostics?.(disp.diagnostics);
-          if (disp.error) {
-            setHostNotice(
-              cbRef.current.locale === "zh"
-                ? "刚才的操作未能完成。"
-                : "Couldn't complete that action.",
-            );
-          }
-        } else if ((!sameSeq || !sameTree) && !cbRef.current.effectiveReadOnly && !streaming) {
-          setHostNotice(
-            cbRef.current.locale === "zh"
-              ? "卡片刚刚更新了，请再试一次。"
-              : "This card just updated — please try again.",
-          );
+      // Close P1-1 TOCTOU window: always sync the latest committed external snapshot BEFORE
+      // `updateSource` and pre-activation replay check `stateSeq`.
+      const latestSnap = initialSnapshotPropRef.current;
+      if (latestSnap && lastSyncedSnapshotRef.current !== latestSnap) {
+        lastSyncedSnapshotRef.current = latestSnap;
+        try {
+          liveRt.setViewerSnapshot(latestSnap);
+        } catch {
+          // Ignore malformed external snapshot.
         }
       }
+
+      const res = liveRt.updateSource(source, { streaming });
+      setDeclaration(res.declaration);
+      computedFallbackRef.current = safeRenderFallback(liveRt);
+      if (res.frame) {
+        applyFrameUpdate(liveRt, res.frame);
+      }
+      if (res.error && !streaming) {
+        setShowColdSkeleton(false);
+        if (!res.frame) {
+          setFrame(null);
+          setCompileFailed(true);
+          setStrictFailAfterStream(false);
+        } else {
+          setStrictFailAfterStream(true);
+          setHostNotice(
+            cbRef.current.locale === "zh"
+              ? "这张卡片暂时无法更新。"
+              : "This card couldn't update right now.",
+          );
+        }
+      } else if (!res.error) {
+        setCompileFailed(false);
+        setStrictFailAfterStream(false);
+        setHostNotice(null);
+      }
+      if (res.diagnostics.length > 0) binding?.onDiagnostics?.(res.diagnostics);
+
+      // Source/stream sync complete: allow `on-interaction` mode to release the runtime once the
+      // final source has compiled & rendered into `frame` and emitted its clean static snapshot.
+      if (!streaming) {
+        setNeedsSourceSync(false);
+      }
+
+      const queued = pendingActivationQueueRef.current;
+      if (queued.length > 0) {
+        pendingActivationQueueRef.current = [];
+        setActivatingNodeIds(new Set());
+        if (res.frame && !res.error && !cbRef.current.effectiveReadOnly && !streaming) {
+          const first = queued[0]!;
+          const sameSeq = res.frame.stateSeq === first.seenSeq;
+          const sameTree = normalizeScopePrefixesJson(res.frame.root) === first.seenRootJson;
+          if (!sameSeq || !sameTree) {
+            setHostNotice(
+              cbRef.current.locale === "zh"
+                ? "卡片刚刚更新了，请再试一次。"
+                : "This card just updated — please try again.",
+            );
+            return;
+          }
+          let currentFrame = res.frame;
+          for (let i = 0; i < queued.length; i++) {
+            const ev = queued[i]!;
+            if (i > 0) {
+              if (
+                currentFrame.stateSeq !== ev.seenSeq ||
+                !hasMatchingTargetHandler(currentFrame.root, ev.sourceNodeId, ev.handlerId)
+              ) {
+                setHostNotice(
+                  cbRef.current.locale === "zh"
+                    ? "卡片刚刚更新了，请再试一次。"
+                    : "This card just updated — please try again.",
+                );
+                break;
+              }
+            }
+            preDispatchRootRef.current = currentFrame.root;
+            const pendingEventKey =
+              ev.eventKey ?? findEventKeyForHandler(currentFrame.root, ev.sourceNodeId, ev.handlerId);
+            activeDispatchInputRef.current = {
+              nodeId: ev.sourceNodeId,
+              text: extractInputEventText(ev.args),
+              handlerId: ev.handlerId,
+              eventKey: pendingEventKey,
+              argsKind: detectInputArgsKind(ev.args),
+              isTextChange: isTextChangeEvent(ev.args, pendingEventKey),
+            };
+            let disp: ReturnType<SproutRuntime["dispatch"]>;
+            try {
+              disp = liveRt.dispatch(ev.handlerId, ev.args, {
+                expectedRevision: currentFrame.revision,
+              });
+            } finally {
+              activeDispatchInputRef.current = null;
+            }
+            if (disp.frame) {
+              currentFrame = disp.frame;
+              applyFrameUpdate(liveRt, disp.frame);
+            }
+            if (disp.diagnostics.length > 0) binding?.onDiagnostics?.(disp.diagnostics);
+            if (disp.error) {
+              setHostNotice(
+                cbRef.current.locale === "zh"
+                  ? "刚才的操作未能完成。"
+                  : "Couldn't complete that action.",
+              );
+              break;
+            }
+          }
+        }
+      }
+    };
+
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const shouldCoalesceStream =
+      streaming &&
+      lastRenderedRootRef.current !== undefined &&
+      lastStreamSyncAtRef.current > 0 &&
+      nowMs - lastStreamSyncAtRef.current < 16 &&
+      typeof requestAnimationFrame === "function";
+
+    if (shouldCoalesceStream) {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        runSync();
+      });
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+      };
     }
+
+    runSync();
+    return undefined;
   }, [runtimeGen, source, streaming, getLiveRuntime, applyFrameUpdate]);
 
   useEffect(() => {
@@ -2358,8 +2546,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       runtimeRef.current === rt &&
       committedIdentityRef.current === myIdentity;
 
-    const cancelAll = () => {
-      cancelled = true;
+    const suspendTimers = () => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -2369,7 +2556,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         timerId = null;
       }
     };
+
+    const cancelAll = () => {
+      cancelled = true;
+      suspendTimers();
+    };
     tickCancelRef.current = cancelAll;
+    tickSuspendRef.current = suspendTimers;
 
     const arm = () => {
       if (!isStillLive()) return;
@@ -2403,7 +2596,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     tickArmRef.current = arm;
     arm();
     const onVisibility = () => {
-      if (!document.hidden && isStillLive()) arm();
+      if (document.hidden) {
+        suspendTimers();
+        rt.pause?.();
+      } else if (isStillLive()) {
+        rt.resume?.();
+        arm();
+      }
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
@@ -2411,16 +2610,17 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     return () => {
       cancelAll();
       if (tickCancelRef.current === cancelAll) tickCancelRef.current = null;
+      if (tickSuspendRef.current === suspendTimers) tickSuspendRef.current = null;
       if (tickArmRef.current === arm) tickArmRef.current = null;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [runtimeGen, effectiveFrame, effectiveReadOnly, slowResumeSeq, getLiveRuntime, applyFrameUpdate]);
+  }, [runtimeGen, effectiveReadOnly, slowResumeSeq, getLiveRuntime, applyFrameUpdate]);
 
   const dispatchEvent = useCallback(
-    (handlerId: string, args: readonly unknown[], sourceNodeId: string): boolean => {
-      if (effectiveReadOnly || streaming) return false;
+    (handlerId: string, args: readonly unknown[], sourceNodeId: string): boolean | "queued" => {
+      if (effectiveReadOnly || streaming || effectiveStrictFailAfterStream) return false;
 
       // Per Kirby's Rule 4 & review #16: clear rule rejection & transient host notice on next action,
       // while preserving unsent transport retry bars and open conflict drafts.
@@ -2441,13 +2641,40 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           effectiveEvictedSnapshot?.stateSeq ??
           (canUseWarmCache && initialSnapshot ? initialSnapshot.stateSeq : null);
         if (seenRoot !== null && seenSeq !== null) {
-          pendingActivationRef.current = {
+          const eventKey = findEventKeyForHandler(seenRoot, sourceNodeId, handlerId);
+          const textChange = isTextChangeEvent(args, eventKey);
+          const entry: PendingActivationEvent = {
             handlerId,
             args,
             sourceNodeId,
-            seenRootJson: JSON.stringify(seenRoot),
+            eventKey,
+            isTextChange: textChange,
+            seenRootJson: normalizeScopePrefixesJson(seenRoot),
             seenSeq,
           };
+          const q = pendingActivationQueueRef.current;
+          if (textChange) {
+            // Coalesce consecutive text edits on the same input so typing "hello" replays the full draft.
+            const prevIdx = q.findIndex(
+              (item) =>
+                item.isTextChange &&
+                item.sourceNodeId === sourceNodeId &&
+                item.eventKey === eventKey,
+            );
+            if (prevIdx !== -1 && prevIdx === q.length - 1) {
+              q[prevIdx] = entry;
+            } else if (q.length < MAX_PRE_ACTIVATION_QUEUE) {
+              q.push(entry);
+            }
+          } else if (q.length < MAX_PRE_ACTIVATION_QUEUE) {
+            q.push(entry);
+          }
+          setActivatingNodeIds((prev) => {
+            if (prev.has(sourceNodeId)) return prev;
+            const next = new Set(prev);
+            next.add(sourceNodeId);
+            return next;
+          });
           setInteractionRequested(true);
           // Per review #10: only retry when a prior hydration attempt actually failed
           // (never cancel an already in-flight `loadCore()` on rapid multi-clicks).
@@ -2455,7 +2682,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             setHydrationFailed(false);
             setHydrationAttempt((n) => n + 1);
           }
-          return true;
+          return "queued";
         }
         return false;
       }
@@ -2557,6 +2784,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     [
       effectiveReadOnly,
       streaming,
+      effectiveStrictFailAfterStream,
       canUseWarmCache,
       initialSnapshot,
       effectiveEvictedSnapshot,
@@ -3172,7 +3400,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         }
         catalog={catalog}
         dispatch={dispatchEvent}
-        readOnly={effectiveReadOnly || streaming}
+        readOnly={effectiveReadOnly || streaming || effectiveStrictFailAfterStream}
         offlineReadOnly={offlineReadOnly}
         linksHeld={streaming || isPreHydrationWarmCache}
         reducedMotion={reducedMotion}
@@ -3182,6 +3410,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         scopeSeed={messageId}
         pendingStates={visiblePendingStates}
         pendingNodeIds={visiblePendingNodeIds}
+        activatingNodeIds={effectiveActivatingNodeIds}
         stagePendingNodeIds={visibleStagePendingNodeIds}
         conflictNodeIds={conflictNodeIds}
         conflictDescribedBy={conflictDescribedBy}

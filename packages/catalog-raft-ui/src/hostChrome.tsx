@@ -27,6 +27,7 @@ import {
   formatHostToken,
   sanitizeHostDisplayText,
 } from "@sprout/react/host-text";
+import { buildHostChromeModel } from "@sprout/react/view";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
@@ -336,66 +337,34 @@ export function RaftUiInlineConflict({
  * conflict / undo / rejection / retry rows (folding past 3 rows into `"还有 N 项"` / `"N more"`),
  * and transparency declarations using native `@botiverse/raft-ui` recipes.
  */
-export function RaftUiHostChrome({
-  locale,
-  readOnly = false,
-  sourceName,
-  sourceIcon,
-  rejection,
-  ruleRejection,
-  transportFailures,
-  conflict,
-  conflicts,
-  delayedRemoves,
-  pendingStageConfirm,
-  transparency,
-  onRetryTransport,
-  onConflictKeepMine,
-  onConflictUseTheirs,
-  onUndoDelayedRemove,
-  onConfirmStage,
-  onCancelStage,
-}: HostChromeRenderProps): ReactNode {
+export function RaftUiHostChrome(props: HostChromeRenderProps): ReactNode {
+  const {
+    locale,
+    readOnly = false,
+    sourceIcon,
+    delayedRemoves,
+    transparency,
+    onRetryTransport,
+    onConflictKeepMine,
+    onConflictUseTheirs,
+    onUndoDelayedRemove,
+    onConfirmStage,
+    onCancelStage,
+  } = props;
   const [showAllRows, setShowAllRows] = useState(false);
-  const resolvedRule =
-    ruleRejection !== undefined
-      ? ruleRejection
-      : rejection?.kind === "rule"
-        ? rejection
-        : null;
-  const resolvedTransports =
-    transportFailures !== undefined
-      ? transportFailures
-      : rejection?.kind === "transport"
-        ? [rejection]
-        : [];
-  const resolvedConflicts =
-    conflicts !== undefined ? conflicts : conflict ? [conflict] : [];
-  const activeStageConfirm = readOnly ? null : pendingStageConfirm;
+  const confirmingRef = useRef(false);
+  const model = buildHostChromeModel(props);
+  if (model.isEmpty) return null;
 
-  const hasTransparency =
-    transparency.visibilityLines.length > 0 ||
-    transparency.anonymityLine !== null ||
-    transparency.wakeLines.length > 0 ||
-    transparency.wakeLogs.length > 0;
-
-  if (
-    !resolvedRule &&
-    resolvedTransports.length === 0 &&
-    resolvedConflicts.length === 0 &&
-    delayedRemoves.length === 0 &&
-    !activeStageConfirm &&
-    !hasTransparency
-  ) {
-    return null;
-  }
-
-  const dialogSourceLabel =
-    formatHostToken(sourceName, MAX_HOST_NAME_CHARS, true) ||
-    (locale === "zh" ? "互动卡片" : "Interactive card");
-  const confirmStageToken = activeStageConfirm
-    ? formatHostToken(activeStageConfirm.targetStage, MAX_STAGE_NAME_CHARS, true)
-    : "";
+  const {
+    ruleRejection: resolvedRule,
+    transportFailures: resolvedTransports,
+    conflicts: resolvedConflicts,
+    activeStageConfirm,
+    hasTransparency,
+    dialogSourceLabel,
+    confirmStageToken,
+  } = model;
   const confirmTitleNode: ReactNode = activeStageConfirm ? (
     confirmStageToken ? (
       locale === "zh" ? (
@@ -570,7 +539,13 @@ export function RaftUiHostChrome({
       <AlertDialog
         open={Boolean(activeStageConfirm)}
         onOpenChange={(open) => {
-          if (!open) onCancelStage();
+          if (!open) {
+            if (confirmingRef.current) {
+              confirmingRef.current = false;
+              return;
+            }
+            onCancelStage();
+          }
         }}
       >
         {activeStageConfirm ? (
@@ -582,13 +557,21 @@ export function RaftUiHostChrome({
               <AlertDialogDescription>{activeStageConfirm.consequence}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={onCancelStage}>
+              <AlertDialogCancel
+                onClick={() => {
+                  confirmingRef.current = false;
+                  onCancelStage();
+                }}
+              >
                 {locale === "zh" ? "取消" : "Cancel"}
               </AlertDialogCancel>
               <AlertDialogAction
                 variant="primary"
                 data-sprout-stage-confirm-btn=""
-                onClick={onConfirmStage}
+                onClick={() => {
+                  confirmingRef.current = true;
+                  onConfirmStage();
+                }}
               >
                 {confirmActionNode}
               </AlertDialogAction>
@@ -644,20 +627,23 @@ export function RaftUiHostChrome({
           {transparency.wakeLogs.map((log, idx) => {
             const cleanName = formatHostToken(log.agentName, MAX_HOST_NAME_CHARS, true);
             const cleanTime = sanitizeHostDisplayText(log.time, 24);
+            const timeSuffix = cleanTime ? ` · ${cleanTime}` : "";
             const label: ReactNode = cleanName ? (
               locale === "zh" ? (
                 <>
-                  已告诉 <RaftHostTokenChip>{cleanName}</RaftHostTokenChip> · {cleanTime}
+                  已告诉 <RaftHostTokenChip>{cleanName}</RaftHostTokenChip>
+                  {timeSuffix}
                 </>
               ) : (
                 <>
-                  Told <RaftHostTokenChip>{cleanName}</RaftHostTokenChip> · {cleanTime}
+                  Told <RaftHostTokenChip>{cleanName}</RaftHostTokenChip>
+                  {timeSuffix}
                 </>
               )
             ) : locale === "zh" ? (
-              `已告诉 agent · ${cleanTime}`
+              `已告诉 agent${timeSuffix}`
             ) : (
-              `Told the agent · ${cleanTime}`
+              `Told the agent${timeSuffix}`
             );
             return <span key={`${cleanName}-${cleanTime}-${idx}`}>{label}</span>;
           })}

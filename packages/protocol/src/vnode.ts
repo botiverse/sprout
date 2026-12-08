@@ -927,6 +927,25 @@ export function isSafeHtmlPropValue(
       key.startsWith("aria-")
     );
   }
+  if (
+    tag === "select" &&
+    (key === "value" || key === "defaultValue") &&
+    Array.isArray(value)
+  ) {
+    if (value.length > MAX_VNODE_ARRAY_PROP_LENGTH) return false;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (
+        typeof item !== "string" ||
+        item.length > MAX_VNODE_STRING_PROP_LENGTH ||
+        hasLoneSurrogate(item) ||
+        hasDangerousScheme(item)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (typeof value !== "string") return false;
   if (hasLoneSurrogate(value)) return false;
   if (key === "src") {
@@ -2211,13 +2230,6 @@ export function prepareCatalogRenderProps(
       }
       continue;
     }
-    if (k === "name") {
-      if (!unseededSsr && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, "name"))) {
-        const scoped = scopeElementId(prefix, v);
-        if (scoped) setOwnProp(out, "name", scoped);
-      }
-      continue;
-    }
     if (ID_LIST_HTML_ATTRS.has(k)) {
       if (!unseededSsr && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, k))) {
         const scoped = scopeIdList(v, prefix);
@@ -3443,16 +3455,35 @@ function isSecretTarget(target: unknown): boolean {
 
 /** Extracts safe scalar DOM event fields for sandbox dispatch (zero DOM/React globals; blocks secret targets). */
 export function extractVNodeEventArgument(event: StaticEventLike): {
-  readonly $event: Record<string, string | number | boolean>;
+  readonly $event: Record<string, string | number | boolean | readonly string[]>;
 } {
-  const f: Record<string, string | number | boolean> = {};
+  const f: Record<string, string | number | boolean | readonly string[]> = {};
   const native = (event.nativeEvent ?? event) as Record<string, unknown>;
-  const target = event.target as { value?: unknown; checked?: unknown; selectedOptions?: unknown } | null;
+  const target = event.target as {
+    value?: unknown;
+    checked?: unknown;
+    multiple?: unknown;
+    selectedOptions?: unknown;
+  } | null;
   const secret = isSecretTarget(target);
   if (typeof event.type === "string") f.type = event.type;
   if (!secret) {
     if (typeof target?.value === "string") f.value = target.value;
     if (typeof target?.checked === "boolean") f.checked = target.checked;
+    if (
+      target?.multiple === true &&
+      target.selectedOptions &&
+      typeof (target.selectedOptions as ArrayLike<unknown>).length === "number"
+    ) {
+      const opts = target.selectedOptions as ArrayLike<{ value?: unknown }>;
+      const lim = Math.min(opts.length, MAX_VNODE_ARRAY_PROP_LENGTH);
+      const selected: string[] = [];
+      for (let i = 0; i < lim; i++) {
+        const v = opts[i]?.value;
+        if (typeof v === "string") selected.push(v);
+      }
+      f.selectedValues = selected;
+    }
     for (const k of STR_EV_KEYS) if (typeof native[k] === "string") f[k] = native[k] as string;
   }
   for (const k of BOOL_EV_KEYS) {
@@ -3514,9 +3545,9 @@ export function toVNodeSandboxArgs(args: readonly unknown[]): unknown[] {
 export function bindVNodeEvents(
   rawEvents: unknown,
   nodeId: string,
-  dispatch?: (handlerId: string, args: readonly unknown[], sourceNodeId: string) => boolean | void,
-): Record<string, (...args: unknown[]) => boolean | void> {
-  const out: Record<string, (...args: unknown[]) => boolean | void> = {};
+  dispatch?: (handlerId: string, args: readonly unknown[], sourceNodeId: string) => boolean | "queued" | void,
+): Record<string, (...args: unknown[]) => boolean | "queued" | void> {
+  const out: Record<string, (...args: unknown[]) => boolean | "queued" | void> = {};
   if (!dispatch || !isPlainObject(rawEvents)) return out;
   for (const [ev, handlerId] of Object.entries(rawEvents)) {
     if (isAllowedVNodeEvent(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {

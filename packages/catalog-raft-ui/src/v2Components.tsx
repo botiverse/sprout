@@ -398,7 +398,8 @@ const V2Heading = ({
   "data-testid": testId,
   children,
 }: BaseProps & { level?: number }) => {
-  const idx = Math.min(4, Math.max(1, Math.round(level))) - 1;
+  const safeLevel = typeof level === "number" && Number.isFinite(level) ? level : 2;
+  const idx = Math.min(4, Math.max(1, Math.round(safeLevel))) - 1;
   const Tag = (["h2", "h3", "h4", "h5"] as const)[idx]!;
   return (
     <Tag
@@ -467,7 +468,7 @@ const V2Avatar = ({
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)
-    .map((w) => w.charAt(0).toUpperCase())
+    .map((w) => (Array.from(w)[0] ?? "").toUpperCase())
     .join("");
   return (
     <Avatar
@@ -546,8 +547,9 @@ const V2Progress = ({
   variant?: Parameters<typeof Progress>[0]["variant"];
   size?: Parameters<typeof Progress>[0]["size"];
 }) => {
-  const safeMax = max > 0 ? max : 100;
-  const clamped = Math.max(0, Math.min(value, safeMax));
+  const safeMax = typeof max === "number" && Number.isFinite(max) && max > 0 ? max : 100;
+  const safeVal = typeof value === "number" && Number.isFinite(value) ? value : 0;
+  const clamped = Math.max(0, Math.min(safeVal, safeMax));
   return (
     <Progress
       value={clamped}
@@ -784,10 +786,29 @@ const V2Input = ({
       onKeyDown={
         !onKeyDown
           ? undefined
-          : (ev) =>
+          : (ev) => {
+              if (
+                guard.composing ||
+                ev.nativeEvent.isComposing ||
+                ev.keyCode === 229
+              ) {
+                return;
+              }
               onKeyDown({
-                $event: { type: "keydown", key: ev.key, code: ev.code, value: ev.currentTarget.value },
-              })
+                $event: {
+                  type: "keydown",
+                  key: ev.key,
+                  code: ev.code,
+                  value: ev.currentTarget.value,
+                  altKey: ev.altKey,
+                  ctrlKey: ev.ctrlKey,
+                  metaKey: ev.metaKey,
+                  shiftKey: ev.shiftKey,
+                  repeat: ev.repeat,
+                  isComposing: false,
+                },
+              });
+            }
       }
       onCompositionStart={guard.onCompositionStart}
       onCompositionEnd={guard.onCompositionEnd}
@@ -886,10 +907,29 @@ const V2Textarea = ({
       onKeyDown={
         !onKeyDown
           ? undefined
-          : (ev) =>
+          : (ev) => {
+              if (
+                guard.composing ||
+                ev.nativeEvent.isComposing ||
+                ev.keyCode === 229
+              ) {
+                return;
+              }
               onKeyDown({
-                $event: { type: "keydown", key: ev.key, code: ev.code, value: ev.currentTarget.value },
-              })
+                $event: {
+                  type: "keydown",
+                  key: ev.key,
+                  code: ev.code,
+                  value: ev.currentTarget.value,
+                  altKey: ev.altKey,
+                  ctrlKey: ev.ctrlKey,
+                  metaKey: ev.metaKey,
+                  shiftKey: ev.shiftKey,
+                  repeat: ev.repeat,
+                  isComposing: false,
+                },
+              });
+            }
       }
       onCompositionStart={guard.onCompositionStart}
       onCompositionEnd={guard.onCompositionEnd}
@@ -1624,8 +1664,10 @@ const V2Popover = ({
       >
         <div
           data-sprout-popover-body=""
+          data-sprout-reduced-motion={view?.reducedMotion ? "" : undefined}
           className={cn(cardRecipe.body(), view?.scopeClass)}
           style={{
+            ...(view?.themeStyle ?? {}),
             maxHeight: "50vh",
             overflowY: "auto",
             overflowX: "hidden",

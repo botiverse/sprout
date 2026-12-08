@@ -13,14 +13,16 @@ import type {
 import {
   SproutViewContext,
   enqueueSlowVerify,
+  isEngineBooting,
   isSlowKeyPaused,
   nextSvgScopePrefix,
   setSlowKeyPaused,
 } from "./context";
 import { renderStaticTree } from "./renderStaticTree";
 import type { RenderStaticTreeOptions } from "./renderStaticTree";
+import { isIme } from "./textInput";
 import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
-import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame } from "./SproutFrame";
+import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame, sproutThemeStyle } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type {
   ConflictFieldMeta,
@@ -69,6 +71,7 @@ export interface SproutStaticViewProps {
   readonly pendingStates?: ReadonlySet<string>;
   readonly pendingNodeIds?: ReadonlySet<string>;
   readonly stagePendingNodeIds?: ReadonlySet<string>;
+  readonly activatingNodeIds?: ReadonlySet<string>;
   readonly conflictNodeIds?: ReadonlySet<string>;
   readonly conflictDescribedBy?: Readonly<Record<string, string>>;
   readonly conflictFields?: Readonly<Record<string, ConflictFieldMeta>>;
@@ -109,6 +112,9 @@ const SUB = () => NOOP;
 const T = () => true;
 const F = () => false;
 const DEFAULT_SLOW_CARD_MS = 1_500;
+const isVis = (d: Document): boolean => d.visibilityState === "visible";
+const isRealSlow = (dt: number, lim: number): boolean =>
+  lim > 0 && !isEngineBooting() && dt >= lim && dt <= Math.max(10_000, lim * 6);
 
 function waitVisiblePaint(doc: Document, onDone: () => void, onAbort?: () => void): () => void {
   let alive = true;
@@ -121,7 +127,7 @@ function waitVisiblePaint(doc: Document, onDone: () => void, onAbort?: () => voi
     if (tid !== undefined) clearTimeout(tid);
   };
   const onVis = () => {
-    if (alive && doc.visibilityState !== "visible") {
+    if (alive && !isVis(doc)) {
       clear();
       onAbort?.();
     }
@@ -130,7 +136,7 @@ function waitVisiblePaint(doc: Document, onDone: () => void, onAbort?: () => voi
   const run = () => {
     if (!alive) return;
     clear();
-    if (doc.visibilityState === "visible") onDone();
+    if (isVis(doc)) onDone();
     else onAbort?.();
   };
   const rAF = globalThis.requestAnimationFrame;
@@ -169,8 +175,28 @@ function StaticTreeBody({
   const suspectRef = useRef(onSuspect);
   suspectRef.current = onSuspect;
   const perf = typeof performance !== "undefined" ? performance : undefined;
-  const t0 = slowCardMs > 0 && perf ? perf.now() : 0;
-  const rendered = renderStaticTree(rootNodes, options);
+  const startRef = useRef(0);
+  const rendered = useMemo(() => {
+    startRef.current = slowCardMs > 0 && perf ? perf.now() : 0;
+    return renderStaticTree(rootNodes, options);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Memoize strictly on tree/render inputs, skipping frame chrome props.
+  }, [
+    rootNodes,
+    options.catalog,
+    options.dispatch,
+    options.readOnly,
+    options.linksHeld,
+    options.scopePrefix,
+    options.dropAuthorStyle,
+    options.allowedImageOrigins,
+    options.pendingNodeIds,
+    options.stagePendingNodeIds,
+    options.activatingNodeIds,
+    options.conflictNodeIds,
+    options.conflictDescribedBy,
+    options.conflictFields,
+  ]);
+  const t0 = startRef.current;
 
   useIsoLayoutEffect(() => {
     const el = rootRef.current;
@@ -179,13 +205,14 @@ function StaticTreeBody({
     let alive = true;
     let stopInitial: (() => void) | null = null;
     const doc = document;
-    if (slowCardMs > 0 && perf && doc.visibilityState === "visible") {
+    if (slowCardMs > 0 && perf && isVis(doc) && !isEngineBooting()) {
       const start = t0 || perf.now();
-      if (perf.now() - start >= slowCardMs) {
+      const dt0 = perf.now() - start;
+      if (isRealSlow(dt0, slowCardMs)) {
         suspectRef.current();
-      } else {
+      } else if (dt0 < slowCardMs) {
         stopInitial = waitVisiblePaint(doc, () => {
-          if (alive && perf.now() - start >= slowCardMs) suspectRef.current();
+          if (alive && isRealSlow(perf.now() - start, slowCardMs)) suspectRef.current();
         });
       }
     }
@@ -204,8 +231,15 @@ function StaticTreeBody({
       return;
     }
     ev.preventDefault();
-    const t = href.length > 1 ? document.getElementById(href.slice(1)) : null;
-    if (t && ev.currentTarget.contains(t)) t.scrollIntoView?.({ block: "nearest" });
+    const targetId = href.length > 1 ? href.slice(1) : "";
+    const t = targetId ? document.getElementById(targetId) : null;
+    if (
+      t &&
+      (ev.currentTarget.contains(t) ||
+        (options.scopePrefix && targetId.startsWith(options.scopePrefix)))
+    ) {
+      t.scrollIntoView?.({ block: "nearest" });
+    }
   };
   return (
     <div
@@ -215,7 +249,12 @@ function StaticTreeBody({
       data-sprout-hydrated-fade={fadeIn ? "" : undefined}
       onKeyDown={(ev: KeyboardEvent<HTMLDivElement>) => {
         const t = ev.target as Element | null;
-        if (ev.key === "Enter" && t?.tagName === "INPUT" && !t.closest("[data-sprout-root] form")) {
+        if (
+          ev.key === "Enter" &&
+          !isIme(ev) &&
+          t?.tagName === "INPUT" &&
+          !t.closest("[data-sprout-root] form")
+        ) {
           ev.preventDefault();
         }
       }}
@@ -251,86 +290,78 @@ function SlowVerifyProbe({
 }): ReactNode {
   const [probe, setProbe] = useState<ActiveSlowProbe | null>(null);
   const perf = typeof performance !== "undefined" ? performance : undefined;
-  const mountedRef = useRef(true);
-  const probeStartRef = useRef(0);
-  const cancelQueueRef = useRef<(() => void) | null>(null);
-  const activeCloseRef = useRef<((clearState: boolean) => void) | null>(null);
-  const liveRef = useRef({ rootNodes, options, slowCardMs, onTripSlow });
-  liveRef.current = { rootNodes, options, slowCardMs, onTripSlow };
+  const st = useRef<{
+    m: boolean;
+    t: number;
+    q: (() => void) | null;
+    c: ((clear: boolean) => void) | null;
+    live: { rootNodes: readonly ProtocolVNode[]; options: RenderStaticTreeOptions; slowCardMs: number; onTripSlow: (d: number, p: "render" | "paint") => void };
+  }>({ m: true, t: 0, q: null, c: null, live: { rootNodes, options, slowCardMs, onTripSlow } });
+  st.current.live = { rootNodes, options, slowCardMs, onTripSlow };
+
+  const dropPending = (clear: boolean) => {
+    st.current.q?.();
+    st.current.q = null;
+    st.current.c?.(clear);
+  };
 
   triggerRef.current = () => {
-    if (!mountedRef.current || !perf || document.visibilityState !== "visible") return;
-    if (cancelQueueRef.current || activeCloseRef.current) return;
-    cancelQueueRef.current = enqueueSlowVerify((finish) => {
-      cancelQueueRef.current = null;
+    const s = st.current;
+    if (!s.m || !perf || !isVis(document) || s.q || s.c) return;
+    s.q = enqueueSlowVerify((finish) => {
+      s.q = null;
       const hostEl = rootRef.current;
       const parent = hostEl?.parentElement;
-      if (!mountedRef.current || !hostEl || !parent || document.visibilityState !== "visible") {
-        finish();
-        return;
-      }
+      if (!s.m || !hostEl || !parent || !isVis(document)) return finish();
       const r = hostEl.getBoundingClientRect();
       const host = document.createElement("div");
       host.setAttribute("aria-hidden", "true");
       host.style.cssText = `position:fixed;inset:0 auto auto 0;width:${Math.max(1, Math.round(r.width || parent.clientWidth || 300))}px;height:${Math.max(1, Math.round(r.height || 160))}px;opacity:.001;pointer-events:none;contain:strict;z-index:-1`;
-      const container: Element | ShadowRoot =
-        typeof host.attachShadow === "function" ? host.attachShadow({ mode: "closed" }) : host;
+      const container: Element | ShadowRoot = host.attachShadow ? host.attachShadow({ mode: "closed" }) : host;
       parent.appendChild(host);
       let closed = false;
       const close = (clearState: boolean) => {
         if (closed) return;
         closed = true;
-        activeCloseRef.current = null;
+        s.c = null;
         host.remove();
-        if (clearState && mountedRef.current) setProbe(null);
+        if (clearState && s.m) setProbe(null);
         finish();
       };
-      activeCloseRef.current = close;
+      s.c = close;
       setProbe({ host, container, close });
     });
   };
 
   useIsoLayoutEffect(() => {
-    mountedRef.current = true;
+    st.current.m = true;
     return () => {
-      mountedRef.current = false;
-      cancelQueueRef.current?.();
-      cancelQueueRef.current = null;
-      activeCloseRef.current?.(false);
+      st.current.m = false;
+      dropPending(false);
     };
   }, []);
 
-  useIsoLayoutEffect(() => {
-    return () => {
-      cancelQueueRef.current?.();
-      cancelQueueRef.current = null;
-      activeCloseRef.current?.(true);
-    };
-  }, [rootNodes, slowCardMs]);
+  useIsoLayoutEffect(() => () => dropPending(true), [rootNodes, slowCardMs]);
 
   useIsoLayoutEffect(() => {
     if (!probe) return;
-    const cur = liveRef.current;
-    const start = probeStartRef.current;
-    const renderCommitMs = perf && start ? perf.now() - start : 0;
-    if (cur.slowCardMs > 0 && renderCommitMs >= cur.slowCardMs) {
+    const s = st.current;
+    const { slowCardMs: lim, onTripSlow: trip } = s.live;
+    const dt0 = perf && s.t ? perf.now() - s.t : 0;
+    if (isRealSlow(dt0, lim)) {
       probe.close(true);
-      cur.onTripSlow(Math.round(renderCommitMs), "render");
+      trip(Math.round(dt0), "render");
       return;
     }
     let alive = true;
     const stopPaint = waitVisiblePaint(
       document,
       () => {
-        const dt = perf && start ? perf.now() - start : 0;
+        const dt = perf && s.t ? perf.now() - s.t : 0;
         probe.close(true);
-        if (alive && mountedRef.current && cur.slowCardMs > 0 && dt >= cur.slowCardMs) {
-          cur.onTripSlow(Math.round(dt), "paint");
-        }
+        if (alive && s.m && isRealSlow(dt, lim)) trip(Math.round(dt), "paint");
       },
-      () => {
-        if (alive) probe.close(true);
-      },
+      () => alive && probe.close(true),
     );
     return () => {
       alive = false;
@@ -340,7 +371,7 @@ function SlowVerifyProbe({
   }, [probe]);
 
   if (!probe) return null;
-  probeStartRef.current = perf ? perf.now() : 0;
+  st.current.t = perf ? perf.now() : 0;
   let tree: ReactNode = null;
   try {
     tree = renderStaticTree(rootNodes, { ...options, readOnly: true, dispatch: undefined });
@@ -398,7 +429,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
   } catch {
     snapshotKey = undefined;
   }
-  const slowResetKey = props.slowResetKey ?? props.scopeSeed ?? snapshotKey ?? frame ?? snapshot;
+  const slowResetKey = props.slowResetKey ?? snapshotKey ?? props.scopeSeed ?? frame ?? snapshot;
   const [, bumpSlow] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerVerifyRef = useRef<(() => void) | null>(null);
@@ -410,43 +441,35 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     props.onSlowCard?.({ durationMs, phase });
   };
 
-  const ctxValue = useMemo(
-    () => ({
-      locale,
-      readOnly: effectiveReadOnly,
-      offlineReadOnly,
-      reducedMotion,
-      scopeClass: dropAuthorStyle ? "" : `${scopePrefix}root`,
-      scopePrefix: dropAuthorStyle ? "" : scopePrefix,
-      sourceName: props.sourceName,
-      sourceIcon: props.sourceIcon,
-      pendingStates: pStates,
-      pendingNodeIds: pNodes,
-      stagePendingNodeIds: spNodes,
-      lockedStates: resolvedLocked,
-      onConflictDraftChange: props.onConflictDraftChange,
-      linkProps: (href: string, target = "_blank") =>
-        effectiveReadOnly || linksHeld || !isSafeHttpUrl(href)
-          ? {}
-          : { href, target, rel: "noopener noreferrer" },
-    }),
-    [
-      locale,
-      effectiveReadOnly,
-      offlineReadOnly,
-      reducedMotion,
-      dropAuthorStyle,
-      scopePrefix,
-      props.sourceName,
-      props.sourceIcon,
-      pStates,
-      pNodes,
-      spNodes,
-      resolvedLocked,
-      props.onConflictDraftChange,
-      linksHeld,
-    ],
-  );
+  const sc = dropAuthorStyle ? "" : scopePrefix;
+  const ctxValue = {
+    locale,
+    readOnly: effectiveReadOnly,
+    offlineReadOnly,
+    reducedMotion,
+    scopeClass: sc ? `${sc}root` : "",
+    scopePrefix: sc,
+    themeStyle: props.theme ? sproutThemeStyle(props.theme) : undefined,
+    activatingNodeIds: props.activatingNodeIds,
+    sourceName: props.sourceName,
+    sourceIcon: props.sourceIcon,
+    pendingStates: pStates,
+    pendingNodeIds: pNodes,
+    stagePendingNodeIds: spNodes,
+    lockedStates: resolvedLocked,
+    onConflictDraftChange: props.onConflictDraftChange,
+    linkProps: (href: string, target = "_blank") =>
+      effectiveReadOnly || linksHeld || !isSafeHttpUrl(href)
+        ? {}
+        : { href, target, rel: "noopener noreferrer" },
+  };
+  const renderOpts: RenderStaticTreeOptions = {
+    ...props,
+    readOnly: effectiveReadOnly,
+    linksHeld,
+    scopePrefix,
+    dropAuthorStyle,
+  };
 
   useIsoLayoutEffect(() => {
     if (hasScopeSeed && !dedup && document.querySelectorAll(`.${baseScopePrefix}root`).length > 1) {
@@ -495,13 +518,6 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     ) : (
       props.status ?? unsupportedRow
     );
-  const renderOpts: RenderStaticTreeOptions = {
-    ...props,
-    readOnly: effectiveReadOnly,
-    linksHeld,
-    scopePrefix,
-    dropAuthorStyle,
-  };
   const body = (
     <SproutViewContext.Provider value={ctxValue}>
       <StaticTreeBody
@@ -534,7 +550,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     );
     return reducedMotion ? (
       <div data-sprout-reduced-motion="">
-        <style>{REDUCED_MOTION_CSS}</style>
+        <style href="sp-rm" precedence="sprout">{REDUCED_MOTION_CSS}</style>
         {inner}
       </div>
     ) : (

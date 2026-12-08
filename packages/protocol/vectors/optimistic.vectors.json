@@ -52,7 +52,7 @@
               "seq": 3,
               "items": [
                 { "id": "i1", "value": { "text": "A" }, "owner": "u_alice", "seq": 1, "updatedBy": "u_alice", "orderKey": "a0" },
-                { "id": "tmp_d", "value": { "text": "D" }, "owner": "u_alice", "seq": 3, "updatedBy": "u_alice", "orderKey": "a0V" },
+                { "id": "tmp_d", "value": { "text": "D" }, "owner": "u_alice", "seq": 5, "updatedBy": "u_alice", "orderKey": "a0V" },
                 { "id": "i2", "value": { "text": "B" }, "owner": "u_alice", "seq": 2, "updatedBy": "u_alice", "orderKey": "a1" },
                 { "id": "i3", "value": { "text": "C" }, "owner": "u_alice", "seq": 3, "updatedBy": "u_alice", "orderKey": "a2" }
               ]
@@ -231,7 +231,7 @@
               "seq": 2,
               "items": [
                 { "id": "i1", "value": { "text": "L" }, "owner": "u_alice", "seq": 1, "updatedBy": "u_alice", "orderKey": "a0" },
-                { "id": "i3", "value": { "text": "Mid" }, "owner": "u_bob", "seq": 2, "updatedBy": "u_bob", "orderKey": "a1" },
+                { "id": "i3", "value": { "text": "Mid" }, "owner": "u_bob", "seq": 3, "updatedBy": "u_bob", "orderKey": "a1" },
                 { "id": "i2", "value": { "text": "R" }, "owner": "u_alice", "seq": 2, "updatedBy": "u_alice", "orderKey": "a2" }
               ]
             },

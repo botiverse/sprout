@@ -31,7 +31,7 @@ import type {
 import {
   compareCodePoints,
   formatCanonicalPrimitive,
-  hasLoneSurrogate,
+  hasForbiddenUnicode,
   isPlainObject,
   isSafeInt,
   isSafeRecordKey,
@@ -54,7 +54,7 @@ function isNonEmptyId(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.length <= 128 &&
-    !hasLoneSurrogate(value)
+    !hasForbiddenUnicode(value)
   );
 }
 
@@ -255,7 +255,20 @@ export function projectOptimisticSnapshot(
     };
   }
 
-  for (const rawOpEntry of pendingOps) {
+  // Execute immediate wire ops before local 5s `delayedRemove` ops so capacity (`max`) and
+  // fractional-index anchors match actual server arrival order.
+  const orderedOps: LocalPendingOp[] = [];
+  const delayedOps: LocalPendingOp[] = [];
+  for (const entry of pendingOps) {
+    if (entry !== null && typeof entry === "object" && entry.delayedRemove === true) {
+      delayedOps.push(entry);
+    } else {
+      orderedOps.push(entry);
+    }
+  }
+  const replayOps = delayedOps.length > 0 ? [...orderedOps, ...delayedOps] : pendingOps;
+
+  for (const rawOpEntry of replayOps) {
     const rawObj = isPlainObject(rawOpEntry) ? rawOpEntry : null;
     const safeOpId =
       rawObj && isNonEmptyId(rawObj.opId) ? rawObj.opId : "";
@@ -463,11 +476,20 @@ export function projectOptimisticSnapshot(
             }
           }
           const nextCounts = countsMap ? mapToOwnRecord(countsMap) : undefined;
+          let nextEntries = prev.entries;
+          if (Array.isArray(prev.entries) && !spec.anonymous) {
+            const filtered = prev.entries.filter((e) => e.userId !== actor.actorId);
+            nextEntries = [
+              { userId: actor.actorId, value: nextVal, seq: localGlobalSeq + 1 },
+              ...filtered,
+            ];
+          }
           setOwnProp(states, env.state, {
             ...prev,
             mine: nextVal,
             total: nextTotal,
             ...(nextCounts !== undefined ? { counts: nextCounts } : {}),
+            ...(nextEntries !== undefined ? { entries: nextEntries } : {}),
           });
         } else if (env.opType === "clear") {
           if (!hasOnlyAllowedKeys(env.rawOp, OP_KEYS_CLEAR)) {
@@ -489,11 +511,16 @@ export function projectOptimisticSnapshot(
             nextTotal = Math.max(0, nextTotal - 1);
           }
           const nextCounts = countsMap ? mapToOwnRecord(countsMap) : undefined;
+          let nextEntries = prev.entries;
+          if (Array.isArray(prev.entries) && !spec.anonymous) {
+            nextEntries = prev.entries.filter((e) => e.userId !== actor.actorId);
+          }
           setOwnProp(states, env.state, {
             ...prev,
             mine: null,
             total: nextTotal,
             ...(nextCounts !== undefined ? { counts: nextCounts } : {}),
+            ...(nextEntries !== undefined ? { entries: nextEntries } : {}),
           });
         } else {
           rejectedLocalOps.push({
@@ -611,8 +638,18 @@ export function projectOptimisticSnapshot(
             continue;
           }
           const id = env.provisionalItemId ?? `pending_${env.opId}`;
+          if (prev.items.some((it) => it.id === id)) {
+            rejectedLocalOps.push({
+              opId: env.opId,
+              state: env.state,
+              code: "validation_failed",
+              message: `Duplicate provisional list item id "${id}".`,
+            });
+            continue;
+          }
           const afterId = env.rawOp.afterId;
           const beforeId = env.rawOp.beforeId;
+          const nextItemSeq = localGlobalSeq + 1;
 
           if (spec.order) {
             const placed = applyOrderedListPlacement(
@@ -621,7 +658,7 @@ export function projectOptimisticSnapshot(
                 id,
                 value: validated,
                 owner: actor.actorId,
-                seq: prev.seq,
+                seq: nextItemSeq,
                 updatedBy: actor.actorId,
                 orderKey,
               }),
@@ -637,6 +674,7 @@ export function projectOptimisticSnapshot(
               });
               continue;
             }
+            localItemSeq.set(`${env.state}\0${id}`, nextItemSeq);
             setOwnProp(states, env.state, { ...prev, items: placed.items });
           } else {
             if (afterId !== undefined || beforeId !== undefined) {
@@ -652,9 +690,10 @@ export function projectOptimisticSnapshot(
               id,
               value: validated,
               owner: actor.actorId,
-              seq: prev.seq,
+              seq: nextItemSeq,
               updatedBy: actor.actorId,
             };
+            localItemSeq.set(`${env.state}\0${id}`, nextItemSeq);
             setOwnProp(states, env.state, { ...prev, items: [...prev.items, newItem] });
           }
         } else if (env.opType === "update") {
@@ -793,12 +832,12 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
+          // Issue #31: `list.move` updates ONLY `orderKey` (preserving content `seq` and `updatedBy`).
           const placed = applyOrderedListPlacement(
             prev.items,
             (orderKey): StoredListItem => ({
               ...existing,
               orderKey,
-              updatedBy: actor.actorId,
             }),
             env.rawOp.afterId,
             env.rawOp.beforeId,
@@ -813,9 +852,7 @@ export function projectOptimisticSnapshot(
             });
             continue;
           }
-          const itemSeqKey = `${env.state}\0${existing.id}`;
           localGlobalSeq += 1;
-          localItemSeq.set(itemSeqKey, localGlobalSeq);
           setOwnProp(states, env.state, { ...prev, items: placed.items });
         } else {
           rejectedLocalOps.push({
@@ -841,6 +878,15 @@ export function projectOptimisticSnapshot(
             state: env.state,
             code: "validation_failed",
             message: 'Counter `add` requires only `{ type: "add", delta: safeInt }`.',
+          });
+          continue;
+        }
+        if (!isSafeInt(prev.value)) {
+          rejectedLocalOps.push({
+            opId: env.opId,
+            state: env.state,
+            code: "validation_failed",
+            message: "Corrupt counter snapshot value.",
           });
           continue;
         }
@@ -894,4 +940,56 @@ export function projectOptimisticSnapshot(
     pendingRedactedOps,
     rejectedLocalOps,
   };
+}
+
+/**
+ * Rewrites queued pending ops that reference a client-generated `provisionalItemId`
+ * (from an in-flight `list.append`) to the server-assigned `serverItemId` once ACK arrives
+ * (and optionally adjusts `ifSeq` on follow-up `update` ops to `ackSeq`).
+ */
+export function remapProvisionalItemId(
+  pendingOps: readonly LocalPendingOp[],
+  stateName: string,
+  provisionalId: string,
+  serverItemId: string,
+  ackSeq?: number,
+): LocalPendingOp[] {
+  return pendingOps.map((entry) => {
+    if (entry.state !== stateName || !isPlainObject(entry.op)) return entry;
+    const op = entry.op;
+    let changed = false;
+    let nextOp: LocalPendingOp["op"] = op;
+    let nextIfSeq = entry.ifSeq;
+
+    if (op.type === "update" && op.id === provisionalId) {
+      nextOp = { ...op, id: serverItemId };
+      if (ackSeq !== undefined && entry.ifSeq !== undefined) {
+        nextIfSeq = ackSeq;
+      }
+      changed = true;
+    } else if (op.type === "remove" && "id" in op && op.id === provisionalId) {
+      nextOp = { ...op, id: serverItemId };
+      changed = true;
+    } else if (op.type === "move") {
+      const id = op.id === provisionalId ? serverItemId : op.id;
+      const afterId = op.afterId === provisionalId ? serverItemId : op.afterId;
+      const beforeId = op.beforeId === provisionalId ? serverItemId : op.beforeId;
+      if (id !== op.id || afterId !== op.afterId || beforeId !== op.beforeId) {
+        nextOp = { ...op, id, afterId, beforeId };
+        changed = true;
+      }
+    } else if (op.type === "append") {
+      const afterId = op.afterId === provisionalId ? serverItemId : op.afterId;
+      const beforeId = op.beforeId === provisionalId ? serverItemId : op.beforeId;
+      if (afterId !== op.afterId || beforeId !== op.beforeId) {
+        nextOp = { ...op, afterId, beforeId };
+        changed = true;
+      }
+    }
+
+    if (!changed) return entry;
+    return nextIfSeq !== undefined
+      ? { ...entry, op: nextOp, ifSeq: nextIfSeq }
+      : { ...entry, op: nextOp };
+  });
 }

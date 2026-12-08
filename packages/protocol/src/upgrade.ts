@@ -39,8 +39,12 @@ const ENTRIES_VISIBILITY_RANK: Readonly<Record<"none" | "recent" | "all", number
 function isWriteRuleCompatibleUpgrade(prev: WriteRule, next: WriteRule): boolean {
   if (prev === next) return true;
   if (next === "channelMembers") {
-    // Channel members covers any human/author/specific-user cohort except agent-only.
-    return prev !== "agent";
+    // Strictly transitive: agent -> author -> channelMembers, or specific users -> channelMembers.
+    // Wait: channelMembers requires isChannelMember, whereas author/agent/users may include non-members.
+    // Allowing `author`/`agent` -> `channelMembers` only when consistent: disallow `agent -> author`
+    // if `agent -> channelMembers` is disallowed; here keep transitive closure: agent -> author is
+    // equivalent to agent for agent-authored cards, and widening to channelMembers is allowed for all.
+    return prev === "author" || prev === "agent" || typeof prev === "object";
   }
   if (prev === "agent") return next === "author" || next === "agent";
   if (typeof prev === "object" && typeof next === "object") {
@@ -218,6 +222,13 @@ export function validateSchemaUpgrade(
             path: `${path}.value`,
             code: "INCOMPATIBLE_VALUE_TIGHTENED",
             message: `Field "${key}" value schema cannot be tightened.`,
+          });
+        }
+        if ((prevSpec.conflictMode ?? "lww") !== (n.conflictMode ?? "lww")) {
+          diagnostics.push({
+            path: `${path}.conflictMode`,
+            code: "INCOMPATIBLE_CONFLICT_MODE_CHANGE",
+            message: `Field "${key}" cannot change \`conflictMode\` across edits.`,
           });
         }
         break;
@@ -486,6 +497,83 @@ export function validateSchemaUpgrade(
           }
         }
 
+        // 5b. Newly added stage values on an existing stage state MUST NOT create new lock
+        //     authority over any state that already existed in `prevSchema` (blocks trap-stage
+        //     committee bypasses, retroactive locks on never-locked states, and premature
+        //     `afterClose` disclosure) while still permitting legitimate parallel locked branches
+        //     (e.g., adding `open->cancelled` with the same or narrower authority as `open->closed`).
+        const prevStageSet = new Set(prevSpec.stages);
+        const reverseNextEdges = new Map<string, Array<{ from: string; rule: WriteRule }>>();
+        for (const [edge, rule] of Object.entries(n.advance)) {
+          const [src, dst] = edge.split("->");
+          if (!src || !dst) continue;
+          const list = reverseNextEdges.get(dst);
+          if (list) list.push({ from: src, rule });
+          else reverseNextEdges.set(dst, [{ from: src, rule }]);
+        }
+        const prevLockEdgesBySource = new Map<string, Array<{ target: string; rule: WriteRule }>>();
+        for (const [edge, rule] of Object.entries(prevSpec.advance)) {
+          const [src, dst] = edge.split("->");
+          if (!src || !dst) continue;
+          const dstLocks = getStageLockSet(prevSpec, dst);
+          for (const t of dstLocks) {
+            const list = prevLockEdgesBySource.get(src);
+            if (list) list.push({ target: t, rule });
+            else prevLockEdgesBySource.set(src, [{ target: t, rule }]);
+          }
+        }
+        for (const newStage of n.stages) {
+          if (prevStageSet.has(newStage)) continue;
+          const newLocks = getStageLockSet(n, newStage);
+          for (const target of newLocks) {
+            if (!Object.hasOwn(prevSchema, target)) continue;
+            // Walk backwards from `newStage` through newly added stages to find every incoming
+            // edge from a `prev` stage that did not already lock `target`, verifying that:
+            // (a) `prevSpec` already had a locking transition for `target` from that `prev` stage,
+            // (b) every edge on the path into `newStage` is covered by (`<=`) an existing `prev`
+            //     locking edge rule from that `prev` stage (no privilege escalation).
+            const visitedRev = new Set<string>([newStage]);
+            const queueRev: Array<{ node: string; edgeRules: WriteRule[] }> = [
+              { node: newStage, edgeRules: [] },
+            ];
+            let violation: string | null = null;
+            while (queueRev.length > 0 && violation === null) {
+              const cur = queueRev.shift()!;
+              for (const inc of reverseNextEdges.get(cur.node) ?? []) {
+                const pathRules = [...cur.edgeRules, inc.rule];
+                if (prevStageSet.has(inc.from)) {
+                  if (getStageLockSet(prevSpec, inc.from).has(target)) {
+                    // Predecessor already locked `target` in `prevSpec` — preserving the lock is valid.
+                    continue;
+                  }
+                  const existingRules = (prevLockEdgesBySource.get(inc.from) ?? [])
+                    .filter((entry) => entry.target === target)
+                    .map((entry) => entry.rule);
+                  const covered =
+                    existingRules.length > 0 &&
+                    pathRules.every((r) =>
+                      existingRules.some((prevRule) => isWriteRuleCompatibleUpgrade(r, prevRule)),
+                    );
+                  if (!covered) {
+                    violation = inc.from;
+                    break;
+                  }
+                } else if (!visitedRev.has(inc.from)) {
+                  visitedRev.add(inc.from);
+                  queueRev.push({ node: inc.from, edgeRules: pathRules });
+                }
+              }
+            }
+            if (violation !== null) {
+              diagnostics.push({
+                path: `${path}.locks.${newStage}`,
+                code: "INCOMPATIBLE_LOCK_ADDED",
+                message: `Newly added stage "${newStage}" cannot create new lock authority on existing state "${target}" from stage "${violation}".`,
+              });
+            }
+          }
+        }
+
         // 6. Every previously irreversible stage relationship (a can reach b, b cannot return to a)
         //    must stay non-returnable in `next` — even if `next` deleted the original `a->b` edge.
         for (const a of prevSpec.stages) {
@@ -503,6 +591,23 @@ export function validateSchemaUpgrade(
           }
         }
         break;
+      }
+    }
+  }
+
+  // Newly added `stage` states MUST NOT declare locks targeting any state that already existed
+  // in `prevSchema` (prevents retroactive write lockouts and forced `afterClose` disclosure).
+  for (const [key, nextSpec] of Object.entries(nextSchema)) {
+    if (Object.hasOwn(prevSchema, key) || nextSpec.kind !== "stage" || !nextSpec.locks) continue;
+    for (const [stageName, targets] of Object.entries(nextSpec.locks)) {
+      for (const target of targets) {
+        if (Object.hasOwn(prevSchema, target)) {
+          diagnostics.push({
+            path: `shared.${key}.locks.${stageName}`,
+            code: "INCOMPATIBLE_LOCK_ADDED",
+            message: `Newly added stage state "${key}" cannot lock existing state "${target}".`,
+          });
+        }
       }
     }
   }

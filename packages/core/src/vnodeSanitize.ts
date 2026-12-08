@@ -31,6 +31,7 @@ import {
   VOID_HTML_TAGS,
   analyzeSvgRefGraph,
   canonicalizeInlineStyleKey,
+  cloneBoundedJsonProp,
   hasLoneSurrogate,
   inlineImage,
   isSafeHtmlAttrKey,
@@ -53,6 +54,7 @@ import type {
   VNodeCatalogPolicy,
   VNodeComponentPolicy,
   VNodePropSchema,
+  VJsonValue,
   VPropPrimitive,
   VPropValue,
 } from "@sprout/protocol";
@@ -234,6 +236,13 @@ function sanitizeCatalogPropValue(
     return undefined;
   }
 
+  if (schema === "json") {
+    const cloned = cloneBoundedJsonProp(val);
+    if (cloned !== undefined) return cloned;
+    addDiag("PROP_DROPPED", `Dropped invalid JSON prop "${key}" on <${tag}>`, nodeId);
+    return undefined;
+  }
+
   if ("enum" in schema) {
     if (typeof val === "string" && schema.enum.includes(val)) return val;
     addDiag("PROP_DROPPED", `Dropped invalid enum prop "${key}" on <${tag}>`, nodeId);
@@ -253,6 +262,23 @@ function sanitizeCatalogPropValue(
     if (len < 0 || len > MAX_VNODE_ARRAY_PROP_LENGTH) {
       addDiag("PROP_DROPPED", `Dropped invalid array prop "${key}" on <${tag}>`, nodeId);
       return undefined;
+    }
+    if (elemType === "json") {
+      const outJson: VJsonValue[] = [];
+      for (let i = 0; i < len; i++) {
+        const item = readOwnDataProp(val as readonly unknown[], i);
+        if (item === BAD_DATA_PROP) {
+          addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
+          return undefined;
+        }
+        const cloned = cloneBoundedJsonProp(item);
+        if (cloned === undefined) {
+          addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
+          return undefined;
+        }
+        outJson.push(cloned);
+      }
+      return outJson;
     }
     const out: VPropPrimitive[] = [];
     for (let i = 0; i < len; i++) {

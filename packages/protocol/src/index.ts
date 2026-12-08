@@ -14,6 +14,7 @@ export {
   escapeCanonicalChars,
   formatCanonicalNumber,
   formatCanonicalPrimitive,
+  hasForbiddenUnicode,
   hasLoneSurrogate,
   isSafeInt,
   isValidScalarValue,
@@ -24,6 +25,7 @@ export {
 export {
   createInitialSnapshot,
   getLockedStates,
+  isStatePermanentlyLocked,
   isTransitionIrreversible,
   resolveAdvanceWakeState,
   validateSharedSchema,
@@ -38,13 +40,16 @@ export {
   validateRequestEnvelope,
 } from "./reducer.js";
 export type { EnvelopeValidationResult, OrderedListPlacement } from "./reducer.js";
-export { projectOptimisticSnapshot } from "./optimistic.js";
+export { projectOptimisticSnapshot, remapProvisionalItemId } from "./optimistic.js";
 export type { OptimisticProjection, RejectedLocalOp } from "./optimistic.js";
 export {
+  buildPerUserCounts,
+  deriveHostTransparency,
   hasPersonalizedVisibility,
   projectEventForViewer,
   projectSnapshotForViewer,
 } from "./visibility.js";
+export type { HostTransparencySummary } from "./visibility.js";
 export {
   escapeSingleLineText,
   formatSharedStateForAgent,
@@ -57,6 +62,7 @@ export {
   ALLOWED_INPUT_TYPES,
   ALLOWED_PSEUDO_ELEMENTS,
   ALLOWED_SVG_PROPS,
+  ALLOWED_VNODE_EVENTS,
   CONTROLLED_SVG_CHILD_TAGS,
   CONTROLLED_SVG_TAGS,
   FORBIDDEN_CSS_PROPERTIES,
@@ -83,6 +89,7 @@ export {
   bindVNodeEvents,
   canonicalizeInlineStyleKey,
   capVNodeProps,
+  cloneBoundedJsonProp,
   collectVNodeIds,
   collectVNodeStyleKeyframes,
   compareCatalogVersions,
@@ -99,6 +106,7 @@ export {
   hasUnsafeCssValue,
   inlineImage,
   inspectStaticFrameInput,
+  isAllowedVNodeEvent,
   isForbiddenCssProperty,
   isSafeElementId,
   isSafeHtmlAttrKey,
@@ -108,6 +116,7 @@ export {
   isSafeSvgPaintValue,
   isSafeVNodePropKey,
   isVNodeParentAllowed,
+  isValidBoundedJsonProp,
   measureVNodePropChars,
   prepareCatalogRenderProps,
   prepareHtmlRenderProps,

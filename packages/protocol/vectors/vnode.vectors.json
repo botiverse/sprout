@@ -191,6 +191,28 @@
       },
       "expectOk": false,
       "expectCodes": ["INVALID_VNODE_PROP_VALUE"]
+    },
+    {
+      "id": "vn-17-reject-capture-and-lifecycle-events",
+      "tree": {
+        "id": "n0",
+        "tag": "div",
+        "events": { "keyDownCapture": "h1", "load": "h2" }
+      },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_EVENTS"]
+    },
+    {
+      "id": "vn-18-reject-root-fixed-and-host-attr-selectors",
+      "tree": {
+        "id": "n0",
+        "tag": "div",
+        "children": [
+          { "id": "s1", "tag": "style", "children": [":root{position:fixed;inset:0}[data-sprout-secret]{opacity:0}"] }
+        ]
+      },
+      "expectOk": false,
+      "expectCodes": ["INVALID_VNODE_STYLE"]
     }
   ]
 }

@@ -37,13 +37,15 @@ Any implementation in TypeScript, Go, Kotlin, or Swift MUST follow these exact r
 | DEL & C1 controls (`U+007F..U+009F`) | `\u00xx` | Escapes `U+0085` (NEL, split by Python `splitlines()`) and C1 terminal escapes |
 | `U+2028`, `U+2029` | `\u2028`, `\u2029` | Unicode Line/Paragraph Separator (JS & Python `splitlines()`) |
 | Bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) | `\uxxxx` | Blocks visual spoofing / Trojan Source reordering |
-| Lone UTF-16 surrogates (`U+D800..U+DFFF`) | **Rejected** at validation (`\uxxxx` defensive fallback in serializer only) | Unpaired surrogates are invalid UTF-8 and diverge across JS, Go (`U+FFFD`), and Swift (reject). All schema, value, wire-ID (`opId`/`messageId`/`id`/`afterId`/`beforeId`), and VNode validators MUST reject lone surrogates. |
+| Unicode Tag chars (`U+E0000..U+E007F`) | `\udb40\udcxx` | Blocks invisible tag-character LLM prompt injection |
+| `U+0000` (NUL) & Lone UTF-16 surrogates (`U+D800..U+DFFF`) | **Rejected** at validation (`\uxxxx` defensive fallback in serializer only) | `U+0000` breaks PostgreSQL `jsonb`; unpaired surrogates are invalid UTF-8 and diverge across JS, Go, and Swift. All schema, value, wire-ID (`opId`/`messageId`/`id`/`afterId`/`beforeId`/`sourceNodeId`), and VNode validators MUST reject both. |
 | All other valid Unicode scalar values | Verbatim UTF-8 | Preserves CJK, emoji (valid surrogate pairs), and ASCII readability |
 
 This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Unicode line-break characters (even under Python `str.splitlines()`), zero bidi overrides, and zero lone surrogates.
 
-### 4. 64 KiB Snapshot Budget (`MAX_SNAPSHOT_BYTES = 65_536`)
-- Computed as `utf8ByteLength(canonicalJsonStringify(nextSnapshot)) <= 65_536`.
+### 4. 64 KiB Snapshot Budget (`MAX_SNAPSHOT_BYTES = 65_536`) & Stage Headroom (`+2,048 B`)
+- Growth operations (`append`, `add`, `set`, `update`, `move`) enforce `utf8ByteLength(canonicalJsonStringify(nextSnapshot)) <= 65_536`.
+- `stage.advance` and size-reducing operations (`remove`, `clear`, `field.set(null)`) receive an additional `SNAPSHOT_STAGE_HEADROOM_BYTES = 2_048` ceiling (`67_584` bytes) so filling a collection to 64 KiB can never deadlock closing/locking a Sprout (Issue #30).
 - The server is strictly authoritative for `snapshot_too_large`; clients do not enforce the 64 KiB budget locally because they hold only a visibility-filtered `ViewerSnapshot`.
 
 ### 5. Plain-Text Fallback Anti-Spoofing & Code-Point Truncation
@@ -55,27 +57,26 @@ This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Uni
 - `applySharedOp` and `projectOptimisticSnapshot` NEVER throw on malformed inputs (`null`, arrays in `state`, missing `op`, unknown extra keys, invalid anchors, lone surrogates).
 - Fixed authoritative validation order:
   0. Strict envelope validation (plain object, allowed wire keys only, valid Unicode `messageId`/`opId` <= 128 chars, `state` matching `IDENTIFIER_PATTERN` <= 48 chars without echoing invalid input in errors, non-negative safe-int `ifSeq`, plain-object `op` with string `type` <= 32 chars).
-  1. `opId` idempotency check.
-  2. State existence (`validation_failed`).
-  3. Stage lock check (`stage_locked`).
-  4. Write permission check (`not_writer`).
-  5. Strict op-key whitelist (reconstructing a clean canonical `op` so unknown keys NEVER enter events), lone-surrogate & value/bounds validation, item existence & `itemWrite` ownership, `ifSeq` (`conflict`), `stage.advance` `to` identifier check (without echoing oversized input), and ordered-list placement.
-  6. 64 KiB canonical snapshot byte budget (`snapshot_too_large`).
-- `list.move` uses `spec.write` (collaborative prioritization), while `list.update`/`list.remove` default to `itemWrite: "ownerOrAuthor"`.
+  1. State existence (`validation_failed`), stage lock check (`stage_locked`), and write permission check (`not_writer`) before `opId` idempotency return (preventing unauthorized cross-actor `opId` replay).
+  2. `opId` idempotency check.
+  3. Strict op-key whitelist (reconstructing a clean canonical `op` so unknown keys NEVER enter events), `U+0000`/lone-surrogate & value/bounds validation, item existence & `itemWrite` ownership, `ifSeq` (`conflict`), `stage.advance` `to` identifier check (without echoing oversized input), and ordered-list placement.
+  4. 64 KiB canonical snapshot byte budget (`snapshot_too_large`, with `+2,048 B` headroom for `stage.advance` and shrink/clear ops).
+- `list.move` uses `spec.write` (collaborative prioritization) and updates **only** `orderKey`, preserving `item.seq` and `item.updatedBy` so concurrent `list.update` ops with `ifSeq` do not spuriously conflict (Issue #31); `list.update`/`list.remove` default to `itemWrite: "ownerOrAuthor"`.
 - Non-adjacent stale `(afterId, beforeId)` anchors resolve against `(afterId, actualNextOf(afterId))` so duplicate order keys never occur.
 - Whenever a generated fractional key exceeds `MAX_ORDER_KEY_LENGTH = 128` ASCII chars (or overflows fractional bounds), both server and optimistic projection **deterministically rebalance** all items in the list to sequential minimal keys (`a0`, `a1`, `a2`, ...) while preserving sibling items' `seq`, `owner`, and `updatedBy` (setting `rebalanced: true`). Repeated alternating moves can never brick a list.
 
 ### 7. Schema Upgrade Compatibility (`validateSchemaUpgrade`)
-- Message-edit upgrades forbid removing states, changing `kind`/`read`/`anonymous`/`list.order`, relaxing `perUser` `entries` or `aggregate`, or tightening `write`/`itemWrite`/`stage.advance` rules or deleting `advance` edges.
-- Existing stages MUST retain exact `locks` (neither removing nor adding locks on existing stages; newly added stages may declare locks), `initial`/`stages[0]`, and `successStages`. Terminal stages in `prev` (0 outgoing edges) MUST NOT gain outgoing edges in `next`, regardless of locks.
+- Message-edit upgrades forbid removing states, changing `kind`/`read`/`anonymous`/`list.order`/`field.conflictMode`, relaxing `perUser` `entries` or `aggregate`, or tightening `write`/`itemWrite`/`stage.advance` rules or deleting `advance` edges.
+- Existing stages MUST retain exact `locks`, `initial`/`stages[0]`, and `successStages`. Newly added `stage` states MUST NOT lock any state from `prevSchema`; newly added stage values on an existing `stage` state MUST NOT create new lock authority over any `prevSchema` state beyond what `prevSchema` already allowed. Terminal stages in `prev` (0 outgoing edges) MUST NOT gain outgoing edges in `next`, regardless of locks.
 - **Intentional widening semantics**:
   - `itemWrite: "ownerOrAuthor" -> "writers"` is **intentionally allowed**: only the message author can edit a Sprout declaration, and the author already holds `ownerOrAuthor` rights over all items; widening opens an existing list to collaborative wiki-style editing, whereas tightening `"writers" -> "ownerOrAuthor"` is forbidden.
   - Widening `write` or `stage.advance` permissions while leaving `wake` rules unchanged is **intentionally allowed** (does not emit `INCOMPATIBLE_WAKE_ADDED`): the card's wake trigger contract itself is unchanged even though more actors are now permitted to write/advance.
 
 ### 8. Visibility, Anonymity & Live-Event Privacy Model
+- `read: "own"` hides BOTH `counts` and `entries` from other viewers (exposing only `mine`).
 - `read: "author"` intentionally exposes aggregate `counts` to everyone when `aggregate: "count"`, while restricting individual `entries` to the author. Declare `aggregate: "none"` to hide counts from non-authors as well.
 - `read: "afterClose"` (blind poll) hides BOTH `counts` and `entries` until the locking stage is entered; only `mine` and `total` are exposed while open.
-- `anonymous: true` strips `userId`, `seq`, and `updatedAt` from snapshot `entries` (sorted by canonical value in Unicode code-point order) AND **never** broadcasts individual `op` events to other viewers (non-self viewers receive ONLY `summary`).
+- `anonymous: true` requires a distinct `actorKey !== actorId`, zeroes stored `updatedAt` and `event.timestamp` to defeat timing correlation, strips `userId`, `seq`, and `updatedAt` from snapshot `entries` (sorted by canonical value in Unicode code-point order), emits `destroyAnonymousKeysFor` ONLY on permanent lock (`isStatePermanentlyLocked`), and **never** broadcasts individual `op` events to other viewers (non-self viewers receive ONLY `summary`). `deriveHostTransparency` derives card-wide anonymity truth (`"all" | "mixed" | "none"`) across all interactive states so decoy anonymous states cannot spoof anonymity (Issue #35).
 - **Live-observation threat note**: combining `anonymous: true` with `read: "all"` and `aggregate: "count"` still updates live `counts` totals in real time as votes arrive. For protection against live timing observation, pair `anonymous: true` with `read: "afterClose"` (only `total` is emitted in live `summary` events until lock).
 
 ### 9. Optimistic Projection Parity

@@ -32,7 +32,9 @@ import {
  * MUST NOT be cached or served across different recipients.
  */
 export function hasPersonalizedVisibility(schema: SharedSchema): boolean {
+  if (!isPlainObject(schema)) return false;
   for (const spec of Object.values(schema)) {
+    if (!isPlainObject(spec)) continue;
     if (spec.kind === "perUser") return true;
     if (spec.kind !== "stage") {
       const read: ReadRule = spec.read ?? "all";
@@ -42,7 +44,77 @@ export function hasPersonalizedVisibility(schema: SharedSchema): boolean {
   return false;
 }
 
-function buildPerUserCounts(stored: StoredPerUserState): Record<string, number> {
+export interface HostTransparencySummary {
+  /** `"all"` when every member-writable interactive state is anonymous; `"mixed"` when some record identity; `"none"` otherwise (Issue #35). */
+  readonly anonymityScope: "all" | "mixed" | "none";
+  readonly anonymousStates: readonly string[];
+  readonly nonAnonymousStates: readonly string[];
+  readonly hasAfterClose: boolean;
+  readonly hasOwnOnly: boolean;
+  readonly hasAuthorOnly: boolean;
+}
+
+/**
+ * Single-source-of-truth host transparency analyzer (fixes Issue #35: an unused decoy
+ * anonymous `perUser` state can never spoof card-wide anonymity when another member-writable
+ * or `perUser` state records user identities).
+ */
+export function deriveHostTransparency(schema: SharedSchema): HostTransparencySummary {
+  const anonymousStates: string[] = [];
+  const nonAnonymousStates: string[] = [];
+  let hasMemberWritableNonAnon = false;
+  let hasAfterClose = false;
+  let hasOwnOnly = false;
+  let hasAuthorOnly = false;
+
+  if (isPlainObject(schema)) {
+    for (const key of Object.keys(schema).sort(compareCodePoints)) {
+      const spec = schema[key];
+      if (!isPlainObject(spec) || spec.kind === "stage") continue;
+      const read: ReadRule = spec.read ?? "all";
+      if (read === "afterClose") hasAfterClose = true;
+      else if (read === "own") hasOwnOnly = true;
+      else if (read === "author") hasAuthorOnly = true;
+
+      if (spec.kind === "perUser") {
+        if (spec.anonymous === true) {
+          anonymousStates.push(key);
+        } else {
+          nonAnonymousStates.push(key);
+          hasMemberWritableNonAnon = true;
+        }
+      } else {
+        nonAnonymousStates.push(key);
+        if (spec.write !== "author" && spec.write !== "agent") {
+          hasMemberWritableNonAnon = true;
+        }
+      }
+    }
+  }
+
+  const anonymityScope: "all" | "mixed" | "none" =
+    anonymousStates.length === 0
+      ? "none"
+      : !hasMemberWritableNonAnon
+        ? "all"
+        : "mixed";
+
+  return {
+    anonymityScope,
+    anonymousStates,
+    nonAnonymousStates,
+    hasAfterClose,
+    hasOwnOnly,
+    hasAuthorOnly,
+  };
+}
+
+/**
+ * Precomputes canonical per-value counts for a `perUser` state once per op so servers can
+ * pass `precomputedCounts` to `projectEventForViewer` across M channel recipients in O(N + M)
+ * instead of O(M * N) (Issue #30).
+ */
+export function buildPerUserCounts(stored: StoredPerUserState): Record<string, number> {
   const countsMap = new Map<string, number>();
   for (const [, entry] of Object.entries(stored.entries)) {
     const bucket = formatCanonicalPrimitive(entry.value);
@@ -79,12 +151,12 @@ function projectPerUserState(
   const entryPairs = Object.entries(stored.entries);
   const total = entryPairs.length;
 
-  // `read: "author"` intentionally exposes aggregate counts to everyone when `aggregate: "count"`
-  // while hiding individual entries from non-authors (declare `aggregate: "none"` to hide counts too).
-  // `read: "afterClose"` (blind poll) hides counts until the stage locks.
+  // P1-13: `read: "own"` hides other users' submissions AND aggregate counts (preventing
+  // free-text/choice leakage via `counts`). `read: "author"` exposes aggregate counts when
+  // `aggregate: "count"` while hiding individual entries from non-authors.
   const canSeeCounts =
     aggregate === "count" &&
-    (read === "all" || read === "own" || read === "author" || (read === "afterClose" && isLocked));
+    (read === "all" || read === "author" || (read === "afterClose" && isLocked));
 
   const canSeeEntries =
     entriesMode !== "none" &&
@@ -155,6 +227,14 @@ export function projectSnapshotForViewer(
   snapshot: SharedSnapshot,
   viewer: ViewerContext,
 ): ViewerSnapshot {
+  if (!isPlainObject(schema) || !isPlainObject(snapshot) || !isPlainObject(snapshot.states) || !isPlainObject(viewer)) {
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      seq: 0,
+      lockedStates: [],
+      states: {},
+    };
+  }
   const lockedStates = getLockedStates(schema, snapshot);
   const lockedSet = new Set(lockedStates);
   const states: Record<string, ViewerStateValue> = {};
@@ -273,6 +353,7 @@ export function projectEventForViewer(
   event: SharedOpLogEntry,
   viewer: ViewerContext,
   eventActorKey?: string,
+  precomputedCounts?: Readonly<Record<string, number>>,
 ): ViewerOpEvent {
   if (
     !isPlainObject(schema) ||
@@ -343,8 +424,13 @@ export function projectEventForViewer(
 
   const canSeeCounts =
     aggregate === "count" &&
-    (read === "all" || read === "own" || read === "author" || (read === "afterClose" && isLocked));
-  const counts = canSeeCounts && stored ? buildPerUserCounts(stored) : undefined;
+    (read === "all" || read === "author" || (read === "afterClose" && isLocked));
+  const counts =
+    canSeeCounts && stored
+      ? precomputedCounts !== undefined
+        ? { ...precomputedCounts }
+        : buildPerUserCounts(stored)
+      : undefined;
 
   if (isSelf) {
     return {

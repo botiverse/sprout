@@ -472,7 +472,11 @@ export type SchemaValidationResult =
 
 export type VPropPrimitive = string | number | boolean | null;
 export type VStyleObject = Readonly<Record<string, string | number>>;
-export type VPropValue = VPropPrimitive | readonly VPropPrimitive[] | VStyleObject;
+export type VJsonValue =
+  | VPropPrimitive
+  | readonly VJsonValue[]
+  | { readonly [key: string]: VJsonValue };
+export type VPropValue = VPropPrimitive | readonly VPropPrimitive[] | VStyleObject | VJsonValue;
 
 export type VNode = string | VElement;
 
@@ -492,11 +496,18 @@ export type VNodePropSchema =
   | "number"
   | "boolean"
   | "url"
+  | "json"
   | { readonly enum: readonly string[] }
-  | { readonly arrayOf: "string" | "number" | "boolean" };
+  | { readonly arrayOf: "string" | "number" | "boolean" | "json" };
 
-/** Optional structural rules placed on a catalog component policy (`$`-prefixed so they never collide with prop names). */
+/** Optional structural & security rules placed on a catalog component policy (`$`-prefixed). */
 export interface VNodeComponentRules {
+  /**
+   * When `true`, enables thin-passthrough mode for a host-registered real UI library component:
+   * allows arbitrary non-dangerous JSON-safe props, named VNode slots, sanitized `style`/`className`,
+   * and interaction events, protected by component-agnostic boundary security checks.
+   */
+  readonly $passthrough?: true;
   /** Allowed immediate parent component tags; component is rejected unless direct parent matches. */
   readonly $parent?: readonly string[];
   /** Allowed ancestor component tags; component is rejected unless a valid ancestor matches. */
@@ -505,10 +516,16 @@ export interface VNodeComponentRules {
   readonly $slots?: readonly string[];
   /** Allowed direct child component tags; when present, text nodes and unlisted tags are rejected. */
   readonly $children?: readonly string[];
+  /** Forbid attaching any guest `events` to this component (e.g. `<HostSecretInput>`). */
+  readonly $forbidEvents?: true;
+  /** Forbid guest `style` / `className` props on this component (e.g. `<HostSecretInput>`). */
+  readonly $forbidAuthorStyle?: true;
+  /** Forbid mounting this component inside an author `<form>` element. */
+  readonly $forbidFormAncestor?: true;
 }
 
 export type VNodeComponentPolicy = Readonly<
-  Record<string, VNodePropSchema | readonly string[] | undefined>
+  Record<string, VNodePropSchema | readonly string[] | boolean | undefined>
 > &
   VNodeComponentRules;
 

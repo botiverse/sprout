@@ -1,0 +1,4 @@
+module CSproutQuickJS {
+    header "sprout_qjs.h"
+    export *
+}

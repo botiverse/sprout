@@ -1,0 +1,127 @@
+/**
+ * Canonical, deterministic Sprout workload limits shared across compiler,
+ * QuickJS sandbox, VNode sanitizer, renderer, and Agent authoring contracts.
+ *
+ * Zero QuickJS or runtime dependencies so `@sprout/core`, `@sprout/core/ax`,
+ * and host tooling can import one single source of truth.
+ */
+
+export interface SproutWorkloadLimits {
+  /** Max TSX/JSX source UTF-8 byte length (matches `@sprout/compiler` `MAX_SOURCE_BYTES`). */
+  readonly maxSourceBytes: number;
+  /** Max compiled JS output size in chars (matches `@sprout/compiler` `MAX_OUTPUT_CHARS`). */
+  readonly maxOutputChars: number;
+  /** Primary deterministic QuickJS CPU budget per render/dispatch/tick (~10,000 VM ops per tick). */
+  readonly defaultInterruptTicks: number;
+  /** Deterministic QuickJS CPU budget for initial runtime bootstrap (~10,000 VM ops per tick). */
+  readonly startupInterruptTicks: number;
+  /** Generous wall-clock safety backstop (ms) guarding C-level stalls when no explicit `budgetMs` is set. */
+  readonly defaultWallBackstopMs: number;
+  /** Per-card isolated QuickJS heap memory cap in bytes. */
+  readonly defaultMemoryBytes: number;
+  /** Per-card QuickJS call-stack cap in bytes. */
+  readonly defaultMaxStackBytes: number;
+  /** Max length allowed in native array ops (`join`/`flat`/`fill`/`sort`/`reverse`/`splice`/`concat`). */
+  readonly maxNativeArrayOpLength: number;
+  /** Max length allowed in native string expansion ops (`repeat`/`padStart`/`padEnd`). */
+  readonly maxNativeStringOpLength: number;
+  /** Max single ArrayBuffer / TypedArray byteLength inside guest code. */
+  readonly maxSingleBufferBytes: number;
+  /** Default LRU sandbox pool active QuickJS VM cap per timeline. */
+  readonly defaultPoolMaxActive: number;
+  /** Max VNodes emitted per rendered frame (matches `@sprout/protocol` `MAX_VNODE_COUNT`). */
+  readonly maxVNodes: number;
+  /** Max VNode tree nesting depth (matches `@sprout/protocol` `MAX_VNODE_DEPTH`). */
+  readonly maxVNodeDepth: number;
+  /** Max keys in any VNode `props`, `events`, or `slots` map (`MAX_VNODE_KEYS_PER_MAP`). */
+  readonly maxVNodeKeysPerMap: number;
+  /** Max registered event handlers per rendered frame. */
+  readonly maxHandlers: number;
+  /** Max concurrent timers (`setTimeout`/`setInterval`) per card. */
+  readonly maxTimers: number;
+  /** Max concurrent `requestAnimationFrame` callbacks per card. */
+  readonly maxRafCallbacks: number;
+  /** Max chars in a single text VNode. */
+  readonly maxTextNodeChars: number;
+  /** Max total text chars across one rendered frame. */
+  readonly maxFrameTextChars: number;
+  /** Max chars per `<style>` block (`MAX_STYLE_TEXT`). */
+  readonly maxStyleTextChars: number;
+  /** Max cumulative CSS shape literal chars (`clip-path`/`offset-path`/`shape-outside`). */
+  readonly maxCssShapeTotalChars: number;
+  /** Max expanded SVG `<use>` geometry cost (`MAX_SVG_USE_EXPANDED`). */
+  readonly maxSvgUseExpanded: number;
+  /** Max serialized payload chars per `useShared` op envelope. */
+  readonly maxSharedPayloadChars: number;
+  /** Max UTF-8 bytes per CDN/mirror ES module. */
+  readonly maxModuleBytes: number;
+  /** Max cumulative UTF-8 bytes across all imported modules for a single card. */
+  readonly maxTotalModuleBytes: number;
+  /** Max distinct imported modules per card. */
+  readonly maxModulesPerCard: number;
+  /** Max nesting depth for bounded structured `"json"` component props. */
+  readonly maxJsonPropDepth: number;
+  /** Max total nodes for bounded structured `"json"` component props. */
+  readonly maxJsonPropNodes: number;
+  /** Max serialized chars for bounded structured `"json"` component props. */
+  readonly maxJsonPropChars: number;
+}
+
+export const SPROUT_WORKLOAD_LIMITS: SproutWorkloadLimits = Object.freeze({
+  maxSourceBytes: 512_000,
+  maxOutputChars: 2_097_152,
+  defaultInterruptTicks: 800,
+  startupInterruptTicks: 8_000,
+  defaultWallBackstopMs: 500,
+  defaultMemoryBytes: 32 * 1024 * 1024,
+  defaultMaxStackBytes: 256 * 1024,
+  maxNativeArrayOpLength: 200_000,
+  maxNativeStringOpLength: 4_194_304,
+  maxSingleBufferBytes: 4 * 1024 * 1024,
+  defaultPoolMaxActive: 8,
+  maxVNodes: 2_000,
+  maxVNodeDepth: 32,
+  maxVNodeKeysPerMap: 256,
+  maxHandlers: 2_048,
+  maxTimers: 64,
+  maxRafCallbacks: 32,
+  maxTextNodeChars: 16_384,
+  maxFrameTextChars: 131_072,
+  maxStyleTextChars: 20_000,
+  maxCssShapeTotalChars: 1_024,
+  maxSvgUseExpanded: 4_000,
+  maxSharedPayloadChars: 65_536,
+  maxModuleBytes: 512_000,
+  maxTotalModuleBytes: 2_097_152,
+  maxModulesPerCard: 32,
+  maxJsonPropDepth: 6,
+  maxJsonPropNodes: 256,
+  maxJsonPropChars: 32_768,
+});
+
+function fmtBytes(n: number): string {
+  if (n >= 1024 * 1024 && n % (1024 * 1024) === 0) return `${n / (1024 * 1024)} MiB`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024} KiB`;
+  return `${n.toLocaleString("en-US")} B`;
+}
+
+/**
+ * Formats the public deterministic workload limits contract for inclusion in
+ * Agent system prompts or developer documentation.
+ */
+export function formatWorkloadLimitsTable(
+  overrides: Partial<SproutWorkloadLimits> = {},
+): string {
+  const L: SproutWorkloadLimits = { ...SPROUT_WORKLOAD_LIMITS, ...overrides };
+  return [
+    "## Deterministic Workload Limits",
+    `- Source size: <= ${fmtBytes(L.maxSourceBytes)} UTF-8`,
+    `- Sandbox CPU budget: <= ${L.defaultInterruptTicks.toLocaleString("en-US")} interrupt ticks (~${(L.defaultInterruptTicks * 10_000).toLocaleString("en-US")} VM ops) per render/event`,
+    `- Sandbox memory / stack: <= ${fmtBytes(L.defaultMemoryBytes)} heap, <= ${fmtBytes(L.defaultMaxStackBytes)} stack`,
+    `- VNode tree: <= ${L.maxVNodes.toLocaleString("en-US")} nodes, depth <= ${L.maxVNodeDepth}, <= ${L.maxVNodeKeysPerMap} props/events/slots per node`,
+    `- Handlers & timers: <= ${L.maxHandlers.toLocaleString("en-US")} event handlers, <= ${L.maxTimers} active timers`,
+    `- Text & styles: <= ${L.maxTextNodeChars.toLocaleString("en-US")} chars/text node, <= ${L.maxFrameTextChars.toLocaleString("en-US")} chars/frame, <= ${L.maxStyleTextChars.toLocaleString("en-US")} chars/<style>, <= ${L.maxCssShapeTotalChars} chars CSS shape budget, <= ${L.maxSvgUseExpanded} SVG <use> cost`,
+    `- Structured JSON component props: depth <= ${L.maxJsonPropDepth}, <= ${L.maxJsonPropNodes} nodes, <= ${L.maxJsonPropChars.toLocaleString("en-US")} chars`,
+    `- Imported modules (when enabled by host): <= ${L.maxModulesPerCard} modules, <= ${fmtBytes(L.maxModuleBytes)}/module, <= ${fmtBytes(L.maxTotalModuleBytes)} total`,
+  ].join("\n");
+}

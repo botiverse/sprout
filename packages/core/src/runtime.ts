@@ -28,6 +28,7 @@ import {
   extractSproutDeclaration,
   sourcePositionOf,
 } from "@sprout/compiler";
+import type { ImportDescriptor } from "@sprout/compiler";
 import {
   PROTOCOL_VERSION,
   canWrite,
@@ -56,6 +57,10 @@ import type {
   ViewerSnapshot,
   ViewerStageState,
 } from "@sprout/protocol";
+import { extractSemanticView } from "./ax";
+import type { ExtractSemanticViewOptions, HostManifest, SemanticView } from "./ax";
+import { ModuleResolver, classifyDomApiError } from "./modules";
+import type { ModulePolicy, PrefetchResult } from "./modules";
 import { getDefaultSandboxPool } from "./pool";
 import type { SandboxPool } from "./pool";
 import type { ResourcePolicy } from "./resources";
@@ -100,6 +105,8 @@ export interface SproutRuntimeCallbacks {
   onDraft?(text: string): void;
   /** Called by `host.openLink(url)` inside a user event handler (verified http/https). */
   onOpenLink?(url: string): void;
+  /** Called by `host.invoke(action, params)` inside a user event handler (Reverse Host Manifest actions). */
+  onHostAction?(action: string, params: unknown): void;
   /** Called by `console.*` inside QuickJS. */
   onLog?(level: string, message: string): void;
   /** Called when the LRU `SandboxPool` evicts this surface's QuickJS context (useful for `/static` caching). */
@@ -111,8 +118,14 @@ export interface SproutRuntimeOptions {
   messageId: string;
   /** Mandatory Tier 1 component catalog policy (`ComponentName -> prop schemas`). */
   catalog: VNodeCatalogPolicy;
-  /** Active host catalog version (default `"raft-ui@1"`). */
+  /** Active host catalog version (default `"open@1"`, or `manifest.catalogVersion`). */
   catalogVersion?: string;
+  /** Optional Reverse Host Manifest declaring actions, limits, and catalog conventions. */
+  manifest?: HostManifest;
+  /** Optional Multi-CDN / Local Mirror module policy for `import` resolution. */
+  modulePolicy?: ModulePolicy;
+  /** Enable virtual `react` / `react/jsx-runtime` / host module `import`s (default: auto-enabled when `modulePolicy`, `manifest.allowImports`, or `registerModules` is used). */
+  allowImports?: boolean;
   /** Current viewer/actor identity used for `canWrite` and `projectOptimisticSnapshot`. */
   actor: ActorIdentity;
   /** Authoritative server-confirmed viewer snapshot (if omitted, initialized from extracted `shared`). */
@@ -125,8 +138,24 @@ export interface SproutRuntimeOptions {
   chatContext?: string | null;
   reducedMotion?: boolean;
   colorScheme?: "light" | "dark";
+  /** Per-card isolated `QuickJSRuntime` (default `true`). */
   isolated?: boolean;
+  /** Per-card QuickJS heap limit in bytes (default 32 MiB). */
+  memoryLimit?: number;
+  /** Per-card QuickJS call-stack cap in bytes (default 256 KiB). */
+  maxStackSize?: number;
+  /** Deterministic CPU budget in QuickJS interrupt ticks (~10k VM ops/tick). */
+  maxInterruptTicks?: number;
+  /** Optional wall-clock CPU budget (ms). */
   budgetMs?: number;
+  /** Minimum interval (ms) between rAF ticks when pacing animations (default 0 = unthrottled). */
+  minRafIntervalMs?: number;
+  /**
+   * When true, downgrades synthetic events carrying `$event.isTrusted === false` to passive UI
+   * origin (blocking `useShared` and `host.*`). Default `false` so automated tests and host
+   * accessibility relays work seamlessly; browser hosts may opt in for strict gesture gating.
+   */
+  requireTrustedEvents?: boolean;
   now?: () => number;
   /** Optional host resolver for remote http(s) images (default: only bounded inline PNG/JPEG/WebP). */
   resolveResource?: ResolveResource;
@@ -139,6 +168,8 @@ export interface SproutRuntimeOptions {
   maxOpenLinksPerDispatch?: number;
   /** Max `host.chat.draft` calls allowed in a single user event dispatch (default 1). */
   maxDraftsPerDispatch?: number;
+  /** Max `host.invoke` calls allowed in a single user event dispatch (default 4). */
+  maxHostActionsPerDispatch?: number;
   /**
    * Local delay window (ms) for `list.remove` before wire emission (default `0` = send immediately;
    * pass `5000` in UI hosts to enable the 5s undo window + stage-lock auto-cancel).
@@ -158,6 +189,8 @@ export interface DispatchOptions {
 export interface SproutRuntimeUpdateResult {
   readonly frame: V2SurfaceFrame | null;
   readonly declaration: SproutDeclaration;
+  /** Structured `ImportDescriptor[]` discovered in the compiled source for parallel Multi-CDN prefetch. */
+  readonly imports?: readonly ImportDescriptor[];
   /** False when a click on an evicted/stale frame was NOT replayed (fresh frame returned instead). */
   readonly replayed?: boolean;
   /** True when the frame shown to the user was stale after eviction or revision mismatch. */
@@ -171,12 +204,31 @@ export interface SproutRuntimeUpdateResult {
   readonly diagnostics: readonly Diagnostic[];
 }
 
-const DEFAULT_CATALOG_VERSION = "raft-ui@1";
+const DEFAULT_CATALOG_VERSION = "open@1";
 const DEFAULT_MAX_OPS_PER_DISPATCH = 16;
 const DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH = 1;
 const DEFAULT_MAX_DRAFTS_PER_DISPATCH = 1;
+const DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH = 4;
 
 let nextV2ScopeNum = 1;
+
+function isSandboxError(err: unknown): err is SandboxError {
+  try {
+    return err instanceof SandboxError;
+  } catch {
+    // Guard against exotic thrown Proxies whose `getPrototypeOf` trap throws.
+    return false;
+  }
+}
+
+function isInterruptedSandboxError(err: unknown): boolean {
+  if (!isSandboxError(err)) return false;
+  try {
+    return err.interrupted === true;
+  } catch {
+    return false;
+  }
+}
 
 function emptySnapshot(): ViewerSnapshot {
   return {
@@ -248,6 +300,9 @@ export class SproutRuntime {
 
   private readonly catalog: VNodeCatalogPolicy;
   private readonly componentNames: readonly string[];
+  private readonly manifest?: HostManifest;
+  private readonly modulePolicy?: ModulePolicy;
+  private allowImports: boolean;
   private readonly actor: ActorIdentity;
   private readonly callbacks: SproutRuntimeCallbacks;
   private readonly pool: SandboxPool | null;
@@ -257,8 +312,17 @@ export class SproutRuntime {
   private readonly maxSharedOpsPerDispatch: number;
   private readonly maxOpenLinksPerDispatch: number;
   private readonly maxDraftsPerDispatch: number;
+  private readonly maxHostActionsPerDispatch: number;
   private readonly delayedRemoveMs: number;
-  private readonly sandboxOpts: { isolated?: boolean; budgetMs?: number };
+  private readonly minRafIntervalMs: number;
+  private readonly requireTrustedEvents: boolean;
+  private readonly sandboxOpts: {
+    isolated?: boolean;
+    memoryLimit?: number;
+    maxStackSize?: number;
+    maxInterruptTicks?: number;
+    budgetMs?: number;
+  };
   private readonly resolveResource?: ResolveResource;
   private readonly resourcePolicy?: ResourcePolicy;
   private readonly limits: {
@@ -275,6 +339,7 @@ export class SproutRuntime {
   private inDispatch = false;
   private suppressAutoDeferredSync = false;
   private deferredSyncPending = false;
+  private deferredEnvSyncPending = false;
   private stagedEffects: Array<() => void> | null = null;
   private activeDispatchRollback: DispatchRollbackLog | null = null;
   private deferredDisposeEffects: Array<() => void> = [];
@@ -282,7 +347,13 @@ export class SproutRuntime {
   private isHydrated = false;
   private compiledCode: string | null = null;
   private strictSource: string | undefined;
+  private strictSourceHash: string | undefined;
+  private lastImports: readonly ImportDescriptor[] = [];
+  private registeredModules: Record<string, string> = Object.create(null);
+  private virtualModules: Record<string, readonly string[]> = Object.create(null);
   private streaming = false;
+  private paused = false;
+  private lastRafTickAt = Number.NEGATIVE_INFINITY;
   private disposed = false;
 
   private currentDeclaration: SproutDeclaration = { shared: {} };
@@ -301,6 +372,7 @@ export class SproutRuntime {
   private colorScheme: "light" | "dark";
   private usesColorScheme = false;
   private hadTouchedLocalState = false;
+  private userInteracted = false;
   private sandboxRanAfterInitialRender = false;
   private staleWhileEvicted = false;
   private frameStaleAfterRenderError = false;
@@ -315,6 +387,9 @@ export class SproutRuntime {
   private openLinkRateLimitedInDispatch = false;
   private draftsInDispatch = 0;
   private draftRateLimitedInDispatch = false;
+  private hostActionsInDispatch = 0;
+  private hostActionCountsInDispatch: Record<string, number> = Object.create(null);
+  private hostActionRateLimitedInDispatch = false;
   private lastFrame: V2SurfaceFrame | null = null;
   private localOpCounter = 0;
 
@@ -322,8 +397,20 @@ export class SproutRuntime {
     this.messageId = options.messageId;
     this.scopeId = options.scopeId ?? `spv2_${nextV2ScopeNum++}_`;
     this.catalog = options.catalog;
-    this.catalogVersion = options.catalogVersion ?? DEFAULT_CATALOG_VERSION;
+    this.manifest = options.manifest;
+    this.modulePolicy = options.modulePolicy;
+    this.allowImports =
+      options.allowImports === true ||
+      options.manifest?.allowImports === true ||
+      options.modulePolicy !== undefined;
+    this.catalogVersion =
+      options.catalogVersion ?? options.manifest?.catalogVersion ?? DEFAULT_CATALOG_VERSION;
     this.componentNames = Object.keys(options.catalog);
+    if (options.modulePolicy?.virtualModules) {
+      for (const [spec, names] of Object.entries(options.modulePolicy.virtualModules)) {
+        this.virtualModules[spec] = [...names];
+      }
+    }
     this.actor = options.actor;
     this.callbacks = options.callbacks ?? {};
     this.pool = options.pool === undefined ? getDefaultSandboxPool() : options.pool;
@@ -336,8 +423,18 @@ export class SproutRuntime {
     this.maxOpenLinksPerDispatch =
       options.maxOpenLinksPerDispatch ?? DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH;
     this.maxDraftsPerDispatch = options.maxDraftsPerDispatch ?? DEFAULT_MAX_DRAFTS_PER_DISPATCH;
+    this.maxHostActionsPerDispatch =
+      options.maxHostActionsPerDispatch ?? DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH;
     this.delayedRemoveMs = Math.max(0, options.delayedRemoveMs ?? 0);
-    this.sandboxOpts = { isolated: options.isolated, budgetMs: options.budgetMs };
+    this.minRafIntervalMs = Math.max(0, options.minRafIntervalMs ?? 0);
+    this.requireTrustedEvents = options.requireTrustedEvents === true;
+    this.sandboxOpts = {
+      isolated: options.isolated,
+      memoryLimit: options.memoryLimit,
+      maxStackSize: options.maxStackSize,
+      maxInterruptTicks: options.maxInterruptTicks,
+      budgetMs: options.budgetMs,
+    };
     this.resolveResource = options.resolveResource;
     this.resourcePolicy = options.resourcePolicy;
     this.limits = {
@@ -398,6 +495,120 @@ export class SproutRuntime {
 
   getPendingOps(): readonly LocalPendingOp[] {
     return [...this.pendingOps];
+  }
+
+  /** Structured imports discovered in the latest compiled source (for parallel Multi-CDN prefetch). */
+  get imports(): readonly ImportDescriptor[] {
+    return this.lastImports;
+  }
+
+  /** Whether background timer/rAF ticking is paused (e.g. offscreen or background tab). */
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  /** Pauses timer/rAF execution and lowers pool eviction priority while offscreen/hidden. */
+  pause(): void {
+    this.paused = true;
+    this.pool?.setPriority(this.scopeId, "low");
+  }
+
+  /** Resumes timer/rAF execution when the card returns to viewport/foreground. */
+  resume(): void {
+    this.paused = false;
+    this.pool?.setPriority(this.scopeId, this.userInteracted ? "interactive" : "normal");
+  }
+
+  /** Returns current live QuickJS heap memory usage (or `{ used: 0, limit }` if not hydrated). */
+  memory(): { used: number; limit: number } {
+    if (this.disposed || !this.hydrated) {
+      return { used: 0, limit: this.sandboxOpts.memoryLimit ?? 32 * 1024 * 1024 };
+    }
+    if (this.pool) {
+      const m = this.pool.peekSandbox(this.scopeId, (sb) => sb.memory());
+      return m ?? { used: 0, limit: this.sandboxOpts.memoryLimit ?? 32 * 1024 * 1024 };
+    }
+    return this.standaloneSandbox
+      ? this.standaloneSandbox.memory()
+      : { used: 0, limit: this.sandboxOpts.memoryLimit ?? 32 * 1024 * 1024 };
+  }
+
+  /**
+   * Synchronously registers preloaded pure-JS/React module sources (`specifier -> JS code`)
+   * for guest `require(spec)` / `import` statements. Applied immediately to a live sandbox
+   * and replayed automatically after any LRU re-hydration.
+   */
+  registerModules(modules: Readonly<Record<string, string>>): void {
+    if (this.disposed) return;
+    this.allowImports = true;
+    for (const [spec, src] of Object.entries(modules)) {
+      if (typeof spec === "string" && typeof src === "string") {
+        this.registeredModules[spec] = src;
+      }
+    }
+    if (this.hydrated && this.sandboxDepth === 0) {
+      if (this.pool) {
+        this.pool.peekSandbox(this.scopeId, (sb) => sb.registerModules(this.registeredModules));
+      } else {
+        this.standaloneSandbox?.registerModules(this.registeredModules);
+      }
+    }
+  }
+
+  /** Registers virtual host component modules (`specifier -> component names[]`). */
+  registerVirtualModules(modules: Readonly<Record<string, readonly string[]>>): void {
+    if (this.disposed) return;
+    this.allowImports = true;
+    for (const [spec, names] of Object.entries(modules)) {
+      if (typeof spec === "string" && Array.isArray(names)) {
+        this.virtualModules[spec] = [...names];
+      }
+    }
+    if (this.hydrated && this.sandboxDepth === 0) {
+      if (this.pool) {
+        this.pool.peekSandbox(this.scopeId, (sb) => sb.registerVirtualModules(this.virtualModules));
+      } else {
+        this.standaloneSandbox?.registerVirtualModules(this.virtualModules);
+      }
+    }
+  }
+
+  /**
+   * Asynchronously prefetches all modules declared in the latest compiled source (or explicit
+   * `imports`) using the configured `ModulePolicy` / `ModuleResolver`, then registers them
+   * synchronously into this runtime.
+   */
+  async prefetchModules(
+    resolverOrPolicy?: ModuleResolver | ModulePolicy,
+    imports: readonly ImportDescriptor[] = this.lastImports,
+  ): Promise<PrefetchResult> {
+    const resolver =
+      resolverOrPolicy instanceof ModuleResolver
+        ? resolverOrPolicy
+        : new ModuleResolver(
+            resolverOrPolicy ??
+              this.modulePolicy ?? {
+                providers: [],
+                hostComponentNames: this.componentNames,
+              },
+          );
+    const res = await resolver.prefetchImports(imports);
+    if (!this.disposed && Object.keys(res.modules).length > 0) {
+      this.registerModules(res.modules);
+    }
+    return res;
+  }
+
+  /**
+   * Extracts a same-source Semantic View (zero raw JSX, zero internal seq/orderKey noise,
+   * decoupled from wake) combining shared state and card-reported `useSemanticValue` entries.
+   */
+  getSemanticView(opts: ExtractSemanticViewOptions = {}): SemanticView {
+    return extractSemanticView(this.currentDeclaration, this.projection.snapshot, {
+      id: this.messageId,
+      ...(this.lastFrame?.semanticValues ? { semanticValues: this.lastFrame.semanticValues } : {}),
+      ...opts,
+    });
   }
 
   getStaticSnapshot(): StaticTreeSnapshot | null {
@@ -486,6 +697,15 @@ export class SproutRuntime {
     if (wantStreaming) {
       const prevStreaming = this.streaming;
       const prevDecl = this.currentDeclaration;
+      const prevState = {
+        declaration: this.currentDeclaration,
+        compileDiagnostics: this.compileDiagnostics,
+        compiledCode: this.compiledCode,
+        strictSource: this.strictSource,
+        strictSourceHash: this.strictSourceHash,
+        confirmedSnapshot: this.confirmedSnapshot,
+        shared: this.snapshotSharedState(),
+      };
       this.streaming = true;
       const extracted = extractSproutDeclaration(source);
       const schemaCancelEffects: Array<() => void> = [];
@@ -503,8 +723,11 @@ export class SproutRuntime {
           message,
           ...(pos ? { line: Number(pos[1]), column: Number(pos[2]) } : {}),
         };
+        this.currentDeclaration = prevState.declaration;
+        this.compileDiagnostics = prevState.compileDiagnostics;
+        this.confirmedSnapshot = prevState.confirmedSnapshot;
+        this.restoreSharedState(prevState.shared);
         this.streaming = this.compiledCode === null ? true : prevStreaming;
-        this.flushCallbacks(schemaCancelEffects, { stopOnDispose: true });
         return {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
@@ -515,11 +738,13 @@ export class SproutRuntime {
           ],
         };
       }
+      this.lastImports = compiled.imports ?? [];
       if (!compiled.hasDefault || !compiled.code) {
         this.flushCallbacks(schemaCancelEffects, { stopOnDispose: true });
         return {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
+          imports: compiled.imports,
           diagnostics: this.flushPendingDiagnostics(),
         };
       }
@@ -535,13 +760,13 @@ export class SproutRuntime {
         return {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
+          imports: compiled.imports,
           diagnostics: this.lastFrame.diagnostics ?? [],
         };
       }
-      const prevCompiledCode = this.compiledCode;
-      const prevStrictSource = this.strictSource;
       this.compiledCode = compiled.code;
       this.strictSource = undefined;
+      this.strictSourceHash = undefined;
       try {
         const frame = this.withActiveSandbox(
           (sandbox) => {
@@ -558,23 +783,29 @@ export class SproutRuntime {
         return {
           frame,
           declaration: this.currentDeclaration,
+          imports: compiled.imports,
           diagnostics: frame.diagnostics ?? [],
         };
       } catch (err) {
-        this.compiledCode = prevCompiledCode;
-        this.strictSource = prevStrictSource;
+        this.currentDeclaration = prevState.declaration;
+        this.compileDiagnostics = prevState.compileDiagnostics;
+        this.compiledCode = prevState.compiledCode;
+        this.strictSource = prevState.strictSource;
+        this.strictSourceHash = prevState.strictSourceHash;
+        this.confirmedSnapshot = prevState.confirmedSnapshot;
+        this.restoreSharedState(prevState.shared);
         // Keep streaming=true if the previous loaded frame was streaming, else preserve prior flag.
-        this.streaming = prevCompiledCode === null ? true : prevStreaming;
-        if ((err instanceof SandboxError && err.interrupted) || !prevStreaming) {
+        this.streaming = prevState.compiledCode === null ? true : prevStreaming;
+        if (isInterruptedSandboxError(err) || !prevStreaming) {
           // If a failed streaming load ran untrusted module code inside a previously strict sandbox,
           // invalidate the sandbox so failed streaming side effects cannot leak into strict mode.
           this.invalidateSandbox();
         }
         const error = this.errorFrom(err);
-        this.flushCallbacks(schemaCancelEffects, { stopOnDispose: true });
         return {
           frame: this.lastFrame,
           declaration: this.currentDeclaration,
+          imports: compiled.imports,
           error,
           diagnostics: [
             ...this.flushPendingDiagnostics(),
@@ -613,10 +844,12 @@ export class SproutRuntime {
       return {
         frame: this.lastFrame,
         declaration: this.currentDeclaration,
+        imports: compiled.imports,
         error: errInfo,
         diagnostics: diags,
       };
     }
+    this.lastImports = compiled.imports ?? [];
 
     const advisoryDiags: Diagnostic[] = compiled.diagnostics.map((d) => ({
       code: d.code === "DECLARATION_AFTER_HEADER" ? "DECLARATION_AFTER_HEADER" : "SHARED_SCHEMA_ERROR",
@@ -630,6 +863,7 @@ export class SproutRuntime {
       compileDiagnostics: this.compileDiagnostics,
       compiledCode: this.compiledCode,
       strictSource: this.strictSource,
+      strictSourceHash: this.strictSourceHash,
       confirmedSnapshot: this.confirmedSnapshot,
       shared: this.snapshotSharedState(),
     };
@@ -638,6 +872,7 @@ export class SproutRuntime {
     this.applyDeclaration(compiled.declaration, advisoryDiags, schemaCancelEffects);
     this.compiledCode = compiled.code;
     this.strictSource = source;
+    this.strictSourceHash = computeSourceHash(source);
 
     try {
       const frame = this.withActiveSandbox(
@@ -656,6 +891,7 @@ export class SproutRuntime {
       return {
         frame,
         declaration: this.currentDeclaration,
+        imports: compiled.imports,
         diagnostics: frame.diagnostics ?? [],
       };
     } catch (err) {
@@ -673,25 +909,17 @@ export class SproutRuntime {
       this.compileDiagnostics = prevState.compileDiagnostics;
       this.compiledCode = prevState.compiledCode;
       this.strictSource = prevState.strictSource;
+      this.strictSourceHash = prevState.strictSourceHash;
       this.confirmedSnapshot = prevState.confirmedSnapshot;
       this.restoreSharedState(prevState.shared);
-      if (err instanceof SandboxError && err.interrupted) {
-        this.invalidateSandbox();
-      } else if (this.hydrated) {
-        try {
-          this.withActiveSandbox(
-            (sandbox) => {
-              sandbox.setSharedV2(this.buildGuestSharedPayloadJson(), false);
-            },
-            true,
-          );
-        } catch {
-          this.invalidateSandbox();
-        }
-      }
+      // Issue #33 #1: ALWAYS invalidate the sandbox on failed strict load/render so partially
+      // executed untrusted top-level code (e.g. `globalThis.leak = 1000`) can never pollute the
+      // surviving live sandbox or diverge from post-eviction replay.
+      this.invalidateSandbox();
       return {
         frame: this.lastFrame,
         declaration: this.currentDeclaration,
+        imports: compiled.imports,
         error,
         diagnostics: failedDiags,
       };
@@ -701,15 +929,21 @@ export class SproutRuntime {
   /**
    * Dispatches a user event handler by its deterministic string `handlerId`.
    *
+   * Per-click CPU budget envelope (Issue #33 #7):
+   * - Each phase gets its own independent deterministic op-tick / wall-clock budget:
+   *   rehydrate `load` + rehydrate `render` + `dispatch` + up to 1 coalesced post-echo
+   *   `render` (at most ~4× per-phase budget on an evicted card with local echo).
+   * - All due timers within a single `tick()` share one per-phase budget.
+   *
    * Safety guarantees:
    * - If the surface was evicted from the LRU `SandboxPool`, re-hydrates and renders first.
    *   If shared state changed while evicted, local state was lost, or the re-hydrated tree
    *   differs from the frame the user saw, the click is NOT replayed (`replayed: false,
    *   staleFrame: true`) and the up-to-date frame is returned instead.
-   * - Transactional side effects: all `onSharedOp` / `onDraft` / `onOpenLink` / rejection
-   *   callbacks are staged during QuickJS execution and flushed ONLY after `sandbox.dispatch()`
-   *   completes cleanly. Any exception or CPU interrupt discards staged ops and rolls back
-   *   host state atomically.
+   * - Transactional side effects: all `onSharedOp` / `onDraft` / `onOpenLink` / `onHostAction` /
+   *   rejection callbacks are staged during QuickJS execution and flushed ONLY after
+   *   `sandbox.dispatch()` completes cleanly. Any exception or CPU interrupt discards staged ops
+   *   and rolls back host state atomically.
    */
   dispatch(
     handlerId: string,
@@ -747,7 +981,7 @@ export class SproutRuntime {
       };
     }
 
-    const seenFingerprint = this.lastFrameFingerprint;
+    const seenFingerprint = this.ensureLastFrameFingerprint();
     const wasStaleWhileEvicted = this.staleWhileEvicted;
     const wasLocalStateTouched = this.hadTouchedLocalState;
     const wasSandboxRanAfterInitialRender = this.sandboxRanAfterInitialRender;
@@ -773,6 +1007,9 @@ export class SproutRuntime {
     this.openLinkRateLimitedInDispatch = false;
     this.draftsInDispatch = 0;
     this.draftRateLimitedInDispatch = false;
+    this.hostActionsInDispatch = 0;
+    this.hostActionCountsInDispatch = Object.create(null);
+    this.hostActionRateLimitedInDispatch = false;
     this.pendingDiagnostics = [];
 
     let skippedReplayFrame: V2SurfaceFrame | null = null;
@@ -806,7 +1043,7 @@ export class SproutRuntime {
           this.inDispatch = true;
           this.sandboxRanAfterInitialRender = true;
           try {
-            return sandbox.dispatch(handlerId, args);
+            return sandbox.dispatch(handlerId, args, this.requireTrustedEvents);
           } finally {
             this.inDispatch = false;
           }
@@ -829,11 +1066,15 @@ export class SproutRuntime {
         dispatchDiags = this.flushPendingDiagnostics();
         if (this.deferredSyncPending) {
           // A snapshot/confirm/reject arrived re-entrantly (e.g. from `onLog`) during dispatch:
-          // render the fresh authoritative state once within the dispatch CPU budget.
+          // render the fresh authoritative state once in its own per-phase budget.
           this.deferredSyncPending = false;
           frame = this.syncSharedToSandboxAndRenderStrict(dispatchDiags);
         } else if (raw !== null) {
           frame = this.finalizeFrame(raw, dispatchDiags);
+        }
+        if (!this.paused) {
+          this.userInteracted = true;
+          this.pool?.setPriority(this.scopeId, "interactive");
         }
       } catch (err) {
         this.inDispatch = false;
@@ -865,7 +1106,7 @@ export class SproutRuntime {
         const preErrorDiags = this.flushPendingDiagnostics();
         const error = this.errorFrom(err, this.strictSource);
 
-        if (err instanceof SandboxError && err.interrupted) {
+        if (isInterruptedSandboxError(err)) {
           this.invalidateSandbox();
           if (hadDeferredHostSync) {
             this.staleWhileEvicted = true;
@@ -897,7 +1138,11 @@ export class SproutRuntime {
           diagnostics: [
             ...this.compileDiagnostics,
             ...preErrorDiags,
-            { code: error.code, message: error.message },
+            {
+              code: error.code,
+              message: error.message,
+              ...(error.line !== undefined ? { line: error.line, column: error.column } : {}),
+            },
           ],
         };
       }
@@ -906,7 +1151,7 @@ export class SproutRuntime {
       // exited and host state is committed. Each callback is isolated in its own `try/catch`,
       // stops immediately if an earlier callback called `dispose()`, and coalesces synchronous
       // local-echo `confirmSharedOp` / `setViewerSnapshot` / `rejectSharedOp` calls into a single
-      // post-flush re-render bounded by this dispatch's remaining QuickJS CPU budget.
+      // post-flush re-render (each phase independently bounded).
       if (!this.disposed) {
         this.flushCallbacks(staged, { stopOnDispose: true, collectErrors: callbackErrors });
       }
@@ -923,12 +1168,18 @@ export class SproutRuntime {
             const synced = this.syncSharedToSandboxAndRenderStrict();
             if (synced !== null) frame = synced;
           } catch (syncErr) {
-            if (syncErr instanceof SandboxError && syncErr.interrupted) {
+            if (isInterruptedSandboxError(syncErr)) {
               this.invalidateSandbox();
               this.staleWhileEvicted = true;
             }
             postFlushError = this.errorFrom(syncErr, this.strictSource);
-            callbackErrors.push({ code: postFlushError.code, message: postFlushError.message });
+            callbackErrors.push({
+              code: postFlushError.code,
+              message: postFlushError.message,
+              ...(postFlushError.line !== undefined
+                ? { line: postFlushError.line, column: postFlushError.column }
+                : {}),
+            });
           }
         } else {
           // Surface was evicted during callback flush after a confirmed/snapshot update arrived:
@@ -936,6 +1187,13 @@ export class SproutRuntime {
           this.staleWhileEvicted = true;
           postFlushStale = true;
         }
+      }
+
+      // Issue #33 #4: make `staleFrame: true` independent of callback order when eviction happens
+      // BEFORE confirm/snapshot in the same callback flush (`confirmSharedOp` set `staleWhileEvicted`
+      // without setting `deferredSyncPending` because `!hydrated`).
+      if (!this.disposed && !this.hydrated && this.staleWhileEvicted) {
+        postFlushStale = true;
       }
 
       const frameUpdated = frame !== null || this.hostRevision !== revBefore;
@@ -962,6 +1220,9 @@ export class SproutRuntime {
       this.openLinkRateLimitedInDispatch = false;
       this.draftsInDispatch = 0;
       this.draftRateLimitedInDispatch = false;
+      this.hostActionsInDispatch = 0;
+      this.hostActionCountsInDispatch = Object.create(null);
+      this.hostActionRateLimitedInDispatch = false;
     }
   }
 
@@ -1231,7 +1492,11 @@ export class SproutRuntime {
       if (!this.hydrated) this.staleWhileEvicted = true;
       else if (this.sandboxDepth === 0 && this.flushCallbackDepth === 0) this.syncSharedToSandboxAndRender();
       else this.deferredSyncPending = true;
-      this.callbacks.onDelayedRemoveCancelled?.(localOp, "stage_locked");
+      // Issue #33 #5: route delayed-remove callbacks through `flushCallbacks` for exception isolation.
+      this.flushCallbacks(
+        [() => this.callbacks.onDelayedRemoveCancelled?.(localOp, "stage_locked")],
+        { stopOnDispose: true },
+      );
       return null;
     }
 
@@ -1241,11 +1506,17 @@ export class SproutRuntime {
     this.pendingOps = [...this.pendingOps.filter((p) => p.opId !== opId), wireLocalOp];
     this.recomputeProjection();
     const wireOp = toWireOp(wireLocalOp);
-    this.callbacks.onSharedOp?.(wireOp, {
-      localOp: wireLocalOp,
-      isIrreversibleStageTransition: false,
-      delayedRemove: false,
-    });
+    this.flushCallbacks(
+      [
+        () =>
+          this.callbacks.onSharedOp?.(wireOp, {
+            localOp: wireLocalOp,
+            isIrreversibleStageTransition: false,
+            delayedRemove: false,
+          }),
+      ],
+      { stopOnDispose: true },
+    );
     return wireOp;
   }
 
@@ -1265,7 +1536,10 @@ export class SproutRuntime {
       frame = this.syncSharedToSandboxAndRender();
     }
     if (localOp) {
-      this.callbacks.onDelayedRemoveCancelled?.(localOp, "undone");
+      this.flushCallbacks(
+        [() => this.callbacks.onDelayedRemoveCancelled?.(localOp, "undone")],
+        { stopOnDispose: true },
+      );
     }
     return frame;
   }
@@ -1277,12 +1551,16 @@ export class SproutRuntime {
   setColorScheme(scheme: "light" | "dark"): V2SurfaceFrame | null {
     if (this.disposed || this.colorScheme === scheme) return null;
     this.colorScheme = scheme;
+    if (this.sandboxDepth > 0) {
+      this.deferredEnvSyncPending = true;
+      return null;
+    }
     if (!this.usesColorScheme) return null;
     if (!this.hydrated) {
       this.staleWhileEvicted = true;
       return null;
     }
-    if (!this.compiledCode || this.sandboxDepth > 0) return null;
+    if (!this.compiledCode) return null;
     return this.runGuardedRender((sandbox) => sandbox.setColorScheme(scheme));
   }
 
@@ -1293,7 +1571,11 @@ export class SproutRuntime {
       this.staleWhileEvicted = true;
       return null;
     }
-    if (!this.compiledCode || this.sandboxDepth > 0) return null;
+    if (!this.compiledCode) return null;
+    if (this.sandboxDepth > 0) {
+      this.deferredEnvSyncPending = true;
+      return null;
+    }
     return this.runGuardedRender((sandbox) => sandbox.setChatContext(text));
   }
 
@@ -1304,18 +1586,32 @@ export class SproutRuntime {
       this.staleWhileEvicted = true;
       return null;
     }
-    if (!this.compiledCode || this.sandboxDepth > 0) return null;
+    if (!this.compiledCode) return null;
+    if (this.sandboxDepth > 0) {
+      this.deferredEnvSyncPending = true;
+      return null;
+    }
     return this.runGuardedRender((sandbox) => sandbox.setReducedMotion(reduce));
   }
 
   tick(nowMs: number): { frame: V2SurfaceFrame | null; nextAt: number | null; raf: boolean } {
-    if (this.disposed || !this.compiledCode || !this.hydrated || this.sandboxDepth > 0) {
+    if (this.disposed || this.paused || !this.compiledCode || !this.hydrated || this.sandboxDepth > 0) {
       return { frame: null, nextAt: null, raf: false };
     }
+    if (this.minRafIntervalMs > 0) {
+      const sched = this.schedule();
+      if (sched.raf && (sched.nextAt === null || sched.nextAt > nowMs)) {
+        if (nowMs - this.lastRafTickAt < this.minRafIntervalMs) {
+          return { frame: null, nextAt: sched.nextAt, raf: true };
+        }
+      }
+    }
     try {
-      const out = this.withActiveSandbox((sandbox) => sandbox.tick(nowMs));
+      // Non-touching peek so background timers/animations cannot evict user-interacted cards.
+      const out = this.withActiveSandbox((sandbox) => sandbox.tick(nowMs), false, false);
       if (out.ranTimer || out.frame !== null) {
         this.sandboxRanAfterInitialRender = true;
+        this.lastRafTickAt = nowMs;
       }
       const frame = out.frame ? this.finalizeFrame(out.frame) : null;
       return { frame, nextAt: out.nextAt, raf: out.raf };
@@ -1327,11 +1623,11 @@ export class SproutRuntime {
   }
 
   schedule(): ScheduleInfo {
-    if (this.disposed || !this.compiledCode || !this.hydrated || this.sandboxDepth > 0) {
+    if (this.disposed || this.paused || !this.compiledCode || !this.hydrated || this.sandboxDepth > 0) {
       return { raf: false, nextAt: null, count: 0 };
     }
     try {
-      return this.withActiveSandbox((sandbox) => sandbox.schedule());
+      return this.withActiveSandbox((sandbox) => sandbox.schedule(), false, false);
     } catch (err) {
       this.handleUnguardedSandboxError(err);
       return { raf: false, nextAt: null, count: 0 };
@@ -1340,8 +1636,9 @@ export class SproutRuntime {
 
   /**
    * Disposes this surface cleanly:
-   * - Any held delayed `list.remove` ops in the 5s undo window are flushed to `onSharedOp`
-   *   (or cancelled with `"stage_locked"` if already locked) rather than silently dropped.
+   * - Any committed held delayed `list.remove` ops in the 5s undo window are flushed to `onSharedOp`
+   *   (or cancelled with `"stage_locked"` if already locked), excluding ops staged inside an active
+   *   uncommitted dispatch (which may still roll back on throw — Issue #33 #6).
    * - If called while a sandbox call is actively pinned on the stack (e.g. from `onLog`),
    *   defers actual QuickJS context disposal until the enclosing call exits cleanly.
    */
@@ -1350,11 +1647,13 @@ export class SproutRuntime {
     this.disposed = true;
     this.isHydrated = false;
 
+    const rollbackExcluded = this.activeDispatchRollback?.addedOpIds;
     const finalizeDelayed: Array<() => void> = [];
     if (this.delayedRemoveOpIds.size > 0) {
       const locked = new Set(this.confirmedSnapshot.lockedStates);
       for (const op of this.pendingOps) {
         if (!this.delayedRemoveOpIds.has(op.opId)) continue;
+        if (rollbackExcluded?.has(op.opId)) continue;
         if (locked.has(op.state)) {
           finalizeDelayed.push(() => this.callbacks.onDelayedRemoveCancelled?.(op, "stage_locked"));
         } else {
@@ -1379,6 +1678,7 @@ export class SproutRuntime {
       if (this.sandboxDepth > 0) {
         this.pendingStandaloneDispose = true;
       } else {
+        this.standaloneSandbox.unmount();
         this.standaloneSandbox.dispose();
         this.standaloneSandbox = null;
       }
@@ -1819,6 +2119,46 @@ export class SproutRuntime {
             if (!this.disposed) this.callbacks.onOpenLink?.(url);
           });
         },
+        onHostInvoke: (action, params) => {
+          if (!this.inDispatch) {
+            this.pushDiag("ORIGIN_DENIED", `host.invoke("${action}") is only allowed during user event dispatch`);
+            return;
+          }
+          if (this.streaming) {
+            this.pushDiag("ORIGIN_DENIED", `host.invoke("${action}") is disabled while streaming`);
+            return;
+          }
+          const manifestActions = this.manifest?.actions;
+          if (manifestActions && !Object.hasOwn(manifestActions, action)) {
+            this.pushDiag("ORIGIN_DENIED", `host.invoke("${action}") is not declared in HostManifest`);
+            return;
+          }
+          const actionMax = manifestActions?.[action]?.maxPerEvent;
+          const prevActionCount = this.hostActionCountsInDispatch[action] ?? 0;
+          if (
+            this.hostActionsInDispatch >= this.maxHostActionsPerDispatch ||
+            (actionMax !== undefined && prevActionCount >= actionMax)
+          ) {
+            if (!this.hostActionRateLimitedInDispatch) {
+              this.hostActionRateLimitedInDispatch = true;
+              this.pushDiag(
+                "RATE_LIMITED",
+                `host.invoke("${action}") exceeded per-event action limit`,
+              );
+            }
+            return;
+          }
+          this.hostActionsInDispatch++;
+          this.hostActionCountsInDispatch[action] = prevActionCount + 1;
+          this.stageOrInvoke(() => {
+            if (!this.disposed) this.callbacks.onHostAction?.(action, params);
+          });
+        },
+        onEndEvent: () => {
+          // Drop host `inDispatch` immediately after event handler returns, BEFORE post-handler
+          // `renderTree()` + `flushEffects()` run inside `__dispatch` (defense-in-depth P0-5).
+          this.inDispatch = false;
+        },
         onSharedOp: (intent) => this.handleGuestSharedOp(intent),
         onDenied: (what, origin, detail) => {
           this.pushDiag(
@@ -1830,11 +2170,17 @@ export class SproutRuntime {
       {
         now: this.now,
         isolated: this.sandboxOpts.isolated,
+        memoryLimit: this.sandboxOpts.memoryLimit,
+        maxStackSize: this.sandboxOpts.maxStackSize,
+        maxInterruptTicks: this.sandboxOpts.maxInterruptTicks,
         budgetMs: this.sandboxOpts.budgetMs,
       },
     );
 
     if (this.componentNames.length > 0) sb.defineComponents(this.componentNames);
+    if (this.allowImports) sb.setImportsEnabled(true);
+    if (Object.keys(this.virtualModules).length > 0) sb.registerVirtualModules(this.virtualModules);
+    if (Object.keys(this.registeredModules).length > 0) sb.registerModules(this.registeredModules);
     if (this.chatContext !== null) sb.setChatContext(this.chatContext);
     if (this.reducedMotion) sb.setReducedMotion(true);
     if (this.colorScheme !== "light") sb.setColorScheme(this.colorScheme);
@@ -1842,7 +2188,15 @@ export class SproutRuntime {
     return sb;
   }
 
+  private ensureLastFrameFingerprint(): string | null {
+    if (this.lastFrameFingerprint === null && this.lastFrame !== null) {
+      this.lastFrameFingerprint = frameFingerprint(this.lastFrame);
+    }
+    return this.lastFrameFingerprint;
+  }
+
   private invalidateSandbox(): void {
+    this.ensureLastFrameFingerprint();
     this.isHydrated = false;
     if (this.pool) {
       this.pool.release(this.scopeId);
@@ -1850,6 +2204,7 @@ export class SproutRuntime {
       if (this.sandboxDepth > 0) {
         this.pendingStandaloneDispose = true;
       } else {
+        this.standaloneSandbox.unmount();
         this.standaloneSandbox.dispose();
         this.standaloneSandbox = null;
       }
@@ -1859,6 +2214,7 @@ export class SproutRuntime {
   private withActiveSandbox<T>(
     fn: (sandbox: Sandbox, didRehydrate: boolean) => T,
     skipAutoLoad = false,
+    touch = true,
   ): T {
     const run = (sb: Sandbox, rehydratedFromPool: boolean): T => {
       this.sandboxDepth++;
@@ -1878,6 +2234,7 @@ export class SproutRuntime {
         if (this.sandboxDepth === 0) {
           if (this.pendingStandaloneDispose && this.standaloneSandbox) {
             this.pendingStandaloneDispose = false;
+            this.standaloneSandbox.unmount();
             this.standaloneSandbox.dispose();
             this.standaloneSandbox = null;
           }
@@ -1885,6 +2242,20 @@ export class SproutRuntime {
             const effects = this.deferredDisposeEffects;
             this.deferredDisposeEffects = [];
             this.flushCallbacks(effects);
+          }
+          if (
+            this.deferredEnvSyncPending &&
+            !this.disposed &&
+            this.hydrated &&
+            this.compiledCode
+          ) {
+            this.deferredEnvSyncPending = false;
+            this.runGuardedRender((sandbox) => {
+              const f1 = sandbox.setChatContext(this.chatContext);
+              const f2 = sandbox.setReducedMotion(this.reducedMotion);
+              const f3 = sandbox.setColorScheme(this.colorScheme);
+              return f3 ?? f2 ?? f1;
+            });
           }
           if (
             this.deferredSyncPending &&
@@ -1904,6 +2275,15 @@ export class SproutRuntime {
     };
 
     if (this.pool) {
+      if (!touch) {
+        const peeked = this.pool.peekSandbox(this.scopeId, (sb) => run(sb, false));
+        if (peeked !== undefined) return peeked;
+      }
+      const priority = this.paused
+        ? "low"
+        : this.userInteracted
+          ? "interactive"
+          : "normal";
       return this.pool.withSandbox(
         this.scopeId,
         () => {
@@ -1911,6 +2291,7 @@ export class SproutRuntime {
           return this.createFreshSandbox();
         },
         () => {
+          this.ensureLastFrameFingerprint();
           this.isHydrated = false;
           if (this.deferredSyncPending) {
             this.staleWhileEvicted = true;
@@ -1918,6 +2299,7 @@ export class SproutRuntime {
           this.callbacks.onEvict?.(this.frameStaleAfterRenderError ? null : this.lastFrame);
         },
         (sb, rehydrated) => run(sb, rehydrated),
+        { touch, priority },
       );
     }
 
@@ -1929,13 +2311,9 @@ export class SproutRuntime {
   }
 
   private handleUnguardedSandboxError(err: unknown): void {
-    try {
-      if (err instanceof SandboxError && err.interrupted) {
-        this.invalidateSandbox();
-        this.staleWhileEvicted = true;
-      }
-    } catch {
-      // Ignore exotic thrown values whose `getPrototypeOf` trap throws.
+    if (isInterruptedSandboxError(err)) {
+      this.invalidateSandbox();
+      this.staleWhileEvicted = true;
     }
     const msg = safeErrorMessage(err);
     try {
@@ -2007,7 +2385,7 @@ export class SproutRuntime {
         stateSeq: this.projection.snapshot.seq,
         scopeId: this.scopeId,
         messageId: this.messageId,
-        ...(this.strictSource !== undefined ? { sourceHash: computeSourceHash(this.strictSource) } : {}),
+        ...(this.strictSourceHash !== undefined ? { sourceHash: this.strictSourceHash } : {}),
         resolveResource: this.resolveResource,
         resourcePolicy: this.resourcePolicy,
         pendingStates: this.projection.pendingStates,
@@ -2027,7 +2405,8 @@ export class SproutRuntime {
       : frame;
     this.frameStaleAfterRenderError = false;
     this.lastFrame = finalFrame;
-    this.lastFrameFingerprint = frameFingerprint(finalFrame);
+    // Computed lazily on eviction/invalidation/rehydration instead of serializing every 60fps frame.
+    this.lastFrameFingerprint = null;
     return finalFrame;
   }
 
@@ -2035,20 +2414,24 @@ export class SproutRuntime {
     err: unknown,
     strictSource?: string,
   ): { code: Diagnostic["code"]; message: string; line?: number; column?: number } {
-    let isSandboxErr = false;
-    try {
-      isSandboxErr = err instanceof SandboxError;
-    } catch {
-      isSandboxErr = false;
-    }
-    if (isSandboxErr) {
-      const se = err as SandboxError;
-      const code: Diagnostic["code"] = se.interrupted ? "INTERRUPTED" : "RUNTIME_ERROR";
-      if (strictSource && se.at) {
-        const mapped = sourcePositionOf(strictSource, se.at.line, se.at.column);
-        if (mapped) return { code, message: se.message, line: mapped.line, column: mapped.column };
+    if (isSandboxError(err)) {
+      const se = err;
+      const mapped = strictSource && se.at
+        ? sourcePositionOf(strictSource, se.at.line, se.at.column)
+        : null;
+      const posPart = mapped ? { line: mapped.line, column: mapped.column } : {};
+      if (!se.interrupted) {
+        const domClass = classifyDomApiError(se.message, se.guestStack, this.componentNames);
+        if (domClass) {
+          return {
+            code: "DOM_API_UNSUPPORTED",
+            message: domClass.diagnostic.message,
+            ...posPart,
+          };
+        }
       }
-      return { code, message: se.message };
+      const code: Diagnostic["code"] = se.interrupted ? "INTERRUPTED" : "RUNTIME_ERROR";
+      return { code, message: se.message, ...posPart };
     }
     return { code: "RUNTIME_ERROR", message: safeErrorMessage(err) };
   }

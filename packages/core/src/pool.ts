@@ -3,16 +3,27 @@
  *
  * Ensures long chat timelines with dozens of Sprout cards keep WASM memory strictly
  * bounded: when capacity is reached, the least-recently-used idle surface is evicted
- * (invoking its `onEvict` callback so the host can persist a static snapshot and dispose
- * its QuickJS context), and transparently re-hydrated if the user interacts with it later.
+ * (preferring lower-priority background surfaces over interactive user-touched cards),
+ * runs its unmount/eviction hook safely, and disposes its QuickJS context.
  */
+import { SPROUT_WORKLOAD_LIMITS } from "./limits";
 import type { Sandbox } from "./sandbox";
 
-export const DEFAULT_POOL_MAX_ACTIVE = 8;
+export const DEFAULT_POOL_MAX_ACTIVE = SPROUT_WORKLOAD_LIMITS.defaultPoolMaxActive;
+const MAX_PREVIOUSLY_SEEN_IDS = 1_024;
+
+export type PoolEntryPriority = "low" | "normal" | "interactive";
 
 export interface SandboxPoolOptions {
   /** Maximum number of concurrently active QuickJS sandboxes (default 8, minimum 1). */
   maxActive?: number;
+}
+
+export interface WithSandboxOptions {
+  /** Whether accessing this entry promotes it to the MRU tail (default `true`; `false` for background `tick`/`schedule`). */
+  readonly touch?: boolean;
+  /** Optional priority hint; eviction prefers `"low"` / `"normal"` before `"interactive"` user-touched cards. */
+  readonly priority?: PoolEntryPriority;
 }
 
 export interface SandboxPoolStats {
@@ -27,6 +38,7 @@ interface PoolEntry {
   readonly id: string;
   readonly sandbox: Sandbox;
   readonly onEvict: () => void;
+  priority: PoolEntryPriority;
   pinned: number;
   pendingDispose: boolean;
 }
@@ -52,6 +64,29 @@ export class SandboxPool {
     return this.entries.has(id);
   }
 
+  /** Updates the eviction priority hint for an already-pooled surface (no LRU promotion). */
+  setPriority(id: string, priority: PoolEntryPriority): void {
+    const entry = this.entries.get(id);
+    if (entry) entry.priority = priority;
+  }
+
+  /**
+   * Runs `fn` against an already-active sandbox WITHOUT promoting it in LRU order and
+   * WITHOUT creating/rehydrating if absent. Ideal for background `schedule()` / `tick()`
+   * polling so animated cards cannot starve and evict user-interacted form cards.
+   */
+  peekSandbox<T>(id: string, fn: (sandbox: Sandbox) => T): T | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    entry.pinned++;
+    try {
+      return fn(entry.sandbox);
+    } finally {
+      entry.pinned--;
+      this.finalizeUnpinned(entry);
+    }
+  }
+
   /**
    * Acquires (or touches) the sandbox for `id`, pins it while `fn` runs so it cannot be
    * evicted mid-execution, and unpins in `finally`.
@@ -61,24 +96,38 @@ export class SandboxPool {
     create: () => Sandbox,
     onEvict: () => void,
     fn: (sandbox: Sandbox, rehydrated: boolean) => T,
+    opts: WithSandboxOptions = {},
   ): T {
     let entry = this.entries.get(id);
     let rehydrated = false;
 
     if (entry) {
-      // O(1) LRU touch: delete & re-insert at MRU tail.
-      this.entries.delete(id);
-      this.entries.set(id, entry);
+      if (opts.priority !== undefined) entry.priority = opts.priority;
+      if (opts.touch !== false) {
+        // O(1) LRU touch: delete & re-insert at MRU tail.
+        this.entries.delete(id);
+        this.entries.set(id, entry);
+      }
     } else {
+      // Create BEFORE mutating stats or evicting? Wait: if at capacity, evict first so
+      // peak live QuickJS VMs never exceeds `maxActive`, but only update `previouslySeen` /
+      // `rehydrationCount` AFTER `create()` succeeds!
       this.evictIfNeeded();
+      const sandbox = create();
       if (this.previouslySeen.has(id)) {
         rehydrated = true;
         this.rehydrationCount++;
       } else {
-        this.previouslySeen.add(id);
+        this.trackSeen(id);
       }
-      const sandbox = create();
-      entry = { id, sandbox, onEvict, pinned: 0, pendingDispose: false };
+      entry = {
+        id,
+        sandbox,
+        onEvict,
+        priority: opts.priority ?? "normal",
+        pinned: 0,
+        pendingDispose: false,
+      };
       this.entries.set(id, entry);
     }
 
@@ -87,12 +136,7 @@ export class SandboxPool {
       return fn(entry.sandbox, rehydrated);
     } finally {
       entry.pinned--;
-      if (entry.pinned === 0 && entry.pendingDispose) {
-        if (this.entries.get(id) === entry) {
-          this.entries.delete(id);
-        }
-        entry.sandbox.dispose();
-      }
+      this.finalizeUnpinned(entry);
     }
   }
 
@@ -110,6 +154,7 @@ export class SandboxPool {
       return;
     }
     this.entries.delete(id);
+    entry.sandbox.unmount();
     entry.sandbox.dispose();
   }
 
@@ -124,7 +169,14 @@ export class SandboxPool {
       }
       this.entries.delete(entry.id);
       try {
+        entry.sandbox.unmount();
+      } catch {
+        // Isolate unmount errors so remaining sandboxes are always disposed.
+      }
+      try {
         entry.onEvict();
+      } catch {
+        // Isolate `onEvict` errors so remaining sandboxes are NEVER leaked.
       } finally {
         entry.sandbox.dispose();
       }
@@ -141,26 +193,80 @@ export class SandboxPool {
     };
   }
 
+  private trackSeen(id: string): void {
+    this.previouslySeen.add(id);
+    while (this.previouslySeen.size > MAX_PREVIOUSLY_SEEN_IDS) {
+      const oldest = this.previouslySeen.values().next().value;
+      if (oldest === undefined) break;
+      this.previouslySeen.delete(oldest);
+    }
+  }
+
+  private finalizeUnpinned(entry: PoolEntry): void {
+    if (entry.pinned > 0) return;
+    if (entry.pendingDispose) {
+      if (this.entries.get(entry.id) === entry) {
+        this.entries.delete(entry.id);
+      }
+      try {
+        entry.sandbox.unmount();
+      } catch {
+        // Ignore unmount error on disposal.
+      }
+      entry.sandbox.dispose();
+      return;
+    }
+    if (this.entries.size > this.maxActive) {
+      this.evictExcess();
+    }
+  }
+
+  private pickVictim(): PoolEntry | undefined {
+    // Prefer evicting the oldest unpinned `"low"` -> `"normal"` -> `"interactive"` entry.
+    let normalVictim: PoolEntry | undefined;
+    let interactiveVictim: PoolEntry | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.pinned > 0) continue;
+      if (entry.priority === "low") return entry;
+      if (entry.priority === "normal" && !normalVictim) normalVictim = entry;
+      else if (entry.priority === "interactive" && !interactiveVictim) interactiveVictim = entry;
+    }
+    return normalVictim ?? interactiveVictim;
+  }
+
+  private evictOne(victim: PoolEntry): void {
+    this.entries.delete(victim.id);
+    this.evictionCount++;
+    try {
+      victim.sandbox.unmount();
+    } catch {
+      // Never allow unmount failure to abort eviction.
+    }
+    try {
+      victim.onEvict();
+    } catch {
+      // Never allow `onEvict` throw to leak QuickJS memory or abort remaining evictions.
+    } finally {
+      victim.sandbox.dispose();
+    }
+  }
+
   private evictIfNeeded(): void {
     while (this.entries.size >= this.maxActive) {
-      let victim: PoolEntry | undefined;
-      for (const entry of this.entries.values()) {
-        if (entry.pinned === 0) {
-          victim = entry;
-          break;
-        }
-      }
+      const victim = this.pickVictim();
       if (!victim) {
         // Every slot is actively mid-call (only reachable via nested re-entrancy); do not corrupt them.
         break;
       }
-      this.entries.delete(victim.id);
-      this.evictionCount++;
-      try {
-        victim.onEvict();
-      } finally {
-        victim.sandbox.dispose();
-      }
+      this.evictOne(victim);
+    }
+  }
+
+  private evictExcess(): void {
+    while (this.entries.size > this.maxActive) {
+      const victim = this.pickVictim();
+      if (!victim) break;
+      this.evictOne(victim);
     }
   }
 }

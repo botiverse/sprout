@@ -34,6 +34,7 @@ import {
   cloneBoundedJsonProp,
   hasLoneSurrogate,
   inlineImage,
+  isAllowedVNodeEvent,
   isSafeHtmlAttrKey,
   isSafeHtmlPropValue,
   isSafeHttpUrl as isProtocolSafeHttpUrl,
@@ -106,6 +107,7 @@ export interface V2SurfaceFrame {
   readonly pendingNodeIds: readonly string[];
   readonly lockedStates: readonly string[];
   readonly diagnostics?: readonly Diagnostic[];
+  readonly semanticValues?: Readonly<Record<string, unknown>>;
   readonly stats: {
     readonly nodes: number;
     readonly maxDepth: number;
@@ -428,6 +430,7 @@ export function sanitizeV2Frame(
     revision: number;
     root: unknown[];
     diagnostics?: { code: string; message: string; nodeId?: string }[];
+    semanticValues?: Record<string, unknown>;
   },
   options: V2SanitizeOptions,
 ): V2SurfaceFrame {
@@ -574,6 +577,14 @@ export function sanitizeV2Frame(
         addDiag(
           "TAG_BLOCKED",
           `Blocked <${rawTag}> outside required ancestor (${policy.$ancestor.join(", ")})`,
+          rawId,
+        );
+        return null;
+      }
+      if (policy.$forbidFormAncestor === true && inForm) {
+        addDiag(
+          "TAG_BLOCKED",
+          `Blocked <${rawTag}> inside <form> (forbidden form ancestor)`,
           rawId,
         );
         return null;
@@ -788,6 +799,18 @@ export function sanitizeV2Frame(
             addDiag("PROP_DROPPED", `Dropped unsafe prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
+          if (componentPolicy?.$forbidAuthorStyle === true && (k === "style" || k === "className")) {
+            addDiag(
+              k === "style" ? "STYLE_DROPPED" : "PROP_DROPPED",
+              `Dropped author ${k} on <${rawTag}> (author styling forbidden)`,
+              rawId,
+            );
+            continue;
+          }
+          if (Array.isArray(componentPolicy?.$slots) && componentPolicy.$slots.includes(k) && (v === null || v === false)) {
+            // Silently omit conditional empty slot props (`<Popover content={open ? <div/> : null} />`).
+            continue;
+          }
           if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
             const idScope = (id: string) => scopeSvgId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope, shapeBudget });
@@ -811,11 +834,21 @@ export function sanitizeV2Frame(
             continue;
           }
           if (!componentPolicy || !Object.hasOwn(componentPolicy, k)) {
+            if (componentPolicy?.$passthrough === true) {
+              if (v === null) continue;
+              const cloned = cloneBoundedJsonProp(v);
+              if (cloned !== undefined) {
+                setCleanProp(k, cloned);
+              } else {
+                addDiag("PROP_DROPPED", `Dropped invalid passthrough prop "${rawKey}" on <${rawTag}>`, rawId);
+              }
+              continue;
+            }
             addDiag("PROP_DROPPED", `Dropped undeclared prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
           const propSchema = componentPolicy[k];
-          if (!propSchema || Array.isArray(propSchema)) {
+          if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") {
             addDiag("PROP_DROPPED", `Dropped invalid schema prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
@@ -851,8 +884,16 @@ export function sanitizeV2Frame(
       }
       for (let ei = 0; ei < evKeys.length; ei++) {
         const evKey = evKeys[ei]!;
+        if (componentPolicy?.$forbidEvents === true) {
+          addDiag("PROP_DROPPED", `Dropped forbidden event "${evKey}" on <${rawTag}>`, rawId);
+          continue;
+        }
         const handlerId = readOwnDataProp(rawEventsVal, evKey);
         if (handlerId === BAD_DATA_PROP) continue;
+        if (!isAllowedVNodeEvent(evKey)) {
+          addDiag("PROP_DROPPED", `Dropped disallowed event "${evKey}" on <${rawTag}>`, rawId);
+          continue;
+        }
         if (
           SAFE_EVENT_KEY_RE.test(evKey) &&
           !FORBIDDEN_IDENTIFIER_NAMES.has(evKey) &&
@@ -1121,9 +1162,16 @@ export function sanitizeV2Frame(
             if (pruned.length !== sl.length || pruned.some((c, idx) => c !== sl[idx])) {
               slotsChanged = true;
             }
-            nextSlots[sn] = pruned;
+            if (pruned.length > 0) {
+              nextSlots[sn] = pruned;
+            } else {
+              slotsChanged = true;
+            }
           }
-          if (slotsChanged) updated = { ...updated, slots: nextSlots };
+          if (slotsChanged) {
+            const { slots: _oldSlots, ...rest } = updated;
+            updated = Object.keys(nextSlots).length > 0 ? { ...rest, slots: nextSlots } : rest;
+          }
         }
         next.push(updated);
       }
@@ -1139,6 +1187,25 @@ export function sanitizeV2Frame(
       ? raw.revision
       : 0;
 
+  let cleanSemanticValues: Record<string, VJsonValue> | undefined;
+  if (isPlainRecord(raw.semanticValues)) {
+    const semKeys = safeOwnKeys(raw.semanticValues);
+    if (semKeys && semKeys.length > 0) {
+      const cap = Math.min(semKeys.length, 16);
+      for (let i = 0; i < cap; i++) {
+        const sk = semKeys[i]!;
+        if (!sk || sk.length > 64 || FORBIDDEN_IDENTIFIER_NAMES.has(sk)) continue;
+        const sv = readOwnDataProp(raw.semanticValues, sk);
+        if (sv === BAD_DATA_PROP || sv === undefined) continue;
+        const cloned = cloneBoundedJsonProp(sv);
+        if (cloned !== undefined) {
+          cleanSemanticValues ??= {};
+          cleanSemanticValues[sk] = cloned;
+        }
+      }
+    }
+  }
+
   return {
     protocolVersion: 2,
     revision: safeRevision,
@@ -1151,24 +1218,38 @@ export function sanitizeV2Frame(
     pendingNodeIds: options.pendingNodeIds,
     lockedStates: options.lockedStates,
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    ...(cleanSemanticValues ? { semanticValues: cleanSemanticValues } : {}),
     stats: { nodes, maxDepth: maxSeenDepth },
   };
 }
 
 /**
- * Extracts a protocol-level `StaticTreeSnapshot` for `/static` zero-JS local caching
- * when the rendered frame has a single root `VElement`.
+ * Extracts a protocol-level `StaticTreeSnapshot` for `/static` zero-JS local caching.
+ * Multi-root fragment frames (e.g. `<><style>...</style><div>...</div></>`) are wrapped
+ * in a layout-transparent `<div style={{ display: "contents" }}>` container so cards
+ * using sibling `<style>` tags still hit Path A zero-JS static caching.
  */
 export function toStaticTreeSnapshot(frame: V2SurfaceFrame): StaticTreeSnapshot | null {
-  if (frame.root.length !== 1) return null;
-  const only = frame.root[0];
-  if (typeof only === "string" || !only) return null;
+  if (frame.root.length === 0) return null;
+  let rootEl: ProtocolVElement;
+  if (frame.root.length === 1) {
+    const only = frame.root[0];
+    if (typeof only === "string" || !only) return null;
+    rootEl = only;
+  } else {
+    rootEl = {
+      id: "sp_frag_root",
+      tag: "div",
+      props: { style: { display: "contents" } },
+      children: frame.root,
+    };
+  }
   return {
     protocolVersion: 2,
     catalogVersion: frame.catalogVersion,
     stateSeq: frame.stateSeq,
     ...(frame.messageId !== undefined ? { messageId: frame.messageId } : {}),
     ...(frame.sourceHash !== undefined ? { sourceHash: frame.sourceHash } : {}),
-    root: only,
+    root: rootEl,
   };
 }

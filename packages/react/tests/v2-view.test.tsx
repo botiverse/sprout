@@ -365,6 +365,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const prep = new sproutCore.SproutRuntime({
       messageId: "msg_path_a",
       catalog: TEST_POLICY,
+      catalogVersion: TEST_CATALOG.version,
       actor: AUTHOR,
       pool: null,
     });

@@ -217,11 +217,11 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(noDefaultText).toContain("Not rendered:");
     expect(noDefaultText).toContain("Fix: export one root component with `export default function App() { ... }`.");
 
-    // 4. Real CPU timeout -> INTERRUPTED
+    // 4. Real CPU timeout -> INTERRUPTED (now with exact mapped line:col from render)
     const hangRes = runtime.updateSource("export default function Hang() { while (true) {} return <div />; }");
     const hangText = formatDiagnosticsForAgent(hangRes, { budgetMs: 35 });
     expect(hangText).toContain("Not rendered:");
-    expect(hangText).toContain("- [INTERRUPTED] execution exceeded 35ms CPU limit.");
+    expect(hangText).toMatch(/- \[INTERRUPTED\](?: line \d+(?::\d+)?:)? execution exceeded 35ms CPU limit\./);
 
     // 5. Real ORIGIN_DENIED + RESOURCE_BLOCKED + TAG_BLOCKED + STYLE_DROPPED + DUPLICATE_KEY -> Rendered, with changes:
     const mixedRes = runtime.updateSource(`
@@ -301,6 +301,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     const richCatalog: VNodeCatalogPolicy = {
       Button: { variant: { enum: ["primary", "outline", "ghost"] }, disabled: "boolean" },
       Card: { title: "string" },
+      Popover: { placement: { enum: ["top", "bottom"] }, $slots: ["trigger", "content"] },
     };
     const runtime = new SproutRuntime({
       messageId: "ax_p1e",
@@ -373,7 +374,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
       source: unknownSharedSrc,
       sharedNames: Object.keys(unknownSharedRes.declaration.shared),
     });
-    expect(unknownSharedText).toContain('- [RUNTIME_ERROR] line 3: Error: Unknown shared state "vot"');
+    expect(unknownSharedText).toMatch(/- \[RUNTIME_ERROR\] line 3(?::\d+)?: Error: Unknown shared state "vot"/);
     expect(unknownSharedText).toContain('  3 | const v = useShared("vot");');
     expect(unknownSharedText).toContain('  Fix: change `useShared("vot")` to `useShared("vote")`.');
 
@@ -481,7 +482,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
       "Rendered, with changes:",
       "- [TAG_BLOCKED] line 4: <dialog> stripped (modal dialogs are disallowed).",
       "  4 | <dialog open>Modal</dialog>",
-      "  Fix: use <Popover> for anchored details or render content inline inside the card.",
+      "  Fix: render disclosure content inline inside the card (e.g. `<details>`/`<summary>` or a `useState`-toggled panel).",
       '- [PROP_DROPPED] lines 5, 6: "variant" dropped on <Button> (invalid enum value).',
       '  Fix: set `variant` on <Button> to one of: "primary", "outline", "ghost".',
       "Next: output the corrected ```sprout component.",

@@ -16,6 +16,8 @@ export type DiagnosticCode =
   | "SHARED_SCHEMA_ERROR"
   | "RUNTIME_ERROR"
   | "INTERRUPTED"
+  | "DOM_API_UNSUPPORTED"
+  | "MODULE_LOAD_ERROR"
   | "DECLARATION_AFTER_HEADER"
   | "UNSUPPORTED_COMPONENT"
   | "TAG_BLOCKED"
@@ -41,8 +43,8 @@ export type ResolveResource = (url: string, kind: ResourceKind) => string | null
 
 export const MAX_ATTRIBUTE_TEXT = 8000;
 export const MAX_DATA_IMAGE_CHARS = 8000;
-export const DEFAULT_MAX_NODES = 5000;
-export const DEFAULT_MAX_DEPTH = 48;
+export const DEFAULT_MAX_NODES = 2000;
+export const DEFAULT_MAX_DEPTH = 32;
 
 export function isSafeHttpUrl(raw: string): boolean {
   if (!raw || raw.length > MAX_ATTRIBUTE_TEXT || /[\s\p{C}]/u.test(raw) || raw.includes("\\")) return false;

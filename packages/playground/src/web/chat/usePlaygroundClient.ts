@@ -16,12 +16,13 @@ import {
   applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
+  applyChatReasoning,
   mergeChatsSnapshot,
   removeChat,
   upsertChat,
   upsertChatMessage,
 } from "./chatSync";
-import type { ChatDesignSystemId, ServerSnapshot, WireChat, WireMessage } from "./chatSync";
+import type { ChatDesignSystemId, ModelOption, ServerSnapshot, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
 
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const WS_PING_TIMEOUT_MS = 5_000;
@@ -34,6 +35,7 @@ export interface ConnectionInfo {
   link: "connecting" | "live" | "offline" | "no-token";
   provider: string | null;
   model: string | null;
+  models: readonly ModelOption[];
   hasToken: boolean;
 }
 
@@ -45,12 +47,21 @@ export interface PlaygroundClient {
   chats: WireChat[];
   loaded: boolean;
   conn: ConnectionInfo;
-  createChat(opts?: { title?: string; designSystem?: ChatDesignSystemId }): Promise<WireChat | null>;
-  updateChat(chatId: string, patch: { title?: string; designSystem?: ChatDesignSystemId }): Promise<WireChat | null>;
+  createChat(opts?: { title?: string; designSystem?: ChatDesignSystemId; model?: string }): Promise<WireChat | null>;
+  updateChat(
+    chatId: string,
+    patch: { title?: string; designSystem?: ChatDesignSystemId; model?: string | null },
+  ): Promise<WireChat | null>;
   deleteChat(chatId: string): Promise<{ ok: boolean; replacementChat?: WireChat }>;
   sendMessage(
     chatId: string,
-    body: { text: string; author: string; delivery: "stream" | "oneshot"; designSystem: ChatDesignSystemId },
+    body: {
+      text: string;
+      author: string;
+      delivery: "stream" | "oneshot";
+      designSystem: ChatDesignSystemId;
+      model?: string;
+    },
   ): Promise<{ chatTitle?: string; userMessage?: WireMessage; assistantMessage?: WireMessage }>;
   stopTurn(chatId: string): Promise<void>;
   submitSurfaceOp(
@@ -72,6 +83,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     link: token ? "connecting" : "no-token",
     provider: null,
     model: null,
+    models: [],
     hasToken: Boolean(token),
   });
   const lastWsEventRef = useRef(0);
@@ -83,7 +95,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
 
   useEffect(() => {
     if (!token) {
-      setConn({ link: "no-token", provider: null, model: null, hasToken: false });
+      setConn({ link: "no-token", provider: null, model: null, models: [], hasToken: false });
       setLoaded(true);
       return;
     }
@@ -127,7 +139,13 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     const applySnapshot = (data: ServerSnapshot) => {
       setChats((prev) => mergeChatsSnapshot(prev, data.chats));
       setLoaded(true);
-      setConn({ link: "live", provider: data.provider, model: data.model, hasToken: true });
+      setConn((prev) => ({
+        link: "live",
+        provider: data.provider,
+        model: data.model,
+        models: Array.isArray(data.models) ? data.models : prev.models,
+        hasToken: true,
+      }));
     };
 
     const openSocket = (wsTicket?: string) => {
@@ -174,11 +192,14 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           replacementChat?: WireChat;
           provider?: string;
           model?: string | null;
+          models?: ModelOption[];
           message?: WireMessage;
           id?: string;
           delta?: string;
           offset?: number;
           content?: string;
+          reasoning?: string;
+          timing?: WireMessageTiming;
           status?: WireMessage["status"];
           error?: string;
           surfaceId?: string;
@@ -194,6 +215,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
             chats: event.chats,
             provider: event.provider ?? "live",
             model: event.model ?? null,
+            models: event.models,
           });
         } else if (event.type === "beat") {
           // P1-7: reply at application layer so proxies that strip RFC 6455 ping frames keep connection alive.
@@ -214,8 +236,21 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           setChats((prev) => upsertChatMessage(prev, event.chatId!, event.message!));
         } else if (event.type === "chunk" && event.chatId && event.id && event.delta) {
           setChats((prev) => applyChatChunk(prev, event.chatId!, event.id!, event.delta!, event.offset));
+        } else if (event.type === "reasoning" && event.chatId && event.id && event.delta) {
+          setChats((prev) => applyChatReasoning(prev, event.chatId!, event.id!, event.delta!, event.offset));
         } else if (event.type === "done" && event.chatId && event.id) {
-          setChats((prev) => applyChatDone(prev, event.chatId!, event.id!, event.status, event.error, event.content));
+          setChats((prev) =>
+            applyChatDone(
+              prev,
+              event.chatId!,
+              event.id!,
+              event.status,
+              event.error,
+              event.content,
+              event.reasoning,
+              event.timing,
+            ),
+          );
         } else if (event.type === "surface_snapshot" && event.chatId && event.surfaceId && event.snapshot) {
           setChats((prev) => applyChatCardSnapshot(prev, event.chatId!, event.surfaceId!, event.snapshot!));
         }
@@ -341,7 +376,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   }, [token, anyStreaming]);
 
   const createChat = useCallback(
-    async (opts: { title?: string; designSystem?: ChatDesignSystemId } = {}): Promise<WireChat | null> => {
+    async (opts: { title?: string; designSystem?: ChatDesignSystemId; model?: string } = {}): Promise<WireChat | null> => {
       if (!token) return null;
       const res = await fetch("/api/chats", {
         method: "POST",
@@ -360,7 +395,10 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   );
 
   const updateChat = useCallback(
-    async (chatId: string, patch: { title?: string; designSystem?: ChatDesignSystemId }): Promise<WireChat | null> => {
+    async (
+      chatId: string,
+      patch: { title?: string; designSystem?: ChatDesignSystemId; model?: string | null },
+    ): Promise<WireChat | null> => {
       if (!token) return null;
       const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`, {
         method: "PATCH",
@@ -396,7 +434,13 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   const sendMessage = useCallback(
     async (
       chatId: string,
-      body: { text: string; author: string; delivery: "stream" | "oneshot"; designSystem: ChatDesignSystemId },
+      body: {
+        text: string;
+        author: string;
+        delivery: "stream" | "oneshot";
+        designSystem: ChatDesignSystemId;
+        model?: string;
+      },
     ) => {
       const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`, {
         method: "POST",

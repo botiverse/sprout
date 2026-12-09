@@ -12,7 +12,6 @@
  */
 import { createElement, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { InlineCode, MarkdownList, MarkdownListItem, MarkdownOrderedList, MarkdownParagraph } from "@botiverse/raft-ui";
 import type { Code, Nodes, PhrasingContent, RootContent, Table } from "mdast";
 import { CheckIcon, CopyIcon } from "./icons";
 import { caretHost, safeLink, toMarkdownAst } from "./markdown";
@@ -102,7 +101,7 @@ function inline(nodes: readonly PhrasingContent[], draw: Draw): ReactNode[] {
         return <del key={index}>{inline(node.children, draw)}</del>;
       case "inlineCode":
         // oxlint-disable-next-line react/no-array-index-key -- As above.
-        return <InlineCode key={index} appearance="message">{node.value}</InlineCode>;
+        return <code key={index} className="chat-md-inline-code">{node.value}</code>;
       case "break":
         // oxlint-disable-next-line react/no-array-index-key -- As above.
         return <br key={index} />;
@@ -164,25 +163,29 @@ function blocks(nodes: readonly RootContent[], draw: Draw): ReactNode[] {
     switch (node.type) {
       case "paragraph":
         // oxlint-disable-next-line react/no-array-index-key -- A block keeps its place while the text grows.
-        return <MarkdownParagraph key={index}>{inline(node.children, draw)}{caret}</MarkdownParagraph>;
+        return <p key={index} className="chat-md-p">{inline(node.children, draw)}{caret}</p>;
       case "heading":
         // A message is not a document: three sizes are enough.
         return createElement(`h${Math.min(node.depth + 2, 5)}`, { key: index, className: "chat-md-heading", "data-depth": node.depth }, inline(node.children, draw), caret);
       case "list": {
-        const List = node.ordered ? MarkdownOrderedList : MarkdownList;
-        return (
-          // oxlint-disable-next-line react/no-array-index-key -- As above.
-          <List key={index} {...(node.ordered && node.start && node.start !== 1 ? { start: node.start } : {})}>
-            {node.children.map((item, at) => (
-              // oxlint-disable-next-line react/no-array-index-key -- Items of one list, in order.
-              <MarkdownListItem key={at} className={typeof item.checked === "boolean" ? "chat-md-task" : undefined}>
-                {typeof item.checked === "boolean" ? <span className="chat-md-check" role="img" aria-label={item.checked ? "done" : "not done"}>{item.checked ? "☑" : "☐"}</span> : null}
-                {item.children.length === 1 && item.children[0]!.type === "paragraph"
-                  ? [...inline(item.children[0]!.children, draw), draw.host === item.children[0] ? <Caret key="caret" /> : null]
-                  : blocks(item.children, draw)}
-              </MarkdownListItem>
-            ))}
-          </List>
+        const listTag = node.ordered ? "ol" : "ul";
+        const listProps = {
+          key: index,
+          className: node.ordered ? "chat-md-olist" : "chat-md-list",
+          ...(node.ordered && node.start && node.start !== 1 ? { start: node.start } : {}),
+        };
+        return createElement(
+          listTag,
+          listProps,
+          node.children.map((item, at) => (
+            // oxlint-disable-next-line react/no-array-index-key -- Items of one list, in order.
+            <li key={at} className={typeof item.checked === "boolean" ? "chat-md-li chat-md-task" : "chat-md-li"}>
+              {typeof item.checked === "boolean" ? <span className="chat-md-check" role="img" aria-label={item.checked ? "done" : "not done"}>{item.checked ? "☑" : "☐"}</span> : null}
+              {item.children.length === 1 && item.children[0]!.type === "paragraph"
+                ? [...inline(item.children[0]!.children, draw), draw.host === item.children[0] ? <Caret key="caret" /> : null]
+                : blocks(item.children, draw)}
+            </li>
+          )),
         );
       }
       case "code":
@@ -198,7 +201,7 @@ function blocks(nodes: readonly RootContent[], draw: Draw): ReactNode[] {
         return table(node, index, draw);
       case "html":
         // oxlint-disable-next-line react/no-array-index-key -- As above.
-        return <MarkdownParagraph key={index}>{node.value}</MarkdownParagraph>;
+        return <p key={index} className="chat-md-p">{node.value}</p>;
       default:
         return null;
     }

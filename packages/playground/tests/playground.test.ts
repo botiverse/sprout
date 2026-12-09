@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import type { SharedSnapshot } from "@sprout/protocol";
-import { ScriptedProvider } from "../src/server/providers";
-import type { ModelProvider, TurnContext } from "../src/server/providers";
+import { OAR_CLAUDE_LOCKED_LAUNCH_ARGS, ScriptedProvider } from "../src/server/providers";
+import type { ModelOption, ModelProvider, TurnContext } from "../src/server/providers";
 import { createPlaygroundServer, deriveChatTitle, projectHistoryForAgent } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
 import { extractSproutSegment, parseMessageSegments } from "../src/shared/parseMessage";
@@ -14,6 +14,8 @@ import {
   applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
+  applyChatReasoning,
+  formatModelBadge,
   mergeChatsSnapshot,
   removeChat,
   upsertChat,
@@ -524,5 +526,155 @@ describe("chatSync & StickToEnd", () => {
 
     expect(stick.toEnd({ scrollTop: 300, clientHeight: 600, scrollHeight: 1900 })).toBe(1300);
     expect(stick.stuck).toBe(true);
+  });
+
+  it("exposes allowlisted models, stamps resolved provider/model per message, defaults new chats to pika, and enforces locked OAR flags", async () => {
+    const models: ModelOption[] = [
+      { id: "claude-sonnet-5-5", label: "Sonnet 5.5 (claude-sonnet-5-5)", provider: "oar:claude", model: "claude-sonnet-5-5" },
+      { id: "claude-opus-5-5", label: "Opus 5.5 (claude-opus-5-5)", provider: "oar:claude", model: "claude-opus-5-5" },
+      { id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true },
+    ];
+    const requestedLog: (string | null | undefined)[] = [];
+    const releasedChats: string[] = [];
+    let closedCount = 0;
+    const multiProvider: ModelProvider = {
+      name: "oar:claude",
+      model: "claude-sonnet-5-5",
+      listModels: () => models,
+      resolveModel: (req) => {
+        if (!req) return { id: "claude-sonnet-5-5", provider: "oar:claude", model: "claude-sonnet-5-5" };
+        const found = models.find((m) => m.id === req || m.model === req);
+        return found ? { id: found.id, provider: found.provider, model: found.model } : null;
+      },
+      releaseChat: (id) => {
+        releasedChats.push(id);
+      },
+      close: async () => {
+        closedCount += 1;
+      },
+      async runTurn(ctx: TurnContext) {
+        requestedLog.push(ctx.requestedModel);
+        await new Promise((r) => setTimeout(r, 10));
+        if (ctx.requestedModel === "scripted") {
+          ctx.onModelResolved?.({ provider: "scripted", model: null });
+          ctx.onChunk("Mock answer");
+          return;
+        }
+        ctx.onModelResolved?.({ provider: "oar:claude", model: `${ctx.requestedModel ?? "claude-sonnet-5-5"}-resolved` });
+        ctx.onReasoning?.("Planning interactive card...");
+        ctx.onChunk("Live model answer");
+      },
+    };
+
+    const server = createPlaygroundServer({
+      provider: multiProvider,
+      accessToken: "model-secret",
+      wsHeartbeatMs: 0,
+    });
+    const { url } = await server.listen(0);
+    const headers = { Authorization: "Bearer model-secret", "Content-Type": "application/json" };
+    try {
+      const state = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
+        chats: ChatThread[];
+        provider: string;
+        model: string | null;
+        models: ModelOption[];
+      };
+      expect(state.provider).toBe("oar:claude");
+      expect(state.model).toBe("claude-sonnet-5-5");
+      expect(state.models).toHaveLength(3);
+      expect(state.chats[0]!.designSystem).toBe("pika");
+
+      const chatId = state.chats[0]!.id;
+
+      // Reject unknown/arbitrary model names (strict server allowlist).
+      const badPatch = await fetch(`${url}/api/chats/${chatId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ model: "--dangerously-skip-permissions" }),
+      });
+      expect(badPatch.status).toBe(400);
+
+      // Switch chat model to Opus 5.5 and send a message.
+      const okPatch = await fetch(`${url}/api/chats/${chatId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-5-5" }),
+      });
+      expect(okPatch.status).toBe(200);
+
+      const send1 = (await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "hello" }),
+      }).then((r) => r.json())) as { assistantMessage: { provider?: string; model?: string | null } };
+      expect(send1.assistantMessage.provider).toBe("oar:claude");
+      expect(send1.assistantMessage.model).toBe("claude-opus-5-5");
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Switch to scripted mock on the next turn and confirm per-message history retains each reply's exact model.
+      await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "second", model: "scripted" }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const after = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
+        chats: ChatThread[];
+      };
+      const assistants = after.chats[0]!.messages.filter((m) => m.role === "assistant");
+      expect(assistants).toHaveLength(2);
+      expect(assistants[0]!.provider).toBe("oar:claude");
+      expect(assistants[0]!.model).toBe("claude-opus-5-5-resolved");
+      expect(assistants[0]!.reasoning).toBe("Planning interactive card...");
+      expect(typeof assistants[0]!.timing?.firstReasoningMs).toBe("number");
+      expect(typeof assistants[0]!.timing?.firstTokenMs).toBe("number");
+      expect(typeof assistants[0]!.timing?.totalMs).toBe("number");
+      expect(assistants[1]!.provider).toBe("scripted");
+      expect(assistants[1]!.model).toBeNull();
+      expect(requestedLog).toEqual(["claude-opus-5-5", "scripted"]);
+
+      // Verify reasoning offset deduplication helper.
+      const baseChats: WireChat[] = [
+        {
+          id: "c1",
+          title: "t",
+          designSystem: "pika",
+          messages: [{ id: "m1", role: "assistant", content: "", streaming: true, status: "streaming", createdAt: 1 }],
+          cardSnapshots: {},
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ];
+      const r1 = applyChatReasoning(baseChats, "c1", "m1", "Plan ", 0);
+      const r2 = applyChatReasoning(r1, "c1", "m1", "an UI", 2);
+      expect(r2[0]!.messages[0]!.reasoning).toBe("Plan UI");
+
+      // Verify deleting a chat invokes provider.releaseChat(chatId).
+      await fetch(`${url}/api/chats/${chatId}`, { method: "DELETE", headers });
+      expect(releasedChats).toEqual([chatId]);
+
+      // Verify OAR locked-down flags never bypass permissions and strip all built-in tools.
+      expect(OAR_CLAUDE_LOCKED_LAUNCH_ARGS).toEqual(["--permission-mode", "dontAsk", "--tools", ""]);
+      expect(OAR_CLAUDE_LOCKED_LAUNCH_ARGS).not.toContain("--dangerously-skip-permissions");
+
+      // Verify badge formatting helper.
+      expect(formatModelBadge("oar:claude", "claude-sonnet-5-5")).toEqual({
+        label: "claude-sonnet-5-5",
+        detail: "oar:claude · claude-sonnet-5-5",
+        isMock: false,
+      });
+      expect(formatModelBadge("scripted", null)).toEqual({
+        label: "scripted (mock)",
+        detail: "scripted · canned demo responses (no LLM)",
+        isMock: true,
+      });
+      expect(formatModelBadge(null, null)).toBeNull();
+    } finally {
+      await server.close();
+      expect(closedCount).toBe(1);
+    }
   });
 });

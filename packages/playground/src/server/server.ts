@@ -26,7 +26,7 @@ import {
 import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
 import { extractSproutSegment, parseMessageSegments } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";
-import type { DesignSystemId, ModelProvider, ProviderMessage, WakeTurnContext } from "./providers";
+import type { DesignSystemId, ModelOption, ModelProvider, ProviderMessage, WakeTurnContext } from "./providers";
 
 export const DEFAULT_CHAT_TITLE = "New chat";
 
@@ -41,12 +41,22 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Referrer-Policy": "no-referrer",
 };
 
+export interface MessageTiming {
+  firstReasoningMs?: number;
+  firstTokenMs?: number;
+  totalMs?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   author?: string;
   content: string;
+  reasoning?: string;
+  timing?: MessageTiming;
   designSystem?: DesignSystemId;
+  provider?: string;
+  model?: string | null;
   streaming?: boolean;
   status?: "streaming" | "done" | "stopped" | "error";
   delivery?: "stream" | "oneshot";
@@ -59,6 +69,8 @@ export interface ChatThread {
   id: string;
   title: string;
   designSystem: DesignSystemId;
+  /** Optional selected model option id for this chat (defaults to server default). */
+  model?: string;
   messages: ChatMessage[];
   cardSnapshots: Record<string, SharedSnapshot>;
   createdAt: number;
@@ -255,12 +267,43 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
   let nextChatSeq = 1;
   let nextMsgSeq = 1;
 
-  const createEmptyChat = (opts: { title?: string; designSystem?: DesignSystemId } = {}): ChatThread => {
+  const availableModels = (): readonly ModelOption[] => {
+    const listed = options.provider.listModels?.();
+    if (listed && listed.length > 0) return listed;
+    return [
+      {
+        id: options.provider.model ?? options.provider.name,
+        label: options.provider.name === "scripted" ? "Scripted (mock)" : (options.provider.model ?? options.provider.name),
+        provider: options.provider.name,
+        model: options.provider.model,
+        ...(options.provider.name === "scripted" ? { mock: true } : {}),
+      },
+    ];
+  };
+
+  const resolveRequestedModel = (
+    requested?: string | null,
+  ): { id: string; provider: string; model: string | null } | null => {
+    if (options.provider.resolveModel) {
+      return options.provider.resolveModel(requested);
+    }
+    const models = availableModels();
+    if (!requested) {
+      const def = models[0]!;
+      return { id: def.id, provider: def.provider, model: def.model };
+    }
+    const found = models.find((m) => m.id === requested || (m.model !== null && m.model === requested));
+    if (!found) return null;
+    return { id: found.id, provider: found.provider, model: found.model };
+  };
+
+  const createEmptyChat = (opts: { title?: string; designSystem?: DesignSystemId; model?: string } = {}): ChatThread => {
     const now = Date.now();
     const chat: ChatThread = {
       id: `c${nextChatSeq++}`,
       title: opts.title?.trim() || DEFAULT_CHAT_TITLE,
-      designSystem: opts.designSystem ?? "raft-ui",
+      designSystem: opts.designSystem ?? "pika",
+      ...(opts.model ? { model: opts.model } : {}),
       messages: [],
       cardSnapshots: createEmptySnapshotsMap(),
       createdAt: now,
@@ -287,10 +330,15 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       if (Array.isArray(saved.chats)) {
         for (const c of saved.chats) {
           if (!c || typeof c.id !== "string") continue;
+          const restoredModel =
+            typeof c.model === "string" && c.model.trim() && resolveRequestedModel(c.model.trim())
+              ? resolveRequestedModel(c.model.trim())!.id
+              : undefined;
           chats.set(c.id, {
             id: c.id,
             title: typeof c.title === "string" && c.title.trim() ? c.title : DEFAULT_CHAT_TITLE,
             designSystem: normalizeDesignSystem(c.designSystem),
+            ...(restoredModel ? { model: restoredModel } : {}),
             messages: sanitizeMessages(c.messages),
             cardSnapshots: sanitizeCardSnapshots(c.cardSnapshots),
             createdAt: typeof c.createdAt === "number" ? c.createdAt : Date.now(),
@@ -452,6 +500,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       wake?: WakeTurnContext;
       delivery?: "stream" | "oneshot";
       designSystem?: DesignSystemId;
+      model?: string;
     } = {},
   ): ChatMessage => {
     activeAborts.get(chat.id)?.abort();
@@ -459,12 +508,20 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     activeAborts.set(chat.id, ac);
     const delivery = opts.delivery === "oneshot" ? "oneshot" : "stream";
     const designSystem = opts.designSystem ?? chat.designSystem;
+    const requestedModel = opts.model ?? chat.model ?? null;
+    const initialModel = resolveRequestedModel(requestedModel) ?? {
+      id: options.provider.model ?? options.provider.name,
+      provider: options.provider.name,
+      model: options.provider.model,
+    };
     const now = Date.now();
     const msg: ChatMessage = {
       id: `m${nextMsgSeq++}`,
       role: "assistant",
       content: "",
       designSystem,
+      provider: initialModel.provider,
+      model: initialModel.model,
       streaming: true,
       status: "streaming",
       delivery,
@@ -488,17 +545,45 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       createEmptySnapshotsMap(),
       chat.cardSnapshots,
     );
+    const turnStartMs = Date.now();
 
     void (async () => {
       try {
         await options.provider.runTurn({
+          chatId: chat.id,
           messages: historySnapshot,
           cardSnapshots: snapshotsCopy,
           designSystem,
+          requestedModel: initialModel.id,
           wake: opts.wake,
           signal: ac.signal,
+          onModelResolved: (info) => {
+            if (!chats.has(chat.id)) return;
+            if (msg.provider !== info.provider || msg.model !== info.model) {
+              msg.provider = info.provider;
+              msg.model = info.model;
+              broadcast({ type: "message", chatId: chat.id, message: msg });
+              persist();
+            }
+          },
+          onReasoning: (delta) => {
+            if (!delta || !chats.has(chat.id)) return;
+            if (!msg.timing) msg.timing = {};
+            if (msg.timing.firstReasoningMs === undefined) {
+              msg.timing.firstReasoningMs = Date.now() - turnStartMs;
+            }
+            const offset = msg.reasoning?.length ?? 0;
+            msg.reasoning = (msg.reasoning ?? "") + delta;
+            if (delivery === "stream") {
+              broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset, delta });
+            }
+          },
           onChunk: (chunk) => {
             if (!chats.has(chat.id)) return;
+            if (!msg.timing) msg.timing = {};
+            if (msg.timing.firstTokenMs === undefined) {
+              msg.timing.firstTokenMs = Date.now() - turnStartMs;
+            }
             const offset = msg.content.length;
             msg.content += chunk;
             if (delivery === "stream") {
@@ -526,6 +611,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         }
       } finally {
         msg.streaming = false;
+        msg.timing = { ...(msg.timing ?? {}), totalMs: Date.now() - turnStartMs };
         chat.updatedAt = Date.now();
         if (chats.has(chat.id)) {
           broadcast({
@@ -535,6 +621,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             status: msg.status,
             error: msg.error,
             content: msg.content,
+            reasoning: msg.reasoning,
+            timing: msg.timing,
           });
           persist();
         }
@@ -566,6 +654,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           chats: sortedChats(),
           provider: options.provider.name,
           model: options.provider.model,
+          models: availableModels(),
         });
       }
 
@@ -573,11 +662,17 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         try {
           const raw = await readBody(req);
           const body = raw.trim()
-            ? (JSON.parse(raw) as { title?: string; designSystem?: unknown })
+            ? (JSON.parse(raw) as { title?: string; designSystem?: unknown; model?: unknown })
             : {};
           const title = typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 60) : DEFAULT_CHAT_TITLE;
           const designSystem = normalizeDesignSystem(body.designSystem);
-          const chat = createEmptyChat({ title, designSystem });
+          let selectedModel: string | undefined;
+          if (typeof body.model === "string" && body.model.trim()) {
+            const resolved = resolveRequestedModel(body.model.trim());
+            if (!resolved) return json(res, 400, { error: "Unsupported model" });
+            selectedModel = resolved.id;
+          }
+          const chat = createEmptyChat({ title, designSystem, model: selectedModel });
           broadcast({ type: "chat_created", chat });
           persist();
           return json(res, 201, { chat });
@@ -594,12 +689,23 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
         if (req.method === "PATCH") {
           try {
-            const body = JSON.parse(await readBody(req)) as { title?: string; designSystem?: unknown };
+            const body = JSON.parse(await readBody(req)) as { title?: string; designSystem?: unknown; model?: unknown };
             if (typeof body.title === "string" && body.title.trim()) {
               chat.title = body.title.trim().slice(0, 60);
             }
             if (body.designSystem !== undefined) {
               chat.designSystem = normalizeDesignSystem(body.designSystem);
+            }
+            if (body.model !== undefined) {
+              if (body.model === null || body.model === "") {
+                delete chat.model;
+              } else if (typeof body.model === "string") {
+                const resolved = resolveRequestedModel(body.model.trim());
+                if (!resolved) return json(res, 400, { error: "Unsupported model" });
+                chat.model = resolved.id;
+              } else {
+                return json(res, 400, { error: "Unsupported model" });
+              }
             }
             chat.updatedAt = Date.now();
             broadcast({ type: "chat_updated", chat });
@@ -613,6 +719,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         if (req.method === "DELETE") {
           activeAborts.get(chatId)?.abort();
           activeAborts.delete(chatId);
+          options.provider.releaseChat?.(chatId);
           chats.delete(chatId);
           const replacementChat = chats.size === 0 ? createEmptyChat({ designSystem: chat.designSystem }) : undefined;
           broadcast({ type: "chat_deleted", chatId, replacementChat });
@@ -632,9 +739,17 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             author?: string;
             delivery?: "stream" | "oneshot";
             designSystem?: unknown;
+            model?: unknown;
           };
           const text = typeof body.text === "string" ? body.text.trim() : "";
           if (!text) return json(res, 400, { error: "Missing text" });
+          let selectedModel = chat.model;
+          if (typeof body.model === "string" && body.model.trim()) {
+            const resolved = resolveRequestedModel(body.model.trim());
+            if (!resolved) return json(res, 400, { error: "Unsupported model" });
+            selectedModel = resolved.id;
+            chat.model = resolved.id;
+          }
           const author = typeof body.author === "string" && body.author.trim() ? body.author.trim().slice(0, 40) : "You";
           const designSystem = body.designSystem !== undefined ? normalizeDesignSystem(body.designSystem) : chat.designSystem;
           chat.designSystem = designSystem;
@@ -657,7 +772,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           if (titleChanged) broadcast({ type: "chat_updated", chat });
           broadcast({ type: "message", chatId: chat.id, message: userMsg });
           persist();
-          const assistantMsg = startAssistantTurn(chat, { delivery: body.delivery, designSystem });
+          const assistantMsg = startAssistantTurn(chat, { delivery: body.delivery, designSystem, model: selectedModel });
           return json(res, 202, {
             ok: true,
             chatId: chat.id,
@@ -863,6 +978,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             chats: sortedChats(),
             provider: options.provider.name,
             model: options.provider.model,
+            models: availableModels(),
           }),
         );
       }
@@ -911,6 +1027,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       for (const ac of activeAborts.values()) ac.abort();
       activeAborts.clear();
       for (const ws of clients) ws.close();
+      await options.provider.close?.().catch(() => {});
       await flushPersist();
       await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
     },

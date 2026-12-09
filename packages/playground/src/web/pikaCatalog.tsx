@@ -36,7 +36,7 @@ import {
   TabsList,
   Text,
 } from "@pika-lab/react";
-import type { ThemeMode } from "@pika-lab/react";
+import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
 import type { VNodeCatalogPolicy } from "@sprout/protocol";
 import { useSproutSurface } from "@sprout/react/static";
@@ -78,13 +78,15 @@ const PIKA_THEME_BRIDGE: CSSProperties = {
 
 export function PikaSurfaceHost({
   children,
+  theme,
   themeMode,
 }: {
   children?: ReactNode;
+  theme?: PikaTheme;
   themeMode?: ThemeMode;
 }): ReactNode {
   return (
-    <ConfigProvider themeMode={themeMode}>
+    <ConfigProvider theme={theme} themeMode={themeMode}>
       <div className="sprout-pika-host" style={PIKA_THEME_BRIDGE}>
         {children}
       </div>

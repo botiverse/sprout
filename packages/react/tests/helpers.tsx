@@ -130,18 +130,20 @@ export const TEST_COMPONENTS: SproutComponentRegistry = {
     ),
     Popover: ({
       title,
-      slots,
+      trigger,
+      content,
       "data-testid": tid,
     }: {
       title?: string;
-      slots?: Record<string, ReactNode>;
+      trigger?: ReactNode;
+      content?: ReactNode;
       "data-testid"?: string;
     }) => (
       <div data-testid={tid}>
-        <div data-slot="trigger">{slots?.trigger}</div>
+        <div data-slot="trigger">{trigger}</div>
         <div data-slot="content">
           {title}
-          {slots?.content}
+          {content}
         </div>
       </div>
     ),

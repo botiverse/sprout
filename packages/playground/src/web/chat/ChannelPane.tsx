@@ -58,8 +58,8 @@ import type { SproutViewHandle } from "@sprout/react/view";
 import { parseMessageSegments } from "../../shared/parseMessage";
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
-import { StickToEnd } from "./chatSync";
-import type { WireChat, WireMessage } from "./chatSync";
+import { StickToEnd, formatModelBadge } from "./chatSync";
+import type { ModelBadgeInfo, WireChat, WireMessage } from "./chatSync";
 import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
@@ -72,7 +72,7 @@ const SUGGESTIONS = [
   "Recommend useful Kaze skills",
 ] as const;
 
-const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
+const DS_OPTIONS: readonly DesignSystemId[] = ["pika", "raft-ui", "open"];
 const EMPTY_MESSAGES: readonly WireMessage[] = [];
 const EMPTY_CARD_SNAPSHOTS: Record<string, SharedSnapshot> = {};
 
@@ -84,6 +84,7 @@ function SproutCardBlock({
   surfaceId,
   source,
   designSystem,
+  modelBadge,
   building,
   tolerantStreaming,
   actor,
@@ -96,6 +97,7 @@ function SproutCardBlock({
   surfaceId: string;
   source: string;
   designSystem: DesignSystemId;
+  modelBadge: ModelBadgeInfo | null;
   building: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
@@ -214,6 +216,7 @@ function SproutCardBlock({
             <ChevronIcon width={12} height={12} className="chat-details-chevron" />
             <span>
               Details · {dsMeta.badge}
+              {modelBadge ? ` · ${modelBadge.label}` : ""}
               {frame ? ` · ${frame.stats.nodes} nodes · rev ${frame.revision}` : ""}
               {diagnostics.length > 0 ? ` · ${diagnostics.length} notice${diagnostics.length === 1 ? "" : "s"}` : ""}
             </span>
@@ -226,6 +229,12 @@ function SproutCardBlock({
                   {dsMeta.label} ({dsMeta.subtitle})
                 </dd>
               </div>
+              {modelBadge ? (
+                <div>
+                  <dt>Model</dt>
+                  <dd>{modelBadge.detail}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt>Surface</dt>
                 <dd>{surfaceId}</dd>
@@ -347,7 +356,23 @@ export function ChannelPane({
     [effectivePreset],
   );
   const chatId = chat?.id ?? "";
-  const designSystem: DesignSystemId = chat?.designSystem ?? "raft-ui";
+  const designSystem: DesignSystemId = chat?.designSystem ?? "pika";
+  const activeModelEntry = useMemo(() => {
+    const models = client.conn.models;
+    if (chat?.model) {
+      const found = models.find((opt) => opt.id === chat.model || opt.model === chat.model);
+      if (found) return found;
+    }
+    return models[0] ?? null;
+  }, [chat?.model, client.conn.models]);
+  const activeModelBadge = useMemo(
+    () =>
+      formatModelBadge(
+        activeModelEntry ? activeModelEntry.provider : client.conn.provider,
+        activeModelEntry ? activeModelEntry.model : client.conn.model,
+      ),
+    [activeModelEntry, client.conn.model, client.conn.provider],
+  );
   const messages = chat?.messages ?? EMPTY_MESSAGES;
   const cardSnapshots = chat?.cardSnapshots ?? EMPTY_CARD_SNAPSHOTS;
 
@@ -468,6 +493,8 @@ export function ChannelPane({
           role: "assistant",
           content: "",
           designSystem,
+          provider: activeModelEntry?.provider ?? client.conn.provider ?? undefined,
+          model: activeModelEntry ? activeModelEntry.model : client.conn.model,
           streaming: true,
           status: "streaming",
           delivery: streaming ? "stream" : "oneshot",
@@ -480,6 +507,7 @@ export function ChannelPane({
           author: actorName,
           delivery: streaming ? "stream" : "oneshot",
           designSystem,
+          ...(chat?.model ? { model: chat.model } : {}),
         });
         setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
         scrollToEnd();
@@ -493,7 +521,20 @@ export function ChannelPane({
         setSending(false);
       }
     },
-    [actorName, busy, chatId, client, designSystem, messages.length, scrollToEnd, sending, streaming, token],
+    [
+      activeModelEntry,
+      actorName,
+      busy,
+      chat?.model,
+      chatId,
+      client,
+      designSystem,
+      messages.length,
+      scrollToEnd,
+      sending,
+      streaming,
+      token,
+    ],
   );
 
   const handleDraftFromSurface = useCallback((text: string) => {
@@ -606,6 +647,7 @@ export function ChannelPane({
               }
 
               const open = Boolean(m.streaming);
+              const msgModelBadge = formatModelBadge(m.provider, m.model);
               const segments = parseMessageSegments(m.content);
               const proseAll = segments.filter((s) => s.kind === "text").map((s) => s.content).join("\n").trim();
               const statusWord = open
@@ -633,6 +675,20 @@ export function ChannelPane({
                         <MessageItemSender>Sprout agent</MessageItemSender>
                         <MessageItemSenderBadges>
                           <Badge appearance="outline">agent</Badge>
+                          {msgModelBadge ? (
+                            <Badge
+                              appearance="outline"
+                              className={
+                                msgModelBadge.isMock
+                                  ? "chat-model-badge chat-model-badge--mock"
+                                  : "chat-model-badge"
+                              }
+                              title={msgModelBadge.detail}
+                              data-testid="message-model-badge"
+                            >
+                              {msgModelBadge.label}
+                            </Badge>
+                          ) : null}
                         </MessageItemSenderBadges>
                       </MessageItemSenderGroup>
                       <MessageItemTime dateTime={new Date(m.createdAt).toISOString()} title={fullDate.format(m.createdAt)}>
@@ -679,7 +735,8 @@ export function ChannelPane({
                               key={`${chatId}-${m.id}-${idx}`}
                               surfaceId={`${m.id}-${idx}`}
                               source={seg.content}
-                              designSystem={m.designSystem ?? "raft-ui"}
+                              designSystem={m.designSystem ?? "pika"}
+                              modelBadge={msgModelBadge}
                               building={open && !seg.closed}
                               tolerantStreaming={open}
                               actor={actor}
@@ -689,7 +746,7 @@ export function ChannelPane({
                                 const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
                                   op,
                                   actor: { ...actor, name: actorName },
-                                  designSystem: m.designSystem ?? "raft-ui",
+                                  designSystem: m.designSystem ?? "pika",
                                 });
                                 if (res.ok && res.wakeMessage) {
                                   stickRef.current.stuck = true;
@@ -850,11 +907,12 @@ export function ChannelPane({
                 <AlertIcon width={12} height={12} />
                 Reconnecting to playground server…
               </>
-            ) : client.conn.provider === "scripted" ? (
-              <span>Scripted V2 server (no model): try asking for a lunch poll or CSS Grid latency dashboard.</span>
+            ) : activeModelBadge?.isMock ? (
+              <span>Scripted V2 mock (no LLM): try asking for a lunch poll, checklist, skills, or latency dashboard.</span>
             ) : (
               <span>
                 Enter to send · Shift+Enter for a new line · {DESIGN_SYSTEM_META[designSystem].label}
+                {activeModelBadge ? ` · ${activeModelBadge.label}` : ""}
                 {streaming ? "" : " · one-shot"}
               </span>
             )}

@@ -33,12 +33,13 @@ import type { AnonymityMode } from "@sprout/protocol";
 import { DESIGN_SYSTEM_META } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { ChannelPane } from "./ChannelPane";
+import { formatModelBadge } from "./chatSync";
 import { ChatIcon, EditIcon, PlusIcon, TrashIcon } from "./icons";
 import { usePlaygroundClient } from "./usePlaygroundClient";
 import type { ConnectionInfo } from "./usePlaygroundClient";
 import "./chat.css";
 
-const DESIGN_SYSTEMS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
+const DESIGN_SYSTEMS: readonly DesignSystemId[] = ["pika", "raft-ui", "open"];
 const DS_SHORT: Record<DesignSystemId, string> = {
   "raft-ui": "Raft",
   pika: "Pika",
@@ -59,10 +60,13 @@ function useMedia(query: string): boolean {
   return matches;
 }
 
-function statusMeta(conn: ConnectionInfo | null): { presence: "online" | "busy" | "error" | "offline"; text: string } {
+function statusMeta(
+  conn: ConnectionInfo | null,
+  activeModelLabel?: string | null,
+): { presence: "online" | "busy" | "error" | "offline"; text: string } {
   if (!conn || !conn.hasToken) return { presence: "offline", text: "no access token" };
   if (conn.link === "live") {
-    const label = conn.provider === "scripted" ? "scripted" : (conn.model ?? conn.provider ?? "live");
+    const label = activeModelLabel ?? (conn.provider === "scripted" ? "scripted (mock)" : (conn.model ?? conn.provider ?? "live"));
     return { presence: "online", text: `connected · ${label}` };
   }
   if (conn.link === "connecting") return { presence: "busy", text: "connecting…" };
@@ -121,16 +125,36 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   }, [client.chats, selectedChatId]);
 
   const activeChatId = activeChat?.id ?? "";
-  const activeDs: DesignSystemId = activeChat?.designSystem ?? "raft-ui";
+  const activeDs: DesignSystemId = activeChat?.designSystem ?? "pika";
   const dsMeta = DESIGN_SYSTEM_META[activeDs];
-  const line = statusMeta(client.conn);
+  const models = client.conn.models;
+  const activeModelOption = useMemo(() => {
+    if (activeChat?.model) {
+      const found = models.find((m) => m.id === activeChat.model || m.model === activeChat.model);
+      if (found) return found;
+    }
+    return models[0] ?? null;
+  }, [activeChat?.model, models]);
+  const activeModelId = activeModelOption?.id ?? activeChat?.model ?? "";
+  const activeModelBadge = useMemo(
+    () =>
+      formatModelBadge(
+        activeModelOption ? activeModelOption.provider : client.conn.provider,
+        activeModelOption ? activeModelOption.model : client.conn.model,
+      ),
+    [activeModelOption, client.conn.model, client.conn.provider],
+  );
+  const line = statusMeta(client.conn, activeModelBadge?.label);
 
   useEffect(() => {
     setEditingTitle(false);
   }, [activeChatId]);
 
   const handleNewChat = async () => {
-    const created = await client.createChat({ designSystem: activeDs });
+    const created = await client.createChat({
+      designSystem: activeDs,
+      ...(activeModelId ? { model: activeModelId } : {}),
+    });
     if (created) {
       setSelectedChatId(created.id);
       setFocusSeq((n) => n + 1);
@@ -155,6 +179,11 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   const handleChangeDesignSystem = (ds: DesignSystemId) => {
     if (!activeChatId || ds === activeDs) return;
     void client.updateChat(activeChatId, { designSystem: ds });
+  };
+
+  const handleChangeModel = (modelId: string) => {
+    if (!activeChatId || !modelId || modelId === activeModelId) return;
+    void client.updateChat(activeChatId, { model: modelId });
   };
 
   const commitTitle = () => {
@@ -249,7 +278,7 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                     <span className="chat-status-text">{line.text}</span>
                     {client.conn.link === "live" ? <span className="chat-status-transport">· live</span> : null}
                   </div>
-                  {client.conn.link === "live" && client.conn.provider === "scripted" ? (
+                  {client.conn.link === "live" && activeModelBadge?.isMock ? (
                     <div className="chat-status-note">no model: canned answers only</div>
                   ) : null}
                   <div className="chat-foot-links">
@@ -311,6 +340,24 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                         ))}
                       </div>
                     </div>
+                    {models.length > 0 ? (
+                      <div className="chat-mobile-section">
+                        <div className="chat-mobile-label">Model</div>
+                        <select
+                          aria-label="Model"
+                          className="chat-role-select"
+                          value={activeModelId}
+                          disabled={!activeChatId || !token || models.length <= 1}
+                          onChange={(e) => handleChangeModel(e.target.value)}
+                        >
+                          {models.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : null}
                     <div className="chat-mobile-section" style={{ flex: 1, overflowY: "auto" }}>
                       <div className="chat-mobile-label">Chats ({client.chats.length})</div>
                       <div className="chat-list">
@@ -421,6 +468,39 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                   <span className="chat-header-status" title={line.text}>
                     <Status presence={line.presence} size="sm" role="img" aria-label={line.text} />
                   </span>
+
+                  {models.length > 1 ? (
+                    <div className="chat-header-model-wrap" title={activeModelBadge?.detail ?? line.text}>
+                      <Status presence={line.presence} size="sm" aria-hidden />
+                      <select
+                        aria-label="Active model"
+                        className="chat-model-select"
+                        data-testid="model-select"
+                        value={activeModelId}
+                        disabled={!activeChatId || !token}
+                        onChange={(e) => handleChangeModel(e.target.value)}
+                      >
+                        {models.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : activeModelBadge ? (
+                    <span
+                      className={
+                        activeModelBadge.isMock
+                          ? "chat-header-model chat-header-model--mock"
+                          : "chat-header-model"
+                      }
+                      title={activeModelBadge.detail}
+                      data-testid="header-model-pill"
+                    >
+                      <Status presence={line.presence} size="sm" aria-hidden />
+                      <span className="truncate">{activeModelBadge.label}</span>
+                    </span>
+                  ) : null}
 
                   <div className="chat-ds-segmented" role="group" aria-label="Host Design System">
                     {DESIGN_SYSTEMS.map((id) => (

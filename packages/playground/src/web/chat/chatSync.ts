@@ -5,12 +5,59 @@ import type { SharedSnapshot } from "@sprout/protocol";
 
 export type ChatDesignSystemId = "raft-ui" | "pika" | "open";
 
+export interface ModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly model: string | null;
+  readonly mock?: boolean;
+}
+
+export interface ModelBadgeInfo {
+  readonly label: string;
+  readonly detail: string;
+  readonly isMock: boolean;
+}
+
+/**
+ * Formats a concise human-readable model badge for chat headers, message author lines,
+ * and card inspection panels so users can distinguish live LLM output from scripted mocks.
+ */
+export function formatModelBadge(provider?: string | null, model?: string | null): ModelBadgeInfo | null {
+  const cleanProvider = typeof provider === "string" ? provider.trim() : "";
+  const cleanModel = typeof model === "string" ? model.trim() : "";
+  if (cleanModel) {
+    return {
+      label: cleanModel,
+      detail: cleanProvider ? `${cleanProvider} · ${cleanModel}` : cleanModel,
+      isMock: false,
+    };
+  }
+  if (cleanProvider === "scripted") {
+    return {
+      label: "scripted (mock)",
+      detail: "scripted · canned demo responses (no LLM)",
+      isMock: true,
+    };
+  }
+  if (cleanProvider) {
+    return {
+      label: cleanProvider,
+      detail: cleanProvider,
+      isMock: false,
+    };
+  }
+  return null;
+}
+
 export interface WireMessage {
   id: string;
   role: "user" | "assistant";
   author?: string;
   content: string;
   designSystem?: ChatDesignSystemId;
+  provider?: string;
+  model?: string | null;
   streaming?: boolean;
   status?: "streaming" | "done" | "stopped" | "error";
   delivery?: "stream" | "oneshot";
@@ -23,6 +70,7 @@ export interface WireChat {
   id: string;
   title: string;
   designSystem: ChatDesignSystemId;
+  model?: string;
   messages: WireMessage[];
   cardSnapshots: Record<string, SharedSnapshot>;
   createdAt: number;
@@ -33,6 +81,7 @@ export interface ServerSnapshot {
   chats: WireChat[];
   provider: string;
   model: string | null;
+  models?: readonly ModelOption[];
 }
 
 function isTerminal(msg: WireMessage): boolean {
@@ -48,6 +97,8 @@ function sameMessage(a: WireMessage, b: WireMessage): boolean {
     a.status === b.status &&
     a.error === b.error &&
     a.designSystem === b.designSystem &&
+    a.provider === b.provider &&
+    a.model === b.model &&
     a.author === b.author
   );
 }
@@ -171,6 +222,7 @@ export function mergeChatsSnapshot(
     if (
       held.title === incoming.title &&
       held.designSystem === incoming.designSystem &&
+      held.model === incoming.model &&
       held.updatedAt === incoming.updatedAt &&
       nextMessages === held.messages &&
       snapsSame

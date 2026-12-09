@@ -15,8 +15,31 @@ import type { SharedSnapshot } from "@sprout/protocol";
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
 export function normalizeDesignSystem(raw: unknown): DesignSystemId {
-  return raw === "pika" || raw === "open" ? raw : "raft-ui";
+  return raw === "raft-ui" || raw === "open" ? raw : "pika";
 }
+
+export interface ModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly model: string | null;
+  readonly mock?: boolean;
+}
+
+/**
+ * Locked-down CLI flags for OAR Claude sessions:
+ * disables interactive bypass (`--dangerously-skip-permissions`) in favor of `dontAsk`
+ * and strips every built-in tool (`--tools ""`) so public playground sessions are strictly text-only.
+ */
+export const OAR_CLAUDE_LOCKED_LAUNCH_ARGS = ["--permission-mode", "dontAsk", "--tools", ""] as const;
+
+export const OAR_ANTIGRAVITY_SANDBOX_LAUNCH_ARGS = [
+  "--sandbox",
+  "--include-default-customizations=false",
+] as const;
+
+const OAR_NO_TOOLS_GUARD_TEXT =
+  "STRICT PLAYGROUND RULE: You are a pure text and Sprout UI generator. Never call any tools, shell commands, file operations, or web searches. Reply directly with prose and optional ```sprout blocks only.";
 
 export interface ProviderMessage {
   role: "user" | "assistant";
@@ -35,14 +58,22 @@ export interface TurnContext {
   messages: readonly ProviderMessage[];
   cardSnapshots: Readonly<Record<string, SharedSnapshot>>;
   designSystem: DesignSystemId;
+  /** Optional model option id requested for this turn (validated by provider). */
+  requestedModel?: string | null;
   wake?: WakeTurnContext;
   signal: AbortSignal;
   onChunk(text: string): void;
+  /** Invoked once the underlying runtime confirms the active provider & model id. */
+  onModelResolved?(info: { provider: string; model: string | null }): void;
 }
 
 export interface ModelProvider {
   readonly name: string;
   readonly model: string | null;
+  /** Selectable models exposed to the Playground UI and accepted as server-side overrides. */
+  listModels?(): readonly ModelOption[];
+  /** Validate and resolve a requested model option id; returns null if unsupported. */
+  resolveModel?(requestedId?: string | null): { provider: string; model: string | null; id: string } | null;
   runTurn(ctx: TurnContext): Promise<void>;
 }
 
@@ -462,7 +493,19 @@ export class ScriptedProvider implements ModelProvider {
   readonly model = null;
   constructor(private readonly delayMs = 12, private readonly chunkSize = 18) {}
 
+  listModels(): readonly ModelOption[] {
+    return [{ id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true }];
+  }
+
+  resolveModel(requestedId?: string | null): { provider: string; model: string | null; id: string } | null {
+    if (!requestedId || requestedId === "scripted") {
+      return { id: "scripted", provider: "scripted", model: null };
+    }
+    return null;
+  }
+
   async runTurn(ctx: TurnContext): Promise<void> {
+    ctx.onModelResolved?.({ provider: this.name, model: null });
     let reply: string;
     if (ctx.wake) {
       reply = `Wake triggered on \`${ctx.wake.state}\` by ${ctx.wake.actor}.\n\nCurrent summary:\n\n\`\`\`text\n${ctx.wake.summary || "(empty)"}\n\`\`\``;
@@ -501,6 +544,17 @@ export class AnthropicProvider implements ModelProvider {
     private readonly maxTokens = 8192,
   ) {}
 
+  listModels(): readonly ModelOption[] {
+    return [{ id: this.model, label: this.model, provider: this.name, model: this.model }];
+  }
+
+  resolveModel(requestedId?: string | null): { provider: string; model: string | null; id: string } | null {
+    if (!requestedId || requestedId === this.model) {
+      return { id: this.model, provider: this.name, model: this.model };
+    }
+    return null;
+  }
+
   private getClient() {
     if (!this.clientPromise) {
       this.clientPromise = import("@anthropic-ai/sdk").then(
@@ -512,6 +566,7 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   async runTurn(ctx: TurnContext): Promise<void> {
+    ctx.onModelResolved?.({ provider: this.name, model: this.model });
     const client = await this.getClient();
     const messages = ctx.messages.map((m) => ({ role: m.role, content: m.content }));
     if (ctx.wake) {
@@ -529,36 +584,221 @@ export class AnthropicProvider implements ModelProvider {
   }
 }
 
+export interface OarProviderOptions {
+  readonly model: string;
+  readonly runtimeName?: "claude" | "antigravity";
+  readonly effort?: string;
+  /** Include a `scripted` mock entry in `listModels()` so users can switch to deterministic canned output. Default true. */
+  readonly includeScriptedFallback?: boolean;
+}
+
 export class OarProvider implements ModelProvider {
-  readonly name = "oar";
-  constructor(readonly model: string, private readonly runtimeName: "claude" | "antigravity" = "claude") {}
+  readonly name: string;
+  private activeDefaultModel: string;
+  private readonly runtimeName: "claude" | "antigravity";
+  private readonly effort: string | undefined;
+  private readonly includeScriptedFallback: boolean;
+  private readonly scriptedFallback = new ScriptedProvider(12);
+  private catalog: ModelOption[];
+  private discovered = false;
+  private readonly effortLevelsByModel = new Map<string, readonly string[]>();
+
+  constructor(modelOrOptions: string | OarProviderOptions, runtimeName: "claude" | "antigravity" = "claude") {
+    const opts: OarProviderOptions =
+      typeof modelOrOptions === "string" ? { model: modelOrOptions, runtimeName } : modelOrOptions;
+    this.runtimeName = opts.runtimeName ?? "claude";
+    this.name = `oar:${this.runtimeName}`;
+    this.activeDefaultModel = opts.model;
+    this.effort = opts.effort;
+    this.includeScriptedFallback = opts.includeScriptedFallback !== false;
+    this.catalog = this.buildFallbackCatalog();
+  }
+
+  get model(): string {
+    return this.activeDefaultModel;
+  }
+
+  private buildFallbackCatalog(): ModelOption[] {
+    const out: ModelOption[] = [
+      {
+        id: this.activeDefaultModel,
+        label: this.activeDefaultModel,
+        provider: this.name,
+        model: this.activeDefaultModel,
+      },
+    ];
+    if (this.includeScriptedFallback) {
+      out.push({ id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true });
+    }
+    return out;
+  }
+
+  /**
+   * Probes the installed OAR runtime once at startup to populate the allowlisted model catalog
+   * and resolve any short alias (e.g. `sonnet` -> `claude-sonnet-5-5`).
+   */
+  async discoverModels(): Promise<readonly ModelOption[]> {
+    const oar = await import("@botiverse/oar");
+    const runtime = this.runtimeName === "antigravity" ? oar.antigravityRuntime : oar.claudeRuntime;
+    const install = await runtime.installation();
+    if (install.kind !== "available") {
+      throw new Error(`OAR runtime "${this.runtimeName}" unavailable`);
+    }
+    const listed = await runtime.listModels(install);
+    if (listed.kind !== "ok" || !Array.isArray(listed.models) || listed.models.length === 0) {
+      this.catalog = this.buildFallbackCatalog();
+      return this.catalog;
+    }
+
+    const byResolved = new Map<string, { option: ModelOption; effortLevels?: readonly string[] }>();
+    let resolvedDefault: string | null = null;
+    for (const entry of listed.models as readonly {
+      id: string;
+      resolvedId?: string;
+      displayName?: string;
+      effortLevels?: readonly string[];
+    }[]) {
+      const canonical = entry.resolvedId ?? entry.id;
+      if (entry.id === this.activeDefaultModel || canonical === this.activeDefaultModel) {
+        resolvedDefault = canonical;
+      }
+      if (entry.id === "default" && byResolved.has(canonical)) continue;
+      const existing = byResolved.get(canonical);
+      const label =
+        entry.displayName && entry.displayName !== "Default (recommended)"
+          ? `${entry.displayName} (${canonical})`
+          : canonical;
+      if (!existing || entry.id !== "default") {
+        byResolved.set(canonical, {
+          option: { id: canonical, label, provider: this.name, model: canonical },
+          effortLevels: entry.effortLevels,
+        });
+      }
+    }
+
+    if (resolvedDefault) {
+      this.activeDefaultModel = resolvedDefault;
+    } else if (!byResolved.has(this.activeDefaultModel)) {
+      const first = byResolved.keys().next().value;
+      if (first) this.activeDefaultModel = first;
+    }
+
+    this.effortLevelsByModel.clear();
+    const options: ModelOption[] = [];
+    const defaultEntry = byResolved.get(this.activeDefaultModel);
+    if (defaultEntry) {
+      options.push(defaultEntry.option);
+      if (defaultEntry.effortLevels) this.effortLevelsByModel.set(defaultEntry.option.id, defaultEntry.effortLevels);
+    }
+    for (const [id, item] of byResolved.entries()) {
+      if (id === this.activeDefaultModel) continue;
+      options.push(item.option);
+      if (item.effortLevels) this.effortLevelsByModel.set(id, item.effortLevels);
+    }
+    if (this.includeScriptedFallback) {
+      options.push({ id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true });
+    }
+    this.catalog = options;
+    this.discovered = true;
+    return this.catalog;
+  }
+
+  listModels(): readonly ModelOption[] {
+    return this.catalog;
+  }
+
+  resolveModel(requestedId?: string | null): { provider: string; model: string | null; id: string } | null {
+    if (!requestedId) {
+      return { id: this.activeDefaultModel, provider: this.name, model: this.activeDefaultModel };
+    }
+    const found = this.catalog.find((m) => m.id === requestedId || (m.model !== null && m.model === requestedId));
+    if (!found) return null;
+    return { id: found.id, provider: found.provider, model: found.model };
+  }
 
   async runTurn(ctx: TurnContext): Promise<void> {
+    const resolved = this.resolveModel(ctx.requestedModel);
+    if (!resolved) {
+      throw new Error(`Unsupported model "${ctx.requestedModel ?? ""}"`);
+    }
+    if (resolved.provider === "scripted") {
+      ctx.onModelResolved?.({ provider: "scripted", model: null });
+      return this.scriptedFallback.runTurn(ctx);
+    }
+
+    const effectiveModel = resolved.model ?? this.activeDefaultModel;
     const oar = await import("@botiverse/oar");
     const runtime = this.runtimeName === "antigravity" ? oar.antigravityRuntime : oar.claudeRuntime;
     const install = await runtime.installation();
     if (install.kind !== "available") throw new Error(`OAR runtime "${this.runtimeName}" unavailable`);
-    const promptLines = [
-      buildSystemPrompt(ctx.designSystem),
-      "",
-      "--- Conversation ---",
-      ...ctx.messages.slice(-8).map((m) => `${m.role}: ${m.content}`),
-    ];
+
+    const systemPrompt = buildSystemPrompt(ctx.designSystem);
+    const recent = ctx.messages.slice(-8);
+    const historyLines = recent.map((m) => `${m.role}: ${m.content}`);
     if (ctx.wake) {
-      promptLines.push(ctx.wake.inboundText);
+      historyLines.push(ctx.wake.inboundText);
     }
+
     // P0-18: Run OAR in an isolated empty temp directory so repo files are never exposed.
     const isolatedCwd = mkdtempSync(join(tmpdir(), "sprout-oar-"));
-    const session = await runtime.session(install, {
-      model: this.model,
-      cwd: isolatedCwd,
-    });
+    const supportedEfforts = this.effortLevelsByModel.get(effectiveModel);
+    const selectedEffort =
+      this.effort && (this.discovered ? Boolean(supportedEfforts?.includes(this.effort)) : true)
+        ? this.effort
+        : undefined;
+
+    const session =
+      this.runtimeName === "claude"
+        ? await oar.claudeRuntime.session(install, {
+            model: effectiveModel,
+            cwd: isolatedCwd,
+            userConfiguration: "exclude",
+            systemPrompt,
+            launchArgs: [...OAR_CLAUDE_LOCKED_LAUNCH_ARGS],
+            ...(selectedEffort ? { effort: selectedEffort } : {}),
+          })
+        : await oar.antigravityRuntime.session(install, {
+            model: effectiveModel,
+            cwd: isolatedCwd,
+            appendSystemPrompt: `${systemPrompt}\n\n${OAR_NO_TOOLS_GUARD_TEXT}`,
+            launchArgs: [...OAR_ANTIGRAVITY_SANDBOX_LAUNCH_ARGS],
+            ...(selectedEffort ? { effort: selectedEffort } : {}),
+          });
+
+    const promptText =
+      recent.length === 1 && recent[0]!.role === "user" && !ctx.wake
+        ? recent[0]!.content
+        : ["--- Conversation ---", ...historyLines].join("\n");
+
+    const initialReported = session.model()?.value ?? effectiveModel;
+    ctx.onModelResolved?.({ provider: this.name, model: initialReported });
+
+    const turnAbort = new AbortController();
+    const onParentAbort = () => turnAbort.abort();
+    ctx.signal.addEventListener("abort", onParentAbort, { once: true });
+    let blockedToolAttempt = false;
+
     const unsub = session.events((ev) => {
-      if (ev.kind === "text_delta") ctx.onChunk(ev.text);
+      if (ev.kind === "text_delta" && (!("agentPath" in ev) || ev.agentPath.length === 0)) {
+        ctx.onChunk(ev.text);
+      } else if (ev.kind === "tool_call_started") {
+        blockedToolAttempt = true;
+        turnAbort.abort();
+      }
     });
     try {
-      await oar.promptAndWait(session, promptLines.join("\n"), { signal: ctx.signal });
+      await oar.promptAndWait(session, promptText, { signal: turnAbort.signal });
+      const finalReported = session.model()?.value;
+      if (finalReported && finalReported !== initialReported) {
+        ctx.onModelResolved?.({ provider: this.name, model: finalReported });
+      }
+    } catch (err) {
+      if (blockedToolAttempt) {
+        throw new Error("Blocked tool execution attempt in text-only playground session");
+      }
+      throw err;
     } finally {
+      ctx.signal.removeEventListener("abort", onParentAbort);
       unsub();
       await session.dispose().catch(() => {});
       rmSync(isolatedCwd, { recursive: true, force: true });

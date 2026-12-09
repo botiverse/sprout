@@ -38,7 +38,15 @@
 .chat-title-edit:hover { background: var(--fill-subtle); color: var(--foreground); }
 .chat-title-input { font: inherit; font-weight: 600; color: var(--foreground); background: var(--layer-canvas); border: 1px solid var(--line-strong); border-radius: 6px; padding: 1px 6px; min-width: 160px; max-width: 320px; }
 .chat-title-input:focus { outline: none; box-shadow: var(--focus-ring); }
-.chat-header-tools { display: flex; align-items: center; gap: 12px; margin-left: auto; flex: none; padding-left: 12px; }
+.chat-header-tools { display: flex; align-items: center; gap: 10px; margin-left: auto; flex: none; padding-left: 12px; }
+.chat-header-model-wrap,
+.chat-header-model { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 8px; border: 1px solid var(--line-hairline); background: var(--fill-subtle); font: 12px/18px var(--font-mono, ui-monospace, monospace); color: var(--foreground); max-width: 240px; min-width: 0; }
+.chat-header-model--mock { border-style: dashed; color: var(--foreground-muted); }
+.chat-model-select { appearance: auto; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; max-width: 205px; min-width: 0; padding: 0; }
+.chat-model-select:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 4px; }
+.chat-model-select:disabled { opacity: 0.5; cursor: not-allowed; }
+.chat-model-badge { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; letter-spacing: -0.01em; }
+.chat-model-badge--mock { border-style: dashed; opacity: 0.8; }
 .chat-ds-segmented { display: inline-flex; align-items: center; padding: 2px; border-radius: 8px; border: 1px solid var(--line-hairline); background: var(--fill-subtle); gap: 2px; }
 .chat-ds-btn { appearance: none; border: 0; background: transparent; color: var(--foreground-muted); font-size: 12px; line-height: 18px; font-weight: 500; padding: 3px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap; transition: background 0.12s ease, color 0.12s ease; }
 .chat-ds-btn:hover:not(:disabled) { color: var(--foreground); }
@@ -240,6 +248,8 @@
   .chat-mobile-menu-btn { display: inline-flex; }
   /* The left column is gone (the shell hides it): the header carries the connection light. */
   .chat-header-status { display: inline-flex; }
+  .chat-header-model-wrap,
+  .chat-header-model { max-width: 150px; padding: 2px 6px; font-size: 11px; }
   .chat-header-tools .chat-switch { display: none; }
   .chat-ds-segmented { display: none; }
   .chat-column { padding: 0 12px; }

@@ -1212,6 +1212,7 @@ export function installGuestRuntime(
       return freeze({
         kind: "set",
         value: items,
+        items,
         seq,
         redacted,
         pending,
@@ -1235,6 +1236,7 @@ export function installGuestRuntime(
       return freeze({
         kind: "list",
         value: items,
+        items,
         seq,
         redacted,
         pending,
@@ -1250,8 +1252,34 @@ export function installGuestRuntime(
           }
           return emitSharedOp(name, op);
         },
-        update: (id: string, item: any, ifSeq?: number | null) =>
-          emitSharedOp(name, { type: "update", id, item }, ifSeq),
+        update: (id: string, item: any, ifSeq?: number | null) => {
+          let nextItem = item;
+          if (item && typeof item === "object" && !isArray(item) && typeof id === "string") {
+            let existingVal: any = null;
+            for (let i = 0; i < items.length; i++) {
+              const entry = items[i];
+              if (entry && entry.id === id) {
+                existingVal = entry.value;
+                break;
+              }
+            }
+            if (existingVal && typeof existingVal === "object" && !isArray(existingVal)) {
+              const merged = createNullObj();
+              const prevKeys = ownKeys(existingVal);
+              for (let i = 0; i < prevKeys.length; i++) {
+                const k = prevKeys[i]!;
+                merged[k] = existingVal[k];
+              }
+              const patchKeys = ownKeys(item);
+              for (let i = 0; i < patchKeys.length; i++) {
+                const k = patchKeys[i]!;
+                if (item[k] !== undefined) merged[k] = item[k];
+              }
+              nextItem = merged;
+            }
+          }
+          return emitSharedOp(name, { type: "update", id, item: nextItem }, ifSeq);
+        },
         remove: (id: string) => emitSharedOp(name, { type: "remove", id }),
         move: (id: string, moveOpts?: { afterId?: string | null; beforeId?: string | null }) => {
           const op: Record<string, any> = { type: "move", id };
@@ -1276,6 +1304,7 @@ export function installGuestRuntime(
         lastError,
         conflict,
         add: (delta: number) => emitSharedOp(name, { type: "add", delta }),
+        increment: (delta?: number) => emitSharedOp(name, { type: "add", delta: typeof delta === "number" ? delta : 1 }),
       });
     }
 

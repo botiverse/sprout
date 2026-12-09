@@ -197,6 +197,7 @@ export const RAFT_UI_V1_POLICY: VNodeCatalogPolicy = {
 
   // Interactive Controls
   Button: {
+    type: { enum: ["button", "submit", "reset"] },
     variant: BUTTON_VARIANT_SCHEMA,
     size: { enum: ["xs", "sm", "md", "lg", "xl"] },
     disabled: "boolean",

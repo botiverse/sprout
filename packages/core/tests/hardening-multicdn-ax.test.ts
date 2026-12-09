@@ -1004,4 +1004,118 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
     rt.dispose();
   });
+
+  it("useShared exposes .items/.increment/partial list.update and selfCheckSprout catches silent list.append drops & rejected shared ops", async () => {
+    // 1. Verify .items on list/set, partial patch on list.update, and .increment() on counter
+    const ergonomicCheck = await selfCheckSprout({
+      source: `
+        export const shared = {
+          tasks: { kind: "list", item: { text: "string<=80", done: "boolean" }, write: "channelMembers" },
+          tags: { kind: "set", value: "string<=32", write: "channelMembers" },
+          hits: { kind: "counter", write: "channelMembers" },
+        };
+        export default function KanbanMini() {
+          const tasks = useShared("tasks");
+          const tags = useShared("tags");
+          const hits = useShared("hits");
+          const [draft, setDraft] = useState("");
+          return (
+            <div>
+              <input value={draft} onChange={(e) => setDraft(e.target.value)} />
+              <button
+                disabled={!draft.trim()}
+                onClick={() => {
+                  tasks.append({ text: draft.trim(), done: false });
+                  tags.add("urgent");
+                  hits.increment();
+                  setDraft("");
+                }}
+              >
+                Add Task
+              </button>
+              <span>Hits: {hits.value} · Tags: {tags.items.join(",")}</span>
+              {tasks.items.map((it) => (
+                <div key={it.id}>
+                  <span>{it.value.text} ({it.value.done ? "done" : "open"})</span>
+                  <button onClick={() => tasks.update(it.id, { done: !it.value.done })}>Toggle</button>
+                </div>
+              ))}
+            </div>
+          );
+        }
+      `,
+      probeInteractions: true,
+    });
+    expect(ergonomicCheck.ok).toBe(true);
+    expect(ergonomicCheck.interaction.errors).toEqual([]);
+    expect(ergonomicCheck.interaction.sharedOpsEmitted).toBeGreaterThanOrEqual(4);
+
+    // 2. Catch exact silent list-drop bug (reading item.text instead of item.value.text)
+    const brokenListRead = await selfCheckSprout({
+      source: `
+        export const shared = {
+          options: { kind: "list", item: { text: "string<=120" }, write: "channelMembers" },
+        };
+        export default function BrokenPoll() {
+          const options = useShared("options");
+          const [draft, setDraft] = useState("");
+          return (
+            <div>
+              {options.items.map((it) => (
+                <div key={it.id}>{it.text}</div>
+              ))}
+              <input value={draft} onChange={(e) => setDraft(e.target.value)} />
+              <button
+                disabled={!draft.trim()}
+                onClick={() => {
+                  options.append({ text: draft.trim() });
+                  setDraft("");
+                }}
+              >
+                Add & Vote
+              </button>
+            </div>
+          );
+        }
+      `,
+      probeInteractions: true,
+    });
+    expect(brokenListRead.ok).toBe(false);
+    expect(brokenListRead.needsAction).toBe(true);
+    expect(brokenListRead.interaction.errors.some((e) => e.message.includes("{ id, value, owner }"))).toBe(true);
+
+    // 3. Catch schema-rejected shared op during interaction probe
+    const rejectedOp = await selfCheckSprout({
+      source: `
+        export const shared = {
+          options: { kind: "list", item: { text: "string<=120" }, write: "channelMembers" },
+        };
+        export default function BadAppend() {
+          const options = useShared("options");
+          return <button onClick={() => options.append({ wrongKey: 123 })}>Add</button>;
+        }
+      `,
+      probeInteractions: true,
+    });
+    expect(rejectedOp.ok).toBe(false);
+    expect(rejectedOp.needsAction).toBe(true);
+    expect(rejectedOp.interaction.errors.some((e) => e.message.includes("rejected"))).toBe(true);
+
+    // 4. Catch silent non-rendering shared state mutation
+    const silentCounter = await selfCheckSprout({
+      source: `
+        export const shared = {
+          clicks: { kind: "counter", write: "channelMembers" },
+        };
+        export default function DeadCounter() {
+          const clicks = useShared("clicks");
+          return <button onClick={() => clicks.add(1)}>Click me</button>;
+        }
+      `,
+      probeInteractions: true,
+    });
+    expect(silentCounter.ok).toBe(false);
+    expect(silentCounter.needsAction).toBe(true);
+    expect(silentCounter.interaction.errors.some((e) => e.message.includes("did not update"))).toBe(true);
+  });
 });

@@ -98,13 +98,80 @@ const DEFAULT_SELF_CHECK_ACTOR: ActorIdentity = {
   isChannelMember: true,
 };
 
-function collectClickableHandlerIds(nodes: readonly VNode[], out: string[], limit: number): void {
+const NON_TEXT_INPUT_TYPES = new Set([
+  "number",
+  "range",
+  "checkbox",
+  "radio",
+  "color",
+  "date",
+  "time",
+  "datetime-local",
+  "month",
+  "week",
+  "file",
+  "hidden",
+  "button",
+  "submit",
+  "reset",
+]);
+
+interface ProbeTextInput {
+  readonly handlerId: string;
+  readonly eventKey: "updateValue" | "valueChange" | "change" | "input";
+}
+
+function collectEmptyTextInputs(nodes: readonly VNode[], out: ProbeTextInput[], limit: number): void {
   for (const node of nodes) {
     if (out.length >= limit) return;
     if (typeof node === "string") continue;
     const el = node as VElement;
-    if (el.events?.click && !out.includes(el.events.click)) {
-      out.push(el.events.click);
+    const isTextInputTag = el.tag === "input" || el.tag === "textarea" || el.tag === "Input";
+    if (isTextInputTag && !el.props?.disabled && !el.props?.readOnly) {
+      const rawType = typeof el.props?.type === "string" ? el.props.type.toLowerCase() : "text";
+      const curVal = el.props?.value;
+      const isEmpty = curVal === undefined || curVal === null || curVal === "";
+      if (!NON_TEXT_INPUT_TYPES.has(rawType) && isEmpty && el.events) {
+        const key = el.events.updateValue
+          ? "updateValue"
+          : el.events.valueChange
+            ? "valueChange"
+            : el.events.change
+              ? "change"
+              : el.events.input
+                ? "input"
+                : null;
+        if (key && el.events[key] && !out.some((x) => x.handlerId === el.events![key])) {
+          out.push({ handlerId: el.events[key]!, eventKey: key });
+        }
+      }
+    }
+    if (el.slots) {
+      for (const slotList of Object.values(el.slots)) {
+        collectEmptyTextInputs(slotList, out, limit);
+      }
+    }
+    if (el.children) {
+      collectEmptyTextInputs(el.children, out, limit);
+    }
+  }
+}
+
+interface ProbeActionHandler {
+  readonly handlerId: string;
+  readonly eventType: "click" | "submit";
+}
+
+function collectClickableHandlerIds(nodes: readonly VNode[], out: ProbeActionHandler[], limit: number): void {
+  for (const node of nodes) {
+    if (out.length >= limit) return;
+    if (typeof node === "string") continue;
+    const el = node as VElement;
+    if (el.events?.click && !el.props?.disabled && !out.some((x) => x.handlerId === el.events!.click)) {
+      out.push({ handlerId: el.events.click, eventType: "click" });
+    }
+    if (el.events?.submit && !out.some((x) => x.handlerId === el.events!.submit)) {
+      out.push({ handlerId: el.events.submit, eventType: "submit" });
     }
     if (el.slots) {
       for (const slotList of Object.values(el.slots)) {
@@ -115,6 +182,49 @@ function collectClickableHandlerIds(nodes: readonly VNode[], out: string[], limi
       collectClickableHandlerIds(el.children, out, limit);
     }
   }
+}
+
+function collectVisibleText(nodes: readonly VNode[], out: string[]): void {
+  for (const node of nodes) {
+    if (typeof node === "string") {
+      out.push(node);
+      continue;
+    }
+    const el = node as VElement;
+    if (el.props) {
+      for (const k of ["label", "title", "value", "aria-label"]) {
+        const v = el.props[k];
+        if (typeof v === "string" && v.trim()) out.push(v);
+      }
+    }
+    if (el.slots) {
+      for (const slotList of Object.values(el.slots)) {
+        collectVisibleText(slotList, out);
+      }
+    }
+    if (el.children) {
+      collectVisibleText(el.children, out);
+    }
+  }
+}
+
+function extractAppendDisplayStrings(item: unknown): string[] {
+  if (typeof item === "string") {
+    const t = item.trim();
+    return t.length >= 3 ? [t] : [];
+  }
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const out: string[] = [];
+    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+      if (k === "id" || k === "owner" || k === "status" || k === "column" || k === "stage") continue;
+      if (typeof v === "string") {
+        const t = v.trim();
+        if (t.length >= 3) out.push(t);
+      }
+    }
+    return out;
+  }
+  return [];
 }
 
 export async function selfCheckSprout(
@@ -130,6 +240,8 @@ export async function selfCheckSprout(
 
   let sharedOpsEmitted = 0;
   let hostActionsEmitted = 0;
+  const interactionErrors: Diagnostic[] = [];
+  const stepSharedOps: Array<{ readonly state: string; readonly opType: string; readonly item?: unknown }> = [];
 
   const runtime = new SproutRuntime({
     messageId: "self_check",
@@ -143,8 +255,19 @@ export async function selfCheckSprout(
     pool: null,
     isolated: true,
     callbacks: {
-      onSharedOp: () => {
+      onSharedOp: (wireOp) => {
         sharedOpsEmitted++;
+        stepSharedOps.push({
+          state: wireOp.state,
+          opType: wireOp.op.type,
+          ...(wireOp.op.type === "append" ? { item: wireOp.op.item } : {}),
+        });
+      },
+      onLocalOpRejected: (rejection) => {
+        interactionErrors.push({
+          code: "RUNTIME_ERROR",
+          message: `Shared op on "${rejection.state}" rejected (${rejection.code}): ${rejection.message}`,
+        });
       },
       onHostAction: () => {
         hostActionsEmitted++;
@@ -178,18 +301,70 @@ export async function selfCheckSprout(
     const renderMs = performance.now() - t0;
     const mem = runtime.memory();
 
-    const interactionErrors: Diagnostic[] = [];
     let probedCount = 0;
     let changedFrameCount = 0;
 
     if (res.frame && !res.error && options.probeInteractions !== false) {
       const maxClicks = Math.max(0, options.maxProbeClicks ?? 6);
-      const clickHandlers: string[] = [];
-      collectClickableHandlerIds(res.frame.root, clickHandlers, maxClicks);
-      let prevRootJson = JSON.stringify(res.frame.root);
-      for (const hid of clickHandlers) {
+      const initialClickable: ProbeActionHandler[] = [];
+      collectClickableHandlerIds(res.frame.root, initialClickable, maxClicks * 2);
+
+      // Probe up to 2 empty text inputs first so disabled "Add / Submit" buttons unlock before clicking.
+      let activeFrame = res.frame;
+      const textInputs: ProbeTextInput[] = [];
+      collectEmptyTextInputs(activeFrame.root, textInputs, 2);
+      for (const inp of textInputs) {
+        const probeText = "Sample item";
+        const args =
+          inp.eventKey === "updateValue" || inp.eventKey === "valueChange"
+            ? [probeText]
+            : [{ $event: { isTrusted: true, type: inp.eventKey, value: probeText } }];
+        const inputRes = runtime.dispatch(inp.handlerId, args);
+        if (inputRes.frame) activeFrame = inputRes.frame;
+        if (inputRes.error) {
+          interactionErrors.push({
+            code: inputRes.error.code,
+            message: inputRes.error.message,
+            ...(inputRes.error.line !== undefined
+              ? { line: inputRes.error.line, column: inputRes.error.column }
+              : {}),
+          });
+        }
+      }
+
+      const afterInputClickable: ProbeActionHandler[] = [];
+      collectClickableHandlerIds(activeFrame.root, afterInputClickable, maxClicks * 2);
+      const initialSet = new Set(initialClickable.map((x) => x.handlerId));
+      const newlyEnabled = afterInputClickable.filter((x) => !initialSet.has(x.handlerId));
+      const submitHandlers = afterInputClickable.filter(
+        (x) => initialSet.has(x.handlerId) && x.eventType === "submit",
+      );
+      const remainingClicks = afterInputClickable.filter(
+        (x) => initialSet.has(x.handlerId) && x.eventType !== "submit",
+      );
+      const clickHandlers = [...newlyEnabled, ...submitHandlers, ...remainingClicks].slice(0, maxClicks);
+
+      let prevRootJson = JSON.stringify(activeFrame.root);
+      let prevSharedJson = JSON.stringify(runtime.getSemanticView({ mode: "passive_context" }).states);
+      const probedHandlerIds = new Set<string>();
+      const queue = [...clickHandlers];
+
+      while (queue.length > 0 && probedCount < maxClicks) {
+        const action = queue.shift()!;
+        if (probedHandlerIds.has(action.handlerId)) continue;
+        probedHandlerIds.add(action.handlerId);
+
+        stepSharedOps.length = 0;
         probedCount++;
-        const clickRes = runtime.dispatch(hid, [{ $event: { isTrusted: true } }]);
+        const beforeButtons = new Set(
+          (() => {
+            const b: ProbeActionHandler[] = [];
+            collectClickableHandlerIds(activeFrame.root, b, maxClicks * 2);
+            return b.map((x) => x.handlerId);
+          })(),
+        );
+
+        const clickRes = runtime.dispatch(action.handlerId, [{ $event: { isTrusted: true, type: action.eventType } }]);
         if (clickRes.error) {
           interactionErrors.push({
             code: clickRes.error.code,
@@ -204,11 +379,60 @@ export async function selfCheckSprout(
             interactionErrors.push(d);
           }
         }
+        const nextSharedJson = JSON.stringify(runtime.getSemanticView({ mode: "passive_context" }).states);
+        const sharedMutated = nextSharedJson !== prevSharedJson;
+        prevSharedJson = nextSharedJson;
+
         if (clickRes.frame) {
+          activeFrame = clickRes.frame;
           const nextJson = JSON.stringify(clickRes.frame.root);
-          if (nextJson !== prevRootJson) {
+          const rootChanged = nextJson !== prevRootJson;
+          if (rootChanged) {
             changedFrameCount++;
             prevRootJson = nextJson;
+          }
+          if (stepSharedOps.length > 0 && sharedMutated) {
+            let reportedListSilentDrop = false;
+            const visibleParts: string[] = [];
+            collectVisibleText(clickRes.frame.root, visibleParts);
+            const visibleJoined = visibleParts.join(" ").toLowerCase();
+            for (const op of stepSharedOps) {
+              if (op.opType !== "append") continue;
+              const needles = extractAppendDisplayStrings(op.item);
+              if (
+                needles.length > 0 &&
+                !needles.some((s) => visibleJoined.includes(s.slice(0, 16).toLowerCase()))
+              ) {
+                reportedListSilentDrop = true;
+                interactionErrors.push({
+                  code: "RUNTIME_ERROR",
+                  message:
+                    `Shared list "${op.state}" accepted append(${JSON.stringify(op.item)}), ` +
+                    `but the new item did not appear in the rendered UI. Each element of ` +
+                    `useShared("${op.state}").items is { id, value, owner } — read fields via ` +
+                    `item.value (e.g. item.value.text), not item.text.`,
+                });
+              }
+            }
+            if (!rootChanged && !reportedListSilentDrop) {
+              const states = [...new Set(stepSharedOps.map((o) => o.state))].join(", ");
+              interactionErrors.push({
+                code: "RUNTIME_ERROR",
+                message:
+                  `Shared state "${states}" changed after user interaction, but the rendered UI did not update. ` +
+                  `Read live handle properties: list -> .items (entries {id,value,owner}, read it.value), ` +
+                  `set -> .items/.has, perUser -> .mine/.counts/.total, field/counter/stage -> .value.`,
+              });
+            }
+            // If an append added new item controls (e.g. Move / Toggle / Delete on a Kanban task), probe one of them too.
+            if (!reportedListSilentDrop && stepSharedOps.some((o) => o.opType === "append")) {
+              const afterButtons: ProbeActionHandler[] = [];
+              collectClickableHandlerIds(clickRes.frame.root, afterButtons, maxClicks * 2);
+              const freshItemBtn = afterButtons.find(
+                (x) => x.eventType === "click" && !beforeButtons.has(x.handlerId) && !probedHandlerIds.has(x.handlerId),
+              );
+              if (freshItemBtn) queue.unshift(freshItemBtn);
+            }
           }
         }
       }

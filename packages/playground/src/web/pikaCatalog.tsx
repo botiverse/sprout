@@ -180,7 +180,11 @@ function PikaButton({ variant, type, attrType, size, onClick, disabled, ...rest 
   const readOnly = useSproutSurface()?.readOnly ?? false;
   const htmlButtonType =
     attrType ??
-    (type === "submit" || type === "reset" || type === "button" ? type : "button");
+    (type === "submit" || type === "reset" || type === "button"
+      ? type
+      : onClick
+        ? "button"
+        : "submit");
   const visualType =
     type && type !== "submit" && type !== "reset" && type !== "button"
       ? type

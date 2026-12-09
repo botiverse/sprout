@@ -639,6 +639,7 @@ const V2Link = ({
 // ---- Interactive Controls (read-only result mode + host pending awareness) --
 
 const V2Button = ({
+  type,
   variant,
   size,
   disabled,
@@ -649,6 +650,7 @@ const V2Button = ({
   "data-testid": testId,
   children,
 }: BaseProps & {
+  type?: "button" | "submit" | "reset";
   variant?: Parameters<typeof Button>[0]["variant"];
   size?: Parameters<typeof Button>[0]["size"];
   disabled?: boolean;
@@ -658,6 +660,12 @@ const V2Button = ({
   const surface = useSproutSurface();
   const readOnly = surface?.readOnly === true;
   const nodeState = useSproutNodeState();
+  const htmlButtonType =
+    type === "submit" || type === "reset" || type === "button"
+      ? type
+      : onClick
+        ? "button"
+        : "submit";
 
   // Per raft-design#1608: locked / offline >5s cards NEVER show dead unclickable buttons.
   if (readOnly) {
@@ -680,7 +688,7 @@ const V2Button = ({
 
   return (
     <Button
-      type="button"
+      type={htmlButtonType}
       variant={variant}
       size={size}
       className={className}

@@ -304,4 +304,29 @@ export default function NaturalPropsCard() {
       rt.dispose();
     }
   });
+
+  it("defaults Pika Button without onClick to type='submit' for <form onSubmit> while keeping onClick buttons type='button'", () => {
+    const PikaBtn = PIKA_COMPONENTS.Button as (props: Record<string, unknown>) => ReactElement;
+    const html = renderToStaticMarkup(
+      createElement(
+        PikaSurfaceHost,
+        {},
+        createElement(
+          "form",
+          {},
+          createElement(PikaBtn, { type: "default", onClick: vi.fn() }, "Select"),
+          createElement(PikaBtn, { type: "primary" }, "Add Task"),
+          createElement(PikaBtn, { type: "primary", attrType: "button" }, "Explicit"),
+        ),
+      ),
+    );
+    const buttons = html.match(/<button[\s\S]*?<\/button>/g) ?? [];
+    expect(buttons).toHaveLength(3);
+    expect(buttons[0]).toContain('type="button"');
+    expect(buttons[0]).toContain("Select");
+    expect(buttons[1]).toContain('type="submit"');
+    expect(buttons[1]).toContain("Add Task");
+    expect(buttons[2]).toContain('type="button"');
+    expect(buttons[2]).toContain("Explicit");
+  });
 });

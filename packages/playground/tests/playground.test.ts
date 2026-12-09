@@ -774,4 +774,114 @@ describe("chatSync & StickToEnd", () => {
       await server.close();
     }
   });
+
+  it("isolates delivery=oneshot completely (zero mid-turn WS chunks or /api/state leaks) while delivery=stream emits real incremental deltas", async () => {
+    let releaseFirstChunk!: () => void;
+    let releaseFinish!: () => void;
+    let midTurnReady!: () => void;
+    let mode: "oneshot" | "stream" = "oneshot";
+
+    const pacedProvider: ModelProvider = {
+      name: "oar:antigravity",
+      model: "gemini-4-hydrogen",
+      async runTurn(ctx) {
+        if (mode === "oneshot") {
+          ctx.onReasoning?.("Planning complete card...");
+          ctx.onChunk("Intro prose\n\n```sprout\nexport const catalogVersion = \"pika@1\";\n");
+          midTurnReady();
+          await new Promise<void>((r) => {
+            releaseFirstChunk = r;
+          });
+          ctx.onChunk("export default function OneshotCard() { return <Card title=\"Done\">Ready</Card>; }\n```");
+          await new Promise<void>((r) => {
+            releaseFinish = r;
+          });
+        } else {
+          ctx.onReasoning?.("Thinking live...");
+          ctx.onChunk("Part 1 ");
+          await new Promise((r) => setTimeout(r, 15));
+          ctx.onChunk("Part 2 ");
+          await new Promise((r) => setTimeout(r, 15));
+          ctx.onChunk("Part 3");
+        }
+      },
+    };
+
+    const server = createPlaygroundServer({
+      provider: pacedProvider,
+      accessToken: "delivery-secret",
+      wsHeartbeatMs: 0,
+      autoRepair: false,
+    });
+    const { url, port } = await server.listen(0);
+    const headers = { Authorization: "Bearer delivery-secret", "Content-Type": "application/json" };
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/ws?token=delivery-secret`);
+    const wsEvents: Record<string, unknown>[] = [];
+    ws.on("message", (raw) => wsEvents.push(JSON.parse(String(raw)) as Record<string, unknown>));
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const state0 = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as { chats: ChatThread[] };
+      const chatId = state0.chats[0]!.id;
+
+      // 1. One-shot turn: must NOT emit chunk/reasoning frames or leak partial text via /api/state before done.
+      const waitMid = new Promise<void>((r) => {
+        midTurnReady = r;
+      });
+      await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "oneshot test", delivery: "oneshot", designSystem: "pika" }),
+      });
+      await waitMid;
+      await new Promise((r) => setTimeout(r, 25));
+
+      const midState = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as { chats: ChatThread[] };
+      const midMsg = midState.chats[0]!.messages.find((m) => m.role === "assistant")!;
+      expect(midMsg.streaming).toBe(true);
+      expect(midMsg.delivery).toBe("oneshot");
+      expect(midMsg.content).toBe("");
+      expect(midMsg.reasoning).toBeUndefined();
+      expect(wsEvents.filter((e) => e.type === "chunk" || e.type === "reasoning")).toHaveLength(0);
+
+      // Finish oneshot turn -> complete content + reasoning arrive atomically in `done`.
+      releaseFirstChunk();
+      await new Promise((r) => setTimeout(r, 15));
+      releaseFinish();
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(wsEvents.filter((e) => e.type === "chunk" || e.type === "reasoning")).toHaveLength(0);
+      const oneshotDone = wsEvents.find((e) => e.type === "done" && e.id === midMsg.id) as {
+        status?: string;
+        content?: string;
+        reasoning?: string;
+      };
+      expect(oneshotDone?.status).toBe("done");
+      expect(oneshotDone?.content).toContain("OneshotCard");
+      expect(oneshotDone?.reasoning).toBe("Planning complete card...");
+
+      // 2. Real streaming turn: emits incremental reasoning + chunk events immediately as tokens arrive.
+      wsEvents.length = 0;
+      mode = "stream";
+      await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "stream test", delivery: "stream", designSystem: "pika" }),
+      });
+      await new Promise((r) => setTimeout(r, 90));
+
+      const streamReasonings = wsEvents.filter((e) => e.type === "reasoning");
+      const streamChunks = wsEvents.filter((e) => e.type === "chunk") as { delta: string; offset: number }[];
+      expect(streamReasonings).toHaveLength(1);
+      expect(streamChunks.map((c) => c.delta)).toEqual(["Part 1 ", "Part 2 ", "Part 3"]);
+      expect(streamChunks.map((c) => c.offset)).toEqual([0, 7, 14]);
+    } finally {
+      ws.close();
+      await server.close();
+    }
+  });
 });

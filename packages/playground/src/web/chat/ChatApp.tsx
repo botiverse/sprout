@@ -92,6 +92,19 @@ const ANONYMITY_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
   { label: "Tier C: One-Way", value: "one_way" },
 ];
 
+const STREAMING_KEY = "sprout_playground_streaming";
+
+function readInitialStreaming(): boolean {
+  try {
+    const saved = sessionStorage.getItem(STREAMING_KEY);
+    if (saved === "0" || saved === "false") return false;
+    if (saved === "1" || saved === "true") return true;
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return true;
+}
+
 const DESKTOP = "(min-width: 768px)";
 const WIDE = "(min-width: 1120px)";
 
@@ -233,7 +246,15 @@ export function ChatApp({
   const client = usePlaygroundClient(token);
   const { themeName, pikaTheme, themeMode, uiMode, setThemeName, toggleThemeMode, setUiMode } = usePikaAppearance();
   const [selectedChatId, setSelectedChatId] = useState<string>("");
-  const [streaming, setStreaming] = useState(true);
+  const [streaming, setStreamingState] = useState<boolean>(readInitialStreaming);
+  const setStreaming = (next: boolean) => {
+    setStreamingState(next);
+    try {
+      sessionStorage.setItem(STREAMING_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage restrictions.
+    }
+  };
   const [focusSeq, setFocusSeq] = useState(0);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState("");

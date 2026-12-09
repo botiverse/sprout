@@ -6,6 +6,7 @@ import {
   ConfigProvider,
   Drawer,
   DrawerContent,
+  ScrollArea,
   SegmentedControl,
   Select,
   Split,
@@ -28,8 +29,8 @@ import type { AnonymityMode } from "@sprout/protocol";
 import { parseMessageSegments } from "../../shared/parseMessage";
 import { DebugInspector } from "../debug/DebugInspector";
 import type { InspectedChatCard } from "../debug/DebugInspector";
-import { DESIGN_SYSTEM_META } from "../pikaCatalog";
-import type { DesignSystemId } from "../pikaCatalog";
+import { DESIGN_SYSTEM_META } from "../hostRegistries";
+import type { DesignSystemId } from "../hostRegistries";
 import { PIKA_THEME_PRESETS, usePikaAppearance } from "../usePikaAppearance";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ChannelPane } from "./ChannelPane";
@@ -524,10 +525,15 @@ export function ChatApp({
         </Button>
       </div>
 
-      <div className="chat-sidebar-body">
+      <ScrollArea
+        className="chat-sidebar-body"
+        contentClassName="chat-sidebar-body-content"
+        size="small"
+        orientation="vertical"
+      >
         <div className="chat-sidebar-group">Conversations</div>
         {renderChatList(false)}
-      </div>
+      </ScrollArea>
 
       <div className="chat-sidebar-foot">
         <ThemeAppearanceBar
@@ -901,9 +907,11 @@ export function ChatApp({
                     </div>
                   ) : null}
 
-                  <div className="chat-mobile-section chat-mobile-chats">
+                  <div className="chat-mobile-section chat-mobile-chats-wrap">
                     <div className="chat-mobile-label">Conversations ({client.chats.length})</div>
-                    {renderChatList(true)}
+                    <ScrollArea className="chat-mobile-chats" size="small" orientation="vertical">
+                      {renderChatList(true)}
+                    </ScrollArea>
                   </div>
 
                   <div className="chat-drawer-foot">

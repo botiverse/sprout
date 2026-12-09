@@ -2,7 +2,7 @@ package build.raft.sprout.compose
 
 /**
  * Complete `raft-ui@1` native Tier A catalog allowlist (48 components + `HostSecretInput`).
- * Verified automatically in CI against `packages/catalog-raft-ui/src/policy.ts` (`RAFT_UI_V1_POLICY`).
+ * Verified automatically in CI for 1:1 Kotlin <-> Swift mobile fallback parity.
  */
 object RaftUiCatalogTags {
     const val CATALOG_VERSION: String = "raft-ui@1"

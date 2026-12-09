@@ -25,21 +25,27 @@ One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) vi
 | `@sprout/protocol` | Declarative `shared` state reducer, `wake` triggers, viewer projection, plain-text fallback, public HTML/CSS/SVG allowlists |
 | `@sprout/compiler` | Tolerant incremental streaming JSX/TSX compiler + zero-QuickJS static declaration extractor (`@sprout/compiler/extract`) |
 | `@sprout/core` | QuickJS-WASM micro-React runtime, frozen `host.*` bridge, V2 VNode/CSS/URL sanitizer, `SproutRuntime`, `SandboxPool`, AX contract |
-| `@sprout/react` | `<SproutView>` lazy-hydrating renderer + `@sprout/react/static` zero-QuickJS static/historical renderer + host chrome + IME guard + CSS theme tokens |
-| `@sprout/catalog-raft-ui` | Optional `raft-ui@1` component catalog, prop policy, host chrome, and concise V2 authoring guide |
-| `@sprout/playground` | Standalone multi-chat V2 Playground (Vite web app + HTTP/WebSocket server + DevLab + multi-DS switching) |
+| `@sprout/react` | `<SproutView>` lazy-hydrating renderer + `@sprout/react/static` zero-QuickJS renderer + `createComponentRegistry()` thin-passthrough registration + `<HostSecretInput>` |
+| `@sprout/playground` | Standalone multi-chat V2 Playground (Vite web app + HTTP/WebSocket server + Debug Inspector + thin-passthrough Pika/Raft-UI/ECharts/Canvas/Mermaid + Multi-CDN) |
 
 ## Quick Usage
 
 ```tsx
+import { Button, Card } from "@pika-lab/react";
+import { createComponentRegistry } from "@sprout/react/registry";
 import { SproutView } from "@sprout/react/view";
-import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
+
+const registry = createComponentRegistry({
+  version: "pika@1",
+  includeHostSecretInput: true,
+  components: { Card, Button },
+});
 
 <SproutView
   messageId={messageId}
   source={jsxCode}
   streaming={isStreaming}
-  catalog={RAFT_UI_V1_CATALOG}
+  catalog={registry.catalog}
   actor={viewerActor}
   snapshot={viewerSnapshot}
   theme="light"
@@ -54,7 +60,7 @@ For cached static cards or chat history snapshots (zero QuickJS bytes loaded):
 ```tsx
 import { SproutStaticView } from "@sprout/react/static";
 
-<SproutStaticView frame={savedSnapshot} catalog={RAFT_UI_V1_CATALOG} readOnly />;
+<SproutStaticView frame={savedSnapshot} catalog={registry.catalog} readOnly />;
 ```
 
 ## Sandbox Host API

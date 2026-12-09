@@ -159,7 +159,7 @@ function collectEmptyTextInputs(nodes: readonly VNode[], out: ProbeTextInput[], 
 
 interface ProbeActionHandler {
   readonly handlerId: string;
-  readonly eventType: "click" | "submit";
+  readonly eventType: "click" | "submit" | "pointerDown" | "pointerMove";
 }
 
 function collectClickableHandlerIds(nodes: readonly VNode[], out: ProbeActionHandler[], limit: number): void {
@@ -172,6 +172,17 @@ function collectClickableHandlerIds(nodes: readonly VNode[], out: ProbeActionHan
     }
     if (el.events?.submit && !out.some((x) => x.handlerId === el.events!.submit)) {
       out.push({ handlerId: el.events.submit, eventType: "submit" });
+    }
+    if (
+      el.events?.pointerDown &&
+      !el.events.click &&
+      !el.props?.disabled &&
+      !out.some((x) => x.handlerId === el.events!.pointerDown)
+    ) {
+      out.push({ handlerId: el.events.pointerDown, eventType: "pointerDown" });
+      if (el.events.pointerMove && !out.some((x) => x.handlerId === el.events!.pointerMove)) {
+        out.push({ handlerId: el.events.pointerMove, eventType: "pointerMove" });
+      }
     }
     if (el.slots) {
       for (const slotList of Object.values(el.slots)) {
@@ -278,6 +289,14 @@ export async function selfCheckSprout(
       onOpenLink: () => {
         hostActionsEmitted++;
       },
+      onLog: (level, message) => {
+        if (level === "error" && /timer|tick|runtime|error|typeerror|referenceerror/i.test(message)) {
+          interactionErrors.push({
+            code: "RUNTIME_ERROR",
+            message,
+          });
+        }
+      },
     },
   });
 
@@ -364,7 +383,26 @@ export async function selfCheckSprout(
           })(),
         );
 
-        const clickRes = runtime.dispatch(action.handlerId, [{ $event: { isTrusted: true, type: action.eventType } }]);
+        const probeEvent =
+          action.eventType === "pointerDown" || action.eventType === "pointerMove"
+            ? {
+                $event: {
+                  isTrusted: true,
+                  type: action.eventType.toLowerCase(),
+                  button: 0,
+                  buttons: 1,
+                  clientX: action.eventType === "pointerMove" ? 290 : 260,
+                  clientY: action.eventType === "pointerMove" ? 170 : 150,
+                  offsetX: action.eventType === "pointerMove" ? 290 : 260,
+                  offsetY: action.eventType === "pointerMove" ? 170 : 150,
+                  rectLeft: 0,
+                  rectTop: 0,
+                  rectWidth: 520,
+                  rectHeight: 300,
+                },
+              }
+            : { $event: { isTrusted: true, type: action.eventType } };
+        const clickRes = runtime.dispatch(action.handlerId, [probeEvent]);
         if (clickRes.error) {
           interactionErrors.push({
             code: clickRes.error.code,
@@ -436,6 +474,19 @@ export async function selfCheckSprout(
           }
         }
       }
+      // Advance one bounded timer/rAF tick if the card scheduled animations so timer crashes surface before send.
+      const sched = runtime.schedule();
+      if (sched.raf || sched.nextAt !== null) {
+        const targetNow = sched.nextAt !== null ? Math.max(Date.now() + 50, sched.nextAt + 1) : Date.now() + 50;
+        const tickOut = runtime.tick(targetNow);
+        if (tickOut.frame && tickOut.frame.diagnostics) {
+          for (const d of tickOut.frame.diagnostics) {
+            if (d.code === "RUNTIME_ERROR" || d.code === "INTERRUPTED" || d.code === "TAG_BLOCKED") {
+              interactionErrors.push(d);
+            }
+          }
+        }
+      }
     }
 
     const allDiagnostics: Diagnostic[] = [
@@ -474,8 +525,10 @@ export async function selfCheckSprout(
     }
 
     const rendered = Boolean(res.frame && !res.error);
+    const hasBlockedTag = allDiagnostics.some((d) => d.code === "TAG_BLOCKED");
     const needsAction =
       !rendered ||
+      hasBlockedTag ||
       requiresDiagnosticAction(allDiagnostics.map((d) => d.code));
 
     return {

@@ -32,25 +32,16 @@ function extractQuotedIdentifiers(source: string, blockRegex: RegExp): string[] 
 }
 
 describe("Cross-language parity & mobile WebView security static gate (TS <-> C99 <-> Kotlin <-> Swift)", () => {
-  it("keeps all 48 raft-ui@1 catalog component tags synchronized 1:1 across TypeScript, Kotlin, and Swift", () => {
-    const tsPolicy = readRepoFile("packages/catalog-raft-ui/src/policy.ts");
-    const policyStart = tsPolicy.indexOf("export const RAFT_UI_V1_POLICY");
-    expect(policyStart).toBeGreaterThan(-1);
-    const tsTags = Array.from(
-      tsPolicy.slice(policyStart).matchAll(/^  ([A-Z][A-Za-z0-9]*):\s*\{/gm),
-      (m) => m[1]!,
-    ).sort();
-    expect(tsTags).toHaveLength(48);
-
+  it("keeps native mobile fallback component tag lists synchronized 1:1 across Kotlin and Swift", () => {
     const ktSource = readRepoFile(
       "mobile/kotlin/sprout-compose/src/commonMain/kotlin/build/raft/sprout/compose/RaftUiCatalogTags.kt",
     );
     const ktTags = extractQuotedIdentifiers(ktSource, /RAFT_UI_V1_TAGS: Set<String> = setOf\(([\s\S]*?)\)/);
-    expect(ktTags).toEqual(tsTags);
+    expect(ktTags).toHaveLength(48);
 
     const swiftSource = readRepoFile("mobile/swift/Sources/SproutSwiftUI/SproutCatalogTags.swift");
     const swiftTags = extractQuotedIdentifiers(swiftSource, /raftUiV1Tags: Set<String> = \[([\s\S]*?)\]/);
-    expect(swiftTags).toEqual(tsTags);
+    expect(swiftTags).toEqual(ktTags);
   });
 
   it("keeps all 12 WCAG-AA light & dark theme tokens synchronized across Web, Mobile Shell, Kotlin, and Swift", () => {

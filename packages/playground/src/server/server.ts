@@ -25,7 +25,11 @@ import {
   renderPlainTextFallback,
 } from "@sprout/protocol";
 import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
-import { getSelfCheckCatalogForDs } from "../shared/catalogPolicies";
+import {
+  getPlaygroundHostManifest,
+  getPlaygroundModulePolicy,
+  getSelfCheckCatalogForDs,
+} from "../shared/hostConfig";
 import { extractSproutSegment, parseMessageSegments, replaceSproutSegment } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";
 import type { DesignSystemId, ModelOption, ModelProvider, ProviderMessage, WakeTurnContext } from "./providers";
@@ -533,6 +537,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     if (targetIdx === -1) return false;
     const brokenSource = segments[targetIdx]!.content;
     const { catalog, catalogVersion } = getSelfCheckCatalogForDs(opts.designSystem);
+    const modulePolicy = getPlaygroundModulePolicy(opts.designSystem);
+    const manifest = getPlaygroundHostManifest(opts.designSystem);
 
     let initialCheck;
     try {
@@ -540,6 +546,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         source: brokenSource,
         catalog,
         catalogVersion,
+        modulePolicy,
+        manifest,
         probeInteractions: true,
         resubmitHint: "Output ONLY one complete, fixed ```sprout ... ``` code block with zero surrounding prose.",
       });
@@ -605,6 +613,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         source: candidateSource,
         catalog,
         catalogVersion,
+        modulePolicy,
+        manifest,
         probeInteractions: true,
       });
     } catch {

@@ -40,9 +40,9 @@ import type { V2SurfaceFrame } from "./vnodeSanitize";
 export const CONTRACT_V2_B0 = `## Sprout V2 Interactive UI Runtime
 Write one React component: \`export default function Name()\`.
 - No \`import\` statements. React hooks, \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and catalog components are globals.
-- Omit \`export const shared\` for local UIs (use \`useState\`; never \`shared=[]\`). Put JSON literals \`export const shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\` at the very top of the file.
-- Use HTML, CSS (\`<style>\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline SVG/data-URL images, and catalog components; keep \`id\` unique.
-- Never use \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or remote media/CSS URLs (\`<a href="https://...">\` ok).`;
+- Omit \`export const shared\` for local UIs (\`useState\`; never \`shared=[]\`). Put JSON literals \`shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\` at the very top of the file.
+- Use HTML, CSS (\`<style>\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline \`<svg>\`, data-URL images, and catalog components; keep \`id\` unique.
+- Never use raw \`<canvas>\`/DOM refs, \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or remote media/CSS URLs (\`<a href="https://...">\` ok).`;
 
 export const CONTRACT_B1 = `## When to Render UI vs Plain Text
 Render UI ONLY when interaction beats prose (calculators, filters, polls/checklists, live diagrams, forms).
@@ -260,8 +260,8 @@ ${importRule}
 export function buildV2AuthoringContract(options: AuthoringContractOptions = {}): string {
   const b0 = options.allowImports
     ? CONTRACT_V2_B0.replace(
-        "- No `import` statements. React hooks, `useShared(name)`, `useChatContext()`, `useReducedMotion()`, `host`, and registered catalog components are globals.",
-        "- Pure-JS/React package `import`s allowed by the host are preloaded automatically. React hooks, `useShared(name)`, `useChatContext()`, `useReducedMotion()`, `host`, and registered catalog components are also globals.",
+        /^- No `import`[^\n]*/m,
+        "- Pure-JS/React package `import`s allowed by the host (e.g. `d3-scale`, `d3-shape`, `dayjs`, `lodash-es`) are preloaded from CDN; browser DOM/Canvas/WebGL packages require host-registered components. React hooks, `useShared(name)`, `useSemanticValue(label, value)`, `useChatContext()`, `useReducedMotion()`, `host`, and catalog components are globals.",
       )
     : CONTRACT_V2_B0;
   const sections: string[] = [b0];
@@ -1192,6 +1192,12 @@ function formatSingleDiagnostic(
             ? "move <title> inside <svg>, or use <h3> / <CardTitle> for card headings."
             : "move <title> inside <svg>, or use <h3> for card headings.";
           return `- [TAG_BLOCKED]${loc} <${tag}> stripped (only allowed inside <svg>).${snippet}\n  Fix: ${titleFix}`;
+        }
+        if (lower === "canvas") {
+          const canvasFix = hasRegisteredComponent("Canvas")
+            ? `use the registered host \`<Canvas width={520} height={300} draw={[...]} onPointerDown={...} onPointerMove={...} />\` component, or declarative inline \`<svg viewBox="0 0 520 300">\` (with \`e.currentTarget.getBoundingClientRect()\` / \`e.offsetX\` / \`e.offsetY\`).`
+            : `replace <${tag}> with declarative inline \`<svg viewBox="0 0 520 300">\` rendered via \`useState\` + \`setInterval\`/\`requestAnimationFrame\`, using \`onPointerDown\`/\`onPointerMove\` and \`e.currentTarget.getBoundingClientRect()\` (or \`e.offsetX\`/\`e.offsetY\`) for interactive drawing.`;
+          return `- [TAG_BLOCKED]${loc} <${tag}> stripped (QuickJS has no browser DOM or \`getContext("2d")\`).${snippet}\n  Fix: ${canvasFix}`;
         }
         if (lower === "script" || lower === "iframe" || lower === "object" || lower === "embed") {
           return `- [TAG_BLOCKED]${loc} <${tag}> stripped (disallowed element).${snippet}\n  Fix: remove <${tag}>; build interactive behavior with JSX and \`useState\`.`;

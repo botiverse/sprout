@@ -70,6 +70,23 @@ describe("@sprout/core/ax: buildAuthoringContract", () => {
     expect(v2).toContain("very top of the file");
     expect(v2).toContain("useShared(name)");
     expect(measureContract(buildV2AuthoringContract()).estTokens).toBeLessThanOrEqual(650);
+
+    // allowImports: true replaces the "- No `import`..." rule cleanly
+    const withImports = buildV2AuthoringContract({ allowImports: true });
+    expect(withImports).not.toContain("- No `import`");
+    expect(withImports).toContain("preloaded from CDN");
+
+    // TAG_BLOCKED <canvas> recommends host <Canvas> when registered and inline <svg> otherwise
+    const canvasWithHost = formatDiagnosticsForAgent(
+      { rendered: true, diagnostics: [{ code: "TAG_BLOCKED", message: "Disallowed element <canvas> stripped" }] },
+      { componentNames: ["Card", "Canvas"] },
+    );
+    expect(canvasWithHost).toContain("<Canvas");
+    const canvasWithoutHost = formatDiagnosticsForAgent(
+      { rendered: true, diagnostics: [{ code: "TAG_BLOCKED", message: "Disallowed element <canvas> stripped" }] },
+      { componentNames: ["Card"] },
+    );
+    expect(canvasWithoutHost).toContain("<svg");
   });
 });
 

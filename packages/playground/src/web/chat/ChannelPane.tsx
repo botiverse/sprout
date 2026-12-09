@@ -8,14 +8,17 @@ import {
   Button,
   Empty,
   Outline,
+  ScrollArea,
+  ScrollAreaGutters,
+  ScrollAreaTextarea,
   Separator,
   Switch,
   Tag,
   VirtualList,
   toast,
+  useScrollAreaContainer,
 } from "@pika-lab/react";
 import type { OutlineItem, PikaTheme, ThemeMode, VirtualListApi, VirtualListItemRenderProps } from "@pika-lab/react";
-import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
 import { createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
@@ -25,12 +28,13 @@ import type {
   SharedOpRequest,
   SharedSnapshot,
 } from "@sprout/protocol";
-import { SproutSecretVaultProvider } from "@sprout/react/registry";
+import { SproutSecretVaultProvider, createSproutSecretVault } from "@sprout/react/registry";
 import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
+import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
 import { parseMessageSegments } from "../../shared/parseMessage";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
-import type { DesignSystemId } from "../pikaCatalog";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../hostRegistries";
+import type { DesignSystemId } from "../hostRegistries";
 import { StickToEnd, formatModelBadge } from "./chatSync";
 import type { ModelBadgeInfo, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
 import {
@@ -51,24 +55,34 @@ import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
 const SUGGESTION_CARDS: readonly { title: string; subtitle: string; prompt: string }[] = [
   {
-    title: "斐波那契交互课堂",
-    subtitle: "滑块递推、黄金比例收敛与几何螺旋可视化",
-    prompt: "给我生成一个交互式学习斐波那契数列的东西",
+    title: "ECharts 交互式图表",
+    subtitle: "宿主直通 Apache ECharts：多指标切换、暗色自适应与一键复制结论",
+    prompt: "用图表库画一个各季度营收、成本与利润率对比交互图，支持切换产品线并可一键复制摘要",
   },
   {
-    title: "今日事务清单卡片",
-    subtitle: "可勾选进度、实时新增与撤销删除的待办面板",
-    prompt: "来个今天要做的事情的事务卡片",
+    title: "Canvas 互动涂鸦画板",
+    subtitle: "受控 HTML5 <Canvas>：拖拽绘制、画笔粗细颜色与尾迹粒子",
+    prompt: "拿 canvas 随便画点，支持点击拖拽画画、调画笔粗细颜色和粒子尾迹模式",
+  },
+  {
+    title: "Mermaid 架构图浏览器",
+    subtitle: "宿主直通 <Mermaid>：流程图与时序图切换、明暗主题实时联动",
+    prompt: "用 Mermaid 画一个微服务网关与异步任务队列架构图，支持切换架构流程图和调用时序图",
+  },
+  {
+    title: "Multi-CDN 数据工具",
+    subtitle: "动态 import dayjs + d3-scale/d3-shape 沙箱纯计算与 SVG 折线图",
+    prompt: "用 dayjs 和 d3-scale、d3-shape 做一个交互式项目里程碑倒计时与燃尽曲线工具",
   },
   {
     title: "Team Lunch Poll",
-    subtitle: "多人共享投票、实时票数条与关闸汇总",
+    subtitle: "多人共享状态协议、实时票数条、关闸确认与自动唤醒汇总",
     prompt: "A lunch poll for the team",
   },
   {
-    title: "AI Skill Picker",
-    subtitle: "多技能分类筛选卡片与一键启停状态管理",
-    prompt: "Build an interactive AI Agent skill picker with category filters and enable toggles",
+    title: "斐波那契交互课堂",
+    subtitle: "自由 HTML/CSS/SVG：滑块递推、黄金比例收敛与几何螺旋可视化",
+    prompt: "给我生成一个交互式学习斐波那契数列的东西",
   },
 ];
 
@@ -201,7 +215,14 @@ function LiveThinkingBlock({
         <ChevronIcon size={12} className="chat-details-chevron" />
         <span className={activelyThinking ? "chat-typing-label" : undefined}>{label}</span>
       </summary>
-      <div className="chat-reasoning-body">{thoughtText}</div>
+      <ScrollArea
+        className="chat-reasoning-scroll"
+        contentClassName="chat-reasoning-body"
+        size="small"
+        orientation="vertical"
+      >
+        {thoughtText}
+      </ScrollArea>
     </details>
   );
 }
@@ -256,8 +277,80 @@ function SproutCardBlock({
   const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const viewRef = useRef<SproutViewHandle | null>(null);
+  const vault = useMemo(() => createSproutSecretVault(), []);
   const catalog = catalogForDesignSystem(designSystem);
+  const modulePolicy = getPlaygroundModulePolicy(designSystem);
+  const manifest = getPlaygroundHostManifest(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
+
+  const handleHostAction = useCallback(
+    (action: string, params: unknown) => {
+      const rec = params && typeof params === "object" && !Array.isArray(params)
+        ? (params as Record<string, unknown>)
+        : {};
+      if (action === "copy_text") {
+        const text = typeof rec.text === "string" ? rec.text : "";
+        if (!text) return;
+        void navigator.clipboard
+          ?.writeText(text)
+          .then(() => {
+            toast.success("Copied to clipboard", { description: text.length > 72 ? `${text.slice(0, 72)}…` : text });
+          })
+          .catch(() => {
+            toast.error("Could not copy to clipboard");
+          });
+        return;
+      }
+      if (action === "draft_reply") {
+        const text = typeof rec.text === "string" ? rec.text : "";
+        if (text) onDraft(text);
+        return;
+      }
+      if (action === "open_url") {
+        const url = typeof rec.url === "string" ? rec.url : "";
+        if (url) onOpenLink(url);
+        return;
+      }
+      if (action === "notify") {
+        const message = typeof rec.message === "string" ? rec.message.trim() : "";
+        if (!message) return;
+        const kind = rec.type;
+        if (kind === "success") toast.success(message);
+        else if (kind === "warning") toast.warning(message);
+        else if (kind === "error") toast.error(message);
+        else toast.info(message);
+        return;
+      }
+      if (action === "seal_secret") {
+        const fieldName = typeof rec.field === "string" && rec.field.trim() ? rec.field.trim() : "api_key";
+        const meta = vault.getFieldMeta(fieldName);
+        if (!meta.filled) {
+          toast.warning("Secret field is empty", { description: `Enter a value in "${fieldName}" first.` });
+          return;
+        }
+        void (async () => {
+          try {
+            const pair = await globalThis.crypto.subtle.generateKey(
+              { name: "ECDH", namedCurve: "P-256" },
+              true,
+              ["deriveBits"],
+            );
+            const pubJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.publicKey);
+            const env = await vault.sealSecret(fieldName, pubJwk);
+            vault.clearSecret(fieldName);
+            toast.success(`Sealed "${fieldName}" via ECDH-ES+A256GCM`, {
+              description: `Ciphertext (${env.ciphertext.length} chars) — plaintext never entered QuickJS.`,
+            });
+          } catch (err) {
+            toast.error("Failed to seal secret", {
+              description: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+      }
+    },
+    [onDraft, onOpenLink, vault],
+  );
 
   const extracted = useMemo(() => extractSproutDeclaration(source), [source]);
   const rawDeclaration = extracted.ok ? extracted.declaration : null;
@@ -311,23 +404,25 @@ function SproutCardBlock({
 
   const hasVisibleNodes = Boolean(frame && frame.root.length > 0);
   const cardNode = (
-    <SproutSecretVaultProvider>
+    <SproutSecretVaultProvider vault={vault}>
       <SproutView
         ref={viewRef}
         messageId={surfaceId}
         source={source}
         streaming={tolerantStreaming}
         catalog={catalog}
+        manifest={manifest}
+        modulePolicy={modulePolicy}
         actor={actor}
         anonymityMode={anonymityMode}
         snapshot={viewerSnapshot}
         declaration={declaration}
         hydrateMode="eager"
-        renderHostChrome={designSystem === "raft-ui" ? (p) => <RaftUiHostChrome {...p} /> : undefined}
         sourceName="Sprout Agent"
         onSharedOp={(wireOp) => {
           void handleSharedOp(wireOp);
         }}
+        onHostAction={handleHostAction}
         onDraft={onDraft}
         onOpenLink={onOpenLink}
         theme={themeMode}
@@ -427,6 +522,11 @@ function SproutCardBlock({
               <span>
                 · {frame.stats.nodes} nodes · rev {frame.revision}
               </span>
+            ) : null}
+            {frame?.semanticValues && Object.keys(frame.semanticValues).length > 0 ? (
+              <Tag size="tiny" type="info" bordered={false}>
+                Semantic: {Object.keys(frame.semanticValues).length}
+              </Tag>
             ) : null}
             {diagnostics.length > 0 ? (
               <Tag size="tiny" type="warning" bordered={false}>
@@ -561,6 +661,11 @@ export function ChannelPane({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const stickRef = useRef(new StickToEnd());
   const handRef = useRef(0);
+  const timelineScroll = useScrollAreaContainer<HTMLDivElement>({
+    guttersPosition: "absolute",
+    orientation: "vertical",
+    size: "small",
+  });
 
   useEffect(() => {
     stickRef.current.stuck = true;
@@ -1079,24 +1184,33 @@ export function ChannelPane({
         </div>
       ) : null}
 
-      <div className="chat-timeline" onPointerDown={handleTimelinePointerDown}>
+      <div
+        {...timelineScroll.frameProps}
+        className={`${timelineScroll.frameProps.className} chat-timeline`}
+        onPointerDown={handleTimelinePointerDown}
+      >
         <VirtualList<WireMessage>
           componentRef={virtualListRef}
-          className="chat-vlist"
+          domRef={timelineScroll.containerProps.ref}
+          className={`${timelineScroll.containerProps.className} chat-vlist`}
+          style={timelineScroll.containerProps.style}
           sessionId={chatId || "empty"}
           items={displayedMessages}
           getKey={(m) => m.id}
           itemMinSize={72}
           itemEstimatedSize={220}
           itemResizable
-          showScrollbar
+          showScrollbar={false}
           paddingTop={8}
           paddingBottom={24}
           keepAnchorOnItemsChange
           header={listHeader}
           empty={emptyState}
           emptyAlign="center"
-          onContentResize={follow}
+          onContentResize={() => {
+            timelineScroll.measure();
+            follow();
+          }}
           onScroll={handleListScroll}
           onWheel={markReaderScroll}
           onTouchMove={markReaderScroll}
@@ -1104,6 +1218,7 @@ export function ChannelPane({
         >
           {renderMessageRow}
         </VirtualList>
+        <ScrollAreaGutters {...timelineScroll.guttersProps} />
 
         {outlineItems.length >= 2 ? (
           <div className="chat-outline-dock">
@@ -1178,8 +1293,10 @@ export function ChannelPane({
               void sendText(draft);
             }}
           >
-            <textarea
+            <ScrollAreaTextarea
               ref={inputRef}
+              size="small"
+              wrapperClassName="chat-composer-input-wrap"
               className="chat-composer-input"
               aria-label="Message Sprout"
               placeholder={

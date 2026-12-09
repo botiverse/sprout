@@ -10,7 +10,6 @@ import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RAFT_UI_V1_POLICY } from "@sprout/catalog-raft-ui/policy";
 import { SproutRuntime, initEngine } from "@sprout/core";
 import type { Diagnostic, DiagnosticCode, V2SurfaceFrame } from "@sprout/core";
 import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout/core/ax";
@@ -64,11 +63,23 @@ export interface QuickJSCheckResult {
   interactionStateChanged: boolean;
 }
 
+const EVAL_RAFT_COMPONENT_NAMES = [
+  "Avatar", "AvatarFallback", "Badge", "Banner", "BannerAction", "BannerDescription", "BannerTitle",
+  "Button", "Card", "CardContent", "CardDescription", "CardFooter", "CardHeader", "CardTitle",
+  "Checkbox", "DescriptionDetails", "DescriptionItem", "DescriptionList", "DescriptionTerm",
+  "EmptyState", "EmptyStateActions", "EmptyStateContent", "EmptyStateDescription", "EmptyStateTitle",
+  "Input", "Label", "Progress", "ProgressHeader", "ProgressIndicator", "ProgressLabel", "ProgressTrack",
+  "ProgressValue", "RadioGroup", "RadioGroupItem", "SegmentedControl", "SegmentedControlCount",
+  "SegmentedControlItem", "SegmentedControlLabel", "Separator", "Skeleton", "Spinner", "Status",
+  "Switch", "Table", "TableBody", "TableCell", "TableHead", "TableHeader", "TableRow",
+  "Tabs", "TabsList", "TabsPanel", "TabsTab", "Textarea", "HostSecretInput",
+] as const;
+
 function buildCatalogPolicy(componentNames?: readonly string[]): VNodeCatalogPolicy {
   if (!componentNames || componentNames.length === 0) return {};
-  const policy: Record<string, (typeof RAFT_UI_V1_POLICY)[string]> = {};
+  const policy: Record<string, { readonly $passthrough: true }> = {};
   for (const name of componentNames) {
-    policy[name] = RAFT_UI_V1_POLICY[name] ?? {};
+    policy[name] = { $passthrough: true };
   }
   return policy;
 }
@@ -447,7 +458,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
     const useRaft = Boolean(opts.useRaftCatalog);
     const comms = opts.comms ?? "none";
     const qjs = await verifyQuickJS(source, {
-      componentNames: useRaft ? Object.keys(RAFT_UI_V1_POLICY) : [],
+      componentNames: useRaft ? EVAL_RAFT_COMPONENT_NAMES : [],
     });
 
     if (!qjs.renderOk) {
@@ -606,7 +617,7 @@ export class QuickJSSurfaceVerifier implements SurfaceVerifier {
     opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
   ): Promise<SurfaceVerificationResult> {
     const qjs = await verifyQuickJS(source, {
-      componentNames: opts.useRaftCatalog ? Object.keys(RAFT_UI_V1_POLICY) : [],
+      componentNames: opts.useRaftCatalog ? EVAL_RAFT_COMPONENT_NAMES : [],
     });
     const comms = opts.comms ?? "none";
     const hasOriginDenied = qjs.diagnosticCodes.includes("ORIGIN_DENIED");

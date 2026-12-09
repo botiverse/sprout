@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.109.0",
-    "@sprout/catalog-raft-ui": "workspace:*",
+    "@botiverse/raft-ui": "0.102.2",
     "@sprout/compiler": "workspace:*",
     "@sprout/core": "workspace:*",
     "@sprout/protocol": "workspace:*",

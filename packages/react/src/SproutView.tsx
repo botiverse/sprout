@@ -54,6 +54,7 @@ import type {
   HostManifest,
   LocalOpMeta,
   ModulePolicy,
+  ModuleResolver,
   ResolveResource,
   ResourcePolicy,
   SandboxPool,
@@ -105,6 +106,7 @@ export interface SproutCoreModule {
   readonly getEngine: typeof import("@sprout/core").getEngine;
   readonly SproutRuntime: typeof import("@sprout/core").SproutRuntime;
   readonly toStaticTreeSnapshot: typeof import("@sprout/core").toStaticTreeSnapshot;
+  readonly ModuleResolver?: typeof import("@sprout/core").ModuleResolver;
 }
 
 export interface SproutViewHandle {
@@ -330,6 +332,13 @@ interface RuntimeBinding {
 }
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
+const sharedModuleResolvers = new WeakMap<ModulePolicy, ModuleResolver>();
+const BUILTIN_VIRTUAL_IMPORTS = new Set([
+  "react",
+  "react/jsx-runtime",
+  "react/jsx-dev-runtime",
+  "@sprout/host",
+]);
 const NOOP_SUB = () => () => {};
 const CLIENT_TRUE = () => true;
 const CLIENT_FALSE = () => false;
@@ -953,6 +962,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const onlineRef = useRef(online);
   const pendingActivationQueueRef = useRef<PendingActivationEvent[]>([]);
   const lastStreamSyncAtRef = useRef(0);
+  const moduleResolverCtorRef = useRef<SproutCoreModule["ModuleResolver"] | null>(null);
+  const prefetchedSpecsRef = useRef<Set<string>>(new Set());
+  const inFlightSpecsRef = useRef<Set<string>>(new Set());
+  const prefetchDiagnosticsRef = useRef<Map<string, readonly Diagnostic[]>>(new Map());
+  const [moduleSyncGen, setModuleSyncGen] = useState(0);
   const initialSnapshotRef = useRef(initialSnapshot);
   const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
   const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
@@ -1993,6 +2007,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         const mod = await cbRef.current.loadCore();
         if (cancelled || committedIdentityRef.current !== capturedIdentityKey) return;
         toStaticSnapshotRef.current = mod.toStaticTreeSnapshot;
+        moduleResolverCtorRef.current = mod.ModuleResolver ?? null;
         if (!mod.getEngine()) {
           setEngineBooting(true);
           try {
@@ -2243,6 +2258,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         createdRuntime = rt;
         runtimeBindingsRef.current.set(rt, binding);
         runtimeRef.current = rt;
+        prefetchedSpecsRef.current.clear();
+        inFlightSpecsRef.current.clear();
+        prefetchDiagnosticsRef.current.clear();
         lastSyncedSnapshotRef.current = initialSnapshotPropRef.current;
         lastSyncedColorSchemeRef.current = initialColorSchemeRef.current;
         lastSyncedChatContextRef.current = initialChatContextRef.current;
@@ -2359,6 +2377,90 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const res = liveRt.updateSource(source, { streaming });
       setDeclaration(res.declaration);
       computedFallbackRef.current = safeRenderFallback(liveRt);
+
+      // Parallel Multi-CDN / Local Mirror prefetch: start fetching external pure-JS/React
+      // imports as soon as `@sprout/compiler` discovers them (even while still streaming!),
+      // then re-sync automatically once bundles register into the QuickJS sandbox.
+      const policy = cbRef.current.modulePolicy;
+      const missingImports =
+        policy && res.imports && res.imports.length > 0
+          ? res.imports.filter((imp) => {
+              const spec = imp.specifier;
+              if (!imp.complete || !spec) return false;
+              if (BUILTIN_VIRTUAL_IMPORTS.has(spec)) return false;
+              if (policy.virtualModules && Object.hasOwn(policy.virtualModules, spec)) return false;
+              return !prefetchedSpecsRef.current.has(spec) && !inFlightSpecsRef.current.has(spec);
+            })
+          : [];
+      const hasInFlightImports =
+        policy !== undefined &&
+        res.imports !== undefined &&
+        res.imports.some((imp) => imp.specifier && inFlightSpecsRef.current.has(imp.specifier));
+
+      if (policy && missingImports.length > 0) {
+        for (const imp of missingImports) inFlightSpecsRef.current.add(imp.specifier);
+        let resolver = sharedModuleResolvers.get(policy);
+        if (!resolver && moduleResolverCtorRef.current) {
+          resolver = new moduleResolverCtorRef.current(policy);
+          sharedModuleResolvers.set(policy, resolver);
+        }
+        const targetRt = liveRt;
+        void targetRt
+          .prefetchModules(resolver ?? policy, missingImports)
+          .then((prefetched) => {
+            if (runtimeRef.current !== targetRt) return;
+            for (const imp of missingImports) {
+              inFlightSpecsRef.current.delete(imp.specifier);
+              prefetchedSpecsRef.current.add(imp.specifier);
+            }
+            if (prefetched.diagnostics.length > 0) {
+              for (const imp of missingImports) {
+                const relevant = prefetched.diagnostics.filter(
+                  (d) =>
+                    d.message.includes(`"${imp.specifier}"`) ||
+                    d.message.includes(imp.specifier.split("@")[0] ?? imp.specifier),
+                );
+                if (relevant.length > 0) {
+                  prefetchDiagnosticsRef.current.set(imp.specifier, relevant);
+                }
+              }
+              // Fallback: attach any unmatched diagnostics under the first specifier
+              if (prefetchDiagnosticsRef.current.size === 0 && missingImports[0]) {
+                prefetchDiagnosticsRef.current.set(missingImports[0].specifier, prefetched.diagnostics);
+              }
+            }
+            setModuleSyncGen((g) => g + 1);
+          })
+          .catch((err) => {
+            if (runtimeRef.current !== targetRt) return;
+            for (const imp of missingImports) {
+              inFlightSpecsRef.current.delete(imp.specifier);
+              prefetchedSpecsRef.current.add(imp.specifier);
+            }
+            if (missingImports[0]) {
+              prefetchDiagnosticsRef.current.set(missingImports[0].specifier, [
+                {
+                  code: "MODULE_LOAD_ERROR",
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              ]);
+            }
+            setModuleSyncGen((g) => g + 1);
+          });
+      }
+
+      const waitingOnModules =
+        (missingImports.length > 0 || hasInFlightImports) &&
+        Boolean(res.error && /import is not supported|tried to import/i.test(res.error.message));
+
+      const activePrefetchDiags: Diagnostic[] = [];
+      if (res.imports) {
+        for (const imp of res.imports) {
+          const cachedDiags = prefetchDiagnosticsRef.current.get(imp.specifier);
+          if (cachedDiags) activePrefetchDiags.push(...cachedDiags);
+        }
+      }
+
       const isEmptyInitialStreamingFrame =
         streaming &&
         res.frame !== null &&
@@ -2367,7 +2469,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (res.frame && !isEmptyInitialStreamingFrame) {
         applyFrameUpdate(liveRt, res.frame);
       }
-      if (res.error && !streaming) {
+      if (res.error && !streaming && !waitingOnModules) {
         setShowColdSkeleton(false);
         if (!res.frame) {
           setFrame(null);
@@ -2386,11 +2488,15 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         setStrictFailAfterStream(false);
         setHostNotice(null);
       }
-      if (res.diagnostics.length > 0) binding?.onDiagnostics?.(res.diagnostics);
+      if (!waitingOnModules) {
+        const mergedDiags =
+          activePrefetchDiags.length > 0 ? [...activePrefetchDiags, ...res.diagnostics] : res.diagnostics;
+        if (mergedDiags.length > 0) binding?.onDiagnostics?.(mergedDiags);
+      }
 
       // Source/stream sync complete: allow `on-interaction` mode to release the runtime once the
       // final source has compiled & rendered into `frame` and emitted its clean static snapshot.
-      if (!streaming) {
+      if (!streaming && !waitingOnModules) {
         setNeedsSourceSync(false);
       }
 
@@ -2483,7 +2589,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
     runSync();
     return undefined;
-  }, [runtimeGen, source, streaming, getLiveRuntime, applyFrameUpdate]);
+  }, [runtimeGen, moduleSyncGen, source, streaming, getLiveRuntime, applyFrameUpdate]);
 
   useEffect(() => {
     const rt = getLiveRuntime();
@@ -2647,6 +2753,18 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           (canUseWarmCache && initialSnapshot ? initialSnapshot.stateSeq : null);
         if (seenRoot !== null && seenSeq !== null) {
           const eventKey = findEventKeyForHandler(seenRoot, sourceNodeId, handlerId);
+          // Do not trigger lazy Path A hydration on passive hover/move events brushing over an inactive card.
+          if (
+            eventKey === "pointerMove" ||
+            eventKey === "mouseMove" ||
+            eventKey === "pointerEnter" ||
+            eventKey === "pointerLeave" ||
+            eventKey === "pointerCancel" ||
+            eventKey === "mouseEnter" ||
+            eventKey === "mouseLeave"
+          ) {
+            return false;
+          }
           const textChange = isTextChangeEvent(args, eventKey);
           const entry: PendingActivationEvent = {
             handlerId,

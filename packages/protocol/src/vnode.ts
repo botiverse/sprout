@@ -473,8 +473,13 @@ export const ALLOWED_VNODE_EVENTS: ReadonlySet<string> = new Set([
   "keyDown",
   "keyUp",
   "pointerDown",
+  "pointerMove",
   "pointerUp",
+  "pointerEnter",
+  "pointerLeave",
+  "pointerCancel",
   "mouseDown",
+  "mouseMove",
   "mouseUp",
   "mouseEnter",
   "mouseLeave",
@@ -3433,13 +3438,14 @@ export interface StaticEventLike {
   readonly type?: unknown;
   readonly nativeEvent?: unknown;
   readonly target?: unknown;
+  readonly currentTarget?: unknown;
   readonly isTrusted?: unknown;
   readonly isComposing?: unknown;
 }
 
 const STR_EV_KEYS = ["key", "code"] as const;
 const BOOL_EV_KEYS = ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat", "isComposing", "isTrusted"] as const;
-const NUM_EV_KEYS = ["button", "clientX", "clientY"] as const;
+const NUM_EV_KEYS = ["button", "buttons", "clientX", "clientY", "offsetX", "offsetY"] as const;
 
 function isSecretTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false;
@@ -3495,6 +3501,40 @@ export function extractVNodeEventArgument(event: StaticEventLike): {
   for (const k of NUM_EV_KEYS) {
     const v = native[k];
     if (typeof v === "number" && Number.isFinite(v)) f[k] = v;
+  }
+  if (!secret) {
+    const ct = event.currentTarget as {
+      getBoundingClientRect?: () => { left?: unknown; top?: unknown; width?: unknown; height?: unknown };
+    } | null;
+    if (ct && typeof ct.getBoundingClientRect === "function") {
+      try {
+        const r = ct.getBoundingClientRect();
+        if (
+          r &&
+          typeof r.left === "number" &&
+          Number.isFinite(r.left) &&
+          typeof r.top === "number" &&
+          Number.isFinite(r.top) &&
+          typeof r.width === "number" &&
+          Number.isFinite(r.width) &&
+          typeof r.height === "number" &&
+          Number.isFinite(r.height)
+        ) {
+          f.rectLeft = r.left;
+          f.rectTop = r.top;
+          f.rectWidth = r.width;
+          f.rectHeight = r.height;
+          if (typeof f.clientX === "number" && f.offsetX === undefined) {
+            f.offsetX = f.clientX - r.left;
+          }
+          if (typeof f.clientY === "number" && f.offsetY === undefined) {
+            f.offsetY = f.clientY - r.top;
+          }
+        }
+      } catch {
+        // Ignore exotic host target errors.
+      }
+    }
   }
   return { $event: f };
 }

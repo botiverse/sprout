@@ -7,7 +7,137 @@
 export const PROTOCOL_VERSION = 2 as const;
 
 /** Default Raft component catalog version for Tier 1 rendering. */
-export const DEFAULT_CATALOG_VERSION = "raft-ui@1" as const;
+export const CATALOG_VERSION = {
+  RAFT_UI_V1: "raft-ui@1",
+  PIKA_V1: "pika@1",
+  OPEN_V1: "open@1",
+} as const;
+
+export const DEFAULT_CATALOG_VERSION = CATALOG_VERSION.RAFT_UI_V1;
+
+/** Closed set of shared-state schema kinds. */
+export const SHARED_STATE_KIND = {
+  FIELD: "field",
+  PER_USER: "perUser",
+  SET: "set",
+  LIST: "list",
+  COUNTER: "counter",
+  STAGE: "stage",
+} as const;
+
+export type SharedStateKind = (typeof SHARED_STATE_KIND)[keyof typeof SHARED_STATE_KIND];
+
+/** Closed set of shared-state wire operation discriminants. */
+export const SHARED_OP_TYPE = {
+  SET: "set",
+  CLEAR: "clear",
+  ADD: "add",
+  REMOVE: "remove",
+  APPEND: "append",
+  UPDATE: "update",
+  MOVE: "move",
+  ADVANCE: "advance",
+} as const;
+
+export type SharedOpType = (typeof SHARED_OP_TYPE)[keyof typeof SHARED_OP_TYPE];
+
+/** Scalar primitive type names in shared-state value schemas. */
+export const SCALAR_TYPE = {
+  STRING: "string",
+  NUMBER: "number",
+  BOOLEAN: "boolean",
+} as const;
+
+/** Access-control write rule string literals. */
+export const WRITE_RULE = {
+  AUTHOR: "author",
+  CHANNEL_MEMBERS: "channelMembers",
+  AGENT: "agent",
+} as const;
+
+/** Visibility read rule literals. */
+export const READ_RULE = {
+  ALL: "all",
+  OWN: "own",
+  AUTHOR: "author",
+  AFTER_CLOSE: "afterClose",
+} as const;
+
+/** Anonymous deduplication key lifecycle modes. */
+export const ANONYMITY_MODE = {
+  HMAC_UNTIL_LOCK: "hmac_until_lock",
+  HMAC_PERSISTENT: "hmac_persistent",
+  ONE_WAY: "one_way",
+} as const;
+
+/** Agent wake rule trigger discriminants. */
+export const WAKE_TRIGGER = {
+  ADVANCE: "advance",
+  OP: "op",
+} as const;
+
+/** Field conflict resolution modes. */
+export const CONFLICT_MODE = {
+  IF_SEQ: "ifSeq",
+  LWW: "lww",
+} as const;
+
+/** Per-user aggregation & entry visibility modes. */
+export const PER_USER_AGGREGATE = {
+  COUNT: "count",
+  NONE: "none",
+} as const;
+
+export const PER_USER_ENTRIES = {
+  NONE: "none",
+  RECENT: "recent",
+  ALL: "all",
+} as const;
+
+/** List item edit/delete write scope modes. */
+export const LIST_ITEM_WRITE = {
+  OWNER_OR_AUTHOR: "ownerOrAuthor",
+  WRITERS: "writers",
+} as const;
+
+/** Per-recipient projected broadcast event discriminants. */
+export const VIEWER_EVENT_KIND = {
+  OP: "op",
+  SELF_CONFIRMED: "self_confirmed",
+  SUMMARY: "summary",
+  REDACTED: "redacted",
+} as const;
+
+/** Catalog version comparison outcomes. */
+export const CATALOG_VERSION_RELATION = {
+  MATCH: "match",
+  NEWER: "newer",
+  OLDER: "older",
+  INCOMPATIBLE: "incompatible",
+} as const;
+
+/** Special structural VNode tags and policy markers. */
+export const VNODE_SPECIAL_TAG = {
+  ROOT: "Root",
+  FRAGMENT: "Fragment",
+  STYLE: "style",
+  SVG: "svg",
+  FORM: "form",
+  INPUT: "input",
+  ANCHOR: "a",
+  IMAGE: "img",
+  SVG_USE: "use",
+  TEXT_CHILD_MARKER: "$text",
+} as const;
+
+/** Bounded JSON prop scalar schema names. */
+export const VNODE_PROP_SCHEMA_KIND = {
+  STRING: "string",
+  NUMBER: "number",
+  BOOLEAN: "boolean",
+  URL: "url",
+  JSON: "json",
+} as const;
 
 /** Maximum number of declared shared states per Sprout message. */
 export const MAX_SHARED_STATES = 16;
@@ -26,9 +156,14 @@ export const SNAPSHOT_STAGE_HEADROOM_BYTES = 2_048;
 export const MAX_TEXT_NODE_CHARS = 16_384;
 export const MAX_FRAME_TEXT_CHARS = 131_072;
 
-/** Maximum nesting depth and total nested nodes for bounded JSON object/array component props. */
-export const MAX_JSON_PROP_DEPTH = 6;
-export const MAX_JSON_PROP_NODES = 256;
+/**
+ * Maximum nesting depth, total nested nodes, and serialized char size for bounded JSON
+ * object/array component props (sized to safely carry rich host visual payloads like
+ * `<Canvas draw={ops}>` and `<ECharts option={...}>` while remaining DoS-bounded).
+ */
+export const MAX_JSON_PROP_DEPTH = 8;
+export const MAX_JSON_PROP_NODES = 8_192;
+export const MAX_JSON_PROP_CHARS = 131_072;
 
 /** Bounds for author-supplied `fallbackTemplate` strings. */
 export const MAX_FALLBACK_TEMPLATE_CHARS = 1_000;
@@ -83,16 +218,28 @@ export const OFFLINE_READONLY_DELAY_MS = 5_000;
  * Closed set of rule/protocol rejection codes returned by the authoritative reducer.
  * Aligned with raft-design (`cards-in-messages.md`).
  */
+export const SPROUT_OP_REJECT_CODE = {
+  STAGE_LOCKED: "stage_locked",
+  NOT_WRITER: "not_writer",
+  OVER_MAX: "over_max",
+  UNDER_MIN: "under_min",
+  CONFLICT: "conflict",
+  NOT_FOUND: "not_found",
+  VALIDATION_FAILED: "validation_failed",
+  RATE_LIMITED: "rate_limited",
+  SNAPSHOT_TOO_LARGE: "snapshot_too_large",
+} as const;
+
 export const SPROUT_OP_REJECT_CODES = [
-  "stage_locked",
-  "not_writer",
-  "over_max",
-  "under_min",
-  "conflict",
-  "not_found",
-  "validation_failed",
-  "rate_limited",
-  "snapshot_too_large",
+  SPROUT_OP_REJECT_CODE.STAGE_LOCKED,
+  SPROUT_OP_REJECT_CODE.NOT_WRITER,
+  SPROUT_OP_REJECT_CODE.OVER_MAX,
+  SPROUT_OP_REJECT_CODE.UNDER_MIN,
+  SPROUT_OP_REJECT_CODE.CONFLICT,
+  SPROUT_OP_REJECT_CODE.NOT_FOUND,
+  SPROUT_OP_REJECT_CODE.VALIDATION_FAILED,
+  SPROUT_OP_REJECT_CODE.RATE_LIMITED,
+  SPROUT_OP_REJECT_CODE.SNAPSHOT_TOO_LARGE,
 ] as const;
 
 export type SproutOpRejectCode = (typeof SPROUT_OP_REJECT_CODES)[number];

@@ -14,22 +14,8 @@ import {
 import {ContextualKeyword} from "../tokenizer/keywords";
 import {TokenType, TokenType as tt} from "../tokenizer/types";
 import {input, isIncompleteError, isJSXEnabled, state, tolerant} from "../traverser/base";
-import {
-  atPossibleAsync,
-  baseParseMaybeAssign,
-  baseParseSubscript,
-  parseCallExpressionArguments,
-  parseExprAtom,
-  parseExpression,
-  parseFunctionBody,
-  parseIdentifier,
-  parseLiteral,
-  parseMaybeAssign,
-  parseMaybeUnary,
-  parsePropertyName,
-  parseTemplate,
-  type StopState,
-} from "../traverser/expression";
+import { atPossibleAsync, baseParseMaybeAssign, baseParseSubscript, parseCallExpressionArguments, parseExprAtom, parseExpression, parseFunctionBody, parseIdentifier, parseLiteral, parseMaybeAssign, parseMaybeUnary, parsePropertyName, parseTemplate } from "../traverser/expression";
+import type { StopState } from "../traverser/expression";
 import {parseBindingIdentifier, parseBindingList, parseImportedIdentifier} from "../traverser/lval";
 import {
   baseParseMaybeDecoratorArguments,

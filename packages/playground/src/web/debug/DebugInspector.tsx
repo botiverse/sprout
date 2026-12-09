@@ -6,6 +6,8 @@ import {
   Button,
   Code,
   LinearProgress,
+  ScrollArea,
+  ScrollAreaTextarea,
   SegmentedControl,
   Select,
   Split,
@@ -18,6 +20,7 @@ import {
   TabsList,
   Tag,
   Tooltip,
+  toast,
 } from "@pika-lab/react";
 import type {
   PikaTheme,
@@ -26,7 +29,6 @@ import type {
   SelectOption,
   ThemeMode,
 } from "@pika-lab/react";
-import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { compileSprout } from "@sprout/compiler";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
@@ -65,8 +67,9 @@ import {
   WifiIcon,
   WifiOffIcon,
 } from "../chat/icons";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
-import type { DesignSystemId } from "../pikaCatalog";
+import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../hostRegistries";
+import type { DesignSystemId } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";
 import "./debug.css";
 
@@ -440,11 +443,32 @@ export function DebugInspector({
   const handleHostAction = useCallback(
     (action: string, params: unknown) => {
       pushLabEvent(`host.invoke("${action}", ${JSON.stringify(params)})`);
+      const rec =
+        params && typeof params === "object" && !Array.isArray(params)
+          ? (params as Record<string, unknown>)
+          : {};
+      if (action === "copy_text") {
+        const text = typeof rec.text === "string" ? rec.text : "";
+        if (text) {
+          void navigator.clipboard
+            ?.writeText(text)
+            .then(() => toast.success("Copied to clipboard"))
+            .catch(() => {});
+        }
+        return;
+      }
+      if (action === "notify") {
+        const message = typeof rec.message === "string" ? rec.message.trim() : "";
+        if (message) {
+          if (rec.type === "success") toast.success(message);
+          else if (rec.type === "warning") toast.warning(message);
+          else if (rec.type === "error") toast.error(message);
+          else toast.info(message);
+        }
+        return;
+      }
       if (action === "seal_secret") {
-        const fieldName =
-          params && typeof params === "object" && "field" in params && typeof (params as { field: unknown }).field === "string"
-            ? (params as { field: string }).field
-            : "api_key";
+        const fieldName = typeof rec.field === "string" && rec.field.trim() ? rec.field.trim() : "api_key";
         const meta = vault.getFieldMeta(fieldName);
         if (!meta.filled) {
           pushLabEvent(`vault: field "${fieldName}" is empty — enter a secret first.`);
@@ -570,6 +594,9 @@ export function DebugInspector({
     return node;
   };
 
+  const activeModulePolicy = getPlaygroundModulePolicy(designSystem);
+  const activeManifest = getPlaygroundHostManifest(designSystem);
+
   const sproutNode = (
     <SproutSecretVaultProvider vault={vault}>
       <SproutView
@@ -579,12 +606,13 @@ export function DebugInspector({
         streaming={isStreaming}
         online={chaosOnline}
         catalog={activeCatalog}
+        manifest={activeManifest}
+        modulePolicy={activeModulePolicy}
         actor={actor}
         anonymityMode={anonymityMode}
         snapshot={viewerSnapshot}
         declaration={declaration}
         hydrateMode="eager"
-        renderHostChrome={designSystem === "raft-ui" ? (p) => <RaftUiHostChrome {...p} /> : undefined}
         sourceName="Sprout Inspector"
         onSharedOp={handleSharedOp}
         onHostAction={handleHostAction}
@@ -657,7 +685,9 @@ export function DebugInspector({
           {compiledInfo.ok ? "Compile OK" : (compiledInfo.error?.code ?? "Error")}
         </Tag>
       </div>
-      <textarea
+      <ScrollAreaTextarea
+        size="small"
+        wrapperClassName="dbg-editor-wrap"
         className="dbg-editor"
         aria-label="Sprout JSX source"
         value={source}
@@ -713,7 +743,12 @@ export function DebugInspector({
         </Tooltip>
       </div>
 
-      <div className="dbg-preview-stage">
+      <ScrollArea
+        className="dbg-preview-stage"
+        contentClassName="dbg-preview-stage-content"
+        orientation="both"
+        size="small"
+      >
         <div className="dbg-preview-box" style={{ width: viewportWidth }}>
           <div className="chat-block" data-mode="debug" data-design-system={designSystem}>
             {wrapWithHost(sproutNode)}
@@ -730,7 +765,7 @@ export function DebugInspector({
             </div>
           ) : null}
         </div>
-      </div>
+      </ScrollArea>
     </div>
   );
 
@@ -768,6 +803,7 @@ export function DebugInspector({
         ) : null}
 
         <TabPanel value="vnode" className="dbg-tab-panel">
+          <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             {labDiagnostics.length > 0 ? (
               <div className="dbg-block">
@@ -794,7 +830,7 @@ export function DebugInspector({
 
             <div className="dbg-block">
               <div className="dbg-sublabel">Host Events ({labEvents.length})</div>
-              <div className="dbg-log-box">
+              <ScrollArea className="dbg-log-box" contentClassName="dbg-log-box-content" orientation="vertical" size="small">
                 {labEvents.length === 0 ? (
                   <span className="dbg-muted">
                     Interact with the preview card to inspect shared ops, wake triggers, host.invoke, and drafts.
@@ -805,7 +841,7 @@ export function DebugInspector({
                     <div key={i}>{line}</div>
                   ))
                 )}
-              </div>
+              </ScrollArea>
             </div>
 
             <div className="dbg-block">
@@ -818,21 +854,35 @@ export function DebugInspector({
               />
             </div>
           </div>
+          </ScrollArea>
         </TabPanel>
 
         <TabPanel value="compiled" className="dbg-tab-panel">
+          <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             <div className="dbg-tag-row">
               <Tag size="small" type={compiledInfo.ok ? "success" : "error"} bordered={false}>
                 {compiledInfo.ok ? "Strict compile OK" : (compiledInfo.error?.code ?? "Compile error")}
               </Tag>
-              <Tag size="small" bordered={false}>
-                Imports: {compiledInfo.imports?.length ?? 0}
+              <Tag size="small" type={(compiledInfo.imports?.length ?? 0) > 0 ? "info" : "default"} bordered={false}>
+                CDN Imports: {compiledInfo.imports?.length ?? 0}
               </Tag>
               <Tag size="small" bordered={false}>
                 Shared states: {Object.keys(declaration?.shared ?? {}).length}
               </Tag>
             </div>
+            {compiledInfo.imports && compiledInfo.imports.length > 0 ? (
+              <div className="dbg-block">
+                <div className="dbg-sublabel">Resolved Multi-CDN Imports (esm.sh → jsDelivr → unpkg)</div>
+                <div className="dbg-tag-row">
+                  {compiledInfo.imports.map((imp) => (
+                    <Tag key={imp.specifier} size="small" type="info" bordered>
+                      {imp.specifier}
+                    </Tag>
+                  ))}
+                </div>
+              </div>
+            ) : null}
             <div className="dbg-block">
               <div className="dbg-sublabel">Extracted SproutDeclaration (zero-QuickJS header AST)</div>
               <Code
@@ -852,9 +902,11 @@ export function DebugInspector({
               />
             </div>
           </div>
+          </ScrollArea>
         </TabPanel>
 
         <TabPanel value="budgets" className="dbg-tab-panel">
+          <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             {(
               [
@@ -896,9 +948,11 @@ export function DebugInspector({
               </Tag>
             </div>
           </div>
+          </ScrollArea>
         </TabPanel>
 
         <TabPanel value="ax" className="dbg-tab-panel">
+          <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             <div className="dbg-block">
               <div className="dbg-sublabel">Same-Source Semantic View (exact LLM context — ZERO raw JSX)</div>
@@ -913,9 +967,11 @@ export function DebugInspector({
               <Code code={agentSemanticPreview.axDiag} copyable wordWrap />
             </div>
           </div>
+          </ScrollArea>
         </TabPanel>
 
         <TabPanel value="chaos" className="dbg-tab-panel">
+          <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             <div className="dbg-chaos-row">
               <div className="dbg-chaos-field">
@@ -970,6 +1026,7 @@ export function DebugInspector({
               grace window, or arm a one-shot conflict / transport fault before clicking inside the preview card.
             </Banner>
           </div>
+          </ScrollArea>
         </TabPanel>
       </Tabs>
     </div>

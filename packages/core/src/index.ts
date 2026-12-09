@@ -57,6 +57,7 @@ export {
   ModuleResolver,
   cdnjsProvider,
   classifyDomApiError,
+  esmBundleToCjs,
   esmShProvider,
   jsDelivrProvider,
   localMirrorProvider,

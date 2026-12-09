@@ -5319,4 +5319,56 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       el.remove();
     }
   });
+
+  it("R18: SproutView automatically prefetches Multi-CDN ESM imports via modulePolicy and re-renders", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.startsWith("https://esm.sh/tiny-calc@1.0.0")) {
+        return new Response("function double(n){return n*2}export{double};export default double;", {
+          status: 200,
+          headers: { "content-type": "application/javascript; charset=utf-8" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const modulePolicy = {
+      providers: [sproutCore.esmShProvider()],
+      fetchImpl: mockFetch,
+    };
+    const src = `
+      export const catalogVersion = "raft-ui@1";
+      import dbl, { double } from "tiny-calc@1.0.0";
+      export default function CalcCard() {
+        return <Card title="CDN Result"><Text data-testid="cdn-val">{dbl(6)} / {double(9)}</Text></Card>;
+      }
+    `;
+    const { root, el } = makeMount();
+    try {
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_r18_cdn"
+            source={src}
+            catalog={TEST_CATALOG}
+            modulePolicy={modulePolicy}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      await flushMicrotasks();
+      expect(el.querySelector('[data-testid="cdn-val"]')?.textContent).toBe("12 / 18");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+    }
+  });
 });

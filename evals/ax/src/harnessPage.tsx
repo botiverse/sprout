@@ -6,7 +6,7 @@
  */
 import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
+import * as RaftUi from "@botiverse/raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
 import {
@@ -15,10 +15,72 @@ import {
   projectSnapshotForViewer,
 } from "@sprout/protocol";
 import type { ActorIdentity, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
+import { createComponentRegistry } from "@sprout/react/registry";
 import type { SproutCatalog } from "@sprout/react/static";
 import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
 import type { CommsExpectation } from "./types";
+
+const RAFT_UI_THIN_CATALOG: SproutCatalog = createComponentRegistry({
+  version: "raft-ui@1",
+  includeHostSecretInput: true,
+  components: {
+    Avatar: RaftUi.Avatar,
+    AvatarFallback: RaftUi.AvatarFallback,
+    Badge: RaftUi.Badge,
+    Banner: RaftUi.Banner,
+    BannerAction: RaftUi.BannerAction,
+    BannerDescription: RaftUi.BannerDescription,
+    BannerTitle: RaftUi.BannerTitle,
+    Button: RaftUi.Button,
+    Card: RaftUi.Card,
+    CardContent: RaftUi.CardContent,
+    CardDescription: RaftUi.CardDescription,
+    CardFooter: RaftUi.CardFooter,
+    CardHeader: RaftUi.CardHeader,
+    CardTitle: RaftUi.CardTitle,
+    Checkbox: RaftUi.Checkbox,
+    DescriptionDetails: RaftUi.DescriptionDetails,
+    DescriptionItem: RaftUi.DescriptionItem,
+    DescriptionList: RaftUi.DescriptionList,
+    DescriptionTerm: RaftUi.DescriptionTerm,
+    EmptyState: RaftUi.EmptyState,
+    EmptyStateActions: RaftUi.EmptyStateActions,
+    EmptyStateContent: RaftUi.EmptyStateContent,
+    EmptyStateDescription: RaftUi.EmptyStateDescription,
+    EmptyStateTitle: RaftUi.EmptyStateTitle,
+    Input: RaftUi.Input,
+    Label: RaftUi.Label,
+    Progress: RaftUi.Progress,
+    ProgressHeader: RaftUi.ProgressHeader,
+    ProgressIndicator: RaftUi.ProgressIndicator,
+    ProgressLabel: RaftUi.ProgressLabel,
+    ProgressTrack: RaftUi.ProgressTrack,
+    ProgressValue: RaftUi.ProgressValue,
+    RadioGroup: RaftUi.RadioGroup,
+    RadioGroupItem: RaftUi.RadioGroupItem,
+    SegmentedControl: RaftUi.SegmentedControl,
+    SegmentedControlCount: RaftUi.SegmentedControlCount,
+    SegmentedControlItem: RaftUi.SegmentedControlItem,
+    SegmentedControlLabel: RaftUi.SegmentedControlLabel,
+    Separator: RaftUi.Separator,
+    Skeleton: RaftUi.Skeleton,
+    Spinner: RaftUi.Spinner,
+    Status: RaftUi.Status,
+    Switch: RaftUi.Switch,
+    Table: RaftUi.Table,
+    TableBody: RaftUi.TableBody,
+    TableCell: RaftUi.TableCell,
+    TableHead: RaftUi.TableHead,
+    TableHeader: RaftUi.TableHeader,
+    TableRow: RaftUi.TableRow,
+    Tabs: RaftUi.Tabs,
+    TabsList: RaftUi.TabsList,
+    TabsPanel: RaftUi.TabsPanel,
+    TabsTab: RaftUi.TabsTab,
+    Textarea: RaftUi.Textarea,
+  },
+}).catalog;
 
 const OPEN_CATALOG: SproutCatalog = {
   version: "open@1",
@@ -558,7 +620,7 @@ function HarnessRunner({
           ref={viewRef}
           messageId={`harness_${jobId}`}
           source={req.source}
-          catalog={req.useRaftCatalog ? RAFT_UI_V1_CATALOG : OPEN_CATALOG}
+          catalog={req.useRaftCatalog ? RAFT_UI_THIN_CATALOG : OPEN_CATALOG}
           actor={HARNESS_ACTOR}
           snapshot={viewerSnapshot}
           declaration={declaration}

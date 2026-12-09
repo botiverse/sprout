@@ -1,6 +1,6 @@
 /**
  * Pure zero-dependency host text sanitization & confirmation-label helpers shared across
- * `/view` and `@sprout/catalog-raft-ui` (zero QuickJS / compiler dependency).
+ * `/view` and host component registries (zero QuickJS / compiler dependency).
  */
 import type { SproutLocale } from "./staticTypes";
 

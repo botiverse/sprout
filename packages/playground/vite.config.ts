@@ -20,9 +20,6 @@ export default defineConfig({
       "@sprout/react/registry": pkg("react/src/registry.tsx"),
       "@sprout/react/view": pkg("react/src/view.ts"),
       "@sprout/react": pkg("react/src/index.ts"),
-      "@sprout/catalog-raft-ui/policy": pkg("catalog-raft-ui/src/policy.ts"),
-      "@sprout/catalog-raft-ui/guide": pkg("catalog-raft-ui/src/guide.ts"),
-      "@sprout/catalog-raft-ui": pkg("catalog-raft-ui/src/index.ts"),
     },
   },
   server: {

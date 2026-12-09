@@ -12,6 +12,7 @@
  */
 import { createElement, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { ScrollArea } from "@pika-lab/react";
 import type { Code, Nodes, PhrasingContent, RootContent, Table } from "mdast";
 import { CheckIcon, CopyIcon } from "./icons";
 import { caretHost, safeLink, toMarkdownAst } from "./markdown";
@@ -80,7 +81,9 @@ function CodeBlock({ node, caret }: { node: Code; caret: boolean }) {
         <span>{node.lang || "text"}</span>
         <CopyButton text={() => node.value} />
       </div>
-      <pre className="chat-code"><code>{node.value}</code>{caret ? <Caret /> : null}</pre>
+      <ScrollArea orientation="horizontal" size="small" className="chat-code-scroll">
+        <pre className="chat-code"><code>{node.value}</code>{caret ? <Caret /> : null}</pre>
+      </ScrollArea>
     </div>
   );
 }
@@ -143,7 +146,12 @@ function table(node: Table, key: number, draw: Draw): ReactNode {
       return createElement(Tag, { key: at, style: align ? { textAlign: align } : undefined }, item ? [...inline(item.children, draw), draw.host === item ? <Caret key="caret" /> : null] : null);
     });
   return (
-    <div key={key} className="chat-md-table" /* raft-ui: a wide table scrolls inside the message, not the page */>
+    <ScrollArea
+      key={key}
+      orientation="horizontal"
+      size="small"
+      className="chat-md-table" /* wide table scrolls inside the message with Pika ScrollArea */
+    >
       <table>
         {head ? <thead><tr>{cell(head, "th")}</tr></thead> : null}
         <tbody>
@@ -153,7 +161,7 @@ function table(node: Table, key: number, draw: Draw): ReactNode {
           ))}
         </tbody>
       </table>
-    </div>
+    </ScrollArea>
   );
 }
 

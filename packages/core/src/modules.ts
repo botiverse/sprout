@@ -231,7 +231,7 @@ export function esmShProvider(origin = "https://esm.sh"): ModuleProvider {
     resolveUrl(pkg, version, subpath) {
       const ver = version ? `@${version}` : "";
       const sub = subpath ? `/${subpath}` : "";
-      return `${cleanOrigin}/${pkg}${ver}${sub}?bundle&target=es2020`;
+      return `${cleanOrigin}/${pkg}${ver}${sub}?bundle&target=es2020&external=react,react/jsx-runtime`;
     },
   };
 }
@@ -406,18 +406,790 @@ function suggestHostComponentsForPackage(
   const wantMap = lower.includes("leaflet") || lower.includes("map");
   const wantChart =
     lower.includes("chart") || lower.includes("echarts") || lower.includes("d3") || lower.includes("cytoscape");
+  const wantCanvas =
+    lower.includes("canvas") ||
+    lower.includes("konva") ||
+    lower.includes("fabric") ||
+    lower.includes("pixi") ||
+    lower === "p5";
   const wantDiagram = lower.includes("mermaid");
   for (const name of hostComponentNames) {
     const ln = name.toLowerCase();
     if (
       (wantMap && ln.includes("map")) ||
       (wantChart && (ln.includes("chart") || ln.includes("graph") || ln.includes("plot"))) ||
+      (wantCanvas && ln.includes("canvas")) ||
       (wantDiagram && (ln.includes("mermaid") || ln.includes("diagram")))
     ) {
       hints.push(name);
     }
   }
   return hints;
+}
+
+// ---- Single-file ESM -> CJS Bundle Transform & 1-hop CDN Stub Resolver -----
+
+/**
+ * Detects tiny CDN entry stubs (e.g. `esm.sh` entry files like
+ * `export * from "/pkg@1.0.0/es2020/pkg.bundle.mjs"; export { default } from "...";`)
+ * that exclusively re-export a single relative/root-relative module path.
+ */
+function extractReexportStubTarget(source: string): string | null {
+  if (source.length === 0 || source.length > 2048) return null;
+  const stripped = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .trim();
+  if (!stripped) return null;
+  const stmts = stripped
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (stmts.length === 0 || stmts.length > 4) return null;
+  let target: string | null = null;
+  const reexportRe = /^export\s+(?:\*|\{[^}]*\})\s+from\s+(["'])((?:\/|\.\.?\/)[^"']+)\1$/;
+  for (const stmt of stmts) {
+    const m = reexportRe.exec(stmt);
+    if (!m) return null;
+    const p = m[2]!;
+    if (target === null) {
+      target = p;
+    } else if (target !== p) {
+      return null;
+    }
+  }
+  return target;
+}
+
+const REGEX_PREV_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "do",
+  "else",
+  "yield",
+  "await",
+  "of",
+]);
+
+function isIdentStartCh(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c >= 0x80;
+}
+
+function isIdentPartCh(c: number): boolean {
+  return isIdentStartCh(c) || (c >= 48 && c <= 57);
+}
+
+interface EsmToken {
+  readonly kind: "ident" | "string" | "punct" | "other";
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+  readonly newlineBefore: boolean;
+}
+
+function unquoteJsString(raw: string): string {
+  if (raw.length < 2) return raw;
+  const inner = raw.slice(1, -1);
+  if (!inner.includes("\\")) return inner;
+  return inner.replace(/\\(['"\\])/g, "$1");
+}
+
+function scanNextToken(
+  src: string,
+  pos: number,
+  allowRegex: boolean,
+): { token: EsmToken | null; nextPos: number; newlineSkipped: boolean } {
+  const len = src.length;
+  let i = pos;
+  let newlineSkipped = false;
+
+  // Skip whitespace & comments
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 12 || c === 11) {
+      i++;
+      continue;
+    }
+    if (c === 10 || c === 13) {
+      newlineSkipped = true;
+      i++;
+      continue;
+    }
+    if (c === 47 && i + 1 < len) {
+      const n = src.charCodeAt(i + 1);
+      if (n === 47) {
+        i += 2;
+        while (i < len && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+        continue;
+      }
+      if (n === 42) {
+        i += 2;
+        while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) {
+          if (src.charCodeAt(i) === 10 || src.charCodeAt(i) === 13) newlineSkipped = true;
+          i++;
+        }
+        i = Math.min(len, i + 2);
+        continue;
+      }
+    }
+    break;
+  }
+
+  if (i >= len) return { token: null, nextPos: len, newlineSkipped };
+
+  const start = i;
+  const c = src.charCodeAt(i);
+
+  // String literal
+  if (c === 34 || c === 39) {
+    const quote = c;
+    i++;
+    while (i < len) {
+      const ch = src.charCodeAt(i);
+      if (ch === 92) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    return {
+      token: { kind: "string", text: src.slice(start, i), start, end: i, newlineBefore: newlineSkipped },
+      nextPos: i,
+      newlineSkipped,
+    };
+  }
+
+  // Template literal (consume full balanced template including nested ${...})
+  if (c === 96) {
+    i++;
+    let exprDepth = 0;
+    const exprStack: number[] = [];
+    while (i < len) {
+      const ch = src.charCodeAt(i);
+      if (exprDepth === 0) {
+        if (ch === 92) {
+          i += 2;
+          continue;
+        }
+        if (ch === 96) {
+          i++;
+          break;
+        }
+        if (ch === 36 && i + 1 < len && src.charCodeAt(i + 1) === 123) {
+          exprStack.push(0);
+          exprDepth = 1;
+          i += 2;
+          continue;
+        }
+        i++;
+      } else {
+        // Inside ${...}: skip nested strings/comments/braces safely
+        if (ch === 34 || ch === 39) {
+          const q = ch;
+          i++;
+          while (i < len) {
+            if (src.charCodeAt(i) === 92) {
+              i += 2;
+              continue;
+            }
+            if (src.charCodeAt(i) === q) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+        if (ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 47) {
+          i += 2;
+          while (i < len && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+          continue;
+        }
+        if (ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
+          i += 2;
+          while (i + 1 < len && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i++;
+          i = Math.min(len, i + 2);
+          continue;
+        }
+        if (ch === 123) {
+          exprStack[exprStack.length - 1] = (exprStack[exprStack.length - 1] ?? 0) + 1;
+          i++;
+          continue;
+        }
+        if (ch === 125) {
+          const cur = exprStack[exprStack.length - 1] ?? 0;
+          if (cur === 0) {
+            exprStack.pop();
+            exprDepth = exprStack.length;
+          } else {
+            exprStack[exprStack.length - 1] = cur - 1;
+          }
+          i++;
+          continue;
+        }
+        i++;
+      }
+    }
+    return {
+      token: { kind: "other", text: "`", start, end: i, newlineBefore: newlineSkipped },
+      nextPos: i,
+      newlineSkipped,
+    };
+  }
+
+  // Regex literal
+  if (c === 47 && allowRegex) {
+    i++;
+    let inClass = false;
+    while (i < len) {
+      const ch = src.charCodeAt(i);
+      if (ch === 92) {
+        i += 2;
+        continue;
+      }
+      if (ch === 91) {
+        inClass = true;
+      } else if (ch === 93) {
+        inClass = false;
+      } else if (ch === 47 && !inClass) {
+        i++;
+        while (i < len && isIdentPartCh(src.charCodeAt(i))) i++;
+        break;
+      } else if (ch === 10 || ch === 13) {
+        break;
+      }
+      i++;
+    }
+    return {
+      token: { kind: "other", text: "/re/", start, end: i, newlineBefore: newlineSkipped },
+      nextPos: i,
+      newlineSkipped,
+    };
+  }
+
+  // Identifier / keyword
+  if (isIdentStartCh(c)) {
+    i++;
+    while (i < len && isIdentPartCh(src.charCodeAt(i))) i++;
+    return {
+      token: { kind: "ident", text: src.slice(start, i), start, end: i, newlineBefore: newlineSkipped },
+      nextPos: i,
+      newlineSkipped,
+    };
+  }
+
+  // Number
+  if (c >= 48 && c <= 57) {
+    i++;
+    while (i < len && (isIdentPartCh(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
+    return {
+      token: { kind: "other", text: src.slice(start, i), start, end: i, newlineBefore: newlineSkipped },
+      nextPos: i,
+      newlineSkipped,
+    };
+  }
+
+  // Multi-char punctuators relevant to scanner (`?.`, `...`, `=>`, `++`, `--`)
+  if (c === 63 && src.charCodeAt(i + 1) === 46) {
+    return {
+      token: { kind: "punct", text: "?.", start, end: i + 2, newlineBefore: newlineSkipped },
+      nextPos: i + 2,
+      newlineSkipped,
+    };
+  }
+  if (c === 61 && src.charCodeAt(i + 1) === 62) {
+    return {
+      token: { kind: "punct", text: "=>", start, end: i + 2, newlineBefore: newlineSkipped },
+      nextPos: i + 2,
+      newlineSkipped,
+    };
+  }
+  if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45)) {
+    return {
+      token: { kind: "punct", text: src.slice(start, i + 2), start, end: i + 2, newlineBefore: newlineSkipped },
+      nextPos: i + 2,
+      newlineSkipped,
+    };
+  }
+
+  return {
+    token: { kind: "punct", text: src.charAt(i), start, end: i + 1, newlineBefore: newlineSkipped },
+    nextPos: i + 1,
+    newlineSkipped,
+  };
+}
+
+function canRegexFollow(prev: EsmToken | null): boolean {
+  if (!prev) return true;
+  if (prev.kind === "ident") return REGEX_PREV_KEYWORDS.has(prev.text);
+  if (prev.kind === "string" || prev.kind === "other") return false;
+  return (
+    prev.text !== ")" &&
+    prev.text !== "]" &&
+    prev.text !== "}" &&
+    prev.text !== "++" &&
+    prev.text !== "--"
+  );
+}
+
+function readSpecifierName(tok: EsmToken): string {
+  return tok.kind === "string" ? unquoteJsString(tok.text) : tok.text;
+}
+
+/**
+ * Converts a single-file ES module bundle (from `esm.sh`, `jsDelivr /+esm`, `unpkg`, etc.)
+ * into CommonJS (`require` / `exports`) executable inside QuickJS `requireGuest()`.
+ * Leaves already-CommonJS bundles untouched (fast zero-change path).
+ */
+export function esmBundleToCjs(source: string): string {
+  const replacements: Array<{ readonly start: number; readonly end: number; readonly text: string }> = [];
+  const deferredExports: Array<{ readonly local: string; readonly exported: string }> = [];
+  let tempId = 0;
+
+  let pos = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let prev: EsmToken | null = null;
+
+  const peek = (fromPos: number, prevTok: EsmToken | null) =>
+    scanNextToken(source, fromPos, canRegexFollow(prevTok));
+
+  const nextDefaultExpr = (varName: string): string =>
+    `(${varName}&&typeof ${varName}==="object"&&"default" in ${varName}?${varName}.default:${varName})`;
+
+  while (pos < source.length) {
+    const { token, nextPos } = scanNextToken(source, pos, canRegexFollow(prev));
+    if (!token) break;
+
+    const atTopLevel = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
+    const isStmtStart =
+      atTopLevel &&
+      (prev === null ||
+        prev.text === ";" ||
+        prev.text === "}" ||
+        (token.newlineBefore && prev.text !== "." && prev.text !== "?." && prev.text !== ":"));
+
+    if (isStmtStart && token.kind === "ident" && token.text === "import") {
+      const p1 = peek(nextPos, token);
+      if (p1.token && p1.token.text !== "." && p1.token.text !== "(") {
+        const stmtStart = token.start;
+        let curTok: EsmToken | null = p1.token;
+        let curPos = p1.nextPos;
+
+        // 1. Side-effect import: `import "spec";`
+        if (curTok.kind === "string") {
+          const spec = unquoteJsString(curTok.text);
+          const semi = peek(curPos, curTok);
+          const stmtEnd = semi.token?.text === ";" ? semi.nextPos : curPos;
+          replacements.push({ start: stmtStart, end: stmtEnd, text: `require(${JSON.stringify(spec)});` });
+          pos = stmtEnd;
+          prev = semi.token?.text === ";" ? semi.token : curTok;
+          continue;
+        }
+
+        // 2. Clause imports: default, namespace, named, or combined
+        let defaultBind: string | null = null;
+        let namespaceBind: string | null = null;
+        const namedBinds: Array<{ imported: string; local: string }> = [];
+        let ok = true;
+
+        if (curTok.kind === "ident") {
+          defaultBind = curTok.text;
+          const afterDef = peek(curPos, curTok);
+          curTok = afterDef.token;
+          curPos = afterDef.nextPos;
+          if (curTok?.text === ",") {
+            const afterComma = peek(curPos, curTok);
+            curTok = afterComma.token;
+            curPos = afterComma.nextPos;
+          }
+        }
+
+        if (curTok?.text === "*") {
+          const asTok = peek(curPos, curTok);
+          const nsTok = asTok.token?.text === "as" ? peek(asTok.nextPos, asTok.token) : null;
+          if (nsTok?.token?.kind === "ident") {
+            namespaceBind = nsTok.token.text;
+            const afterNs = peek(nsTok.nextPos, nsTok.token);
+            curTok = afterNs.token;
+            curPos = afterNs.nextPos;
+          } else {
+            ok = false;
+          }
+        } else if (curTok?.text === "{") {
+          let innerPos = curPos;
+          let innerPrev: EsmToken | null = curTok;
+          while (innerPos < source.length) {
+            const t = peek(innerPos, innerPrev);
+            if (!t.token) {
+              ok = false;
+              break;
+            }
+            innerPos = t.nextPos;
+            innerPrev = t.token;
+            if (t.token.text === "}") break;
+            if (t.token.text === ",") continue;
+            if (t.token.kind !== "ident" && t.token.kind !== "string") {
+              ok = false;
+              break;
+            }
+            const imported = readSpecifierName(t.token);
+            let local = imported;
+            const maybeAs = peek(innerPos, innerPrev);
+            if (maybeAs.token?.kind === "ident" && maybeAs.token.text === "as") {
+              const locTok = peek(maybeAs.nextPos, maybeAs.token);
+              if (locTok.token?.kind === "ident") {
+                local = locTok.token.text;
+                innerPos = locTok.nextPos;
+                innerPrev = locTok.token;
+              } else {
+                ok = false;
+                break;
+              }
+            }
+            namedBinds.push({ imported, local });
+          }
+          if (ok) {
+            const afterBrace = peek(innerPos, innerPrev);
+            curTok = afterBrace.token;
+            curPos = afterBrace.nextPos;
+          }
+        }
+
+        if (ok && curTok?.kind === "ident" && curTok.text === "from") {
+          const specRes = peek(curPos, curTok);
+          if (specRes.token?.kind === "string") {
+            const spec = unquoteJsString(specRes.token.text);
+            const semi = peek(specRes.nextPos, specRes.token);
+            const stmtEnd = semi.token?.text === ";" ? semi.nextPos : specRes.nextPos;
+            const decls: string[] = [];
+            if (namespaceBind && !defaultBind && namedBinds.length === 0) {
+              decls.push(`${namespaceBind}=require(${JSON.stringify(spec)})`);
+            } else {
+              const tmp = namespaceBind ?? `__sp_m${tempId++}`;
+              decls.push(`${tmp}=require(${JSON.stringify(spec)})`);
+              if (defaultBind) decls.push(`${defaultBind}=${nextDefaultExpr(tmp)}`);
+              for (const b of namedBinds) {
+                if (b.imported === "default") {
+                  decls.push(`${b.local}=${nextDefaultExpr(tmp)}`);
+                } else {
+                  decls.push(`${b.local}=${tmp}[${JSON.stringify(b.imported)}]`);
+                }
+              }
+            }
+            replacements.push({ start: stmtStart, end: stmtEnd, text: `var ${decls.join(",")};` });
+            pos = stmtEnd;
+            prev = semi.token?.text === ";" ? semi.token : specRes.token;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (isStmtStart && token.kind === "ident" && token.text === "export") {
+      const stmtStart = token.start;
+      const p1 = peek(nextPos, token);
+      if (p1.token) {
+        // 1. `export * [as ns] from "spec";`
+        if (p1.token.text === "*") {
+          let cur = peek(p1.nextPos, p1.token);
+          let nsName: string | null = null;
+          if (cur.token?.kind === "ident" && cur.token.text === "as") {
+            const nameRes = peek(cur.nextPos, cur.token);
+            if (nameRes.token?.kind === "ident") {
+              nsName = nameRes.token.text;
+              cur = peek(nameRes.nextPos, nameRes.token);
+            }
+          }
+          if (cur.token?.kind === "ident" && cur.token.text === "from") {
+            const specRes = peek(cur.nextPos, cur.token);
+            if (specRes.token?.kind === "string") {
+              const spec = unquoteJsString(specRes.token.text);
+              const semi = peek(specRes.nextPos, specRes.token);
+              const stmtEnd = semi.token?.text === ";" ? semi.nextPos : specRes.nextPos;
+              const emit = nsName
+                ? `exports.__esModule=true;exports[${JSON.stringify(nsName)}]=require(${JSON.stringify(spec)});`
+                : `exports.__esModule=true;Object.assign(exports,require(${JSON.stringify(spec)}));`;
+              replacements.push({ start: stmtStart, end: stmtEnd, text: emit });
+              pos = stmtEnd;
+              prev = semi.token?.text === ";" ? semi.token : specRes.token;
+              continue;
+            }
+          }
+        }
+
+        // 2. `export { a, b as c, d as default } [from "spec"];`
+        if (p1.token.text === "{") {
+          let innerPos = p1.nextPos;
+          let innerPrev: EsmToken | null = p1.token;
+          const specs: Array<{ local: string; exported: string }> = [];
+          let ok = true;
+          while (innerPos < source.length) {
+            const t = peek(innerPos, innerPrev);
+            if (!t.token) {
+              ok = false;
+              break;
+            }
+            innerPos = t.nextPos;
+            innerPrev = t.token;
+            if (t.token.text === "}") break;
+            if (t.token.text === ",") continue;
+            if (t.token.kind !== "ident" && t.token.kind !== "string") {
+              ok = false;
+              break;
+            }
+            const local = readSpecifierName(t.token);
+            let exported = local;
+            const maybeAs = peek(innerPos, innerPrev);
+            if (maybeAs.token?.kind === "ident" && maybeAs.token.text === "as") {
+              const expTok = peek(maybeAs.nextPos, maybeAs.token);
+              if (expTok.token && (expTok.token.kind === "ident" || expTok.token.kind === "string")) {
+                exported = readSpecifierName(expTok.token);
+                innerPos = expTok.nextPos;
+                innerPrev = expTok.token;
+              } else {
+                ok = false;
+                break;
+              }
+            }
+            specs.push({ local, exported });
+          }
+          if (ok) {
+            const afterBrace = peek(innerPos, innerPrev);
+            if (afterBrace.token?.kind === "ident" && afterBrace.token.text === "from") {
+              const specRes = peek(afterBrace.nextPos, afterBrace.token);
+              if (specRes.token?.kind === "string") {
+                const spec = unquoteJsString(specRes.token.text);
+                const semi = peek(specRes.nextPos, specRes.token);
+                const stmtEnd = semi.token?.text === ";" ? semi.nextPos : specRes.nextPos;
+                const tmp = `__sp_re${tempId++}`;
+                const assigns = specs.map((s) =>
+                  s.local === "default"
+                    ? `exports[${JSON.stringify(s.exported)}]=${nextDefaultExpr(tmp)}`
+                    : `exports[${JSON.stringify(s.exported)}]=${tmp}[${JSON.stringify(s.local)}]`,
+                );
+                const emit = `var ${tmp}=require(${JSON.stringify(spec)});exports.__esModule=true;${assigns.join(";")};`;
+                replacements.push({ start: stmtStart, end: stmtEnd, text: emit });
+                pos = stmtEnd;
+                prev = semi.token?.text === ";" ? semi.token : specRes.token;
+                continue;
+              }
+            }
+            const stmtEnd = afterBrace.token?.text === ";" ? afterBrace.nextPos : innerPos;
+            for (const s of specs) deferredExports.push(s);
+            replacements.push({ start: stmtStart, end: stmtEnd, text: ";" });
+            pos = stmtEnd;
+            prev = afterBrace.token?.text === ";" ? afterBrace.token : innerPrev;
+            continue;
+          }
+        }
+
+        // 3. `export default ...`
+        if (p1.token.kind === "ident" && p1.token.text === "default") {
+          const p2 = peek(p1.nextPos, p1.token);
+          let namedDecl: string | null = null;
+          if (p2.token?.kind === "ident") {
+            if (p2.token.text === "function") {
+              let p3 = peek(p2.nextPos, p2.token);
+              if (p3.token?.text === "*") p3 = peek(p3.nextPos, p3.token);
+              if (p3.token?.kind === "ident") namedDecl = p3.token.text;
+            } else if (p2.token.text === "async") {
+              const pFn = peek(p2.nextPos, p2.token);
+              if (pFn.token?.kind === "ident" && pFn.token.text === "function") {
+                let p3 = peek(pFn.nextPos, pFn.token);
+                if (p3.token?.text === "*") p3 = peek(p3.nextPos, p3.token);
+                if (p3.token?.kind === "ident") namedDecl = p3.token.text;
+              }
+            } else if (p2.token.text === "class") {
+              const p3 = peek(p2.nextPos, p2.token);
+              if (p3.token?.kind === "ident" && p3.token.text !== "extends") {
+                namedDecl = p3.token.text;
+              }
+            }
+          }
+          if (namedDecl) {
+            replacements.push({ start: stmtStart, end: p2.token!.start, text: "" });
+            deferredExports.push({ local: namedDecl, exported: "default" });
+          } else {
+            replacements.push({
+              start: stmtStart,
+              end: p1.nextPos,
+              text: 'exports.__esModule=true;exports["default"]=',
+            });
+          }
+          pos = p1.nextPos;
+          prev = p1.token;
+          continue;
+        }
+
+        // 4. `export [async] function|class Name`
+        if (
+          p1.token.kind === "ident" &&
+          (p1.token.text === "function" || p1.token.text === "class" || p1.token.text === "async")
+        ) {
+          let nameTok: EsmToken | null = null;
+          if (p1.token.text === "async") {
+            const pFn = peek(p1.nextPos, p1.token);
+            if (pFn.token?.kind === "ident" && pFn.token.text === "function") {
+              let pName = peek(pFn.nextPos, pFn.token);
+              if (pName.token?.text === "*") pName = peek(pName.nextPos, pName.token);
+              if (pName.token?.kind === "ident") nameTok = pName.token;
+            }
+          } else if (p1.token.text === "function") {
+            let pName = peek(p1.nextPos, p1.token);
+            if (pName.token?.text === "*") pName = peek(pName.nextPos, pName.token);
+            if (pName.token?.kind === "ident") nameTok = pName.token;
+          } else if (p1.token.text === "class") {
+            const pName = peek(p1.nextPos, p1.token);
+            if (pName.token?.kind === "ident") nameTok = pName.token;
+          }
+          if (nameTok) {
+            replacements.push({ start: stmtStart, end: p1.token.start, text: "" });
+            deferredExports.push({ local: nameTok.text, exported: nameTok.text });
+            pos = p1.token.start;
+            prev = null;
+            continue;
+          }
+        }
+
+        // 5. `export const|let|var a = ..., { b, c: d } = ...;`
+        if (
+          p1.token.kind === "ident" &&
+          (p1.token.text === "const" || p1.token.text === "let" || p1.token.text === "var")
+        ) {
+          replacements.push({ start: stmtStart, end: p1.token.start, text: "" });
+          // Scan declared binding names in this variable statement
+          let scanPos = p1.nextPos;
+          let scanPrev: EsmToken | null = p1.token;
+          let inInit = false;
+          let dBrace = 0;
+          let dParen = 0;
+          let dBracket = 0;
+          while (scanPos < source.length) {
+            const r = peek(scanPos, scanPrev);
+            if (!r.token) break;
+            const t = r.token;
+            const flat = dBrace === 0 && dParen === 0 && dBracket === 0;
+            if (flat && t.text === ";") break;
+            if (flat && inInit && t.newlineBefore && t.kind === "ident") {
+              if (
+                t.text === "export" ||
+                t.text === "import" ||
+                t.text === "const" ||
+                t.text === "let" ||
+                t.text === "var" ||
+                t.text === "function" ||
+                t.text === "class" ||
+                t.text === "return"
+              ) {
+                break;
+              }
+            }
+            if (flat && t.text === ",") {
+              inInit = false;
+              scanPos = r.nextPos;
+              scanPrev = t;
+              continue;
+            }
+            if (flat && t.text === "=") {
+              inInit = true;
+              scanPos = r.nextPos;
+              scanPrev = t;
+              continue;
+            }
+            if (!inInit) {
+              if (t.kind === "ident") {
+                const after = peek(r.nextPos, t);
+                // In `{ key: alias }`, skip `key:` and capture `alias`
+                if (dBrace > 0 && after.token?.text === ":") {
+                  scanPos = after.nextPos;
+                  scanPrev = after.token;
+                  continue;
+                }
+                deferredExports.push({ local: t.text, exported: t.text });
+              } else if (t.text === "=" && (dBrace > 0 || dBracket > 0)) {
+                // Skip default initializer inside destructuring pattern up to `,`, `}`, or `]`
+                let pDepth = 0;
+                let bDepth = 0;
+                let kDepth = 0;
+                scanPos = r.nextPos;
+                scanPrev = t;
+                while (scanPos < source.length) {
+                  const dr = peek(scanPos, scanPrev);
+                  if (!dr.token) break;
+                  const dt = dr.token;
+                  if (pDepth === 0 && bDepth === 0 && kDepth === 0 && (dt.text === "," || dt.text === "}" || dt.text === "]")) {
+                    break;
+                  }
+                  if (dt.text === "(") pDepth++;
+                  else if (dt.text === ")") pDepth = Math.max(0, pDepth - 1);
+                  else if (dt.text === "{") bDepth++;
+                  else if (dt.text === "}") bDepth = Math.max(0, bDepth - 1);
+                  else if (dt.text === "[") kDepth++;
+                  else if (dt.text === "]") kDepth = Math.max(0, kDepth - 1);
+                  scanPos = dr.nextPos;
+                  scanPrev = dt;
+                }
+                continue;
+              }
+            }
+            if (t.text === "{") dBrace++;
+            else if (t.text === "}") dBrace = Math.max(0, dBrace - 1);
+            else if (t.text === "(") dParen++;
+            else if (t.text === ")") dParen = Math.max(0, dParen - 1);
+            else if (t.text === "[") dBracket++;
+            else if (t.text === "]") dBracket = Math.max(0, dBracket - 1);
+            scanPos = r.nextPos;
+            scanPrev = t;
+          }
+          pos = p1.token.start;
+          prev = null;
+          continue;
+        }
+      }
+    }
+
+    if (token.kind === "punct") {
+      if (token.text === "{") braceDepth++;
+      else if (token.text === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (token.text === "(") parenDepth++;
+      else if (token.text === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (token.text === "[") bracketDepth++;
+      else if (token.text === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    }
+    prev = token;
+    pos = nextPos;
+  }
+
+  if (replacements.length === 0 && deferredExports.length === 0) {
+    return source;
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (const r of replacements) {
+    out += source.slice(cursor, r.start) + r.text;
+    cursor = r.end;
+  }
+  out += source.slice(cursor);
+
+  if (deferredExports.length > 0) {
+    const assigns = deferredExports.map((e) => `exports[${JSON.stringify(e.exported)}]=${e.local};`).join("");
+    out += `\nexports.__esModule=true;${assigns}`;
+  }
+  return out;
 }
 
 interface CacheEntry {
@@ -671,7 +1443,8 @@ export class ModuleResolver {
       }
 
       try {
-        const res = await fetchFn(urlStr, { redirect: "follow" });
+        let activeUrl = urlStr;
+        let res = await fetchFn(activeUrl, { redirect: "follow" });
         if (!res.ok) {
           errors.push(`${provider.name}: HTTP ${res.status}`);
           continue;
@@ -683,20 +1456,72 @@ export class ModuleResolver {
               errors.push(`${provider.name}: redirected to disallowed origin "${finalUrl.origin}"`);
               continue;
             }
+            activeUrl = finalUrl.toString();
           } catch {
             // Keep proceeding if mock fetch returns non-URL `res.url`.
           }
         }
-        const ct = res.headers?.get?.("content-type") ?? null;
+        let ct = res.headers?.get?.("content-type") ?? null;
         if (!isAllowedContentType(ct)) {
           errors.push(`${provider.name}: disallowed Content-Type "${ct}"`);
           continue;
         }
-        const body = await readBoundedBody(res, this.maxModuleBytes);
+        let body = await readBoundedBody(res, this.maxModuleBytes);
         if (!body.ok) {
           errors.push(`${provider.name}: ${body.reason}`);
           continue;
         }
+
+        // Follow 1-hop same-origin CDN entry stubs (e.g. `esm.sh` re-exporting `/pkg@ver/...bundle.mjs`).
+        const stubTarget = extractReexportStubTarget(body.text);
+        if (stubTarget) {
+          let hopUrl: URL;
+          try {
+            hopUrl = new URL(stubTarget, activeUrl);
+          } catch {
+            errors.push(`${provider.name}: invalid re-export target "${stubTarget}"`);
+            continue;
+          }
+          if (
+            (hopUrl.protocol !== "https:" && hopUrl.protocol !== "http:") ||
+            hopUrl.username !== "" ||
+            hopUrl.password !== "" ||
+            !provider.allowedOrigins.includes(hopUrl.origin)
+          ) {
+            errors.push(`${provider.name}: re-export target origin "${hopUrl.origin}" not in allowedOrigins`);
+            continue;
+          }
+          res = await fetchFn(hopUrl.toString(), { redirect: "follow" });
+          if (!res.ok) {
+            errors.push(`${provider.name}: hop HTTP ${res.status}`);
+            continue;
+          }
+          if (res.url) {
+            try {
+              const hopFinal = new URL(res.url);
+              if (!provider.allowedOrigins.includes(hopFinal.origin)) {
+                errors.push(`${provider.name}: hop redirected to disallowed origin "${hopFinal.origin}"`);
+                continue;
+              }
+              activeUrl = hopFinal.toString();
+            } catch {
+              activeUrl = hopUrl.toString();
+            }
+          } else {
+            activeUrl = hopUrl.toString();
+          }
+          ct = res.headers?.get?.("content-type") ?? null;
+          if (!isAllowedContentType(ct)) {
+            errors.push(`${provider.name}: hop disallowed Content-Type "${ct}"`);
+            continue;
+          }
+          body = await readBoundedBody(res, this.maxModuleBytes);
+          if (!body.ok) {
+            errors.push(`${provider.name}: ${body.reason}`);
+            continue;
+          }
+        }
+
         if (expectedSri) {
           const valid = await verifySri(body.bytes, expectedSri);
           if (!valid) {
@@ -705,18 +1530,19 @@ export class ModuleResolver {
           }
         }
         const computedSri = expectedSri ?? (await computeSriDigest(body.bytes, "SHA-256"));
+        const executableSource = esmBundleToCjs(body.text);
         const meta: ResolvedModuleMeta = {
           specifier: rawSpec,
           packageName: parsed.packageName,
           version: effectiveVersion,
           ...(parsed.subpath ? { subpath: parsed.subpath } : {}),
           provider: provider.name,
-          url: urlStr,
+          url: activeUrl,
           bytes: body.bytes.byteLength,
           ...(computedSri ? { sri: computedSri } : {}),
         };
-        this.putCache(cacheKey, { source: body.text, meta });
-        return { ok: true, source: body.text, meta };
+        this.putCache(cacheKey, { source: executableSource, meta });
+        return { ok: true, source: executableSource, meta };
       } catch (err) {
         errors.push(`${provider.name}: ${err instanceof Error ? err.message : String(err)}`);
       }

@@ -7,10 +7,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildV2AgentGuide } from "@sprout/catalog-raft-ui/guide";
-import { RAFT_UI_CATALOG_VERSION, RAFT_UI_V1_COMPONENT_NAMES } from "@sprout/catalog-raft-ui/policy";
 import { buildV2AuthoringContract } from "@sprout/core/ax";
 import type { SharedSnapshot } from "@sprout/protocol";
+
+const RAFT_UI_CATALOG_VERSION = "raft-ui@1";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -84,8 +84,25 @@ export interface ModelProvider {
   close?(): Promise<void>;
 }
 
-import { PIKA_COMPONENT_NAMES } from "../shared/catalogPolicies";
-export { PIKA_COMPONENT_NAMES };
+import {
+  HOST_VISUAL_COMPONENT_NAMES,
+  PIKA_COMPONENT_NAMES,
+  RAFT_UI_COMPONENT_NAMES,
+} from "../shared/hostConfig";
+export { PIKA_COMPONENT_NAMES, RAFT_UI_COMPONENT_NAMES };
+
+const HOST_CAPABILITIES_NOTE = `## Host Visual Components, Multi-CDN Imports & Host Actions
+- **Registered Host Visual & Security Components (globals — NO \`import\` needed)**:
+  - \`<ECharts option={echartsOption} height={320} renderer="canvas"|"svg" />\` — full real Apache ECharts (bar, line, pie, radar, scatter, heatmap, gauge, sankey, candlestick, etc.); auto-adapts to dark/light themes. Pass a plain JSON \`option\` object (no JS functions inside \`option\`). **Always use \`<ECharts>\` when the user asks for charts/plots/graphs with a charting library!**
+  - \`<Canvas width={520} height={300} background="#0f172a" trailAlpha?={0.14} draw={[...]} onPointerDown={...} onPointerMove={...} onPointerUp={...} />\` — controlled real HTML5 \`<canvas>\` for drawings, sketchpads, particles, and generative art. \`draw\` is an array of JSON ops: \`{ op: "clear"|"rect"|"fillRect"|"strokeRect"|"circle"|"arc"|"ellipse"|"line"|"polyline"|"polygon"|"path"|"text", ... }\` (\`x,y,w,h,r,cx,cy,x1,y1,x2,y2,points,d,text,fill,stroke,lineWidth,alpha,font\`). Pointer events provide \`e.offsetX\`/\`e.offsetY\` and \`e.currentTarget.getBoundingClientRect()\`.
+  - \`<Mermaid code={"flowchart LR\\n  A --> B"} height?={360} />\` — real Mermaid SVG diagrams (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt, mindmap).
+  - \`<HostSecretInput name="api_key" label="API Key" placeholder="..." />\` — trusted native secret input whose plaintext never enters QuickJS (never use \`<input type="password">\`); seal via \`host.invoke("seal_secret", { field: "api_key" })\`.
+- **Multi-CDN \`import\` (Pure-JS & Pure-React npm packages)**:
+  - You MAY write standard ES \`import\` statements for pure-JS utilities/math/date/data libraries (e.g. \`import dayjs from "dayjs"\`, \`import { scaleLinear } from "d3-scale"\`, \`import { line, area } from "d3-shape"\`, \`import { useReactTable, getCoreRowModel } from "@tanstack/react-table"\`, \`import debounce from "lodash-es/debounce"\`). The host preloads them automatically from Multi-CDN (\`esm.sh\` / \`jsDelivr\` / \`unpkg\`) in parallel while streaming.
+  - Browser DOM/Canvas/WebGL packages (\`echarts\`, \`chart.js\`, \`three\`, \`leaflet\`, \`konva\`, \`mermaid\`, \`d3-selection\`) cannot execute directly inside QuickJS — use the registered host components \`<ECharts>\`, \`<Canvas>\`, \`<Mermaid>\`, or declarative inline \`<svg>\` instead.
+- **Host Actions (\`host.invoke\`) & Semantic View (\`useSemanticValue\`)**:
+  - Inside user event handlers (\`onClick\`/\`onSubmit\`), you may call \`host.invoke("copy_text", { text })\`, \`host.invoke("draft_reply", { text })\`, \`host.invoke("notify", { message, type: "info"|"success"|"warning"|"error" })\`, \`host.invoke("open_url", { url })\`, or \`host.invoke("seal_secret", { field })\`.
+  - For local calculators/configurators/charts without \`export const shared\`, call \`useSemanticValue(label, value)\` on key outputs so the host's Same-Source Semantic View reflects live results cleanly.`;
 
 const OUTPUT_FORMAT_NOTE = `## Output Format
 When an interactive UI helps the user:
@@ -96,13 +113,15 @@ export const catalogVersion = "...";
 export default function App() { ... }
 \`\`\`
 2. Keep the component concise, clean, and well-structured (~80–180 lines); for large datasets (like periodic tables), encode compact arrays/strings instead of verbose multi-line objects so it streams and compiles quickly.
-3. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference browser \`window\`/\`document\` globals (use JSX \`onClick\`/\`onKeyDown\` on focusable elements and \`setInterval\` with cleanup in \`useEffect\`).
+3. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference raw HTML \`<canvas>\`, browser \`window\`/\`document\` globals, or DOM \`ref\`s (\`getContext("2d")\` does not exist in QuickJS) — use the registered host \`<Canvas>\`, \`<ECharts>\`, \`<Mermaid>\`, or declarative inline \`<svg>\` with \`onPointerDown\`/\`onPointerMove\`.
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {
+  const extraHostComponents = [...HOST_VISUAL_COMPONENT_NAMES, "HostSecretInput"];
   if (designSystem === "pika") {
     return buildV2AuthoringContract({
-      componentNames: PIKA_COMPONENT_NAMES,
+      allowImports: true,
+      componentNames: [...PIKA_COMPONENT_NAMES, ...extraHostComponents],
       hostNotes: `## Host Design System Convention: Pika (@pika-lab/react, \`catalogVersion = "pika@1"\`)
 This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG (no \`strokeDasharray\`) for everything outside those controls.
 Key Pika props:
@@ -116,7 +135,9 @@ Key Pika props:
 - \`<Switch value={bool} onUpdateValue={(v) => ...} />\` · \`<Checkbox checked={bool} onUpdateChecked={(v) => ...}>Label</Checkbox>\`
 - \`<Input value={str} placeholder="..." onUpdateValue={(v) => ...} />\` (also accepts \`onChange\`)
 - \`<Tabs defaultValue="a" type="soft"|"line"|"card"><TabsList><Tab value="a">A</Tab></TabsList><TabPanel value="a">...</TabPanel></Tabs>\`
-- \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Row gap|size>\` · \`<Stack gap|size>\`
+- \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Grid cols={2} gap={12}>\` · \`<SegmentedControl options={[...]} value={v} onUpdateValue={setV} />\` · \`<Select options={[...]} value={v} onUpdateValue={setV} />\`
+
+${HOST_CAPABILITIES_NOTE}
 
 ${OUTPUT_FORMAT_NOTE}`,
     });
@@ -124,18 +145,24 @@ ${OUTPUT_FORMAT_NOTE}`,
 
   if (designSystem === "open") {
     return buildV2AuthoringContract({
-      componentNames: [],
+      allowImports: true,
+      componentNames: extraHostComponents,
       hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG (\`catalogVersion = "open@1"\`)
-No component library is registered in this host. Build crisp, responsive interactive UIs directly with standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), and inline SVG.
+No UI control library is registered in this host (only the host visual/security components above). Build crisp, responsive interactive UIs directly with standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), inline SVG, plus \`<ECharts>\`, \`<Canvas>\`, and \`<Mermaid>\`.
+
+${HOST_CAPABILITIES_NOTE}
 
 ${OUTPUT_FORMAT_NOTE}`,
     });
   }
 
-  return buildV2AgentGuide({
-    componentNames: RAFT_UI_V1_COMPONENT_NAMES,
+  return buildV2AuthoringContract({
+    allowImports: true,
+    componentNames: [...RAFT_UI_COMPONENT_NAMES, ...extraHostComponents],
     hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui, \`catalogVersion = "${RAFT_UI_CATALOG_VERSION}"\`)
-Prefer the registered Raft components above for standard controls (cards, buttons, inputs, tabs, badges, progress) so the card blends seamlessly with Raft; outside them, freely use allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG.
+This host directly registers real \`@botiverse/raft-ui\` components via thin passthrough (no wrapper dialect). Use the registered Raft components above for standard controls (Card, Button, Input, Textarea, Checkbox, Switch, Tabs, Badge, Banner, Progress, Table, etc.) and freely combine them with standard allowlisted HTML/CSS Flexbox/Grid, \`<style>\`, inline SVG, plus \`<ECharts>\`, \`<Canvas>\`, and \`<Mermaid>\`.
+
+${HOST_CAPABILITIES_NOTE}
 
 ${OUTPUT_FORMAT_NOTE}`,
   });
@@ -176,10 +203,10 @@ export default function LunchPoll() {
         .bar-track { height: 10px; border-radius: 999px; background: var(--sprout-bg-raised); overflow: hidden; }
         .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--sprout-accent), #8b5cf6); transition: width 240ms ease; }
       \`}</style>
-      <Row justify="between" align="center">
-        <Heading level={3}>Team Lunch Poll</Heading>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <h3 style={{ margin: 0, fontSize: 16 }}>Team Lunch Poll</h3>
         <Badge variant="primary">{total} votes</Badge>
-      </Row>
+      </div>
       {options.map((name) => {
         const n = vote.counts?.[name] ?? 0;
         const pct = total > 0 ? Math.round((n / total) * 100) : 0;
@@ -193,17 +220,17 @@ export default function LunchPoll() {
                 {chosen ? "Voted" : "Vote"} ({n})
               </Button>
             ) : (
-              <Badge variant={chosen ? "primary" : "muted"}>{n} ({pct}%)</Badge>
+              <Badge variant={chosen ? "primary" : "neutral"}>{n} ({pct}%)</Badge>
             )}
           </div>
         );
       })}
-      <Row gap="sm" justify="end">
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <Button size="sm" variant="ghost" onClick={() => host.chat.draft("Let's go with the current poll leader!")}>Draft Reply</Button>
         {phase.canAdvanceTo("closed") ? (
           <Button size="sm" variant="primary" onClick={() => phase.advance("closed")}>Close &amp; Summarize</Button>
         ) : null}
-      </Row>
+      </div>
     </div>
   );
 }
@@ -405,34 +432,47 @@ export default function ReleaseChecklist() {
         <CardDescription>{doneCount} of {items.length} completed</CardDescription>
       </CardHeader>
       <CardContent>
-        <Stack gap="sm">
-          <Progress value={pct} max={100} label="Progress" showValue size="sm" />
-          <Row gap="sm">
+        <div style={{ display: "grid", gap: 10 }}>
+          <Progress value={pct} max={100}>
+            <ProgressHeader>
+              <ProgressLabel>Progress</ProgressLabel>
+              <ProgressValue>{pct}%</ProgressValue>
+            </ProgressHeader>
+            <ProgressTrack><ProgressIndicator /></ProgressTrack>
+          </Progress>
+          <div style={{ display: "flex", gap: 8 }}>
             <div style={{ flex: 1 }}>
               <Input
                 placeholder="Add a task and press Enter…"
                 value={draft}
-                onValueChange={setDraft}
+                onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter") add(); }}
               />
             </div>
             <Button size="sm" variant="primary" onClick={add}>Add</Button>
-          </Row>
+          </div>
           {items.length === 0 ? (
-            <EmptyState title="No tasks yet" description="Add your first checklist item above." />
+            <EmptyState>
+              <EmptyStateContent>
+                <EmptyStateTitle>No tasks yet</EmptyStateTitle>
+                <EmptyStateDescription>Add your first checklist item above.</EmptyStateDescription>
+              </EmptyStateContent>
+            </EmptyState>
           ) : (
             items.map((it) => (
-              <Row key={it.id} justify="between" align="center" gap="sm">
-                <Checkbox
-                  label={it.value?.text || ""}
-                  checked={Boolean(it.value?.done)}
-                  onCheckedChange={(checked) => tasks.update(it.id, { text: it.value?.text || "", done: Boolean(checked) })}
-                />
+              <div key={it.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                  <Checkbox
+                    checked={Boolean(it.value?.done)}
+                    onCheckedChange={(checked) => tasks.update(it.id, { text: it.value?.text || "", done: Boolean(checked) })}
+                  />
+                  <span>{it.value?.text || ""}</span>
+                </label>
                 <Button size="sm" variant="ghost" onClick={() => tasks.remove(it.id)}>Remove</Button>
-              </Row>
+              </div>
             ))
           )}
-        </Stack>
+        </div>
       </CardContent>
     </Card>
   );

@@ -1345,7 +1345,9 @@ export function installGuestRuntime(
 
   const PASSIVE_UI_EVENTS: Record<string, true> = createNullObj();
   const passiveList = [
-    "focus", "blur", "mouseEnter", "mouseLeave", "pointerEnter", "pointerLeave", "scroll", "wheel",
+    "focus", "blur", "mouseEnter", "mouseLeave", "mouseMove",
+    "pointerEnter", "pointerLeave", "pointerMove", "pointerCancel",
+    "scroll", "wheel",
   ];
   for (let i = 0; i < passiveList.length; i++) PASSIVE_UI_EVENTS[passiveList[i]!] = true;
 
@@ -2553,7 +2555,21 @@ export function installGuestRuntime(
   function makeEvent(d: Record<string, any>): Record<string, any> {
     const value = hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined;
     const checked = hasOwn(d, "checked") && typeof d.checked === "boolean" ? d.checked : undefined;
-    const target = { value, checked };
+    const rectLeft = hasOwn(d, "rectLeft") && typeof d.rectLeft === "number" && isFiniteNum(d.rectLeft) ? d.rectLeft : 0;
+    const rectTop = hasOwn(d, "rectTop") && typeof d.rectTop === "number" && isFiniteNum(d.rectTop) ? d.rectTop : 0;
+    const rectWidth = hasOwn(d, "rectWidth") && typeof d.rectWidth === "number" && isFiniteNum(d.rectWidth) ? d.rectWidth : 0;
+    const rectHeight = hasOwn(d, "rectHeight") && typeof d.rectHeight === "number" && isFiniteNum(d.rectHeight) ? d.rectHeight : 0;
+    const getBoundingClientRect = () => ({
+      left: rectLeft,
+      top: rectTop,
+      width: rectWidth,
+      height: rectHeight,
+      right: rectLeft + rectWidth,
+      bottom: rectTop + rectHeight,
+      x: rectLeft,
+      y: rectTop,
+    });
+    const target = { value, checked, getBoundingClientRect };
     const e: Record<string, any> = {
       $evt: true,
       target,
@@ -2934,7 +2950,79 @@ export function installGuestRuntime(
       // Ignore if environment already locked these properties.
     }
 
-    // 3. Deep-freeze built-in prototypes & intrinsic namespaces (SES-style lockdown)
+    // 3. SES-style override-mistake mitigation before deep-freezing built-in prototypes.
+    // Freezing data properties like `Object.prototype.valueOf` or `Map.prototype.constructor`
+    // causes strict-mode subclass/prototype assignments (`M.prototype.valueOf = ...`,
+    // `InternMap.prototype.constructor = InternMap`) in standard npm packages (`dayjs`, `d3-scale`,
+    // etc.) to throw `TypeError: read-only`. Converting safe prototype properties to non-configurable
+    // accessors keeps built-in prototypes 100% immutable while allowing child objects to shadow them.
+    // Note: `Function.prototype.constructor` is NEVER included here; it remains locked to `blockedDynamicCode`.
+    const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    const TypeErrorC = TypeError;
+    const enablePrototypeOverrides = (proto: any, keys: readonly string[]) => {
+      if (!proto || (typeof proto !== "object" && typeof proto !== "function")) return;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        let desc: PropertyDescriptor | undefined;
+        try {
+          desc = getOwnPropDesc(proto, key);
+        } catch {
+          continue;
+        }
+        if (!desc || !desc.configurable || !("value" in desc)) continue;
+        const origValue = desc.value;
+        const origEnumerable = !!desc.enumerable;
+        try {
+          defineProp(proto, key, {
+            enumerable: origEnumerable,
+            configurable: false,
+            get() {
+              return origValue;
+            },
+            set(nextVal: any) {
+              if (this === proto) {
+                throw new TypeErrorC(`Cannot assign to read only property '${key}' of built-in prototype`);
+              }
+              if (this == null || (typeof this !== "object" && typeof this !== "function")) {
+                throw new TypeErrorC(`Cannot create property '${key}' on primitive`);
+              }
+              defineProp(this, key, {
+                value: nextVal,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            },
+          });
+        } catch {
+          // Ignore non-redefinable exotic descriptors.
+        }
+      }
+    };
+
+    const COMMON_OVERRIDE_KEYS = ["constructor", "toString", "valueOf", "toLocaleString"];
+    enablePrototypeOverrides(Object.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(FunctionC.prototype, ["toString"]);
+    enablePrototypeOverrides(Array.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(String.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Number.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Boolean.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(RegExp.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Map.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Set.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(WeakMap.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(WeakSet.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Promise.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Date.prototype, COMMON_OVERRIDE_KEYS);
+    enablePrototypeOverrides(Error.prototype, ["constructor", "toString", "valueOf"]);
+    enablePrototypeOverrides(TypeError.prototype, ["constructor", "toString"]);
+    enablePrototypeOverrides(RangeError.prototype, ["constructor", "toString"]);
+    enablePrototypeOverrides(SyntaxError.prototype, ["constructor", "toString"]);
+    enablePrototypeOverrides(ReferenceError.prototype, ["constructor", "toString"]);
+    enablePrototypeOverrides(URIError.prototype, ["constructor", "toString"]);
+    enablePrototypeOverrides(EvalError.prototype, ["constructor", "toString"]);
+
+    // 4. Deep-freeze built-in prototypes & intrinsic namespaces (SES-style lockdown)
     const toFreeze: any[] = [
       Object, Object.prototype,
       FunctionC, FunctionC.prototype,

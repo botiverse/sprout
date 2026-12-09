@@ -2,7 +2,8 @@ import {checkRestore} from "../../../budget";
 import type {Token} from "./index";
 import {dropSyntheticAfter, input, isIncompleteError, noteIncompleteRestore} from "../traverser/base";
 import {ContextualKeyword} from "./keywords";
-import {type TokenType, TokenType as tt} from "./types";
+import { TokenType as tt } from "./types";
+import type { TokenType } from "./types";
 
 export class Scope {
   startTokenIndex: number;

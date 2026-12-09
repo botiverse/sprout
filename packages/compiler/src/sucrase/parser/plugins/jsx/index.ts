@@ -11,7 +11,8 @@ import {
   synthesize,
   Token,
 } from "../../tokenizer/index";
-import {type TokenType, TokenType as tt} from "../../tokenizer/types";
+import { TokenType as tt } from "../../tokenizer/types";
+import type { TokenType } from "../../tokenizer/types";
 import {ContextualKeyword} from "../../tokenizer/keywords";
 import {
   appendSynthetic,

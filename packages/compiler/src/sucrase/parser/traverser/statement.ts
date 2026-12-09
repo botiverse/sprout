@@ -56,7 +56,8 @@ import {
 } from "../tokenizer";
 import {ContextualKeyword} from "../tokenizer/keywords";
 import {Scope} from "../tokenizer/state";
-import {type TokenType, TokenType as tt} from "../tokenizer/types";
+import { TokenType as tt } from "../tokenizer/types";
+import type { TokenType } from "../tokenizer/types";
 import {charCodes} from "../util/charcodes";
 import {
   dropFrom,

@@ -1,6 +1,7 @@
 import {atInputEnd, eat, finishToken, lookaheadTypeAndKeyword, match, nextTokenStart, synthesize} from "../tokenizer/index";
 import type {ContextualKeyword} from "../tokenizer/keywords";
-import {formatTokenType, type TokenType, TokenType as tt} from "../tokenizer/types";
+import { formatTokenType, TokenType as tt } from "../tokenizer/types";
+import type { TokenType } from "../tokenizer/types";
 import {charCodes} from "../util/charcodes";
 import {input, state} from "./base";
 

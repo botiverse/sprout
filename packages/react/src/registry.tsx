@@ -33,6 +33,7 @@ import { MAX_HOST_NAME_CHARS, formatHostToken } from "./hostText";
 import type { SproutCatalog, V2ComponentMap } from "./staticTypes";
 
 const SAFE_COMPONENT_NAME_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
+const SAFE_CATALOG_VERSION_RE = /^[a-zA-Z0-9._/-]+@[1-9]\d*$/;
 const SAFE_SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 
 export interface SproutPortalContentProps {
@@ -572,6 +573,11 @@ export function formatRegistrySignatures(
  * components with zero hand-written prop whitelists or wrapper dialects.
  */
 export function createComponentRegistry(config: ComponentRegistryConfig): SproutComponentRegistry {
+  if (typeof config.version !== "string" || !SAFE_CATALOG_VERSION_RE.test(config.version)) {
+    throw new Error(
+      `Invalid Sprout catalog version "${String(config.version)}": expected "<name>@<positive-int>" (e.g. "raft-ui@1", "pika@1").`,
+    );
+  }
   const policy: Record<string, VNodeComponentPolicy> = {};
   const components: Record<string, ComponentType<Record<string, unknown>>> = {};
   const catalogMetadata: Record<string, RegistryComponentMetadata> = {};

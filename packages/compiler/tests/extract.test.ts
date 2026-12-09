@@ -317,4 +317,15 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     expect(afterDiag?.line).toBe(3);
     expect(afterDiag?.column).toBe(1);
   });
+
+  it("emits a targeted diagnostic when authors wrap declarations in `export const sprout = {...}`", () => {
+    const src = [
+      'export const sprout = { shared: { count: { kind: "counter", write: "channelMembers" } } };',
+      "export default function App() { return <div />; }",
+    ].join("\n");
+    const res = extractSproutDeclaration(src);
+    expect(res.ok).toBe(false);
+    expect(res.diagnostics[0]?.path).toBe("sprout");
+    expect(res.diagnostics[0]?.message).toContain("export const sprout");
+  });
 });

@@ -34,16 +34,19 @@ import {
   TabPanel,
   Tabs,
   TabsList,
+  Tag,
   Text,
 } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import { RAFT_UI_V1_CATALOG } from "@sprout/catalog-raft-ui";
-import type { VNodeCatalogPolicy } from "@sprout/protocol";
 import { useSproutSurface } from "@sprout/react/static";
 import { HOST_SECRET_INPUT_POLICY, HostSecretInput } from "@sprout/react/registry";
 import type { SproutCatalog, V2ComponentMap } from "@sprout/react/static";
+import { PIKA_V2_POLICY } from "../shared/catalogPolicies";
+import type { DesignSystemId } from "../shared/catalogPolicies";
 
-export type DesignSystemId = "raft-ui" | "pika" | "open";
+export { PIKA_V2_POLICY };
+export type { DesignSystemId };
 
 export const DESIGN_SYSTEM_META: Readonly<Record<DesignSystemId, { label: string; subtitle: string; badge: string }>> = {
   "raft-ui": {
@@ -316,11 +319,27 @@ function PikaFlex({ justify, align, children, ...rest }: P) {
   );
 }
 
-function PikaRow({ gap, justify, align, children, ...rest }: P) {
+const TEXT_SIZE_MAP: Record<string, string> = {
+  tiny: "11px",
+  xs: "11.5px",
+  small: "12.5px",
+  sm: "12.5px",
+  medium: "14px",
+  md: "14px",
+  large: "16px",
+  lg: "16px",
+};
+
+function PikaText({ size, style, ...rest }: P) {
+  const fontSize = size !== undefined ? TEXT_SIZE_MAP[String(size)] : undefined;
+  return <Text {...rest} style={fontSize ? { fontSize, ...style } : style} />;
+}
+
+function PikaRow({ gap, size, justify, align, children, ...rest }: P) {
   return (
     <Flex
       {...rest}
-      size={GAP_MAP[String(gap ?? "medium")] ?? "medium"}
+      size={GAP_MAP[String(gap ?? size ?? "medium")] ?? "medium"}
       justify={JUSTIFY_MAP[String(justify ?? "flex-start")] ?? "flex-start"}
       align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
@@ -329,12 +348,12 @@ function PikaRow({ gap, justify, align, children, ...rest }: P) {
   );
 }
 
-function PikaStack({ gap, align, children, ...rest }: P) {
+function PikaStack({ gap, size, align, children, ...rest }: P) {
   return (
     <Flex
       {...rest}
       vertical
-      size={GAP_MAP[String(gap ?? "medium")] ?? "medium"}
+      size={GAP_MAP[String(gap ?? size ?? "medium")] ?? "medium"}
       align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
       {children}
@@ -369,6 +388,7 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
   Button: PikaButton,
   ButtonGroup,
   Badge,
+  Tag,
   Banner,
   Input: PikaInput,
   Checkbox: PikaCheckbox,
@@ -382,7 +402,7 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
   CircularProgress,
   Separator: PikaSeparator,
   Heading,
-  Text,
+  Text: PikaText,
   Paragraph,
   Flex: PikaFlex,
   Row: PikaRow,
@@ -394,201 +414,6 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
   Link: PikaLink,
   Code,
   Kbd,
-};
-
-export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
-  Card: {
-    title: "string",
-    size: { enum: ["small", "medium", "large", "huge"] },
-    embedded: "boolean",
-    bordered: "boolean",
-    hoverable: "boolean",
-    segmented: "boolean",
-  },
-  Button: {
-    type: { enum: ["default", "tertiary", "primary", "accent", "info", "success", "warning", "error", "button", "submit", "reset"] },
-    variant: { enum: ["default", "primary", "secondary", "outline", "ghost", "accent", "destructive", "danger"] },
-    attrType: { enum: ["button", "submit", "reset"] },
-    size: { enum: ["tiny", "small", "medium", "large", "xs", "sm", "md", "lg"] },
-    secondary: "boolean",
-    tertiary: "boolean",
-    quaternary: "boolean",
-    ghost: "boolean",
-    dashed: "boolean",
-    text: "boolean",
-    round: "boolean",
-    circle: "boolean",
-    block: "boolean",
-    strong: "boolean",
-    loading: "boolean",
-    disabled: "boolean",
-  },
-  ButtonGroup: { size: { enum: ["tiny", "small", "medium", "large"] }, vertical: "boolean" },
-  Badge: {
-    value: "number",
-    max: "number",
-    type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error"] },
-    dot: "boolean",
-    processing: "boolean",
-    showZero: "boolean",
-  },
-  Banner: {
-    type: { enum: ["default", "info", "success", "warning", "error"] },
-    title: "string",
-    bordered: "boolean",
-    showIcon: "boolean",
-  },
-  Input: {
-    value: "string",
-    defaultValue: "string",
-    placeholder: "string",
-    disabled: "boolean",
-    clearable: "boolean",
-    round: "boolean",
-    // P0-17: NEVER allowlist `type="password"` on untrusted inputs; secrets use `<HostSecretInput>`.
-    type: { enum: ["text", "textarea"] },
-    status: { enum: ["success", "warning", "error"] },
-    size: { enum: ["tiny", "small", "medium", "large"] },
-  },
-  Checkbox: {
-    checked: "boolean",
-    defaultChecked: "boolean",
-    value: "boolean",
-    label: "string",
-    indeterminate: "boolean",
-    disabled: "boolean",
-    size: { enum: ["small", "medium", "large"] },
-  },
-  Switch: {
-    value: "boolean",
-    checked: "boolean",
-    defaultValue: "boolean",
-    disabled: "boolean",
-    loading: "boolean",
-    round: "boolean",
-    size: { enum: ["small", "medium", "large"] },
-  },
-  Slider: {
-    value: "number",
-    defaultValue: "number",
-    min: "number",
-    max: "number",
-    step: "number",
-    disabled: "boolean",
-    tooltip: "boolean",
-    vertical: "boolean",
-    reverse: "boolean",
-  },
-  Tabs: {
-    value: "string",
-    defaultValue: "string",
-    type: { enum: ["soft", "line", "card"] },
-    size: { enum: ["small", "medium", "large"] },
-    placement: { enum: ["top", "bottom", "left", "right"] },
-  },
-  TabsList: {
-    justify: { enum: ["start", "center", "end", "space-between", "stretch"] },
-  },
-  Tab: { value: "string", disabled: "boolean" },
-  TabPanel: { value: "string", keepMounted: "boolean" },
-  LinearProgress: {
-    percentage: "number",
-    status: { enum: ["default", "info", "success", "warning", "error"] },
-    processing: "boolean",
-    showIndicator: "boolean",
-    indicatorPlacement: { enum: ["inside", "outside"] },
-    height: "number",
-  },
-  CircularProgress: {
-    percentage: "number",
-    status: { enum: ["default", "info", "success", "warning", "error"] },
-    showIndicator: "boolean",
-    size: "number",
-    strokeWidth: "number",
-    mini: "boolean",
-    miniShape: { enum: ["ring", "pie"] },
-  },
-  Separator: {
-    orientation: { enum: ["horizontal", "vertical"] },
-    vertical: "boolean",
-    dashed: "boolean",
-    decorative: "boolean",
-    labelPlacement: { enum: ["left", "center", "right"] },
-  },
-  Heading: {
-    level: "number",
-    prefix: { enum: ["bar"] },
-    alignText: "boolean",
-    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
-  },
-  Text: {
-    strong: "boolean",
-    depth: "number",
-    code: "boolean",
-    italic: "boolean",
-    underline: "boolean",
-    delete: "boolean",
-    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
-  },
-  Paragraph: { depth: "number" },
-  Flex: {
-    vertical: "boolean",
-    inline: "boolean",
-    reverse: "boolean",
-    wrap: "boolean",
-    size: { enum: ["small", "medium", "large"] },
-    justify: { enum: ["start", "end", "center", "flex-start", "flex-end", "space-between", "space-around", "space-evenly", "between", "around"] },
-    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
-  },
-  Row: {
-    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    justify: { enum: ["start", "end", "center", "flex-start", "flex-end", "space-between", "space-around", "space-evenly", "between", "around"] },
-    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
-  },
-  Stack: {
-    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
-  },
-  Grid: { cols: "number", xGap: "number", yGap: "number" },
-  Avatar: { size: { enum: ["small", "medium", "large"] }, round: "boolean", bordered: "boolean", alt: "string" },
-  Rate: {
-    value: "number",
-    defaultValue: "number",
-    count: "number",
-    allowHalf: "boolean",
-    clearable: "boolean",
-    readonly: "boolean",
-    disabled: "boolean",
-    size: { enum: ["small", "medium", "large"] },
-  },
-  Empty: {
-    description: "string",
-    title: "string",
-    size: { enum: ["tiny", "small", "medium", "large", "huge"] },
-    showIcon: "boolean",
-    showDescription: "boolean",
-  },
-  Link: {
-    href: "url",
-    type: { enum: ["primary", "neutral"] },
-    underline: { enum: ["auto", "hover", "always", "none"] },
-    variant: { enum: ["plain", "marker", "wave", "line"] },
-    color: { enum: ["yellow", "blue", "green", "pink"] },
-  },
-  Code: {
-    code: "string",
-    language: "string",
-    inline: "boolean",
-    copyable: "boolean",
-    showLineNumbers: "boolean",
-    wordWrap: "boolean",
-    trim: "boolean",
-  },
-  Kbd: {
-    keys: { arrayOf: "string" },
-    separator: "string",
-    size: { enum: ["small", "medium"] },
-  },
 };
 
 export const PIKA_V2_CATALOG: SproutCatalog = {

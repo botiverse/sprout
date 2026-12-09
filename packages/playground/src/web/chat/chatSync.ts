@@ -69,6 +69,7 @@ export interface WireMessage {
   streaming?: boolean;
   status?: "streaming" | "done" | "stopped" | "error";
   delivery?: "stream" | "oneshot";
+  autoRepaired?: boolean;
   error?: string;
   actionContext?: { surfaceId: string; action: string; actor: string };
   createdAt: number;
@@ -106,6 +107,7 @@ function sameMessage(a: WireMessage, b: WireMessage): boolean {
     a.timing?.firstReasoningMs === b.timing?.firstReasoningMs &&
     a.timing?.totalMs === b.timing?.totalMs &&
     Boolean(a.streaming) === Boolean(b.streaming) &&
+    Boolean(a.autoRepaired) === Boolean(b.autoRepaired) &&
     a.status === b.status &&
     a.error === b.error &&
     a.designSystem === b.designSystem &&
@@ -124,8 +126,9 @@ export function upsertMessage(prev: readonly WireMessage[], incoming: WireMessag
 
   const incomingTerminal = isTerminal(incoming);
   const heldTerminal = isTerminal(held);
+  const isRepairTransition = Boolean(incoming.autoRepaired) || (heldTerminal && !incomingTerminal && incoming.streaming === true);
   const nextContent =
-    incomingTerminal && incoming.content.length > 0
+    (incomingTerminal && incoming.content.length > 0) || isRepairTransition
       ? incoming.content
       : incoming.content.length >= held.content.length
         ? incoming.content
@@ -134,8 +137,8 @@ export function upsertMessage(prev: readonly WireMessage[], incoming: WireMessag
     ...held,
     ...incoming,
     content: nextContent,
-    streaming: heldTerminal && !incomingTerminal ? false : incoming.streaming,
-    status: heldTerminal && !incomingTerminal ? held.status : incoming.status,
+    streaming: isRepairTransition ? incoming.streaming : heldTerminal && !incomingTerminal ? false : incoming.streaming,
+    status: isRepairTransition ? incoming.status : heldTerminal && !incomingTerminal ? held.status : incoming.status,
     error: incoming.error ?? held.error,
   };
   if (sameMessage(held, merged)) return prev as WireMessage[];
@@ -204,6 +207,7 @@ export function applyDone(
   content?: string,
   reasoning?: string,
   timing?: WireMessageTiming,
+  autoRepaired?: boolean,
 ): WireMessage[] {
   const idx = prev.findIndex((m) => m.id === id);
   if (idx === -1) return prev as WireMessage[];
@@ -213,11 +217,12 @@ export function applyDone(
     streaming: false,
     status: status ?? "done",
     error,
-    content: typeof content === "string" && content.length >= held.content.length ? content : held.content,
+    content: typeof content === "string" && content.length > 0 ? content : held.content,
     ...(typeof reasoning === "string" && reasoning.length >= (held.reasoning?.length ?? 0)
       ? { reasoning }
       : {}),
     ...(timing ? { timing } : {}),
+    ...(autoRepaired !== undefined ? { autoRepaired } : {}),
   };
   if (sameMessage(held, next)) return prev as WireMessage[];
   const out = [...prev];
@@ -376,11 +381,12 @@ export function applyChatDone(
   content?: string,
   reasoning?: string,
   timing?: WireMessageTiming,
+  autoRepaired?: boolean,
 ): WireChat[] {
   const idx = prev.findIndex((c) => c.id === chatId);
   if (idx === -1) return prev as WireChat[];
   const held = prev[idx]!;
-  const nextMessages = applyDone(held.messages, messageId, status, error, content, reasoning, timing);
+  const nextMessages = applyDone(held.messages, messageId, status, error, content, reasoning, timing, autoRepaired);
   if (nextMessages === held.messages) return prev as WireChat[];
   const out = [...prev];
   out[idx] = { ...held, messages: nextMessages, updatedAt: Date.now() };

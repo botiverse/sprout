@@ -5224,4 +5224,99 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       expect(ratio(theme.accentFg, theme.accent), `${theme.mode} accentFg on accent`).toBeGreaterThanOrEqual(4.5);
     }
   });
+
+  it("keeps streaming skeleton visible until the first JSX node arrives, then paints progressive frames live", async () => {
+    await sproutCore.initEngine();
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    const chunk1HeaderOnly = `export const catalogVersion = "raft-ui@1";\nexport default function LiveStream() {\n  const [n, setN] = useState(1);`;
+    const chunk2FirstNode = `${chunk1HeaderOnly}\n  return (\n    <Card title="Live Streaming">\n      <Text>Step 1`;
+    const chunk3MoreNodes = `${chunk2FirstNode}</Text>\n      <Text>Step 2: {n}</Text>\n    </Card>\n  );\n}`;
+
+    try {
+      // Phase 1: pre-return function body emits empty root -> skeleton stays visible (no empty box flash)
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_stream_prog"
+            source={chunk1HeaderOnly}
+            streaming
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      expect(el.querySelector("[data-sprout-skeleton]")).not.toBeNull();
+      expect(el.querySelector("[data-sprout-root]")).toBeNull();
+
+      // Phase 2: partial JSX arrives -> skeleton replaced immediately by live streamed nodes
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_stream_prog"
+            source={chunk2FirstNode}
+            streaming
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      expect(el.querySelector("[data-sprout-skeleton]")).toBeNull();
+      expect(el.textContent).toContain("Live Streaming");
+      expect(el.textContent).toContain("Step 1");
+
+      // Phase 3: more JSX streams in -> live DOM grows progressively before streaming ends (after 16ms rAF coalesce)
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_stream_prog"
+            source={chunk3MoreNodes}
+            streaming
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      await flushMicrotasks();
+      expect(el.textContent).toContain("Step 2: 1");
+
+      // Phase 4: streaming ends -> strict compile keeps rendered UI interactive
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_stream_prog"
+            source={chunk3MoreNodes}
+            streaming={false}
+            catalog={TEST_CATALOG}
+            actor={AUTHOR}
+            pool={null}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      expect(el.textContent).toContain("Live Streaming");
+      expect(el.textContent).toContain("Step 2: 1");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+    }
+  });
 });

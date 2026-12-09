@@ -146,12 +146,14 @@ function CardTargetHost({
 function LiveThinkingBlock({
   reasoning,
   streaming,
+  delivery,
   hasAnswer,
   timing,
   startedAt,
 }: {
   reasoning?: string;
   streaming: boolean;
+  delivery?: "stream" | "oneshot";
   hasAnswer: boolean;
   timing?: WireMessageTiming;
   startedAt: number;
@@ -171,6 +173,10 @@ function LiveThinkingBlock({
   const thoughtText = reasoning?.trim() ?? "";
 
   if (!thoughtText && activelyThinking) {
+    const waitLabel =
+      delivery === "oneshot"
+        ? `Generating complete response… ${formatSeconds(elapsedMs)}`
+        : `Thinking… ${formatSeconds(elapsedMs)}`;
     return (
       <div className="chat-typing" role="status">
         <span className="chat-typing-dots" aria-hidden>
@@ -178,7 +184,7 @@ function LiveThinkingBlock({
           <i />
           <i />
         </span>
-        <span className="chat-typing-label">Thinking… {formatSeconds(elapsedMs)}</span>
+        <span className="chat-typing-label">{waitLabel}</span>
       </div>
     );
   }
@@ -254,7 +260,18 @@ function SproutCardBlock({
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
 
   const extracted = useMemo(() => extractSproutDeclaration(source), [source]);
-  const declaration = extracted.ok ? extracted.declaration : null;
+  const rawDeclaration = extracted.ok ? extracted.declaration : null;
+  const declarationKey = useMemo(
+    () => (rawDeclaration ? JSON.stringify(rawDeclaration) : ""),
+    [rawDeclaration],
+  );
+  // Stabilize declaration reference across streaming chunks once header settles so
+  // `viewerSnapshot` does not trigger redundant QuickJS `setViewerSnapshot` re-renders on every token.
+  const declarationRef = useRef<{ key: string; value: typeof rawDeclaration }>({ key: "", value: null });
+  if (declarationRef.current.key !== declarationKey) {
+    declarationRef.current = { key: declarationKey, value: rawDeclaration };
+  }
+  const declaration = declarationRef.current.value;
 
   const viewerSnapshot = useMemo(() => {
     if (!declaration) return undefined;
@@ -292,6 +309,7 @@ function SproutCardBlock({
     [actor, declaration, onSubmitOp],
   );
 
+  const hasVisibleNodes = Boolean(frame && frame.root.length > 0);
   const cardNode = (
     <SproutSecretVaultProvider>
       <SproutView
@@ -320,14 +338,18 @@ function SproutCardBlock({
               <span>{dsMeta.badge}</span>
               {building ? (
                 <span className="chat-building">
-                  {frame ? "Updating…" : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
+                  {hasVisibleNodes
+                    ? `Streaming live · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
+                    : `Streaming live… ${(source.length / 1024).toFixed(1)} KB`}
                 </span>
               ) : null}
             </span>
           ) : building ? (
             <span className="chat-frame-label">
               <span className="chat-building">
-                {frame ? "Updating interface…" : `Building interface… ${(source.length / 1024).toFixed(1)} KB`}
+                {hasVisibleNodes
+                  ? `Streaming live · ${frame!.stats.nodes} nodes`
+                  : `Streaming live… ${(source.length / 1024).toFixed(1)} KB`}
               </span>
             </span>
           ) : null
@@ -779,8 +801,8 @@ export function ChannelPane({
         .trim();
       const statusWord = open
         ? m.delivery === "oneshot"
-          ? "Working…"
-          : "Writing…"
+          ? "Generating (one-shot)…"
+          : "Streaming live…"
         : m.status === "stopped"
           ? "Stopped"
           : m.status === "error"
@@ -862,6 +884,7 @@ export function ChannelPane({
                     <LiveThinkingBlock
                       reasoning={m.reasoning}
                       streaming={open}
+                      delivery={m.delivery}
                       hasAnswer={segments.length > 0}
                       timing={m.timing}
                       startedAt={m.createdAt}
@@ -1171,17 +1194,25 @@ export function ChannelPane({
             />
             <div className="chat-composer-bar">
               <div className="chat-composer-left">
-                {debugMode ? (
-                  <label
-                    className="chat-switch"
-                    title="Stream tokens progressively as the model writes, or wait for the full answer."
-                  >
-                    <Switch size="small" value={streaming} onUpdateValue={onStreaming} aria-label="Streaming" />
-                    <span>Streaming</span>
-                  </label>
-                ) : (
-                  <span className="chat-composer-hint">Enter to send · Shift+Enter for newline</span>
-                )}
+                <label
+                  className="chat-switch"
+                  data-testid="streaming-toggle"
+                  title={
+                    streaming
+                      ? "Live streaming: render prose and Sprout UI progressively as real model tokens arrive."
+                      : "One-shot: wait for the full model response before rendering the card."
+                  }
+                >
+                  <Switch
+                    size="small"
+                    value={streaming}
+                    onUpdateValue={onStreaming}
+                    aria-label="Streaming"
+                    data-testid="streaming-switch"
+                  />
+                  <span>Streaming</span>
+                </label>
+                <span className="chat-composer-hint">Enter to send · Shift+Enter for newline</span>
               </div>
               <div className="chat-composer-send">
                 {busy ? (

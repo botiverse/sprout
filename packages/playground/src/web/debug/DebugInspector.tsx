@@ -622,10 +622,11 @@ export function DebugInspector({
           type={isStreaming ? "warning" : "primary"}
           secondary={!isStreaming}
           size="tiny"
+          title="Locally step through this static source to inspect tolerant streaming compilation (live chat always uses real model streaming)."
           icon={isStreaming ? <StopIcon size={12} /> : <PlayIcon size={12} />}
           onClick={isStreaming ? stopStream : startStreamReplay}
         >
-          {isStreaming ? `Stop (${streamLen}/${source.length})` : "Replay stream"}
+          {isStreaming ? `Stop (${streamLen}/${source.length})` : "Simulate stream"}
         </Button>
         <Button
           attrType="button"

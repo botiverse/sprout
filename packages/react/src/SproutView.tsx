@@ -2359,7 +2359,12 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       const res = liveRt.updateSource(source, { streaming });
       setDeclaration(res.declaration);
       computedFallbackRef.current = safeRenderFallback(liveRt);
-      if (res.frame) {
+      const isEmptyInitialStreamingFrame =
+        streaming &&
+        res.frame !== null &&
+        res.frame.root.length === 0 &&
+        (!lastRenderedRootRef.current || lastRenderedRootRef.current.length === 0);
+      if (res.frame && !isEmptyInitialStreamingFrame) {
         applyFrameUpdate(liveRt, res.frame);
       }
       if (res.error && !streaming) {
@@ -3307,7 +3312,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       <div ref={containerRef}>
         <SproutFallbackView
           fallbackText={unavailableText}
-          showSkeleton={showColdSkeleton && !hydrationFailed && !effectiveCompileFailed}
+          showSkeleton={(showColdSkeleton || streaming) && !hydrationFailed && !effectiveCompileFailed}
           locale={locale}
           label={label}
           stageBadge={stageBadge}

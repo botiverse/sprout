@@ -514,11 +514,15 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       snapshotsCopy: Record<string, SharedSnapshot>;
       signal: AbortSignal;
       includeSourceInPrompt: boolean;
+      broadcastUpdates?: boolean;
+      draftTarget?: { content: string; reasoning?: string };
     },
   ): Promise<boolean> {
     if (opts.signal.aborted || !chats.has(chat.id)) return false;
     if (msg.provider === "scripted") return false;
-    const segments = parseMessageSegments(msg.content);
+    const target = opts.draftTarget ?? msg;
+    const shouldBroadcast = opts.broadcastUpdates !== false;
+    const segments = parseMessageSegments(target.content);
     let targetIdx = -1;
     for (let i = segments.length - 1; i >= 0; i--) {
       if (segments[i]!.kind === "sprout") {
@@ -548,9 +552,11 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     }
 
     const diagNotice = `\n[Auto-check] Detected card issue (${initialCheck.diagnostics[0]?.code ?? "RENDER_ERROR"}) — repairing automatically…\n`;
-    const rOffset = msg.reasoning?.length ?? 0;
-    msg.reasoning = (msg.reasoning ?? "") + diagNotice;
-    broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: rOffset, delta: diagNotice });
+    const rOffset = target.reasoning?.length ?? 0;
+    target.reasoning = (target.reasoning ?? "") + diagNotice;
+    if (shouldBroadcast) {
+      broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: rOffset, delta: diagNotice });
+    }
 
     const repairInstruction = [
       "Your Sprout card failed pre-render self-check. Fix every issue below and output ONLY one complete corrected ```sprout ... ``` code block (no explanation outside the fence).",
@@ -573,9 +579,11 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         signal: opts.signal,
         onReasoning: (delta) => {
           if (!delta || !chats.has(chat.id)) return;
-          const off = msg.reasoning?.length ?? 0;
-          msg.reasoning = (msg.reasoning ?? "") + delta;
-          broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: off, delta });
+          const off = target.reasoning?.length ?? 0;
+          target.reasoning = (target.reasoning ?? "") + delta;
+          if (shouldBroadcast) {
+            broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: off, delta });
+          }
         },
         onChunk: (chunk) => {
           repairBuffer += chunk;
@@ -610,15 +618,17 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
     if (!improved) return false;
 
-    msg.content = replaceSproutSegment(msg.content, targetIdx, candidateSource);
+    target.content = replaceSproutSegment(target.content, targetIdx, candidateSource);
     msg.autoRepaired = true;
     const doneNote = repairedCheck.ok
       ? "[Auto-check] Card repaired and verified.\n"
       : `[Auto-check] Card repaired (${repairedCheck.diagnostics.length} non-blocking notice${repairedCheck.diagnostics.length === 1 ? "" : "s"}).\n`;
-    const dOff = msg.reasoning?.length ?? 0;
-    msg.reasoning = (msg.reasoning ?? "") + doneNote;
-    broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: dOff, delta: doneNote });
-    broadcast({ type: "message", chatId: chat.id, message: msg });
+    const dOff = target.reasoning?.length ?? 0;
+    target.reasoning = (target.reasoning ?? "") + doneNote;
+    if (shouldBroadcast) {
+      broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: dOff, delta: doneNote });
+      broadcast({ type: "message", chatId: chat.id, message: msg });
+    }
     return true;
   }
 
@@ -674,6 +684,10 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       chat.cardSnapshots,
     );
     const turnStartMs = Date.now();
+    // In `oneshot` mode, buffer tokens privately off `msg` until terminal completion so neither
+    // WebSocket frames nor `/api/state` fallback polls can leak partial chunks before `done`.
+    const draftTarget: { content: string; reasoning?: string } =
+      delivery === "oneshot" ? { content: "" } : msg;
 
     void (async () => {
       try {
@@ -700,8 +714,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             if (msg.timing.firstReasoningMs === undefined) {
               msg.timing.firstReasoningMs = Date.now() - turnStartMs;
             }
-            const offset = msg.reasoning?.length ?? 0;
-            msg.reasoning = (msg.reasoning ?? "") + delta;
+            const offset = draftTarget.reasoning?.length ?? 0;
+            draftTarget.reasoning = (draftTarget.reasoning ?? "") + delta;
             if (delivery === "stream") {
               broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset, delta });
             }
@@ -712,16 +726,13 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             if (msg.timing.firstTokenMs === undefined) {
               msg.timing.firstTokenMs = Date.now() - turnStartMs;
             }
-            const offset = msg.content.length;
-            msg.content += chunk;
+            const offset = draftTarget.content.length;
+            draftTarget.content += chunk;
             if (delivery === "stream") {
               broadcast({ type: "chunk", chatId: chat.id, id: msg.id, offset, delta: chunk });
             }
           },
         });
-        if (delivery === "oneshot" && msg.content && chats.has(chat.id)) {
-          broadcast({ type: "chunk", chatId: chat.id, id: msg.id, offset: 0, delta: msg.content });
-        }
         if (autoRepairEnabled && !ac.signal.aborted && chats.has(chat.id)) {
           await runSelfCheckAndRepair(chat, msg, {
             designSystem,
@@ -730,7 +741,15 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             snapshotsCopy,
             signal: ac.signal,
             includeSourceInPrompt: false,
+            broadcastUpdates: delivery === "stream",
+            draftTarget,
           });
+        }
+        if (delivery === "oneshot" && !ac.signal.aborted && chats.has(chat.id)) {
+          msg.content = draftTarget.content;
+          if (draftTarget.reasoning) {
+            msg.reasoning = draftTarget.reasoning;
+          }
         }
         msg.status = ac.signal.aborted ? "stopped" : "done";
       } catch (err) {
@@ -742,7 +761,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           msg.error = text;
           if (!msg.content) {
             msg.content = `> Error: ${text}`;
-            if (chats.has(chat.id)) {
+            if (delivery === "stream" && chats.has(chat.id)) {
               broadcast({ type: "chunk", chatId: chat.id, id: msg.id, offset: 0, delta: msg.content });
             }
           }

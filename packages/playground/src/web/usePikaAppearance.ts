@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { defaultTheme, glowTheme, monoTheme, raftTheme } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode, ThemeName } from "@pika-lab/react";
+import { STORAGE_KEY, UI_MODE } from "../shared/constants";
 
-const MODE_KEY = "sprout_pika_theme_mode";
-const THEME_KEY = "sprout_pika_theme_name";
-const UI_MODE_KEY = "sprout_playground_ui_mode";
-
-export type PlaygroundUiMode = "normal" | "debug";
+export type PlaygroundUiMode = (typeof UI_MODE)[keyof typeof UI_MODE];
 
 export interface PikaThemePreset {
   readonly name: ThemeName;
@@ -28,7 +25,7 @@ export function resolvePikaTheme(name: ThemeName): PikaTheme {
 
 function readInitialMode(): ThemeMode {
   try {
-    const saved = sessionStorage.getItem(MODE_KEY);
+    const saved = sessionStorage.getItem(STORAGE_KEY.THEME_MODE);
     if (saved === "light" || saved === "dark") return saved;
   } catch {
     // Ignore storage restrictions.
@@ -41,7 +38,7 @@ function readInitialMode(): ThemeMode {
 
 function readInitialThemeName(): ThemeName {
   try {
-    const saved = sessionStorage.getItem(THEME_KEY);
+    const saved = sessionStorage.getItem(STORAGE_KEY.THEME_NAME);
     if (saved === "default" || saved === "mono" || saved === "glow" || saved === "raft") return saved;
   } catch {
     // Ignore storage restrictions.
@@ -51,12 +48,12 @@ function readInitialThemeName(): ThemeName {
 
 function readInitialUiMode(): PlaygroundUiMode {
   try {
-    const saved = sessionStorage.getItem(UI_MODE_KEY);
-    if (saved === "normal" || saved === "debug") return saved;
+    const saved = sessionStorage.getItem(STORAGE_KEY.UI_MODE);
+    if (saved === UI_MODE.NORMAL || saved === UI_MODE.DEBUG) return saved;
   } catch {
     // Ignore storage restrictions.
   }
-  return "normal";
+  return UI_MODE.NORMAL;
 }
 
 export function usePikaAppearance(): {
@@ -76,7 +73,7 @@ export function usePikaAppearance(): {
   const setThemeName = useCallback((name: ThemeName) => {
     setThemeNameState(name);
     try {
-      sessionStorage.setItem(THEME_KEY, name);
+      sessionStorage.setItem(STORAGE_KEY.THEME_NAME, name);
     } catch {
       // Ignore storage restrictions.
     }
@@ -85,7 +82,7 @@ export function usePikaAppearance(): {
   const setThemeMode = useCallback((mode: ThemeMode) => {
     setThemeModeState(mode);
     try {
-      sessionStorage.setItem(MODE_KEY, mode);
+      sessionStorage.setItem(STORAGE_KEY.THEME_MODE, mode);
     } catch {
       // Ignore storage restrictions.
     }
@@ -95,7 +92,7 @@ export function usePikaAppearance(): {
     setThemeModeState((prev) => {
       const next: ThemeMode = prev === "dark" ? "light" : "dark";
       try {
-        sessionStorage.setItem(MODE_KEY, next);
+        sessionStorage.setItem(STORAGE_KEY.THEME_MODE, next);
       } catch {
         // Ignore storage restrictions.
       }
@@ -106,7 +103,7 @@ export function usePikaAppearance(): {
   const setUiMode = useCallback((mode: PlaygroundUiMode) => {
     setUiModeState(mode);
     try {
-      sessionStorage.setItem(UI_MODE_KEY, mode);
+      sessionStorage.setItem(STORAGE_KEY.UI_MODE, mode);
     } catch {
       // Ignore storage restrictions.
     }

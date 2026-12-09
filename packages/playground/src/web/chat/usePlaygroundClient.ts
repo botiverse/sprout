@@ -12,6 +12,8 @@ import type {
   SharedSnapshot,
   SproutOpRejectCode,
 } from "@sprout/protocol";
+import { API_ROUTE, CHAT_ROLE, WS_FRAME_TYPE, WS_PROTOCOL } from "../../shared/constants";
+import type { DeliveryMode } from "../../shared/constants";
 import {
   applyChatCardSnapshot,
   applyChatChunk,
@@ -58,7 +60,7 @@ export interface PlaygroundClient {
     body: {
       text: string;
       author: string;
-      delivery: "stream" | "oneshot";
+      delivery: DeliveryMode;
       designSystem: ChatDesignSystemId;
       model?: string;
     },
@@ -159,10 +161,10 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         prevWs.close();
       }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${window.location.host}/api/ws`;
+      const wsUrl = `${proto}//${window.location.host}${API_ROUTE.WS}`;
       const protocols = wsTicket
-        ? ["sprout.v1", `ticket.${wsTicket}`]
-        : ["sprout.v1", `token.${token}`];
+        ? [WS_PROTOCOL, `ticket.${wsTicket}`]
+        : [WS_PROTOCOL, `token.${token}`];
       const socket = new WebSocket(wsUrl, protocols);
       ws = socket;
 
@@ -212,35 +214,38 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         } catch {
           return;
         }
-        if (event.type === "hello" && Array.isArray(event.chats)) {
+        if (event.type === WS_FRAME_TYPE.HELLO && Array.isArray(event.chats)) {
           applySnapshot({
             chats: event.chats,
             provider: event.provider ?? "live",
             model: event.model ?? null,
             models: event.models,
           });
-        } else if (event.type === "beat") {
+        } else if (event.type === WS_FRAME_TYPE.BEAT) {
           // P1-7: reply at application layer so proxies that strip RFC 6455 ping frames keep connection alive.
           if (socket.readyState === WebSocket.OPEN) {
             try {
-              socket.send(JSON.stringify({ type: "pong", t: Date.now() }));
+              socket.send(JSON.stringify({ type: WS_FRAME_TYPE.PONG, t: Date.now() }));
             } catch {
               // Ignore send failures; onclose will reconnect.
             }
           }
-        } else if (event.type === "pong") {
+        } else if (event.type === WS_FRAME_TYPE.PONG) {
           // Keepalive acknowledged; idle watchdog already refreshed above.
-        } else if ((event.type === "chat_created" || event.type === "chat_updated") && event.chat) {
+        } else if (
+          (event.type === WS_FRAME_TYPE.CHAT_CREATED || event.type === WS_FRAME_TYPE.CHAT_UPDATED) &&
+          event.chat
+        ) {
           setChats((prev) => upsertChat(prev, event.chat!));
-        } else if (event.type === "chat_deleted" && event.chatId) {
+        } else if (event.type === WS_FRAME_TYPE.CHAT_DELETED && event.chatId) {
           setChats((prev) => removeChat(prev, event.chatId!, event.replacementChat));
-        } else if (event.type === "message" && event.chatId && event.message) {
+        } else if (event.type === WS_FRAME_TYPE.MESSAGE && event.chatId && event.message) {
           setChats((prev) => upsertChatMessage(prev, event.chatId!, event.message!));
-        } else if (event.type === "chunk" && event.chatId && event.id && event.delta) {
+        } else if (event.type === WS_FRAME_TYPE.CHUNK && event.chatId && event.id && event.delta) {
           setChats((prev) => applyChatChunk(prev, event.chatId!, event.id!, event.delta!, event.offset));
-        } else if (event.type === "reasoning" && event.chatId && event.id && event.delta) {
+        } else if (event.type === WS_FRAME_TYPE.REASONING && event.chatId && event.id && event.delta) {
           setChats((prev) => applyChatReasoning(prev, event.chatId!, event.id!, event.delta!, event.offset));
-        } else if (event.type === "done" && event.chatId && event.id) {
+        } else if (event.type === WS_FRAME_TYPE.DONE && event.chatId && event.id) {
           setChats((prev) =>
             applyChatDone(
               prev,
@@ -254,7 +259,12 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
               event.autoRepaired,
             ),
           );
-        } else if (event.type === "surface_snapshot" && event.chatId && event.surfaceId && event.snapshot) {
+        } else if (
+          event.type === WS_FRAME_TYPE.SURFACE_SNAPSHOT &&
+          event.chatId &&
+          event.surfaceId &&
+          event.snapshot
+        ) {
           setChats((prev) => applyChatCardSnapshot(prev, event.chatId!, event.surfaceId!, event.snapshot!));
         }
       };
@@ -284,14 +294,14 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         prevWs.close();
       }
       setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", hasToken: true }));
-      void fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
+      void fetch(API_ROUTE.STATE, { headers: { Authorization: `Bearer ${token}` } })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then(async (data: ServerSnapshot) => {
           if (closed) return;
           applySnapshot(data);
           let ticket: string | undefined;
           try {
-            const tr = await fetch("/api/ws-ticket", {
+            const tr = await fetch(API_ROUTE.WS_TICKET, {
               method: "POST",
               headers: { Authorization: `Bearer ${token}` },
             });
@@ -324,7 +334,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       if (ws.readyState === WebSocket.OPEN) {
         const socket = ws;
         try {
-          socket.send(JSON.stringify({ type: "ping" }));
+          socket.send(JSON.stringify({ type: WS_FRAME_TYPE.PING }));
           if (pongTimer !== null) clearTimeout(pongTimer);
           pongTimer = setTimeout(() => {
             if (closed || ws !== socket) return;
@@ -354,7 +364,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   }, [token]);
 
   const anyStreaming = useMemo(
-    () => chats.some((c) => c.messages.some((m) => m.role === "assistant" && m.streaming)),
+    () => chats.some((c) => c.messages.some((m) => m.role === CHAT_ROLE.ASSISTANT && m.streaming)),
     [chats],
   );
 
@@ -364,7 +374,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     let cancelled = false;
     const poll = setInterval(() => {
       if (cancelled || Date.now() - lastWsEventRef.current < FALLBACK_STALE_WS_MS) return;
-      void fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
+      void fetch(API_ROUTE.STATE, { headers: { Authorization: `Bearer ${token}` } })
         .then((r) => (r.ok ? r.json() : null))
         .then((data: ServerSnapshot | null) => {
           if (cancelled || !data) return;
@@ -381,7 +391,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   const createChat = useCallback(
     async (opts: { title?: string; designSystem?: ChatDesignSystemId; model?: string } = {}): Promise<WireChat | null> => {
       if (!token) return null;
-      const res = await fetch("/api/chats", {
+      const res = await fetch(API_ROUTE.CHATS, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify(opts),
@@ -403,7 +413,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       patch: { title?: string; designSystem?: ChatDesignSystemId; model?: string | null },
     ): Promise<WireChat | null> => {
       if (!token) return null;
-      const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+      const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}`, {
         method: "PATCH",
         headers: authHeaders,
         body: JSON.stringify(patch),
@@ -422,7 +432,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   const deleteChat = useCallback(
     async (chatId: string): Promise<{ ok: boolean; replacementChat?: WireChat }> => {
       if (!token) return { ok: false };
-      const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+      const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}`, {
         method: "DELETE",
         headers: authHeaders,
       });
@@ -440,12 +450,12 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       body: {
         text: string;
         author: string;
-        delivery: "stream" | "oneshot";
+        delivery: DeliveryMode;
         designSystem: ChatDesignSystemId;
         model?: string;
       },
     ) => {
-      const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`, {
+      const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/messages`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify(body),
@@ -469,7 +479,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
 
   const stopTurn = useCallback(
     async (chatId: string) => {
-      await fetch(`/api/chats/${encodeURIComponent(chatId)}/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
+      await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
     },
     [authHeaders],
   );
@@ -477,7 +487,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   const repairMessage = useCallback(
     async (chatId: string, messageId: string) => {
       const res = await fetch(
-        `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/repair`,
+        `${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/repair`,
         { method: "POST", headers: authHeaders },
       );
       if (!res.ok) {
@@ -503,7 +513,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       },
     ): Promise<SubmitOpResponse> => {
       const res = await fetch(
-        `/api/chats/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/op`,
+        `${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/op`,
         {
           method: "POST",
           headers: authHeaders,

@@ -25,6 +25,9 @@ import type {
   ThemeName,
 } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
+import { parseMessageSegments } from "../../shared/parseMessage";
+import { DebugInspector } from "../debug/DebugInspector";
+import type { InspectedChatCard } from "../debug/DebugInspector";
 import { DESIGN_SYSTEM_META } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { PIKA_THEME_PRESETS, usePikaAppearance } from "../usePikaAppearance";
@@ -35,7 +38,6 @@ import {
   ChatIcon,
   DebugIcon,
   EditIcon,
-  InspectorIcon,
   MenuIcon,
   ModelBrandIcon,
   MoonIcon,
@@ -73,6 +75,11 @@ const UI_MODE_OPTIONS: readonly SegmentedControlOption<PlaygroundUiMode>[] = [
   { label: "Debug", value: "debug" },
 ];
 
+const COMPACT_DEBUG_PANE_OPTIONS: readonly SegmentedControlOption<"chat" | "inspector">[] = [
+  { label: "Chat", value: "chat" },
+  { label: "Inspector", value: "inspector" },
+];
+
 const VIEWER_ROLE_OPTIONS: readonly SelectOption<"member" | "guest" | "agent">[] = [
   { label: "Viewer 2: Member", value: "member" },
   { label: "Viewer 2: Guest (RO)", value: "guest" },
@@ -86,7 +93,7 @@ const ANONYMITY_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
 ];
 
 const DESKTOP = "(min-width: 768px)";
-const WIDE = "(min-width: 1080px)";
+const WIDE = "(min-width: 1120px)";
 
 function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
@@ -178,6 +185,8 @@ function TeammateViewer({
   pikaTheme,
   themeMode,
   debugMode,
+  inspectedCardKey,
+  onInspectCard,
   onStreaming,
 }: {
   token: string;
@@ -188,6 +197,8 @@ function TeammateViewer({
   pikaTheme: PikaTheme;
   themeMode: ThemeMode;
   debugMode: boolean;
+  inspectedCardKey?: string | null;
+  onInspectCard?(key: string): void;
   onStreaming(on: boolean): void;
 }): ReactNode {
   const mateClient = usePlaygroundClient(token);
@@ -200,6 +211,8 @@ function TeammateViewer({
       pikaTheme={pikaTheme}
       themeMode={themeMode}
       debugMode={debugMode}
+      inspectedCardKey={inspectedCardKey}
+      onInspectCard={onInspectCard}
       token={token}
       client={mateClient}
       chat={mateChat}
@@ -210,7 +223,13 @@ function TeammateViewer({
   );
 }
 
-export function ChatApp({ token, devHref }: { token: string; devHref: string }): ReactNode {
+export function ChatApp({
+  token,
+  initialDebug = false,
+}: {
+  token: string;
+  initialDebug?: boolean;
+}): ReactNode {
   const client = usePlaygroundClient(token);
   const { themeName, pikaTheme, themeMode, uiMode, setThemeName, toggleThemeMode, setUiMode } = usePikaAppearance();
   const [selectedChatId, setSelectedChatId] = useState<string>("");
@@ -220,14 +239,21 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   const [titleInput, setTitleInput] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [inspectorFullscreen, setInspectorFullscreen] = useState(false);
+  const [compactDebugPane, setCompactDebugPane] = useState<"chat" | "inspector">("inspector");
+  const [inspectedTargetKey, setInspectedTargetKey] = useState<string | null>(null);
+  const [dualViewer, setDualViewer] = useState(false);
   const [matePreset, setMatePreset] = useState<"member" | "guest" | "agent">("member");
   const [anonymityMode, setAnonymityMode] = useState<AnonymityMode>("hmac_persistent");
   const isDesktop = useMedia(DESKTOP);
   const wide = useMedia(WIDE);
-  const [second, setSecond] = useState(false);
+
+  useEffect(() => {
+    if (initialDebug) setUiMode("debug");
+  }, [initialDebug, setUiMode]);
 
   const isDebug = uiMode === "debug";
-  const split = isDebug && second && wide;
+  const splitViewers = isDebug && dualViewer && wide && !inspectorFullscreen;
 
   const activeChat = useMemo(() => {
     if (client.chats.length === 0) return null;
@@ -239,10 +265,48 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   const activeChatModel = activeChat?.model;
   const activeDs: DesignSystemId = activeChat?.designSystem ?? "pika";
   const dsMeta = DESIGN_SYSTEM_META[activeDs];
+  const activeMessages = activeChat?.messages;
+  const activeCardSnapshots = activeChat?.cardSnapshots;
   const connModels = client.conn.models;
   const connProvider = client.conn.provider;
   const connModel = client.conn.model;
   const connLink = client.conn.link;
+
+  const chatCards = useMemo<readonly InspectedChatCard[]>(() => {
+    if (!activeChatId || !activeMessages) return [];
+    const out: InspectedChatCard[] = [];
+    let cardNum = 0;
+    for (const m of activeMessages) {
+      if (m.role !== "assistant") continue;
+      const segs = parseMessageSegments(m.content);
+      const badge = formatModelBadge(m.provider, m.model);
+      segs.forEach((seg, idx) => {
+        if (seg.kind !== "sprout") return;
+        cardNum += 1;
+        const surfaceId = `${m.id}-${idx}`;
+        const fnMatch = seg.content.match(/export\s+default\s+function\s+([A-Za-z0-9_]+)/);
+        const name = fnMatch?.[1] ?? `Card #${cardNum}`;
+        out.push({
+          key: `card:${activeChatId}:${surfaceId}`,
+          surfaceId,
+          label: `#${cardNum} ${name}`,
+          designSystem: m.designSystem ?? activeDs,
+          source: seg.content,
+          modelLabel: badge?.label ?? null,
+          snapshot: activeCardSnapshots?.[surfaceId],
+        });
+      });
+    }
+    return out;
+  }, [activeCardSnapshots, activeChatId, activeDs, activeMessages]);
+
+  const effectiveInspectedKey = useMemo(() => {
+    if (inspectedTargetKey) {
+      if (inspectedTargetKey.startsWith("sample:")) return inspectedTargetKey;
+      if (chatCards.some((c) => c.key === inspectedTargetKey)) return inspectedTargetKey;
+    }
+    return chatCards.at(-1)?.key ?? null;
+  }, [chatCards, inspectedTargetKey]);
 
   const modelSelectOptions = useMemo<readonly ModelSelectOption[]>(
     () =>
@@ -324,6 +388,12 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
   const handleChangeModel = (modelId: string) => {
     if (!activeChatId || !modelId || modelId === activeModelId) return;
     void client.updateChat(activeChatId, { model: modelId });
+  };
+
+  const handleInspectCard = (key: string) => {
+    setInspectedTargetKey(key);
+    setDualViewer(false);
+    if (!wide) setCompactDebugPane("inspector");
   };
 
   const commitTitle = () => {
@@ -452,15 +522,105 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
               {line.text}
             </span>
           </div>
-          {isDebug ? (
-            <a className="chat-inspector-link" href={devHref} data-testid="dev-link" title="Open Sprout V2 Developer Inspector">
-              <InspectorIcon size={13} />
-              <span>Inspector</span>
-            </a>
-          ) : null}
         </div>
       </div>
     </aside>
+  );
+
+  const chatPaneWithDebugBar = (
+    <div className="chat-column-pane">
+      {isDebug ? (
+        <div className="chat-pane-debug-bar" data-testid="chat-debug-bar">
+          <span className="chat-debug-label">
+            <DebugIcon size={13} />
+            Chat DS
+          </span>
+          <SegmentedControl
+            size="small"
+            itemWidth="content"
+            aria-label="Chat Host Design System"
+            options={DS_SEGMENT_OPTIONS}
+            value={activeDs}
+            disabled={!activeChatId || !token}
+            onUpdateValue={handleChangeDesignSystem}
+          />
+          {wide ? (
+            <label
+              className="chat-switch"
+              title="Compare two side-by-side live clients syncing V2 shared state instead of the Inspector pane."
+            >
+              <SplitViewIcon size={13} />
+              <Switch
+                size="small"
+                value={dualViewer}
+                onUpdateValue={setDualViewer}
+                aria-label="Dual live viewers"
+                data-testid="second-viewer-switch"
+              />
+              <span>2nd viewer</span>
+            </label>
+          ) : null}
+          {splitViewers ? (
+            <>
+              <Select
+                aria-label="Second viewer role"
+                size="small"
+                consistentMenuWidth={false}
+                className="chat-role-select"
+                options={VIEWER_ROLE_OPTIONS}
+                value={matePreset}
+                onUpdateValue={(val) => {
+                  if (val === "member" || val === "guest" || val === "agent") setMatePreset(val);
+                }}
+              />
+              <Select
+                aria-label="Anonymity tier"
+                size="small"
+                consistentMenuWidth={false}
+                className="chat-role-select"
+                options={ANONYMITY_OPTIONS}
+                value={anonymityMode}
+                onUpdateValue={(val) => {
+                  if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
+                    setAnonymityMode(val);
+                  }
+                }}
+              />
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
+      <ChannelPane
+        role="you"
+        anonymityMode={anonymityMode}
+        pikaTheme={pikaTheme}
+        themeMode={themeMode}
+        debugMode={isDebug}
+        inspectedCardKey={effectiveInspectedKey}
+        onInspectCard={handleInspectCard}
+        token={token}
+        client={client}
+        chat={activeChat}
+        split={splitViewers}
+        streaming={streaming}
+        focusSeq={focusSeq}
+        onStreaming={setStreaming}
+        onChangeDesignSystem={handleChangeDesignSystem}
+      />
+    </div>
+  );
+
+  const inspectorNode = (
+    <DebugInspector
+      chatCards={chatCards}
+      selectedTargetKey={effectiveInspectedKey}
+      onSelectTargetKey={setInspectedTargetKey}
+      pikaTheme={pikaTheme}
+      themeMode={themeMode}
+      fullscreen={inspectorFullscreen && wide}
+      onToggleFullscreen={wide ? () => setInspectorFullscreen((v) => !v) : undefined}
+    />
   );
 
   const mainContent = (
@@ -588,108 +748,30 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
         </div>
       </header>
 
-      {isDebug ? (
-        <div className="chat-debug-bar" data-testid="debug-toolbar">
-          <div className="chat-debug-group">
-            <span className="chat-debug-label">
-              <DebugIcon size={13} />
-              Host DS
-            </span>
-            <SegmentedControl
-              size="small"
-              itemWidth="content"
-              aria-label="Host Design System"
-              options={DS_SEGMENT_OPTIONS}
-              value={activeDs}
-              disabled={!activeChatId || !token}
-              onUpdateValue={handleChangeDesignSystem}
-            />
-          </div>
-
-          <div className="chat-debug-group">
-            <label
-              className="chat-switch"
-              data-disabled={wide ? undefined : ""}
-              title={
-                wide
-                  ? "Show two side-by-side live viewers with separate identities to verify shared V2 state sync."
-                  : "Needs a wider window (>= 1080px) to show two viewers side by side."
-              }
-            >
-              <SplitViewIcon size={13} />
-              <Switch
-                size="small"
-                value={split}
-                disabled={!wide}
-                onUpdateValue={setSecond}
-                aria-label="Show a second viewer"
-                data-testid="second-viewer-switch"
-              />
-              <span className="chat-switch-text">Second viewer</span>
-            </label>
-
-            {split ? (
-              <>
-                <Select
-                  aria-label="Second viewer role"
-                  size="small"
-                  consistentMenuWidth={false}
-                  className="chat-role-select"
-                  options={VIEWER_ROLE_OPTIONS}
-                  value={matePreset}
-                  onUpdateValue={(val) => {
-                    if (val === "member" || val === "guest" || val === "agent") setMatePreset(val);
-                  }}
-                />
-                <Select
-                  aria-label="Anonymity tier"
-                  size="small"
-                  consistentMenuWidth={false}
-                  className="chat-role-select"
-                  options={ANONYMITY_OPTIONS}
-                  value={anonymityMode}
-                  onUpdateValue={(val) => {
-                    if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
-                      setAnonymityMode(val);
-                    }
-                  }}
-                />
-              </>
-            ) : null}
-          </div>
-
-          <div className="chat-debug-spacer" />
-
-          <a className="chat-inspector-pill" href={devHref} data-testid="debug-inspector-link">
-            <InspectorIcon size={13} />
-            <span>DevLab Inspector</span>
-          </a>
+      {isDebug && !wide ? (
+        <div className="chat-compact-debug-bar">
+          <SegmentedControl<"chat" | "inspector">
+            size="small"
+            block
+            aria-label="Debug view"
+            options={COMPACT_DEBUG_PANE_OPTIONS}
+            value={compactDebugPane}
+            onUpdateValue={setCompactDebugPane}
+          />
         </div>
       ) : null}
 
-      {isDebug && second && !wide ? (
-        <div className="chat-hint">The second viewer needs a wider window (≥ 1080px); it returns automatically when there is room.</div>
-      ) : null}
-
-      <div className="chat-panes" data-split={split ? "" : undefined}>
-        {split && activeChatId ? (
+      <div className="chat-panes" data-split={splitViewers ? "" : undefined}>
+        {!isDebug ? (
+          chatPaneWithDebugBar
+        ) : !wide ? (
+          compactDebugPane === "chat" ? chatPaneWithDebugBar : inspectorNode
+        ) : inspectorFullscreen ? (
+          inspectorNode
+        ) : splitViewers && activeChatId ? (
           <Split direction="horizontal" autoSaveId="sprout-playground-viewers-split" className="chat-viewers-split">
             <SplitPanel id="viewer-you" defaultSize="50%" minSize="30%">
-              <ChannelPane
-                role="you"
-                anonymityMode={anonymityMode}
-                pikaTheme={pikaTheme}
-                themeMode={themeMode}
-                debugMode={isDebug}
-                token={token}
-                client={client}
-                chat={activeChat}
-                split
-                streaming={streaming}
-                focusSeq={focusSeq}
-                onStreaming={setStreaming}
-                onChangeDesignSystem={handleChangeDesignSystem}
-              />
+              {chatPaneWithDebugBar}
             </SplitPanel>
             <SplitHandle indicator aria-label="Resize viewers" />
             <SplitPanel id="viewer-mate" defaultSize="50%" minSize="30%">
@@ -701,27 +783,23 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                 anonymityMode={anonymityMode}
                 pikaTheme={pikaTheme}
                 themeMode={themeMode}
-                debugMode={isDebug}
+                debugMode
+                inspectedCardKey={effectiveInspectedKey}
+                onInspectCard={handleInspectCard}
                 onStreaming={setStreaming}
               />
             </SplitPanel>
           </Split>
         ) : (
-          <ChannelPane
-            role="you"
-            anonymityMode={anonymityMode}
-            pikaTheme={pikaTheme}
-            themeMode={themeMode}
-            debugMode={isDebug}
-            token={token}
-            client={client}
-            chat={activeChat}
-            split={false}
-            streaming={streaming}
-            focusSeq={focusSeq}
-            onStreaming={setStreaming}
-            onChangeDesignSystem={handleChangeDesignSystem}
-          />
+          <Split direction="horizontal" autoSaveId="sprout-playground-debug-split" className="chat-viewers-split">
+            <SplitPanel id="debug-chat" defaultSize="50%" minSize="32%">
+              {chatPaneWithDebugBar}
+            </SplitPanel>
+            <SplitHandle indicator={false} aria-label="Resize chat and inspector" />
+            <SplitPanel id="debug-inspector" defaultSize="50%" minSize="34%">
+              {inspectorNode}
+            </SplitPanel>
+          </Split>
         )}
       </div>
     </main>
@@ -785,20 +863,6 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                     />
                   </div>
 
-                  {isDebug ? (
-                    <div className="chat-mobile-section">
-                      <div className="chat-mobile-label">Host Design System</div>
-                      <SegmentedControl
-                        size="small"
-                        block
-                        options={DS_SEGMENT_OPTIONS}
-                        value={activeDs}
-                        disabled={!activeChatId || !token}
-                        onUpdateValue={handleChangeDesignSystem}
-                      />
-                    </div>
-                  ) : null}
-
                   {modelSelectOptions.length > 0 ? (
                     <div className="chat-mobile-section">
                       <div className="chat-mobile-label">Model</div>
@@ -833,16 +897,6 @@ export function ChatApp({ token, devHref }: { token: string; devHref: string }):
                         <AttentionDot type={line.dot} size="small" />
                         <span className="chat-status-text">{line.text}</span>
                       </div>
-                      {isDebug ? (
-                        <a
-                          className="chat-inspector-link"
-                          href={devHref}
-                          onClick={() => setMobileMenuOpen(false)}
-                        >
-                          <InspectorIcon size={13} />
-                          <span>Inspector</span>
-                        </a>
-                      ) : null}
                     </div>
                   </div>
                 </div>

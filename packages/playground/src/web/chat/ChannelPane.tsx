@@ -24,10 +24,8 @@ import type {
   AnonymityMode,
   SharedOpRequest,
   SharedSnapshot,
-  StaticTreeSnapshot,
 } from "@sprout/protocol";
 import { SproutSecretVaultProvider } from "@sprout/react/registry";
-import { SproutStaticView } from "@sprout/react/static";
 import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
 import { parseMessageSegments } from "../../shared/parseMessage";
@@ -39,6 +37,7 @@ import {
   AlertIcon,
   ArrowDownIcon,
   ChevronIcon,
+  InspectorIcon,
   ModelBrandIcon,
   ReplyIcon,
   SendIcon,
@@ -202,44 +201,46 @@ function LiveThinkingBlock({
 }
 
 function SproutCardBlock({
+  cardKey,
   surfaceId,
   source,
   designSystem,
   modelBadge,
-  timing,
   pikaTheme,
   themeMode,
   debugMode,
+  isInspected,
   building,
   tolerantStreaming,
   actor,
   anonymityMode,
   storedSnapshot,
+  onInspect,
   onSubmitOp,
   onDraft,
   onOpenLink,
 }: {
+  cardKey: string;
   surfaceId: string;
   source: string;
   designSystem: DesignSystemId;
   modelBadge: ModelBadgeInfo | null;
-  timing?: WireMessageTiming;
   pikaTheme?: PikaTheme;
   themeMode: ThemeMode;
   debugMode: boolean;
+  isInspected: boolean;
   building: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
   anonymityMode: AnonymityMode;
   storedSnapshot?: SharedSnapshot;
+  onInspect?(key: string): void;
   onSubmitOp(op: SharedOpRequest): Promise<SubmitOpResponse>;
   onDraft(text: string): void;
   onOpenLink(url: string): void;
 }): ReactNode {
   const [frame, setFrame] = useState<V2SurfaceFrame | null>(null);
-  const [staticSnap, setStaticSnap] = useState<StaticTreeSnapshot | null>(null);
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
-  const [showSnapshot, setShowSnapshot] = useState(false);
   const viewRef = useRef<SproutViewHandle | null>(null);
   const catalog = catalogForDesignSystem(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
@@ -324,29 +325,17 @@ function SproutCardBlock({
           ) : null
         }
         onFrame={setFrame}
-        onStaticSnapshot={setStaticSnap}
         onDiagnostics={setDiagnostics}
       />
     </SproutSecretVaultProvider>
   );
-
-  const snapshotNode =
-    debugMode && showSnapshot && (staticSnap || frame) ? (
-      <SproutStaticView
-        snapshot={staticSnap}
-        frame={staticSnap ? null : frame}
-        catalog={catalog}
-        readOnly
-        theme={themeMode}
-        label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/static)`}
-      />
-    ) : null;
 
   return (
     <div
       className="chat-block"
       data-mode={debugMode ? "debug" : "normal"}
       data-building={building ? "" : undefined}
+      data-inspected={debugMode && isInspected ? "" : undefined}
       data-design-system={designSystem}
       data-testid="sprout-block"
     >
@@ -354,102 +343,35 @@ function SproutCardBlock({
         {cardNode}
       </CardTargetHost>
       {debugMode ? (
-        <div className="chat-block-foot">
-          <details className="chat-details">
-            <summary>
-              <ChevronIcon size={12} className="chat-details-chevron" />
+        <div className="chat-card-debug-strip">
+          <div className="chat-card-debug-meta">
+            <span>{dsMeta.badge}</span>
+            {modelBadge ? <span>· {modelBadge.label}</span> : null}
+            {frame ? (
               <span>
-                Details · {dsMeta.badge}
-                {modelBadge ? ` · ${modelBadge.label}` : ""}
-                {frame ? ` · ${frame.stats.nodes} nodes · rev ${frame.revision}` : ""}
-                {diagnostics.length > 0 ? ` · ${diagnostics.length} notice${diagnostics.length === 1 ? "" : "s"}` : ""}
+                · {frame.stats.nodes} nodes · rev {frame.revision}
               </span>
-            </summary>
-            <div className="chat-details-body">
-              <dl>
-                <div>
-                  <dt>Host DS</dt>
-                  <dd>
-                    {dsMeta.label} ({dsMeta.subtitle})
-                  </dd>
-                </div>
-                {modelBadge ? (
-                  <div>
-                    <dt>Model</dt>
-                    <dd>{modelBadge.detail}</dd>
-                  </div>
-                ) : null}
-                {formatTimingSummary(timing) ? (
-                  <div>
-                    <dt>Latency</dt>
-                    <dd>{formatTimingSummary(timing)}</dd>
-                  </div>
-                ) : null}
-                <div>
-                  <dt>Surface</dt>
-                  <dd>{surfaceId}</dd>
-                </div>
-                {frame ? (
-                  <div>
-                    <dt>Tree</dt>
-                    <dd>
-                      {frame.stats.nodes} nodes, max depth {frame.stats.maxDepth}, revision {frame.revision}
-                    </dd>
-                  </div>
-                ) : null}
-              </dl>
-              {diagnostics.length > 0 ? (
-                <div className="chat-details-log">
-                  <b>Diagnostics</b>
-                  {diagnostics.map((d, i) => (
-                    // oxlint-disable-next-line react/no-array-index-key -- Static diagnostic list for current frame.
-                    <div key={i}>
-                      [{d.code}] {d.message}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {frame ? (
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <Button attrType="button" secondary size="small" onClick={() => setShowSnapshot((v) => !v)}>
-                    {showSnapshot ? "Hide read-only snapshot" : "Preview zero-QuickJS snapshot"}
-                  </Button>
-                  <Button
-                    attrType="button"
-                    quaternary
-                    size="small"
-                    onClick={() => {
-                      try {
-                        sessionStorage.setItem(
-                          "sprout_devlab_handoff",
-                          JSON.stringify({ source, designSystem, surfaceId }),
-                        );
-                      } catch {
-                        // Ignore storage restrictions.
-                      }
-                      window.location.hash = "#/dev";
-                    }}
-                  >
-                    Open in Inspector
-                  </Button>
-                </div>
-              ) : null}
-              {snapshotNode ? (
-                <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
-                  {snapshotNode}
-                </CardTargetHost>
-              ) : null}
-              <div className="chat-codeblock">
-                <div className="chat-codeblock-head">
-                  <span>tsx sprout</span>
-                  <CopyButton text={() => source} />
-                </div>
-                <pre className="chat-code">
-                  <code>{source}</code>
-                </pre>
-              </div>
-            </div>
-          </details>
+            ) : null}
+            {diagnostics.length > 0 ? (
+              <Tag size="tiny" type="warning" bordered={false}>
+                {diagnostics.length} notice{diagnostics.length === 1 ? "" : "s"}
+              </Tag>
+            ) : null}
+          </div>
+          {onInspect ? (
+            <Button
+              attrType="button"
+              size="tiny"
+              type={isInspected ? "primary" : "default"}
+              secondary={isInspected}
+              quaternary={!isInspected}
+              icon={<InspectorIcon size={12} />}
+              data-testid="inspect-card-btn"
+              onClick={() => onInspect(cardKey)}
+            >
+              {isInspected ? "Inspecting" : "Inspect"}
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -463,6 +385,8 @@ export interface ChannelPaneProps {
   pikaTheme?: PikaTheme;
   themeMode: ThemeMode;
   debugMode: boolean;
+  inspectedCardKey?: string | null;
+  onInspectCard?(key: string): void;
   token: string;
   client: PlaygroundClient;
   chat: WireChat | null;
@@ -480,6 +404,8 @@ export function ChannelPane({
   pikaTheme,
   themeMode,
   debugMode,
+  inspectedCardKey,
+  onInspectCard,
   token,
   client,
   chat,
@@ -895,19 +821,21 @@ export function ChannelPane({
                       ) : (
                         <SproutCardBlock
                           key={`${chatId}-${m.id}-${idx}`}
+                          cardKey={`card:${chatId}:${m.id}-${idx}`}
                           surfaceId={`${m.id}-${idx}`}
                           source={seg.content}
                           designSystem={m.designSystem ?? "pika"}
                           modelBadge={msgModelBadge}
-                          timing={m.timing}
                           pikaTheme={pikaTheme}
                           themeMode={themeMode}
                           debugMode={debugMode}
+                          isInspected={inspectedCardKey === `card:${chatId}:${m.id}-${idx}`}
                           building={open && !seg.closed}
                           tolerantStreaming={open}
                           actor={actor}
                           anonymityMode={anonymityMode}
                           storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
+                          onInspect={onInspectCard}
                           onSubmitOp={async (op) => {
                             const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
                               op,
@@ -962,6 +890,8 @@ export function ChannelPane({
       client,
       debugMode,
       handleDraftFromSurface,
+      inspectedCardKey,
+      onInspectCard,
       pikaTheme,
       themeMode,
     ],

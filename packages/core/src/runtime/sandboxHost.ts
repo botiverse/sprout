@@ -1,0 +1,413 @@
+import { sourcePositionOf } from "@sprout/compiler";
+import { classifyDomApiError } from "../modules";
+import { createSandbox } from "../sandbox";
+import type { RawGuestFrame, Sandbox } from "../sandbox";
+import { isSafeHttpUrl } from "../types";
+import type { Diagnostic } from "../types";
+import { sanitizeV2Frame } from "../vnodeSanitize";
+import type { V2SurfaceFrame } from "../vnodeSanitize";
+import { buildGuestSharedPayloadJson, handleGuestSharedOp } from "./sharedOps";
+import {
+  ensureLastFrameFingerprint,
+  flushPendingDiagnostics,
+  isRuntimeHydrated,
+  pushDiag,
+  stageOrInvoke,
+} from "./state";
+import type { RuntimeState } from "./state";
+import { isInterruptedSandboxError, isSandboxError, safeErrorMessage } from "./types";
+
+export function createFreshSandbox(s: RuntimeState): Sandbox {
+  const sb = createSandbox(
+    {
+      onLog: (level, msg) => s.callbacks.onLog?.(level, msg),
+      onDraft: (text) => {
+        if (!s.inDispatch) {
+          pushDiag(s, "ORIGIN_DENIED", "host.chat.draft is only allowed during user event dispatch");
+          return;
+        }
+        if (s.streaming) {
+          pushDiag(s, "ORIGIN_DENIED", "host.chat.draft is disabled while streaming");
+          return;
+        }
+        if (s.draftsInDispatch >= s.maxDraftsPerDispatch) {
+          if (!s.draftRateLimitedInDispatch) {
+            s.draftRateLimitedInDispatch = true;
+            pushDiag(s, "RATE_LIMITED", `At most ${s.maxDraftsPerDispatch} host.chat.draft call(s) per user event`);
+          }
+          return;
+        }
+        s.draftsInDispatch++;
+        stageOrInvoke(s, () => {
+          if (!s.disposed) s.callbacks.onDraft?.(text);
+        });
+      },
+      onOpenLink: (url) => {
+        if (!s.inDispatch) {
+          pushDiag(s, "ORIGIN_DENIED", "host.openLink is only allowed during user event dispatch");
+          return;
+        }
+        if (s.streaming) {
+          pushDiag(s, "ORIGIN_DENIED", "host.openLink is disabled while streaming");
+          return;
+        }
+        if (!isSafeHttpUrl(url)) {
+          pushDiag(s, "RESOURCE_BLOCKED", "host.openLink requires a valid http(s) URL");
+          return;
+        }
+        if (s.openLinksInDispatch >= s.maxOpenLinksPerDispatch) {
+          if (!s.openLinkRateLimitedInDispatch) {
+            s.openLinkRateLimitedInDispatch = true;
+            pushDiag(s, "RATE_LIMITED", `At most ${s.maxOpenLinksPerDispatch} host.openLink call(s) per user event`);
+          }
+          return;
+        }
+        s.openLinksInDispatch++;
+        stageOrInvoke(s, () => {
+          if (!s.disposed) s.callbacks.onOpenLink?.(url);
+        });
+      },
+      onHostInvoke: (action, params) => {
+        if (!s.inDispatch) {
+          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is only allowed during user event dispatch`);
+          return;
+        }
+        if (s.streaming) {
+          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is disabled while streaming`);
+          return;
+        }
+        const manifestActions = s.manifest?.actions;
+        if (manifestActions && !Object.hasOwn(manifestActions, action)) {
+          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is not declared in HostManifest`);
+          return;
+        }
+        const actionMax = manifestActions?.[action]?.maxPerEvent;
+        const prevActionCount = s.hostActionCountsInDispatch[action] ?? 0;
+        if (
+          s.hostActionsInDispatch >= s.maxHostActionsPerDispatch ||
+          (actionMax !== undefined && prevActionCount >= actionMax)
+        ) {
+          if (!s.hostActionRateLimitedInDispatch) {
+            s.hostActionRateLimitedInDispatch = true;
+            pushDiag(s, "RATE_LIMITED", `host.invoke("${action}") exceeded per-event action limit`);
+          }
+          return;
+        }
+        s.hostActionsInDispatch++;
+        s.hostActionCountsInDispatch[action] = prevActionCount + 1;
+        stageOrInvoke(s, () => {
+          if (!s.disposed) s.callbacks.onHostAction?.(action, params);
+        });
+      },
+      onEndEvent: () => {
+        // Drop host `inDispatch` immediately after event handler returns, BEFORE post-handler
+        // `renderTree()` + `flushEffects()` run inside `__dispatch` (defense-in-depth P0-5).
+        s.inDispatch = false;
+      },
+      onSharedOp: (intent) => handleGuestSharedOp(s, intent),
+      onDenied: (what, origin, detail) => {
+        pushDiag(
+          s,
+          "ORIGIN_DENIED",
+          `${what} (${detail || "action"}) denied outside user event (origin: ${origin})`,
+        );
+      },
+    },
+    {
+      now: s.now,
+      isolated: s.sandboxOpts.isolated,
+      memoryLimit: s.sandboxOpts.memoryLimit,
+      maxStackSize: s.sandboxOpts.maxStackSize,
+      maxInterruptTicks: s.sandboxOpts.maxInterruptTicks,
+      budgetMs: s.sandboxOpts.budgetMs,
+    },
+  );
+
+  if (s.componentNames.length > 0) sb.defineComponents(s.componentNames);
+  if (s.allowImports) sb.setImportsEnabled(true);
+  if (Object.keys(s.virtualModules).length > 0) sb.registerVirtualModules(s.virtualModules);
+  if (Object.keys(s.registeredModules).length > 0) sb.registerModules(s.registeredModules);
+  if (s.chatContext !== null) sb.setChatContext(s.chatContext);
+  if (s.reducedMotion) sb.setReducedMotion(true);
+  if (s.colorScheme !== "light") sb.setColorScheme(s.colorScheme);
+  sb.setSharedV2(buildGuestSharedPayloadJson(s), false);
+  return sb;
+}
+
+export function invalidateSandbox(s: RuntimeState): void {
+  ensureLastFrameFingerprint(s);
+  s.isHydrated = false;
+  if (s.pool) {
+    s.pool.release(s.scopeId);
+  } else if (s.standaloneSandbox) {
+    if (s.sandboxDepth > 0) {
+      s.pendingStandaloneDispose = true;
+    } else {
+      s.standaloneSandbox.unmount();
+      s.standaloneSandbox.dispose();
+      s.standaloneSandbox = null;
+    }
+  }
+}
+
+export function handleUnguardedSandboxError(s: RuntimeState, err: unknown): void {
+  if (isInterruptedSandboxError(err)) {
+    invalidateSandbox(s);
+    s.staleWhileEvicted = true;
+  }
+  const msg = safeErrorMessage(err);
+  try {
+    s.callbacks.onLog?.("error", msg);
+  } catch {
+    // Never allow a throwing `onLog` to break sandbox error handling.
+  }
+}
+
+export function finalizeFrame(
+  s: RuntimeState,
+  raw: RawGuestFrame,
+  preflushedDiags?: Diagnostic[],
+): V2SurfaceFrame {
+  s.usesColorScheme = raw.usesColorScheme === true;
+  s.hadTouchedLocalState = raw.hasTouchedLocalState === true;
+  const extra = [
+    ...s.compileDiagnostics,
+    ...(preflushedDiags ?? flushPendingDiagnostics(s)),
+  ];
+  // Assign a strictly monotonic host-owned revision so re-hydration never reuses old
+  // frame numbers and guest code can never forge revision values.
+  const nextRevision = ++s.hostRevision;
+  const frame = sanitizeV2Frame(
+    { ...raw, revision: nextRevision },
+    {
+      components: s.components,
+      stateSeq: s.projection.snapshot.seq,
+      scopeId: s.scopeId,
+      messageId: s.messageId,
+      ...(s.strictSourceHash !== undefined ? { sourceHash: s.strictSourceHash } : {}),
+      resolveResource: s.resolveResource,
+      resourcePolicy: s.resourcePolicy,
+      pendingStates: s.projection.pendingStates,
+      pendingNodeIds: s.projection.pendingNodeIds,
+      lockedStates: s.projection.snapshot.lockedStates,
+      maxNodes: s.limits.maxNodes,
+      maxDepth: s.limits.maxDepth,
+      maxTextLength: s.limits.maxTextLength,
+      maxFrameTextChars: s.limits.maxFrameTextChars,
+    },
+  );
+
+  const mergedDiagnostics =
+    extra.length > 0 ? [...extra, ...(frame.diagnostics ?? [])] : frame.diagnostics;
+  const finalFrame: V2SurfaceFrame = mergedDiagnostics
+    ? { ...frame, diagnostics: mergedDiagnostics }
+    : frame;
+  s.frameStaleAfterRenderError = false;
+  s.lastFrame = finalFrame;
+  // Computed lazily on eviction/invalidation/rehydration instead of serializing every 60fps frame.
+  s.lastFrameFingerprint = null;
+  return finalFrame;
+}
+
+export function runGuardedRender(
+  s: RuntimeState,
+  fn: (sandbox: Sandbox) => RawGuestFrame | null,
+  preflushedDiags?: Diagnostic[],
+): V2SurfaceFrame | null {
+  try {
+    s.sandboxRanAfterInitialRender = true;
+    const raw = withActiveSandbox(s, (sandbox) => fn(sandbox));
+    return raw ? finalizeFrame(s, raw, preflushedDiags) : null;
+  } catch (err) {
+    s.frameStaleAfterRenderError = true;
+    handleUnguardedSandboxError(s, err);
+    return null;
+  }
+}
+
+export function syncSharedToSandboxAndRender(
+  s: RuntimeState,
+  preflushedDiags?: Diagnostic[],
+): V2SurfaceFrame | null {
+  if (!s.compiledCode || !isRuntimeHydrated(s) || s.disposed) return null;
+  return runGuardedRender(
+    s,
+    (sandbox) => sandbox.setSharedV2(buildGuestSharedPayloadJson(s), true),
+    preflushedDiags,
+  );
+}
+
+export function syncSharedToSandboxAndRenderStrict(
+  s: RuntimeState,
+  preflushedDiags?: Diagnostic[],
+): V2SurfaceFrame | null {
+  if (!s.compiledCode || !isRuntimeHydrated(s) || s.disposed) return null;
+  s.sandboxRanAfterInitialRender = true;
+  const raw = withActiveSandbox(s, (sandbox) =>
+    sandbox.setSharedV2(buildGuestSharedPayloadJson(s), true),
+  );
+  return raw ? finalizeFrame(s, raw, preflushedDiags) : null;
+}
+
+export function flushCallbacks(
+  s: RuntimeState,
+  list: Array<() => void>,
+  opts: { stopOnDispose?: boolean; collectErrors?: Diagnostic[] } = {},
+): void {
+  if (list.length === 0) return;
+  s.flushCallbackDepth++;
+  try {
+    for (const fn of list) {
+      if (opts.stopOnDispose && s.disposed) break;
+      try {
+        fn();
+      } catch (err) {
+        const msg = `Host callback error: ${safeErrorMessage(err)}`;
+        opts.collectErrors?.push({ code: "RUNTIME_ERROR", message: msg });
+        try {
+          s.callbacks.onLog?.("error", msg);
+        } catch {
+          // Never let a throwing `onLog` abort remaining host callbacks.
+        }
+      }
+    }
+  } finally {
+    s.flushCallbackDepth--;
+    if (
+      s.flushCallbackDepth === 0 &&
+      s.sandboxDepth === 0 &&
+      !s.suppressAutoDeferredSync &&
+      s.deferredSyncPending &&
+      !s.disposed
+    ) {
+      s.deferredSyncPending = false;
+      if (isRuntimeHydrated(s)) {
+        syncSharedToSandboxAndRender(s);
+      } else {
+        s.staleWhileEvicted = true;
+      }
+    }
+  }
+}
+
+export function withActiveSandbox<T>(
+  s: RuntimeState,
+  fn: (sandbox: Sandbox, didRehydrate: boolean) => T,
+  skipAutoLoad = false,
+  touch = true,
+): T {
+  const run = (sb: Sandbox, rehydratedFromPool: boolean): T => {
+    s.sandboxDepth++;
+    try {
+      let didRehydrate = false;
+      if (!s.isHydrated) {
+        s.isHydrated = true;
+        if (!skipAutoLoad && (rehydratedFromPool || s.compiledCode !== null) && s.compiledCode) {
+          sb.setSharedV2(buildGuestSharedPayloadJson(s), false);
+          sb.load(s.compiledCode, false);
+          didRehydrate = true;
+        }
+      }
+      return fn(sb, didRehydrate);
+    } finally {
+      s.sandboxDepth--;
+      if (s.sandboxDepth === 0) {
+        if (s.pendingStandaloneDispose && s.standaloneSandbox) {
+          s.pendingStandaloneDispose = false;
+          s.standaloneSandbox.unmount();
+          s.standaloneSandbox.dispose();
+          s.standaloneSandbox = null;
+        }
+        if (s.deferredDisposeEffects.length > 0) {
+          const effects = s.deferredDisposeEffects;
+          s.deferredDisposeEffects = [];
+          flushCallbacks(s, effects);
+        }
+        if (
+          s.deferredEnvSyncPending &&
+          !s.disposed &&
+          isRuntimeHydrated(s) &&
+          s.compiledCode
+        ) {
+          s.deferredEnvSyncPending = false;
+          runGuardedRender(s, (sandbox) => {
+            const f1 = sandbox.setChatContext(s.chatContext);
+            const f2 = sandbox.setReducedMotion(s.reducedMotion);
+            const f3 = sandbox.setColorScheme(s.colorScheme);
+            return f3 ?? f2 ?? f1;
+          });
+        }
+        if (
+          s.deferredSyncPending &&
+          !s.suppressAutoDeferredSync &&
+          s.flushCallbackDepth === 0 &&
+          !s.disposed
+        ) {
+          s.deferredSyncPending = false;
+          if (isRuntimeHydrated(s)) {
+            syncSharedToSandboxAndRender(s);
+          } else {
+            s.staleWhileEvicted = true;
+          }
+        }
+      }
+    }
+  };
+
+  if (s.pool) {
+    if (!touch) {
+      const peeked = s.pool.peekSandbox(s.scopeId, (sb) => run(sb, false));
+      if (peeked !== undefined) return peeked;
+    }
+    const priority = s.paused ? "low" : s.userInteracted ? "interactive" : "normal";
+    return s.pool.withSandbox(
+      s.scopeId,
+      () => {
+        s.isHydrated = false;
+        return createFreshSandbox(s);
+      },
+      () => {
+        ensureLastFrameFingerprint(s);
+        s.isHydrated = false;
+        if (s.deferredSyncPending) {
+          s.staleWhileEvicted = true;
+        }
+        s.callbacks.onEvict?.(s.frameStaleAfterRenderError ? null : s.lastFrame);
+      },
+      (sb, rehydrated) => run(sb, rehydrated),
+      { touch, priority },
+    );
+  }
+
+  if (!s.standaloneSandbox) {
+    s.isHydrated = false;
+    s.standaloneSandbox = createFreshSandbox(s);
+  }
+  return run(s.standaloneSandbox, false);
+}
+
+export function errorFrom(
+  s: RuntimeState,
+  err: unknown,
+  strictSource?: string,
+): { code: Diagnostic["code"]; message: string; line?: number; column?: number } {
+  if (isSandboxError(err)) {
+    const se = err;
+    const mapped =
+      strictSource && se.at ? sourcePositionOf(strictSource, se.at.line, se.at.column) : null;
+    const posPart = mapped ? { line: mapped.line, column: mapped.column } : {};
+    if (!se.interrupted) {
+      const domClass = classifyDomApiError(se.message, se.guestStack, s.componentNames);
+      if (domClass) {
+        return {
+          code: "DOM_API_UNSUPPORTED",
+          message: domClass.diagnostic.message,
+          ...posPart,
+        };
+      }
+    }
+    const code: Diagnostic["code"] = se.interrupted ? "INTERRUPTED" : "RUNTIME_ERROR";
+    return { code, message: se.message, ...posPart };
+  }
+  return { code: "RUNTIME_ERROR", message: safeErrorMessage(err) };
+}

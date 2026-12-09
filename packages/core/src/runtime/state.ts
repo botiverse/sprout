@@ -1,0 +1,288 @@
+import { StreamCompiler } from "@sprout/compiler";
+import type { ImportDescriptor } from "@sprout/compiler";
+import { projectOptimisticSnapshot } from "@sprout/protocol";
+import type {
+  ActorIdentity,
+  ComponentRegistryPolicy,
+  LocalPendingOp,
+  OpConflictDetail,
+  OptimisticProjection,
+  SproutDeclaration,
+  SproutOpRejectCode,
+  ViewerSnapshot,
+} from "@sprout/protocol";
+import type { HostManifest } from "../ax";
+import type { ModulePolicy } from "../modules";
+import { getDefaultSandboxPool } from "../pool";
+import type { SandboxPool } from "../pool";
+import type { ResourcePolicy } from "../resources";
+import type { Sandbox } from "../sandbox";
+import type { Diagnostic, ResolveResource } from "../types";
+import type { V2SurfaceFrame } from "../vnodeSanitize";
+import {
+  DEFAULT_MAX_DRAFTS_PER_DISPATCH,
+  DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH,
+  DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH,
+  DEFAULT_MAX_OPS_PER_DISPATCH,
+  allocateScopeId,
+  emptySnapshot,
+  frameFingerprint,
+} from "./types";
+import type {
+  DispatchRollbackLog,
+  SproutRuntimeCallbacks,
+  SproutRuntimeOptions,
+} from "./types";
+
+export interface RuntimeState {
+  readonly messageId: string;
+  readonly scopeId: string;
+  readonly components: ComponentRegistryPolicy;
+  readonly componentNames: readonly string[];
+  readonly manifest?: HostManifest;
+  readonly modulePolicy?: ModulePolicy;
+  allowImports: boolean;
+  readonly actor: ActorIdentity;
+  readonly callbacks: SproutRuntimeCallbacks;
+  readonly pool: SandboxPool | null;
+  readonly streamCompiler: StreamCompiler;
+  readonly now: () => number;
+  readonly opIdGen: () => string;
+  readonly maxSharedOpsPerDispatch: number;
+  readonly maxOpenLinksPerDispatch: number;
+  readonly maxDraftsPerDispatch: number;
+  readonly maxHostActionsPerDispatch: number;
+  readonly delayedRemoveMs: number;
+  readonly minRafIntervalMs: number;
+  readonly requireTrustedEvents: boolean;
+  readonly sandboxOpts: {
+    isolated?: boolean;
+    memoryLimit?: number;
+    maxStackSize?: number;
+    maxInterruptTicks?: number;
+    budgetMs?: number;
+  };
+  readonly resolveResource?: ResolveResource;
+  readonly resourcePolicy?: ResourcePolicy;
+  readonly limits: {
+    maxNodes?: number;
+    maxDepth?: number;
+    maxTextLength?: number;
+    maxFrameTextChars?: number;
+  };
+
+  standaloneSandbox: Sandbox | null;
+  pendingStandaloneDispose: boolean;
+  sandboxDepth: number;
+  flushCallbackDepth: number;
+  inDispatch: boolean;
+  suppressAutoDeferredSync: boolean;
+  deferredSyncPending: boolean;
+  deferredEnvSyncPending: boolean;
+  stagedEffects: Array<() => void> | null;
+  activeDispatchRollback: DispatchRollbackLog | null;
+  deferredDisposeEffects: Array<() => void>;
+
+  isHydrated: boolean;
+  compiledCode: string | null;
+  strictSource: string | undefined;
+  strictSourceHash: string | undefined;
+  lastImports: readonly ImportDescriptor[];
+  registeredModules: Record<string, string>;
+  virtualModules: Record<string, readonly string[]>;
+  streaming: boolean;
+  paused: boolean;
+  lastRafTickAt: number;
+  disposed: boolean;
+
+  currentDeclaration: SproutDeclaration;
+  hasExternalSnapshot: boolean;
+  confirmedSnapshot: ViewerSnapshot;
+  pendingOps: LocalPendingOp[];
+  readonly delayedRemoveOpIds: Set<string>;
+  readonly aheadConflictOpIds: Set<string>;
+  lastErrors: Record<string, SproutOpRejectCode>;
+  conflicts: Record<string, OpConflictDetail>;
+  knownConflictSeqs: Record<string, number>;
+  projection: OptimisticProjection;
+
+  chatContext: string | null;
+  reducedMotion: boolean;
+  colorScheme: "light" | "dark";
+  usesColorScheme: boolean;
+  hadTouchedLocalState: boolean;
+  userInteracted: boolean;
+  sandboxRanAfterInitialRender: boolean;
+  staleWhileEvicted: boolean;
+  frameStaleAfterRenderError: boolean;
+  lastFrameFingerprint: string | null;
+  hostRevision: number;
+
+  compileDiagnostics: Diagnostic[];
+  pendingDiagnostics: Diagnostic[];
+  sharedOpsInDispatch: number;
+  rateLimitedInDispatch: boolean;
+  openLinksInDispatch: number;
+  openLinkRateLimitedInDispatch: boolean;
+  draftsInDispatch: number;
+  draftRateLimitedInDispatch: boolean;
+  hostActionsInDispatch: number;
+  hostActionCountsInDispatch: Record<string, number>;
+  hostActionRateLimitedInDispatch: boolean;
+  lastFrame: V2SurfaceFrame | null;
+}
+
+export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState {
+  const components = options.components ?? options.manifest?.components ?? {};
+  const virtualModules: Record<string, readonly string[]> = Object.create(null);
+  if (options.modulePolicy?.virtualModules) {
+    for (const [spec, names] of Object.entries(options.modulePolicy.virtualModules)) {
+      virtualModules[spec] = [...names];
+    }
+  }
+  let localOpCounter = 0;
+  const currentDeclaration: SproutDeclaration = { shared: {} };
+  const confirmedSnapshot = options.snapshot ?? emptySnapshot();
+  const pendingOps: LocalPendingOp[] = [];
+  const projection = projectOptimisticSnapshot(
+    currentDeclaration.shared,
+    confirmedSnapshot,
+    pendingOps,
+    options.actor,
+  );
+
+  return {
+    messageId: options.messageId,
+    scopeId: options.scopeId ?? allocateScopeId(),
+    components,
+    componentNames: Object.keys(components),
+    manifest: options.manifest,
+    modulePolicy: options.modulePolicy,
+    allowImports:
+      options.allowImports === true ||
+      options.manifest?.allowImports === true ||
+      options.modulePolicy !== undefined,
+    actor: options.actor,
+    callbacks: options.callbacks ?? {},
+    pool: options.pool === undefined ? getDefaultSandboxPool() : options.pool,
+    streamCompiler: new StreamCompiler(),
+    now: options.now ?? (() => Date.now()),
+    opIdGen:
+      options.nextOpId ??
+      (() => `op_${++localOpCounter}_${Math.random().toString(36).slice(2, 8)}`),
+    maxSharedOpsPerDispatch: options.maxSharedOpsPerDispatch ?? DEFAULT_MAX_OPS_PER_DISPATCH,
+    maxOpenLinksPerDispatch: options.maxOpenLinksPerDispatch ?? DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH,
+    maxDraftsPerDispatch: options.maxDraftsPerDispatch ?? DEFAULT_MAX_DRAFTS_PER_DISPATCH,
+    maxHostActionsPerDispatch:
+      options.maxHostActionsPerDispatch ?? DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH,
+    delayedRemoveMs: Math.max(0, options.delayedRemoveMs ?? 0),
+    minRafIntervalMs: Math.max(0, options.minRafIntervalMs ?? 0),
+    requireTrustedEvents: options.requireTrustedEvents === true,
+    sandboxOpts: {
+      isolated: options.isolated,
+      memoryLimit: options.memoryLimit,
+      maxStackSize: options.maxStackSize,
+      maxInterruptTicks: options.maxInterruptTicks,
+      budgetMs: options.budgetMs,
+    },
+    resolveResource: options.resolveResource,
+    resourcePolicy: options.resourcePolicy,
+    limits: {
+      maxNodes: options.maxNodes,
+      maxDepth: options.maxDepth,
+      maxTextLength: options.maxTextLength,
+      maxFrameTextChars: options.maxFrameTextChars,
+    },
+
+    standaloneSandbox: null,
+    pendingStandaloneDispose: false,
+    sandboxDepth: 0,
+    flushCallbackDepth: 0,
+    inDispatch: false,
+    suppressAutoDeferredSync: false,
+    deferredSyncPending: false,
+    deferredEnvSyncPending: false,
+    stagedEffects: null,
+    activeDispatchRollback: null,
+    deferredDisposeEffects: [],
+
+    isHydrated: false,
+    compiledCode: null,
+    strictSource: undefined,
+    strictSourceHash: undefined,
+    lastImports: [],
+    registeredModules: Object.create(null),
+    virtualModules,
+    streaming: false,
+    paused: false,
+    lastRafTickAt: Number.NEGATIVE_INFINITY,
+    disposed: false,
+
+    currentDeclaration,
+    hasExternalSnapshot: options.snapshot !== undefined,
+    confirmedSnapshot,
+    pendingOps,
+    delayedRemoveOpIds: new Set(),
+    aheadConflictOpIds: new Set(),
+    lastErrors: Object.create(null),
+    conflicts: Object.create(null),
+    knownConflictSeqs: Object.create(null),
+    projection,
+
+    chatContext: options.chatContext ?? null,
+    reducedMotion: options.reducedMotion === true,
+    colorScheme: options.colorScheme ?? "light",
+    usesColorScheme: false,
+    hadTouchedLocalState: false,
+    userInteracted: false,
+    sandboxRanAfterInitialRender: false,
+    staleWhileEvicted: false,
+    frameStaleAfterRenderError: false,
+    lastFrameFingerprint: null,
+    hostRevision: 0,
+
+    compileDiagnostics: [],
+    pendingDiagnostics: [],
+    sharedOpsInDispatch: 0,
+    rateLimitedInDispatch: false,
+    openLinksInDispatch: 0,
+    openLinkRateLimitedInDispatch: false,
+    draftsInDispatch: 0,
+    draftRateLimitedInDispatch: false,
+    hostActionsInDispatch: 0,
+    hostActionCountsInDispatch: Object.create(null),
+    hostActionRateLimitedInDispatch: false,
+    lastFrame: null,
+  };
+}
+
+export function isRuntimeHydrated(s: RuntimeState): boolean {
+  return s.pool ? s.pool.has(s.scopeId) && s.isHydrated : s.standaloneSandbox !== null && s.isHydrated;
+}
+
+export function pushDiag(s: RuntimeState, code: Diagnostic["code"], message: string): void {
+  if (s.pendingDiagnostics.length < 32) {
+    s.pendingDiagnostics.push({ code, message });
+  }
+}
+
+export function flushPendingDiagnostics(s: RuntimeState): Diagnostic[] {
+  const out = s.pendingDiagnostics;
+  s.pendingDiagnostics = [];
+  return out;
+}
+
+export function ensureLastFrameFingerprint(s: RuntimeState): string | null {
+  if (s.lastFrameFingerprint === null && s.lastFrame !== null) {
+    s.lastFrameFingerprint = frameFingerprint(s.lastFrame);
+  }
+  return s.lastFrameFingerprint;
+}
+
+export function stageOrInvoke(s: RuntimeState, effect: () => void): void {
+  if (s.stagedEffects !== null) {
+    s.stagedEffects.push(effect);
+  } else {
+    effect();
+  }
+}

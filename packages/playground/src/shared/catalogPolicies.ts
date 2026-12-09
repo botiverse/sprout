@@ -58,6 +58,7 @@ export const HOST_SECRET_INPUT_POLICY_SHARED = {
 export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
   Card: {
     title: "string",
+    "aria-label": "string",
     size: { enum: ["small", "medium", "large", "huge"] },
     embedded: "boolean",
     bordered: "boolean",
@@ -65,6 +66,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     segmented: "boolean",
   },
   Button: {
+    "aria-label": "string",
+    title: "string",
     type: {
       enum: [
         "default",
@@ -98,6 +101,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
   },
   ButtonGroup: { size: { enum: ["tiny", "small", "medium", "large"] }, vertical: "boolean" },
   Badge: {
+    "aria-label": "string",
+    title: "string",
     value: "json",
     max: "number",
     type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error"] },
@@ -106,6 +111,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     showZero: "boolean",
   },
   Tag: {
+    "aria-label": "string",
+    title: "string",
     type: { enum: ["default", "primary", "accent", "info", "success", "warning", "error"] },
     size: { enum: ["tiny", "small", "medium", "large"] },
     bordered: "boolean",
@@ -120,6 +127,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     showIcon: "boolean",
   },
   Input: {
+    "aria-label": "string",
+    title: "string",
     value: "string",
     defaultValue: "string",
     placeholder: "string",
@@ -132,6 +141,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     size: { enum: ["tiny", "small", "medium", "large"] },
   },
   Checkbox: {
+    "aria-label": "string",
+    title: "string",
     checked: "boolean",
     defaultChecked: "boolean",
     value: "boolean",
@@ -141,6 +152,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     size: { enum: ["small", "medium", "large"] },
   },
   Switch: {
+    "aria-label": "string",
+    title: "string",
     value: "boolean",
     checked: "boolean",
     defaultValue: "boolean",
@@ -150,6 +163,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     size: { enum: ["small", "medium", "large"] },
   },
   Slider: {
+    "aria-label": "string",
+    title: "string",
     value: "number",
     defaultValue: "number",
     min: "number",
@@ -170,7 +185,7 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
   TabsList: {
     justify: { enum: ["start", "center", "end", "space-between", "stretch"] },
   },
-  Tab: { value: "string", disabled: "boolean" },
+  Tab: { value: "string", disabled: "boolean", "aria-label": "string", title: "string" },
   TabPanel: { value: "string", keepMounted: "boolean" },
   LinearProgress: {
     percentage: "number",
@@ -210,15 +225,29 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     underline: "boolean",
     delete: "boolean",
     size: { enum: ["tiny", "small", "medium", "large", "xs", "sm", "md", "lg"] },
-    type: { enum: ["default", "primary", "info", "success", "warning", "error"] },
+    type: {
+      enum: [
+        "default",
+        "primary",
+        "secondary",
+        "tertiary",
+        "muted",
+        "subtle",
+        "info",
+        "success",
+        "warning",
+        "error",
+      ],
+    },
   },
   Paragraph: { depth: "number" },
   Flex: {
     vertical: "boolean",
     inline: "boolean",
     reverse: "boolean",
-    wrap: "boolean",
-    size: { enum: ["small", "medium", "large"] },
+    wrap: "json",
+    gap: "json",
+    size: "json",
     justify: {
       enum: [
         "start",
@@ -236,8 +265,9 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
   Row: {
-    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    size: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
+    gap: "json",
+    size: "json",
+    wrap: "json",
     justify: {
       enum: [
         "start",
@@ -255,11 +285,11 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
   Stack: {
-    gap: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
-    size: { enum: ["xs", "sm", "md", "lg", "small", "medium", "large"] },
+    gap: "json",
+    size: "json",
     align: { enum: ["start", "end", "center", "baseline", "stretch", "flex-start", "flex-end"] },
   },
-  Grid: { cols: "number", xGap: "number", yGap: "number" },
+  Grid: { cols: "number", gap: "number", xGap: "number", yGap: "number" },
   Avatar: { size: { enum: ["small", "medium", "large"] }, round: "boolean", bordered: "boolean", alt: "string" },
   Rate: {
     value: "number",
@@ -279,6 +309,8 @@ export const PIKA_V2_POLICY: VNodeCatalogPolicy = {
     showDescription: "boolean",
   },
   Link: {
+    "aria-label": "string",
+    title: "string",
     href: "url",
     type: { enum: ["primary", "neutral"] },
     underline: { enum: ["auto", "hover", "always", "none"] },

@@ -1172,6 +1172,17 @@
   padding: 14px;
 }
 
+.sprout-pika-host {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.sprout-pika-host .p-card__content {
+  min-width: 0;
+  overflow-x: auto;
+}
+
 .chat-block [data-sprout-frame-label] {
   background: var(--pw-alias-surface-neutral, #f4f4f5);
   color: var(--pw-alias-label-secondary, #52525b);

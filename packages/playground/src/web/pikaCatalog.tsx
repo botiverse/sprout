@@ -101,6 +101,7 @@ export function PikaSurfaceHost({
 type P = Record<string, any>;
 
 const GAP_MAP: Record<string, "small" | "medium" | "large"> = {
+  tiny: "small",
   xs: "small",
   sm: "small",
   md: "medium",
@@ -109,6 +110,33 @@ const GAP_MAP: Record<string, "small" | "medium" | "large"> = {
   medium: "medium",
   large: "large",
 };
+
+function normalizeFlexSize(raw: unknown, fallback: "small" | "medium" | "large" = "medium"): "small" | "medium" | "large" | number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.min(Math.max(0, raw), 128);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().toLowerCase();
+    const mapped = GAP_MAP[trimmed];
+    if (mapped) return mapped;
+    const m = /^(\d+(?:\.\d+)?)(?:px)?$/.exec(trimmed);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n)) return Math.min(Math.max(0, n), 128);
+    }
+  }
+  return fallback;
+}
+
+function normalizeFlexWrap(raw: unknown): boolean | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "wrap" || lower === "wrap-reverse" || lower === "true") return true;
+    if (lower === "nowrap" || lower === "false") return false;
+  }
+  return undefined;
+}
 
 const ALIGN_MAP: Record<string, "start" | "end" | "center" | "baseline" | "stretch"> = {
   start: "start",
@@ -307,10 +335,14 @@ function PikaSeparator({ vertical, orientation, ...rest }: P) {
   return <Separator {...rest} orientation={orientation ?? (vertical ? "vertical" : "horizontal")} />;
 }
 
-function PikaFlex({ justify, align, children, ...rest }: P) {
+function PikaFlex({ gap, size, wrap, justify, align, children, ...rest }: P) {
+  const resolvedSize = gap !== undefined || size !== undefined ? normalizeFlexSize(gap ?? size) : undefined;
+  const resolvedWrap = normalizeFlexWrap(wrap);
   return (
     <Flex
       {...rest}
+      size={resolvedSize}
+      wrap={resolvedWrap}
       justify={justify !== undefined ? (JUSTIFY_MAP[String(justify)] ?? "start") : undefined}
       align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
@@ -330,16 +362,33 @@ const TEXT_SIZE_MAP: Record<string, string> = {
   lg: "16px",
 };
 
-function PikaText({ size, style, ...rest }: P) {
+const TEXT_MUTED_DEPTH: Record<string, 1 | 2 | 3> = {
+  secondary: 2,
+  muted: 3,
+  subtle: 3,
+  tertiary: 3,
+};
+
+function PikaText({ size, type, depth, style, ...rest }: P) {
   const fontSize = size !== undefined ? TEXT_SIZE_MAP[String(size)] : undefined;
-  return <Text {...rest} style={fontSize ? { fontSize, ...style } : style} />;
+  const mutedDepth = typeof type === "string" ? TEXT_MUTED_DEPTH[type] : undefined;
+  return (
+    <Text
+      {...rest}
+      type={mutedDepth ? undefined : type}
+      depth={depth ?? mutedDepth}
+      style={fontSize ? { fontSize, ...style } : style}
+    />
+  );
 }
 
-function PikaRow({ gap, size, justify, align, children, ...rest }: P) {
+function PikaRow({ gap, size, wrap, justify, align, children, ...rest }: P) {
+  const resolvedWrap = normalizeFlexWrap(wrap);
   return (
     <Flex
       {...rest}
-      size={GAP_MAP[String(gap ?? size ?? "medium")] ?? "medium"}
+      size={normalizeFlexSize(gap ?? size, "medium")}
+      wrap={resolvedWrap}
       justify={JUSTIFY_MAP[String(justify ?? "flex-start")] ?? "flex-start"}
       align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
@@ -353,12 +402,16 @@ function PikaStack({ gap, size, align, children, ...rest }: P) {
     <Flex
       {...rest}
       vertical
-      size={GAP_MAP[String(gap ?? size ?? "medium")] ?? "medium"}
+      size={normalizeFlexSize(gap ?? size, "medium")}
       align={align !== undefined ? ALIGN_MAP[String(align)] : undefined}
     >
       {children}
     </Flex>
   );
+}
+
+function PikaGrid({ gap, xGap, yGap, ...rest }: P) {
+  return <Grid {...rest} xGap={xGap ?? gap} yGap={yGap ?? gap} />;
 }
 
 function PikaRate({ onUpdateValue, onValueChange, onChange, readonly, disabled, ...rest }: P) {
@@ -407,7 +460,7 @@ export const PIKA_COMPONENTS: V2ComponentMap = {
   Flex: PikaFlex,
   Row: PikaRow,
   Stack: PikaStack,
-  Grid,
+  Grid: PikaGrid,
   Avatar,
   Rate: PikaRate,
   Empty,

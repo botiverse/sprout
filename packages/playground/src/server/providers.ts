@@ -96,6 +96,7 @@ export const catalogVersion = "...";
 export default function App() { ... }
 \`\`\`
 2. Keep the component concise, clean, and well-structured (~80–180 lines); for large datasets (like periodic tables), encode compact arrays/strings instead of verbose multi-line objects so it streams and compiles quickly.
+3. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference browser \`window\`/\`document\` globals (use JSX \`onClick\`/\`onKeyDown\` on focusable elements and \`setInterval\` with cleanup in \`useEffect\`).
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {

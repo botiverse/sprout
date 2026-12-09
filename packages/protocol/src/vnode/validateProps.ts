@@ -1,19 +1,18 @@
-import {
-  MAX_JSON_PROP_DEPTH,
-  MAX_JSON_PROP_NODES,
-} from "../constants.js";
 import { inlineImage, sanitizeStyleObject } from "../css.js";
 import type { CssShapeBudget } from "../css.js";
-import type {
-  SchemaDiagnostic,
-  VNodeComponentPolicy,
-  VNodePropSchema,
-} from "../types.js";
+import type { HostComponentRules, SchemaDiagnostic } from "../types.js";
 import { hasLoneSurrogate, isPlainObject } from "../value.js";
-import { ALLOWED_SVG_PROPS, ID_LIST_HTML_ATTRS, MAX_FRAME_PROP_CHARS, MAX_VNODE_ARRAY_PROP_LENGTH, MAX_VNODE_KEYS_PER_MAP, MAX_VNODE_STRING_PROP_LENGTH, PASSTHROUGH_IMAGE_PROPS, PASSTHROUGH_URL_PROPS, VNODE_DIAGNOSTIC_CODE } from './allowlists.js';
-import type { VNodeLimits } from './allowlists.js';
 import {
-  hasArrayIndexAccessor,
+  ALLOWED_SVG_PROPS,
+  ID_LIST_HTML_ATTRS,
+  MAX_FRAME_PROP_CHARS,
+  MAX_VNODE_KEYS_PER_MAP,
+  PASSTHROUGH_IMAGE_PROPS,
+  PASSTHROUGH_URL_PROPS,
+  VNODE_DIAGNOSTIC_CODE,
+} from "./allowlists.js";
+import type { VNodeLimits } from "./allowlists.js";
+import {
   hasOwnAccessor,
   isSafeElementId,
   isSafeHtmlAttrKey,
@@ -25,142 +24,12 @@ import {
   measureVNodePropChars,
 } from "./helpers.js";
 
-export function validateCatalogPropValue(
-  key: string,
-  value: unknown,
-  propSchema: VNodePropSchema,
-  path: string,
-  diagnostics: SchemaDiagnostic[],
-): void {
-  if (propSchema === "string") {
-    if (
-      typeof value !== "string" ||
-      value.length > MAX_VNODE_STRING_PROP_LENGTH ||
-      hasLoneSurrogate(value)
-    ) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be a valid Unicode string (<= ${MAX_VNODE_STRING_PROP_LENGTH} chars).`,
-      });
-    }
-    return;
-  }
-
-  if (propSchema === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value)) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be a finite number.`,
-      });
-    }
-    return;
-  }
-
-  if (propSchema === "boolean") {
-    if (typeof value !== "boolean") {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be a boolean.`,
-      });
-    }
-    return;
-  }
-
-  if (propSchema === "url") {
-    if (typeof value !== "string" || !isSafeHttpUrl(value)) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.UNSAFE_VNODE_URL,
-        message: `Prop "${key}" requires a safe http(s) URL string.`,
-      });
-    }
-    return;
-  }
-
-  if (isPlainObject(propSchema) && "enum" in propSchema && Array.isArray(propSchema.enum)) {
-    if (typeof value !== "string" || !propSchema.enum.includes(value)) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be one of the declared enum values.`,
-      });
-    }
-    return;
-  }
-
-  if (propSchema === "json") {
-    if (!isValidBoundedJsonProp(value)) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be a bounded JSON-safe value (depth <= ${MAX_JSON_PROP_DEPTH}, nodes <= ${MAX_JSON_PROP_NODES}).`,
-      });
-    }
-    return;
-  }
-
-  if (isPlainObject(propSchema) && "arrayOf" in propSchema && typeof propSchema.arrayOf === "string") {
-    const elemType = propSchema.arrayOf;
-    if (
-      !Array.isArray(value) ||
-      value.length > MAX_VNODE_ARRAY_PROP_LENGTH ||
-      (elemType !== "string" && elemType !== "number" && elemType !== "boolean" && elemType !== "json")
-    ) {
-      diagnostics.push({
-        path,
-        code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-        message: `Prop "${key}" must be an array of ${elemType} values.`,
-      });
-      return;
-    }
-    for (let i = 0; i < value.length; i++) {
-      if (hasArrayIndexAccessor(value, i)) {
-        diagnostics.push({
-          path: `${path}[${i}]`,
-          code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-          message: `Prop "${key}[${i}]" must be a plain data element.`,
-        });
-        return;
-      }
-      const item = value[i];
-      const valid =
-        elemType === "string"
-          ? typeof item === "string" &&
-            item.length <= MAX_VNODE_STRING_PROP_LENGTH &&
-            !hasLoneSurrogate(item)
-          : elemType === "number"
-            ? typeof item === "number" && Number.isFinite(item)
-            : elemType === "boolean"
-              ? typeof item === "boolean"
-              : isValidBoundedJsonProp(item);
-      if (!valid) {
-        diagnostics.push({
-          path: `${path}[${i}]`,
-          code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-          message: `Prop "${key}[${i}]" must be a valid ${elemType}.`,
-        });
-        if (diagnostics.length >= 20) return;
-      }
-    }
-    return;
-  }
-
-  diagnostics.push({
-    path,
-    code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_CATALOG,
-    message: `Catalog prop schema for "${key}" is invalid.`,
-  });
-}
-
 export interface ElementPropValidationContext {
   readonly node: Record<string, unknown>;
   readonly path: string;
   readonly isSvgTag: boolean;
   readonly isHtmlTag: boolean;
-  readonly componentPolicy: VNodeComponentPolicy | null;
+  readonly componentRules: HostComponentRules | null;
   readonly limits: VNodeLimits;
   readonly shapeBudget: CssShapeBudget;
   readonly diagnostics: SchemaDiagnostic[];
@@ -168,7 +37,7 @@ export interface ElementPropValidationContext {
 }
 
 export function validateElementProps(ctx: ElementPropValidationContext): void {
-  const { node, path, isSvgTag, isHtmlTag, componentPolicy, limits, shapeBudget, diagnostics } = ctx;
+  const { node, path, isSvgTag, isHtmlTag, componentRules, limits, shapeBudget, diagnostics } = ctx;
   let framePropChars = ctx.framePropChars;
     if (node.props !== undefined) {
       if (!isPlainObject(node.props)) {
@@ -262,13 +131,13 @@ export function validateElementProps(ctx: ElementPropValidationContext): void {
               });
               continue;
             }
-            if (!componentPolicy) {
+            if (!componentRules) {
               continue;
             }
-            // Registered catalog components may accept optional sanitized `style` and `className`
+            // Registered host components accept optional sanitized `style` and `className`
             // unless `$forbidAuthorStyle: true` (e.g. `<HostSecretInput>`).
-            if (key === "style" && !Object.hasOwn(componentPolicy, "style")) {
-              if (componentPolicy.$forbidAuthorStyle) {
+            if (key === "style") {
+              if (componentRules.$forbidAuthorStyle) {
                 diagnostics.push({
                   path: `${path}.props.style`,
                   code: VNODE_DIAGNOSTIC_CODE.FORBIDDEN_VNODE_PROP,
@@ -286,8 +155,8 @@ export function validateElementProps(ctx: ElementPropValidationContext): void {
               }
               continue;
             }
-            if (key === "className" && !Object.hasOwn(componentPolicy, "className")) {
-              if (componentPolicy.$forbidAuthorStyle) {
+            if (key === "className") {
+              if (componentRules.$forbidAuthorStyle) {
                 diagnostics.push({
                   path: `${path}.props.className`,
                   code: VNODE_DIAGNOSTIC_CODE.FORBIDDEN_VNODE_PROP,
@@ -312,80 +181,53 @@ export function validateElementProps(ctx: ElementPropValidationContext): void {
               });
               continue;
             }
-            if (componentPolicy.$passthrough === true && !Object.hasOwn(componentPolicy, key)) {
-              if (PASSTHROUGH_URL_PROPS.has(key)) {
-                if (typeof val !== "string" || !isSafeHttpUrl(val)) {
-                  diagnostics.push({
-                    path: `${path}.props.${key}`,
-                    code: VNODE_DIAGNOSTIC_CODE.UNSAFE_VNODE_URL,
-                    message: `Prop "${key}" on <${String(node.tag)}> requires a safe http(s) URL.`,
-                  });
-                }
-              } else if (PASSTHROUGH_IMAGE_PROPS.has(key)) {
-                const okImg =
-                  typeof val === "string" &&
-                  (inlineImage(val) !== undefined ||
-                    (limits.allowExternalImageUrls === true && isSafeHttpUrl(val)));
-                if (!okImg) {
-                  diagnostics.push({
-                    path: `${path}.props.${key}`,
-                    code: VNODE_DIAGNOSTIC_CODE.UNSAFE_VNODE_URL,
-                    message: `Image prop "${key}" on <${String(node.tag)}> requires an inline or allowlisted image.`,
-                  });
-                }
-              } else if (key === "id" || key === "name") {
-                if (typeof val !== "string" || !isSafeElementId(val)) {
-                  diagnostics.push({
-                    path: `${path}.props.${key}`,
-                    code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-                    message: `Prop "${key}" on <${String(node.tag)}> must be a safe element ID.`,
-                  });
-                }
-              } else if (ID_LIST_HTML_ATTRS.has(key)) {
-                if (
-                  typeof val !== "string" ||
-                  val.length > 1_024 ||
-                  !val.split(/\s+/).filter(Boolean).every((id) => isSafeElementId(id))
-                ) {
-                  diagnostics.push({
-                    path: `${path}.props.${key}`,
-                    code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-                    message: `Prop "${key}" on <${String(node.tag)}> must list safe element IDs.`,
-                  });
-                }
-              } else if (!isValidBoundedJsonProp(val)) {
+            if (PASSTHROUGH_URL_PROPS.has(key)) {
+              if (typeof val !== "string" || !isSafeHttpUrl(val)) {
+                diagnostics.push({
+                  path: `${path}.props.${key}`,
+                  code: VNODE_DIAGNOSTIC_CODE.UNSAFE_VNODE_URL,
+                  message: `Prop "${key}" on <${String(node.tag)}> requires a safe http(s) URL.`,
+                });
+              }
+            } else if (PASSTHROUGH_IMAGE_PROPS.has(key)) {
+              const okImg =
+                typeof val === "string" &&
+                (inlineImage(val) !== undefined ||
+                  (limits.allowExternalImageUrls === true && isSafeHttpUrl(val)));
+              if (!okImg) {
+                diagnostics.push({
+                  path: `${path}.props.${key}`,
+                  code: VNODE_DIAGNOSTIC_CODE.UNSAFE_VNODE_URL,
+                  message: `Image prop "${key}" on <${String(node.tag)}> requires an inline or allowlisted image.`,
+                });
+              }
+            } else if (key === "id" || key === "name") {
+              if (typeof val !== "string" || !isSafeElementId(val)) {
                 diagnostics.push({
                   path: `${path}.props.${key}`,
                   code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
-                  message: `Prop "${key}" on <${String(node.tag)}> must be a bounded JSON-safe value.`,
+                  message: `Prop "${key}" on <${String(node.tag)}> must be a safe element ID.`,
                 });
               }
-              continue;
-            }
-            if (!Object.hasOwn(componentPolicy, key)) {
+            } else if (ID_LIST_HTML_ATTRS.has(key)) {
+              if (
+                typeof val !== "string" ||
+                val.length > 1_024 ||
+                !val.split(/\s+/).filter(Boolean).every((id) => isSafeElementId(id))
+              ) {
+                diagnostics.push({
+                  path: `${path}.props.${key}`,
+                  code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
+                  message: `Prop "${key}" on <${String(node.tag)}> must list safe element IDs.`,
+                });
+              }
+            } else if (!isValidBoundedJsonProp(val)) {
               diagnostics.push({
                 path: `${path}.props.${key}`,
-                code: VNODE_DIAGNOSTIC_CODE.UNDECLARED_VNODE_PROP,
-                message: `Prop "${key}" is not declared in catalog schema for "${String(node.tag)}".`,
+                code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PROP_VALUE,
+                message: `Prop "${key}" on <${String(node.tag)}> must be a bounded JSON-safe value.`,
               });
-              continue;
             }
-            const propSchema = componentPolicy[key];
-            if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") {
-              diagnostics.push({
-                path: `${path}.props.${key}`,
-                code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_CATALOG,
-                message: `Catalog prop schema for "${key}" is invalid.`,
-              });
-              continue;
-            }
-            validateCatalogPropValue(
-              key,
-              val,
-              propSchema as VNodePropSchema,
-              `${path}.props.${key}`,
-              diagnostics,
-            );
           }
         }
       }

@@ -4,9 +4,9 @@
  * QuickJS WASM + bounded LRU `SandboxPool`, and the TS-compiled Guest Runtime.
  *
  * Core security & architecture invariants:
- * 1. SINGLE SOURCE OF TRUTH: `declaration` (`shared`, `wake`, `fallbackTemplate`,
- *    `catalogVersion`) comes EXCLUSIVELY from static header extraction (`compileSprout`).
- *    Executed QuickJS `exports.*` are NEVER read for these four fields.
+ * 1. SINGLE SOURCE OF TRUTH: `declaration` (`shared`, `wake`, `fallbackTemplate`)
+ *    comes EXCLUSIVELY from static header extraction (`compileSprout`).
+ *    Executed QuickJS `exports.*` are NEVER read for these three fields.
  * 2. Author preview DX: advisory diagnostics such as `DECLARATION_AFTER_HEADER` are
  *    preserved on every rendered `V2SurfaceFrame` so authors immediately see misplaced exports.
  * 3. Wire hygiene & transactional dispatch: side effects (`onSharedOp`, `onDraft`,
@@ -52,7 +52,7 @@ import type {
   SproutDeclaration,
   SproutOpRejectCode,
   StaticTreeSnapshot,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
   ViewerFieldState,
   ViewerSnapshot,
   ViewerStageState,
@@ -116,11 +116,9 @@ export interface SproutRuntimeCallbacks {
 export interface SproutRuntimeOptions {
   /** Message ID attached to outgoing `SharedOpRequest` envelopes. */
   messageId: string;
-  /** Mandatory Tier 1 component catalog policy (`ComponentName -> prop schemas`). */
-  catalog: VNodeCatalogPolicy;
-  /** Active host catalog version (default `"open@1"`, or `manifest.catalogVersion`). */
-  catalogVersion?: string;
-  /** Optional Reverse Host Manifest declaring actions, limits, and catalog conventions. */
+  /** Optional host component registry rules (`ComponentName -> HostComponentRules`). Omit for pure HTML/CSS/SVG. */
+  components?: ComponentRegistryPolicy;
+  /** Optional Reverse Host Manifest declaring actions, limits, and registered host components. */
   manifest?: HostManifest;
   /** Optional Multi-CDN / Local Mirror module policy for `import` resolution. */
   modulePolicy?: ModulePolicy;
@@ -204,7 +202,6 @@ export interface SproutRuntimeUpdateResult {
   readonly diagnostics: readonly Diagnostic[];
 }
 
-const DEFAULT_CATALOG_VERSION = "open@1";
 const DEFAULT_MAX_OPS_PER_DISPATCH = 16;
 const DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH = 1;
 const DEFAULT_MAX_DRAFTS_PER_DISPATCH = 1;
@@ -296,9 +293,8 @@ interface DispatchRollbackLog {
 export class SproutRuntime {
   readonly messageId: string;
   readonly scopeId: string;
-  readonly catalogVersion: string;
 
-  private readonly catalog: VNodeCatalogPolicy;
+  private readonly components: ComponentRegistryPolicy;
   private readonly componentNames: readonly string[];
   private readonly manifest?: HostManifest;
   private readonly modulePolicy?: ModulePolicy;
@@ -396,16 +392,14 @@ export class SproutRuntime {
   constructor(options: SproutRuntimeOptions) {
     this.messageId = options.messageId;
     this.scopeId = options.scopeId ?? `spv2_${nextV2ScopeNum++}_`;
-    this.catalog = options.catalog;
+    this.components = options.components ?? options.manifest?.components ?? {};
     this.manifest = options.manifest;
     this.modulePolicy = options.modulePolicy;
     this.allowImports =
       options.allowImports === true ||
       options.manifest?.allowImports === true ||
       options.modulePolicy !== undefined;
-    this.catalogVersion =
-      options.catalogVersion ?? options.manifest?.catalogVersion ?? DEFAULT_CATALOG_VERSION;
-    this.componentNames = Object.keys(options.catalog);
+    this.componentNames = Object.keys(this.components);
     if (options.modulePolicy?.virtualModules) {
       for (const [spec, names] of Object.entries(options.modulePolicy.virtualModules)) {
         this.virtualModules[spec] = [...names];
@@ -2380,8 +2374,7 @@ export class SproutRuntime {
     const frame = sanitizeV2Frame(
       { ...raw, revision: nextRevision },
       {
-        catalog: this.catalog,
-        catalogVersion: this.currentDeclaration.catalogVersion ?? this.catalogVersion,
+        components: this.components,
         stateSeq: this.projection.snapshot.seq,
         scopeId: this.scopeId,
         messageId: this.messageId,

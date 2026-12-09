@@ -20,7 +20,6 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
         note?: "don't";
       }
 
-      export const catalogVersion = "raft-ui@1" satisfies string;
       export const shared = {
         vote: {
           kind: "perUser",
@@ -54,7 +53,6 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     const res = extractSproutDeclaration(src);
     expect(res.ok).toBe(true);
     expect(res.hasSharedExport).toBe(true);
-    expect(res.declaration.catalogVersion).toBe("raft-ui@1");
     expect(res.declaration.fallbackTemplate).toBe("Poll ({{phase}})\nVote: {{vote}} 🚀");
     expect(res.declaration.wake).toEqual([{ on: "advance", state: "phase", to: "closed" }]);
     expect(Object.keys(res.declaration.shared)).toEqual(["vote", "phase"]);
@@ -162,7 +160,6 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
       ["lone surrogate escape \\uD800", 'export const fallbackTemplate = "\\uD800";'],
       ["raw lone surrogate in fallbackTemplate", `export const fallbackTemplate = "bad\uD800";`],
       ["code-point surrogate escape \\u{D800}", 'export const fallbackTemplate = "\\u{D800}";'],
-      ["invalid catalogVersion characters", 'export const catalogVersion = "raft-ui@1; evil";'],
       ["float number rejected by protocol", 'export const shared = { n: { kind: "field", value: "number", initial: 0.3, write: "author" } };'],
     ];
 

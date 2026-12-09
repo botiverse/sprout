@@ -29,7 +29,7 @@ import type {
   SelectOption,
   ThemeMode,
 } from "@pika-lab/react";
-import { compileSprout } from "@sprout/compiler";
+import { StreamCompiler, compileSprout } from "@sprout/compiler";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
 import {
@@ -68,7 +68,7 @@ import {
   WifiOffIcon,
 } from "../chat/icons";
 import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../hostRegistries";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, registryForDesignSystem } from "../hostRegistries";
 import type { DesignSystemId } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";
 import "./debug.css";
@@ -79,6 +79,7 @@ export interface InspectedChatCard {
   readonly label: string;
   readonly designSystem: DesignSystemId;
   readonly source: string;
+  readonly streaming?: boolean;
   readonly modelLabel?: string | null;
   readonly snapshot?: SharedSnapshot;
 }
@@ -157,11 +158,6 @@ const CHAOS_FAULTS: readonly { id: ChaosFaultMode; label: string }[] = [
 
 const DEFAULT_SAMPLE = DEMO_SAMPLES.find((s) => s.id === "pika-poll") ?? DEMO_SAMPLES[0]!;
 
-function rewriteCatalogVersionForDs(src: string, nextVersion: string): string {
-  const re = /(export\s+const\s+catalogVersion\s*=\s*)(["'])[^"']*\2/;
-  return re.test(src) ? src.replace(re, `$1"${nextVersion}"`) : src;
-}
-
 function measureBudgetPct(used: number, max: number): number {
   if (max <= 0) return 0;
   return Math.min(100, Math.round((used / max) * 100));
@@ -199,6 +195,7 @@ export function DebugInspector({
           subtitle: fromChat.modelLabel ? `Live chat card · ${fromChat.modelLabel}` : "Live chat card",
           designSystem: fromChat.designSystem,
           source: fromChat.source,
+          streaming: Boolean(fromChat.streaming),
           snapshot: fromChat.snapshot ?? null,
         };
       }
@@ -212,6 +209,7 @@ export function DebugInspector({
             subtitle: sample.description,
             designSystem: sample.designSystem,
             source: sample.source,
+            streaming: false,
             snapshot: null,
           };
         }
@@ -225,6 +223,7 @@ export function DebugInspector({
         subtitle: latestCard.modelLabel ? `Live chat card · ${latestCard.modelLabel}` : "Live chat card",
         designSystem: latestCard.designSystem,
         source: latestCard.source,
+        streaming: Boolean(latestCard.streaming),
         snapshot: latestCard.snapshot ?? null,
       };
     }
@@ -234,6 +233,7 @@ export function DebugInspector({
       subtitle: DEFAULT_SAMPLE.description,
       designSystem: DEFAULT_SAMPLE.designSystem,
       source: DEFAULT_SAMPLE.source,
+      streaming: false,
       snapshot: null,
     };
   }, [chatCards, selectedTargetKey]);
@@ -360,15 +360,15 @@ export function DebugInspector({
   }, [chatCards]);
 
   const handleHotSwitchDs = (nextDs: DesignSystemId) => {
-    const nextCatalog = catalogForDesignSystem(nextDs);
     setDesignSystem(nextDs);
     setIsDirty(true);
-    setSource((prev) => rewriteCatalogVersionForDs(prev, nextCatalog.version));
   };
 
   const liveSource = streamLen !== null ? source.slice(0, streamLen) : source;
   const isStreaming = streamLen !== null;
-  const activeCatalog = catalogForDesignSystem(designSystem);
+  const isLiveCardStreaming = resolvedTarget.streaming && !isDirty;
+  const effectiveStreaming = isStreaming || isLiveCardStreaming;
+  const activeComponents = registryForDesignSystem(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
   const actor = ACTOR_PRESETS[viewerRole].actor;
 
@@ -387,6 +387,28 @@ export function DebugInspector({
   }, [schemaSig]);
 
   const compiledInfo = useMemo(() => {
+    if (effectiveStreaming) {
+      try {
+        const tol = new StreamCompiler().update(liveSource);
+        return {
+          ok: true as const,
+          code: tol.code,
+          imports: tol.imports,
+          declaration: declaration ?? { shared: {} },
+          diagnostics: [],
+          error: undefined,
+        };
+      } catch (err) {
+        return {
+          ok: false as const,
+          code: null,
+          imports: [],
+          declaration: { shared: {} },
+          diagnostics: [],
+          error: { code: "COMPILE_ERROR" as const, message: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
     try {
       return compileSprout(liveSource);
     } catch (err) {
@@ -399,7 +421,7 @@ export function DebugInspector({
         error: { code: "COMPILE_ERROR" as const, message: err instanceof Error ? err.message : String(err) },
       };
     }
-  }, [liveSource]);
+  }, [declaration, effectiveStreaming, liveSource]);
 
   const viewerSnapshot = useMemo(() => {
     if (!declaration) return undefined;
@@ -603,9 +625,9 @@ export function DebugInspector({
         ref={viewRef}
         messageId={`inspect_${targetKey}_${designSystem}`}
         source={liveSource}
-        streaming={isStreaming}
+        streaming={effectiveStreaming}
         online={chaosOnline}
-        catalog={activeCatalog}
+        components={activeComponents}
         manifest={activeManifest}
         modulePolicy={activeModulePolicy}
         actor={actor}
@@ -634,7 +656,7 @@ export function DebugInspector({
       <SproutStaticView
         snapshot={staticSnap}
         frame={staticSnap ? null : labFrame}
-        catalog={activeCatalog}
+        components={activeComponents}
         readOnly
         theme={themeMode}
         reducedMotion={reducedMotion}
@@ -681,8 +703,16 @@ export function DebugInspector({
           </Button>
         ) : null}
         <div className="dbg-spacer" />
-        <Tag size="tiny" bordered={false} type={compiledInfo.ok ? "success" : "error"}>
-          {compiledInfo.ok ? "Compile OK" : (compiledInfo.error?.code ?? "Error")}
+        <Tag
+          size="tiny"
+          bordered={false}
+          type={effectiveStreaming ? "info" : compiledInfo.ok ? "success" : "error"}
+        >
+          {effectiveStreaming
+            ? "Streaming…"
+            : compiledInfo.ok
+              ? "Compile OK"
+              : (compiledInfo.error?.code ?? "Error")}
         </Tag>
       </div>
       <ScrollAreaTextarea
@@ -861,8 +891,12 @@ export function DebugInspector({
           <ScrollArea className="dbg-tab-scroll" contentClassName="dbg-tab-scroll-content" orientation="vertical" size="small">
           <div className="dbg-stack">
             <div className="dbg-tag-row">
-              <Tag size="small" type={compiledInfo.ok ? "success" : "error"} bordered={false}>
-                {compiledInfo.ok ? "Strict compile OK" : (compiledInfo.error?.code ?? "Compile error")}
+              <Tag size="small" type={effectiveStreaming ? "info" : compiledInfo.ok ? "success" : "error"} bordered={false}>
+                {effectiveStreaming
+                  ? "Tolerant stream"
+                  : compiledInfo.ok
+                    ? "Strict compile OK"
+                    : (compiledInfo.error?.code ?? "Compile error")}
               </Tag>
               <Tag size="small" type={(compiledInfo.imports?.length ?? 0) > 0 ? "info" : "default"} bordered={false}>
                 CDN Imports: {compiledInfo.imports?.length ?? 0}

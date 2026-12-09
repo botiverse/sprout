@@ -48,15 +48,13 @@ import {
   scopeIdList,
 } from "@sprout/protocol";
 import type {
+  ComponentRegistryPolicy,
   CssShapeBudget,
+  HostComponentRules,
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
-  VNodeCatalogPolicy,
-  VNodeComponentPolicy,
-  VNodePropSchema,
   VJsonValue,
-  VPropPrimitive,
   VPropValue,
 } from "@sprout/protocol";
 import { checkResolvedResource, guestResourceUrl } from "./resources";
@@ -70,14 +68,14 @@ const SAFE_EVENT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_SLOT_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_LOCAL_URL_REF_RE = /^url\(#([A-Za-z_][A-Za-z0-9_-]{0,63})\)$/;
 const MAX_VNODE_STRING_PROP_LENGTH = 4_096;
-const MAX_VNODE_ARRAY_PROP_LENGTH = 256;
 const MAX_SVG_PAINT_LENGTH = 128;
+const COMPONENT_URL_PROPS: ReadonlySet<string> = new Set(["href", "url", "to", "cite"]);
+const COMPONENT_IMAGE_PROPS: ReadonlySet<string> = new Set(["src", "avatar", "avatarSrc", "image", "imageSrc"]);
 export const MAX_VNODE_TEXT_LENGTH = 16_384;
 export const MAX_FRAME_TEXT_CHARS = 131_072;
 
 export interface V2SanitizeOptions {
-  readonly catalog: VNodeCatalogPolicy;
-  readonly catalogVersion: string;
+  readonly components?: ComponentRegistryPolicy;
   readonly stateSeq: number;
   /** Safe per-surface SVG ID prefix matching `/^[A-Za-z_][A-Za-z0-9_-]{0,15}$/`. */
   readonly scopeId: string;
@@ -98,7 +96,6 @@ export interface V2SanitizeOptions {
 export interface V2SurfaceFrame {
   readonly protocolVersion: 2;
   readonly revision: number;
-  readonly catalogVersion: string;
   readonly stateSeq: number;
   readonly messageId?: string;
   readonly sourceHash?: string;
@@ -196,118 +193,6 @@ function sanitizeScopePrefix(raw: string): string {
 
 function scopeSvgId(prefix: string, rawId: string): string | null {
   return scopeElementId(prefix, rawId, MAX_SANITIZED_ID_CHARS);
-}
-
-function sanitizeCatalogPropValue(
-  key: string,
-  val: unknown,
-  schema: VNodePropSchema,
-  tag: string,
-  nodeId: string,
-  addDiag: (code: Diagnostic["code"], message: string, nodeId?: string) => void,
-): VPropValue | undefined {
-  if (val === null) {
-    // `validateVNodeTree` only permits matching schema primitives (not null); drop cleanly.
-    addDiag("PROP_DROPPED", `Dropped null prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if (schema === "string") {
-    if (typeof val === "string" && val.length <= MAX_VNODE_STRING_PROP_LENGTH && !hasLoneSurrogate(val)) {
-      return val;
-    }
-    addDiag("PROP_DROPPED", `Dropped invalid string prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if (schema === "number") {
-    if (typeof val === "number" && Number.isFinite(val)) return val;
-    addDiag("PROP_DROPPED", `Dropped invalid number prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if (schema === "boolean") {
-    if (typeof val === "boolean") return val;
-    addDiag("PROP_DROPPED", `Dropped invalid boolean prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if (schema === "url") {
-    if (typeof val === "string" && isProtocolSafeHttpUrl(val) && isCoreSafeHttpUrl(val)) return val;
-    addDiag("RESOURCE_BLOCKED", `Blocked unsafe URL prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if (schema === "json") {
-    const cloned = cloneBoundedJsonProp(val);
-    if (cloned !== undefined) return cloned;
-    addDiag("PROP_DROPPED", `Dropped invalid JSON prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if ("enum" in schema) {
-    if (typeof val === "string" && schema.enum.includes(val)) return val;
-    addDiag("PROP_DROPPED", `Dropped invalid enum prop "${key}" on <${tag}>`, nodeId);
-    return undefined;
-  }
-
-  if ("arrayOf" in schema) {
-    const elemType = schema.arrayOf;
-    let len = -1;
-    if (safeIsArray(val)) {
-      try {
-        len = val.length;
-      } catch {
-        len = -1;
-      }
-    }
-    if (len < 0 || len > MAX_VNODE_ARRAY_PROP_LENGTH) {
-      addDiag("PROP_DROPPED", `Dropped invalid array prop "${key}" on <${tag}>`, nodeId);
-      return undefined;
-    }
-    if (elemType === "json") {
-      const outJson: VJsonValue[] = [];
-      for (let i = 0; i < len; i++) {
-        const item = readOwnDataProp(val as readonly unknown[], i);
-        if (item === BAD_DATA_PROP) {
-          addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
-          return undefined;
-        }
-        const cloned = cloneBoundedJsonProp(item);
-        if (cloned === undefined) {
-          addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
-          return undefined;
-        }
-        outJson.push(cloned);
-      }
-      return outJson;
-    }
-    const out: VPropPrimitive[] = [];
-    for (let i = 0; i < len; i++) {
-      const item = readOwnDataProp(val as readonly unknown[], i);
-      if (item === BAD_DATA_PROP) {
-        addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
-        return undefined;
-      }
-      const ok =
-        elemType === "string"
-          ? typeof item === "string" &&
-            item.length <= MAX_VNODE_STRING_PROP_LENGTH &&
-            !hasLoneSurrogate(item)
-          : elemType === "number"
-            ? typeof item === "number" && Number.isFinite(item)
-            : typeof item === "boolean";
-      if (!ok) {
-        addDiag("PROP_DROPPED", `Dropped invalid array item in prop "${key}" on <${tag}>`, nodeId);
-        return undefined;
-      }
-      out.push(item as VPropPrimitive);
-    }
-    return out;
-  }
-
-  addDiag("PROP_DROPPED", `Dropped unsupported prop "${key}" on <${tag}>`, nodeId);
-  return undefined;
 }
 
 function sanitizeSvgPropValue(
@@ -521,7 +406,7 @@ export function sanitizeV2Frame(
 
     let isSvg = false;
     let isHtml = false;
-    let componentPolicy: VNodeComponentPolicy | null = null;
+    let componentRules: HostComponentRules | null = null;
 
     if (CONTROLLED_SVG_TAGS.has(rawTag)) {
       if (rawTag !== "svg" && !inSvg) {
@@ -560,28 +445,29 @@ export function sanitizeV2Frame(
         );
         return null;
       }
-      if (!Object.hasOwn(options.catalog, rawTag) || !isPlainRecord(options.catalog[rawTag])) {
-        addDiag("UNSUPPORTED_COMPONENT", `<${rawTag}> is not registered in catalog`, rawId);
+      const componentRegistry = options.components ?? {};
+      if (!Object.hasOwn(componentRegistry, rawTag) || !isPlainRecord(componentRegistry[rawTag])) {
+        addDiag("UNSUPPORTED_COMPONENT", `<${rawTag}> is not registered by the host`, rawId);
         return null;
       }
-      const policy = options.catalog[rawTag]!;
-      if (Array.isArray(policy.$parent) && (!parentTag || !policy.$parent.includes(parentTag))) {
+      const rules = componentRegistry[rawTag]!;
+      if (Array.isArray(rules.$parent) && (!parentTag || !rules.$parent.includes(parentTag))) {
         addDiag(
           "TAG_BLOCKED",
-          `Blocked <${rawTag}> outside required parent (${policy.$parent.join(", ")})`,
+          `Blocked <${rawTag}> outside required parent (${rules.$parent.join(", ")})`,
           rawId,
         );
         return null;
       }
-      if (Array.isArray(policy.$ancestor) && !policy.$ancestor.some((req) => ancestors.includes(req))) {
+      if (Array.isArray(rules.$ancestor) && !rules.$ancestor.some((req) => ancestors.includes(req))) {
         addDiag(
           "TAG_BLOCKED",
-          `Blocked <${rawTag}> outside required ancestor (${policy.$ancestor.join(", ")})`,
+          `Blocked <${rawTag}> outside required ancestor (${rules.$ancestor.join(", ")})`,
           rawId,
         );
         return null;
       }
-      if (policy.$forbidFormAncestor === true && inForm) {
+      if (rules.$forbidFormAncestor === true && inForm) {
         addDiag(
           "TAG_BLOCKED",
           `Blocked <${rawTag}> inside <form> (forbidden form ancestor)`,
@@ -589,11 +475,11 @@ export function sanitizeV2Frame(
         );
         return null;
       }
-      componentPolicy = policy;
+      componentRules = rules;
     } else {
       addDiag(
         "TAG_BLOCKED",
-        `Blocked disallowed tag <${rawTag || "?"}> (not in public HTML/SVG allowlist or catalog)`,
+        `Blocked disallowed tag <${rawTag || "?"}> (not in public HTML/SVG allowlist or host components)`,
         rawId,
       );
       return null;
@@ -799,7 +685,7 @@ export function sanitizeV2Frame(
             addDiag("PROP_DROPPED", `Dropped unsafe prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
-          if (componentPolicy?.$forbidAuthorStyle === true && (k === "style" || k === "className")) {
+          if (componentRules?.$forbidAuthorStyle === true && (k === "style" || k === "className")) {
             addDiag(
               k === "style" ? "STYLE_DROPPED" : "PROP_DROPPED",
               `Dropped author ${k} on <${rawTag}> (author styling forbidden)`,
@@ -807,11 +693,15 @@ export function sanitizeV2Frame(
             );
             continue;
           }
-          if (Array.isArray(componentPolicy?.$slots) && componentPolicy.$slots.includes(k) && (v === null || v === false)) {
+          if (Array.isArray(componentRules?.$slots) && componentRules.$slots.includes(k) && (v === null || v === false)) {
             // Silently omit conditional empty slot props (`<Popover content={open ? <div/> : null} />`).
             continue;
           }
-          if (k === "style" && (!componentPolicy || !Object.hasOwn(componentPolicy, "style"))) {
+          if (k === "type" && typeof v === "string" && v.toLowerCase() === "password") {
+            addDiag("PROP_DROPPED", `Dropped forbidden password prop "type" on <${rawTag}>; use <HostSecretInput>`, rawId);
+            continue;
+          }
+          if (k === "style") {
             const idScope = (id: string) => scopeSvgId(scopePrefix, id);
             const res = sanitizeStyleObject(v, { idScope, shapeBudget });
             if (!res || res.truncated) {
@@ -824,7 +714,7 @@ export function sanitizeV2Frame(
             if (Object.keys(res.style).length > 0) setCleanProp("style", res.style);
             continue;
           }
-          if (k === "className" && (!componentPolicy || !Object.hasOwn(componentPolicy, "className"))) {
+          if (k === "className") {
             if (typeof v === "string") {
               const cleanCls = sanitizeClassName(v);
               if (cleanCls) setCleanProp("className", cleanCls);
@@ -833,27 +723,49 @@ export function sanitizeV2Frame(
             }
             continue;
           }
-          if (!componentPolicy || !Object.hasOwn(componentPolicy, k)) {
-            if (componentPolicy?.$passthrough === true) {
-              if (v === null) continue;
-              const cloned = cloneBoundedJsonProp(v);
-              if (cloned !== undefined) {
-                setCleanProp(k, cloned);
-              } else {
-                addDiag("PROP_DROPPED", `Dropped invalid passthrough prop "${rawKey}" on <${rawTag}>`, rawId);
-              }
-              continue;
+          if (COMPONENT_URL_PROPS.has(k)) {
+            if (typeof v === "string" && isProtocolSafeHttpUrl(v) && isCoreSafeHttpUrl(v)) {
+              setCleanProp(k, v);
+            } else {
+              addDiag("RESOURCE_BLOCKED", `Blocked unsafe URL prop "${rawKey}" on <${rawTag}>`, rawId);
             }
-            addDiag("PROP_DROPPED", `Dropped undeclared prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
-          const propSchema = componentPolicy[k];
-          if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") {
-            addDiag("PROP_DROPPED", `Dropped invalid schema prop "${rawKey}" on <${rawTag}>`, rawId);
+          if (COMPONENT_IMAGE_PROPS.has(k)) {
+            if (typeof v === "string") {
+              const trimmed = v.trim();
+              const okInline = inlineImage(trimmed);
+              if (okInline) {
+                setCleanProp(k, okInline);
+                continue;
+              }
+              if (options.resolveResource) {
+                const candidate = guestResourceUrl(trimmed, options.resourcePolicy);
+                if (candidate) {
+                  let resolved: string | null | undefined;
+                  try {
+                    resolved = options.resolveResource(candidate, "image");
+                  } catch {
+                    resolved = null;
+                  }
+                  const safe = checkResolvedResource(resolved, "image", options.resourcePolicy);
+                  if (safe) {
+                    setCleanProp(k, safe);
+                    continue;
+                  }
+                }
+              }
+            }
+            addDiag("RESOURCE_BLOCKED", `Blocked external or unsupported image prop "${rawKey}" on <${rawTag}>`, rawId);
             continue;
           }
-          const safeVal = sanitizeCatalogPropValue(k, v, propSchema as VNodePropSchema, rawTag, rawId, addDiag);
-          if (safeVal !== undefined) setCleanProp(k, safeVal);
+          if (v === null) continue;
+          const cloned = cloneBoundedJsonProp(v);
+          if (cloned !== undefined) {
+            setCleanProp(k, cloned);
+          } else {
+            addDiag("PROP_DROPPED", `Dropped invalid prop "${rawKey}" on <${rawTag}>`, rawId);
+          }
         }
       }
     }
@@ -884,7 +796,7 @@ export function sanitizeV2Frame(
       }
       for (let ei = 0; ei < evKeys.length; ei++) {
         const evKey = evKeys[ei]!;
-        if (componentPolicy?.$forbidEvents === true) {
+        if (componentRules?.$forbidEvents === true) {
           addDiag("PROP_DROPPED", `Dropped forbidden event "${evKey}" on <${rawTag}>`, rawId);
           continue;
         }
@@ -930,7 +842,7 @@ export function sanitizeV2Frame(
         );
         return null;
       }
-      const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
+      const allowedSlots = Array.isArray(componentRules?.$slots) ? componentRules.$slots : null;
       for (let si = 0; si < slotKeys.length; si++) {
         if (nodes > maxNodes) break;
         const slotName = slotKeys[si]!;
@@ -978,8 +890,8 @@ export function sanitizeV2Frame(
     if (rawChildrenVal === BAD_DATA_PROP) return null;
     let cleanChildren: ProtocolVNode[] | undefined;
     if (safeIsArray(rawChildrenVal) && !(isHtml && VOID_HTML_TAGS.has(rawTag))) {
-      const allowedChildren = Array.isArray(componentPolicy?.$children)
-        ? componentPolicy.$children
+      const allowedChildren = Array.isArray(componentRules?.$children)
+        ? componentRules.$children
         : null;
       const allowText = allowedChildren?.includes("$text") === true;
       const textOnlyHtml = isHtml && TEXT_ONLY_HTML_TAGS.has(rawTag);
@@ -1209,7 +1121,6 @@ export function sanitizeV2Frame(
   return {
     protocolVersion: 2,
     revision: safeRevision,
-    catalogVersion: options.catalogVersion,
     stateSeq: options.stateSeq,
     ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
     ...(options.sourceHash !== undefined ? { sourceHash: options.sourceHash } : {}),
@@ -1246,7 +1157,6 @@ export function toStaticTreeSnapshot(frame: V2SurfaceFrame): StaticTreeSnapshot 
   }
   return {
     protocolVersion: 2,
-    catalogVersion: frame.catalogVersion,
     stateSeq: frame.stateSeq,
     ...(frame.messageId !== undefined ? { messageId: frame.messageId } : {}),
     ...(frame.sourceHash !== undefined ? { sourceHash: frame.sourceHash } : {}),

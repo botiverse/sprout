@@ -13,7 +13,7 @@ import {
   consumeHeaderTypeAlias,
   scanTypeAnnotationUntilEquals,
 } from "./headerTypes.js";
-import { CATALOG_VERSION_RE, DECLARATION_EXPORTS, LineIndex, MAX_FALLBACK_TEMPLATE_CODE_POINTS, MAX_SOURCE_BYTES, isLineBreakCode, readIdentAt, scanQuotedStringEnd, skipTriviaAt } from './lexer.js';
+import { DECLARATION_EXPORTS, LineIndex, MAX_FALLBACK_TEMPLATE_CODE_POINTS, MAX_SOURCE_BYTES, isLineBreakCode, readIdentAt, scanQuotedStringEnd, skipTriviaAt } from "./lexer.js";
 import type { ExtractDeclarationResult, ExtractDiagnostic } from './lexer.js';
 import { LiteralParser } from "./literalParser.js";
 
@@ -56,7 +56,6 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
   let wakeKeyOffsets: Map<string, number> | null = null;
   let wakeValOffsets: Map<string, number> | null = null;
   let fallbackTemplate: string | undefined;
-  let catalogVersion: string | undefined;
 
   let pos = 0;
   const len = source.length;
@@ -263,7 +262,7 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
             path: "sprout",
             code: "SHARED_SCHEMA_INVALID",
             message:
-              "`export const sprout = {...}` is not supported; declare top-level `export const shared = {...}`, `wake`, `fallbackTemplate`, and `catalogVersion` separately.",
+              "`export const sprout = {...}` is not supported; declare top-level `export const shared = {...}`, `wake`, and `fallbackTemplate` separately.",
             ...lc,
           });
         }
@@ -345,19 +344,6 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
           });
         } else {
           fallbackTemplate = value;
-        }
-      } else if (varName.name === "catalogVersion") {
-        if (typeof value !== "string" || !CATALOG_VERSION_RE.test(value)) {
-          const lc = lineIndex.at(exportPos);
-          diagnostics.push({
-            path: "catalogVersion",
-            code: "INVALID_CATALOG_VERSION",
-            message:
-              '`export const catalogVersion` must be a valid version identifier string (e.g. "raft-ui@1").',
-            ...lc,
-          });
-        } else {
-          catalogVersion = value;
         }
       }
 
@@ -445,7 +431,6 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
 
   const declaration: SproutDeclaration = {
     shared,
-    ...(catalogVersion !== undefined ? { catalogVersion } : {}),
     ...(wake !== undefined ? { wake } : {}),
     ...(fallbackTemplate !== undefined ? { fallbackTemplate } : {}),
   };

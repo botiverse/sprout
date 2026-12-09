@@ -6,6 +6,21 @@
  * and host tooling can import one single source of truth.
  */
 
+import {
+  MAX_CSS_SHAPE_TOTAL_CHARS,
+  MAX_FRAME_TEXT_CHARS,
+  MAX_JSON_PROP_CHARS,
+  MAX_JSON_PROP_DEPTH,
+  MAX_JSON_PROP_NODES,
+  MAX_SNAPSHOT_BYTES,
+  MAX_STYLE_TEXT,
+  MAX_SVG_USE_EXPANDED,
+  MAX_TEXT_NODE_CHARS,
+  MAX_VNODE_COUNT,
+  MAX_VNODE_DEPTH,
+  MAX_VNODE_KEYS_PER_MAP,
+} from "@sprout/protocol";
+
 export interface SproutWorkloadLimits {
   /** Max TSX/JSX source UTF-8 byte length (matches `@sprout/compiler` `MAX_SOURCE_BYTES`). */
   readonly maxSourceBytes: number;
@@ -79,24 +94,24 @@ export const SPROUT_WORKLOAD_LIMITS: SproutWorkloadLimits = Object.freeze({
   maxNativeStringOpLength: 4_194_304,
   maxSingleBufferBytes: 4 * 1024 * 1024,
   defaultPoolMaxActive: 8,
-  maxVNodes: 2_000,
-  maxVNodeDepth: 32,
-  maxVNodeKeysPerMap: 256,
+  maxVNodes: MAX_VNODE_COUNT,
+  maxVNodeDepth: MAX_VNODE_DEPTH,
+  maxVNodeKeysPerMap: MAX_VNODE_KEYS_PER_MAP,
   maxHandlers: 2_048,
   maxTimers: 64,
   maxRafCallbacks: 32,
-  maxTextNodeChars: 16_384,
-  maxFrameTextChars: 131_072,
-  maxStyleTextChars: 20_000,
-  maxCssShapeTotalChars: 1_024,
-  maxSvgUseExpanded: 4_000,
-  maxSharedPayloadChars: 65_536,
+  maxTextNodeChars: MAX_TEXT_NODE_CHARS,
+  maxFrameTextChars: MAX_FRAME_TEXT_CHARS,
+  maxStyleTextChars: MAX_STYLE_TEXT,
+  maxCssShapeTotalChars: MAX_CSS_SHAPE_TOTAL_CHARS,
+  maxSvgUseExpanded: MAX_SVG_USE_EXPANDED,
+  maxSharedPayloadChars: MAX_SNAPSHOT_BYTES,
   maxModuleBytes: 512_000,
   maxTotalModuleBytes: 2_097_152,
   maxModulesPerCard: 32,
-  maxJsonPropDepth: 6,
-  maxJsonPropNodes: 256,
-  maxJsonPropChars: 32_768,
+  maxJsonPropDepth: MAX_JSON_PROP_DEPTH,
+  maxJsonPropNodes: MAX_JSON_PROP_NODES,
+  maxJsonPropChars: MAX_JSON_PROP_CHARS,
 });
 
 function fmtBytes(n: number): string {

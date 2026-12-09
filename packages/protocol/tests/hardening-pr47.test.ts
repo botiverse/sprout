@@ -14,7 +14,7 @@ import {
   generateOrderKey,
   hasForbiddenUnicode,
   isStatePermanentlyLocked,
-  prepareCatalogRenderProps,
+  prepareComponentRenderProps,
   prepareHtmlRenderProps,
   projectEventForViewer,
   projectOptimisticSnapshot,
@@ -36,13 +36,15 @@ import type {
   SharedSnapshot,
   StoredListState,
   VElement,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
 } from "../src/index.js";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Popover: { side: { enum: ["top", "bottom"] }, singleLine: "boolean" },
-  Button: { label: "string" },
-  Text: { weight: { enum: ["regular", "bold"] } },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Popover: {},
+  Button: {},
+  Text: {},
+  Link: {},
 };
 
 describe("PR #47 protocol & VNode hardening", () => {
@@ -156,15 +158,14 @@ describe("PR #47 protocol & VNode hardening", () => {
     const safeArgs = toVNodeSandboxArgs(["ok", 42, { nested: true, fn: () => {} }, () => {}, new Map()]);
     expect(safeArgs).toEqual(["ok", 42, { nested: true }]);
 
-    // $passthrough + $forbidEvents/$forbidAuthorStyle/$forbidFormAncestor + bounded JSON props
-    const EXT_CATALOG: VNodeCatalogPolicy = {
+    // Thin-passthrough host components + $forbidEvents/$forbidAuthorStyle/$forbidFormAncestor + bounded JSON props
+    const EXT_CATALOG: ComponentRegistryPolicy = {
       ...TEST_CATALOG,
-      ECharts: { $passthrough: true, option: "json" },
+      ECharts: {},
       HostSecretInput: {
         $forbidEvents: true,
         $forbidAuthorStyle: true,
         $forbidFormAncestor: true,
-        label: "string",
       },
     };
     expect(
@@ -216,7 +217,7 @@ describe("PR #47 protocol & VNode hardening", () => {
       JSON.parse('{"online":true,"items":[1,"a"],"__proto__":{"hacked":true},"innerHTML":"<x>"}'),
     );
     expect(clonedJson).toEqual({ online: true, items: [1, "a"] });
-    const preparedCat = prepareCatalogRenderProps(
+    const preparedCat = prepareComponentRenderProps(
       "ECharts",
       { id: "mychart", "aria-labelledby": "lbl1", option: { a: 1 }, asChild: true },
       EXT_CATALOG.ECharts!,

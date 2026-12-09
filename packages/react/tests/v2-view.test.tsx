@@ -10,10 +10,10 @@ import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActorIdentity,
+  ComponentRegistryPolicy,
   SharedOpRequest,
   SproutDeclaration,
   StaticTreeSnapshot,
-  VNodeCatalogPolicy,
   ViewerSnapshot,
 } from "@sprout/protocol";
 import * as sproutCore from "@sprout/core";
@@ -30,7 +30,7 @@ import {
 import type {
   HostChromeRenderProps,
   SharedOpAck,
-  SproutCatalog,
+  SproutComponentRegistry,
   SproutViewHandle,
   StaticRenderableFrame,
 } from "../src/view";
@@ -45,26 +45,14 @@ const AUTHOR: ActorIdentity = {
   isAgent: false,
 };
 
-const TEST_POLICY: VNodeCatalogPolicy = {
-  Card: { title: "string", "data-testid": "string" },
-  Stack: { "data-testid": "string" },
-  Text: { "data-testid": "string" },
-  Button: {
-    disabled: "boolean",
-    "data-testid": "string",
-  },
-  Input: {
-    value: "string",
-    "data-testid": "string",
-  },
-  Link: {
-    href: "url",
-    "data-testid": "string",
-  },
-  Popover: {
-    title: "string",
-    "data-testid": "string",
-  },
+const TEST_RULES: ComponentRegistryPolicy = {
+  Card: {},
+  Stack: {},
+  Text: {},
+  Button: {},
+  Input: {},
+  Link: {},
+  Popover: {},
 };
 
 const TestButton = ({
@@ -132,10 +120,9 @@ const TestInput = ({
   );
 };
 
-const TEST_CATALOG: SproutCatalog = {
-  version: "raft-ui@1",
-  policy: TEST_POLICY,
-  componentNames: Object.keys(TEST_POLICY),
+const TEST_COMPONENTS: SproutComponentRegistry = {
+  rules: TEST_RULES,
+  componentNames: Object.keys(TEST_RULES),
   components: {
     Card: ({ title, "data-testid": tid, children }: { title?: string; "data-testid"?: string; children?: ReactNode }) => (
       <div data-testid={tid}>
@@ -227,13 +214,12 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     }
   });
 
-  it("enforces fail-closed defense-in-depth in <SproutStaticView> against tampered cached snapshots & unknown catalogVersion", async () => {
+  it("enforces fail-closed defense-in-depth in <SproutStaticView> against tampered cached snapshots", async () => {
     const { root, el } = makeMount();
 
-    // Tampered snapshot mixing valid catalog/HTML nodes, blocked HTML tags, unsafe props/URLs, unsafe SVG, and proto keys
+    // Tampered snapshot mixing valid host/HTML nodes, blocked HTML tags, unsafe props/URLs, unsafe SVG, and proto keys
     const tampered = {
       protocolVersion: 2 as const,
-      catalogVersion: "raft-ui@1",
       stateSeq: 1,
       root: {
         id: "n0",
@@ -274,7 +260,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     } as unknown as StaticTreeSnapshot;
 
     await act(async () => {
-      root.render(<SproutStaticView snapshot={tampered} catalog={TEST_CATALOG} readOnly={false} dispatch={() => true} />);
+      root.render(<SproutStaticView snapshot={tampered} components={TEST_COMPONENTS} readOnly={false} dispatch={() => true} />);
     });
 
     expect(el.textContent).toContain("Safe Card");
@@ -290,54 +276,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(el.querySelector("svg")?.getAttribute("onload")).toBeNull();
     expect(el.querySelector("foreignObject")).toBeNull();
     expect(el.querySelector('[data-testid="pop"]')?.textContent).toContain("SlotBody");
-
-    // Newer catalogVersion -> clean downgrade fallback with Update App CTA (NEVER echoes raw version string)
-    const onUpdate = vi.fn();
-    await act(async () => {
-      root.render(
-        <SproutStaticView
-          snapshot={{ ...tampered, catalogVersion: "raft-ui@99" }}
-          catalog={TEST_CATALOG}
-          fallbackText="vote: 3 responses"
-          onUpdateApp={onUpdate}
-        />,
-      );
-    });
-    expect(el.querySelector('[data-sprout-unknown-catalog="newer"]')).not.toBeNull();
-    expect(el.textContent).toContain("vote: 3 responses");
-    expect(el.textContent).not.toContain("raft-ui@99");
-    await act(async () => {
-      (el.querySelector("[data-sprout-unknown-catalog] button") as HTMLButtonElement).click();
-    });
-    expect(onUpdate).toHaveBeenCalledTimes(1);
-
-    // Older or unparseable catalogVersion -> neutral unsupported notice WITHOUT "Update App" CTA
-    await act(async () => {
-      root.render(
-        <SproutStaticView
-          snapshot={{ ...tampered, catalogVersion: "raft-ui@0" }}
-          catalog={TEST_CATALOG}
-          fallbackText="vote: 3 responses"
-          onUpdateApp={onUpdate}
-        />,
-      );
-    });
-    expect(el.querySelector('[data-sprout-unknown-catalog="older"]')).not.toBeNull();
-    expect(el.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
-
-    await act(async () => {
-      root.render(
-        <SproutStaticView
-          snapshot={{ ...tampered, catalogVersion: "raft-ui@99 - fake spoof message" }}
-          catalog={TEST_CATALOG}
-          fallbackText="vote: 3 responses"
-          onUpdateApp={onUpdate}
-        />,
-      );
-    });
-    expect(el.querySelector('[data-sprout-unknown-catalog="incompatible"]')).not.toBeNull();
-    expect(el.textContent).not.toContain("fake spoof message");
-    expect(el.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
 
     await act(async () => {
       root.unmount();
@@ -364,8 +302,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     await sproutCore.initEngine();
     const prep = new sproutCore.SproutRuntime({
       messageId: "msg_path_a",
-      catalog: TEST_POLICY,
-      catalogVersion: TEST_CATALOG.version,
+      components: TEST_RULES,
       actor: AUTHOR,
       pool: null,
     });
@@ -383,7 +320,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_path_a"
           source={pollSource}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={cachedSnap}
@@ -441,7 +378,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_path_a_seq_only"
           source={pollSource}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={seqOnlyCache}
@@ -460,7 +397,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_path_a_seq_only"
           source={pollSource}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           snapshot={sameTreeHigherSeq}
@@ -498,7 +435,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_path_a_tree_only"
           source={pollSource}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={forgedSameSeq}
@@ -554,7 +491,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_path_b"
           source={`export default function Simple() { return <Card title="Live"><Text>Ready</Text></Card>; }`}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           fallbackText="Simple summary text"
@@ -666,7 +603,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={viewRef}
           messageId="msg_ux"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           snapshot={initSnap}
           pool={null}
@@ -835,7 +772,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       <SproutView
         messageId="msg_states"
         source={src}
-        catalog={TEST_CATALOG}
+        components={TEST_COMPONENTS}
         actor={AUTHOR}
         pool={null}
         hydrateMode="eager"
@@ -1002,7 +939,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_ime_retain"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -1075,10 +1012,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const origError = console.error;
     console.error = () => {};
     try {
-      const crashCatalog: SproutCatalog = {
-        ...TEST_CATALOG,
+      const crashRegistry: SproutComponentRegistry = {
+        ...TEST_COMPONENTS,
         components: {
-          ...TEST_CATALOG.components,
+          ...TEST_COMPONENTS.components,
           Text: () => {
             throw new Error("SECRET_GUEST_THROW_123");
           },
@@ -1089,11 +1026,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <div>
             <p data-testid="host-sibling">HOST OK</p>
             <SproutStaticView
-              catalog={crashCatalog}
+              components={crashRegistry}
               fallbackText="Plain fallback"
               snapshot={{
                 protocolVersion: 2,
-                catalogVersion: "raft-ui@1",
                 stateSeq: 0,
                 root: { id: "t1", tag: "Text", children: ["hi"] },
               }}
@@ -1113,10 +1049,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     await act(async () => {
       root.render(
         <SproutStaticView
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           snapshot={{
             protocolVersion: 2,
-            catalogVersion: "raft-ui@1",
             stateSeq: 0,
             root: {
               id: "r",
@@ -1135,23 +1070,22 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // 3. 130,000 wide children + malformed shapes + getter TOCTOU never stack-overflow or throw
     const wide = {
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       stateSeq: 0,
       root: { id: "w", tag: "Stack", children: Array.from({ length: 130_000 }, () => "") },
     } as unknown as StaticTreeSnapshot;
     await act(async () => {
-      root.render(<SproutStaticView catalog={TEST_CATALOG} snapshot={wide} />);
+      root.render(<SproutStaticView components={TEST_COMPONENTS} snapshot={wide} />);
     });
     expect(el.querySelector("[data-sprout-frame]")).not.toBeNull();
 
     for (const badProps of [
-      { frame: { protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: {} } },
-      { frame: { protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: [], lockedStates: 5 } },
+      { frame: { protocolVersion: 2, stateSeq: 0, root: {} } },
+      { frame: { protocolVersion: 2, stateSeq: 0, root: [], lockedStates: 5 } },
       { snapshot: "not-an-object" },
-      { snapshot: { protocolVersion: 2, catalogVersion: { toString: 1 }, stateSeq: 0, root: "x" } },
+      { snapshot: { protocolVersion: 2, stateSeq: 0, root: "x" } },
     ]) {
       await act(async () => {
-        root.render(<SproutStaticView catalog={TEST_CATALOG} {...(badProps as object)} />);
+        root.render(<SproutStaticView components={TEST_COMPONENTS} {...(badProps as object)} />);
       });
       expect(el.querySelector("[data-sprout-frame]")).not.toBeNull();
     }
@@ -1172,11 +1106,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     await act(async () => {
       root.render(
         <SproutStaticView
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           dispatch={() => true}
           snapshot={{
             protocolVersion: 2,
-            catalogVersion: "raft-ui@1",
             stateSeq: 0,
             root: { id: "s", tag: "Stack", children: [getterNode as never] },
           }}
@@ -1230,7 +1163,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         ref={ref1}
         messageId="msg_evict_1"
         source={pollSrc}
-        catalog={TEST_CATALOG}
+        components={TEST_COMPONENTS}
         actor={AUTHOR}
         pool={pool}
         snapshot={s}
@@ -1259,7 +1192,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_evict_2"
           source={pollSrc}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={pool}
           hydrateMode="eager"
@@ -1345,7 +1278,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={ref}
           messageId="msg_no_opt_cache"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           snapshot={initSnap}
@@ -1426,7 +1359,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_A"
           source={srcA}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -1448,7 +1381,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_B"
           source={srcB}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -1471,10 +1404,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     });
   });
 
-  it("R5 (should-fix #6, #7, #8, #10): ignores poisoned cache catalogVersion, holds warm-cache links pre-hydration, hides guest Error text, and retries failed hydration", async () => {
+  it("R5 (should-fix #6, #7, #8, #10): ignores poisoned cache snapshot, holds warm-cache links pre-hydration, hides guest Error text, and retries failed hydration", async () => {
     await sproutCore.initEngine();
     const src = `
-      export const catalogVersion = "raft-ui@1";
       export const shared = {
         vote: { kind: "perUser", value: { enum: ["A"] }, aggregate: "count", write: "channelMembers" }
       };
@@ -1491,19 +1423,18 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     `;
     const { root, el } = makeMount();
 
-    // #7: Poisoned initialSnapshot.catalogVersion MUST NOT lock valid card in Update App!
+    // #7: Poisoned initialSnapshot with missing/mismatched messageId MUST NOT break a valid card!
     await act(async () => {
       root.render(
         <SproutView
           messageId="msg_poison_ver"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={
             {
               protocolVersion: 2,
-              catalogVersion: "raft-ui@999 - fake update prompt",
               stateSeq: 0,
               root: { id: "x", tag: "Text", children: ["bad"] },
             } as StaticTreeSnapshot
@@ -1513,7 +1444,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       );
     });
     await flushMicrotasks();
-    expect(el.querySelector("[data-sprout-unknown-catalog]")).toBeNull();
     expect(el.textContent).toContain("Real");
 
     // #6: Guest-thrown error NEVER leaks message text into host status row
@@ -1535,7 +1465,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // #8 & #10: Pre-hydration warm cache blocks Link clicks + recovers from failed loadCore
     const prep = new sproutCore.SproutRuntime({
       messageId: "prep_r5",
-      catalog: TEST_POLICY,
+      components: TEST_RULES,
       actor: AUTHOR,
       pool: null,
     });
@@ -1545,7 +1475,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
     const forgedLinkCache: StaticTreeSnapshot = {
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       messageId: "msg_links_held",
       sourceHash: computeSourceHash(src),
       stateSeq: 0,
@@ -1565,7 +1494,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_links_held"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={forgedLinkCache}
@@ -1599,7 +1528,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_retry_hydrate"
           source={src}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           initialSnapshot={{ ...validCache, messageId: "msg_retry_hydrate" }}
@@ -1695,7 +1624,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         messageId="msg_r6"
         source={boardSrc}
         sourceName="Team Board"
-        catalog={TEST_CATALOG}
+        components={TEST_COMPONENTS}
         actor={AUTHOR}
         pool={null}
         snapshot={baseSnap()}
@@ -1918,12 +1847,12 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <div>
           <div data-testid="host-sib">HOST</div>
           <SproutStaticView
-            catalog={TEST_CATALOG}
-            snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: badIdTree }}
+            components={TEST_COMPONENTS}
+            snapshot={{ protocolVersion: 2, stateSeq: 0, root: badIdTree }}
           />
           <SproutStaticView
-            catalog={TEST_CATALOG}
-            frame={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: [badIdTree] }}
+            components={TEST_COMPONENTS}
+            frame={{ protocolVersion: 2, stateSeq: 0, root: [badIdTree] }}
           />
         </div>,
       );
@@ -1978,7 +1907,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         ref={ref2}
         messageId={id}
         source={listSrc(id)}
-        catalog={TEST_CATALOG}
+        components={TEST_COMPONENTS}
         actor={actor}
         pool={null}
         snapshot={baseSnap()}
@@ -2061,7 +1990,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId={`spoof_${label.length}`}
             source={stageSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -2083,7 +2012,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     }
   });
 
-  it("R8 (r2 should-fix #6–#14 + minor #1–#5): scopes pre-prefixed SVG IDs, blocks getter TOCTOU, rejects future warm cache, recovers catalogVersion, preserves Retry after Use mine, clears stale render-error frames, refreshes evicted theme, and intercepts auxclick", async () => {
+  it("R8 (r2 should-fix #6–#14 + minor #1–#5): scopes pre-prefixed SVG IDs, blocks getter TOCTOU, rejects future warm cache, preserves Retry after Use mine, clears stale render-error frames, refreshes evicted theme, and intercepts auxclick", async () => {
     await sproutCore.initEngine();
 
     // #6 + #13 + minor #3: SVG id always re-prefixed per mount, root `<svg transform>` dropped, array-index getter TOCTOU blocked
@@ -2112,9 +2041,9 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     await act(async () => {
       r1.render(
         <div>
-          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgNode as never }} />
-          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgNode as never }} />
-          <SproutStaticView catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: { id: "s", tag: "Stack", children: toctouKids } as never }} />
+          <SproutStaticView components={TEST_COMPONENTS} snapshot={{ protocolVersion: 2, stateSeq: 0, root: svgNode as never }} />
+          <SproutStaticView components={TEST_COMPONENTS} snapshot={{ protocolVersion: 2, stateSeq: 0, root: svgNode as never }} />
+          <SproutStaticView components={TEST_COMPONENTS} snapshot={{ protocolVersion: 2, stateSeq: 0, root: { id: "s", tag: "Stack", children: toctouKids } as never }} />
         </div>,
       );
     });
@@ -2129,10 +2058,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       r1.unmount();
     });
 
-    // #8 + #9: Future warm cache `stateSeq > snapshot.seq` rejected; compile failure drops cache;
-    // catalogVersion mismatch (`raft-ui@0`) recovers when source changes to `raft-ui@1`
+    // #8 + #9: Future warm cache `stateSeq > snapshot.seq` rejected; compile failure drops cache
     const validSrc = `
-      export const catalogVersion = "raft-ui@1";
       export const shared = { vote: { kind: "perUser", value: { enum: ["A"] }, aggregate: "count", write: "channelMembers" } };
       export default function V() {
         const v = useShared("vote");
@@ -2147,7 +2074,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     };
     const futureCache: StaticTreeSnapshot = {
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       stateSeq: 999,
       root: { id: "r", tag: "Card", props: { title: "FORGED_FUTURE" }, children: [] },
     };
@@ -2158,7 +2084,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="m_r8_cache"
           source={validSrc}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           snapshot={srvSnap}
           initialSnapshot={futureCache}
@@ -2181,53 +2107,16 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(auxEv.defaultPrevented).toBe(true);
     expect(opened).toEqual(["https://raft.build"]);
 
-    // #9: Switching to `raft-ui@0` shows older notice (no Update App button) and recovers on fix
-    await act(async () => {
-      r2.render(
-        <SproutView
-          messageId="m_r8_cache"
-          source={validSrc.replace("raft-ui@1", "raft-ui@0")}
-          catalog={TEST_CATALOG}
-          actor={AUTHOR}
-          snapshot={srvSnap}
-          pool={null}
-          hydrateMode="eager"
-          loadCore={async () => sproutCore}
-          onUpdateApp={vi.fn()}
-        />,
-      );
-    });
-    await flushMicrotasks();
-    expect(el2.querySelector('[data-sprout-unknown-catalog="older"]')).not.toBeNull();
-    expect(el2.querySelector("[data-sprout-unknown-catalog] button")).toBeNull();
-    await act(async () => {
-      r2.render(
-        <SproutView
-          messageId="m_r8_cache"
-          source={validSrc}
-          catalog={TEST_CATALOG}
-          actor={AUTHOR}
-          snapshot={srvSnap}
-          pool={null}
-          hydrateMode="eager"
-          loadCore={async () => sproutCore}
-        />,
-      );
-    });
-    await flushMicrotasks();
-    expect(el2.querySelector("[data-sprout-unknown-catalog]")).toBeNull();
-    expect(el2.textContent).toContain("Real");
-
     // #8b: Broken source compile drops forged initialSnapshot
     await act(async () => {
       r2.render(
         <SproutView
           messageId="m_r8_broken"
           source="export default function Broken( { syntax error"
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
-          initialSnapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: { id: "r", tag: "Card", props: { title: "FORGED_BROKEN" } } }}
+          initialSnapshot={{ protocolVersion: 2, stateSeq: 0, root: { id: "r", tag: "Card", props: { title: "FORGED_BROKEN" } } }}
           hydrateMode="eager"
           loadCore={async () => sproutCore}
         />,
@@ -2269,7 +2158,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={refF}
           messageId="m_r8_field"
           source={fieldSrc}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           snapshot={fSnap}
           pool={null}
@@ -2356,7 +2245,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={refBoom}
           messageId="m_r8_boom"
           source={throwRollbackSrc}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           snapshot={srvSnap}
           pool={null}
@@ -2400,19 +2289,19 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const rootT2 = createRoot(elT2);
     await act(async () => {
       rootT1.render(
-        <SproutView messageId="t1" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+        <SproutView messageId="t1" source={schemeSrc} components={TEST_COMPONENTS} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
       );
     });
     await flushMicrotasks();
     await act(async () => {
       rootT2.render(
-        <SproutView messageId="t2" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+        <SproutView messageId="t2" source={schemeSrc} components={TEST_COMPONENTS} actor={AUTHOR} snapshot={srvSnap} pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
       );
     });
     await flushMicrotasks();
     await act(async () => {
       rootT1.render(
-        <SproutView messageId="t1" source={schemeSrc} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} theme="dark" chatContext="ctx2" pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
+        <SproutView messageId="t1" source={schemeSrc} components={TEST_COMPONENTS} actor={AUTHOR} snapshot={srvSnap} theme="dark" chatContext="ctx2" pool={pool} hydrateMode="eager" loadCore={async () => sproutCore} />,
       );
     });
     await flushMicrotasks();
@@ -2433,13 +2322,13 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const { root: rS, el: elS } = makeMount();
     await act(async () => {
       rS.render(
-        <SproutView messageId="m_stream" source={validSrc} streaming catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
+        <SproutView messageId="m_stream" source={validSrc} streaming components={TEST_COMPONENTS} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
       );
     });
     await flushMicrotasks();
     await act(async () => {
       rS.render(
-        <SproutView messageId="m_stream" source={validSrc} streaming={false} catalog={TEST_CATALOG} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
+        <SproutView messageId="m_stream" source={validSrc} streaming={false} components={TEST_COMPONENTS} actor={AUTHOR} snapshot={srvSnap} pool={null} hydrateMode="on-interaction" loadCore={async () => sproutCore} onSharedOp={(w) => { emittedStream.push(w); }} />,
       );
     });
     await flushMicrotasks();
@@ -2507,7 +2396,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId={id}
             source={listSrc(id)}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={actor}
             pool={null}
             snapshot={listSnap()}
@@ -2565,7 +2454,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId={id}
           source={listSrc(id)}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           snapshot={listSnap()}
@@ -2619,7 +2508,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId={`r9_e1_${locale}_${label.length}`}
             source={stageSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             locale={locale}
@@ -2661,8 +2550,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       await act(async () => {
         root.render(
           <div>
-            <StaticA catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgTree as never }} />
-            <StaticB catalog={TEST_CATALOG} snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: svgTree as never }} />
+            <StaticA components={TEST_COMPONENTS} snapshot={{ protocolVersion: 2, stateSeq: 0, root: svgTree as never }} />
+            <StaticB components={TEST_COMPONENTS} snapshot={{ protocolVersion: 2, stateSeq: 0, root: svgTree as never }} />
           </div>,
         );
       });
@@ -2679,7 +2568,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       const forgedRoot = { id: "r", tag: "Card", props: { title: "FORGED_OMITTED" }, children: [] };
       const omittedBinding: StaticTreeSnapshot = {
         protocolVersion: 2,
-        catalogVersion: "raft-ui@1",
         stateSeq: 1,
         root: forgedRoot,
       };
@@ -2690,7 +2578,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="m_w8"
             source={listSrc("REAL")}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             snapshot={listSnap()}
@@ -2710,7 +2598,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
       const aheadNoSnap: StaticTreeSnapshot = {
         protocolVersion: 2,
-        catalogVersion: "raft-ui@1",
         messageId: "m_w8_nosnap",
         sourceHash: computeSourceHash(listSrc("REAL2")),
         stateSeq: 5,
@@ -2722,7 +2609,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="m_w8_nosnap"
             source={listSrc("REAL2")}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             initialSnapshot={aheadNoSnap}
@@ -2775,7 +2662,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             messageId="m_e3"
             source={listSrc("E3")}
             declaration={badDecl as unknown as SproutDeclaration}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             snapshot={listSnap()}
@@ -2799,7 +2686,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           messageId="m_s1_final"
           source={src}
           streaming={streaming}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           snapshot={listSnap()}
@@ -2830,40 +2717,11 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         root.unmount();
       });
     }
-
-    // Kirby msg=b5658c5e: concise "newer" catalog version copy in en & zh
-    {
-      const { root, el } = makeMount();
-      await act(async () => {
-        root.render(
-          <SproutStaticView
-            catalog={TEST_CATALOG}
-            locale="en"
-            snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@9", stateSeq: 0, root: { id: "r", tag: "Text" } }}
-          />,
-        );
-      });
-      expect(el.textContent).toContain("Update the app to use this card.");
-      await act(async () => {
-        root.render(
-          <SproutStaticView
-            catalog={TEST_CATALOG}
-            locale="zh"
-            snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@9", stateSeq: 0, root: { id: "r", tag: "Text" } }}
-          />,
-        );
-      });
-      expect(el.textContent).toContain("更新 App 后才能使用这张卡片。");
-      await act(async () => {
-        root.unmount();
-      });
-    }
   });
 
   it("R10: round-4 review regressions (#1 frame bleed, #3 timer clock, #4 i18n text & 48-char stage, #5 edit sync, #6 same-identity recreate, #7 malformed/revoked boundaries)", async () => {
     await sproutCore.initEngine();
     const listSrc = (title: string) => `
-      export const catalogVersion = "raft-ui@1";
       export const shared = {
         vote: { kind: "perUser", value: "string<=40", aggregate: "count", write: "channelMembers" },
         tasks: { kind: "list", item: { text: "string<=80" }, max: 10, write: "channelMembers" },
@@ -2896,7 +2754,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // #1 (P7): rAF-animating Card A switched without key to Card B with slow render never leaks A's frames into B
     {
       const tickSrc = `
-        export const catalogVersion = "raft-ui@1";
         export default function Ticker() {
           const [n, setN] = useState(0);
           useEffect(() => {
@@ -2920,7 +2777,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="msg_r10_A"
             source={tickSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -2944,7 +2801,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             <SproutView
               messageId="msg_r10_B"
               source={listSrc("CARD_B")}
-              catalog={TEST_CATALOG}
+              components={TEST_COMPONENTS}
               actor={AUTHOR}
               pool={null}
               snapshot={listSnap()}
@@ -2973,7 +2830,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // #3 (P8): guest `setInterval` ticks cleanly under `SproutView` with zero `>2^31` overflow timers
     {
       const timerSrc = `
-        export const catalogVersion = "raft-ui@1";
         export default function Clock() {
           const [n, setN] = useState(0);
           useEffect(() => {
@@ -2996,7 +2852,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             <SproutView
               messageId="msg_r10_timer"
               source={timerSrc}
-              catalog={TEST_CATALOG}
+              components={TEST_COMPONENTS}
               actor={AUTHOR}
               pool={null}
               hydrateMode="eager"
@@ -3056,7 +2912,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           messageId="msg_r10_p2"
           source={src}
           streaming={streaming}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           snapshot={listSnap()}
@@ -3100,7 +2956,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         <SproutView
           messageId="msg_r10_p1"
           source={listSrc("P1")}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={pool}
           snapshot={snap}
@@ -3179,7 +3035,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
                 messageId="msg_r10_bad_snap"
                 source={listSrc("SAFE")}
                 declaration={stageDecl}
-                catalog={TEST_CATALOG}
+                components={TEST_COMPONENTS}
                 actor={AUTHOR}
                 pool={null}
                 snapshot={badSnap as unknown as ViewerSnapshot}
@@ -3198,8 +3054,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         root.render(
           <div>
             <p data-testid="host-static-alive">HOST</p>
-            <SproutStaticView catalog={TEST_CATALOG} frame={revoked.proxy as never} />
-            <SproutStaticView catalog={TEST_CATALOG} snapshot={revoked.proxy as never} />
+            <SproutStaticView components={TEST_COMPONENTS} frame={revoked.proxy as never} />
+            <SproutStaticView components={TEST_COMPONENTS} snapshot={revoked.proxy as never} />
           </div>,
         );
       });
@@ -3213,7 +3069,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
   it("R11: round-5 follow-up fixes (sprout#36 — confirm snapshot normalization, script-scoped joiners + fast early-exit, viewport timer resume, late loadCore catch guard)", async () => {
     await sproutCore.initEngine();
     const listSrc = (title: string) => `
-      export const catalogVersion = "raft-ui@1";
       export const shared = {
         vote: { kind: "perUser", value: "string<=40", aggregate: "count", write: "channelMembers" },
       };
@@ -3255,7 +3110,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
                 ref={ref}
                 messageId="msg_r11_ack"
                 source={listSrc("Ack")}
-                catalog={TEST_CATALOG}
+                components={TEST_COMPONENTS}
                 actor={AUTHOR}
                 pool={null}
                 snapshot={baseSnap()}
@@ -3338,7 +3193,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         disconnect() {}
       };
       const tickSrc = `
-        export const catalogVersion = "raft-ui@1";
         export default function IntervalCard() {
           const [n, setN] = useState(0);
           useEffect(() => {
@@ -3355,7 +3209,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             <SproutView
               messageId="msg_r11_io"
               source={tickSrc}
-              catalog={TEST_CATALOG}
+              components={TEST_COMPONENTS}
               actor={AUTHOR}
               pool={null}
               hydrateMode="auto"
@@ -3399,7 +3253,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="msg_r11_A"
             source={listSrc("A")}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -3413,7 +3267,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="msg_r11_B"
             source={listSrc("B")}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             fallbackText="B plain text"
@@ -3441,7 +3295,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // 1. End-to-end HTML + scoped <style> + inline PNG + <form preventDefault> + host rows outside [data-sprout-content]
     {
       const htmlSrc = `
-        export const catalogVersion = "raft-ui@1";
         export default function RichHtmlCard() {
           const [name, setName] = useState("");
           const [submitted, setSubmitted] = useState(0);
@@ -3479,7 +3332,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="msg_r12_html"
             source={htmlSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             label="Rich HTML"
@@ -3557,7 +3410,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     {
       const sharedSnapshot: StaticTreeSnapshot = {
         protocolVersion: 2,
-        catalogVersion: "raft-ui@1",
         stateSeq: 0,
         root: {
           id: "r0",
@@ -3578,10 +3430,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         root.render(
           <div>
             <div data-testid="card-a">
-              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+              <SproutStaticView snapshot={sharedSnapshot} components={TEST_COMPONENTS} />
             </div>
             <div data-testid="card-b">
-              <SproutStaticView snapshot={sharedSnapshot} catalog={TEST_CATALOG} />
+              <SproutStaticView snapshot={sharedSnapshot} components={TEST_COMPONENTS} />
             </div>
           </div>,
         );
@@ -3610,7 +3462,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // 4. Tenny #132 note #2: settleConfirm catch emits RUNTIME_ERROR diagnostic via onDiagnostics
     {
       const voteSrc = `
-        export const catalogVersion = "raft-ui@1";
         export const shared = {
           vote: { kind: "perUser", value: { enum: ["A", "B"] }, aggregate: "count", write: "channelMembers", read: "all" },
         };
@@ -3637,7 +3488,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             ref={ref}
             messageId="msg_r12_confirm_err"
             source={voteSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -3669,7 +3520,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       vi.useFakeTimers();
       try {
         const collabSrc = `
-          export const catalogVersion = "raft-ui@1";
           export const shared = {
             title: { kind: "field", value: "string<=80", write: "channelMembers", read: "all" },
             items: { kind: "list", item: { text: "string<=60" }, write: "channelMembers", itemWrite: "writers", read: "all" },
@@ -3720,7 +3570,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
               messageId="msg_r12_kirby"
               source={collabSrc}
               snapshot={initSnap}
-              catalog={TEST_CATALOG}
+              components={TEST_COMPONENTS}
               actor={AUTHOR}
               pool={null}
               hydrateMode="eager"
@@ -3733,13 +3583,13 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         });
         await flushMicrotasks();
 
-        // Check full-bleed raised CSS rule covers status, footer, transparency, unknown-catalog AND neutral conflict outline (no warning/error color)
+        // Check full-bleed raised CSS rule covers status, footer, transparency, slow-fallback AND neutral conflict outline (no warning/error color)
         const frameCss =
           document.head.querySelector('style[data-href="sp-frame"]')?.textContent ??
           el.querySelector("[data-sprout-frame] > style")?.textContent ??
           "";
         expect(frameCss).toContain(
-          "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-unknown-catalog],[data-sprout-slow-fallback]{background:var(--_r);border-top:1px solid var(--_b)",
+          "[data-sprout-frame-status],[data-sprout-frame-footer],[data-sprout-transparency],[data-sprout-slow-fallback]{background:var(--_r);border-top:1px solid var(--_b)",
         );
         expect(frameCss).toContain("[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}");
         expect(frameCss).not.toContain("--sprout-warning");
@@ -3827,7 +3677,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     //      #2 (-webkit-line-clamp in <style>), #6 (orphan submit/reset downgrade + Enter guard), local #hash preventDefault
     {
       const secSrc = `
-        export const catalogVersion = "raft-ui@1";
         export default function SecR2Card() {
           return (
             <div>
@@ -3865,7 +3714,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="msg_r12_sec_r2"
             source={secSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -3918,7 +3767,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       // Pressing Enter in an orphan input inside a card enclosed by a host <form> prevents default and never submits host <form>
       const orphanFormSnap: StaticTreeSnapshot = {
         protocolVersion: 2,
-        catalogVersion: "raft-ui@1",
         stateSeq: 0,
         root: {
           id: "ow",
@@ -3937,7 +3785,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
               hostFormSubmitted = true;
             }}
           >
-            <SproutStaticView snapshot={orphanFormSnap} catalog={TEST_CATALOG} dispatch={() => true} />
+            <SproutStaticView snapshot={orphanFormSnap} components={TEST_COMPONENTS} dispatch={() => true} />
           </form>,
         );
       });
@@ -3955,7 +3803,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       // Defense-in-depth: direct `<SproutStaticView>` with poisoned raw VNode also drops nested `<use>`
       const rawPoison: StaticTreeSnapshot = {
         protocolVersion: 2,
-        catalogVersion: "raft-ui@1",
         stateSeq: 0,
         root: {
           id: "svg_root",
@@ -3974,7 +3821,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         },
       };
       await act(async () => {
-        root.render(<SproutStaticView snapshot={rawPoison} catalog={TEST_CATALOG} />);
+        root.render(<SproutStaticView snapshot={rawPoison} components={TEST_COMPONENTS} />);
       });
       expect(el.querySelector('[data-testid="direct-nested-use"]')).toBeNull();
 
@@ -4029,7 +3876,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           messageId="msg_r13"
           source={src}
           snapshot={snap}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -4121,7 +3968,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     //    nested `<form>` stripping, capture-phase `submit` preventDefault, and middle-click `#hash` guard
     const unframedSnap: StaticTreeSnapshot = {
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       stateSeq: 0,
       root: {
         id: "uf",
@@ -4146,7 +3992,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           framed={false}
           reducedMotion
           snapshot={unframedSnap}
-          catalog={TEST_CATALOG}
+          components={TEST_COMPONENTS}
           dispatch={() => true}
         />,
       );
@@ -4179,8 +4025,8 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       children: [{ id: "p", tag: "p", props: { id: "hero" }, children: ["x"] }],
     };
     await act(async () => {
-      root.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
-      rootB.render(<SproutStaticView snapshot={{ protocolVersion: 2, catalogVersion: "raft-ui@1", stateSeq: 0, root: cardTree }} catalog={TEST_CATALOG} />);
+      root.render(<SproutStaticView snapshot={{ protocolVersion: 2, stateSeq: 0, root: cardTree }} components={TEST_COMPONENTS} />);
+      rootB.render(<SproutStaticView snapshot={{ protocolVersion: 2, stateSeq: 0, root: cardTree }} components={TEST_COMPONENTS} />);
     });
     const clsA = el.querySelector("[data-sprout-root]")?.className;
     const clsB = elB.querySelector("[data-sprout-root]")?.className;
@@ -4244,13 +4090,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         n: { kind: "field", value: 10, seq: 1, updatedBy: "u_author" },
       },
     };
-    const labeledCatalog: SproutCatalog = {
-      ...TEST_CATALOG,
-      policy: {
-        ...TEST_POLICY,
-        Input: { ...TEST_POLICY.Input, label: "string" },
-      },
-    };
+    const labeledComponents: SproutComponentRegistry = TEST_COMPONENTS;
     const { root, el } = makeMount();
     await act(async () => {
       root.render(
@@ -4258,7 +4098,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={viewRef}
           messageId="msg_r14_multi"
           source={multiSource}
-          catalog={labeledCatalog}
+          components={labeledComponents}
           actor={AUTHOR}
           pool={null}
           snapshot={baseSnap}
@@ -4356,7 +4196,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     //    seeded `<SproutStaticView scopeSeed="m1">` preserves SSR `<style>` and keeps identical prefix across updates.
     const styledSnap = (label: string): StaticTreeSnapshot => ({
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       stateSeq: 0,
       root: {
         id: "r",
@@ -4367,10 +4206,10 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         ],
       },
     });
-    const ssrUnseeded = renderToString(<SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+    const ssrUnseeded = renderToString(<SproutStaticView snapshot={styledSnap("A")} components={TEST_COMPONENTS} />);
     expect(ssrUnseeded).not.toContain("color:red");
     const ssrSeeded = renderToString(
-      <SproutStaticView scopeSeed="m1" snapshot={styledSnap("A")} catalog={TEST_CATALOG} />,
+      <SproutStaticView scopeSeed="m1" snapshot={styledSnap("A")} components={TEST_COMPONENTS} />,
     );
     expect(ssrSeeded).toContain("color:red");
 
@@ -4383,13 +4222,13 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     let hRoot: ReturnType<typeof hydrateRoot> | null = null;
     try {
       await act(async () => {
-        hRoot = hydrateRoot(hydrateHost, <SproutStaticView snapshot={styledSnap("A")} catalog={TEST_CATALOG} />);
+        hRoot = hydrateRoot(hydrateHost, <SproutStaticView snapshot={styledSnap("A")} components={TEST_COMPONENTS} />);
       });
       const prefix1 = hydrateHost.querySelector("[data-sprout-root]")?.className;
       expect(hydrateHost.querySelector("[data-sprout-content] style")?.textContent).toContain("color:red");
       // Updating frame content MUST preserve the exact same scope prefix (never resets CSS animations)
       await act(async () => {
-        hRoot!.render(<SproutStaticView snapshot={styledSnap("B")} catalog={TEST_CATALOG} />);
+        hRoot!.render(<SproutStaticView snapshot={styledSnap("B")} components={TEST_COMPONENTS} />);
       });
       const prefix2 = hydrateHost.querySelector("[data-sprout-root]")?.className;
       expect(prefix2).toBe(prefix1);
@@ -4449,10 +4288,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         short: { kind: "field", value: "hi", seq: 1, updatedBy: "u" },
       },
     };
-    const labeledCatalog: SproutCatalog = {
-      ...TEST_CATALOG,
-      policy: { ...TEST_POLICY, Input: { ...TEST_POLICY.Input, label: "string" } },
-    };
+    const labeledComponents: SproutComponentRegistry = TEST_COMPONENTS;
     const { root, el } = makeMount();
     await act(async () => {
       root.render(
@@ -4460,7 +4296,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           ref={viewRef}
           messageId="msg_r15_conflict"
           source={r4Source}
-          catalog={labeledCatalog}
+          components={labeledComponents}
           actor={AUTHOR}
           pool={null}
           snapshot={baseSnap}
@@ -4613,7 +4449,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // 2. Must-Fix #3: Unseeded SSR strips `id`, `name`, `for`, local `#` refs, SVG `url(#...)`, `<use>`, and `<style>` (0 cross-card collision, 0 hydration error)
     const refSnap: StaticTreeSnapshot = {
       protocolVersion: 2,
-      catalogVersion: "raft-ui@1",
       stateSeq: 0,
       root: {
         id: "r",
@@ -4636,7 +4471,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         ],
       },
     };
-    const ssrUnseededHtml = renderToString(<SproutStaticView snapshot={refSnap} catalog={TEST_CATALOG} />);
+    const ssrUnseededHtml = renderToString(<SproutStaticView snapshot={refSnap} components={TEST_COMPONENTS} />);
     expect(ssrUnseededHtml).not.toContain('id="');
     expect(ssrUnseededHtml).not.toContain('for="');
     expect(ssrUnseededHtml).not.toContain('name="');
@@ -4645,7 +4480,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     expect(ssrUnseededHtml).not.toContain("<use");
     expect(ssrUnseededHtml).not.toContain("color:red");
 
-    const ssrSeededHtml = renderToString(<SproutStaticView scopeSeed="card_a" snapshot={refSnap} catalog={TEST_CATALOG} />);
+    const ssrSeededHtml = renderToString(<SproutStaticView scopeSeed="card_a" snapshot={refSnap} components={TEST_COMPONENTS} />);
     expect(ssrSeededHtml).toContain('for="sp_');
     expect(ssrSeededHtml).toContain('name="sp_');
     expect(ssrSeededHtml).toContain("url(#sp_");
@@ -4660,7 +4495,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     let hr: ReturnType<typeof hydrateRoot> | null = null;
     try {
       await act(async () => {
-        hr = hydrateRoot(hEl, <SproutStaticView snapshot={refSnap} catalog={TEST_CATALOG} />);
+        hr = hydrateRoot(hEl, <SproutStaticView snapshot={refSnap} components={TEST_COMPONENTS} />);
       });
       expect(hErrs).toHaveLength(0);
       // After client mount, scoped id/for/name/url(#...) are restored under a per-mount prefix
@@ -4682,7 +4517,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const seg200 = `M0 0${" L1 1".repeat(38)}`;
     const rawShapeFrame: StaticRenderableFrame = {
       protocolVersion: 2,
-      catalogVersion: TEST_CATALOG.version,
       stateSeq: 0,
       root: [
         {
@@ -4704,7 +4538,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const shRoot = createRoot(shEl);
     try {
       await act(async () => {
-        shRoot.render(<SproutStaticView frame={rawShapeFrame} catalog={TEST_CATALOG} slowCardMs={0} />);
+        shRoot.render(<SproutStaticView frame={rawShapeFrame} components={TEST_COMPONENTS} slowCardMs={0} />);
       });
       expect((shEl.querySelector('[data-testid="sh1"]') as HTMLElement).style.clipPath).toContain("path(");
       expect((shEl.querySelector('[data-testid="sh2"]') as HTMLElement).style.clipPath).toContain("path(");
@@ -4720,7 +4554,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     // 2. Out-of-box `data-sprout-notice` for unsupported PascalCase components (zero host notice inside [data-sprout-content])
     const unsupFrame: StaticRenderableFrame = {
       protocolVersion: 2,
-      catalogVersion: TEST_CATALOG.version,
       stateSeq: 0,
       root: [
         {
@@ -4738,7 +4571,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const uRoot = createRoot(uEl);
     try {
       await act(async () => {
-        uRoot.render(<SproutStaticView frame={unsupFrame} catalog={TEST_CATALOG} locale="zh" slowCardMs={0} />);
+        uRoot.render(<SproutStaticView frame={unsupFrame} components={TEST_COMPONENTS} locale="zh" slowCardMs={0} />);
       });
       const content = uEl.querySelector("[data-sprout-content]")!;
       expect(content.querySelector("[data-sprout-notice]")).toBeNull();
@@ -4749,7 +4582,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
 
       // Unframed mode also keeps notice strictly outside `[data-sprout-root]`
       await act(async () => {
-        uRoot.render(<SproutStaticView frame={unsupFrame} catalog={TEST_CATALOG} framed={false} locale="en" slowCardMs={0} />);
+        uRoot.render(<SproutStaticView frame={unsupFrame} components={TEST_COMPONENTS} framed={false} locale="en" slowCardMs={0} />);
       });
       expect(uEl.querySelector("[data-sprout-root] [data-sprout-notice]")).toBeNull();
       expect(uEl.querySelector('[data-sprout-notice][data-code="UNSUPPORTED_COMPONENT"]')?.textContent).toBe(
@@ -4803,7 +4636,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             ref={numRef}
             messageId="m_r14_num"
             source={numSrc}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             locale="zh"
@@ -4899,11 +4732,11 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     const slowRoot = createRoot(slowEl);
     let slowWidgetDelay = 2_000;
     let fakeClock = 1_000;
-    const slowTestCatalog: SproutCatalog = {
-      ...TEST_CATALOG,
-      policy: { ...TEST_CATALOG.policy, SlowWidget: {} },
+    const slowTestComponents: SproutComponentRegistry = {
+      ...TEST_COMPONENTS,
+      rules: { ...TEST_COMPONENTS.rules, SlowWidget: {} },
       components: {
-        ...TEST_CATALOG.components,
+        ...TEST_COMPONENTS.components,
         SlowWidget: function SlowWidget({ children }: { children?: ReactNode }) {
           fakeClock += slowWidgetDelay;
           return <div data-slow-widget="">{children ?? "heavy"}</div>;
@@ -4938,7 +4771,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       const hostStallEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
       const trivialFrame: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [{ id: "w", tag: "div", children: [{ id: "in", tag: "input", props: { type: "text", defaultValue: "typing" } }] }],
       };
@@ -4957,7 +4789,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.render(
           <SproutStaticView
             frame={trivialFrame}
-            catalog={slowTestCatalog}
+            components={slowTestComponents}
             readOnly={false}
             scopeSeed="r16_host_stall"
             slowCardMs={1_500}
@@ -4985,13 +4817,11 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       const slowEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
       const fastFrame: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [{ id: "f", tag: "p", children: ["Fast card"] }],
       };
       const heavyFrame: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [{ id: "sw", tag: "SlowWidget", children: ["Heavy card"] }],
       };
@@ -5001,7 +4831,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             <div data-slot="fast">
               <SproutStaticView
                 frame={fastFrame}
-                catalog={slowTestCatalog}
+                components={slowTestComponents}
                 scopeSeed="r16_pair_fast"
                 slowCardMs={1_500}
                 onSlowCard={(info) => fastEvents.push(info)}
@@ -5010,7 +4840,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             <div data-slot="slow">
               <SproutStaticView
                 frame={heavyFrame}
-                catalog={slowTestCatalog}
+                components={slowTestComponents}
                 fallbackText="Plain text summary"
                 scopeSeed="r16_pair_slow"
                 slowCardMs={1_500}
@@ -5054,7 +4884,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.render(
           <SproutStaticView
             frame={heavyFrame}
-            catalog={slowTestCatalog}
+            components={slowTestComponents}
             fallbackText="Plain text summary"
             scopeSeed="r16_pair_slow"
             slowCardMs={1_500}
@@ -5090,7 +4920,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.render(
           <SproutStaticView
             frame={fastFrame}
-            catalog={slowTestCatalog}
+            components={slowTestComponents}
             locale="zh"
             slowPaused
             slowCardMs={1_500}
@@ -5104,7 +4934,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       const paintEvents: Array<{ durationMs: number; phase: "render" | "paint" }> = [];
       const frameHidden: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [{ id: "p2", tag: "p", children: ["Hidden tab paint"] }],
       };
@@ -5112,7 +4941,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.render(
           <SproutStaticView
             frame={frameHidden}
-            catalog={slowTestCatalog}
+            components={slowTestComponents}
             scopeSeed="r16_hidden"
             slowCardMs={1_500}
             onSlowCard={(info) => paintEvents.push(info)}
@@ -5130,7 +4959,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       vis = "visible";
       const framePaintSlow: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [{ id: "p3", tag: "p", children: ["Slow visible paint"] }],
       };
@@ -5138,7 +4966,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
         slowRoot.render(
           <SproutStaticView
             frame={framePaintSlow}
-            catalog={slowTestCatalog}
+            components={slowTestComponents}
             scopeSeed="r16_paint_slow"
             locale="zh"
             slowCardMs={1_500}
@@ -5164,7 +4992,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       // 4e. Author `id="ctl_..."` is stripped on raw frames in `<SproutStaticView>` (never collides with catalog controls)
       const ctlFrame: StaticRenderableFrame = {
         protocolVersion: 2,
-        catalogVersion: TEST_CATALOG.version,
         stateSeq: 0,
         root: [
           {
@@ -5179,7 +5006,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       };
       await act(async () => {
         slowRoot.render(
-          <SproutStaticView frame={ctlFrame} catalog={TEST_CATALOG} scopeSeed="r16_ctl" slowCardMs={0} />,
+          <SproutStaticView frame={ctlFrame} components={TEST_COMPONENTS} scopeSeed="r16_ctl" slowCardMs={0} />,
         );
       });
       const divs = Array.from(slowEl.querySelectorAll("[data-sprout-root] div"));
@@ -5231,7 +5058,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
     document.body.appendChild(el);
     const root = createRoot(el);
 
-    const chunk1HeaderOnly = `export const catalogVersion = "raft-ui@1";\nexport default function LiveStream() {\n  const [n, setN] = useState(1);`;
+    const chunk1HeaderOnly = `export default function LiveStream() {\n  const [n, setN] = useState(1);`;
     const chunk2FirstNode = `${chunk1HeaderOnly}\n  return (\n    <Card title="Live Streaming">\n      <Text>Step 1`;
     const chunk3MoreNodes = `${chunk2FirstNode}</Text>\n      <Text>Step 2: {n}</Text>\n    </Card>\n  );\n}`;
 
@@ -5243,7 +5070,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             messageId="m_stream_prog"
             source={chunk1HeaderOnly}
             streaming
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -5262,7 +5089,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             messageId="m_stream_prog"
             source={chunk2FirstNode}
             streaming
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -5282,7 +5109,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             messageId="m_stream_prog"
             source={chunk3MoreNodes}
             streaming
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -5301,7 +5128,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
             messageId="m_stream_prog"
             source={chunk3MoreNodes}
             streaming={false}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             hydrateMode="eager"
@@ -5336,7 +5163,6 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
       fetchImpl: mockFetch,
     };
     const src = `
-      export const catalogVersion = "raft-ui@1";
       import dbl, { double } from "tiny-calc@1.0.0";
       export default function CalcCard() {
         return <Card title="CDN Result"><Text data-testid="cdn-val">{dbl(6)} / {double(9)}</Text></Card>;
@@ -5349,7 +5175,7 @@ describe("@sprout/react/static & @sprout/react/view V2", () => {
           <SproutView
             messageId="m_r18_cdn"
             source={src}
-            catalog={TEST_CATALOG}
+            components={TEST_COMPONENTS}
             modulePolicy={modulePolicy}
             actor={AUTHOR}
             pool={null}

@@ -16,7 +16,7 @@ import type {
   SproutDeclaration,
   VElement,
   VNode,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
   ViewerSnapshot,
 } from "@sprout/protocol";
 import {
@@ -43,8 +43,7 @@ export interface SelfCheckVisualArtifact {
 export interface SelfCheckSproutOptions {
   readonly source: string;
   readonly manifest?: HostManifest;
-  readonly catalog?: VNodeCatalogPolicy;
-  readonly catalogVersion?: string;
+  readonly components?: ComponentRegistryPolicy;
   readonly actor?: ActorIdentity;
   readonly snapshot?: ViewerSnapshot;
   readonly modulePolicy?: ModulePolicy;
@@ -243,10 +242,8 @@ export async function selfCheckSprout(
 ): Promise<SelfCheckResult> {
   await initEngine();
 
-  const catalog: VNodeCatalogPolicy =
-    options.catalog ?? options.manifest?.catalogPolicy ?? {};
-  const catalogVersion =
-    options.catalogVersion ?? options.manifest?.catalogVersion ?? "open@1";
+  const components: ComponentRegistryPolicy =
+    options.components ?? options.manifest?.components ?? {};
   const actor = options.actor ?? DEFAULT_SELF_CHECK_ACTOR;
 
   let sharedOpsEmitted = 0;
@@ -257,8 +254,7 @@ export async function selfCheckSprout(
   const runtime = new SproutRuntime({
     messageId: "self_check",
     scopeId: "sc_",
-    catalog,
-    catalogVersion,
+    components,
     manifest: options.manifest,
     modulePolicy: options.modulePolicy,
     actor,
@@ -494,7 +490,7 @@ export async function selfCheckSprout(
       ...res.diagnostics,
       ...interactionErrors,
     ];
-    const componentNames = Object.keys(catalog);
+    const componentNames = Object.keys(components);
     const sharedNames = Object.keys(res.declaration.shared);
     const diagnosticText = formatDiagnosticsForAgent(
       {
@@ -506,7 +502,7 @@ export async function selfCheckSprout(
       {
         source: options.source,
         componentNames,
-        catalogPolicy: catalog,
+        components,
         sharedNames,
         docsHint: options.docsHint,
         resubmitHint: options.resubmitHint,

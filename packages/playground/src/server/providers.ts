@@ -10,8 +10,6 @@ import { join } from "node:path";
 import { buildV2AuthoringContract } from "@sprout/core/ax";
 import type { SharedSnapshot } from "@sprout/protocol";
 
-const RAFT_UI_CATALOG_VERSION = "raft-ui@1";
-
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
 export function normalizeDesignSystem(raw: unknown): DesignSystemId {
@@ -108,7 +106,6 @@ const OUTPUT_FORMAT_NOTE = `## Output Format
 When an interactive UI helps the user:
 1. Write **one concise introductory sentence first** (so the user sees immediate streaming output), then open the fenced code block:
 \`\`\`sprout
-export const catalogVersion = "...";
 // Only include \`export const shared = { ... }\` for multi-user persisted state (polls/shared lists/stages); omit it for local \`useState\` tools.
 export default function App() { ... }
 \`\`\`
@@ -122,7 +119,7 @@ export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): str
     return buildV2AuthoringContract({
       allowImports: true,
       componentNames: [...PIKA_COMPONENT_NAMES, ...extraHostComponents],
-      hostNotes: `## Host Design System Convention: Pika (@pika-lab/react, \`catalogVersion = "pika@1"\`)
+      hostNotes: `## Host Design System Convention: Pika (@pika-lab/react)
 This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG (no \`strokeDasharray\`) for everything outside those controls.
 Key Pika props:
 - \`<Card title="..." size="small"|"medium"|"large" embedded?>\`
@@ -147,7 +144,7 @@ ${OUTPUT_FORMAT_NOTE}`,
     return buildV2AuthoringContract({
       allowImports: true,
       componentNames: extraHostComponents,
-      hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG (\`catalogVersion = "open@1"\`)
+      hostNotes: `## Host Design System Convention: Free HTML / CSS / SVG
 No UI control library is registered in this host (only the host visual/security components above). Build crisp, responsive interactive UIs directly with standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, shadows, transitions, \`@keyframes\`, \`var(--sprout-*)\`), inline SVG, plus \`<ECharts>\`, \`<Canvas>\`, and \`<Mermaid>\`.
 
 ${HOST_CAPABILITIES_NOTE}
@@ -159,7 +156,7 @@ ${OUTPUT_FORMAT_NOTE}`,
   return buildV2AuthoringContract({
     allowImports: true,
     componentNames: [...RAFT_UI_COMPONENT_NAMES, ...extraHostComponents],
-    hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui, \`catalogVersion = "${RAFT_UI_CATALOG_VERSION}"\`)
+    hostNotes: `## Host Design System Convention: Raft Design (@botiverse/raft-ui)
 This host directly registers real \`@botiverse/raft-ui\` components via thin passthrough (no wrapper dialect). Use the registered Raft components above for standard controls (Card, Button, Input, Textarea, Checkbox, Switch, Tabs, Badge, Banner, Progress, Table, etc.) and freely combine them with standard allowlisted HTML/CSS Flexbox/Grid, \`<style>\`, inline SVG, plus \`<ECharts>\`, \`<Canvas>\`, and \`<Mermaid>\`.
 
 ${HOST_CAPABILITIES_NOTE}
@@ -171,7 +168,6 @@ ${OUTPUT_FORMAT_NOTE}`,
 const CANNED_POLL_RAFT = `Here is an interactive shared V2 poll styled with **Raft Design** + custom CSS Grid bars:
 
 \`\`\`sprout
-export const catalogVersion = "${RAFT_UI_CATALOG_VERSION}";
 export const shared = {
   vote: {
     kind: "perUser",
@@ -239,7 +235,6 @@ export default function LunchPoll() {
 const CANNED_POLL_PIKA = `Here is an interactive shared V2 poll styled with **Pika** (\`@pika-lab/react\`) components:
 
 \`\`\`sprout
-export const catalogVersion = "pika@1";
 export const shared = {
   vote: {
     kind: "perUser",
@@ -301,7 +296,6 @@ export default function PikaLunchPoll() {
 const CANNED_POLL_OPEN = `Here is an interactive shared V2 poll crafted with **pure HTML & CSS** (no host component library):
 
 \`\`\`sprout
-export const catalogVersion = "open@1";
 export const shared = {
   vote: {
     kind: "perUser",
@@ -402,7 +396,6 @@ export default function MetricsCard() {
 const CANNED_CHECKLIST_RAFT = `Here is a collaborative shared **Release Checklist** with 5-second undoable deletes and real-time progress:
 
 \`\`\`sprout
-export const catalogVersion = "${RAFT_UI_CATALOG_VERSION}";
 export const shared = {
   tasks: {
     kind: "list",
@@ -482,8 +475,6 @@ export default function ReleaseChecklist() {
 const CANNED_SKILL_PICKER = `Here is a **Kaze Skill Recommendation Card** built with allowlisted HTML/CSS Grid + interactive toggles:
 
 \`\`\`sprout
-export const catalogVersion = "open@1";
-
 export default function SkillRecommendations() {
   const skills = [
     { id: "gh-pr", name: "GitHub PR Reviewer", tag: "Engineering", desc: "Inspect diffs, run CI checks, and post structured line reviews." },
@@ -660,7 +651,7 @@ export class OarProvider implements ModelProvider {
   private readonly effort: string | undefined;
   private readonly includeScriptedFallback: boolean;
   private readonly scriptedFallback = new ScriptedProvider(12);
-  private catalog: ModelOption[];
+  private models: ModelOption[];
   private discovered = false;
   private readonly effortLevelsByModel = new Map<string, readonly string[]>();
   private readonly effortUnsupportedModels = new Set<string>();
@@ -679,7 +670,7 @@ export class OarProvider implements ModelProvider {
     this.activeDefaultModel = opts.model;
     this.effort = opts.effort;
     this.includeScriptedFallback = opts.includeScriptedFallback !== false;
-    this.catalog = this.buildFallbackCatalog();
+    this.models = this.buildFallbackModels();
   }
 
   get model(): string {
@@ -855,7 +846,7 @@ export class OarProvider implements ModelProvider {
     await Promise.allSettled(tasks);
   }
 
-  private buildFallbackCatalog(): ModelOption[] {
+  private buildFallbackModels(): ModelOption[] {
     const out: ModelOption[] = [
       {
         id: this.activeDefaultModel,
@@ -871,7 +862,7 @@ export class OarProvider implements ModelProvider {
   }
 
   /**
-   * Probes the installed OAR runtime once at startup to populate the allowlisted model catalog
+   * Probes the installed OAR runtime once at startup to populate the allowlisted model list
    * and resolve any short alias (e.g. `sonnet` -> `claude-sonnet-5-5`).
    */
   async discoverModels(): Promise<readonly ModelOption[]> {
@@ -880,8 +871,8 @@ export class OarProvider implements ModelProvider {
     const install = await this.getInstallation();
     const listed = await runtime.listModels(install);
     if (listed.kind !== "ok" || !Array.isArray(listed.models) || listed.models.length === 0) {
-      this.catalog = this.buildFallbackCatalog();
-      return this.catalog;
+      this.models = this.buildFallbackModels();
+      return this.models;
     }
 
     const byResolved = new Map<string, { option: ModelOption; effortLevels?: readonly string[] }>();
@@ -932,20 +923,20 @@ export class OarProvider implements ModelProvider {
     if (this.includeScriptedFallback) {
       options.push({ id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true });
     }
-    this.catalog = options;
+    this.models = options;
     this.discovered = true;
-    return this.catalog;
+    return this.models;
   }
 
   listModels(): readonly ModelOption[] {
-    return this.catalog;
+    return this.models;
   }
 
   resolveModel(requestedId?: string | null): { provider: string; model: string | null; id: string } | null {
     if (!requestedId) {
       return { id: this.activeDefaultModel, provider: this.name, model: this.activeDefaultModel };
     }
-    const found = this.catalog.find((m) => m.id === requestedId || (m.model !== null && m.model === requestedId));
+    const found = this.models.find((m) => m.id === requestedId || (m.model !== null && m.model === requestedId));
     if (!found) return null;
     return { id: found.id, provider: found.provider, model: found.model };
   }

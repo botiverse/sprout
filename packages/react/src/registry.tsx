@@ -25,15 +25,20 @@ import {
   useState,
 } from "react";
 import type { ComponentType, CSSProperties, ReactNode } from "react";
-import type { VNodeCatalogPolicy, VNodeComponentPolicy } from "@sprout/protocol";
+import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
 import { useSproutView } from "./context";
 import type { SproutViewContextValue } from "./context";
 import { SproutErrorBoundary } from "./SproutFrame";
 import { MAX_HOST_NAME_CHARS, formatHostToken } from "./hostText";
-import type { SproutCatalog, V2ComponentMap } from "./staticTypes";
+import type {
+  RegistryComponentMetadata,
+  SproutComponentRegistry,
+  V2ComponentMap,
+} from "./staticTypes";
+
+export type { RegistryComponentMetadata, SproutComponentRegistry } from "./staticTypes";
 
 const SAFE_COMPONENT_NAME_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
-const SAFE_CATALOG_VERSION_RE = /^[a-zA-Z0-9._/-]+@[1-9]\d*$/;
 const SAFE_SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 
 export interface SproutPortalContentProps {
@@ -449,22 +454,16 @@ export function HostSecretInput({
   );
 }
 
-export const HOST_SECRET_INPUT_POLICY: VNodeComponentPolicy = {
+export const HOST_SECRET_INPUT_RULES: HostComponentRules = {
   $forbidEvents: true,
   $forbidAuthorStyle: true,
   $forbidFormAncestor: true,
-  name: "string",
-  label: "string",
-  placeholder: "string",
-  helperText: "string",
-  required: "boolean",
-  disabled: "boolean",
 };
 
 export function createHostSecretInputEntry(): RegisteredComponentEntry {
   return {
     component: HostSecretInput,
-    policy: HOST_SECRET_INPUT_POLICY,
+    rules: HOST_SECRET_INPUT_RULES,
     trustedSecret: true,
     signature: "name: string, label?: string, placeholder?: string, helperText?: string, required?: boolean",
     description:
@@ -479,8 +478,8 @@ export function createHostSecretInputEntry(): RegisteredComponentEntry {
 export interface RegisteredComponentEntry {
   // oxlint-disable-next-line typescript/no-explicit-any -- Registry wraps arbitrary real React components.
   readonly component: ComponentType<any>;
-  /** Optional policy override merged onto `{ $passthrough: true }` (unless `policy.$passthrough === false`). */
-  readonly policy?: VNodeComponentPolicy;
+  /** Optional structural/security rules (`$slots`, `$children`, `$allowedParents`, `$forbid*`). */
+  readonly rules?: HostComponentRules;
   /** Compact AX prop/event signature shown to the authoring LLM in `HostManifest`. */
   readonly signature?: string;
   /** Optional short 1-line component note for the authoring LLM. */
@@ -502,30 +501,12 @@ export interface RegisteredComponentEntry {
 export type ComponentRegistration = ComponentType<any> | RegisteredComponentEntry;
 
 export interface ComponentRegistryConfig {
-  /** Version string (e.g. `"raft-ui@2"`, `"pika@1"`, `"open@1"`). */
-  readonly version: string;
   /** Map of PascalCase component names to real React components or registration descriptors. */
   readonly components: Readonly<Record<string, ComponentRegistration>>;
   /** When true, automatically registers the trusted `<HostSecretInput>` slot. */
   readonly includeHostSecretInput?: boolean;
   /** Default `isolateErrors` behavior for all registered components (default `false`). */
   readonly isolateErrorsByDefault?: boolean;
-}
-
-export interface RegistryComponentMetadata {
-  readonly signature?: string;
-  readonly description?: string;
-  readonly slots?: readonly string[];
-}
-
-export interface SproutComponentRegistry {
-  readonly version: string;
-  /** Ready-to-pass `SproutCatalog` for `<SproutView catalog={registry.catalog} />`. */
-  readonly catalog: SproutCatalog;
-  /** Compact metadata map ready to embed in `HostManifest.catalog`. */
-  readonly catalogMetadata: Readonly<Record<string, RegistryComponentMetadata>>;
-  /** Formats compact authoring signatures for LLM prompts / `buildHostContract`. */
-  formatSignatures(): string;
 }
 
 function isReactComponentType(value: unknown): boolean {
@@ -552,9 +533,10 @@ export function formatRegistrySignatures(
   source: SproutComponentRegistry | Readonly<Record<string, RegistryComponentMetadata>>,
 ): string {
   const meta =
-    "catalogMetadata" in source &&
+    "rules" in source &&
+    "components" in source &&
     typeof (source as SproutComponentRegistry).formatSignatures === "function"
-      ? (source as SproutComponentRegistry).catalogMetadata
+      ? ((source as SproutComponentRegistry).metadata ?? {})
       : (source as Readonly<Record<string, RegistryComponentMetadata>>);
   const lines: string[] = [];
   for (const [name, info] of Object.entries(meta)) {
@@ -569,18 +551,13 @@ export function formatRegistrySignatures(
 }
 
 /**
- * Creates a thin-passthrough `SproutCatalog` + `HostManifest` metadata directly from real React
+ * Creates a thin-passthrough `SproutComponentRegistry` directly from real React
  * components with zero hand-written prop whitelists or wrapper dialects.
  */
 export function createComponentRegistry(config: ComponentRegistryConfig): SproutComponentRegistry {
-  if (typeof config.version !== "string" || !SAFE_CATALOG_VERSION_RE.test(config.version)) {
-    throw new Error(
-      `Invalid Sprout catalog version "${String(config.version)}": expected "<name>@<positive-int>" (e.g. "raft-ui@1", "pika@1").`,
-    );
-  }
-  const policy: Record<string, VNodeComponentPolicy> = {};
+  const rules: Record<string, HostComponentRules> = {};
   const components: Record<string, ComponentType<Record<string, unknown>>> = {};
-  const catalogMetadata: Record<string, RegistryComponentMetadata> = {};
+  const metadata: Record<string, RegistryComponentMetadata> = {};
 
   const entries: Array<[string, ComponentRegistration]> = Object.entries(config.components);
   if (config.includeHostSecretInput && !Object.hasOwn(config.components, "HostSecretInput")) {
@@ -597,22 +574,21 @@ export function createComponentRegistry(config: ComponentRegistryConfig): Sprout
       ? reg
       : { component: reg };
 
-    const mergedPolicy: Record<string, unknown> = {
-      ...(entry.trustedSecret ? {} : { $passthrough: true }),
-      ...(entry.policy ?? {}),
+    const mergedRules: Record<string, unknown> = {
+      ...(entry.rules ?? {}),
     };
-    if (entry.slots && entry.slots.length > 0 && !mergedPolicy.$slots) {
-      mergedPolicy.$slots = [...entry.slots];
+    if (entry.slots && entry.slots.length > 0 && !mergedRules.$slots) {
+      mergedRules.$slots = [...entry.slots];
     }
-    if (entry.children && entry.children.length > 0 && !mergedPolicy.$children) {
-      mergedPolicy.$children = [...entry.children];
+    if (entry.children && entry.children.length > 0 && !mergedRules.$children) {
+      mergedRules.$children = [...entry.children];
     }
     if (entry.trustedSecret) {
-      mergedPolicy.$forbidEvents = true;
-      mergedPolicy.$forbidAuthorStyle = true;
-      mergedPolicy.$forbidFormAncestor = true;
+      mergedRules.$forbidEvents = true;
+      mergedRules.$forbidAuthorStyle = true;
+      mergedRules.$forbidFormAncestor = true;
     }
-    policy[name] = mergedPolicy as VNodeComponentPolicy;
+    rules[name] = mergedRules as HostComponentRules;
 
     const BaseComp = entry.component;
     const isolate = entry.isolateErrors ?? config.isolateErrorsByDefault === true;
@@ -636,7 +612,7 @@ export function createComponentRegistry(config: ComponentRegistryConfig): Sprout
       components[name] = Wrapped;
     }
 
-    catalogMetadata[name] = {
+    metadata[name] = {
       ...(entry.signature ? { signature: entry.signature } : {}),
       ...(entry.description ? { description: entry.description } : {}),
       ...(entry.slots && entry.slots.length > 0 ? { slots: [...entry.slots] } : {}),
@@ -644,17 +620,12 @@ export function createComponentRegistry(config: ComponentRegistryConfig): Sprout
   }
 
   const componentNames = Object.keys(components);
-  const catalog: SproutCatalog = {
-    version: config.version,
-    policy: policy as VNodeCatalogPolicy,
-    components: components as V2ComponentMap,
-    componentNames,
-  };
 
   return {
-    version: config.version,
-    catalog,
-    catalogMetadata,
-    formatSignatures: () => formatRegistrySignatures(catalogMetadata),
+    rules: rules as ComponentRegistryPolicy,
+    components: components as V2ComponentMap,
+    componentNames,
+    metadata,
+    formatSignatures: () => formatRegistrySignatures(metadata),
   };
 }

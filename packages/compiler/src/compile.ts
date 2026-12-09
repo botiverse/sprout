@@ -28,7 +28,13 @@ export interface CompileSproutResult {
   readonly diagnostics: ExtractDeclarationResult["diagnostics"];
 }
 
-const DECLARATION_NAMES = ["shared", "wake", "fallbackTemplate", "catalogVersion"] as const;
+import { DECLARATION_EXPORT_NAME } from "./constants.js";
+
+const DECLARATION_NAMES = [
+  DECLARATION_EXPORT_NAME.SHARED,
+  DECLARATION_EXPORT_NAME.WAKE,
+  DECLARATION_EXPORT_NAME.FALLBACK_TEMPLATE,
+] as const;
 
 /**
  * Best-effort author-DX advisory check: if a declaration name was exported after the file
@@ -64,10 +70,11 @@ function detectIgnoredPostHeaderExports(
 ): ExtractDiagnostic[] {
   const advisory: ExtractDiagnostic[] = [];
   const extractedPresent = new Set<string>();
-  if (extracted.hasSharedExport) extractedPresent.add("shared");
-  if (extracted.declaration.wake !== undefined) extractedPresent.add("wake");
-  if (extracted.declaration.fallbackTemplate !== undefined) extractedPresent.add("fallbackTemplate");
-  if (extracted.declaration.catalogVersion !== undefined) extractedPresent.add("catalogVersion");
+  if (extracted.hasSharedExport) extractedPresent.add(DECLARATION_EXPORT_NAME.SHARED);
+  if (extracted.declaration.wake !== undefined) extractedPresent.add(DECLARATION_EXPORT_NAME.WAKE);
+  if (extracted.declaration.fallbackTemplate !== undefined) {
+    extractedPresent.add(DECLARATION_EXPORT_NAME.FALLBACK_TEMPLATE);
+  }
 
   for (const name of DECLARATION_NAMES) {
     if (extractedPresent.has(name)) continue;
@@ -95,12 +102,12 @@ function detectIgnoredPostHeaderExports(
 
 /**
  * Extracts and validates static file-header declarations (`shared`, `wake`,
- * `fallbackTemplate`, `catalogVersion`) without executing author code, then
+ * `fallbackTemplate`) without executing author code, then
  * compiles the TSX source strictly.
  *
  * **SINGLE SOURCE OF TRUTH CONTRACT**:
  * `result.declaration` comes exclusively from `extractSproutDeclaration(source)`.
- * Neither the Raft server nor the host runtime ever reads these four fields from the
+ * Neither the Raft server nor the host runtime ever reads these three fields from the
  * executed module's `exports`.
  */
 export function compileSprout(

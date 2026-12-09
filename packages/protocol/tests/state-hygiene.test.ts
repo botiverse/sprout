@@ -28,13 +28,15 @@ import type {
   SharedSchema,
   SharedSnapshot,
   StoredListState,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
 } from "../src/index.js";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Popover: { side: { enum: ["top", "bottom"] }, singleLine: "boolean" },
-  Button: { label: "string" },
-  Text: { weight: { enum: ["regular", "bold"] } },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Popover: {},
+  Button: {},
+  Text: {},
+  Link: {},
 };
 
 describe("fractionalIndex stress & DoS-resistant rebalancing", () => {

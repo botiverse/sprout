@@ -14,10 +14,9 @@ import {
   CONTROLLED_SVG_TAGS,
 } from "@sprout/protocol/vnode";
 import type {
+  ComponentRegistryPolicy,
+  HostComponentRules,
   SproutDeclaration,
-  VNodeCatalogPolicy,
-  VNodeComponentPolicy,
-  VNodePropSchema,
   ViewerCounterState,
   ViewerFieldState,
   ViewerListState,
@@ -34,14 +33,14 @@ import { DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES } from "./types";
 import type { V2SurfaceFrame } from "./vnodeSanitize";
 
 // ---------------------------------------------------------------------------
-// 1. Modular Authoring Contract (B0-B3 + optional +C Host Catalog Delta)
+// 1. Modular Authoring Contract (B0-B3 + optional +C Host Components Delta)
 // ---------------------------------------------------------------------------
 
 export const CONTRACT_V2_B0 = `## Sprout V2 Interactive UI Runtime
 Write one React component: \`export default function Name()\`.
-- No \`import\` statements. React hooks, \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and catalog components are globals.
-- Omit \`export const shared\` for local UIs (\`useState\`; never \`shared=[]\`). Put JSON literals \`shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion\` at the very top of the file.
-- Use HTML, CSS (\`<style>\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline \`<svg>\`, data-URL images, and catalog components; keep \`id\` unique.
+- No \`import\` statements. React hooks, \`useShared(name)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered host components are globals.
+- Omit \`export const shared\` for local UIs (\`useState\`; never \`shared=[]\`). Put JSON literals \`shared\`, \`wake\`, \`fallbackTemplate\` at the very top of the file.
+- Use HTML, CSS (\`<style>\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline \`<svg>\`, data-URL images, and registered host components; keep \`id\` unique.
 - Never use raw \`<canvas>\`/DOM refs, \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, network calls, or remote media/CSS URLs (\`<a href="https://...">\` ok).`;
 
 export const CONTRACT_B1 = `## When to Render UI vs Plain Text
@@ -79,11 +78,10 @@ export interface HostActionSpec {
 
 export interface HostManifest {
   readonly hostId: string;
-  readonly catalogVersion: string;
   readonly whenToUse?: readonly string[];
   readonly whenNotToUse?: readonly string[];
   readonly actions?: Readonly<Record<string, HostActionSpec>>;
-  readonly catalogPolicy?: VNodeCatalogPolicy;
+  readonly components?: ComponentRegistryPolicy;
   readonly componentNames?: readonly string[];
   readonly allowImports?: boolean;
   readonly allowedPackages?: readonly string[];
@@ -101,10 +99,10 @@ export interface AuthoringContractOptions {
   includeHostComm?: boolean;
   /** Include B3 ("Interaction & Host-Owned UI States"). Default: true. */
   includeStylingFloor?: boolean;
-  /** Optional +C host catalog delta (omit or pass [] for pure HTML/CSS/SVG hosts). */
+  /** Optional +C host components list (omit or pass [] for pure HTML/CSS/SVG hosts). */
   componentNames?: readonly string[];
-  /** Optional catalog policy used to generate compact prop/slot signatures in +C. */
-  catalogPolicy?: VNodeCatalogPolicy;
+  /** Optional host component structural rules used to annotate slots/parent constraints in +C. */
+  components?: ComponentRegistryPolicy;
   /** When true, documents host-enabled pure-JS/React package imports instead of banning `import`. */
   allowImports?: boolean;
   /** Append the canonical deterministic workload limits table. Default: false. */
@@ -122,70 +120,56 @@ export interface ContractMetrics {
   estTokens: number;
 }
 
-function formatPropSchemaBrief(schema: VNodePropSchema): string {
-  if (typeof schema === "string") return schema;
-  if ("enum" in schema) return schema.enum.join("|");
-  if ("arrayOf" in schema) return `${schema.arrayOf}[]`;
-  return "any";
-}
-
-function formatComponentSignature(name: string, policy?: VNodeComponentPolicy): string {
-  if (!policy) return name;
-  const props: string[] = [];
-  for (const [k, v] of Object.entries(policy)) {
-    if (k.startsWith("$") || !v || Array.isArray(v) || typeof v === "boolean") continue;
-    props.push(`${k}: ${formatPropSchemaBrief(v as VNodePropSchema)}`);
-  }
+function formatComponentSignature(name: string, rules?: HostComponentRules): string {
+  if (!rules) return name;
   const meta: string[] = [];
-  if (policy.$passthrough) meta.push("...jsonProps");
-  if (Array.isArray(policy.$slots) && policy.$slots.length > 0) {
-    meta.push(`slots: ${policy.$slots.join(", ")}`);
+  if (Array.isArray(rules.$slots) && rules.$slots.length > 0) {
+    meta.push(`slots: ${rules.$slots.join(", ")}`);
   }
-  if (Array.isArray(policy.$parent) && policy.$parent.length > 0) {
-    meta.push(`parent: ${policy.$parent.join("|")}`);
+  if (Array.isArray(rules.$parent) && rules.$parent.length > 0) {
+    meta.push(`parent: ${rules.$parent.join("|")}`);
   }
-  if (Array.isArray(policy.$children) && policy.$children.length > 0) {
-    meta.push(`children: ${policy.$children.join("|")}`);
+  if (Array.isArray(rules.$children) && rules.$children.length > 0) {
+    meta.push(`children: ${rules.$children.join("|")}`);
   }
-  if (policy.$forbidEvents) meta.push("no-events");
-  const inner = [props.join(", "), meta.join("; ")].filter(Boolean).join("; ");
-  return inner ? `${name}(${inner})` : name;
+  if (rules.$forbidEvents) meta.push("no-events");
+  return meta.length > 0 ? `${name}(${meta.join("; ")})` : name;
 }
 
-export function buildHostCatalogDelta(
+export function buildHostComponentsContract(
   componentNames: readonly string[],
-  catalogPolicy?: VNodeCatalogPolicy,
+  components?: ComponentRegistryPolicy,
 ): string {
   const cleaned = componentNames.map((n) => n.trim()).filter(Boolean);
   if (cleaned.length === 0) return "";
-  if (catalogPolicy) {
+  if (components) {
     const lines = cleaned.map((name) =>
-      `- ${formatComponentSignature(name, Object.hasOwn(catalogPolicy, name) ? catalogPolicy[name] : undefined)}`,
+      `- ${formatComponentSignature(name, Object.hasOwn(components, name) ? components[name] : undefined)}`,
     );
-    return `## Registered Catalog Components (Globals, No Imports)
+    return `## Registered Host Components (Globals, No Imports)
 ${lines.join("\n")}
 Prefer these when they fit for native theme & accessibility; freely combine them with standard HTML, CSS, and inline SVG.`;
   }
-  return `## Registered Catalog Components (Globals, No Imports)
+  return `## Registered Host Components (Globals, No Imports)
 ${cleaned.join(", ")}.
 Prefer these when they fit for native theme & accessibility; freely combine them with standard HTML, CSS, and inline SVG.`;
 }
 
 /**
  * Builds a complete, host-driven Reverse Host Manifest authoring contract without
- * hardcoding any chat-only actions (e.g. `host.chat.draft`) or Raft-only components.
+ * hardcoding any chat-only actions (e.g. `host.chat.draft`) or product-specific components.
  */
 export function buildHostContract(manifest: HostManifest): string {
   const sections: string[] = [];
   const importRule = manifest.allowImports
-    ? `- Standard React hooks (\`useState\`, \`useEffect\`, \`useMemo\`, \`useId\`, \`forwardRef\`, \`createContext\`), \`useShared(name)\`, \`useSemanticValue(label, value)\`, \`host\`, and registered catalog components are globals. Pure-JS/React package \`import\`s${manifest.allowedPackages?.length ? ` (allowed: ${manifest.allowedPackages.join(", ")})` : ""} are resolved by the host; browser DOM/Canvas/WebGL packages are not available inside inline QuickJS.`
-    : `- No \`import\` statements. React hooks, \`useShared(name)\`, \`useSemanticValue(label, value)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered catalog components are globals.`;
+    ? `- Standard React hooks (\`useState\`, \`useEffect\`, \`useMemo\`, \`useId\`, \`forwardRef\`, \`createContext\`), \`useShared(name)\`, \`useSemanticValue(label, value)\`, \`host\`, and registered host components are globals. Pure-JS/React package \`import\`s${manifest.allowedPackages?.length ? ` (allowed: ${manifest.allowedPackages.join(", ")})` : ""} are resolved by the host; browser DOM/Canvas/WebGL packages are not available inside inline QuickJS.`
+    : `- No \`import\` statements. React hooks, \`useShared(name)\`, \`useSemanticValue(label, value)\`, \`useChatContext()\`, \`useReducedMotion()\`, \`host\`, and registered host components are globals.`;
 
-  sections.push(`## Sprout V2 Interactive UI Runtime (Host: ${singleLine(manifest.hostId)}, catalog: ${singleLine(manifest.catalogVersion)})
+  sections.push(`## Sprout V2 Interactive UI Runtime (Host: ${singleLine(manifest.hostId)})
 Write one self-contained React component with \`export default function Name()\`.
 ${importRule}
-- Put static declarations (\`export const shared\`, \`wake\`, \`fallbackTemplate\`, \`catalogVersion = "${singleLine(manifest.catalogVersion)}"\`) as JSON literals at the very top of the file (only comments/\`type\`/\`interface\` above).
-- Use standard HTML, CSS (\`<style>\`, inline \`style\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline SVG, inline PNG/JPEG/WebP, and registered catalog components. Prefer \`useId()\` for unique element IDs.
+- Put static declarations (\`export const shared\`, \`wake\`, \`fallbackTemplate\`) as JSON literals at the very top of the file (only comments/\`type\`/\`interface\` above).
+- Use standard HTML, CSS (\`<style>\`, inline \`style\`, Flex/Grid, \`@keyframes\`, \`@container\`/\`@media\`), inline SVG, inline PNG/JPEG/WebP, and registered host components. Prefer \`useId()\` for unique element IDs.
 - Never use \`<script>\`, \`<iframe>\`, \`<dialog>\`, \`<input type="password">\`, \`popover\`, \`dangerouslySetInnerHTML\`, or auto-firing lifecycle handlers (\`onLoad\`, \`onAnimationStart\`, \`onToggle\`).`);
 
   if ((manifest.whenToUse && manifest.whenToUse.length > 0) || (manifest.whenNotToUse && manifest.whenNotToUse.length > 0)) {
@@ -239,9 +223,9 @@ ${importRule}
 
   const compNames =
     manifest.componentNames ??
-    (manifest.catalogPolicy ? Object.keys(manifest.catalogPolicy) : []);
+    (manifest.components ? Object.keys(manifest.components) : []);
   if (compNames.length > 0) {
-    const delta = buildHostCatalogDelta(compNames, manifest.catalogPolicy);
+    const delta = buildHostComponentsContract(compNames, manifest.components);
     if (delta) sections.push(delta);
   }
 
@@ -261,7 +245,7 @@ export function buildV2AuthoringContract(options: AuthoringContractOptions = {})
   const b0 = options.allowImports
     ? CONTRACT_V2_B0.replace(
         /^- No `import`[^\n]*/m,
-        "- Pure-JS/React package `import`s allowed by the host (e.g. `d3-scale`, `d3-shape`, `dayjs`, `lodash-es`) are preloaded from CDN; browser DOM/Canvas/WebGL packages require host-registered components. React hooks, `useShared(name)`, `useSemanticValue(label, value)`, `useChatContext()`, `useReducedMotion()`, `host`, and catalog components are globals.",
+        "- Pure-JS/React package `import`s allowed by the host (e.g. `d3-scale`, `d3-shape`, `dayjs`, `lodash-es`) are preloaded from CDN; browser DOM/Canvas/WebGL packages require host-registered components. React hooks, `useShared(name)`, `useSemanticValue(label, value)`, `useChatContext()`, `useReducedMotion()`, `host`, and registered host components are globals.",
       )
     : CONTRACT_V2_B0;
   const sections: string[] = [b0];
@@ -269,7 +253,7 @@ export function buildV2AuthoringContract(options: AuthoringContractOptions = {})
   if (options.includeHostComm !== false) sections.push(CONTRACT_V2_B2);
   if (options.includeStylingFloor !== false) sections.push(CONTRACT_V2_B3);
   if (options.componentNames && options.componentNames.length > 0) {
-    const delta = buildHostCatalogDelta(options.componentNames, options.catalogPolicy);
+    const delta = buildHostComponentsContract(options.componentNames, options.components);
     if (delta) sections.push(delta);
   }
   if (options.includeLimits) {
@@ -365,8 +349,8 @@ export interface DiagnosticsInput {
 export interface FormatDiagnosticsOptions {
   /** Host-registered component names (ONLY printed when `UNSUPPORTED_COMPONENT` occurs). */
   componentNames?: readonly string[];
-  /** Optional catalog prop policy for per-component prop/enum "Did you mean?" suggestions. */
-  catalogPolicy?: VNodeCatalogPolicy;
+  /** Optional registered host components map for component-aware suggestions. */
+  components?: ComponentRegistryPolicy;
   /** Optional declared shared-state keys for `useShared("typo")` suggestions. */
   sharedNames?: readonly string[];
   /**
@@ -907,7 +891,7 @@ function formatSharedSchemaFix(msg: string): string {
   }
 
   if (/export const sprout\b/i.test(msg)) {
-    return "replace `export const sprout = {...}` with separate top-level `export const shared = {...}`, `wake`, and `catalogVersion` declarations.";
+    return "replace `export const sprout = {...}` with separate top-level `export const shared = {...}`, `wake`, and `fallbackTemplate` declarations.";
   }
 
   if (/^shared:\s*Shared schema must be a plain object/i.test(msg)) {
@@ -984,7 +968,7 @@ function formatSharedSchemaFix(msg: string): string {
   if (/pure JSON-style literal|Computed property|Spread |shorthand properties|static literal/i.test(msg)) {
     return "replace variables, spreads, and expressions in `export const shared` / `wake` with plain JSON literals at the top of the file.";
   }
-  return "declare `export const shared` / `wake` / `fallbackTemplate` / `catalogVersion` as valid plain JSON literals at the very top of the file.";
+  return "declare `export const shared` / `wake` / `fallbackTemplate` as valid plain JSON literals at the very top of the file.";
 }
 
 interface RawDiagEntry {
@@ -1048,7 +1032,7 @@ function formatSingleDiagnostic(
     }
 
     case "DECLARATION_AFTER_HEADER": {
-      return `- [DECLARATION_AFTER_HEADER]${loc} ${singleLine(msg) || "static declaration placed after runtime statements and ignored."}${snippet}\n  Fix: move \`export const shared\`, \`wake\`, \`fallbackTemplate\`, and \`catalogVersion\` to the very top of the file (only comments and \`type\`/\`interface\` declarations may precede them).`;
+      return `- [DECLARATION_AFTER_HEADER]${loc} ${singleLine(msg) || "static declaration placed after runtime statements and ignored."}${snippet}\n  Fix: move \`export const shared\`, \`wake\`, and \`fallbackTemplate\` to the very top of the file (only comments and \`type\`/\`interface\` declarations may precede them).`;
     }
 
     case "RUNTIME_ERROR": {
@@ -1175,7 +1159,7 @@ function formatSingleDiagnostic(
 
       const hasRegisteredComponent = (name: string): boolean =>
         (options.componentNames?.includes(name) === true) ||
-        Boolean(options.catalogPolicy && Object.hasOwn(options.catalogPolicy, name));
+        Boolean(options.components && Object.hasOwn(options.components, name));
 
       const tagMatch = /<([A-Za-z][A-Za-z0-9]*)>/.exec(msg);
       if (tagMatch) {
@@ -1228,7 +1212,7 @@ function formatSingleDiagnostic(
       if (lowerProp === "popover" || lowerProp === "popovertarget" || lowerProp === "popovertargetaction") {
         const hasPopover =
           (options.componentNames?.includes("Popover") === true) ||
-          Boolean(options.catalogPolicy && Object.hasOwn(options.catalogPolicy, "Popover"));
+          Boolean(options.components && Object.hasOwn(options.components, "Popover"));
         const popoverFix = hasPopover
           ? `the \`${prop}\` attribute is not supported in a card; use the \`<Popover>\` component.`
           : `the \`${prop}\` attribute is not supported in a card; render inline disclosure content with \`useState\` or \`<details>\`.`;
@@ -1253,37 +1237,10 @@ function formatSingleDiagnostic(
         return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (non-event function prop).${snippet}\n  Fix: remove function prop \`${prop}\`; only event handlers (\`onClick\`, \`onChange\`, \`onSubmit\`, etc.) may be functions, and pass JSX via children or named slots.`;
       }
 
-      // Lowercase DOM event attribute (e.g. `onclick="..."`) on HTML, SVG, or catalog elements
+      // Lowercase DOM event attribute (e.g. `onclick="..."`) on HTML, SVG, or registered host components
       const eventAlias = JSX_EVENT_ATTR_ALIASES[lowerProp];
       if (eventAlias && eventAlias !== prop) {
         return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${eventAlias}\` and pass a function handler.`;
-      }
-
-      // Catalog component prop & enum suggestions when policy is supplied
-      const compPolicy = options.catalogPolicy?.[tag];
-      if (compPolicy) {
-        const allowedProps = Object.keys(compPolicy).filter((k) => !k.startsWith("$"));
-        if (/undeclared prop|unsupported prop/i.test(msg)) {
-          const catalogCandidates = [...allowedProps, "className", "style"];
-          const htmlAlias = JSX_HTML_ATTR_ALIASES[lowerProp];
-          const cand =
-            (htmlAlias && htmlAlias !== prop && catalogCandidates.includes(htmlAlias) ? htmlAlias : undefined) ??
-            suggestClosest(prop, catalogCandidates);
-          if (cand) {
-            return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: rename \`${prop}\` to \`${cand}\`.`;
-          }
-          const list = allowedProps.length > 0 ? ` Allowed props on <${tag}>: ${allowedProps.join(", ")}.` : "";
-          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}>.${snippet}\n  Fix: remove undeclared prop \`${prop}\`.${list}`;
-        }
-        const propSchema = compPolicy[prop];
-        if (/invalid enum prop/i.test(msg) && propSchema && typeof propSchema === "object" && "enum" in propSchema) {
-          const vals = propSchema.enum.map((v) => `"${v}"`).join(", ");
-          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (invalid enum value).${snippet}\n  Fix: set \`${prop}\` on <${tag}> to one of: ${vals}.`;
-        }
-        const typeMatch = /invalid (string|number|boolean|array) prop/i.exec(msg);
-        if (typeMatch) {
-          return `- [PROP_DROPPED]${loc} "${prop}" dropped on <${tag}> (invalid ${typeMatch[1]} value).${snippet}\n  Fix: pass a valid ${typeMatch[1]} value for \`${prop}\` on <${tag}>.`;
-        }
       }
 
       // HTML / SVG attribute alias & typo suggestions

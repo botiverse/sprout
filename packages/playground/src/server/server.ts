@@ -26,9 +26,9 @@ import {
 } from "@sprout/protocol";
 import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
 import {
+  getPlaygroundComponentRules,
   getPlaygroundHostManifest,
   getPlaygroundModulePolicy,
-  getSelfCheckCatalogForDs,
 } from "../shared/hostConfig";
 import { extractSproutSegment, parseMessageSegments, replaceSproutSegment } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";
@@ -181,11 +181,8 @@ export function projectHistoryForAgent(
         const sem = extractSemanticView(extracted.declaration, agentView, { id: surfaceId });
         parts.push(formatSemanticView(sem));
       } else {
-        const ver =
-          extracted.ok && extracted.declaration.catalogVersion
-            ? extracted.declaration.catalogVersion
-            : (msg.designSystem ?? chat.designSystem);
-        parts.push(`[Interactive UI card ${surfaceId} (${ver})]`);
+        const ds = msg.designSystem ?? chat.designSystem;
+        parts.push(`[Interactive UI card ${surfaceId} (${ds})]`);
       }
     }
     return {
@@ -536,7 +533,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     }
     if (targetIdx === -1) return false;
     const brokenSource = segments[targetIdx]!.content;
-    const { catalog, catalogVersion } = getSelfCheckCatalogForDs(opts.designSystem);
+    const components = getPlaygroundComponentRules(opts.designSystem);
     const modulePolicy = getPlaygroundModulePolicy(opts.designSystem);
     const manifest = getPlaygroundHostManifest(opts.designSystem);
 
@@ -544,8 +541,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     try {
       initialCheck = await selfCheckSprout({
         source: brokenSource,
-        catalog,
-        catalogVersion,
+        components,
         modulePolicy,
         manifest,
         probeInteractions: true,
@@ -611,8 +607,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     try {
       repairedCheck = await selfCheckSprout({
         source: candidateSource,
-        catalog,
-        catalogVersion,
+        components,
         modulePolicy,
         manifest,
         probeInteractions: true,

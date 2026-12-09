@@ -1,38 +1,17 @@
 {
   "protocolVersion": 2,
   "suite": "vnode",
-  "defaultCatalog": {
-    "Card": {
-      "singleLine": "boolean",
-      "href": "url",
-      "tone": { "enum": ["default", "muted", "accent"] }
-    },
-    "Popover": {
-      "side": { "enum": ["top", "bottom", "left", "right"] }
-    },
-    "Button": {
-      "variant": { "enum": ["primary", "secondary", "ghost"] },
-      "icon": { "enum": ["check", "plus", "info"] },
-      "disabled": "boolean"
-    },
-    "Text": {
-      "weight": { "enum": ["regular", "medium", "bold"] },
-      "truncate": "boolean"
-    },
-    "Link": {
-      "href": "url",
-      "label": "string"
-    },
-    "Image": {
-      "src": "url",
-      "alt": "string",
-      "width": "number",
-      "height": "number"
-    }
+  "defaultComponents": {
+    "Card": {},
+    "Popover": {},
+    "Button": {},
+    "Text": {},
+    "Link": {},
+    "Image": {}
   },
   "cases": [
     {
-      "id": "vn-01-valid-catalog-slots-and-controlled-svg",
+      "id": "vn-01-valid-components-slots-and-controlled-svg",
       "tree": {
         "id": "n0",
         "tag": "Card",
@@ -78,10 +57,10 @@
       "expectCodes": ["FORBIDDEN_VNODE_PROP"]
     },
     {
-      "id": "vn-05-reject-undeclared-nested-prop",
-      "tree": { "id": "n0", "tag": "Card", "props": { "meta": { "onClick": "evil()" } } },
+      "id": "vn-05-reject-dangerouslySetInnerHTML-prop",
+      "tree": { "id": "n0", "tag": "Card", "props": { "dangerouslySetInnerHTML": { "__html": "<img onerror=1>" } } },
       "expectOk": false,
-      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+      "expectCodes": ["FORBIDDEN_VNODE_PROP"]
     },
     {
       "id": "vn-06-reject-tag-with-spaces",
@@ -96,7 +75,7 @@
       "expectCodes": ["FORBIDDEN_VNODE_TAG"]
     },
     {
-      "id": "vn-08-reject-unregistered-catalog-component",
+      "id": "vn-08-reject-unregistered-host-component",
       "tree": { "id": "n0", "tag": "Card", "children": [{ "id": "n1", "tag": "UnknownWidget" }] },
       "expectOk": false,
       "expectCodes": ["UNREGISTERED_VNODE_TAG"]
@@ -114,14 +93,14 @@
       "expectCodes": ["UNKNOWN_VNODE_KEY"]
     },
     {
-      "id": "vn-11-reject-missing-catalog",
-      "catalog": null,
+      "id": "vn-11-reject-invalid-component-registry",
+      "components": null,
       "tree": { "id": "n0", "tag": "Card" },
       "expectOk": false,
-      "expectCodes": ["MISSING_VNODE_CATALOG"]
+      "expectCodes": ["INVALID_COMPONENT_REGISTRY"]
     },
     {
-      "id": "vn-12-reject-undeclared-srcSet-and-style",
+      "id": "vn-12-reject-forbidden-srcSet-and-unsafe-style",
       "tree": {
         "id": "n0",
         "tag": "Image",
@@ -132,20 +111,20 @@
         }
       },
       "expectOk": false,
-      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+      "expectCodes": ["UNSAFE_VNODE_URL", "FORBIDDEN_VNODE_PROP", "INVALID_VNODE_PROP_VALUE"]
     },
     {
-      "id": "vn-13-reject-data-url-on-icon-and-href",
+      "id": "vn-13-reject-data-url-on-image-and-href",
       "tree": {
         "id": "n0",
         "tag": "Card",
         "children": [
-          { "id": "n1", "tag": "Button", "props": { "icon": "data:image/svg+xml,<svg/>" } },
+          { "id": "n1", "tag": "Image", "props": { "src": "data:image/svg+xml,<svg/>" } },
           { "id": "n2", "tag": "Link", "props": { "href": "data:text/html,<script>alert(1)</script>" } }
         ]
       },
       "expectOk": false,
-      "expectCodes": ["INVALID_VNODE_PROP_VALUE", "UNSAFE_VNODE_URL"]
+      "expectCodes": ["UNSAFE_VNODE_URL"]
     },
     {
       "id": "vn-14-reject-as-script-and-html-props",
@@ -155,7 +134,7 @@
         "props": { "as": "script", "html": "<img onerror=alert(1)>" }
       },
       "expectOk": false,
-      "expectCodes": ["UNDECLARED_VNODE_PROP"]
+      "expectCodes": ["FORBIDDEN_VNODE_PROP"]
     },
     {
       "id": "vn-15-reject-object-under-url-prop",

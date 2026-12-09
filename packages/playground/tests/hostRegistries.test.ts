@@ -9,9 +9,9 @@ import {
   HOST_VISUAL_COMPONENT_NAMES,
   PIKA_COMPONENT_NAMES,
   RAFT_UI_COMPONENT_NAMES,
+  getPlaygroundComponentRules,
   getPlaygroundHostManifest,
   getPlaygroundModulePolicy,
-  getSelfCheckCatalogForDs,
 } from "../src/shared/hostConfig";
 import { buildSystemPrompt } from "../src/server/providers";
 import {
@@ -19,7 +19,7 @@ import {
   PIKA_REGISTRY,
   PikaSurfaceHost,
   RAFT_UI_REGISTRY,
-  catalogForDesignSystem,
+  registryForDesignSystem,
 } from "../src/web/hostRegistries";
 import { DEMO_SAMPLES } from "../src/web/samples";
 
@@ -30,50 +30,48 @@ const TEST_ACTOR: ActorIdentity = {
   isAgent: false,
 };
 
-describe("@sprout/playground thin-passthrough host registries (no rule-based catalog)", () => {
+describe("@sprout/playground thin-passthrough host component registries", () => {
   beforeAll(async () => {
     await initEngine();
   });
 
-  it("keeps browser createComponentRegistry() catalogs in 1:1 lockstep with server zero-React passthrough policies", () => {
+  it("keeps browser createComponentRegistry() rules in 1:1 lockstep with server zero-React component rules", () => {
     for (const ds of ["pika", "raft-ui", "open"] as const) {
-      const browserCat = catalogForDesignSystem(ds);
-      const serverCat = getSelfCheckCatalogForDs(ds);
-      expect(browserCat.version).toBe(serverCat.catalogVersion);
-      expect([...browserCat.componentNames].sort()).toEqual(Object.keys(serverCat.catalog).sort());
+      const browserReg = registryForDesignSystem(ds);
+      const serverRules = getPlaygroundComponentRules(ds);
+      expect([...browserReg.componentNames].sort()).toEqual(Object.keys(serverRules).sort());
       for (const visual of HOST_VISUAL_COMPONENT_NAMES) {
-        expect(browserCat.componentNames).toContain(visual);
-        expect(serverCat.catalog[visual]?.$passthrough).toBe(true);
+        expect(browserReg.componentNames).toContain(visual);
+        expect(serverRules[visual]).toBeDefined();
       }
-      expect(browserCat.componentNames).toContain("HostSecretInput");
-      expect(serverCat.catalog.HostSecretInput?.$forbidEvents).toBe(true);
-      expect(serverCat.catalog.HostSecretInput?.$forbidFormAncestor).toBe(true);
+      expect(browserReg.componentNames).toContain("HostSecretInput");
+      expect(serverRules.HostSecretInput?.$forbidEvents).toBe(true);
+      expect(serverRules.HostSecretInput?.$forbidFormAncestor).toBe(true);
     }
 
-    // Verify zero hand-written prop enum whitelists: every UI component uses universal $passthrough
     for (const name of PIKA_COMPONENT_NAMES) {
-      expect(PIKA_REGISTRY.catalog.policy[name]?.$passthrough).toBe(true);
+      expect(PIKA_REGISTRY.rules[name]).toBeDefined();
     }
     for (const name of RAFT_UI_COMPONENT_NAMES) {
-      expect(RAFT_UI_REGISTRY.catalog.policy[name]?.$passthrough).toBe(true);
+      expect(RAFT_UI_REGISTRY.rules[name]).toBeDefined();
     }
-    expect(OPEN_REGISTRY.catalog.componentNames).toEqual([
+    expect(OPEN_REGISTRY.componentNames).toEqual([
       ...HOST_VISUAL_COMPONENT_NAMES,
       "HostSecretInput",
     ]);
   });
 
-  it("enforces universal protocol security floor ($passthrough blocks type='password' & forbidden props) while passing real library props freely", () => {
+  it("enforces universal protocol security floor (blocks type='password' & forbidden props) while passing real library props freely", () => {
     const pwdRes = validateVNodeTree(
       { id: "p1", tag: "Input", props: { type: "password", value: "" } },
-      PIKA_REGISTRY.catalog.policy,
+      PIKA_REGISTRY.rules,
     );
     expect(pwdRes.ok).toBe(false);
     expect(pwdRes.diagnostics[0]?.code).toBe("FORBIDDEN_VNODE_PROP");
 
     const asChildRes = validateVNodeTree(
       { id: "p2", tag: "Button", props: { asChild: true } },
-      RAFT_UI_REGISTRY.catalog.policy,
+      RAFT_UI_REGISTRY.rules,
     );
     expect(asChildRes.ok).toBe(false);
     expect(asChildRes.diagnostics[0]?.code).toBe("FORBIDDEN_VNODE_PROP");
@@ -93,23 +91,21 @@ describe("@sprout/playground thin-passthrough host registries (no rule-based cat
           },
         ],
       },
-      PIKA_REGISTRY.catalog.policy,
+      PIKA_REGISTRY.rules,
     );
     expect(realPikaProps.ok).toBe(true);
   });
 
   it("renders Pika, Host <ECharts>, <Canvas>, <Mermaid>, non-collapsing Slider, and submit Button cleanly", () => {
-    const cat = catalogForDesignSystem("pika");
+    const reg = registryForDesignSystem("pika");
     const rt = new SproutRuntime({
       messageId: "host_visuals_ssr",
-      catalog: cat.policy,
-      catalogVersion: cat.version,
+      components: reg.rules,
       actor: TEST_ACTOR,
       pool: null,
     });
     try {
       const res = rt.updateSource(`
-        export const catalogVersion = "pika@1";
         export default function VisualsCheck() {
           return (
             <Card title="Thin Passthrough Check" size="small">
@@ -135,7 +131,7 @@ describe("@sprout/playground thin-passthrough host registries (no rule-based cat
           { themeMode: "dark" },
           createElement(SproutStaticView, {
             frame: res.frame!,
-            catalog: cat,
+            components: reg,
             readOnly: false,
             theme: "dark",
             dispatch: () => {},
@@ -211,11 +207,11 @@ describe("@sprout/playground thin-passthrough host registries (no rule-based cat
     };
 
     for (const sample of DEMO_SAMPLES) {
-      const cat = catalogForDesignSystem(sample.designSystem);
+      expect(sample.source).not.toContain("catalogVersion");
+      const reg = registryForDesignSystem(sample.designSystem);
       const rt = new SproutRuntime({
         messageId: `sample_${sample.id}`,
-        catalog: cat.policy,
-        catalogVersion: cat.version,
+        components: reg.rules,
         actor: TEST_ACTOR,
         pool: null,
       });

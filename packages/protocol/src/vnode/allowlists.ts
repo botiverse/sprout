@@ -9,8 +9,7 @@ export const SVG_GRADIENT_TAGS: ReadonlySet<string> = new Set(["linearGradient",
 export const SVG_PAINT_ATTR_NAMES: readonly string[] = ["fill", "stroke", "stopColor"];
 
 export const VNODE_DIAGNOSTIC_CODE = {
-  MISSING_VNODE_CATALOG: "MISSING_VNODE_CATALOG",
-  INVALID_VNODE_CATALOG: "INVALID_VNODE_CATALOG",
+  INVALID_COMPONENT_REGISTRY: "INVALID_COMPONENT_REGISTRY",
   VNODE_MAX_DEPTH: "VNODE_MAX_DEPTH",
   VNODE_MAX_NODES: "VNODE_MAX_NODES",
   VNODE_MAX_TEXT: "VNODE_MAX_TEXT",
@@ -25,7 +24,6 @@ export const VNODE_DIAGNOSTIC_CODE = {
   FORBIDDEN_VNODE_CHILD: "FORBIDDEN_VNODE_CHILD",
   INVALID_VNODE_PROPS: "INVALID_VNODE_PROPS",
   FORBIDDEN_VNODE_PROP: "FORBIDDEN_VNODE_PROP",
-  UNDECLARED_VNODE_PROP: "UNDECLARED_VNODE_PROP",
   INVALID_VNODE_PROP_VALUE: "INVALID_VNODE_PROP_VALUE",
   INVALID_VNODE_STYLE: "INVALID_VNODE_STYLE",
   UNSAFE_VNODE_URL: "UNSAFE_VNODE_URL",
@@ -375,12 +373,14 @@ export const ALLOWED_SVG_PROPS: ReadonlySet<string> = new Set([
   "aria-hidden",
 ]);
 
-/** Defense-in-depth prop names forbidden everywhere even if misconfigured in a catalog. */
+/** Defense-in-depth prop names forbidden everywhere on HTML, SVG, and registered host components. */
 export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "dangerouslysetinnerhtml",
   "innerhtml",
   "outerhtml",
+  "html",
   "srcdoc",
+  "srcset",
   "formaction",
   "action",
   "nonce",
@@ -398,8 +398,6 @@ export const FORBIDDEN_VNODE_PROPS: ReadonlySet<string> = new Set([
   "render",
   "container",
   "portalprops",
-  "innerhtml",
-  "outerhtml",
 ]);
 
 /**

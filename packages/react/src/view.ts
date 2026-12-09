@@ -22,7 +22,7 @@ export type {
   RejectMessageContext,
 } from "./hostState";
 export {
-  HOST_SECRET_INPUT_POLICY,
+  HOST_SECRET_INPUT_RULES,
   HostSecretInput,
   SproutPortalContent,
   SproutSecretVaultProvider,
@@ -38,10 +38,8 @@ export type {
   ComponentRegistryConfig,
   HostSecretInputProps,
   RegisteredComponentEntry,
-  RegistryComponentMetadata,
   SealedSecretEnvelope,
   SecretFieldMeta,
-  SproutComponentRegistry,
   SproutPortalContentProps,
   SproutSecretVault,
   SproutSecretVaultProviderProps,

@@ -146,7 +146,6 @@ export type SharedSchema = Readonly<Record<string, SharedStateSpec>>;
 
 export interface SproutDeclaration {
   readonly shared: SharedSchema;
-  readonly catalogVersion?: string;
   readonly wake?: readonly WakeRule[];
   readonly fallbackTemplate?: string;
 }
@@ -467,7 +466,7 @@ export type SchemaValidationResult =
   | { readonly ok: false; readonly diagnostics: readonly SchemaDiagnostic[] };
 
 /* -------------------------------------------------------------------------- */
-/* Tier 1 VNode Wire Protocol & Mandatory Catalog Prop Schema                 */
+/* Tier 1 VNode Wire Protocol & Thin-Passthrough Host Component Rules         */
 /* -------------------------------------------------------------------------- */
 
 export type VPropPrimitive = string | number | boolean | null;
@@ -491,23 +490,12 @@ export interface VElement {
   readonly children?: readonly VNode[];
 }
 
-export type VNodePropSchema =
-  | "string"
-  | "number"
-  | "boolean"
-  | "url"
-  | "json"
-  | { readonly enum: readonly string[] }
-  | { readonly arrayOf: "string" | "number" | "boolean" | "json" };
-
-/** Optional structural & security rules placed on a catalog component policy (`$`-prefixed). */
-export interface VNodeComponentRules {
-  /**
-   * When `true`, enables thin-passthrough mode for a host-registered real UI library component:
-   * allows arbitrary non-dangerous JSON-safe props, named VNode slots, sanitized `style`/`className`,
-   * and interaction events, protected by component-agnostic boundary security checks.
-   */
-  readonly $passthrough?: true;
+/**
+ * Optional structural & security constraints placed on a registered host component.
+ * Every registered host component operates in component-agnostic thin-passthrough mode
+ * protected by `@sprout/protocol`'s boundary sanitization; empty `{}` is the standard rule.
+ */
+export interface HostComponentRules {
   /** Allowed immediate parent component tags; component is rejected unless direct parent matches. */
   readonly $parent?: readonly string[];
   /** Allowed ancestor component tags; component is rejected unless a valid ancestor matches. */
@@ -524,17 +512,11 @@ export interface VNodeComponentRules {
   readonly $forbidFormAncestor?: true;
 }
 
-export type VNodeComponentPolicy = Readonly<
-  Record<string, VNodePropSchema | readonly string[] | boolean | undefined>
-> &
-  VNodeComponentRules;
-
-/** Mandatory component catalog declaration mapping ComponentName -> allowed prop schemas & structural rules. */
-export type VNodeCatalogPolicy = Readonly<Record<string, VNodeComponentPolicy>>;
+/** Host-registered component map (`ComponentName -> optional structural security rules`). */
+export type ComponentRegistryPolicy = Readonly<Record<string, HostComponentRules>>;
 
 export interface StaticTreeSnapshot {
   readonly protocolVersion: 2;
-  readonly catalogVersion: string;
   readonly stateSeq: number;
   readonly root: VElement;
   /** Optional binding to the message ID that produced this snapshot (rejects cross-card cache reuse). */

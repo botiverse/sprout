@@ -7,7 +7,7 @@ import {
   CONTRACT_V2_B0,
   DEFAULT_RESUBMIT_HINT,
   buildAuthoringContract,
-  buildHostCatalogDelta,
+  buildHostComponentsContract,
   buildV2AuthoringContract,
   formatDiagnosticsForAgent,
   formatSurfaceInbound,
@@ -16,11 +16,11 @@ import {
   suggestClosest,
 } from "../src/ax";
 import { SproutRuntime, initEngine } from "../src/index";
-import type { ActorIdentity, VNodeCatalogPolicy } from "@sprout/protocol";
+import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout/protocol";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Button: { variant: "string", disabled: "boolean" },
-  Card: { title: "string" },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Button: {},
+  Card: {},
 };
 const TEST_ACTOR: ActorIdentity = {
   actorId: "u_author",
@@ -60,7 +60,7 @@ describe("@sprout/core/ax: buildAuthoringContract", () => {
     expect(noB1).toContain("Shared State & Host Actions");
 
     const withCatalog = buildAuthoringContract({ componentNames: ["Card", "Button", "Input"] });
-    expect(withCatalog).toContain(buildHostCatalogDelta(["Card", "Button", "Input"]));
+    expect(withCatalog).toContain(buildHostComponentsContract(["Card", "Button", "Input"]));
     expect(withCatalog).toContain("Card, Button, Input.");
     expect(base).toContain("very top of the file");
 
@@ -208,7 +208,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     const runtime = new SproutRuntime({
       messageId: "ax_msg",
       scopeId: "ax_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: TEST_ACTOR,
       pool: null,
       budgetMs: 35,
@@ -315,15 +315,15 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(suggestClosest("counters", ["field", "perUser", "set", "list", "counter", "stage"])).toBe("counter");
     expect(suggestClosest("xyz123", ["div", "span", "Button"])).toBeNull();
 
-    const richCatalog: VNodeCatalogPolicy = {
-      Button: { variant: { enum: ["primary", "outline", "ghost"] }, disabled: "boolean" },
-      Card: { title: "string" },
-      Popover: { placement: { enum: ["top", "bottom"] }, $slots: ["trigger", "content"] },
+    const richCatalog: ComponentRegistryPolicy = {
+      Button: {},
+      Card: {},
+      Popover: { $slots: ["trigger", "content"] },
     };
     const runtime = new SproutRuntime({
       messageId: "ax_p1e",
       scopeId: "p1e_",
-      catalog: richCatalog,
+      components: richCatalog,
       actor: TEST_ACTOR,
       pool: null,
     });
@@ -419,7 +419,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
       "      <dialog open>Modal</dialog>",
       '      <input type="password" />',
       '      <div popover="auto">Tip</div>',
-      '      <Button varient="primary" variant="primry">Go</Button>',
+      '      <Button onclick="go()">Go</Button>',
       '      <svg viewBox="0 0 10 10"><path d="M0 0 L10 10" strokeDasharray="4 2" /></svg>',
       '      <div style={{ clipPath: "var(--shape)" }}>Clip</div>',
       "    </div>",
@@ -430,7 +430,7 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     const allowText = formatDiagnosticsForAgent(allowRes, {
       source: allowlistSrc,
       componentNames: Object.keys(richCatalog),
-      catalogPolicy: richCatalog,
+      components: richCatalog,
       maxItems: 10,
       docsHint: "raft manual get sprout",
       resubmitHint: "output the corrected ```sprout component.",
@@ -444,10 +444,8 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
     expect(allowText).toContain('- [PROP_DROPPED] line 6: "popover" dropped on <div>.');
     expect(allowText).toContain('  6 | <div popover="auto">Tip</div>');
     expect(allowText).toContain("  Fix: the `popover` attribute is not supported in a card; use the `<Popover>` component.");
-    expect(allowText).toContain('- [PROP_DROPPED] line 7: "varient" dropped on <Button>.');
-    expect(allowText).toContain("  Fix: rename `varient` to `variant`.");
-    expect(allowText).toContain('- [PROP_DROPPED] line 7: "variant" dropped on <Button> (invalid enum value).');
-    expect(allowText).toContain('"primary", "outline", "ghost"');
+    expect(allowText).toContain('- [PROP_DROPPED] line 7: "onclick" dropped on <Button>.');
+    expect(allowText).toContain("  Fix: rename `onclick` to `onClick` and pass a function handler.");
     expect(allowText).toContain('- [PROP_DROPPED] line 8: "strokeDasharray" dropped on <path>.');
     expect(allowText).toContain("SVG dashed strokes");
     expect(allowText).toContain('- [STYLE_DROPPED] line 9: unsafe CSS value dropped in "clipPath".');
@@ -466,67 +464,62 @@ describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
   });
 
   it("distinguishes ambiguous multi-match heuristic locations (`lines N, M:` with no excerpt) from unique hits", () => {
-    const richCatalog: VNodeCatalogPolicy = {
-      Button: { variant: { enum: ["primary", "outline", "ghost"] } },
+    const richCatalog: ComponentRegistryPolicy = {
+      Button: {},
     };
     const runtime = new SproutRuntime({
       messageId: "ax_ambig",
       scopeId: "amb_",
-      catalog: richCatalog,
+      components: richCatalog,
       actor: TEST_ACTOR,
       pool: null,
     });
 
-    // Two `<Button variant=...>` elements: first is valid (line 5), second is broken (line 6).
+    // Two `<Button type=...>` elements: first is valid (line 5), second is blocked `type="password"` (line 6).
     // Heuristic locator MUST NOT blame line 5 or quote line 5's valid code.
     const multiButtonSrc = [
       "export default function TwoButtons() {",
       "  return (",
       "    <div>",
       "      <dialog open>Modal</dialog>",
-      '      <Button variant="primary">Save</Button>',
-      '      <Button variant="primry">Cancel</Button>',
+      '      <Button type="button">Save</Button>',
+      '      <Button type="password">Cancel</Button>',
       "    </div>",
       "  );",
       "}",
     ].join("\n");
     const out = formatDiagnosticsForAgent(runtime.updateSource(multiButtonSrc), {
       source: multiButtonSrc,
-      catalogPolicy: richCatalog,
+      components: richCatalog,
       resubmitHint: DEFAULT_RESUBMIT_HINT,
     });
-    expect(out).toBe([
-      "Rendered, with changes:",
-      "- [TAG_BLOCKED] line 4: <dialog> stripped (modal dialogs are disallowed).",
-      "  4 | <dialog open>Modal</dialog>",
-      "  Fix: render disclosure content inline inside the card (e.g. `<details>`/`<summary>` or a `useState`-toggled panel).",
-      '- [PROP_DROPPED] lines 5, 6: "variant" dropped on <Button> (invalid enum value).',
-      '  Fix: set `variant` on <Button> to one of: "primary", "outline", "ghost".',
-      "Next: output the corrected ```sprout component.",
-    ].join("\n"));
+    expect(out).toContain("- [TAG_BLOCKED] line 4: <dialog> stripped (modal dialogs are disallowed).");
+    expect(out).toContain("  4 | <dialog open>Modal</dialog>");
+    expect(out).toContain('- [PROP_DROPPED] lines 5, 6: "type" dropped on <Button>');
+    expect(out).not.toContain("5 | <Button");
 
     // More than 4 matches omits candidate line list entirely (no line spam or excerpt)
     const manyButtonsSrc = [
       "export default function ManyButtons() {",
       "  return (",
       "    <div>",
-      '      <Button variant="primary">1</Button>',
-      '      <Button variant="primary">2</Button>',
-      '      <Button variant="primary">3</Button>',
-      '      <Button variant="primary">4</Button>',
-      '      <Button variant="primry">5</Button>',
+      '      <Button type="button">1</Button>',
+      '      <Button type="button">2</Button>',
+      '      <Button type="button">3</Button>',
+      '      <Button type="button">4</Button>',
+      '      <Button type="password">5</Button>',
       "    </div>",
       "  );",
       "}",
     ].join("\n");
     const manyOut = formatDiagnosticsForAgent(runtime.updateSource(manyButtonsSrc), {
       source: manyButtonsSrc,
-      catalogPolicy: richCatalog,
+      components: richCatalog,
     });
     expect(manyOut).toBe([
       "Rendered, with changes:",
-      '- [PROP_DROPPED] "variant" dropped on <Button> (invalid enum value).',
-      '  Fix: set `variant` on <Button> to one of: "primary", "outline", "ghost".',
+      '- [PROP_DROPPED] "type" dropped on <Button>.',
+      "  Fix: omit `dangerouslySetInnerHTML`, `srcDoc`, `formAction`, dangerous URLs, and non-event function props.",
     ].join("\n"));
 
     runtime.dispose();

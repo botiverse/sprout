@@ -377,12 +377,12 @@ export function scanTypeAnnotationUntilEquals(
 
 /**
  * Pure zero-execution static extractor for Sprout V2 header declarations
- * (`shared`, `wake`, `fallbackTemplate`, `catalogVersion`).
+ * (`shared`, `wake`, `fallbackTemplate`).
  *
  * **SINGLE SOURCE OF TRUTH CONTRACT**:
  * - The returned `declaration` is the **sole authoritative source** of `shared`, `wake`,
- *   `fallbackTemplate`, and `catalogVersion` for both the Raft server and host runtime.
- * - Server and host runtime MUST NEVER read these four fields from executed QuickJS/JS
+ *   and `fallbackTemplate` for both the Raft server and host runtime.
+ * - Server and host runtime MUST NEVER read these three fields from executed QuickJS/JS
  *   module `exports` (so post-header mutations like `(shared as any).x = ...` or direct
  *   CommonJS assignments like `exports.shared = ...` have zero effect).
  * - Declarations MUST appear in the **file header prologue**: only comments, `import`

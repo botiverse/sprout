@@ -12,10 +12,10 @@ import {
 } from "../css.js";
 import type { CssShapeBudget } from "../css.js";
 import type {
+  ComponentRegistryPolicy,
+  HostComponentRules,
   SchemaDiagnostic,
   SchemaValidationResult,
-  VNodeCatalogPolicy,
-  VNodeComponentPolicy,
 } from "../types.js";
 import { hasLoneSurrogate, isPlainObject } from "../value.js";
 import { ALLOWED_HTML_TAGS, ALLOWED_VNODE_ELEMENT_KEYS, CONTROLLED_SVG_TAGS, MAX_SVG_USE_EXPANDED, MAX_VNODE_KEYS_PER_MAP, PASCAL_TAG_RE, SAFE_ID_RE, SAFE_SLOT_KEY_RE, TEXT_ONLY_HTML_TAGS, VNODE_DIAGNOSTIC_CODE, VOID_HTML_TAGS, isAllowedVNodeEvent } from './allowlists.js';
@@ -30,17 +30,17 @@ import { validateElementProps } from "./validateProps.js";
 
 export function validateVNodeTree(
   root: unknown,
-  catalog: VNodeCatalogPolicy,
+  components: ComponentRegistryPolicy = {},
   limits: VNodeLimits = {},
 ): SchemaValidationResult {
-  if (!isPlainObject(catalog)) {
+  if (!isPlainObject(components)) {
     return {
       ok: false,
       diagnostics: [
         {
           path: "$",
-          code: VNODE_DIAGNOSTIC_CODE.MISSING_VNODE_CATALOG,
-          message: "An explicit component `catalog` policy is required to validate VNode trees.",
+          code: VNODE_DIAGNOSTIC_CODE.INVALID_COMPONENT_REGISTRY,
+          message: "Component registry must be a plain map of ComponentName -> HostComponentRules.",
         },
       ],
     };
@@ -146,7 +146,7 @@ export function validateVNodeTree(
 
     let isSvgTag = false;
     let isHtmlTag = false;
-    let componentPolicy: VNodeComponentPolicy | null = null;
+    let componentRules: HostComponentRules | null = null;
     let validTagForAncestry: string | null = null;
 
     if (typeof node.tag !== "string" || node.tag.length === 0) {
@@ -188,37 +188,37 @@ export function validateVNodeTree(
           code: VNODE_DIAGNOSTIC_CODE.FORBIDDEN_VNODE_TAG,
           message: `Component "${node.tag}" is not allowed inside <svg>.`,
         });
-      } else if (!Object.hasOwn(catalog, node.tag) || !isPlainObject(catalog[node.tag])) {
+      } else if (!Object.hasOwn(components, node.tag) || !isPlainObject(components[node.tag])) {
         diagnostics.push({
           path: `${path}.tag`,
           code: VNODE_DIAGNOSTIC_CODE.UNREGISTERED_VNODE_TAG,
-          message: `Component "${node.tag}" is not registered in the active catalog.`,
+          message: `Component "${node.tag}" is not registered by the host.`,
         });
       } else {
-        const policy = catalog[node.tag]!;
-        componentPolicy = policy;
+        const rules = components[node.tag]!;
+        componentRules = rules;
         let parentOk = true;
-        if (Array.isArray(policy.$parent)) {
-          if (!parentTag || !policy.$parent.includes(parentTag)) {
+        if (Array.isArray(rules.$parent)) {
+          if (!parentTag || !rules.$parent.includes(parentTag)) {
             parentOk = false;
             diagnostics.push({
               path: `${path}.tag`,
               code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PARENT,
-              message: `Component "${node.tag}" requires a direct parent of: ${policy.$parent.join(", ")}.`,
+              message: `Component "${node.tag}" requires a direct parent of: ${rules.$parent.join(", ")}.`,
             });
           }
         }
-        if (Array.isArray(policy.$ancestor)) {
-          if (!policy.$ancestor.some((req) => ancestors.includes(req))) {
+        if (Array.isArray(rules.$ancestor)) {
+          if (!rules.$ancestor.some((req) => ancestors.includes(req))) {
             parentOk = false;
             diagnostics.push({
               path: `${path}.tag`,
               code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_PARENT,
-              message: `Component "${node.tag}" requires an ancestor of: ${policy.$ancestor.join(", ")}.`,
+              message: `Component "${node.tag}" requires an ancestor of: ${rules.$ancestor.join(", ")}.`,
             });
           }
         }
-        if (policy.$forbidFormAncestor && inForm) {
+        if (rules.$forbidFormAncestor && inForm) {
           parentOk = false;
           diagnostics.push({
             path: `${path}.tag`,
@@ -244,7 +244,7 @@ export function validateVNodeTree(
         path,
         isSvgTag,
         isHtmlTag,
-        componentPolicy,
+        componentRules,
         limits,
         shapeBudget,
         diagnostics,
@@ -255,7 +255,7 @@ export function validateVNodeTree(
     }
 
     if (node.events !== undefined) {
-      if (isSvgTag || node.tag === "style" || componentPolicy?.$forbidEvents) {
+      if (isSvgTag || node.tag === "style" || componentRules?.$forbidEvents) {
         diagnostics.push({
           path: `${path}.events`,
           code: VNODE_DIAGNOSTIC_CODE.FORBIDDEN_VNODE_EVENTS,
@@ -315,10 +315,10 @@ export function validateVNodeTree(
         diagnostics.push({
           path: `${path}.slots`,
           code: VNODE_DIAGNOSTIC_CODE.INVALID_VNODE_SLOTS,
-          message: "`slots` must be a map of slotName -> VNode[] on catalog components.",
+          message: "`slots` must be a map of slotName -> VNode[] on registered host components.",
         });
       } else {
-        const allowedSlots = Array.isArray(componentPolicy?.$slots) ? componentPolicy.$slots : null;
+        const allowedSlots = Array.isArray(componentRules?.$slots) ? componentRules.$slots : null;
         const slotKeys = Object.getOwnPropertyNames(node.slots);
         if (slotKeys.length > MAX_VNODE_KEYS_PER_MAP) {
           diagnostics.push({
@@ -456,8 +456,8 @@ export function validateVNodeTree(
           }
         }
       } else {
-        const allowedChildren = Array.isArray(componentPolicy?.$children)
-          ? componentPolicy.$children
+        const allowedChildren = Array.isArray(componentRules?.$children)
+          ? componentRules.$children
           : null;
         for (let i = 0; i < node.children.length; i++) {
           if (diagnostics.length >= 20 || nodeCount > maxNodes) break;

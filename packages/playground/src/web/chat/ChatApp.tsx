@@ -314,6 +314,7 @@ export function ChatApp({
           label: `#${cardNum} ${name}`,
           designSystem: m.designSystem ?? activeDs,
           source: seg.content,
+          streaming: m.status === "streaming",
           modelLabel: badge?.label ?? null,
           snapshot: activeCardSnapshots?.[surfaceId],
         });

@@ -9,13 +9,13 @@ import {
   MAX_VNODE_KEYS_PER_MAP,
   validateVNodeTree,
 } from "@sprout/protocol";
-import type { ActorIdentity, VElement, VNode, VNodeCatalogPolicy } from "@sprout/protocol";
+import type { ActorIdentity, VElement, VNode, ComponentRegistryPolicy } from "@sprout/protocol";
 import {
   ModuleResolver,
   SPROUT_WORKLOAD_LIMITS,
   SandboxPool,
   SproutRuntime,
-  buildHostCatalogDelta,
+  buildHostComponentsContract,
   buildHostContract,
   checkResolvedResource,
   createSandbox,
@@ -40,14 +40,14 @@ const AUTHOR: ActorIdentity = {
   isAgent: false,
 };
 
-const CATALOG: VNodeCatalogPolicy = {
-  Card: { title: "string" },
-  Button: { variant: { enum: ["primary", "secondary", "ghost"] }, disabled: "boolean" },
-  Popover: { placement: { enum: ["top", "bottom"] }, $slots: ["trigger", "content"] },
-  Map: { center: "string", markers: { arrayOf: "json" }, $passthrough: true },
-  ECharts: { option: "json", height: "number" },
+const CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Button: {},
+  Popover: { $slots: ["trigger", "content"] },
+  Map: {},
+  ECharts: {},
+  Canvas: {},
   HostSecretInput: {
-    label: "string",
     $forbidEvents: true,
     $forbidAuthorStyle: true,
     $forbidFormAncestor: true,
@@ -87,7 +87,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
   it("P0-1 & Issue #33 #2: getter-free mini-budgeted describeError defeats infinite-getter hangs & multi-MB error bombs", () => {
     const rt = new SproutRuntime({
       messageId: "m_p0_1",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       budgetMs: 40,
@@ -132,7 +132,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     // 1. Cumulative Uint8Array allocations blocked under 4 MiB limit
     const rtMem = new SproutRuntime({
       messageId: "m_p0_2a",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       memoryLimit: 4 * 1024 * 1024,
@@ -162,7 +162,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     // 3. Sparse native Array(5e7).join("") rejected immediately (no 725ms freeze!)
     const rtCpu = new SproutRuntime({
       messageId: "m_p0_3",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       maxInterruptTicks: 25,
@@ -193,7 +193,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
   it("P0-4 & P0-7: SES prototype freeze, eval/Function block, cloneSafe isolation, <Map> vs new Map(), and strict-mode var components", () => {
     const rt = new SproutRuntime({
       messageId: "m_p0_4",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });
@@ -239,7 +239,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     const links: string[] = [];
     const rt = new SproutRuntime({
       messageId: "m_p0_5",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       requireTrustedEvents: true,
@@ -312,7 +312,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
   it("P0-6: preserves exact line & column on render() and dispatch() runtime errors", () => {
     const rt = new SproutRuntime({
       messageId: "m_p0_6",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });
@@ -380,9 +380,9 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
     // 3. Background tick() on card B does NOT evict interactive user-touched card A in maxActive=2 pool
     const smallPool = new SandboxPool({ maxActive: 2 });
-    const cardA = new SproutRuntime({ messageId: "a", scopeId: "a_", catalog: CATALOG, actor: AUTHOR, pool: smallPool });
-    const cardB = new SproutRuntime({ messageId: "b", scopeId: "b_", catalog: CATALOG, actor: AUTHOR, pool: smallPool });
-    const cardC = new SproutRuntime({ messageId: "c", scopeId: "c_", catalog: CATALOG, actor: AUTHOR, pool: smallPool });
+    const cardA = new SproutRuntime({ messageId: "a", scopeId: "a_", components: CATALOG, actor: AUTHOR, pool: smallPool });
+    const cardB = new SproutRuntime({ messageId: "b", scopeId: "b_", components: CATALOG, actor: AUTHOR, pool: smallPool });
+    const cardC = new SproutRuntime({ messageId: "c", scopeId: "c_", components: CATALOG, actor: AUTHOR, pool: smallPool });
     const aRes = cardA.updateSource(`
       export default function FormA() {
         const [v, setV] = useState("init");
@@ -408,7 +408,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     cardC.dispose();
 
     // 4. Fragment root (<><style>...</style><div>...</div></>) produces valid StaticTreeSnapshot
-    const fragRt = new SproutRuntime({ messageId: "frag", catalog: CATALOG, actor: AUTHOR, pool: null });
+    const fragRt = new SproutRuntime({ messageId: "frag", components: CATALOG, actor: AUTHOR, pool: null });
     const fragRes = fragRt.updateSource(`
       export default function Styled() {
         return (<><style>{".chip{color:red}"}</style><div className="chip">Styled</div></>);
@@ -433,7 +433,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     let switched = false;
     const envRt = new SproutRuntime({
       messageId: "env",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       callbacks: {
@@ -461,7 +461,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     const logs: string[] = [];
     const rt = new SproutRuntime({
       messageId: "m_react",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       allowImports: true,
@@ -574,7 +574,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     const timerLogs: string[] = [];
     const timerRt = new SproutRuntime({
       messageId: "m_timers",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       reducedMotion: true,
@@ -612,7 +612,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
   it("Issue #33 (#1, #3, #4, #5, #6): failed strict update invalidates sandbox, safe error check, eviction-before-confirm staleFrame, isolated delayed-remove callbacks, and rollback-safe dispose", () => {
     // #1: Failed strict updateSource invalidates sandbox so leaked top-level global does not survive
-    const rt1 = new SproutRuntime({ messageId: "i33_1", catalog: CATALOG, actor: AUTHOR, pool: null });
+    const rt1 = new SproutRuntime({ messageId: "i33_1", components: CATALOG, actor: AUTHOR, pool: null });
     rt1.updateSource(`export default function Good() { return <div>{(globalThis as any).__leak ?? "clean"}</div>; }`);
     const bad = rt1.updateSource(`
       (globalThis as any).__leak = "POLLUTED";
@@ -626,11 +626,11 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
     // #4: Eviction BEFORE confirmSharedOp in same dispatch callback flush still returns staleFrame: true
     const pool4 = new SandboxPool({ maxActive: 1 });
-    const other = new SproutRuntime({ messageId: "other4", scopeId: "o4_", catalog: CATALOG, actor: AUTHOR, pool: pool4 });
+    const other = new SproutRuntime({ messageId: "other4", scopeId: "o4_", components: CATALOG, actor: AUTHOR, pool: pool4 });
     const rt4 = new SproutRuntime({
       messageId: "i33_4",
       scopeId: "m4_",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: pool4,
       callbacks: {
@@ -655,7 +655,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     const queuedOps: string[] = [];
     const rt5 = new SproutRuntime({
       messageId: "i33_5",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       delayedRemoveMs: 5000,
@@ -694,7 +694,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     const flushedOnDispose: unknown[] = [];
     const rt6 = new SproutRuntime({
       messageId: "i33_6",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
       delayedRemoveMs: 5000,
@@ -760,7 +760,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
     const rt = new SproutRuntime({
       messageId: "m_cdn",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });
@@ -833,31 +833,58 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     // 2. Reverse HostManifest (e.g. Kaze skill host — zero hardcoded host.chat.draft!)
     const kazeManifest: HostManifest = {
       hostId: "kaze-desktop",
-      catalogVersion: "kaze@1",
       whenToUse: ["repeatable workflow setup", "interactive skill cards"],
       whenNotToUse: ["one-off factual Q&A"],
       actions: {
         saveSkill: { description: "Persist a skill definition", params: { name: "string" }, maxPerEvent: 1 },
         dismissOffer: { description: "Dismiss the skill suggestion" },
       },
-      catalogPolicy: CATALOG,
+      components: CATALOG,
       includeLimits: true,
     };
     const contract = buildHostContract(kazeManifest);
     expect(contract).toContain("kaze-desktop");
     expect(contract).toContain('host.invoke("saveSkill"');
     expect(contract).not.toContain("host.chat.draft");
-    expect(contract).toContain("Popover(placement: top|bottom; slots: trigger, content)");
+    expect(contract).toContain("Popover(slots: trigger, content)");
     expect(contract).toContain("Deterministic Workload Limits");
-    expect(buildHostCatalogDelta(["Button", "Popover"], CATALOG)).toContain(
-      "Button(variant: primary|secondary|ghost, disabled: boolean)",
+    expect(buildHostComponentsContract(["Button", "Popover"], CATALOG)).toContain(
+      "Popover(slots: trigger, content)",
     );
+
+    // Rich visual JSON prop regression (200-op Canvas draw array must NOT hit PROP_DROPPED)
+    const canvasRt = new SproutRuntime({
+      messageId: "m_canvas_ops",
+      components: CATALOG,
+      actor: AUTHOR,
+      pool: null,
+    });
+    const canvasRes = canvasRt.updateSource(`
+      export default function Constellation() {
+        const ops = Array.from({ length: 200 }, (_, i) => ({
+          op: "circle",
+          x: (i * 17) % 520,
+          y: (i * 29) % 300,
+          r: 3,
+          fill: "#38bdf8",
+          alpha: 0.8,
+        }));
+        return <Canvas width={520} height={300} background="#0b1020" draw={ops} />;
+      }
+    `);
+    expect(canvasRes.error).toBeUndefined();
+    expect(canvasRes.diagnostics).toEqual([]);
+    const canvasEl = findByTag(canvasRes.frame!.root, "Canvas");
+    const drawProp = canvasEl?.props?.draw;
+    expect(Array.isArray(drawProp)).toBe(true);
+    expect(Array.isArray(drawProp) ? drawProp.length : 0).toBe(200);
+    canvasRt.dispose();
 
     // 3. host.invoke enforces manifest allowlist & maxPerEvent
     const invoked: Array<{ action: string; params: unknown }> = [];
     const rt = new SproutRuntime({
       messageId: "m_kaze",
-      catalog: CATALOG,
+      components: CATALOG,
       manifest: kazeManifest,
       actor: AUTHOR,
       pool: null,
@@ -1123,7 +1150,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
   it("SES override mitigation, esmBundleToCjs + 1-hop CDN stubs, pointerMove rect coords, and selfCheckSprout <canvas> detection", async () => {
     const rt = new SproutRuntime({
       messageId: "m_ses_override",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });
@@ -1179,7 +1206,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
     });
     const rtCdn = new SproutRuntime({
       messageId: "m_stub_cdn",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });
@@ -1202,7 +1229,7 @@ describe("@sprout/core hardening, Multi-CDN, Reverse HostManifest, SemanticView 
 
     const rtPtr = new SproutRuntime({
       messageId: "m_ptr_svg",
-      catalog: CATALOG,
+      components: CATALOG,
       actor: AUTHOR,
       pool: null,
     });

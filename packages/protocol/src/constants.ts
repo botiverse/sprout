@@ -6,15 +6,6 @@
 
 export const PROTOCOL_VERSION = 2 as const;
 
-/** Default Raft component catalog version for Tier 1 rendering. */
-export const CATALOG_VERSION = {
-  RAFT_UI_V1: "raft-ui@1",
-  PIKA_V1: "pika@1",
-  OPEN_V1: "open@1",
-} as const;
-
-export const DEFAULT_CATALOG_VERSION = CATALOG_VERSION.RAFT_UI_V1;
-
 /** Closed set of shared-state schema kinds. */
 export const SHARED_STATE_KIND = {
   FIELD: "field",
@@ -108,14 +99,6 @@ export const VIEWER_EVENT_KIND = {
   REDACTED: "redacted",
 } as const;
 
-/** Catalog version comparison outcomes. */
-export const CATALOG_VERSION_RELATION = {
-  MATCH: "match",
-  NEWER: "newer",
-  OLDER: "older",
-  INCOMPATIBLE: "incompatible",
-} as const;
-
 /** Special structural VNode tags and policy markers. */
 export const VNODE_SPECIAL_TAG = {
   ROOT: "Root",
@@ -128,15 +111,6 @@ export const VNODE_SPECIAL_TAG = {
   IMAGE: "img",
   SVG_USE: "use",
   TEXT_CHILD_MARKER: "$text",
-} as const;
-
-/** Bounded JSON prop scalar schema names. */
-export const VNODE_PROP_SCHEMA_KIND = {
-  STRING: "string",
-  NUMBER: "number",
-  BOOLEAN: "boolean",
-  URL: "url",
-  JSON: "json",
 } as const;
 
 /** Maximum number of declared shared states per Sprout message. */

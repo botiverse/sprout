@@ -3,7 +3,6 @@ import {
   ALLOWED_HTML_TAGS,
   ALLOWED_INPUT_TYPES,
   collectVNodeIds,
-  compareCatalogVersions,
   computeSourceHash,
   countCodePoints,
   extractSlotNames,
@@ -20,12 +19,14 @@ import {
   utf8ByteLength,
   validateVNodeTree,
 } from "../src/index.js";
-import type { SharedSchema, VElement, VNodeCatalogPolicy } from "../src/index.js";
+import type { SharedSchema, VElement, ComponentRegistryPolicy } from "../src/index.js";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Popover: { side: { enum: ["top", "bottom"] }, singleLine: "boolean" },
-  Button: { label: "string" },
-  Text: { weight: { enum: ["regular", "bold"] } },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Popover: {},
+  Button: {},
+  Text: {},
+  Link: {},
 };
 
 describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
@@ -87,11 +88,11 @@ describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
     ).toBe(true);
 
     // `$parent`, `$ancestor`, and `$slots` structural policy constraints
-    const constrainedCatalog: VNodeCatalogPolicy = {
+    const constrainedCatalog: ComponentRegistryPolicy = {
       Tabs: {},
       TabsList: { $ancestor: ["Tabs"] },
-      TabsTab: { $parent: ["TabsList"], value: "string" },
-      Tooltip: { $slots: ["trigger"], content: "string" },
+      TabsTab: { $parent: ["TabsList"] },
+      Tooltip: { $slots: ["trigger"] },
       Text: {},
     };
     expect(
@@ -127,11 +128,11 @@ describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
       ).ok,
     ).toBe(false);
 
-    // `$children` restriction, root `<svg transform>` blocking, getter/TOCTOU rejection & version compare
-    const selectPolicy: VNodeCatalogPolicy = {
+    // `$children` restriction, root `<svg transform>` blocking, getter/TOCTOU rejection
+    const selectPolicy: ComponentRegistryPolicy = {
       Select: { $children: ["SelectItem"], $slots: [] },
-      SelectItem: { $parent: ["Select"], value: "string" },
-      Banner: { title: "string" },
+      SelectItem: { $parent: ["Select"] },
+      Banner: {},
     };
     expect(
       validateVNodeTree(
@@ -181,14 +182,6 @@ describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
     expect(validateVNodeTree(nonEnumNode, TEST_CATALOG).ok).toBe(false);
     expect(snapshotVNodeTree(nonEnumNode)).toBeNull();
 
-    expect(compareCatalogVersions("raft-ui@1", "raft-ui@1")).toBe("match");
-    expect(compareCatalogVersions("raft-ui@1.2", "raft-ui@1.5")).toBe("match");
-    expect(compareCatalogVersions("raft-ui@1.5", "raft-ui@1.2")).toBe("newer");
-    expect(compareCatalogVersions("raft-ui@2", "raft-ui@1")).toBe("newer");
-    expect(compareCatalogVersions("raft-ui@0", "raft-ui@1")).toBe("older");
-    expect(compareCatalogVersions("raft-ui@01", "raft-ui@1")).toBe("incompatible");
-    expect(compareCatalogVersions(" raft-ui@1 ", "raft-ui@1")).toBe("incompatible");
-    expect(compareCatalogVersions("other@2", "raft-ui@1")).toBe("incompatible");
     expect(computeSourceHash("export default () => null")).toMatch(/^[0-9a-f]{16}$/);
 
     // Single-read Proxy protection & throwing `getPrototypeOf` in `snapshotVNodeTree`
@@ -216,11 +209,11 @@ describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
     });
     expect(snapshotVNodeTree(throwingProtoProxy)).toBeNull();
 
-    // Round-4 hardening: `$children: ["$text"]`, strict `compareCatalogVersions`, 256-key diagnostics,
+    // Round-4 hardening: `$children: ["$text"]`, 256-key diagnostics,
     // revoked Proxy safety, bounded all-accessor children array, and malformed `renderPlainTextFallback`
-    const textOnlyChildPolicy: VNodeCatalogPolicy = {
+    const textOnlyChildPolicy: ComponentRegistryPolicy = {
       Select: { $children: ["SelectItem"], $slots: [] },
-      SelectItem: { $parent: ["Select"], $children: ["$text"], $slots: [], value: "string" },
+      SelectItem: { $parent: ["Select"], $children: ["$text"], $slots: [] },
       Text: {},
     };
     expect(
@@ -241,14 +234,6 @@ describe("VNode allowlists, SVG ref graph, and Phase 1D security", () => {
         textOnlyChildPolicy,
       ).ok,
     ).toBe(false);
-
-    expect(compareCatalogVersions("raft-ui@1.2", "RAFT-UI@1.2")).toBe("match");
-    expect(compareCatalogVersions("x", "x")).toBe("incompatible");
-    expect(compareCatalogVersions("garbage\u202e", "garbage\u202e")).toBe("incompatible");
-    expect(compareCatalogVersions(["raft-ui@1.2"] as unknown as string, "raft-ui@1.2")).toBe("incompatible");
-    expect(compareCatalogVersions(new String("raft-ui@1.2") as unknown as string, "raft-ui@1.2")).toBe("incompatible");
-    expect(compareCatalogVersions({ toString: () => "raft-ui@1.2" } as unknown as string, "raft-ui@1.2")).toBe("incompatible");
-    expect(compareCatalogVersions("raft-ui@1.2", 5 as unknown as string)).toBe("incompatible");
 
     const bigProps: Record<string, string> = {};
     for (let i = 0; i < 300; i++) bigProps[`k${i}`] = "v";

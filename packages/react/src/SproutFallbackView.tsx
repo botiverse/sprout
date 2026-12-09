@@ -1,24 +1,14 @@
 /**
  * Zero-QuickJS fallback renderer for Path B cold first paint (>1s skeleton only)
- * and unknown `catalogVersion` downgrade (plain-text fallback + update CTA).
+ * and slow-card circuit breaker pauses.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { compareCatalogVersions } from "@sprout/protocol/vnode";
-import type { CatalogVersionComparison } from "@sprout/protocol/vnode";
 import { SproutFrame } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
 import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes";
 
-export { compareCatalogVersions };
-export type { CatalogVersionComparison };
-
 export interface SproutFallbackViewProps {
   readonly fallbackText?: string;
-  readonly unknownCatalogVersion?: boolean;
-  /** Distinguishes newer (requires app update) vs older/incompatible catalog versions. */
-  readonly catalogMismatchKind?: Exclude<CatalogVersionComparison, "match">;
-  readonly requiredCatalogVersion?: string;
-  readonly onUpdateApp?: () => void;
   /** True when the host slow-card circuit breaker paused rendering of the rich card. */
   readonly slowPaused?: boolean;
   readonly onRetrySlow?: () => void;
@@ -39,9 +29,6 @@ export interface SproutFallbackViewProps {
 export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
   const {
     fallbackText,
-    unknownCatalogVersion = false,
-    catalogMismatchKind = "newer",
-    onUpdateApp,
     slowPaused = false,
     onRetrySlow,
     showSkeleton = false,
@@ -49,32 +36,9 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
     footer,
     framed = true,
   } = props;
-  // Per raft-design#1608 & review #9: NEVER render untrusted `catalogVersion` strings into host chrome;
-  // only show "Update App" when the declared version is strictly newer than the host catalog.
   const zh = locale === "zh";
-  const mismatchCopy =
-    catalogMismatchKind === "newer"
-      ? zh
-        ? "更新 App 后才能使用这张卡片。"
-        : "Update the app to use this card."
-      : catalogMismatchKind === "older"
-        ? zh
-          ? "这张卡片的格式过旧，已不再支持。"
-          : "This card uses an older format that isn't supported anymore."
-        : zh
-          ? "当前版本不支持显示这张卡片。"
-          : "This card format isn't supported here.";
 
-  const upgrade = unknownCatalogVersion ? (
-    <div data-sprout-unknown-catalog={catalogMismatchKind} role="status">
-      <span>{mismatchCopy}</span>
-      {catalogMismatchKind === "newer" && onUpdateApp ? (
-        <button type="button" onClick={onUpdateApp}>
-          {zh ? "更新 App" : "Update App"}
-        </button>
-      ) : null}
-    </div>
-  ) : slowPaused ? (
+  const slowBanner = slowPaused ? (
     <div data-sprout-slow-fallback="" role="status">
       <span>
         {zh
@@ -110,7 +74,7 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
     return (
       <>
         {content}
-        {upgrade}
+        {slowBanner}
         {footer}
         {props.transparency}
       </>
@@ -121,9 +85,9 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
     <SproutFrame
       {...props}
       footer={
-        upgrade || footer ? (
+        slowBanner || footer ? (
           <>
-            {upgrade}
+            {slowBanner}
             {footer}
           </>
         ) : undefined

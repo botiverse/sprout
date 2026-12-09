@@ -20,10 +20,11 @@ import {
 } from "@sprout/protocol";
 import type {
   ActorIdentity,
+  ComponentRegistryPolicy,
+  HostComponentRules,
   SharedOpRequest,
   SproutDeclaration,
   VNode,
-  VNodeCatalogPolicy,
 } from "@sprout/protocol";
 import type { CommsExpectation, SurfaceVerificationResult, VerifierMode } from "./types";
 
@@ -75,13 +76,13 @@ const EVAL_RAFT_COMPONENT_NAMES = [
   "Tabs", "TabsList", "TabsPanel", "TabsTab", "Textarea", "HostSecretInput",
 ] as const;
 
-function buildCatalogPolicy(componentNames?: readonly string[]): VNodeCatalogPolicy {
+function buildComponentRules(componentNames?: readonly string[]): ComponentRegistryPolicy {
   if (!componentNames || componentNames.length === 0) return {};
-  const policy: Record<string, { readonly $passthrough: true }> = {};
+  const rules: Record<string, HostComponentRules> = {};
   for (const name of componentNames) {
-    policy[name] = { $passthrough: true };
+    rules[name] = {};
   }
-  return policy;
+  return rules;
 }
 
 function collectFrameSnapshot(frame: V2SurfaceFrame | null): string {
@@ -153,11 +154,10 @@ export async function verifyQuickJS(
   let activeDecl: SproutDeclaration | null = null;
   let runtimeRef: SproutRuntime | null = null;
 
-  const catalog = buildCatalogPolicy(opts.componentNames);
+  const components = buildComponentRules(opts.componentNames);
   const runtime = new SproutRuntime({
     messageId: "eval_qjs",
-    catalog,
-    catalogVersion: opts.componentNames && opts.componentNames.length > 0 ? "raft-ui@1" : "open@1",
+    components,
     actor: EVAL_ACTOR,
     pool: null,
     callbacks: {
@@ -241,7 +241,7 @@ export async function verifyQuickJS(
       { rendered, error: res.error, diagnostics },
       {
         componentNames: opts.componentNames,
-        catalogPolicy: catalog,
+        components,
         sharedNames: Object.keys(res.declaration.shared),
         source,
       },
@@ -383,7 +383,7 @@ export interface SurfaceVerifier {
   verify(
     source: string,
     opts?: {
-      useRaftCatalog?: boolean;
+      useRaftComponents?: boolean;
       comms?: CommsExpectation;
     },
   ): Promise<SurfaceVerificationResult>;
@@ -453,9 +453,9 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
 
   async verify(
     source: string,
-    opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
+    opts: { useRaftComponents?: boolean; comms?: CommsExpectation } = {},
   ): Promise<SurfaceVerificationResult> {
-    const useRaft = Boolean(opts.useRaftCatalog);
+    const useRaft = Boolean(opts.useRaftComponents);
     const comms = opts.comms ?? "none";
     const qjs = await verifyQuickJS(source, {
       componentNames: useRaft ? EVAL_RAFT_COMPONENT_NAMES : [],
@@ -507,7 +507,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
             {
               source: string;
               theme: "light" | "dark";
-              useRaftCatalog: boolean;
+              useRaftComponents: boolean;
               probeInteraction: boolean;
               probeComms: CommsExpectation;
             }
@@ -520,7 +520,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
             {
               source,
               theme,
-              useRaftCatalog: useRaft,
+              useRaftComponents: useRaft,
               probeInteraction: isPrimary,
               probeComms: isPrimary ? comms : "none",
             },
@@ -614,10 +614,10 @@ export class QuickJSSurfaceVerifier implements SurfaceVerifier {
 
   async verify(
     source: string,
-    opts: { useRaftCatalog?: boolean; comms?: CommsExpectation } = {},
+    opts: { useRaftComponents?: boolean; comms?: CommsExpectation } = {},
   ): Promise<SurfaceVerificationResult> {
     const qjs = await verifyQuickJS(source, {
-      componentNames: opts.useRaftCatalog ? EVAL_RAFT_COMPONENT_NAMES : [],
+      componentNames: opts.useRaftComponents ? EVAL_RAFT_COMPONENT_NAMES : [],
     });
     const comms = opts.comms ?? "none";
     const hasOriginDenied = qjs.diagnosticCodes.includes("ORIGIN_DENIED");

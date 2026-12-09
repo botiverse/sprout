@@ -32,7 +32,7 @@ import type {
   SharedSnapshot,
   StageStateSpec,
   StoredListState,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
   ViewerContext,
   ViewerSnapshot,
   WakeRule,
@@ -596,10 +596,10 @@ describe("cross-platform JSON vectors: vnode", () => {
   interface VNodeVectors {
     protocolVersion: number;
     suite: string;
-    defaultCatalog: VNodeCatalogPolicy;
+    defaultComponents: ComponentRegistryPolicy;
     cases: Array<{
       id: string;
-      catalog?: VNodeCatalogPolicy | null;
+      components?: ComponentRegistryPolicy | null;
       tree: unknown;
       expectOk: boolean;
       expectCodes?: string[];
@@ -610,18 +610,18 @@ describe("cross-platform JSON vectors: vnode", () => {
   it("vector root contains only known keys", () => {
     assertOnlyKnownKeys(
       vec,
-      ["protocolVersion", "suite", "defaultCatalog", "cases"],
+      ["protocolVersion", "suite", "defaultComponents", "cases"],
       "vnode",
     );
   });
 
   for (const c of vec.cases) {
     it(c.id, () => {
-      assertOnlyKnownKeys(c, ["id", "catalog", "tree", "expectOk", "expectCodes"], c.id);
-      const catalog = Object.hasOwn(c, "catalog")
-        ? (c.catalog as unknown as VNodeCatalogPolicy)
-        : vec.defaultCatalog;
-      const res = validateVNodeTree(c.tree, catalog);
+      assertOnlyKnownKeys(c, ["id", "components", "tree", "expectOk", "expectCodes"], c.id);
+      const components = Object.hasOwn(c, "components")
+        ? (c.components as unknown as ComponentRegistryPolicy)
+        : vec.defaultComponents;
+      const res = validateVNodeTree(c.tree, components);
       expect(res.ok).toBe(c.expectOk);
       if (!res.ok && c.expectCodes) {
         const codes = res.diagnostics.map((d) => d.code);

@@ -1,45 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import {
-  Avatar,
-  AvatarBadge,
-  AvatarFallback,
-  AvatarImage,
-  Badge,
-  Banner,
-  BannerAction,
-  BannerDescription,
-  BannerTitle,
-  Button,
-  Composer,
-  ComposerActions,
-  ComposerInput,
-  ComposerMeta,
-  ComposerRoot,
-  ComposerSubmit,
-  ComposerToolbar,
-  EmptyState,
-  EmptyStateContent,
-  EmptyStateDescription,
-  EmptyStateIcon,
-  EmptyStateTitle,
-  MessageItem,
-  MessageItemAvatarSlot,
-  MessageItemBody,
-  MessageItemContent,
-  MessageItemHeader,
-  MessageItemInlineStatus,
-  MessageItemSender,
-  MessageItemSenderBadges,
-  MessageItemSenderGroup,
-  MessageItemTime,
-  MessageList,
-  MessageListDateDivider,
-  MessageListNotice,
-  Switch,
-  toast,
-  useTheme,
-} from "@botiverse/raft-ui";
+import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
+import { AttentionDot, Avatar, Banner, Button, Empty, Separator, Switch, Tag, toast } from "@pika-lab/react";
+import type { ThemeMode } from "@pika-lab/react";
 import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
@@ -59,15 +22,15 @@ import { parseMessageSegments } from "../../shared/parseMessage";
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../pikaCatalog";
 import type { DesignSystemId } from "../pikaCatalog";
 import { StickToEnd, formatModelBadge } from "./chatSync";
-import type { ModelBadgeInfo, WireChat, WireMessage } from "./chatSync";
+import type { ModelBadgeInfo, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
 import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
 import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
 const SUGGESTIONS = [
+  "给我生成一个交互式学习斐波那契数列的东西",
   "来个今天要做的事情的事务卡片",
-  "Raft 风格经营数据报表",
   "A lunch poll for the team",
   "Recommend useful Kaze skills",
 ] as const;
@@ -80,11 +43,105 @@ const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-d
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
 const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 
+function CardTargetHost({
+  designSystem,
+  themeMode,
+  children,
+}: {
+  designSystem: DesignSystemId;
+  themeMode: ThemeMode;
+  children: ReactNode;
+}): ReactNode {
+  if (designSystem === "pika") {
+    return <PikaSurfaceHost themeMode={themeMode}>{children}</PikaSurfaceHost>;
+  }
+  if (designSystem === "raft-ui") {
+    return (
+      <RaftThemeProvider defaultMode={themeMode}>
+        <RaftTooltipProvider delay={400}>{children}</RaftTooltipProvider>
+      </RaftThemeProvider>
+    );
+  }
+  return <>{children}</>;
+}
+
+function formatSeconds(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatTimingSummary(timing?: WireMessageTiming): string | null {
+  if (!timing) return null;
+  const parts: string[] = [];
+  if (typeof timing.firstTokenMs === "number") parts.push(`TTFT ${formatSeconds(timing.firstTokenMs)}`);
+  if (typeof timing.firstReasoningMs === "number") parts.push(`thought ${formatSeconds(timing.firstReasoningMs)}`);
+  if (typeof timing.totalMs === "number") parts.push(`total ${formatSeconds(timing.totalMs)}`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function LiveThinkingBlock({
+  reasoning,
+  streaming,
+  hasAnswer,
+  timing,
+  startedAt,
+}: {
+  reasoning?: string;
+  streaming: boolean;
+  hasAnswer: boolean;
+  timing?: WireMessageTiming;
+  startedAt: number;
+}): ReactNode {
+  const [now, setNow] = useState(() => Date.now());
+  const activelyThinking = streaming && !hasAnswer;
+
+  useEffect(() => {
+    if (!activelyThinking) return;
+    const id = setInterval(() => setNow(Date.now()), 200);
+    return () => clearInterval(id);
+  }, [activelyThinking]);
+
+  if (!activelyThinking && !reasoning) return null;
+
+  const elapsedMs = Math.max(0, now - startedAt);
+  const thoughtText = reasoning?.trim() ?? "";
+
+  if (!thoughtText && activelyThinking) {
+    return (
+      <div className="chat-typing" role="status">
+        <span className="chat-typing-dots" aria-hidden>
+          <i />
+          <i />
+          <i />
+        </span>
+        <span className="chat-typing-label">Thinking… {formatSeconds(elapsedMs)}</span>
+      </div>
+    );
+  }
+
+  const label = activelyThinking
+    ? `Thinking… ${formatSeconds(elapsedMs)}`
+    : typeof timing?.firstTokenMs === "number"
+      ? `Thought · TTFT ${formatSeconds(timing.firstTokenMs)}`
+      : "Thought process";
+
+  return (
+    <details className="chat-reasoning" open={activelyThinking} data-active={activelyThinking ? "" : undefined}>
+      <summary>
+        <ChevronIcon width={12} height={12} className="chat-details-chevron" />
+        <span className={activelyThinking ? "chat-typing-label" : undefined}>{label}</span>
+      </summary>
+      <div className="chat-reasoning-body">{thoughtText}</div>
+    </details>
+  );
+}
+
 function SproutCardBlock({
   surfaceId,
   source,
   designSystem,
   modelBadge,
+  timing,
+  themeMode,
   building,
   tolerantStreaming,
   actor,
@@ -98,6 +155,8 @@ function SproutCardBlock({
   source: string;
   designSystem: DesignSystemId;
   modelBadge: ModelBadgeInfo | null;
+  timing?: WireMessageTiming;
+  themeMode: ThemeMode;
   building: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
@@ -111,7 +170,6 @@ function SproutCardBlock({
   const [staticSnap, setStaticSnap] = useState<StaticTreeSnapshot | null>(null);
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [showSnapshot, setShowSnapshot] = useState(false);
-  const { resolvedMode } = useTheme();
   const viewRef = useRef<SproutViewHandle | null>(null);
   const catalog = catalogForDesignSystem(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
@@ -175,12 +233,16 @@ function SproutCardBlock({
         }}
         onDraft={onDraft}
         onOpenLink={onOpenLink}
-        theme={resolvedMode}
+        theme={themeMode}
         label={
           <span className="chat-frame-label">
             <span>Generated interface</span>
             <span>{dsMeta.badge}</span>
-            {building ? <span className="chat-building">Building…</span> : null}
+            {building ? (
+              <span className="chat-building">
+                {frame ? "Updating…" : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
+              </span>
+            ) : null}
           </span>
         }
         onFrame={setFrame}
@@ -197,7 +259,7 @@ function SproutCardBlock({
         frame={staticSnap ? null : frame}
         catalog={catalog}
         readOnly
-        theme={resolvedMode}
+        theme={themeMode}
         label={`Static read-only snapshot · ${dsMeta.badge} (@sprout/react/static)`}
       />
     ) : null;
@@ -209,7 +271,9 @@ function SproutCardBlock({
       data-design-system={designSystem}
       data-testid="sprout-block"
     >
-      {designSystem === "pika" ? <PikaSurfaceHost themeMode={resolvedMode}>{cardNode}</PikaSurfaceHost> : cardNode}
+      <CardTargetHost designSystem={designSystem} themeMode={themeMode}>
+        {cardNode}
+      </CardTargetHost>
       <div className="chat-block-foot">
         <details className="chat-details">
           <summary>
@@ -233,6 +297,12 @@ function SproutCardBlock({
                 <div>
                   <dt>Model</dt>
                   <dd>{modelBadge.detail}</dd>
+                </div>
+              ) : null}
+              {formatTimingSummary(timing) ? (
+                <div>
+                  <dt>Latency</dt>
+                  <dd>{formatTimingSummary(timing)}</dd>
                 </div>
               ) : null}
               <div>
@@ -261,13 +331,13 @@ function SproutCardBlock({
             ) : null}
             {frame ? (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <Button type="button" variant="outline" size="sm" onClick={() => setShowSnapshot((v) => !v)}>
+                <Button attrType="button" secondary size="small" onClick={() => setShowSnapshot((v) => !v)}>
                   {showSnapshot ? "Hide read-only snapshot" : "Preview zero-QuickJS snapshot"}
                 </Button>
                 <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
+                  attrType="button"
+                  quaternary
+                  size="small"
                   onClick={() => {
                     try {
                       sessionStorage.setItem(
@@ -285,7 +355,9 @@ function SproutCardBlock({
               </div>
             ) : null}
             {snapshotNode ? (
-              designSystem === "pika" ? <PikaSurfaceHost themeMode={resolvedMode}>{snapshotNode}</PikaSurfaceHost> : snapshotNode
+              <CardTargetHost designSystem={designSystem} themeMode={themeMode}>
+                {snapshotNode}
+              </CardTargetHost>
             ) : null}
             <div className="chat-codeblock">
               <div className="chat-codeblock-head">
@@ -307,6 +379,7 @@ export interface ChannelPaneProps {
   role: "you" | "mate";
   actorPreset?: "author" | "member" | "guest" | "agent";
   anonymityMode?: AnonymityMode;
+  themeMode: ThemeMode;
   token: string;
   client: PlaygroundClient;
   chat: WireChat | null;
@@ -321,6 +394,7 @@ export function ChannelPane({
   role,
   actorPreset,
   anonymityMode = "hmac_persistent",
+  themeMode,
   token,
   client,
   chat,
@@ -393,7 +467,6 @@ export function ChannelPane({
   const handRef = useRef(0);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
-  // Reset scroll stickiness when switching chats.
   useEffect(() => {
     stickRef.current.stuck = true;
     setAtBottom(true);
@@ -468,10 +541,13 @@ export function ChannelPane({
     handRef.current = Math.max(handRef.current, performance.now() + 700);
   }, []);
 
-  const handleTimelinePointerDown = useCallback((event: { target: EventTarget | null }) => {
-    if (event.target instanceof Node && contentRef.current?.contains(event.target)) return;
-    handRef.current = Infinity;
-    window.addEventListener("pointerup", () => { handRef.current = performance.now() + 700; }, { once: true });
+  const handleTimelinePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const el = listRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (e.clientX >= rect.right - 20) {
+      handRef.current = Math.max(handRef.current, performance.now() + 1200);
+    }
   }, []);
 
   const sendText = useCallback(
@@ -563,9 +639,9 @@ export function ChannelPane({
       ) : null}
 
       <div className="chat-timeline" onPointerDown={handleTimelinePointerDown}>
-        <MessageList
+        <div
           ref={setList}
-          className="h-full"
+          className="chat-scroll"
           onWheel={markReaderScroll}
           onTouchMove={markReaderScroll}
           onKeyDown={markReaderScroll}
@@ -576,44 +652,44 @@ export function ChannelPane({
         >
           <div className="chat-column" ref={setContent}>
             {displayedMessages.length === 0 ? (
-              <EmptyState className="chat-empty">
-                <EmptyStateContent>
-                  <EmptyStateIcon>
-                    <SproutIcon width={24} height={24} />
-                  </EmptyStateIcon>
-                  <EmptyStateTitle>{chat?.title && chat.title !== "New chat" ? chat.title : "Start a new chat"}</EmptyStateTitle>
-                  <EmptyStateDescription>
-                    Ask for any interactive card, dashboard, or mini-tool — Sprout V2 renders safe HTML/CSS/SVG + your chosen host design system right inside the reply.
-                  </EmptyStateDescription>
-                  {onChangeDesignSystem ? (
-                    <div className="chat-empty-ds" role="group" aria-label="Host Design System">
-                      {DS_OPTIONS.map((id) => (
-                        <Button
-                          key={id}
-                          type="button"
-                          size="sm"
-                          variant={designSystem === id ? "default" : "outline"}
-                          data-testid={`empty-ds-${id}`}
-                          onClick={() => onChangeDesignSystem(id)}
-                        >
-                          {DESIGN_SYSTEM_META[id].label}
-                        </Button>
-                      ))}
-                    </div>
-                  ) : null}
-                </EmptyStateContent>
-              </EmptyState>
+              <div className="chat-empty">
+                <Empty
+                  size="large"
+                  icon={<SproutIcon width={28} height={28} />}
+                  title={chat?.title && chat.title !== "New chat" ? chat.title : "Start a new chat"}
+                  description="Ask for any interactive card, dashboard, or mini-tool — Sprout V2 renders safe HTML/CSS/SVG + your chosen host design system right inside the reply."
+                  extra={
+                    onChangeDesignSystem ? (
+                      <div className="chat-empty-ds" role="group" aria-label="Host Design System">
+                        {DS_OPTIONS.map((id) => (
+                          <Button
+                            key={id}
+                            attrType="button"
+                            size="small"
+                            type={designSystem === id ? "primary" : "default"}
+                            secondary={designSystem !== id}
+                            data-testid={`empty-ds-${id}`}
+                            onClick={() => onChangeDesignSystem(id)}
+                          >
+                            {DESIGN_SYSTEM_META[id].label}
+                          </Button>
+                        ))}
+                      </div>
+                    ) : undefined
+                  }
+                />
+              </div>
             ) : (
               <>
-                <div className="chat-start">
-                  <MessageListNotice>Beginning of {chat?.title ?? "chat"}</MessageListNotice>
-                </div>
+                <div className="chat-start">Beginning of {chat?.title ?? "chat"}</div>
                 {firstMsg ? (
-                  <MessageListDateDivider>
+                  <div className="chat-date-divider">
+                    <Separator />
                     <time dateTime={new Date(firstMsg.createdAt).toISOString().slice(0, 10)}>
                       {dayFormat.format(firstMsg.createdAt)}
                     </time>
-                  </MessageListDateDivider>
+                    <Separator />
+                  </div>
                 ) : null}
               </>
             )}
@@ -623,26 +699,28 @@ export function ChannelPane({
                 const name = m.author ?? "You";
                 const initials = name.slice(0, 2).toUpperCase();
                 return (
-                  <MessageItem key={m.id} data-testid="message" data-kind="user">
-                    <MessageItemAvatarSlot>
-                      <Avatar size="md" type="human">
-                        <AvatarFallback>{initials}</AvatarFallback>
+                  <article key={m.id} className="chat-msg" data-testid="message" data-kind="user">
+                    <div className="chat-msg-avatar">
+                      <Avatar round size="medium" className="chat-user-avatar">
+                        {initials}
                       </Avatar>
-                    </MessageItemAvatarSlot>
-                    <MessageItemContent>
-                      <MessageItemHeader>
-                        <MessageItemSenderGroup>
-                          <MessageItemSender>{name}</MessageItemSender>
-                        </MessageItemSenderGroup>
-                        <MessageItemTime dateTime={new Date(m.createdAt).toISOString()} title={fullDate.format(m.createdAt)}>
+                    </div>
+                    <div className="chat-msg-content">
+                      <div className="chat-msg-head">
+                        <span className="chat-msg-sender">{name}</span>
+                        <time
+                          className="chat-msg-time"
+                          dateTime={new Date(m.createdAt).toISOString()}
+                          title={fullDate.format(m.createdAt)}
+                        >
                           {clock.format(m.createdAt)}
-                        </MessageItemTime>
-                      </MessageItemHeader>
-                      <MessageItemBody>
-                        <div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
-                      </MessageItemBody>
-                    </MessageItemContent>
-                  </MessageItem>
+                        </time>
+                      </div>
+                      <div className="chat-msg-body" style={{ whiteSpace: "pre-wrap" }}>
+                        {m.content}
+                      </div>
+                    </div>
+                  </article>
                 );
               }
 
@@ -661,42 +739,57 @@ export function ChannelPane({
                     : null;
 
               return (
-                <MessageItem key={m.id} data-testid="message" data-kind="agent">
-                  <MessageItemAvatarSlot>
-                    <Avatar size="md" type="agent">
-                      <AvatarImage src={AGENT_AVATAR} alt="" />
-                      <AvatarFallback>S</AvatarFallback>
-                      {open ? <AvatarBadge presence="busy" role="img" aria-label="Working" /> : null}
-                    </Avatar>
-                  </MessageItemAvatarSlot>
-                  <MessageItemContent>
-                    <MessageItemHeader>
-                      <MessageItemSenderGroup>
-                        <MessageItemSender>Sprout agent</MessageItemSender>
-                        <MessageItemSenderBadges>
-                          <Badge appearance="outline">agent</Badge>
-                          {msgModelBadge ? (
-                            <Badge
-                              appearance="outline"
-                              className={
-                                msgModelBadge.isMock
-                                  ? "chat-model-badge chat-model-badge--mock"
-                                  : "chat-model-badge"
-                              }
-                              title={msgModelBadge.detail}
-                              data-testid="message-model-badge"
-                            >
-                              {msgModelBadge.label}
-                            </Badge>
-                          ) : null}
-                        </MessageItemSenderBadges>
-                      </MessageItemSenderGroup>
-                      <MessageItemTime dateTime={new Date(m.createdAt).toISOString()} title={fullDate.format(m.createdAt)}>
+                <article key={m.id} className="chat-msg" data-testid="message" data-kind="agent">
+                  <div className="chat-msg-avatar">
+                    {open ? (
+                      <AttentionDot type="warning" size="small" label="Working">
+                        <Avatar round size="medium" src={AGENT_AVATAR} alt="Sprout agent">
+                          S
+                        </Avatar>
+                      </AttentionDot>
+                    ) : (
+                      <Avatar round size="medium" src={AGENT_AVATAR} alt="Sprout agent">
+                        S
+                      </Avatar>
+                    )}
+                  </div>
+                  <div className="chat-msg-content">
+                    <div className="chat-msg-head">
+                      <span className="chat-msg-sender">Sprout agent</span>
+                      <Tag size="tiny" bordered type="default">
+                        agent
+                      </Tag>
+                      {msgModelBadge ? (
+                        <Tag
+                          size="tiny"
+                          bordered
+                          type={msgModelBadge.isMock ? "default" : "primary"}
+                          className={
+                            msgModelBadge.isMock
+                              ? "chat-model-badge chat-model-badge--mock"
+                              : "chat-model-badge"
+                          }
+                          title={msgModelBadge.detail}
+                          data-testid="message-model-badge"
+                        >
+                          {msgModelBadge.label}
+                        </Tag>
+                      ) : null}
+                      <time
+                        className="chat-msg-time"
+                        dateTime={new Date(m.createdAt).toISOString()}
+                        title={fullDate.format(m.createdAt)}
+                      >
                         {clock.format(m.createdAt)}
-                      </MessageItemTime>
-                      {statusWord ? <MessageItemInlineStatus>{statusWord}</MessageItemInlineStatus> : null}
-                    </MessageItemHeader>
-                    <MessageItemBody>
+                      </time>
+                      {!open && typeof m.timing?.firstTokenMs === "number" ? (
+                        <span className="chat-msg-timing" title={formatTimingSummary(m.timing) ?? undefined}>
+                          TTFT {formatSeconds(m.timing.firstTokenMs)}
+                        </span>
+                      ) : null}
+                      {statusWord ? <span className="chat-msg-status">{statusWord}</span> : null}
+                    </div>
+                    <div className="chat-msg-body">
                       <div className="chat-agent-body">
                         {m.actionContext ? (
                           <div className="chat-context">
@@ -707,18 +800,13 @@ export function ChannelPane({
                           </div>
                         ) : null}
 
-                        {open && segments.length === 0 ? (
-                          <div className="chat-typing" role="status">
-                            <span className="chat-typing-dots" aria-hidden>
-                              <i />
-                              <i />
-                              <i />
-                            </span>
-                            <span className="chat-typing-label">
-                              {m.delivery === "oneshot" ? "Working on the whole answer" : "Thinking"}
-                            </span>
-                          </div>
-                        ) : null}
+                        <LiveThinkingBlock
+                          reasoning={m.reasoning}
+                          streaming={open}
+                          hasAnswer={segments.length > 0}
+                          timing={m.timing}
+                          startedAt={m.createdAt}
+                        />
 
                         {segments.map((seg, idx) =>
                           seg.kind === "text" ? (
@@ -737,6 +825,8 @@ export function ChannelPane({
                               source={seg.content}
                               designSystem={m.designSystem ?? "pika"}
                               modelBadge={msgModelBadge}
+                              timing={m.timing}
+                              themeMode={themeMode}
                               building={open && !seg.closed}
                               tolerantStreaming={open}
                               actor={actor}
@@ -780,19 +870,24 @@ export function ChannelPane({
                           </div>
                         ) : null}
                       </div>
-                    </MessageItemBody>
-                  </MessageItemContent>
-                </MessageItem>
+                    </div>
+                  </div>
+                </article>
               );
             })}
             <div className="chat-end" aria-hidden />
           </div>
-        </MessageList>
+        </div>
 
         {!atBottom ? (
           <div className="chat-jump">
-            <Button type="button" variant="outline" size="md" onClick={scrollToEnd}>
-              <ArrowDownIcon width={14} height={14} />
+            <Button
+              attrType="button"
+              round
+              size="small"
+              icon={<ArrowDownIcon width={14} height={14} />}
+              onClick={scrollToEnd}
+            >
               Jump to latest
             </Button>
           </div>
@@ -802,29 +897,34 @@ export function ChannelPane({
       <div className="chat-footer">
         <div className="chat-column">
           {pendingLink ? (
-            <Banner status="info" size="sm" className="chat-linkbar">
-              <BannerTitle>
-                {pendingLink.from === "message" ? "Open this link from the agent's message?" : "An interface wants to open a link"}
-              </BannerTitle>
-              <BannerDescription>
-                <code>{pendingLink.url}</code>
-              </BannerDescription>
-              <BannerAction>
-                <Button type="button" variant="ghost" size="md" onClick={() => setPendingLink(null)}>
-                  Cancel
-                </Button>
-                <Button
-                  type="button"
-                  variant="default"
-                  size="md"
-                  onClick={() => {
-                    window.open(pendingLink.url, "_blank", "noopener,noreferrer");
-                    setPendingLink(null);
-                  }}
-                >
-                  Open in new tab
-                </Button>
-              </BannerAction>
+            <Banner
+              type="info"
+              className="chat-linkbar"
+              title={
+                pendingLink.from === "message"
+                  ? "Open this link from the agent's message?"
+                  : "An interface wants to open a link"
+              }
+              action={
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Button attrType="button" quaternary size="small" onClick={() => setPendingLink(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    attrType="button"
+                    type="primary"
+                    size="small"
+                    onClick={() => {
+                      window.open(pendingLink.url, "_blank", "noopener,noreferrer");
+                      setPendingLink(null);
+                    }}
+                  >
+                    Open in new tab
+                  </Button>
+                </div>
+              }
+            >
+              <code>{pendingLink.url}</code>
             </Banner>
           ) : null}
 
@@ -833,9 +933,9 @@ export function ChannelPane({
               {SUGGESTIONS.map((text) => (
                 <Button
                   key={text}
-                  type="button"
-                  variant="outline"
-                  size="md"
+                  attrType="button"
+                  secondary
+                  size="small"
                   disabled={disabled || busy}
                   onClick={() => void sendText(text)}
                 >
@@ -845,56 +945,62 @@ export function ChannelPane({
             </div>
           ) : null}
 
-          <ComposerRoot
+          <form
+            className="chat-composer"
             onSubmit={(e) => {
               e.preventDefault();
               void sendText(draft);
             }}
           >
-            <Composer>
-              <ComposerInput
-                ref={inputRef}
-                aria-label="Message Sprout"
-                placeholder={
-                  !token
-                    ? "Open the page with its #token=… access link to write here"
-                    : "Message Sprout…"
-                }
-                data-testid="composer-input"
-                value={draft}
-                disabled={disabled}
-                rows={1}
-                onChange={(e) => setDraft(e.currentTarget.value)}
-                onKeyDown={handleKeyDown}
-              />
-              <ComposerToolbar>
-                <ComposerActions>
-                  <label className="chat-switch" title="Stream tokens progressively as the model writes, or wait for the full answer.">
-                    <Switch checked={streaming} onCheckedChange={onStreaming} aria-label="Streaming" />
-                    <span>Streaming</span>
-                  </label>
-                </ComposerActions>
-                <ComposerMeta>
-                  {busy ? (
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="icon-md"
-                      aria-label="Stop the answer"
-                      title="Stop the answer"
-                      onClick={() => void client.stopTurn(chatId)}
-                    >
-                      <StopIcon width={14} height={14} />
-                    </Button>
-                  ) : (
-                    <ComposerSubmit size="icon-md" aria-label="Send" disabled={!canSend}>
-                      <SendIcon />
-                    </ComposerSubmit>
-                  )}
-                </ComposerMeta>
-              </ComposerToolbar>
-            </Composer>
-          </ComposerRoot>
+            <textarea
+              ref={inputRef}
+              className="chat-composer-input"
+              aria-label="Message Sprout"
+              placeholder={
+                !token ? "Open the page with its #token=… access link to write here" : "Message Sprout…"
+              }
+              data-testid="composer-input"
+              value={draft}
+              disabled={disabled}
+              rows={1}
+              onChange={(e) => setDraft(e.currentTarget.value)}
+              onKeyDown={handleKeyDown}
+            />
+            <div className="chat-composer-bar">
+              <label
+                className="chat-switch"
+                title="Stream tokens progressively as the model writes, or wait for the full answer."
+              >
+                <Switch size="small" value={streaming} onUpdateValue={onStreaming} aria-label="Streaming" />
+                <span>Streaming</span>
+              </label>
+              <div className="chat-composer-send">
+                {busy ? (
+                  <Button
+                    attrType="button"
+                    type="error"
+                    secondary
+                    circle
+                    size="small"
+                    aria-label="Stop the answer"
+                    title="Stop the answer"
+                    icon={<StopIcon width={14} height={14} />}
+                    onClick={() => void client.stopTurn(chatId)}
+                  />
+                ) : (
+                  <Button
+                    attrType="submit"
+                    type="primary"
+                    circle
+                    size="small"
+                    aria-label="Send"
+                    disabled={!canSend}
+                    icon={<SendIcon width={14} height={14} />}
+                  />
+                )}
+              </div>
+            </div>
+          </form>
 
           <div className="chat-reason" aria-live="polite">
             {!token ? (

@@ -14,6 +14,7 @@ import {
   applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
+  applyChatReasoning,
   formatModelBadge,
   mergeChatsSnapshot,
   removeChat,
@@ -534,6 +535,8 @@ describe("chatSync & StickToEnd", () => {
       { id: "scripted", label: "Scripted (mock)", provider: "scripted", model: null, mock: true },
     ];
     const requestedLog: (string | null | undefined)[] = [];
+    const releasedChats: string[] = [];
+    let closedCount = 0;
     const multiProvider: ModelProvider = {
       name: "oar:claude",
       model: "claude-sonnet-5-5",
@@ -542,6 +545,12 @@ describe("chatSync & StickToEnd", () => {
         if (!req) return { id: "claude-sonnet-5-5", provider: "oar:claude", model: "claude-sonnet-5-5" };
         const found = models.find((m) => m.id === req || m.model === req);
         return found ? { id: found.id, provider: found.provider, model: found.model } : null;
+      },
+      releaseChat: (id) => {
+        releasedChats.push(id);
+      },
+      close: async () => {
+        closedCount += 1;
       },
       async runTurn(ctx: TurnContext) {
         requestedLog.push(ctx.requestedModel);
@@ -552,6 +561,7 @@ describe("chatSync & StickToEnd", () => {
           return;
         }
         ctx.onModelResolved?.({ provider: "oar:claude", model: `${ctx.requestedModel ?? "claude-sonnet-5-5"}-resolved` });
+        ctx.onReasoning?.("Planning interactive card...");
         ctx.onChunk("Live model answer");
       },
     };
@@ -618,9 +628,33 @@ describe("chatSync & StickToEnd", () => {
       expect(assistants).toHaveLength(2);
       expect(assistants[0]!.provider).toBe("oar:claude");
       expect(assistants[0]!.model).toBe("claude-opus-5-5-resolved");
+      expect(assistants[0]!.reasoning).toBe("Planning interactive card...");
+      expect(typeof assistants[0]!.timing?.firstReasoningMs).toBe("number");
+      expect(typeof assistants[0]!.timing?.firstTokenMs).toBe("number");
+      expect(typeof assistants[0]!.timing?.totalMs).toBe("number");
       expect(assistants[1]!.provider).toBe("scripted");
       expect(assistants[1]!.model).toBeNull();
       expect(requestedLog).toEqual(["claude-opus-5-5", "scripted"]);
+
+      // Verify reasoning offset deduplication helper.
+      const baseChats: WireChat[] = [
+        {
+          id: "c1",
+          title: "t",
+          designSystem: "pika",
+          messages: [{ id: "m1", role: "assistant", content: "", streaming: true, status: "streaming", createdAt: 1 }],
+          cardSnapshots: {},
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ];
+      const r1 = applyChatReasoning(baseChats, "c1", "m1", "Plan ", 0);
+      const r2 = applyChatReasoning(r1, "c1", "m1", "an UI", 2);
+      expect(r2[0]!.messages[0]!.reasoning).toBe("Plan UI");
+
+      // Verify deleting a chat invokes provider.releaseChat(chatId).
+      await fetch(`${url}/api/chats/${chatId}`, { method: "DELETE", headers });
+      expect(releasedChats).toEqual([chatId]);
 
       // Verify OAR locked-down flags never bypass permissions and strip all built-in tools.
       expect(OAR_CLAUDE_LOCKED_LAUNCH_ARGS).toEqual(["--permission-mode", "dontAsk", "--tools", ""]);
@@ -640,6 +674,7 @@ describe("chatSync & StickToEnd", () => {
       expect(formatModelBadge(null, null)).toBeNull();
     } finally {
       await server.close();
+      expect(closedCount).toBe(1);
     }
   });
 });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ThemeProvider, TooltipProvider } from "@botiverse/raft-ui";
+import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
+import { ConfigProvider, defaultTheme } from "@pika-lab/react";
 import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { compileSprout } from "@sprout/compiler";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
@@ -33,7 +34,7 @@ import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "./p
 import type { DesignSystemId } from "./pikaCatalog";
 import { DEMO_SAMPLES } from "./samples";
 
-const DS_OPTIONS: readonly DesignSystemId[] = ["raft-ui", "pika", "open"];
+const DS_OPTIONS: readonly DesignSystemId[] = ["pika", "raft-ui", "open"];
 const VIEWPORT_PRESETS: readonly { id: string; label: string; width: string }[] = [
   { id: "narrow", label: "320px", width: "320px" },
   { id: "mobile", label: "390px", width: "390px" },
@@ -441,9 +442,10 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
     ) : null;
 
   return (
-    <ThemeProvider mode={theme}>
-      <TooltipProvider delay={400}>
-        <div className="app" data-theme={theme}>
+    <ConfigProvider theme={defaultTheme} themeMode={theme}>
+      <RaftThemeProvider defaultMode={theme}>
+        <RaftTooltipProvider delay={400}>
+          <div className="app" data-theme={theme}>
           <header className="topbar">
             <div className="brand">
               <a href={chatHref} style={{ color: "inherit", textDecoration: "none", fontSize: 13, fontWeight: 600 }}>
@@ -762,8 +764,9 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
               ) : null}
             </section>
           </main>
-        </div>
-      </TooltipProvider>
-    </ThemeProvider>
+          </div>
+        </RaftTooltipProvider>
+      </RaftThemeProvider>
+    </ConfigProvider>
   );
 }

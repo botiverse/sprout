@@ -55,6 +55,7 @@ export interface WakeTurnContext {
 }
 
 export interface TurnContext {
+  chatId?: string;
   messages: readonly ProviderMessage[];
   cardSnapshots: Readonly<Record<string, SharedSnapshot>>;
   designSystem: DesignSystemId;
@@ -63,6 +64,8 @@ export interface TurnContext {
   wake?: WakeTurnContext;
   signal: AbortSignal;
   onChunk(text: string): void;
+  /** Optional callback for live model reasoning/thinking deltas streamed prior to answer tokens. */
+  onReasoning?(text: string): void;
   /** Invoked once the underlying runtime confirms the active provider & model id. */
   onModelResolved?(info: { provider: string; model: string | null }): void;
 }
@@ -75,6 +78,10 @@ export interface ModelProvider {
   /** Validate and resolve a requested model option id; returns null if unsupported. */
   resolveModel?(requestedId?: string | null): { provider: string; model: string | null; id: string } | null;
   runTurn(ctx: TurnContext): Promise<void>;
+  /** Optional hook invoked when a chat is deleted so providers can release pooled sessions. */
+  releaseChat?(chatId: string): void;
+  /** Optional cleanup hook invoked on server shutdown. */
+  close?(): Promise<void>;
 }
 
 export const PIKA_COMPONENT_NAMES = [
@@ -87,12 +94,14 @@ export const PIKA_COMPONENT_NAMES = [
 ] as const;
 
 const OUTPUT_FORMAT_NOTE = `## Output Format
-When an interactive UI helps the user, wrap your React component in a fenced code block:
+When an interactive UI helps the user:
+1. Write **one concise introductory sentence first** (so the user sees immediate streaming output), then open the fenced code block:
 \`\`\`sprout
 export const catalogVersion = "...";
 export const shared = { ... }; // optional declarative shared state
 export default function App() { ... }
 \`\`\`
+2. Keep the component concise, clean, and well-structured (~80–160 lines; avoid verbose boilerplate CSS or huge static tables so it streams and compiles quickly).
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {
@@ -584,6 +593,22 @@ export class AnthropicProvider implements ModelProvider {
   }
 }
 
+const OAR_SESSION_IDLE_TTL_MS = 5 * 60_000;
+const OAR_MAX_POOLED_CHAT_SESSIONS = 4;
+
+interface PooledOarSession {
+  readonly key: string;
+  readonly model: string;
+  readonly designSystem: DesignSystemId;
+  readonly cwd: string;
+  readonly session: import("@botiverse/oar").Session;
+  reportedModel: string | null;
+  lastSnapshotDigest: string;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  lastUsedAt: number;
+  inUse: boolean;
+}
+
 export interface OarProviderOptions {
   readonly model: string;
   readonly runtimeName?: "claude" | "antigravity";
@@ -602,6 +627,13 @@ export class OarProvider implements ModelProvider {
   private catalog: ModelOption[];
   private discovered = false;
   private readonly effortLevelsByModel = new Map<string, readonly string[]>();
+  private readonly effortUnsupportedModels = new Set<string>();
+  private cachedOarPromise: Promise<typeof import("@botiverse/oar")> | null = null;
+  private cachedInstallPromise: Promise<import("@botiverse/oar").AvailableInstallation> | null = null;
+  private readonly chatSessions = new Map<string, PooledOarSession>();
+  private warmStandby: PooledOarSession | null = null;
+  private warmingKey: string | null = null;
+  private closed = false;
 
   constructor(modelOrOptions: string | OarProviderOptions, runtimeName: "claude" | "antigravity" = "claude") {
     const opts: OarProviderOptions =
@@ -616,6 +648,175 @@ export class OarProvider implements ModelProvider {
 
   get model(): string {
     return this.activeDefaultModel;
+  }
+
+  private async loadOar(): Promise<typeof import("@botiverse/oar")> {
+    if (!this.cachedOarPromise) {
+      this.cachedOarPromise = import("@botiverse/oar");
+    }
+    return this.cachedOarPromise;
+  }
+
+  private async getInstallation(): Promise<import("@botiverse/oar").AvailableInstallation> {
+    if (!this.cachedInstallPromise) {
+      this.cachedInstallPromise = (async () => {
+        const oar = await this.loadOar();
+        const runtime = this.runtimeName === "antigravity" ? oar.antigravityRuntime : oar.claudeRuntime;
+        const install = await runtime.installation();
+        if (install.kind !== "available") {
+          this.cachedInstallPromise = null;
+          throw new Error(`OAR runtime "${this.runtimeName}" unavailable`);
+        }
+        return install;
+      })();
+    }
+    return this.cachedInstallPromise;
+  }
+
+  private sessionKey(model: string, designSystem: DesignSystemId): string {
+    return `${this.runtimeName}:${model}:${designSystem}`;
+  }
+
+  private async disposePooled(pooled: PooledOarSession): Promise<void> {
+    if (pooled.idleTimer !== null) {
+      clearTimeout(pooled.idleTimer);
+      pooled.idleTimer = null;
+    }
+    await pooled.session.dispose().catch(() => {});
+    rmSync(pooled.cwd, { recursive: true, force: true });
+  }
+
+  private armIdleTimer(pooled: PooledOarSession, onExpire: () => void): void {
+    if (pooled.idleTimer !== null) clearTimeout(pooled.idleTimer);
+    pooled.idleTimer = setTimeout(() => {
+      if (pooled.inUse) return;
+      onExpire();
+      void this.disposePooled(pooled);
+    }, OAR_SESSION_IDLE_TTL_MS);
+    pooled.idleTimer.unref?.();
+  }
+
+  private async openFreshSession(model: string, designSystem: DesignSystemId): Promise<PooledOarSession> {
+    const oar = await this.loadOar();
+    const install = await this.getInstallation();
+    const systemPrompt = buildSystemPrompt(designSystem);
+    // P0-18: Run OAR in an isolated empty temp directory so repo files are never exposed.
+    const isolatedCwd = mkdtempSync(join(tmpdir(), "sprout-oar-"));
+
+    const shouldTryEffort = (): string | undefined => {
+      if (!this.effort || this.effortUnsupportedModels.has(model)) return undefined;
+      if (this.runtimeName === "antigravity") {
+        // OAR's antigravityListModels only populates effortLevels for the account's default model;
+        // other Gemini 4 models (hydrogen, carbon) also support `effort: "low"`. Try it and cache refusal.
+        return this.effort;
+      }
+      const supportedEfforts = this.effortLevelsByModel.get(model);
+      return !this.discovered || supportedEfforts?.includes(this.effort) ? this.effort : undefined;
+    };
+
+    const launchWithEffort = async (effort: string | undefined) =>
+      this.runtimeName === "claude"
+        ? oar.claudeRuntime.session(install, {
+            model,
+            cwd: isolatedCwd,
+            userConfiguration: "exclude",
+            systemPrompt,
+            launchArgs: [...OAR_CLAUDE_LOCKED_LAUNCH_ARGS],
+            ...(effort ? { effort } : {}),
+          })
+        : oar.antigravityRuntime.session(install, {
+            model,
+            cwd: isolatedCwd,
+            appendSystemPrompt: `${systemPrompt}\n\n${OAR_NO_TOOLS_GUARD_TEXT}`,
+            launchArgs: [...OAR_ANTIGRAVITY_SANDBOX_LAUNCH_ARGS],
+            ...(effort ? { effort } : {}),
+          });
+
+    const requestedEffort = shouldTryEffort();
+    let session: import("@botiverse/oar").Session;
+    try {
+      session = await launchWithEffort(requestedEffort);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (requestedEffort && /effort|thought_level|Thinking level|UnsupportedOption/i.test(msg)) {
+        this.effortUnsupportedModels.add(model);
+        try {
+          session = await launchWithEffort(undefined);
+        } catch (retryErr) {
+          rmSync(isolatedCwd, { recursive: true, force: true });
+          throw retryErr;
+        }
+      } else {
+        rmSync(isolatedCwd, { recursive: true, force: true });
+        throw err;
+      }
+    }
+
+    return {
+      key: this.sessionKey(model, designSystem),
+      model,
+      designSystem,
+      cwd: isolatedCwd,
+      session,
+      reportedModel: session.model()?.value ?? model,
+      lastSnapshotDigest: "",
+      idleTimer: null,
+      lastUsedAt: Date.now(),
+      inUse: false,
+    };
+  }
+
+  /**
+   * Pre-warms one standby OAR session in the background so the next new chat gets 0ms spawn overhead.
+   */
+  warmup(designSystem: DesignSystemId = "pika", model: string = this.activeDefaultModel): void {
+    if (this.closed || !model || model === "scripted") return;
+    const key = this.sessionKey(model, designSystem);
+    if (this.warmStandby?.key === key || this.warmingKey === key) return;
+    this.warmingKey = key;
+    void this.openFreshSession(model, designSystem)
+      .then((fresh) => {
+        if (this.warmingKey === key) this.warmingKey = null;
+        if (this.closed) {
+          void this.disposePooled(fresh);
+          return;
+        }
+        const previous = this.warmStandby;
+        this.warmStandby = fresh;
+        this.armIdleTimer(fresh, () => {
+          if (this.warmStandby === fresh) this.warmStandby = null;
+        });
+        if (previous && !previous.inUse) {
+          void this.disposePooled(previous);
+        }
+      })
+      .catch(() => {
+        if (this.warmingKey === key) this.warmingKey = null;
+      });
+  }
+
+  releaseChat(chatId: string): void {
+    const existing = this.chatSessions.get(chatId);
+    if (!existing) return;
+    this.chatSessions.delete(chatId);
+    if (!existing.inUse) {
+      void this.disposePooled(existing);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const tasks: Promise<void>[] = [];
+    if (this.warmStandby) {
+      const s = this.warmStandby;
+      this.warmStandby = null;
+      tasks.push(this.disposePooled(s));
+    }
+    for (const s of this.chatSessions.values()) {
+      tasks.push(this.disposePooled(s));
+    }
+    this.chatSessions.clear();
+    await Promise.allSettled(tasks);
   }
 
   private buildFallbackCatalog(): ModelOption[] {
@@ -638,12 +839,9 @@ export class OarProvider implements ModelProvider {
    * and resolve any short alias (e.g. `sonnet` -> `claude-sonnet-5-5`).
    */
   async discoverModels(): Promise<readonly ModelOption[]> {
-    const oar = await import("@botiverse/oar");
+    const oar = await this.loadOar();
     const runtime = this.runtimeName === "antigravity" ? oar.antigravityRuntime : oar.claudeRuntime;
-    const install = await runtime.installation();
-    if (install.kind !== "available") {
-      throw new Error(`OAR runtime "${this.runtimeName}" unavailable`);
-    }
+    const install = await this.getInstallation();
     const listed = await runtime.listModels(install);
     if (listed.kind !== "ok" || !Array.isArray(listed.models) || listed.models.length === 0) {
       this.catalog = this.buildFallbackCatalog();
@@ -716,6 +914,18 @@ export class OarProvider implements ModelProvider {
     return { id: found.id, provider: found.provider, model: found.model };
   }
 
+  private evictExcessChatSessions(): void {
+    if (this.chatSessions.size <= OAR_MAX_POOLED_CHAT_SESSIONS) return;
+    const idleEntries = [...this.chatSessions.entries()]
+      .filter(([, s]) => !s.inUse)
+      .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    while (this.chatSessions.size > OAR_MAX_POOLED_CHAT_SESSIONS && idleEntries.length > 0) {
+      const [id, s] = idleEntries.shift()!;
+      this.chatSessions.delete(id);
+      void this.disposePooled(s);
+    }
+  }
+
   async runTurn(ctx: TurnContext): Promise<void> {
     const resolved = this.resolveModel(ctx.requestedModel);
     if (!resolved) {
@@ -727,71 +937,113 @@ export class OarProvider implements ModelProvider {
     }
 
     const effectiveModel = resolved.model ?? this.activeDefaultModel;
-    const oar = await import("@botiverse/oar");
-    const runtime = this.runtimeName === "antigravity" ? oar.antigravityRuntime : oar.claudeRuntime;
-    const install = await runtime.installation();
-    if (install.kind !== "available") throw new Error(`OAR runtime "${this.runtimeName}" unavailable`);
+    const oar = await this.loadOar();
+    const expectedKey = this.sessionKey(effectiveModel, ctx.designSystem);
+    const chatId = ctx.chatId;
 
-    const systemPrompt = buildSystemPrompt(ctx.designSystem);
-    const recent = ctx.messages.slice(-8);
-    const historyLines = recent.map((m) => `${m.role}: ${m.content}`);
-    if (ctx.wake) {
-      historyLines.push(ctx.wake.inboundText);
+    let pooled: PooledOarSession | null = null;
+    let isContinuation = false;
+
+    if (chatId) {
+      const existing = this.chatSessions.get(chatId);
+      if (existing) {
+        if (!existing.inUse && existing.key === expectedKey) {
+          pooled = existing;
+          isContinuation = true;
+          if (pooled.idleTimer !== null) {
+            clearTimeout(pooled.idleTimer);
+            pooled.idleTimer = null;
+          }
+        } else {
+          this.chatSessions.delete(chatId);
+          if (!existing.inUse) void this.disposePooled(existing);
+        }
+      }
     }
 
-    // P0-18: Run OAR in an isolated empty temp directory so repo files are never exposed.
-    const isolatedCwd = mkdtempSync(join(tmpdir(), "sprout-oar-"));
-    const supportedEfforts = this.effortLevelsByModel.get(effectiveModel);
-    const selectedEffort =
-      this.effort && (this.discovered ? Boolean(supportedEfforts?.includes(this.effort)) : true)
-        ? this.effort
-        : undefined;
+    if (!pooled && this.warmStandby && !this.warmStandby.inUse && this.warmStandby.key === expectedKey) {
+      pooled = this.warmStandby;
+      this.warmStandby = null;
+      if (pooled.idleTimer !== null) {
+        clearTimeout(pooled.idleTimer);
+        pooled.idleTimer = null;
+      }
+      // Replenish standby slot asynchronously for the next brand-new chat.
+      this.warmup(ctx.designSystem, effectiveModel);
+    }
 
-    const session =
-      this.runtimeName === "claude"
-        ? await oar.claudeRuntime.session(install, {
-            model: effectiveModel,
-            cwd: isolatedCwd,
-            userConfiguration: "exclude",
-            systemPrompt,
-            launchArgs: [...OAR_CLAUDE_LOCKED_LAUNCH_ARGS],
-            ...(selectedEffort ? { effort: selectedEffort } : {}),
-          })
-        : await oar.antigravityRuntime.session(install, {
-            model: effectiveModel,
-            cwd: isolatedCwd,
-            appendSystemPrompt: `${systemPrompt}\n\n${OAR_NO_TOOLS_GUARD_TEXT}`,
-            launchArgs: [...OAR_ANTIGRAVITY_SANDBOX_LAUNCH_ARGS],
-            ...(selectedEffort ? { effort: selectedEffort } : {}),
-          });
+    if (!pooled) {
+      pooled = await this.openFreshSession(effectiveModel, ctx.designSystem);
+    }
 
-    const promptText =
-      recent.length === 1 && recent[0]!.role === "user" && !ctx.wake
-        ? recent[0]!.content
-        : ["--- Conversation ---", ...historyLines].join("\n");
+    pooled.inUse = true;
+    pooled.lastUsedAt = Date.now();
+    if (chatId) {
+      this.chatSessions.set(chatId, pooled);
+    }
 
-    const initialReported = session.model()?.value ?? effectiveModel;
+    const recent = ctx.messages.slice(-8);
+    const snapshotDigest = JSON.stringify(ctx.cardSnapshots);
+    let promptText: string;
+    if (isContinuation) {
+      const parts: string[] = [];
+      if (ctx.wake) {
+        parts.push(ctx.wake.inboundText);
+      } else {
+        if (snapshotDigest !== pooled.lastSnapshotDigest && Object.keys(ctx.cardSnapshots).length > 0) {
+          const lastAssistant = [...recent].reverse().find((m) => m.role === "assistant");
+          if (lastAssistant?.content) {
+            parts.push(`[Current interactive card state]\n${lastAssistant.content}`);
+          }
+        }
+        const latestUser = recent.at(-1);
+        parts.push(latestUser ? latestUser.content : "");
+      }
+      promptText = parts.filter(Boolean).join("\n\n");
+    } else {
+      const historyLines = recent.map((m) => `${m.role}: ${m.content}`);
+      if (ctx.wake) historyLines.push(ctx.wake.inboundText);
+      promptText =
+        recent.length === 1 && recent[0]!.role === "user" && !ctx.wake
+          ? recent[0]!.content
+          : ["--- Conversation ---", ...historyLines].join("\n");
+    }
+
+    const initialReported = pooled.session.model()?.value ?? pooled.reportedModel ?? effectiveModel;
+    pooled.reportedModel = initialReported;
     ctx.onModelResolved?.({ provider: this.name, model: initialReported });
 
     const turnAbort = new AbortController();
     const onParentAbort = () => turnAbort.abort();
     ctx.signal.addEventListener("abort", onParentAbort, { once: true });
     let blockedToolAttempt = false;
+    let healthy = false;
 
-    const unsub = session.events((ev) => {
-      if (ev.kind === "text_delta" && (!("agentPath" in ev) || ev.agentPath.length === 0)) {
+    const unsub = pooled.session.events((ev) => {
+      const isRoot = !("agentPath" in ev) || ev.agentPath.length === 0;
+      if (!isRoot) return;
+      if (ev.kind === "text_delta") {
         ctx.onChunk(ev.text);
+      } else if (ev.kind === "reasoning") {
+        const content = (ev as { content?: { kind?: string; text?: string } }).content;
+        if (content?.kind === "text" && content.text) {
+          ctx.onReasoning?.(content.text);
+        }
       } else if (ev.kind === "tool_call_started") {
         blockedToolAttempt = true;
         turnAbort.abort();
       }
     });
+
     try {
-      await oar.promptAndWait(session, promptText, { signal: turnAbort.signal });
-      const finalReported = session.model()?.value;
+      await oar.promptAndWait(pooled.session, promptText, { signal: turnAbort.signal });
+      const finalReported = pooled.session.model()?.value;
       if (finalReported && finalReported !== initialReported) {
+        pooled.reportedModel = finalReported;
         ctx.onModelResolved?.({ provider: this.name, model: finalReported });
       }
+      pooled.lastSnapshotDigest = snapshotDigest;
+      healthy = !turnAbort.signal.aborted && !blockedToolAttempt;
     } catch (err) {
       if (blockedToolAttempt) {
         throw new Error("Blocked tool execution attempt in text-only playground session");
@@ -800,8 +1052,20 @@ export class OarProvider implements ModelProvider {
     } finally {
       ctx.signal.removeEventListener("abort", onParentAbort);
       unsub();
-      await session.dispose().catch(() => {});
-      rmSync(isolatedCwd, { recursive: true, force: true });
+      pooled.inUse = false;
+      pooled.lastUsedAt = Date.now();
+      if (healthy && chatId && this.chatSessions.get(chatId) === pooled && !this.closed) {
+        const keep = pooled;
+        this.armIdleTimer(keep, () => {
+          if (this.chatSessions.get(chatId) === keep) this.chatSessions.delete(chatId);
+        });
+        this.evictExcessChatSessions();
+      } else {
+        if (chatId && this.chatSessions.get(chatId) === pooled) {
+          this.chatSessions.delete(chatId);
+        }
+        void this.disposePooled(pooled);
+      }
     }
   }
 }

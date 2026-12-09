@@ -349,8 +349,8 @@ importers:
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@pika-lab/react':
-        specifier: 0.1.0
-        version: 0.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 0.2.0
+        version: 0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@sprout/catalog-raft-ui':
         specifier: workspace:*
         version: link:../catalog-raft-ui
@@ -433,6 +433,8 @@ importers:
       vitest:
         specifier: ^5.0.3
         version: 5.1.0(@opentelemetry/api@1.10.0)(@types/node@24.19.2)(jsdom@27.4.0)(vite@8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.0))
+
+  packages/quickjs-native: {}
 
   packages/react:
     dependencies:
@@ -953,6 +955,9 @@ packages:
       '@modelcontextprotocol/sdk':
         optional: true
 
+  '@internationalized/date@3.12.4':
+    resolution: {integrity: sha512-M1dEn4c1U1HsSlaVR8upZtSqvXrTkHDfv18H01uCSJyjVLDxnBR38v/fMxecmlwXKR4i9HeZcmgQAPE6A+aGJQ==}
+
   '@isaacs/nonrecursive-glob-match@1.1.0':
     resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
 
@@ -1129,8 +1134,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@pika-lab/react@0.1.0':
-    resolution: {integrity: sha512-q+8QehIIYNDrafq1nLKOxkVnU57er1djnNTDRwJ4a3uGCclSgiK/yBFeTg/KfoJ53jlaJV/+zASWprzjkDoeLg==}
+  '@pika-lab/react@0.2.0':
+    resolution: {integrity: sha512-oAWmn3DdXewSdgs+2LnJZ3DS4BPcXLUwuhBAvhWwRhrCN/30gVq2SFiqXaTLix8g967zbImbHiOk9d20JdzV9Q==}
     peerDependencies:
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -1299,6 +1304,9 @@ packages:
 
   '@stablelib/base64@1.0.1':
     resolution: {integrity: sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==}
+
+  '@swc/helpers@0.5.24':
+    resolution: {integrity: sha512-6tcXo4kA8HgGO7AVmawB57RYi/piBPYVHVcO6dXjX+SZw8GoHmi262sp4v2Ha2kNP9Cx84qei27yT+fjS1lxgg==}
 
   '@tailwindcss/node@4.3.5':
     resolution: {integrity: sha512-yT53FzV4ke0cr/BguDxhWMpm5MJu1O2muzk+tKw6lKHjODAsYArBbWwFbJiaksfzFv1tpkO9QHGzmfs1hJT66g==}
@@ -3050,6 +3058,10 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@internationalized/date@3.12.4':
+    dependencies:
+      '@swc/helpers': 0.5.24
+
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
 
   '@jitl/quickjs-ffi-types@0.32.0': {}
@@ -3163,9 +3175,10 @@ snapshots:
   '@oxlint/binding-win32-x64-msvc@1.94.0':
     optional: true
 
-  '@pika-lab/react@0.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@pika-lab/react@0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/react': 0.27.20(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@internationalized/date': 3.12.4
       '@juggle/resize-observer': 3.4.0
       '@lylajs/web': 3.1.0
       '@types/mdast': 4.0.4
@@ -3300,6 +3313,8 @@ snapshots:
       tslib: 2.9.1
 
   '@stablelib/base64@1.0.1': {}
+
+  '@swc/helpers@0.5.24': {}
 
   '@tailwindcss/node@4.3.5':
     dependencies:

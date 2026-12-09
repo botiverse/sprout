@@ -16,12 +16,13 @@ import {
   applyChatCardSnapshot,
   applyChatChunk,
   applyChatDone,
+  applyChatReasoning,
   mergeChatsSnapshot,
   removeChat,
   upsertChat,
   upsertChatMessage,
 } from "./chatSync";
-import type { ChatDesignSystemId, ModelOption, ServerSnapshot, WireChat, WireMessage } from "./chatSync";
+import type { ChatDesignSystemId, ModelOption, ServerSnapshot, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
 
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const WS_PING_TIMEOUT_MS = 5_000;
@@ -197,6 +198,8 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           delta?: string;
           offset?: number;
           content?: string;
+          reasoning?: string;
+          timing?: WireMessageTiming;
           status?: WireMessage["status"];
           error?: string;
           surfaceId?: string;
@@ -233,8 +236,21 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           setChats((prev) => upsertChatMessage(prev, event.chatId!, event.message!));
         } else if (event.type === "chunk" && event.chatId && event.id && event.delta) {
           setChats((prev) => applyChatChunk(prev, event.chatId!, event.id!, event.delta!, event.offset));
+        } else if (event.type === "reasoning" && event.chatId && event.id && event.delta) {
+          setChats((prev) => applyChatReasoning(prev, event.chatId!, event.id!, event.delta!, event.offset));
         } else if (event.type === "done" && event.chatId && event.id) {
-          setChats((prev) => applyChatDone(prev, event.chatId!, event.id!, event.status, event.error, event.content));
+          setChats((prev) =>
+            applyChatDone(
+              prev,
+              event.chatId!,
+              event.id!,
+              event.status,
+              event.error,
+              event.content,
+              event.reasoning,
+              event.timing,
+            ),
+          );
         } else if (event.type === "surface_snapshot" && event.chatId && event.surfaceId && event.snapshot) {
           setChats((prev) => applyChatCardSnapshot(prev, event.chatId!, event.surfaceId!, event.snapshot!));
         }

@@ -11,7 +11,7 @@ async function main(): Promise<void> {
   const rt = env.SPROUT_OAR_RUNTIME === "antigravity" ? "antigravity" : "claude";
   const model =
     env.SPROUT_MODEL ??
-    (which === "oar" ? (rt === "antigravity" ? "gemini-4-neon" : "sonnet") : "claude-sonnet-4-5");
+    (which === "oar" ? (rt === "antigravity" ? "gemini-4-hydrogen" : "sonnet") : "claude-sonnet-4-5");
 
   let provider: ModelProvider;
   if (which === "anthropic") {
@@ -24,6 +24,7 @@ async function main(): Promise<void> {
       effort: env.SPROUT_OAR_EFFORT ?? "low",
     });
     await oarProvider.discoverModels();
+    oarProvider.warmup("pika");
     provider = oarProvider;
   } else {
     provider = new ScriptedProvider(Number(env.SPROUT_SCRIPTED_DELAY_MS ?? 12));

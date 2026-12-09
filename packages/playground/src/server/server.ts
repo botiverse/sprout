@@ -41,11 +41,19 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Referrer-Policy": "no-referrer",
 };
 
+export interface MessageTiming {
+  firstReasoningMs?: number;
+  firstTokenMs?: number;
+  totalMs?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   author?: string;
   content: string;
+  reasoning?: string;
+  timing?: MessageTiming;
   designSystem?: DesignSystemId;
   provider?: string;
   model?: string | null;
@@ -537,10 +545,12 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       createEmptySnapshotsMap(),
       chat.cardSnapshots,
     );
+    const turnStartMs = Date.now();
 
     void (async () => {
       try {
         await options.provider.runTurn({
+          chatId: chat.id,
           messages: historySnapshot,
           cardSnapshots: snapshotsCopy,
           designSystem,
@@ -556,8 +566,24 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
               persist();
             }
           },
+          onReasoning: (delta) => {
+            if (!delta || !chats.has(chat.id)) return;
+            if (!msg.timing) msg.timing = {};
+            if (msg.timing.firstReasoningMs === undefined) {
+              msg.timing.firstReasoningMs = Date.now() - turnStartMs;
+            }
+            const offset = msg.reasoning?.length ?? 0;
+            msg.reasoning = (msg.reasoning ?? "") + delta;
+            if (delivery === "stream") {
+              broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset, delta });
+            }
+          },
           onChunk: (chunk) => {
             if (!chats.has(chat.id)) return;
+            if (!msg.timing) msg.timing = {};
+            if (msg.timing.firstTokenMs === undefined) {
+              msg.timing.firstTokenMs = Date.now() - turnStartMs;
+            }
             const offset = msg.content.length;
             msg.content += chunk;
             if (delivery === "stream") {
@@ -585,6 +611,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         }
       } finally {
         msg.streaming = false;
+        msg.timing = { ...(msg.timing ?? {}), totalMs: Date.now() - turnStartMs };
         chat.updatedAt = Date.now();
         if (chats.has(chat.id)) {
           broadcast({
@@ -594,6 +621,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             status: msg.status,
             error: msg.error,
             content: msg.content,
+            reasoning: msg.reasoning,
+            timing: msg.timing,
           });
           persist();
         }
@@ -690,6 +719,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         if (req.method === "DELETE") {
           activeAborts.get(chatId)?.abort();
           activeAborts.delete(chatId);
+          options.provider.releaseChat?.(chatId);
           chats.delete(chatId);
           const replacementChat = chats.size === 0 ? createEmptyChat({ designSystem: chat.designSystem }) : undefined;
           broadcast({ type: "chat_deleted", chatId, replacementChat });
@@ -997,6 +1027,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       for (const ac of activeAborts.values()) ac.abort();
       activeAborts.clear();
       for (const ws of clients) ws.close();
+      await options.provider.close?.().catch(() => {});
       await flushPersist();
       await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
     },

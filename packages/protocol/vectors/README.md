@@ -9,7 +9,7 @@ Every platform implementing `@sprout/protocol` MUST execute these six suites and
 3. `reducer-ops.vectors.json` — Authoritative 6-kind reducer with **full final snapshot equality** on every scenario, wire-envelope & op-key whitelist validation, non-adjacent stale anchors, deterministic list rebalancing on order-key overflow, `wake` matching, safe integer bounds, and 64 KiB `snapshot_too_large`.
 4. `visibility-and-fallback.vectors.json` — `projectSnapshotForViewer` (**full projected snapshot equality**), `projectEventForViewer` (including summary-only anonymous broadcasts), canonical JSON determinism (code-point key order, full escape table), anti-spoofing quoted `renderPlainTextFallback`, emoji code-point truncation, and strict 2-line `formatSharedStateForAgent`.
 5. `optimistic.vectors.json` — `projectOptimisticSnapshot` with `ActorIdentity` (**full projection equality**, enforcing write permissions, `itemWrite` ownership, `ifSeq`, envelope/shape validation, non-optimistic `stage.advance`, lock cancellation, and deterministic list rebalancing).
-6. `vnode.vectors.json` — Fail-closed Tier 1 VNode whitelist with mandatory `catalog` prop schema policy, controlled SVG attributes, linear $O(n)$ SVG paint validation, safe URLs, and depth/node budgets.
+6. `vnode.vectors.json` — Fail-closed Tier 1 VNode whitelist with host `ComponentRegistryPolicy` thin-passthrough rules, controlled SVG attributes, linear $O(n)$ SVG paint validation, safe URLs, and depth/node budgets.
 
 ## Cross-Language Determinism Specification
 
@@ -84,7 +84,7 @@ This guarantees that line 2 of `formatSharedStateForAgent` contains **zero** Uni
 - Operations targeting `redacted: true` states are statically shape/permission/lock validated and recorded in `pendingRedactedOps` to wait for the server without computing over redacted placeholders or emitting false `not_found`/`over_max`.
 - Only the 64 KiB `snapshot_too_large` check remains server-authoritative.
 
-### 10. Tier 1 VNode Mandatory Catalog Whitelist
-- `validateVNodeTree(root, catalog, limits?)` fails closed when `catalog` is omitted (`MISSING_VNODE_CATALOG`).
-- Every non-SVG tag MUST be registered in `catalog`, and every component prop MUST be declared in `catalog[tag]` and match its `VNodePropSchema` (`"string"`, `"number"`, `"boolean"`, `"url"`, `{ enum }`, `{ arrayOf }`). Undeclared props (`style`, `srcSet`, `as`, `html`) and non-`http(s)` URLs (`data:`, `javascript:`, objects) are rejected.
+### 10. Tier 1 VNode Host Component Registry & Boundary Sanitization
+- `validateVNodeTree(root, components, limits?)` fails closed when `components` is omitted or invalid (`INVALID_COMPONENT_REGISTRY`).
+- Every PascalCase component tag MUST be registered in `components`. Props use component-agnostic thin-passthrough boundary sanitization: forbidden props (`dangerouslySetInnerHTML`, `innerHTML`, `as`, `html`, `srcset`, `type="password"`, etc.) and non-`http(s)` URLs (`data:`, `javascript:`, objects) are rejected, and JSON props are bounded by depth/node/char budgets.
 - Controlled SVG tags allow only `ALLOWED_SVG_PROPS`; SVG paint values are capped at 128 chars and validated in strict $O(n)$ time with zero regex backtracking.

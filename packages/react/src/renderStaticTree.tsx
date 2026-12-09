@@ -1,6 +1,6 @@
 /**
  * Pure Tier 1 V2 VNode -> React renderer (ZERO QuickJS, ZERO compiler dependencies).
- * Delegates all HTML/SVG/CSS/catalog validation, cloning, and scoping to `@sprout/protocol/vnode`.
+ * Delegates all HTML/SVG/CSS/component validation, cloning, and scoping to `@sprout/protocol/vnode`.
  */
 import { createElement } from "react";
 import type { ChangeEvent, CompositionEvent, FormEvent, ReactNode, SyntheticEvent } from "react";
@@ -13,7 +13,7 @@ import {
   extractVNodeEventArgument,
   isPlainObject as isPlain,
   isVNodeParentAllowed,
-  prepareCatalogRenderProps,
+  prepareComponentRenderProps,
   prepareHtmlRenderProps,
   prepareSvgRenderProps,
   scopeStyleChildren,
@@ -25,16 +25,17 @@ import type {
   StaticEventLike,
 } from "@sprout/protocol";
 import { DEFAULT_NODE_STATE, SproutNodeContext, nextSvgScopePrefix } from "./context";
+import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
 import type {
   ConflictFieldMeta,
-  SproutCatalog,
+  SproutComponentRegistry,
   StaticEventArgument,
   V2EventDispatcher,
 } from "./staticTypes";
 import { GuardedTextInput } from "./textInput";
 
 export interface RenderStaticTreeOptions {
-  readonly catalog: SproutCatalog;
+  readonly components?: SproutComponentRegistry;
   readonly dispatch?: V2EventDispatcher;
   readonly readOnly?: boolean;
   readonly linksHeld?: boolean;
@@ -81,10 +82,12 @@ export function renderStaticTree(
   const maxNodes = options.maxNodes ?? 2_000;
   const maxDepth = options.maxDepth ?? 32;
   const scopePrefix = options.scopePrefix ?? nextSvgScopePrefix();
+  const reg = options.components ?? EMPTY_COMPONENT_REGISTRY;
+  const { rules: pol, components: cmp } = reg;
   const { nodes: clonedList, keyframes, svgRefs, prevalidated } = snapshotVNodeList(
     nodes,
     { maxDepth, maxNodes, allowExternalImageUrls: Boolean(options.allowedImageOrigins?.length), scopePrefix },
-    options.catalog.policy,
+    pol,
   );
   if (clonedList.length === 0) return [];
 
@@ -92,7 +95,6 @@ export function renderStaticTree(
   const dropAuthorStyle = options.dropAuthorStyle === true;
   const shapeBudget = { used: 0, limit: MAX_CSS_SHAPE_TOTAL_CHARS };
   const bo = { scopePrefix, keyframes, svgRefs, dropAuthorStyle, shapeBudget };
-  const { policy: pol, components: cmp } = options.catalog;
   const ro = options.readOnly === true;
   const lb = ro || options.linksHeld === true;
   const { dispatch } = options;
@@ -182,7 +184,7 @@ export function renderStaticTree(
       if (tag !== "svg" && !inSvg) return null;
       if (tag === "use" && (dropAuthorStyle || svgRefs.unsafeUseNodes.has(el))) return null;
       const svgProps = capVNodeProps(
-        prepareSvgRenderProps(tag, rawProps, { ...bo, prevalidated: preval, policy: pol, id, node: el }),
+        prepareSvgRenderProps(tag, rawProps, { ...bo, prevalidated: preval, rules: pol, id, node: el }),
         id,
         ctr,
       );
@@ -278,25 +280,25 @@ export function renderStaticTree(
       return createElement(tag, htmlProps, ...renderKids(rawKids, depth, preval, false, tag, [...ancestors, tag], null));
     }
 
-    const schemaMap = Object.hasOwn(pol, tag) && isPlain(pol[tag]) ? pol[tag]! : null;
-    const Comp = schemaMap && Object.hasOwn(cmp, tag) ? cmp[tag] : undefined;
-    if (!Comp || !schemaMap) {
+    const compRules = Object.hasOwn(pol, tag) && isPlain(pol[tag]) ? pol[tag]! : null;
+    const Comp = compRules && Object.hasOwn(cmp, tag) ? cmp[tag] : undefined;
+    if (!Comp || !compRules) {
       if (!PASCAL_RE.test(tag)) return null;
       return options.renderNotice ? options.renderNotice("UNSUPPORTED_COMPONENT", `<${tag}> is not available`, id) : null;
     }
 
-    if (!isVNodeParentAllowed(schemaMap, parentTag, ancestors)) return null;
+    if (!isVNodeParentAllowed(compRules, parentTag, ancestors)) return null;
 
     const nextAncestors = [...ancestors, tag];
-    const kids = renderKids(rawKids, depth, preval, false, tag, nextAncestors, Array.isArray(schemaMap.$children) ? schemaMap.$children : null);
+    const kids = renderKids(rawKids, depth, preval, false, tag, nextAncestors, Array.isArray(compRules.$children) ? compRules.$children : null);
     const outProps = capVNodeProps(
-      prepareCatalogRenderProps(tag, rawProps, schemaMap, { ...bo, prevalidated: preval, linksBlocked: lb, id, node: el }),
+      prepareComponentRenderProps(tag, rawProps, compRules, { ...bo, linksBlocked: lb, id, node: el }),
       id,
       ctr,
     );
 
     if (isPlain(el.slots)) {
-      const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
+      const allowedSlots = Array.isArray(compRules.$slots) ? compRules.$slots : null;
       let slots: Record<string, ReactNode> | undefined;
       for (const [slotName, slotNodes] of Object.entries(el.slots)) {
         if (ctr.n >= maxNodes) break;

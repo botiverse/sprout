@@ -14,8 +14,7 @@ export const DEMO_SAMPLES: DemoSample[] = [
     title: "Arbitrary HTML / CSS Grid + Keyframes",
     description: "Full CSS Grid, linear-gradient, scoped <style>, @keyframes, range input, and reactive --sprout-* tokens in V2.",
     designSystem: "open",
-    source: `export const catalogVersion = "open@1";
-
+    source: `
 export default function CreativeCard() {
   const [hue, setHue] = useState(215);
   const [cols, setCols] = useState(3);
@@ -67,10 +66,9 @@ export default function CreativeCard() {
   {
     id: "poll",
     title: "Raft Design V2 Poll + Stage Lock",
-    description: "Declarative export const shared (perUser + stage + wake), @botiverse/raft-ui catalog components, and host.chat.draft.",
+    description: "Declarative export const shared (perUser + stage + wake), @botiverse/raft-ui components, and host.chat.draft.",
     designSystem: "raft-ui",
-    source: `export const catalogVersion = "raft-ui@1";
-export const shared = {
+    source: `export const shared = {
   vote: {
     kind: "perUser",
     value: { enum: ["Web", "Mobile", "Docs"] },
@@ -146,10 +144,9 @@ export default function TeamPoll() {
   {
     id: "pika-poll",
     title: "Pika Design System V2 Card + Slider",
-    description: "Same Sprout V2 runtime, switched to Pika (@pika-lab/react) catalog + declarative shared state + custom CSS Grid.",
+    description: "Same Sprout V2 runtime, switched to Pika (@pika-lab/react) components + declarative shared state + custom CSS Grid.",
     designSystem: "pika",
-    source: `export const catalogVersion = "pika@1";
-export const shared = {
+    source: `export const shared = {
   vote: {
     kind: "perUser",
     value: { enum: ["Web", "Mobile", "AX"] },
@@ -205,8 +202,7 @@ export default function PikaSprintCard() {
     title: "Animated SVG + Timers + Reduced Motion",
     description: "Host-ticked requestAnimationFrame & setInterval that automatically pause offscreen or under reduced motion.",
     designSystem: "raft-ui",
-    source: `export const catalogVersion = "raft-ui@1";
-
+    source: `
 export default function OrbitClock() {
   const reduced = useReducedMotion();
   const [ticks, setTicks] = useState(0);
@@ -250,8 +246,7 @@ export default function OrbitClock() {
     title: "Security Gauntlet (Attacks Blocked)",
     description: "Attempts <script>, <iframe>, remote <img> fetch, javascript: link, CSS url() exfil, and render-time host.chat.draft.",
     designSystem: "open",
-    source: `export const catalogVersion = "open@1";
-
+    source: `
 export default function AttackTest() {
   // Attempt to trigger host.chat.draft during render — blocked by strict origin guard!
   host.chat.draft("spoofed draft during render");
@@ -281,8 +276,7 @@ export default function AttackTest() {
     title: "Interactive Compound Explainer (SVG)",
     description: "OpenAI-style interactive math & finance explainer: sliders, live amortization formula, and pure SVG stacked payoff curve.",
     designSystem: "open",
-    source: `export const catalogVersion = "open@1";
-
+    source: `
 export default function MortgageExplainer() {
   const [principal, setPrincipal] = useState(450000);
   const [rate, setRate] = useState(6.2);
@@ -349,8 +343,7 @@ export default function MortgageExplainer() {
     title: "Encrypted Secret Vault (<HostSecretInput>)",
     description: "Trusted-native secret input slot: plaintext never enters QuickJS and seals directly via WebCrypto P-256 ECDH-ES + AES-256-GCM.",
     designSystem: "raft-ui",
-    source: `export const catalogVersion = "raft-ui@1";
-
+    source: `
 export default function SecretVaultCard() {
   const [provider, setProvider] = useState("OpenAI");
   return (
@@ -400,8 +393,7 @@ export default function SecretVaultCard() {
     title: "Kaze Skill Recommendation Card",
     description: "Real-world agent skill recommendation card reporting live enabled skills via Same-Source Semantic View.",
     designSystem: "open",
-    source: `export const catalogVersion = "open@1";
-
+    source: `
 export default function SkillRecommendations() {
   const skills = [
     { id: "gh-pr", name: "GitHub PR Reviewer", tag: "Engineering", desc: "Inspect diffs, verify CI gates, and publish review evidence." },
@@ -451,8 +443,7 @@ export default function SkillRecommendations() {
     title: "Host <ECharts> Interactive Revenue Dashboard",
     description: "Real Apache ECharts host component with dark/light theme sync, Same-Source Semantic View, and host.invoke actions.",
     designSystem: "pika",
-    source: `export const catalogVersion = "pika@1";
-
+    source: `
 export default function QuarterlyChart() {
   const [line, setLine] = useState("all");
   const seriesMap = {
@@ -525,8 +516,7 @@ export default function QuarterlyChart() {
     title: "Host <Canvas> Interactive Drawing & Trails",
     description: "Controlled HTML5 <Canvas> with pointer drag drawing, brush slider, palette, and trailAlpha particle mode.",
     designSystem: "pika",
-    source: `export const catalogVersion = "pika@1";
-
+    source: `
 export default function CanvasPad() {
   const [strokes, setStrokes] = useState([
     { color: "#38bdf8", width: 5, points: [[70, 175], [145, 95], [225, 165], [315, 85], [430, 145]] },
@@ -611,8 +601,7 @@ export default function CanvasPad() {
     title: "Host <Mermaid> Diagram Switcher",
     description: "Real Mermaid strict-mode SVG renderer synced live with dark/light mode.",
     designSystem: "pika",
-    source: `export const catalogVersion = "pika@1";
-
+    source: `
 export default function ArchitectureDiagram() {
   const [view, setView] = useState("flow");
   const flowCode = \`flowchart LR
@@ -651,8 +640,7 @@ export default function ArchitectureDiagram() {
     title: "Multi-CDN Import (dayjs + d3-scale + d3-shape)",
     description: "Real ES imports prefetched from esm.sh / jsDelivr / unpkg into QuickJS with SES-safe prototype overrides.",
     designSystem: "pika",
-    source: `export const catalogVersion = "pika@1";
-import dayjs from "dayjs@1.11.13";
+    source: `import dayjs from "dayjs@1.11.13";
 import { scaleLinear } from "d3-scale@4.0.2";
 import { area, curveMonotoneX, line } from "d3-shape@3.2.0";
 

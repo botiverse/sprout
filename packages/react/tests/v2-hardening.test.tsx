@@ -19,7 +19,8 @@ import {
   createSproutSecretVault,
   formatRegistrySignatures,
 } from "../src/registry";
-import type { HostChromeRenderProps, SproutCatalog } from "../src/staticTypes";
+import type { HostChromeRenderProps, SproutComponentRegistry } from "../src/staticTypes";
+import { EMPTY_COMPONENT_REGISTRY } from "../src/staticTypes";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -30,12 +31,7 @@ const AUTHOR: ActorIdentity = {
   isAgent: false,
 };
 
-const EMPTY_CATALOG: SproutCatalog = {
-  version: "test@1",
-  policy: {},
-  components: {},
-  componentNames: [],
-};
+const EMPTY_COMPONENTS: SproutComponentRegistry = EMPTY_COMPONENT_REGISTRY;
 
 const mountedRoots: Array<{ root: ReturnType<typeof createRoot>; el: HTMLDivElement }> = [];
 
@@ -97,8 +93,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
     `;
     const rt0 = new sproutCore.SproutRuntime({
       messageId: "m_pretype",
-      catalog: EMPTY_CATALOG.policy,
-      catalogVersion: EMPTY_CATALOG.version,
+      components: EMPTY_COMPONENTS.rules,
       actor: AUTHOR,
       pool: null,
     });
@@ -118,7 +113,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           messageId="m_pretype"
           source={src}
           initialSnapshot={warmSnap}
-          catalog={EMPTY_CATALOG}
+          components={EMPTY_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="on-interaction"
@@ -189,8 +184,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
     const rtSeed = new sproutCore.SproutRuntime({
       messageId: "m_scope_replay",
       scopeId: "spv2_999_",
-      catalog: EMPTY_CATALOG.policy,
-      catalogVersion: EMPTY_CATALOG.version,
+      components: EMPTY_COMPONENTS.rules,
       actor: AUTHOR,
       pool: null,
     });
@@ -204,7 +198,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           messageId="m_scope_replay"
           source={src}
           initialSnapshot={warmSnap}
-          catalog={EMPTY_CATALOG}
+          components={EMPTY_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="on-interaction"
@@ -343,7 +337,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           <SproutView
             messageId="m_ime_caret"
             source={src}
-            catalog={EMPTY_CATALOG}
+            components={EMPTY_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             slowCardMs={0}
@@ -489,7 +483,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           messageId="m_stream_lock"
           source={validStream}
           streaming
-          catalog={EMPTY_CATALOG}
+          components={EMPTY_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -507,7 +501,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           messageId="m_stream_lock"
           source={brokenFinal}
           streaming={false}
-          catalog={EMPTY_CATALOG}
+          components={EMPTY_COMPONENTS}
           actor={AUTHOR}
           pool={null}
           hydrateMode="eager"
@@ -540,7 +534,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           <SproutView
             messageId="m_tick_nochurn"
             source={tickSrc}
-            catalog={EMPTY_CATALOG}
+            components={EMPTY_COMPONENTS}
             actor={AUTHOR}
             pool={null}
             slowCardMs={0}
@@ -588,7 +582,6 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
     }
 
     const registry = createComponentRegistry({
-      version: "thin@1",
       includeHostSecretInput: true,
       components: {
         Chart: { component: MyChart, signature: "option: object", description: "Interactive chart" },
@@ -627,7 +620,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
           <SproutView
             messageId="m_thin_secret"
             source={src}
-            catalog={registry.catalog}
+            components={registry}
             actor={AUTHOR}
             pool={null}
             theme="dark"
@@ -740,7 +733,6 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
         <SproutStaticView
           frame={{
             protocolVersion: 2,
-            catalogVersion: EMPTY_CATALOG.version,
             stateSeq: snap.seq,
             root: [
               {
@@ -756,7 +748,7 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
               },
             ],
           }}
-          catalog={EMPTY_CATALOG}
+          components={EMPTY_COMPONENTS}
           dispatch={(_h, args) => {
             dispatched.push(args);
             return true;
@@ -771,17 +763,14 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
     expect(extracted.$event.selectedValues).toEqual(["a", "c"]);
   });
 
-  it("validates catalog version format eagerly in createComponentRegistry", () => {
+  it("validates PascalCase component names eagerly in createComponentRegistry", () => {
     const Dummy = () => null;
-    expect(() => createComponentRegistry({ version: "pika", components: { Dummy } })).toThrow(
-      /Invalid Sprout catalog version/,
+    expect(() => createComponentRegistry({ components: { badName: Dummy } })).toThrow(
+      /Invalid Sprout component name/,
     );
-    expect(() => createComponentRegistry({ version: "pika@0", components: { Dummy } })).toThrow(
-      /Invalid Sprout catalog version/,
+    expect(() => createComponentRegistry({ components: { "123Bad": Dummy } })).toThrow(
+      /Invalid Sprout component name/,
     );
-    expect(() => createComponentRegistry({ version: "pika@v1", components: { Dummy } })).toThrow(
-      /Invalid Sprout catalog version/,
-    );
-    expect(createComponentRegistry({ version: "pika@1", components: { Dummy } }).version).toBe("pika@1");
+    expect(createComponentRegistry({ components: { Dummy } }).componentNames).toEqual(["Dummy"]);
   });
 });

@@ -10,7 +10,7 @@ import type {
   SharedOpRequest,
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
-  VNodeCatalogPolicy,
+  ComponentRegistryPolicy,
   ViewerSnapshot,
 } from "@sprout/protocol";
 import {
@@ -24,19 +24,15 @@ import {
 } from "../src/index";
 import type { GuestGlobal, LocalOpMeta, V2SurfaceFrame } from "../src/index";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Card: { title: "string" },
-  Stack: { gap: "number" },
-  Row: { gap: "number" },
-  Text: { tone: { enum: ["default", "muted", "danger"] } },
-  Badge: { label: "string" },
-  Button: {
-    variant: { enum: ["primary", "secondary", "ghost"] },
-    disabled: "boolean",
-    href: "url",
-  },
-  Popover: { placement: { enum: ["top", "bottom"] } },
-  TagList: { items: { arrayOf: "string" } },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Stack: {},
+  Row: {},
+  Text: {},
+  Badge: {},
+  Button: {},
+  Popover: {},
+  TagList: {},
 };
 
 const AUTHOR_ACTOR: ActorIdentity = {
@@ -157,7 +153,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
 
     const runtime = new SproutRuntime({
       messageId: "msg_sot_1",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: {
@@ -167,14 +163,13 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     });
 
     // Author code mutates the runtime `shared` object AND overwrites `exports.shared`,
-    // `exports.wake`, `exports.fallbackTemplate`, `exports.catalogVersion` directly.
+    // `exports.wake`, `exports.fallbackTemplate` directly.
     const adversarial = `
       export const shared = {
         count: { kind: "counter", min: 0, max: 5, write: "channelMembers" },
       };
       export const wake = [{ on: "op", state: "count" }];
       export const fallbackTemplate = "Count: {{count}}";
-      export const catalogVersion = "raft-ui@1";
 
       (shared as any).injected = { kind: "counter", min: 0, max: 999, write: "channelMembers" };
       (shared as any).count.max = 999999;
@@ -183,7 +178,6 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       };
       (exports as any).wake = [];
       (exports as any).fallbackTemplate = "PWNED";
-      (exports as any).catalogVersion = "evil@99";
 
       export default function App() {
         const count = useShared("count");
@@ -212,8 +206,6 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     expect((runtime.declaration.shared.count as { max?: number }).max).toBe(5);
     expect(runtime.declaration.wake).toEqual([{ on: "op", state: "count" }]);
     expect(runtime.declaration.fallbackTemplate).toBe("Count: {{count}}");
-    expect(runtime.declaration.catalogVersion).toBe("raft-ui@1");
-    expect(res.frame!.catalogVersion).toBe("raft-ui@1");
     expect(runtime.renderPlainTextFallback()).toBe("Count: 0");
 
     // `useShared("injected")` inside QuickJS threw Unknown shared state
@@ -260,7 +252,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
 
     const runtime = new SproutRuntime({
       messageId: "msg_hdr_1",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -287,7 +279,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
 
     const runtime = new SproutRuntime({
       messageId: "msg_full_v2",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       now: () => 1_700_000_000_000,
@@ -456,7 +448,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const runtime = new SproutRuntime({
       messageId: "msg_slots_1",
       scopeId: "s9_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: MEMBER_ACTOR,
       pool: null,
     });
@@ -489,7 +481,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
             <dialog open>No modal</dialog>
             <input type="password" placeholder="Secret" />
             <UnknownWidget foo="bar" />
-            <Button href="javascript:alert(1)">BadLink</Button>
+            <Button as="script" href="javascript:alert(1)">BadLink</Button>
           </Card>
         );
       }
@@ -547,7 +539,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       new SproutRuntime({
         messageId: id,
         scopeId: `${id}_`,
-        catalog: TEST_CATALOG,
+        components: TEST_CATALOG,
         actor: AUTHOR_ACTOR,
         pool,
         callbacks: {
@@ -636,7 +628,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
 
     const runtime = new SproutRuntime({
       messageId: "msg_sec_v2",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 40,
@@ -716,7 +708,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // Component calling `useColorScheme()` DOES re-render on `setColorScheme`
     const themedRuntime = new SproutRuntime({
       messageId: "msg_theme_v2",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -767,7 +759,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const localCard = new SproutRuntime({
       messageId: "msg_f1_local",
       scopeId: "f1a_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       callbacks: { onSharedOp: (op) => localOps.push(op) },
@@ -775,7 +767,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const filler = new SproutRuntime({
       messageId: "msg_f1_filler",
       scopeId: "f1f_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
     });
@@ -822,7 +814,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const listCard = new SproutRuntime({
       messageId: "msg_f1_list",
       scopeId: "f1b_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       snapshot: {
@@ -897,7 +889,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // AND never disables CPU interrupt budget or resets `origin` for subsequent ops!
     const runtime = new SproutRuntime({
       messageId: "msg_f2_f3",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 40,
@@ -982,7 +974,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const ops: SharedOpRequest[] = [];
     const runtime = new SproutRuntime({
       messageId: "msg_f4",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: { onSharedOp: (op) => ops.push(op) },
@@ -1018,7 +1010,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const wireOps: SharedOpRequest[] = [];
     const runtime = new SproutRuntime({
       messageId: "msg_f5",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: { onSharedOp: (op) => wireOps.push(op) },
@@ -1111,7 +1103,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const runtime = new SproutRuntime({
       messageId: "msg_f6_f7a",
       scopeId: "f6a_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       delayedRemoveMs: 5_000,
@@ -1173,7 +1165,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     pinnedRuntime = new SproutRuntime({
       messageId: "msg_f6b",
       scopeId: "f6b_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       callbacks: {
@@ -1196,7 +1188,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const schemaRuntime = new SproutRuntime({
       messageId: "msg_f7b",
       scopeId: "f7b_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       delayedRemoveMs: 5_000,
@@ -1239,7 +1231,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rejected: RejectedLocalOp[] = [];
     const runtime = new SproutRuntime({
       messageId: "msg_small",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       maxSharedOpsPerDispatch: 5,
@@ -1321,7 +1313,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
   it("Part 2 #2: blocks Object.prototype.toJSON & Array.prototype.toJSON guest return forgery and defends sanitizeV2Frame against malformed payloads", () => {
     const runtime = new SproutRuntime({
       messageId: "msg_p2_2",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -1389,8 +1381,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
         ],
       },
       {
-        catalog: TEST_CATALOG,
-        catalogVersion: "raft-ui@1",
+        components: TEST_CATALOG,
         stateSeq: 0,
         scopeId: "def_",
         pendingStates: [],
@@ -1471,7 +1462,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // 3A: Throw inside `setColorScheme`, `setChatContext`, `setReducedMotion` never leaks to embedder
     const rtThrow = new SproutRuntime({
       messageId: "msg_p2_3a",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: { onLog: (_l, m) => logs.push(m) },
@@ -1498,7 +1489,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     //     invalidates the dirty sandbox without throwing, and subsequent calls recover cleanly!
     const rtTimeout = new SproutRuntime({
       messageId: "msg_p2_3b",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 25,
@@ -1585,7 +1576,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       const rt = new SproutRuntime({
         messageId: `msg_${scopeId}`,
         scopeId,
-        catalog: TEST_CATALOG,
+        components: TEST_CATALOG,
         actor: AUTHOR_ACTOR,
         pool: null,
       });
@@ -1629,7 +1620,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const refCard = new SproutRuntime({
       messageId: "msg_rr2a",
       scopeId: "rr2a_",
-      catalog: { ...TEST_CATALOG, Input: { placeholder: "string" } },
+      components: { ...TEST_CATALOG, Input: {} },
       actor: AUTHOR_ACTOR,
       pool,
       callbacks: { onSharedOp: (op) => refOps.push(op) },
@@ -1637,7 +1628,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const filler = new SproutRuntime({
       messageId: "msg_rr_fill",
       scopeId: "rrf_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
     });
@@ -1672,7 +1663,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const modCard = new SproutRuntime({
       messageId: "msg_rr2b",
       scopeId: "rr2b_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       callbacks: { onSharedOp: (op) => modOps.push(op) },
@@ -1705,7 +1696,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const revCard = new SproutRuntime({
       messageId: "msg_rr4",
       scopeId: "rr4_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool,
       callbacks: { onSharedOp: (op) => revOps.push(op) },
@@ -1750,7 +1741,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const entryCard = new SproutRuntime({
       messageId: "msg_rr3",
       scopeId: "rr3_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -1791,7 +1782,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let callCount = 0;
     const rt5 = new SproutRuntime({
       messageId: "msg_rr5",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: {
@@ -1828,7 +1819,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const delayedIds6: string[] = [];
     const rt6 = new SproutRuntime({
       messageId: "msg_rr6",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       delayedRemoveMs: 5_000,
@@ -1897,7 +1888,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     });
     rtLog = new SproutRuntime({
       messageId: "msg_rr_log",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       snapshot: makeSnap(1, 1),
@@ -1936,7 +1927,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // Small item B: Ordinary guest code defining `.toJSON()` (`money.toJSON = fn`, class, `Object.assign`) works cleanly!
     const rtToJson = new SproutRuntime({
       messageId: "msg_rr_tojson",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -1958,7 +1949,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let draftCalls = 0;
     const rtFlood = new SproutRuntime({
       messageId: "msg_rr_flood",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: {
@@ -2004,7 +1995,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const cardA = new SproutRuntime({
       messageId: "msg_r3_s2",
       scopeId: "r3_s2_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: poolA,
       snapshot: makeSnap(0, 1),
@@ -2013,7 +2004,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const fillerA = new SproutRuntime({
       messageId: "msg_r3_s2f",
       scopeId: "r3_s2f_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: poolA,
     });
@@ -2045,7 +2036,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       const cardB = new SproutRuntime({
         messageId: `msg_r3_s6_${variant}`,
         scopeId: `r3_s6_${variant}_`,
-        catalog: TEST_CATALOG,
+        components: TEST_CATALOG,
         actor: AUTHOR_ACTOR,
         pool: poolB,
         callbacks: { onSharedOp: (op) => opsB.push(op) },
@@ -2053,7 +2044,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       const fillerB = new SproutRuntime({
         messageId: `msg_r3_s6f_${variant}`,
         scopeId: `r3_s6f_${variant}_`,
-        catalog: TEST_CATALOG,
+        components: TEST_CATALOG,
         actor: AUTHOR_ACTOR,
         pool: poolB,
       });
@@ -2101,7 +2092,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
 
     const rt = new SproutRuntime({
       messageId: "msg_r3_f1",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: {
@@ -2145,7 +2136,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let rtDisp!: SproutRuntime;
     rtDisp = new SproutRuntime({
       messageId: "msg_r3_d4",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       delayedRemoveMs: 5_000,
@@ -2216,7 +2207,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
         let rt!: SproutRuntime;
         rt = new SproutRuntime({
           messageId: `msg_r3_a_${mode}_${via}`,
-          catalog: TEST_CATALOG,
+          components: TEST_CATALOG,
           actor: AUTHOR_ACTOR,
           pool: null,
           budgetMs: 40,
@@ -2292,7 +2283,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let rtFast!: SproutRuntime;
     rtFast = new SproutRuntime({
       messageId: "msg_r3_2d_fast",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 40,
@@ -2350,7 +2341,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let rtSlow!: SproutRuntime;
     rtSlow = new SproutRuntime({
       messageId: "msg_r3_2d_slow",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 40,
@@ -2417,7 +2408,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const card2 = new SproutRuntime({
       messageId: "msg_r4_b1",
       scopeId: "r4_b1_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool2,
       budgetMs: 180,
@@ -2426,7 +2417,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const filler2 = new SproutRuntime({
       messageId: "msg_r4_b1f",
       scopeId: "r4_b1f_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool2,
     });
@@ -2456,7 +2447,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     let rt2b!: SproutRuntime;
     rt2b = new SproutRuntime({
       messageId: "msg_r4_b3",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       budgetMs: 200,
@@ -2493,7 +2484,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const card3 = new SproutRuntime({
       messageId: "msg_r4_g3",
       scopeId: "r4_g3_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool3,
       callbacks: { onSharedOp: (op) => ops3.push(op) },
@@ -2501,7 +2492,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const filler3 = new SproutRuntime({
       messageId: "msg_r4_g3f",
       scopeId: "r4_g3f_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool3,
     });
@@ -2550,7 +2541,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       let rt4!: SproutRuntime;
       rt4 = new SproutRuntime({
         messageId: "msg_r4_c1",
-        catalog: TEST_CATALOG,
+        components: TEST_CATALOG,
         actor: AUTHOR_ACTOR,
         pool: null,
         snapshot: makeSnap(0, 1),
@@ -2584,7 +2575,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const other5 = new SproutRuntime({
       messageId: "msg_r4_pf1_o",
       scopeId: "r4_pf1_o_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool5,
     });
@@ -2592,7 +2583,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     rt5 = new SproutRuntime({
       messageId: "msg_r4_pf1",
       scopeId: "r4_pf1_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: pool5,
       snapshot: makeSnap(0, 1),
@@ -2628,7 +2619,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rt = new SproutRuntime({
       messageId: "msg_host_helpers",
       scopeId: "host_helpers_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       callbacks: {
@@ -2727,8 +2718,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
       return o;
     };
     const opts = {
-      catalog: TEST_CATALOG,
-      catalogVersion: "raft-ui@1",
+      components: TEST_CATALOG,
       stateSeq: 0,
       scopeId: "s_k256_",
       pendingStates: [] as const,
@@ -2810,7 +2800,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rt = new SproutRuntime({
       messageId: "msg_html_css_1d",
       scopeId: "s1d_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -2872,7 +2862,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rtWithResolver = new SproutRuntime({
       messageId: "msg_html_img_resolver",
       scopeId: "s1r_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       resolveResource: (url) => (url.startsWith("https://cdn.raft.build/") ? url : null),
@@ -2902,7 +2892,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const rtSec = new SproutRuntime({
       messageId: "msg_r2_sec",
       scopeId: "sr2_",
-      catalog: TEST_CATALOG,
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       resolveResource: () => {
@@ -2963,8 +2953,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // - `<style>` `[name=]`/`#id`/`[for=]`/`[href="#q"]` scoped identically to sanitized HTML attrs
     const rtR2 = new SproutRuntime({
       messageId: "r2_sec",
-      catalog: TEST_CATALOG,
-      catalogVersion: "raft-ui@1",
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       scopeId: "k_",
@@ -3017,8 +3006,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     const fnvB = `${"a".repeat(52)}pFkD2alFtyM`;
     const rtR3 = new SproutRuntime({
       messageId: "r3_sec",
-      catalog: TEST_CATALOG,
-      catalogVersion: "raft-ui@1",
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
       scopeId: "spv2_1_",
@@ -3086,8 +3074,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // PR 2a: card-wide 1,024-char CSS shape budget enforced across separate `<style>` blocks & inline `style` objects
     const rtShape = new SproutRuntime({
       messageId: "m_shape_cardwide",
-      catalog: TEST_CATALOG,
-      catalogVersion: "test@1",
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -3123,8 +3110,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // PR 2a R2: reserved `ctl_` ID prefix stripped from author DOM & CSS while non-reserved `ctlbox` survives
     const rtCtl = new SproutRuntime({
       messageId: "m_ctl_reserved",
-      catalog: TEST_CATALOG,
-      catalogVersion: "test@1",
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });
@@ -3154,8 +3140,7 @@ describe("@sprout/core V2: TS guest runtime, single-source-of-truth extraction, 
     // Mixed-case tag and attribute bypass attempts are strictly blocked/dropped under V2 allowlists
     const rtCase = new SproutRuntime({
       messageId: "m_mixed_case",
-      catalog: TEST_CATALOG,
-      catalogVersion: "test@1",
+      components: TEST_CATALOG,
       actor: AUTHOR_ACTOR,
       pool: null,
     });

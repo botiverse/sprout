@@ -33,7 +33,7 @@ import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
 import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
 import { parseMessageSegments } from "../../shared/parseMessage";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../hostRegistries";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, registryForDesignSystem } from "../hostRegistries";
 import type { DesignSystemId } from "../hostRegistries";
 import { StickToEnd, formatModelBadge } from "./chatSync";
 import type { ModelBadgeInfo, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
@@ -278,7 +278,7 @@ function SproutCardBlock({
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const viewRef = useRef<SproutViewHandle | null>(null);
   const vault = useMemo(() => createSproutSecretVault(), []);
-  const catalog = catalogForDesignSystem(designSystem);
+  const components = registryForDesignSystem(designSystem);
   const modulePolicy = getPlaygroundModulePolicy(designSystem);
   const manifest = getPlaygroundHostManifest(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
@@ -410,7 +410,7 @@ function SproutCardBlock({
         messageId={surfaceId}
         source={source}
         streaming={tolerantStreaming}
-        catalog={catalog}
+        components={components}
         manifest={manifest}
         modulePolicy={modulePolicy}
         actor={actor}

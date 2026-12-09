@@ -83,10 +83,11 @@ import {
   setEngineBooting,
   setSlowKeyPaused,
 } from "./context";
-import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
+import { SproutFallbackView } from "./SproutFallbackView";
 import type { SproutTheme } from "./SproutFrame";
 import { SproutStaticView } from "./SproutStaticView";
 import type { SlowCardEvent } from "./SproutStaticView";
+import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
 import type {
   ConflictFieldMeta,
   HostChromeRenderProps,
@@ -97,7 +98,7 @@ import type {
   HostTransportFailureNotice,
   HostWakeLogEntry,
   SharedOpAck,
-  SproutCatalog,
+  SproutComponentRegistry,
   SproutLocale,
 } from "./staticTypes";
 
@@ -127,16 +128,15 @@ export interface SproutViewProps {
   readonly messageId: string;
   readonly source: string;
   readonly streaming?: boolean;
-  readonly catalog: SproutCatalog;
+  /** Optional host component registry (`rules` + `components`). Omit for pure HTML/SVG cards. */
+  readonly components?: SproutComponentRegistry;
   readonly actor: ActorIdentity;
   readonly snapshot?: ViewerSnapshot;
   /** Optional local/server cached static tree for Path A zero-JS first paint. */
   readonly initialSnapshot?: StaticTreeSnapshot | null;
   /** Optional pre-extracted static declaration (enables Path A/B header badge & transparency pre-hydration). */
   readonly declaration?: SproutDeclaration | null;
-  /** Optional declared catalog version for pre-hydration version downgrade checks. */
-  readonly declaredCatalogVersion?: string;
-  /** Deterministic plain-text fallback for Path B cold first paint & unknown version downgrade. */
+  /** Deterministic plain-text fallback for Path B cold first paint. */
   readonly fallbackText?: string;
   readonly pool?: SandboxPool | null;
   readonly chatContext?: string | null;
@@ -185,7 +185,7 @@ export interface SproutViewProps {
     readOnly?: boolean,
   ) => ReactNode;
   readonly loadCore?: () => Promise<SproutCoreModule>;
-  /** Optional reverse HostManifest declaring host capabilities & catalog contract. */
+  /** Optional reverse HostManifest declaring host capabilities & component contract. */
   readonly manifest?: HostManifest;
   /** Optional Multi-CDN / virtual module resolution policy for sandboxed `import`s. */
   readonly modulePolicy?: ModulePolicy;
@@ -201,7 +201,6 @@ export interface SproutViewProps {
   readonly onDiagnostics?: (diagnostics: readonly Diagnostic[]) => void;
   readonly onFrame?: (frame: V2SurfaceFrame) => void;
   readonly onLog?: (level: string, message: string) => void;
-  readonly onUpdateApp?: () => void;
   /** Host slow-card threshold in ms (default `1500`; `<= 0` disables). */
   readonly slowCardMs?: number;
   /** Optional controlled slow-card pause override (defaults to session-scoped persistence per card+source). */
@@ -437,7 +436,7 @@ function resolveColorScheme(theme?: SproutTheme | "light" | "dark"): "light" | "
 
 function isValidWarmCache(
   initialSnapshot: StaticTreeSnapshot | null | undefined,
-  catalog: SproutCatalog,
+  components: SproutComponentRegistry,
   messageId: string,
   sourceHash: string,
   snapshot: ViewerSnapshot | undefined,
@@ -445,8 +444,6 @@ function isValidWarmCache(
 ): initialSnapshot is StaticTreeSnapshot {
   if (!isPlainRecord(initialSnapshot)) return false;
   if (initialSnapshot.protocolVersion !== 2) return false;
-  if (typeof initialSnapshot.catalogVersion !== "string") return false;
-  if (initialSnapshot.catalogVersion !== catalog.version) return false;
   // Per security review #5 (r3): warm-cached snapshots MUST explicitly carry matching
   // `messageId` AND `sourceHash` bindings; omitted or mismatched bindings are treated as stale.
   if (typeof initialSnapshot.messageId !== "string" || initialSnapshot.messageId !== messageId) {
@@ -475,7 +472,7 @@ function isValidWarmCache(
     return false;
   }
   if (!isPlainRecord(initialSnapshot.root)) return false;
-  return validateVNodeTree(initialSnapshot.root, catalog.policy, { allowExternalImageUrls }).ok;
+  return validateVNodeTree(initialSnapshot.root, components.rules, { allowExternalImageUrls }).ok;
 }
 
 function isStageConfirmStillValid(
@@ -886,12 +883,11 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     messageId,
     source,
     streaming = false,
-    catalog,
+    components,
     actor,
     snapshot,
     initialSnapshot,
     declaration: propDeclaration,
-    declaredCatalogVersion,
     fallbackText,
     pool,
     chatContext = null,
@@ -933,7 +929,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     onDiagnostics,
     onFrame,
     onLog,
-    onUpdateApp,
     slowCardMs,
     slowPaused,
     onSlowCard,
@@ -941,8 +936,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   },
   ref,
 ): ReactNode {
+  const activeComponents = components ?? EMPTY_COMPONENT_REGISTRY;
   const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
-  const cardIdentityKey = `${messageId}\0${actorKey}\0${catalog.version}`;
+  const cardIdentityKey = `${messageId}\0${actorKey}`;
   const [hostIdBase] = useState(() => nextSvgScopePrefix().replace(/_$/, ""));
   const sourceHash = useMemo(() => computeSourceHash(source), [source]);
 
@@ -1016,35 +1012,19 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     () =>
       isValidWarmCache(
         initialSnapshot,
-        catalog,
+        activeComponents,
         messageId,
         sourceHash,
         safeSnapshotProp,
         allowExternalImages,
       ),
-    [initialSnapshot, catalog, messageId, sourceHash, safeSnapshotProp, allowExternalImages],
+    [initialSnapshot, activeComponents, messageId, sourceHash, safeSnapshotProp, allowExternalImages],
   );
   const warmCacheStale =
     warmCacheValid &&
     initialSnapshot != null &&
     safeSnapshotProp !== undefined &&
     safeSnapshotProp.seq > initialSnapshot.stateSeq;
-
-  // Per security review #7: catalogVersion MUST come ONLY from declared metadata,
-  // never from a potentially poisoned local `initialSnapshot` cache.
-  const propDeclCatalogVersion = isPlainRecord(propDeclaration)
-    ? readOwnData(propDeclaration, "catalogVersion")
-    : undefined;
-  const preHydrateCatalogVersion =
-    typeof declaredCatalogVersion === "string"
-      ? declaredCatalogVersion
-      : typeof propDeclCatalogVersion === "string"
-        ? propDeclCatalogVersion
-        : undefined;
-  const preHydrateCatalogMismatch =
-    preHydrateCatalogVersion !== undefined
-      ? compareCatalogVersions(preHydrateCatalogVersion, catalog.version)
-      : "match";
 
   const [activeCardKey, setActiveCardKey] = useState(cardIdentityKey);
   const [activeSource, setActiveSource] = useState(source);
@@ -1089,10 +1069,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const [delayedRemoves, setDelayedRemoves] = useState<HostDelayedRemoveItem[]>([]);
   const [pendingStageConfirm, setPendingStageConfirm] = useState<ActiveStageConfirm | null>(null);
 
-  const declCatalogVersion = isPlainRecord(declaration)
-    ? readOwnData(declaration, "catalogVersion")
-    : undefined;
-
   // Per security review #5: when `<SproutView>` is reused across cards without a React `key`,
   // reset all card-scoped state immediately so prior confirm modals/frames never leak into card B.
   if (activeCardKey !== cardIdentityKey) {
@@ -1127,7 +1103,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setStrictFailAfterStream(false);
     }
     if (activeSource !== source) {
-      // Per review #9 & r4 #5: when `source` updates after a catalogVersion mismatch, compile failure,
+      // Per review #9 & r4 #5: when `source` updates after a compile failure
       // or an already-rendered live/finalized frame, reset stale state and re-sync the new source
       // even in `hydrateMode="on-interaction"`.
       setActiveSource(source);
@@ -1135,12 +1111,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (strictFailAfterStream) setStrictFailAfterStream(false);
       if ((frame !== null || compileFailed || evictedSnapshot !== null) && !needsSourceSync) {
         setNeedsSourceSync(true);
-      }
-      if (
-        typeof declCatalogVersion === "string" &&
-        compareCatalogVersions(declCatalogVersion, catalog.version) !== "match"
-      ) {
-        setDeclaration(propDeclaration ?? null);
       }
     }
     if (activeSnapshotSig !== snapshotSig) {
@@ -1152,19 +1122,13 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   }
 
   const switchingCards = activeCardKey !== cardIdentityKey;
-  const sourceChangedAfterMismatch =
-    !switchingCards &&
-    activeSource !== source &&
-    typeof declCatalogVersion === "string" &&
-    compareCatalogVersions(declCatalogVersion, catalog.version) !== "match";
   const effectiveFrame =
     !switchingCards && frame && frame.identityKey === cardIdentityKey ? frame.frame : null;
   const effectiveEvictedSnapshot =
     !switchingCards && evictedSnapshot && evictedSnapshot.identityKey === cardIdentityKey
       ? evictedSnapshot.snapshot
       : null;
-  const effectiveDeclarationState =
-    switchingCards || sourceChangedAfterMismatch ? (propDeclaration ?? null) : declaration;
+  const effectiveDeclarationState = switchingCards ? (propDeclaration ?? null) : declaration;
   const effectivePendingStageConfirm = switchingCards ? null : pendingStageConfirm;
   const effectiveDelayedRemoves = switchingCards ? EMPTY_DELAYED_REMOVES : delayedRemoves;
   const effectiveConflictNotices = switchingCards ? EMPTY_CONFLICTS : conflictNotices;
@@ -1179,22 +1143,9 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
 
   const effectiveReadOnly = readOnly || offlineReadOnly;
   const canUseWarmCache = warmCacheValid && !effectiveCompileFailed;
-  const effectiveDeclCatalogVersion = isPlainRecord(effectiveDeclarationState)
-    ? readOwnData(effectiveDeclarationState, "catalogVersion")
-    : undefined;
-  const activeCatalogVersion =
-    (typeof effectiveDeclCatalogVersion === "string"
-      ? effectiveDeclCatalogVersion
-      : undefined) ??
-    preHydrateCatalogVersion ??
-    catalog.version;
-  const activeCatalogMismatch = compareCatalogVersions(activeCatalogVersion, catalog.version);
-  const resolvedCatalogMismatch =
-    preHydrateCatalogMismatch !== "match" ? preHydrateCatalogMismatch : activeCatalogMismatch;
-  const isUnknownCatalogVersion = resolvedCatalogMismatch !== "match";
 
   const shouldHydrate = useMemo(() => {
-    if (isUnknownCatalogVersion || isSlowPausedView) return false;
+    if (isSlowPausedView) return false;
     // Keep runtime hydrated across `streaming: true -> false` AND subsequent non-streaming
     // source/snapshot edits on an already-rendered frame even under `hydrateMode="on-interaction"`.
     if (streaming || effectiveNeedsSourceSync || hydrateMode === "eager") return true;
@@ -1203,7 +1154,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     if (canUseWarmCache && !warmCacheStale) return false;
     return inViewport;
   }, [
-    isUnknownCatalogVersion,
     isSlowPausedView,
     streaming,
     effectiveNeedsSourceSync,
@@ -1220,8 +1170,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   const initialChatContextRef = useRef(chatContext);
   const initialReducedMotionRef = useRef(reducedMotion);
   const actorRef = useRef(actor);
-  const catalogVersionKey = catalog.version;
-  const catalogPolicyRef = catalog.policy;
+  const componentRulesRef = activeComponents.rules;
 
   const cbRef = useRef({
     loadCore,
@@ -1406,7 +1355,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       if (!toStatic) return;
       const snap = toStatic(nextFrame);
       if (!snap) return;
-      const key = `${snap.catalogVersion}:${snap.stateSeq}:${JSON.stringify(snap.root)}`;
+      const key = `${snap.stateSeq}:${JSON.stringify(snap.root)}`;
       if (lastStaticEmitKeyRef.current === key) return;
       lastStaticEmitKeyRef.current = key;
       binding.onStaticSnapshot?.(snap);
@@ -1961,7 +1910,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       !shouldHydrate ||
       effectiveFrame !== null ||
       canUseWarmCache ||
-      isUnknownCatalogVersion ||
       hydrationFailed ||
       effectiveCompileFailed
     ) {
@@ -1976,7 +1924,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     shouldHydrate,
     effectiveFrame,
     canUseWarmCache,
-    isUnknownCatalogVersion,
     hydrationFailed,
     effectiveCompileFailed,
     pendingDelayMs,
@@ -2022,8 +1969,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         const rt = new mod.SproutRuntime({
           messageId,
           ...(preservedScopeId ? { scopeId: preservedScopeId } : {}),
-          catalog: catalogPolicyRef,
-          catalogVersion: catalogVersionKey,
+          components: componentRulesRef,
           manifest: cbRef.current.manifest,
           modulePolicy: cbRef.current.modulePolicy,
           actor: actorRef.current,
@@ -2310,7 +2256,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         if (runtimeRef.current === createdRuntime) runtimeRef.current = null;
         // Per security review #1/#2: ONLY a genuine component unmount while online & writable
         // for the same committed card identity may flush held 5s delayed removes; card/actor/
-        // catalog/pool/hydrate-mode switches and offline/read-only always cancel via undoDelayedRemove.
+        // component-registry/pool/hydrate-mode switches and offline/read-only always cancel via undoDelayedRemove.
         const allowUnmountFlush =
           isUnmountingRef.current &&
           committedIdentityRef.current === capturedIdentityKey &&
@@ -2344,8 +2290,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       setVisibleStagePendingNodeIds(new Set());
       setRuntimeGen(0);
     };
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- dynamic values sync via dedicated effects below; keyed on policy/version (not catalog wrapper identity).
-  }, [shouldHydrate, messageId, catalogVersionKey, catalogPolicyRef, actorKey, pool, hydrationAttempt]);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- dynamic values sync via dedicated effects below; keyed on rules identity (not registry wrapper identity).
+  }, [shouldHydrate, messageId, componentRulesRef, actorKey, pool, hydrationAttempt]);
 
   useEffect(() => {
     const rt = getLiveRuntime();
@@ -3370,28 +3316,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
       </>
     ) : undefined;
 
-  if (isUnknownCatalogVersion) {
-    return (
-      <div ref={containerRef}>
-        <SproutFallbackView
-          fallbackText={fallbackText || computedFallbackRef.current || undefined}
-          unknownCatalogVersion
-          catalogMismatchKind={resolvedCatalogMismatch}
-          onUpdateApp={onUpdateApp}
-          locale={locale}
-          label={label}
-          stageBadge={stageBadge}
-          theme={theme}
-          maxHeight={maxHeight}
-          reducedMotion={reducedMotion}
-          footer={combinedFooter}
-          className={className}
-          style={style}
-        />
-      </div>
-    );
-  }
-
   if (!effectiveFrame && !effectiveEvictedSnapshot && !canUseWarmCache) {
     if (isSlowPausedView) {
       return (
@@ -3521,7 +3445,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             ? null
             : (effectiveEvictedSnapshot ?? (canUseWarmCache ? initialSnapshot : null))
         }
-        catalog={catalog}
+        components={activeComponents}
         dispatch={dispatchEvent}
         readOnly={effectiveReadOnly || streaming || effectiveStrictFailAfterStream}
         offlineReadOnly={offlineReadOnly}
@@ -3540,7 +3464,6 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         conflictFields={conflictFields}
         onConflictDraftChange={handleConflictDraftChange}
         fallbackText={fallbackText || computedFallbackRef.current || undefined}
-        onUpdateApp={onUpdateApp}
         locale={locale}
         label={label}
         stageBadge={stageBadge}

@@ -12,7 +12,7 @@ import {
   scopeCss,
 } from "../css.js";
 import type { CssShapeBudget } from "../css.js";
-import type { VJsonValue, VNode, VNodeComponentPolicy } from "../types.js";
+import type { HostComponentRules, VJsonValue, VNode } from "../types.js";
 import { hasLoneSurrogate, isPlainObject, setOwnProp } from "../value.js";
 import {
   ALLOWED_HTML_ATTRS,
@@ -490,7 +490,7 @@ export function measureVNodePropChars(v: unknown): number {
 }
 
 export function isVNodeParentAllowed(
-  policy: VNodeComponentPolicy,
+  policy: HostComponentRules,
   parentTag: string | null,
   ancestors: readonly string[],
 ): boolean {

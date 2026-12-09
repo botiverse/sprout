@@ -91,13 +91,13 @@ export { analyzeSvgRefGraph, findUnsafeSvgUseNodes } from "./vnode/svgRefs.js";
 export type { SvgRefAnalysis } from "./vnode/svgRefs.js";
 export {
   inspectStaticFrameInput,
-  prepareCatalogRenderProps,
+  prepareComponentRenderProps,
   prepareHtmlRenderProps,
   prepareSvgRenderProps,
 } from "./vnode/prepareProps.js";
 export type {
   InspectedStaticFrameInput,
-  PrepareCatalogPropsOptions,
+  PrepareComponentPropsOptions,
   PrepareHtmlPropsOptions,
   PrepareSvgPropsOptions,
   PreparedHtmlProps,
@@ -105,12 +105,10 @@ export type {
 export { validateVNodeTree } from "./vnode/validateTree.js";
 export {
   collectVNodeIds,
-  compareCatalogVersions,
   extractSlotNames,
   snapshotVNodeList,
   snapshotVNodeTree,
 } from "./vnode/snapshot.js";
-export type { CatalogVersionComparison } from "./vnode/snapshot.js";
 export {
   HOST_SECRET_ATTR,
   bindVNodeEvents,

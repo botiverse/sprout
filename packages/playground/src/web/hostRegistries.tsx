@@ -2,11 +2,11 @@
  * Thin-passthrough host component registries for `@sprout/playground` (note.md §3 & §9).
  *
  * Uses `createComponentRegistry()` from `@sprout/react/registry` to register real React
- * component libraries directly with `$passthrough: true` and `@sprout/protocol`'s generic
- * boundary sanitization — zero hand-written prop whitelists, zero bespoke wrapper dialects:
- * - Pika (`pika@1`, `@pika-lab/react`)
- * - Raft Design (`raft-ui@1`, `@botiverse/raft-ui`)
- * - Free HTML / CSS (`open@1`)
+ * component libraries directly with `@sprout/protocol`'s generic boundary sanitization —
+ * zero hand-written prop whitelists, zero bespoke wrapper dialects:
+ * - Pika (`@pika-lab/react`)
+ * - Raft Design (`@botiverse/raft-ui`)
+ * - Free HTML / CSS (`open`)
  * All three include host-registered `<ECharts>`, `<Canvas>`, `<Mermaid>`, and `<HostSecretInput>`.
  */
 import "@pika-lab/react/pika.css";
@@ -17,7 +17,7 @@ import { ConfigProvider, ScrollArea } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import { createComponentRegistry } from "@sprout/react/registry";
 import type { ComponentRegistration } from "@sprout/react/registry";
-import type { SproutCatalog } from "@sprout/react/static";
+import type { SproutComponentRegistry } from "@sprout/react/static";
 import type { DesignSystemId } from "../shared/hostConfig";
 import { HostCanvas, HostECharts, HostMermaid } from "./hostVisuals";
 
@@ -84,7 +84,6 @@ const withReadOnlyDisabled = (props: P, view: { readonly readOnly?: boolean } | 
   view?.readOnly ? { ...props, disabled: true } : props;
 
 export const PIKA_REGISTRY = createComponentRegistry({
-  version: "pika@1",
   includeHostSecretInput: true,
   components: {
     Avatar: Pika.Avatar,
@@ -232,7 +231,6 @@ export const PIKA_REGISTRY = createComponentRegistry({
 });
 
 export const RAFT_UI_REGISTRY = createComponentRegistry({
-  version: "raft-ui@1",
   includeHostSecretInput: true,
   components: {
     Avatar: RaftUi.Avatar,
@@ -305,15 +303,14 @@ export const RAFT_UI_REGISTRY = createComponentRegistry({
 });
 
 export const OPEN_REGISTRY = createComponentRegistry({
-  version: "open@1",
   includeHostSecretInput: true,
   components: {
     ...HOST_VISUAL_REGISTRATIONS,
   },
 });
 
-export function catalogForDesignSystem(ds: DesignSystemId): SproutCatalog {
-  if (ds === "pika") return PIKA_REGISTRY.catalog;
-  if (ds === "open") return OPEN_REGISTRY.catalog;
-  return RAFT_UI_REGISTRY.catalog;
+export function registryForDesignSystem(ds: DesignSystemId): SproutComponentRegistry {
+  if (ds === "pika") return PIKA_REGISTRY;
+  if (ds === "open") return OPEN_REGISTRY;
+  return RAFT_UI_REGISTRY;
 }

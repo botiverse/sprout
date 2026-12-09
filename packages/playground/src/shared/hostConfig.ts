@@ -2,15 +2,15 @@
  * Thin-passthrough host configuration for `@sprout/playground` (zero React, zero QuickJS).
  *
  * Per `note.md` §3 & §9:
- * - Zero hand-written prop enum whitelists or bespoke catalog dialects.
+ * - Zero hand-written prop enum whitelists or bespoke wrapper dialects.
  * - Real UI library components (`@pika-lab/react`, `@botiverse/raft-ui`) and host visual
- *   components (`<ECharts>`, `<Canvas>`, `<Mermaid>`) are registered directly via
- *   `$passthrough: true` + `@sprout/protocol`'s component-agnostic security boundary.
+ *   components (`<ECharts>`, `<Canvas>`, `<Mermaid>`) are registered directly with
+ *   `@sprout/protocol`'s component-agnostic security boundary.
  * - Single source of truth shared by browser `<SproutView>`, server `selfCheckSprout()`,
  *   Multi-CDN `ModulePolicy`, and Reverse `HostManifest`.
  */
 import type { HostManifest, ModulePolicy, ModuleProvider } from "@sprout/core";
-import type { VNodeCatalogPolicy } from "@sprout/protocol";
+import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -110,50 +110,38 @@ export const RAFT_UI_COMPONENT_NAMES = [
   "Textarea",
 ] as const;
 
-export const HOST_SECRET_INPUT_POLICY_SHARED = {
-  name: "string",
-  label: "string",
-  placeholder: "string",
-  helperText: "string",
-  required: "boolean",
-  disabled: "boolean",
+export const HOST_SECRET_INPUT_RULES_SHARED: HostComponentRules = {
   $forbidEvents: true,
   $forbidAuthorStyle: true,
   $forbidFormAncestor: true,
-} as const;
+};
 
-function buildPassthroughPolicy(names: readonly string[]): VNodeCatalogPolicy {
-  const policy: Record<string, { readonly $passthrough: true } | typeof HOST_SECRET_INPUT_POLICY_SHARED> = {};
+function buildComponentRules(names: readonly string[]): ComponentRegistryPolicy {
+  const rules: Record<string, HostComponentRules> = {};
   for (const name of names) {
-    policy[name] = { $passthrough: true };
+    rules[name] = {};
   }
   for (const visual of HOST_VISUAL_COMPONENT_NAMES) {
-    policy[visual] = { $passthrough: true };
+    rules[visual] = {};
   }
-  policy.HostSecretInput = HOST_SECRET_INPUT_POLICY_SHARED;
-  return policy;
+  rules.HostSecretInput = HOST_SECRET_INPUT_RULES_SHARED;
+  return rules;
 }
 
-export function getSelfCheckCatalogForDs(ds: DesignSystemId): {
-  readonly catalog: VNodeCatalogPolicy;
-  readonly catalogVersion: string;
-} {
-  if (ds === "pika") {
-    return {
-      catalogVersion: "pika@1",
-      catalog: buildPassthroughPolicy(PIKA_COMPONENT_NAMES),
-    };
+const RULES_CACHE = new Map<DesignSystemId, ComponentRegistryPolicy>();
+
+export function getPlaygroundComponentRules(ds: DesignSystemId): ComponentRegistryPolicy {
+  let cached = RULES_CACHE.get(ds);
+  if (!cached) {
+    cached =
+      ds === "pika"
+        ? buildComponentRules(PIKA_COMPONENT_NAMES)
+        : ds === "open"
+          ? buildComponentRules([])
+          : buildComponentRules(RAFT_UI_COMPONENT_NAMES);
+    RULES_CACHE.set(ds, cached);
   }
-  if (ds === "open") {
-    return {
-      catalogVersion: "open@1",
-      catalog: buildPassthroughPolicy([]),
-    };
-  }
-  return {
-    catalogVersion: "raft-ui@1",
-    catalog: buildPassthroughPolicy(RAFT_UI_COMPONENT_NAMES),
-  };
+  return cached;
 }
 
 /** Zero-QuickJS Multi-CDN provider chain shared identically by browser `<SproutView>` and server `selfCheckSprout()`. */
@@ -192,10 +180,10 @@ const MODULE_POLICY_CACHE = new Map<DesignSystemId, ModulePolicy>();
 export function getPlaygroundModulePolicy(ds: DesignSystemId): ModulePolicy {
   let cached = MODULE_POLICY_CACHE.get(ds);
   if (!cached) {
-    const { catalog } = getSelfCheckCatalogForDs(ds);
+    const components = getPlaygroundComponentRules(ds);
     cached = {
       providers: PLAYGROUND_CDN_PROVIDERS,
-      hostComponentNames: Object.keys(catalog),
+      hostComponentNames: Object.keys(components),
     };
     MODULE_POLICY_CACHE.set(ds, cached);
   }
@@ -211,13 +199,12 @@ const HOST_MANIFEST_CACHE = new Map<DesignSystemId, HostManifest>();
 export function getPlaygroundHostManifest(ds: DesignSystemId): HostManifest {
   let cached = HOST_MANIFEST_CACHE.get(ds);
   if (!cached) {
-    const { catalog, catalogVersion } = getSelfCheckCatalogForDs(ds);
+    const components = getPlaygroundComponentRules(ds);
     cached = {
       hostId: "sprout-playground",
-      catalogVersion,
       allowImports: true,
-      catalogPolicy: catalog,
-      componentNames: Object.keys(catalog),
+      components,
+      componentNames: Object.keys(components),
       actions: {
         copy_text: {
           description: "Copy plain text to the user's clipboard",

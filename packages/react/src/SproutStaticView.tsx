@@ -21,13 +21,14 @@ import {
 import { renderStaticTree } from "./renderStaticTree";
 import type { RenderStaticTreeOptions } from "./renderStaticTree";
 import { isIme } from "./textInput";
-import { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
+import { SproutFallbackView } from "./SproutFallbackView";
 import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame, sproutThemeStyle } from "./SproutFrame";
 import type { SproutTheme } from "./SproutFrame";
+import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
 import type {
   ConflictFieldMeta,
   HostStageHeaderBadge,
-  SproutCatalog,
+  SproutComponentRegistry,
   SproutLocale,
   V2EventDispatcher,
 } from "./staticTypes";
@@ -39,7 +40,6 @@ export interface SlowCardEvent {
 
 export interface StaticRenderableFrame {
   readonly protocolVersion: 2;
-  readonly catalogVersion: string;
   readonly stateSeq: number;
   readonly root: readonly ProtocolVNode[];
   readonly pendingStates?: readonly string[];
@@ -51,8 +51,8 @@ export interface SproutStaticViewProps {
   /** Pre-computed V2 `StaticTreeSnapshot` (from local cache or server) or `V2SurfaceFrame`. */
   readonly snapshot?: StaticTreeSnapshot | null;
   readonly frame?: StaticRenderableFrame | null;
-  /** Active host Tier 1 catalog (`version` + `policy` + `components`). */
-  readonly catalog: SproutCatalog;
+  /** Optional host component registry (`rules` + `components`). Omit for pure HTML/SVG cards. */
+  readonly components?: SproutComponentRegistry;
   /** Optional interactive event handler (e.g. Path A lazy-hydration click capture). */
   readonly dispatch?: V2EventDispatcher;
   /** Disable controls & links (defaults to `true` when `dispatch` is omitted). */
@@ -78,7 +78,6 @@ export interface SproutStaticViewProps {
   readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
   readonly lockedStates?: ReadonlySet<string>;
   readonly fallbackText?: string;
-  readonly onUpdateApp?: () => void;
   readonly locale?: SproutLocale;
   readonly label?: ReactNode;
   readonly stageBadge?: HostStageHeaderBadge | null;
@@ -182,7 +181,7 @@ function StaticTreeBody({
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Memoize strictly on tree/render inputs, skipping frame chrome props.
   }, [
     rootNodes,
-    options.catalog,
+    options.components,
     options.dispatch,
     options.readOnly,
     options.linksHeld,
@@ -393,7 +392,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
   const {
     snapshot,
     frame,
-    catalog,
+    components,
     dispatch,
     readOnly,
     offlineReadOnly = false,
@@ -403,14 +402,15 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     framed = true,
     fadeIn = false,
   } = props;
+  const activeComponents = components ?? EMPTY_COMPONENT_REGISTRY;
   const effectiveReadOnly = (readOnly ?? !dispatch) || offlineReadOnly;
   const isClient = useSyncExternalStore(SUB, T, F);
   const reactId = useId();
   const inspected = useMemo(
-    () => inspectStaticFrameInput(frame, snapshot, reactId, props.scopeSeed, catalog),
-    [frame, snapshot, reactId, props.scopeSeed, catalog],
+    () => inspectStaticFrameInput(frame, snapshot, reactId, props.scopeSeed, activeComponents),
+    [frame, snapshot, reactId, props.scopeSeed, activeComponents],
   );
-  const { rootNodes, catalogVersion, malformedCatalogVersion, hasScopeSeed, baseScopePrefix, hasUnsupportedComponent } = inspected;
+  const { rootNodes, hasScopeSeed, baseScopePrefix, hasUnsupportedComponent } = inspected;
 
   const [clientPrefix] = useState(nextSvgScopePrefix);
   const [dedup, setDedup] = useState(false);
@@ -465,6 +465,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
   };
   const renderOpts: RenderStaticTreeOptions = {
     ...props,
+    components: activeComponents,
     readOnly: effectiveReadOnly,
     linksHeld,
     scopePrefix,
@@ -477,25 +478,16 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     }
   }, [hasScopeSeed, baseScopePrefix, dedup]);
 
-  const catalogCmp =
-    catalogVersion !== undefined ? compareCatalogVersions(catalogVersion, catalog.version) : "match";
-  if (malformedCatalogVersion || catalogCmp !== "match" || isSlowPaused) {
+  if (isSlowPaused) {
     return (
       <SproutFallbackView
         {...props}
-        unknownCatalogVersion={!isSlowPaused && !malformedCatalogVersion}
-        catalogMismatchKind={isSlowPaused || catalogCmp === "match" ? undefined : catalogCmp}
-        onUpdateApp={isSlowPaused || malformedCatalogVersion ? undefined : props.onUpdateApp}
-        slowPaused={isSlowPaused}
-        onRetrySlow={
-          isSlowPaused
-            ? () => {
-                setSlowKeyPaused(slowResetKey, false);
-                bumpSlow((n) => n + 1);
-                props.onSlowResume?.();
-              }
-            : undefined
-        }
+        slowPaused
+        onRetrySlow={() => {
+          setSlowKeyPaused(slowResetKey, false);
+          bumpSlow((n) => n + 1);
+          props.onSlowResume?.();
+        }}
         locale={locale}
         reducedMotion={reducedMotion}
         framed={framed}

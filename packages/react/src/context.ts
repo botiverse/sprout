@@ -47,7 +47,7 @@ export const DEFAULT_NODE_STATE: SproutNodeContextValue = {
 };
 
 // Share context singletons via `Symbol.for` so `@sprout/react/view`, `@sprout/react/static`,
-// and external catalog packages always resolve the exact same React Context instances even when
+// and external component packages always resolve the exact same React Context instances even when
 // bundled separately.
 const CTX_SINGLETON_KEY = Symbol.for("@sprout/react/contexts/v2");
 export type SlowVerifyTask = (done: () => void) => void;

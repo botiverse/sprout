@@ -16,13 +16,13 @@ import {
 } from "@sprout/protocol";
 import type { ActorIdentity, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
 import { createComponentRegistry } from "@sprout/react/registry";
-import type { SproutCatalog } from "@sprout/react/static";
+import { EMPTY_COMPONENT_REGISTRY } from "@sprout/react/static";
+import type { SproutComponentRegistry } from "@sprout/react/static";
 import { SproutView } from "@sprout/react/view";
 import type { SproutViewHandle } from "@sprout/react/view";
 import type { CommsExpectation } from "./types";
 
-const RAFT_UI_THIN_CATALOG: SproutCatalog = createComponentRegistry({
-  version: "raft-ui@1",
+const RAFT_UI_REGISTRY: SproutComponentRegistry = createComponentRegistry({
   includeHostSecretInput: true,
   components: {
     Avatar: RaftUi.Avatar,
@@ -80,14 +80,7 @@ const RAFT_UI_THIN_CATALOG: SproutCatalog = createComponentRegistry({
     TabsTab: RaftUi.TabsTab,
     Textarea: RaftUi.Textarea,
   },
-}).catalog;
-
-const OPEN_CATALOG: SproutCatalog = {
-  version: "open@1",
-  componentNames: [],
-  policy: {},
-  components: {},
-};
+});
 
 const HARNESS_ACTOR: ActorIdentity = {
   actorId: "eval_author",
@@ -99,7 +92,7 @@ const HARNESS_ACTOR: ActorIdentity = {
 interface VerifyRequest {
   source: string;
   theme: "light" | "dark";
-  useRaftCatalog?: boolean;
+  useRaftComponents?: boolean;
   probeInteraction?: boolean;
   probeComms?: CommsExpectation;
 }
@@ -620,7 +613,7 @@ function HarnessRunner({
           ref={viewRef}
           messageId={`harness_${jobId}`}
           source={req.source}
-          catalog={req.useRaftCatalog ? RAFT_UI_THIN_CATALOG : OPEN_CATALOG}
+          components={req.useRaftComponents ? RAFT_UI_REGISTRY : EMPTY_COMPONENT_REGISTRY}
           actor={HARNESS_ACTOR}
           snapshot={viewerSnapshot}
           declaration={declaration}

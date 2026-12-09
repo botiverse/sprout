@@ -26,6 +26,16 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
+import {
+  MAX_FRAME_TEXT_CHARS,
+  MAX_JSON_PROP_CHARS,
+  MAX_JSON_PROP_DEPTH,
+  MAX_JSON_PROP_NODES,
+  MAX_SNAPSHOT_BYTES,
+  MAX_TEXT_NODE_CHARS,
+  MAX_VNODE_COUNT,
+  MAX_VNODE_DEPTH,
+} from "@sprout/protocol";
 
 export interface GuestGlobal {
   __log?: (level: string, message: string) => void;
@@ -468,17 +478,12 @@ export function installGuestRuntime(
   let colorSchemeUsed = false;
 
   const MAX_NOTES = 16;
-  const MAX_NODES = 2_000;
-  const MAX_DEPTH = 32;
+  const MAX_NODES = MAX_VNODE_COUNT;
+  const MAX_DEPTH = MAX_VNODE_DEPTH;
   const MAX_HANDLERS = 2_048;
   const MAX_RENDER_PASSES = 25;
-  const MAX_TEXT_NODE_CHARS = 16_384;
-  const MAX_FRAME_TEXT_CHARS = 131_072;
-  const SHARED_MAX = 65_536;
+  const SHARED_MAX = MAX_SNAPSHOT_BYTES;
   const CHAT_TEXT_MAX = 4_000;
-  const MAX_JSON_PROP_DEPTH = 6;
-  const MAX_JSON_PROP_NODES = 256;
-  const MAX_JSON_PROP_CHARS = 32_768;
   const MAX_SEMANTIC_VALUES = 16;
   let frameTextChars = 0;
   let textLimitNoted = false;
@@ -2488,8 +2493,8 @@ export function installGuestRuntime(
     }
     const tail = "\n;return [" + arrJoin(checks, ",") + "];";
 
-    // NOTE: Neither `exports.shared`, `exports.wake`, `exports.fallbackTemplate`, nor
-    // `exports.catalogVersion` is ever read here; static extraction is the sole truth.
+    // NOTE: Neither `exports.shared`, `exports.wake`, nor `exports.fallbackTemplate`
+    // is ever read here; static extraction is the sole truth.
     const exportsObj: Record<string, any> = {};
     const moduleObj = { exports: exportsObj };
 

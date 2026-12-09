@@ -5,7 +5,7 @@ import {
   sanitizeStyleObject,
 } from "../css.js";
 import type { CssShapeBudget } from "../css.js";
-import type { VNode, VNodeCatalogPolicy, VNodeComponentPolicy } from "../types.js";
+import type { ComponentRegistryPolicy, HostComponentRules, VNode } from "../types.js";
 import { hasLoneSurrogate, isPlainObject, setOwnProp } from "../value.js";
 import {
   ALLOWED_HTML_TAGS,
@@ -45,7 +45,6 @@ import {
 } from "./helpers.js";
 
 import type { SvgRefAnalysis } from './svgRefs.js';
-import { validateVNodeTree } from "./validateTree.js";
 
 export interface PrepareHtmlPropsOptions {
   readonly scopePrefix: string;
@@ -249,14 +248,12 @@ export function prepareHtmlRenderProps(
 
 export interface InspectedStaticFrameInput {
   readonly rootNodes: readonly VNode[];
-  readonly catalogVersion: string | undefined;
-  readonly malformedCatalogVersion: boolean;
   readonly lockedStates: ReadonlySet<string>;
   /** True when an explicit `scopeSeed` / `messageId` / `sourceHash` seed is present (required for SSR `<style>`). */
   readonly hasScopeSeed: boolean;
   /** Deterministic SSR-hydration-safe prefix derived strictly from explicit seed + `useId()` (never tree content). */
   readonly baseScopePrefix: string;
-  /** True when the rendered VNode tree contains at least one PascalCase component missing from the active catalog. */
+  /** True when the rendered VNode tree contains at least one PascalCase component missing from the active host registry. */
   readonly hasUnsupportedComponent: boolean;
 }
 
@@ -270,8 +267,8 @@ export function inspectStaticFrameInput(
   snapshot: unknown,
   rawReactId: string,
   scopeSeed?: string,
-  catalog?: {
-    readonly policy?: VNodeCatalogPolicy;
+  registry?: {
+    readonly rules?: ComponentRegistryPolicy;
     readonly components?: Readonly<Record<string, unknown>>;
   },
 ): InspectedStaticFrameInput {
@@ -290,9 +287,6 @@ export function inspectStaticFrameInput(
   };
   const safeFrame = isPlainObject(frame) ? frame : null;
   const safeSnapshot = isPlainObject(snapshot) ? snapshot : null;
-  const rawCv = readOwn(safeFrame, "catalogVersion") ?? readOwn(safeSnapshot, "catalogVersion");
-  const malformedCatalogVersion = rawCv !== undefined && typeof rawCv !== "string";
-  const catalogVersion = typeof rawCv === "string" ? rawCv : undefined;
 
   const frameRoot = readOwn(safeFrame, "root");
   const snapshotRoot = readOwn(safeSnapshot, "root");
@@ -334,9 +328,9 @@ export function inspectStaticFrameInput(
     : `sp_u_${shortId}_`;
 
   let hasUnsupportedComponent = false;
-  const pol = catalog?.policy;
-  const cmp = catalog?.components;
-  if (pol && rootNodes.length > 0) {
+  const rulesMap = registry?.rules;
+  const cmp = registry?.components;
+  if (rootNodes.length > 0 && (rulesMap || cmp)) {
     let seen = 0;
     const scanList = (
       list: unknown,
@@ -373,19 +367,21 @@ export function inspectStaticFrameInput(
           scanList(readOwn(node, "children"), depth + 1, false, rawTag, [...ancestors, rawTag], null);
           continue;
         }
-        const schemaMap = Object.hasOwn(pol, rawTag) && isPlainObject(pol[rawTag]) ? pol[rawTag]! : null;
+        const compRules = rulesMap && Object.hasOwn(rulesMap, rawTag) && isPlainObject(rulesMap[rawTag])
+          ? rulesMap[rawTag]!
+          : null;
         const hasComp = !cmp || Object.hasOwn(cmp, rawTag);
-        if (!schemaMap || !hasComp) {
+        if ((rulesMap && !compRules) || !hasComp) {
           if (PASCAL_TAG_RE.test(rawTag)) hasUnsupportedComponent = true;
           continue;
         }
-        if (!isVNodeParentAllowed(schemaMap, parentTag, ancestors)) continue;
+        if (compRules && !isVNodeParentAllowed(compRules, parentTag, ancestors)) continue;
         const nextAnc = [...ancestors, rawTag];
-        const nextAllowed = Array.isArray(schemaMap.$children) ? schemaMap.$children : null;
+        const nextAllowed = compRules && Array.isArray(compRules.$children) ? compRules.$children : null;
         scanList(readOwn(node, "children"), depth + 1, false, rawTag, nextAnc, nextAllowed);
         const rawSlots = readOwn(node, "slots");
         if (isPlainObject(rawSlots)) {
-          const allowedSlots = Array.isArray(schemaMap.$slots) ? schemaMap.$slots : null;
+          const allowedSlots = compRules && Array.isArray(compRules.$slots) ? compRules.$slots : null;
           const slotKeys = Object.keys(rawSlots).slice(0, MAX_VNODE_KEYS_PER_MAP);
           for (const slotKey of slotKeys) {
             if (hasUnsupportedComponent || seen >= MAX_VNODE_COUNT) break;
@@ -400,8 +396,6 @@ export function inspectStaticFrameInput(
 
   return {
     rootNodes,
-    catalogVersion,
-    malformedCatalogVersion,
     lockedStates: lockedSet ?? EMPTY_STRING_SET,
     hasScopeSeed,
     baseScopePrefix,
@@ -421,7 +415,7 @@ export interface PrepareSvgPropsOptions {
   readonly keyframes?: readonly string[];
   readonly prevalidated?: boolean;
   readonly dropAuthorStyle?: boolean;
-  readonly policy: VNodeCatalogPolicy;
+  readonly rules?: ComponentRegistryPolicy;
   readonly id: string;
   readonly dropId?: boolean;
   readonly dropPropKeys?: ReadonlySet<string>;
@@ -506,10 +500,9 @@ export function prepareSvgRenderProps(
   return out;
 }
 
-export interface PrepareCatalogPropsOptions {
+export interface PrepareComponentPropsOptions {
   readonly scopePrefix: string;
   readonly keyframes?: readonly string[];
-  readonly prevalidated?: boolean;
   readonly dropAuthorStyle?: boolean;
   readonly linksBlocked?: boolean;
   readonly id: string;
@@ -520,14 +513,14 @@ export interface PrepareCatalogPropsOptions {
 }
 
 /**
- * Shared single-source-of-truth catalog component prop preparer (schema props + optional
- * sanitized `style` and scoped `className`).
+ * Shared single-source-of-truth host component prop preparer.
+ * Component-agnostic boundary sanitization for thin-passthrough real UI library components.
  */
-export function prepareCatalogRenderProps(
-  tag: string,
+export function prepareComponentRenderProps(
+  _tag: string,
   rawProps: Record<string, unknown> | undefined,
-  schemaMap: VNodeComponentPolicy,
-  opts: PrepareCatalogPropsOptions,
+  rules: HostComponentRules,
+  opts: PrepareComponentPropsOptions,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!rawProps || !isPlainObject(rawProps)) return out;
@@ -537,28 +530,27 @@ export function prepareCatalogRenderProps(
   const idScope = (id: string) => scopeElementId(prefix, id);
   const dropId = unseededSsr || Boolean(opts.node && opts.svgRefs?.duplicateIdNodes.has(opts.node));
   const dropStyleKeys = opts.dropStyleKeys ?? (opts.node ? opts.svgRefs?.unsafeStyleProps.get(opts.node) : undefined);
-  const isPassthrough = schemaMap.$passthrough === true;
-  const forbidAuthorStyle = schemaMap.$forbidAuthorStyle === true;
+  const forbidAuthorStyle = rules.$forbidAuthorStyle === true;
 
   for (const [k, v] of Object.entries(rawProps)) {
     if (k.startsWith("$") || !isSafeVNodePropKey(k)) continue;
     // Component-agnostic universal `type="password"` gate: untrusted cards can never render password inputs.
     if (k === "type" && typeof v === "string" && v.toLowerCase() === "password") continue;
     if (k === "id") {
-      if (!dropId && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, "id"))) {
+      if (!dropId && typeof v === "string") {
         const scoped = scopeElementId(prefix, v);
         if (scoped) setOwnProp(out, "id", scoped);
       }
       continue;
     }
     if (ID_LIST_HTML_ATTRS.has(k)) {
-      if (!unseededSsr && typeof v === "string" && (isPassthrough || Object.hasOwn(schemaMap, k))) {
+      if (!unseededSsr && typeof v === "string") {
         const scoped = scopeIdList(v, prefix);
         if (scoped) setOwnProp(out, k, scoped);
       }
       continue;
     }
-    if (k === "style" && !Object.hasOwn(schemaMap, "style")) {
+    if (k === "style") {
       if (forbidAuthorStyle) continue;
       const res = sanitizeStyleObject(v, {
         scopePrefix: prefix,
@@ -579,7 +571,7 @@ export function prepareCatalogRenderProps(
       }
       continue;
     }
-    if (k === "className" && !Object.hasOwn(schemaMap, "className")) {
+    if (k === "className") {
       if (forbidAuthorStyle) continue;
       if (typeof v === "string") {
         const cls = sanitizeClassName(v, classOf);
@@ -587,46 +579,23 @@ export function prepareCatalogRenderProps(
       }
       continue;
     }
-    if (isPassthrough && !Object.hasOwn(schemaMap, k)) {
-      // Component-agnostic boundary sanitization for thin-passthrough real UI library components.
-      if (PASSTHROUGH_URL_PROPS.has(k)) {
-        if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
-        setOwnProp(out, k, v);
-        continue;
-      }
-      if (PASSTHROUGH_IMAGE_PROPS.has(k)) {
-        if (typeof v === "string" && (inlineImage(v) !== undefined || (!opts.linksBlocked && isSafeHttpUrl(v)))) {
-          setOwnProp(out, k, v);
-        }
-        continue;
-      }
-      if (k === "tabIndex") {
-        if (v === 0 || v === -1) setOwnProp(out, k, v);
-        continue;
-      }
-      const cloned = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
-      if (cloned !== undefined) setOwnProp(out, k, cloned);
+    if (PASSTHROUGH_URL_PROPS.has(k)) {
+      if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
+      setOwnProp(out, k, v);
       continue;
     }
-    if (!Object.hasOwn(schemaMap, k)) continue;
-    const propSchema = schemaMap[k];
-    if (!propSchema || Array.isArray(propSchema) || typeof propSchema === "boolean") continue;
-    if (propSchema === "url") {
-      if (opts.linksBlocked || typeof v !== "string" || !isSafeHttpUrl(v)) continue;
+    if (PASSTHROUGH_IMAGE_PROPS.has(k)) {
+      if (typeof v === "string" && (inlineImage(v) !== undefined || (!opts.linksBlocked && isSafeHttpUrl(v)))) {
+        setOwnProp(out, k, v);
+      }
+      continue;
     }
-    if (!opts.prevalidated) {
-      const ok = validateVNodeTree(
-        { id: opts.id, tag, props: { [k]: v } },
-        { [tag]: { [k]: propSchema } },
-      ).ok;
-      if (!ok) continue;
+    if (k === "tabIndex") {
+      if (v === 0 || v === -1) setOwnProp(out, k, v);
+      continue;
     }
-    if (propSchema === "json" || (isPlainObject(propSchema) && "arrayOf" in propSchema && propSchema.arrayOf === "json")) {
-      const cloned = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
-      if (cloned !== undefined) setOwnProp(out, k, cloned);
-    } else {
-      setOwnProp(out, k, Array.isArray(v) ? [...v] : v);
-    }
+    const cloned = cloneBoundedJsonValue(v, { nodes: 0, chars: 0 }, 0);
+    if (cloned !== undefined) setOwnProp(out, k, cloned);
   }
   return out;
 }

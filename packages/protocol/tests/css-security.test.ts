@@ -9,12 +9,14 @@ import {
   snapshotVNodeList,
   validateVNodeTree,
 } from "../src/index.js";
-import type { VNodeCatalogPolicy } from "../src/index.js";
+import type { ComponentRegistryPolicy } from "../src/index.js";
 
-const TEST_CATALOG: VNodeCatalogPolicy = {
-  Popover: { side: { enum: ["top", "bottom"] }, singleLine: "boolean" },
-  Button: { label: "string" },
-  Text: { weight: { enum: ["regular", "bold"] } },
+const TEST_CATALOG: ComponentRegistryPolicy = {
+  Card: {},
+  Popover: {},
+  Button: {},
+  Text: {},
+  Link: {},
 };
 
 describe("CSS Syntax L3 and Round 2-5 security hardening", () => {

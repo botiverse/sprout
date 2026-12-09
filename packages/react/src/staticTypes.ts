@@ -3,24 +3,37 @@
  */
 import type { ComponentType, ReactNode } from "react";
 import type {
+  ComponentRegistryPolicy,
   OpConflictDetail,
   SharedOpRequest,
   SproutOpRejectCode,
-  VNodeCatalogPolicy,
   ViewerSnapshot,
 } from "@sprout/protocol";
 
 export type SproutLocale = "en" | "zh";
 
-// oxlint-disable-next-line typescript/no-explicit-any -- Catalog components accept schema-validated props + rendered slots.
+// oxlint-disable-next-line typescript/no-explicit-any -- Host components accept boundary-sanitized props + rendered slots.
 export type V2ComponentMap = Readonly<Record<string, ComponentType<any>>>;
 
-export interface SproutCatalog {
-  readonly version: string;
-  readonly policy: VNodeCatalogPolicy;
+export interface RegistryComponentMetadata {
+  readonly signature?: string;
+  readonly description?: string;
+  readonly slots?: readonly string[];
+}
+
+export interface SproutComponentRegistry {
+  readonly rules: ComponentRegistryPolicy;
   readonly components: V2ComponentMap;
   readonly componentNames: readonly string[];
+  readonly metadata?: Readonly<Record<string, RegistryComponentMetadata>>;
+  formatSignatures?(): string;
 }
+
+export const EMPTY_COMPONENT_REGISTRY: SproutComponentRegistry = Object.freeze({
+  rules: Object.freeze({}),
+  components: Object.freeze({}),
+  componentNames: Object.freeze([]),
+});
 
 export type V2EventDispatcher = (
   handlerId: string,

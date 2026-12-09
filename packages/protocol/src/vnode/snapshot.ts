@@ -1,50 +1,18 @@
 import {
-  CATALOG_VERSION_RELATION,
   FORBIDDEN_IDENTIFIER_NAMES,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
 } from "../constants.js";
 import { MAX_CSS_SHAPE_TOTAL_CHARS, MAX_STYLE_PROPS } from "../css.js";
 import type { CssShapeBudget } from "../css.js";
-import type { VElement, VNode, VNodeCatalogPolicy } from "../types.js";
+import type { ComponentRegistryPolicy, VElement, VNode } from "../types.js";
 import { compareCodePoints, hasLoneSurrogate, isPlainObject, setOwnProp } from "../value.js";
-import { MAX_VNODE_KEYS_PER_MAP } from './allowlists.js';
-import type { VNodeLimits } from './allowlists.js';
+import { MAX_VNODE_KEYS_PER_MAP } from "./allowlists.js";
+import type { VNodeLimits } from "./allowlists.js";
 import { cloneBoundedJsonValue, collectVNodeStyleKeyframes, hasAnyOwnAccessor } from "./helpers.js";
-import { analyzeSvgRefGraph } from './svgRefs.js';
-import type { SvgRefAnalysis } from './svgRefs.js';
+import { analyzeSvgRefGraph } from "./svgRefs.js";
+import type { SvgRefAnalysis } from "./svgRefs.js";
 import { validateVNodeTree } from "./validateTree.js";
-
-export type CatalogVersionComparison = (typeof CATALOG_VERSION_RELATION)[keyof typeof CATALOG_VERSION_RELATION];
-
-const CATALOG_VERSION_RE =
-  /^([a-z0-9][a-z0-9._-]{0,47})@(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?(?:\.(0|[1-9]\d{0,5}))?$/i;
-
-/**
- * Compares a declared `catalogVersion` against the active host catalog (`name@major[.minor[.patch]]`).
- * Within the same major version, older or equal minor/patch versions are backwards-compatible (`CATALOG_VERSION_RELATION.MATCH`).
- */
-export function compareCatalogVersions(
-  required: string,
-  current: string,
-): CatalogVersionComparison {
-  if (typeof required !== "string" || typeof current !== "string") return CATALOG_VERSION_RELATION.INCOMPATIBLE;
-  const reqM = CATALOG_VERSION_RE.exec(required);
-  const curM = CATALOG_VERSION_RE.exec(current);
-  if (!reqM || !curM || reqM[1]!.toLowerCase() !== curM[1]!.toLowerCase()) return CATALOG_VERSION_RELATION.INCOMPATIBLE;
-  if (required === current) return CATALOG_VERSION_RELATION.MATCH;
-  const reqMaj = Number(reqM[2]);
-  const curMaj = Number(curM[2]);
-  if (reqMaj > curMaj) return CATALOG_VERSION_RELATION.NEWER;
-  if (reqMaj < curMaj) return CATALOG_VERSION_RELATION.OLDER;
-  const reqMin = Number(reqM[3] ?? 0);
-  const curMin = Number(curM[3] ?? 0);
-  if (reqMin > curMin) return CATALOG_VERSION_RELATION.NEWER;
-  if (reqMin < curMin) return CATALOG_VERSION_RELATION.MATCH;
-  const reqPat = Number(reqM[4] ?? 0);
-  const curPat = Number(curM[4] ?? 0);
-  return reqPat > curPat ? CATALOG_VERSION_RELATION.NEWER : CATALOG_VERSION_RELATION.MATCH;
-}
 
 export function extractSlotNames(element: VElement): string[] {
   return element.slots ? Object.keys(element.slots).sort(compareCodePoints) : [];
@@ -219,7 +187,7 @@ export function snapshotVNodeTree(raw: unknown, limits: VNodeLimits = {}): VNode
 export function snapshotVNodeList(
   rawNodes: unknown,
   limits: VNodeLimits = {},
-  catalog?: VNodeCatalogPolicy,
+  components?: ComponentRegistryPolicy,
 ): {
   readonly nodes: VNode[];
   readonly keyframes: string[];
@@ -254,10 +222,10 @@ export function snapshotVNodeList(
     used: 0,
     limit: limits.shapeBudget?.limit ?? MAX_CSS_SHAPE_TOTAL_CHARS,
   };
-  const prevalidated = catalog
+  const prevalidated = components
     ? out.map(
         (n) =>
-          validateVNodeTree(n, catalog, {
+          validateVNodeTree(n, components, {
             maxDepth,
             maxNodes,
             scopePrefix: limits.scopePrefix,

@@ -682,7 +682,6 @@ describe("chatSync & StickToEnd", () => {
     const brokenPoll = [
       "Here is a lunch poll:",
       "```sprout",
-      'export const catalogVersion = "pika@1";',
       "export const shared = {",
       '  options: { kind: "list", initial: ["Ramen", "Sushi"] },',
       '  votes: { kind: "perUser" },',
@@ -696,7 +695,6 @@ describe("chatSync & StickToEnd", () => {
 
     const fixedPoll = [
       "```sprout",
-      'export const catalogVersion = "pika@1";',
       "export const shared = {",
       '  vote: { kind: "perUser", value: { enum: ["Ramen", "Sushi"] }, aggregate: "count", write: "channelMembers", read: "all" },',
       "};",
@@ -787,7 +785,7 @@ describe("chatSync & StickToEnd", () => {
       async runTurn(ctx) {
         if (mode === "oneshot") {
           ctx.onReasoning?.("Planning complete card...");
-          ctx.onChunk("Intro prose\n\n```sprout\nexport const catalogVersion = \"pika@1\";\n");
+          ctx.onChunk("Intro prose\n\n```sprout\n");
           midTurnReady();
           await new Promise<void>((r) => {
             releaseFirstChunk = r;

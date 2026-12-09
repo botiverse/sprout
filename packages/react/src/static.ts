@@ -5,8 +5,8 @@
  */
 export { SproutStaticView } from "./SproutStaticView";
 export type { SlowCardEvent, SproutStaticViewProps, StaticRenderableFrame } from "./SproutStaticView";
-export { SproutFallbackView, compareCatalogVersions } from "./SproutFallbackView";
-export type { CatalogVersionComparison, SproutFallbackViewProps } from "./SproutFallbackView";
+export { SproutFallbackView } from "./SproutFallbackView";
+export type { SproutFallbackViewProps } from "./SproutFallbackView";
 export {
   renderStaticTree,
   renderStaticVNode,
@@ -37,6 +37,7 @@ export type {
 } from "./context";
 export { useTextInputGuard } from "./textInput";
 export type { TextInputGuard } from "./textInput";
+export { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
 export type {
   ConflictFieldMeta,
   HostChromeRenderProps,
@@ -49,8 +50,9 @@ export type {
   HostTransparencyInfo,
   HostTransportFailureNotice,
   HostWakeLogEntry,
+  RegistryComponentMetadata,
   SharedOpAck,
-  SproutCatalog,
+  SproutComponentRegistry,
   SproutLocale,
   StaticEventArgument,
   StaticEventFields,

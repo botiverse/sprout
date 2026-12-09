@@ -588,7 +588,7 @@ export async function runAxBenchmark(opts: EvalRunOptions): Promise<{
             return;
           }
 
-          const ver = await opts.verifier.verify(code, { useRaftCatalog: false, comms: c.comms });
+          const ver = await opts.verifier.verify(code, { useRaftComponents: false, comms: c.comms });
           if (ver.compileOk) compileCount += 1;
           if (ver.renderOk) renderCount += 1;
           if (ver.interactiveOk !== null) {

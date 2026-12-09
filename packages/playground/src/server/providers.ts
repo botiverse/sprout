@@ -84,24 +84,19 @@ export interface ModelProvider {
   close?(): Promise<void>;
 }
 
-export const PIKA_COMPONENT_NAMES = [
-  "Card", "Button", "ButtonGroup", "Badge", "Banner",
-  "Input", "Checkbox", "Switch", "Slider",
-  "Tabs", "TabsList", "Tab", "TabPanel",
-  "LinearProgress", "CircularProgress", "Separator",
-  "Heading", "Text", "Paragraph", "Flex", "Row", "Stack", "Grid",
-  "Avatar", "Rate", "Empty", "Link", "Code", "Kbd",
-] as const;
+import { PIKA_COMPONENT_NAMES } from "../shared/catalogPolicies";
+export { PIKA_COMPONENT_NAMES };
 
 const OUTPUT_FORMAT_NOTE = `## Output Format
 When an interactive UI helps the user:
 1. Write **one concise introductory sentence first** (so the user sees immediate streaming output), then open the fenced code block:
 \`\`\`sprout
 export const catalogVersion = "...";
-export const shared = { ... }; // optional declarative shared state
+// Only include \`export const shared = { ... }\` for multi-user persisted state (polls/shared lists/stages); omit it for local \`useState\` tools.
 export default function App() { ... }
 \`\`\`
-2. Keep the component concise, clean, and well-structured (~80–160 lines; avoid verbose boilerplate CSS or huge static tables so it streams and compiles quickly).
+2. Keep the component concise, clean, and well-structured (~80–180 lines); for large datasets (like periodic tables), encode compact arrays/strings instead of verbose multi-line objects so it streams and compiles quickly.
+3. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference browser \`window\`/\`document\` globals (use JSX \`onClick\`/\`onKeyDown\` on focusable elements and \`setInterval\` with cleanup in \`useEffect\`).
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): string {
@@ -109,18 +104,19 @@ export function buildSystemPrompt(designSystem: DesignSystemId = "raft-ui"): str
     return buildV2AuthoringContract({
       componentNames: PIKA_COMPONENT_NAMES,
       hostNotes: `## Host Design System Convention: Pika (@pika-lab/react, \`catalogVersion = "pika@1"\`)
-This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG for everything outside those controls.
+This host is a **Pika** environment. Use the registered Pika components above for standard controls so the card looks native to Pika, and freely write standard allowlisted HTML, CSS (\`<style>\`, Grid, Flexbox, gradients, \`@keyframes\`), and inline SVG (no \`strokeDasharray\`) for everything outside those controls.
 Key Pika props:
 - \`<Card title="..." size="small"|"medium"|"large" embedded?>\`
 - \`<Button type="default"|"primary"|"accent"|"success"|"warning"|"error" secondary? ghost? round? size="small"|"medium"|"large">\`
-- \`<Badge value={n} type="default"|"primary"|"accent"|"info"|"success"|"warning"|"error">\`
+- \`<Tag type="default"|"primary"|"accent"|"info"|"success"|"warning"|"error" size="tiny"|"small"|"medium" bordered? round?>\`
+- \`<Badge value={n|str} type="default"|"primary"|"accent"|"info"|"success"|"warning"|"error">\`
 - \`<Banner type="info"|"success"|"warning"|"error" title="...">\`
 - \`<LinearProgress percentage={0..100} status="default"|"success"|"warning"|"error" processing? />\`
 - \`<Slider value={n} min={0} max={100} step={1} onUpdateValue={(v) => ...} />\`
 - \`<Switch value={bool} onUpdateValue={(v) => ...} />\` · \`<Checkbox checked={bool} onUpdateChecked={(v) => ...}>Label</Checkbox>\`
 - \`<Input value={str} placeholder="..." onUpdateValue={(v) => ...} />\` (also accepts \`onChange\`)
 - \`<Tabs defaultValue="a" type="soft"|"line"|"card"><TabsList><Tab value="a">A</Tab></TabsList><TabPanel value="a">...</TabPanel></Tabs>\`
-- \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Row>\` · \`<Stack>\`
+- \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Row gap|size>\` · \`<Stack gap|size>\`
 
 ${OUTPUT_FORMAT_NOTE}`,
     });

@@ -8,7 +8,7 @@ import { OAR_CLAUDE_LOCKED_LAUNCH_ARGS, ScriptedProvider } from "../src/server/p
 import type { ModelOption, ModelProvider, TurnContext } from "../src/server/providers";
 import { createPlaygroundServer, deriveChatTitle, projectHistoryForAgent } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
-import { extractSproutSegment, parseMessageSegments } from "../src/shared/parseMessage";
+import { extractSproutSegment, parseMessageSegments, replaceSproutSegment } from "../src/shared/parseMessage";
 import {
   StickToEnd,
   applyChatCardSnapshot,
@@ -675,6 +675,103 @@ describe("chatSync & StickToEnd", () => {
     } finally {
       await server.close();
       expect(closedCount).toBe(1);
+    }
+  });
+
+  it("automatically runs selfCheckSprout and repairs broken shared schemas before finishing, plus supports on-demand repair", async () => {
+    const brokenPoll = [
+      "Here is a lunch poll:",
+      "```sprout",
+      'export const catalogVersion = "pika@1";',
+      "export const shared = {",
+      '  options: { kind: "list", initial: ["Ramen", "Sushi"] },',
+      '  votes: { kind: "perUser" },',
+      "};",
+      "export default function BrokenPoll() {",
+      '  const votes = useShared("votes");',
+      "  return <Card title=\"Poll\">{votes.total}</Card>;",
+      "}",
+      "```",
+    ].join("\n");
+
+    const fixedPoll = [
+      "```sprout",
+      'export const catalogVersion = "pika@1";',
+      "export const shared = {",
+      '  vote: { kind: "perUser", value: { enum: ["Ramen", "Sushi"] }, aggregate: "count", write: "channelMembers", read: "all" },',
+      "};",
+      "export default function FixedPoll() {",
+      '  const vote = useShared("vote");',
+      "  return (",
+      '    <Card title="Team Lunch Poll">',
+      '      <Stack size="small">',
+      '        <Tag type="primary" size="small">{vote.total || 0} votes</Tag>',
+      '        <Button type="primary" onClick={() => vote.set("Ramen")}>Vote Ramen</Button>',
+      "      </Stack>",
+      "    </Card>",
+      "  );",
+      "}",
+      "```",
+    ].join("\n");
+
+    const seenPrompts: string[] = [];
+    let callCount = 0;
+    const healingProvider: ModelProvider = {
+      name: "oar:antigravity",
+      model: "gemini-4-hydrogen",
+      async runTurn(ctx) {
+        callCount += 1;
+        seenPrompts.push(ctx.messages.at(-1)?.content ?? "");
+        ctx.onChunk(callCount === 1 ? brokenPoll : fixedPoll);
+      },
+    };
+
+    // 1. Verify replaceSproutSegment preserves surrounding prose cleanly.
+    const spliced = replaceSproutSegment(brokenPoll, 1, 'export default function Ok() { return <div />; }');
+    expect(spliced).toContain("Here is a lunch poll:");
+    expect(spliced).toContain("export default function Ok()");
+
+    // 2. Verify automatic self-check + silent 1-round repair on broken shared schema.
+    const server = createPlaygroundServer({
+      provider: healingProvider,
+      accessToken: "heal-secret",
+      wsHeartbeatMs: 0,
+      autoRepair: true,
+    });
+    const { url } = await server.listen(0);
+    const headers = { Authorization: "Bearer heal-secret", "Content-Type": "application/json" };
+    try {
+      const state = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
+        chats: ChatThread[];
+      };
+      const chatId = state.chats[0]!.id;
+
+      await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "A lunch poll for the team", designSystem: "pika" }),
+      });
+
+      // Wait until streaming settles after QuickJS self-check + 1 repair turn.
+      let assistantMsg: ChatThread["messages"][number] | undefined;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const snap = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as {
+          chats: ChatThread[];
+        };
+        assistantMsg = snap.chats[0]!.messages.find((m) => m.role === "assistant");
+        if (assistantMsg && !assistantMsg.streaming) break;
+      }
+
+      expect(callCount).toBe(2);
+      expect(seenPrompts[1]).toContain("SHARED_SCHEMA_ERROR");
+      expect(seenPrompts[1]).toContain("only `stage` states take `initial`");
+      expect(assistantMsg?.autoRepaired).toBe(true);
+      expect(assistantMsg?.content).toContain("Here is a lunch poll:");
+      expect(assistantMsg?.content).toContain("FixedPoll");
+      expect(assistantMsg?.content).not.toContain("BrokenPoll");
+    } finally {
+      await server.close();
     }
   });
 });

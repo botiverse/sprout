@@ -66,9 +66,9 @@ const SUGGESTION_CARDS: readonly { title: string; subtitle: string; prompt: stri
     prompt: "A lunch poll for the team",
   },
   {
-    title: "Skill Recommendation",
-    subtitle: "多技能筛选卡片与一键启停状态管理",
-    prompt: "Recommend useful Kaze skills",
+    title: "AI Skill Picker",
+    subtitle: "多技能分类筛选卡片与一键启停状态管理",
+    prompt: "Build an interactive AI Agent skill picker with category filters and enable toggles",
   },
 ];
 
@@ -211,11 +211,15 @@ function SproutCardBlock({
   debugMode,
   isInspected,
   building,
+  truncatedStopped,
+  canRepair,
+  repairing,
   tolerantStreaming,
   actor,
   anonymityMode,
   storedSnapshot,
   onInspect,
+  onRepair,
   onSubmitOp,
   onDraft,
   onOpenLink,
@@ -230,11 +234,15 @@ function SproutCardBlock({
   debugMode: boolean;
   isInspected: boolean;
   building: boolean;
+  truncatedStopped: boolean;
+  canRepair: boolean;
+  repairing: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
   anonymityMode: AnonymityMode;
   storedSnapshot?: SharedSnapshot;
   onInspect?(key: string): void;
+  onRepair?(): void;
   onSubmitOp(op: SharedOpRequest): Promise<SubmitOpResponse>;
   onDraft(text: string): void;
   onOpenLink(url: string): void;
@@ -330,6 +338,8 @@ function SproutCardBlock({
     </SproutSecretVaultProvider>
   );
 
+  const renderFailed = !building && !tolerantStreaming && !frame && diagnostics.length > 0;
+
   return (
     <div
       className="chat-block"
@@ -339,9 +349,53 @@ function SproutCardBlock({
       data-design-system={designSystem}
       data-testid="sprout-block"
     >
-      <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
-        {cardNode}
-      </CardTargetHost>
+      {truncatedStopped ? (
+        <Banner
+          type="warning"
+          bordered
+          title="Card generation was stopped before completion"
+          action={
+            canRepair && onRepair ? (
+              <Button
+                attrType="button"
+                size="tiny"
+                type="primary"
+                secondary
+                loading={repairing}
+                icon={<SparklesIcon size={12} />}
+                onClick={onRepair}
+              >
+                Auto-fix
+              </Button>
+            ) : undefined
+          }
+        >
+          The fenced Sprout component was cut off before closing. Click Auto-fix or switch to Debug to inspect it.
+        </Banner>
+      ) : (
+        <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
+          {cardNode}
+        </CardTargetHost>
+      )}
+      {!truncatedStopped && renderFailed && canRepair && onRepair ? (
+        <div className="chat-card-repair-bar" data-testid="card-repair-bar">
+          <span className="chat-card-repair-text">
+            {diagnostics[0]?.code ?? "RENDER_ERROR"}: {diagnostics[0]?.message}
+          </span>
+          <Button
+            attrType="button"
+            size="tiny"
+            type="primary"
+            secondary
+            loading={repairing}
+            icon={<SparklesIcon size={12} />}
+            data-testid="auto-fix-card-btn"
+            onClick={onRepair}
+          >
+            Auto-fix card
+          </Button>
+        </div>
+      ) : null}
       {debugMode ? (
         <div className="chat-card-debug-strip">
           <div className="chat-card-debug-meta">
@@ -782,6 +836,11 @@ export function ChannelPane({
                   >
                     {clock.format(m.createdAt)}
                   </time>
+                  {debugMode && m.autoRepaired ? (
+                    <Tag size="tiny" bordered={false} type="success" title="Verified and auto-repaired by server selfCheckSprout">
+                      auto-fixed
+                    </Tag>
+                  ) : null}
                   {debugMode && !open && typeof m.timing?.firstTokenMs === "number" ? (
                     <span className="chat-msg-timing" title={formatTimingSummary(m.timing) ?? undefined}>
                       TTFT {formatSeconds(m.timing.firstTokenMs)}
@@ -831,11 +890,21 @@ export function ChannelPane({
                           debugMode={debugMode}
                           isInspected={inspectedCardKey === `card:${chatId}:${m.id}-${idx}`}
                           building={open && !seg.closed}
+                          truncatedStopped={!open && !seg.closed && m.status === "stopped"}
+                          canRepair={Boolean(token) && connLink === "live" && !busy && !msgModelBadge?.isMock}
+                          repairing={open}
                           tolerantStreaming={open}
                           actor={actor}
                           anonymityMode={anonymityMode}
                           storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
                           onInspect={onInspectCard}
+                          onRepair={() => {
+                            void client.repairMessage(chatId, m.id).catch((err) => {
+                              toast.error("Auto-fix failed", {
+                                description: err instanceof Error ? err.message : "Could not repair card",
+                              });
+                            });
+                          }}
                           onSubmitOp={async (op) => {
                             const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
                               op,
@@ -885,15 +954,18 @@ export function ChannelPane({
       actor,
       actorName,
       anonymityMode,
+      busy,
       cardSnapshots,
       chatId,
       client,
+      connLink,
       debugMode,
       handleDraftFromSurface,
       inspectedCardKey,
       onInspectCard,
       pikaTheme,
       themeMode,
+      token,
     ],
   );
 

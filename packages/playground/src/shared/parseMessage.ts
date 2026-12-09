@@ -120,3 +120,29 @@ export function extractSproutSegment(rawText: string, segmentIndex: number): str
   const hit = segments[segmentIndex];
   return hit && hit.kind === "sprout" ? hit.content : null;
 }
+
+function chooseSafeFence(source: string): string {
+  let longest = 2;
+  for (const m of source.matchAll(/`+/g)) {
+    if (m[0].length > longest) longest = m[0].length;
+  }
+  return "`".repeat(longest + 1);
+}
+
+/**
+ * Replaces the `sprout` fenced block at `segmentIndex` with `nextSource`, preserving all
+ * surrounding prose and any other segments cleanly.
+ */
+export function replaceSproutSegment(rawText: string, segmentIndex: number, nextSource: string): string {
+  const segments = parseMessageSegments(rawText);
+  const target = segments[segmentIndex];
+  if (!target || target.kind !== "sprout") return rawText;
+  const cleanSource = nextSource.replace(/\r\n?/g, "\n").trim();
+  const parts = segments.map((seg, idx) => {
+    if (seg.kind === "text") return seg.content;
+    const body = idx === segmentIndex ? cleanSource : seg.content;
+    const fence = chooseSafeFence(body);
+    return `${fence}sprout\n${body}\n${fence}`;
+  });
+  return parts.join("\n");
+}

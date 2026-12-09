@@ -250,4 +250,58 @@ export default function PikaV010Card() {
       }
     }
   });
+
+  it("accepts natural LLM layout, accessibility, tag, string-badge, and muted-text props with zero PROP_DROPPED", () => {
+    const src = `export const catalogVersion = "pika@1";
+export default function NaturalPropsCard() {
+  return (
+    <Card title="Natural Props">
+      <Stack gap={12}>
+        <Flex gap={8} wrap="wrap" align="center" justify="space-between">
+          <Tag type="success" size="small">Live</Tag>
+          <Badge value="0 votes" type="primary" />
+          <Text type="muted" size="sm">Secondary helper</Text>
+          <Button aria-label="Move up" title="Up" onClick={() => {}}>Up</Button>
+        </Flex>
+        <Row gap="tiny" wrap="wrap">
+          <Text type="secondary">Note</Text>
+        </Row>
+        <Grid cols={2} gap={12}>
+          <div>A</div>
+          <div>B</div>
+        </Grid>
+      </Stack>
+    </Card>
+  );
+}`;
+    const rt = new SproutRuntime({
+      messageId: "natural_props",
+      catalog: PIKA_V2_POLICY,
+      catalogVersion: "pika@1",
+      actor: TEST_ACTOR,
+      pool: null,
+    });
+    try {
+      const res = rt.updateSource(src);
+      expect(res.error).toBeUndefined();
+      expect(res.diagnostics).toEqual([]);
+      expect(res.frame).not.toBeNull();
+      const html = renderToStaticMarkup(
+        createElement(
+          PikaSurfaceHost,
+          {},
+          createElement(SproutStaticView, {
+            frame: res.frame!,
+            catalog: PIKA_V2_CATALOG,
+            readOnly: true,
+          }),
+        ),
+      );
+      expect(html).toContain("aria-label=\"Move up\"");
+      expect(html).toContain("0 votes");
+      expect(html).toContain("Live");
+    } finally {
+      rt.dispose();
+    }
+  });
 });

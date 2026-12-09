@@ -801,4 +801,22 @@ describe("@sprout/core/ax: formatSurfaceInbound", () => {
     expect(out).toContain("\\u2029");
     expect(out).toContain("\\u0085");
   });
+
+  it("provides surgical shared-schema fixes for list initial, scalar value, list item, array shared, and export const sprout", () => {
+    const out = formatDiagnosticsForAgent({
+      rendered: false,
+      diagnostics: [
+        { code: "SHARED_SCHEMA_ERROR", message: 'shared.options.initial: Unknown schema property "initial".' },
+        { code: "SHARED_SCHEMA_ERROR", message: "shared.options.item: List item spec must be a plain object mapping field names to scalar specs." },
+        { code: "SHARED_SCHEMA_ERROR", message: "shared.votes.value: Scalar value spec must be a shorthand string or plain object." },
+        { code: "SHARED_SCHEMA_ERROR", message: "shared: Shared schema must be a plain object." },
+        { code: "SHARED_SCHEMA_ERROR", message: "sprout: `export const sprout = {...}` is not supported." },
+      ],
+    });
+    expect(out).toContain("only `stage` states take `initial`");
+    expect(out).toContain('item: { text: "string<=120", done: "boolean" }');
+    expect(out).toContain('{ enum: ["Option A", "Option B"] }');
+    expect(out).toContain("never an array");
+    expect(out).toContain("separate top-level `export const shared = {...}`");
+  });
 });

@@ -1295,6 +1295,16 @@ export function extractSproutDeclaration(source: string): ExtractDeclarationResu
       }
 
       if (!DECLARATION_EXPORTS.has(varName.name)) {
+        if (varName.name === "sprout") {
+          const lc = lineIndex.at(exportPos);
+          diagnostics.push({
+            path: "sprout",
+            code: "SHARED_SCHEMA_INVALID",
+            message:
+              "`export const sprout = {...}` is not supported; declare top-level `export const shared = {...}`, `wake`, `fallbackTemplate`, and `catalogVersion` separately.",
+            ...lc,
+          });
+        }
         // Non-declaration `export const foo = ...` ends the header prologue.
         break;
       }

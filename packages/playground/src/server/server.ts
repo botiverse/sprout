@@ -15,6 +15,7 @@ import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import { selfCheckSprout } from "@sprout/core";
 import { extractSemanticView, formatSemanticView } from "@sprout/core/ax";
 import {
   applySharedOp,
@@ -24,7 +25,8 @@ import {
   renderPlainTextFallback,
 } from "@sprout/protocol";
 import type { SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
-import { extractSproutSegment, parseMessageSegments } from "../shared/parseMessage";
+import { getSelfCheckCatalogForDs } from "../shared/catalogPolicies";
+import { extractSproutSegment, parseMessageSegments, replaceSproutSegment } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";
 import type { DesignSystemId, ModelOption, ModelProvider, ProviderMessage, WakeTurnContext } from "./providers";
 
@@ -60,6 +62,7 @@ export interface ChatMessage {
   streaming?: boolean;
   status?: "streaming" | "done" | "stopped" | "error";
   delivery?: "stream" | "oneshot";
+  autoRepaired?: boolean;
   error?: string;
   actionContext?: { surfaceId: string; action: string; actor: string };
   createdAt: number;
@@ -86,6 +89,11 @@ export interface PlaygroundServerOptions {
   wsHeartbeatMs?: number;
   /** Optional explicit allowlist of WebSocket `Origin` headers (loopback & same-host are always allowed). */
   allowedOrigins?: readonly string[];
+  /**
+   * When true (default), automatically runs `selfCheckSprout()` after live LLM turns containing a
+   * ` ```sprout ` block and triggers up to 1 silent self-repair turn if rendering or schema checks fail.
+   */
+  autoRepair?: boolean;
 }
 
 export interface PlaygroundServer {
@@ -494,6 +502,126 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     }
   };
 
+  const autoRepairEnabled = options.autoRepair !== false;
+
+  async function runSelfCheckAndRepair(
+    chat: ChatThread,
+    msg: ChatMessage,
+    opts: {
+      designSystem: DesignSystemId;
+      requestedModelId: string;
+      historyBeforeMsg: ProviderMessage[];
+      snapshotsCopy: Record<string, SharedSnapshot>;
+      signal: AbortSignal;
+      includeSourceInPrompt: boolean;
+    },
+  ): Promise<boolean> {
+    if (opts.signal.aborted || !chats.has(chat.id)) return false;
+    if (msg.provider === "scripted") return false;
+    const segments = parseMessageSegments(msg.content);
+    let targetIdx = -1;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (segments[i]!.kind === "sprout") {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx === -1) return false;
+    const brokenSource = segments[targetIdx]!.content;
+    const { catalog, catalogVersion } = getSelfCheckCatalogForDs(opts.designSystem);
+
+    let initialCheck;
+    try {
+      initialCheck = await selfCheckSprout({
+        source: brokenSource,
+        catalog,
+        catalogVersion,
+        probeInteractions: true,
+        resubmitHint: "Output ONLY one complete, fixed ```sprout ... ``` code block with zero surrounding prose.",
+      });
+    } catch {
+      return false;
+    }
+
+    if (initialCheck.rendered && !initialCheck.needsAction && initialCheck.interaction.errors.length === 0) {
+      return false;
+    }
+
+    const diagNotice = `\n[Auto-check] Detected card issue (${initialCheck.diagnostics[0]?.code ?? "RENDER_ERROR"}) — repairing automatically…\n`;
+    const rOffset = msg.reasoning?.length ?? 0;
+    msg.reasoning = (msg.reasoning ?? "") + diagNotice;
+    broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: rOffset, delta: diagNotice });
+
+    const repairInstruction = [
+      "Your Sprout card failed pre-render self-check. Fix every issue below and output ONLY one complete corrected ```sprout ... ``` code block (no explanation outside the fence).",
+      "",
+      initialCheck.diagnosticText ||
+        initialCheck.diagnostics.map((d) => `- [${d.code}] ${d.message}`).join("\n"),
+      ...(opts.includeSourceInPrompt
+        ? ["", "Broken card source to fix:", "```sprout", brokenSource, "```"]
+        : []),
+    ].join("\n");
+
+    let repairBuffer = "";
+    try {
+      await options.provider.runTurn({
+        chatId: chat.id,
+        messages: [...opts.historyBeforeMsg, { role: "user", content: repairInstruction }],
+        cardSnapshots: opts.snapshotsCopy,
+        designSystem: opts.designSystem,
+        requestedModel: opts.requestedModelId,
+        signal: opts.signal,
+        onReasoning: (delta) => {
+          if (!delta || !chats.has(chat.id)) return;
+          const off = msg.reasoning?.length ?? 0;
+          msg.reasoning = (msg.reasoning ?? "") + delta;
+          broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: off, delta });
+        },
+        onChunk: (chunk) => {
+          repairBuffer += chunk;
+        },
+      });
+    } catch {
+      return false;
+    }
+
+    if (opts.signal.aborted || !chats.has(chat.id) || !repairBuffer.trim()) return false;
+
+    const repairedSeg = parseMessageSegments(repairBuffer).find((s) => s.kind === "sprout" && s.content.trim().length > 0);
+    const candidateSource = repairedSeg?.content?.trim();
+    if (!candidateSource || candidateSource === brokenSource.trim()) return false;
+
+    let repairedCheck;
+    try {
+      repairedCheck = await selfCheckSprout({
+        source: candidateSource,
+        catalog,
+        catalogVersion,
+        probeInteractions: true,
+      });
+    } catch {
+      return false;
+    }
+
+    const improved =
+      (repairedCheck.rendered && !initialCheck.rendered) ||
+      (repairedCheck.ok && !initialCheck.ok) ||
+      (repairedCheck.rendered && repairedCheck.diagnostics.length < initialCheck.diagnostics.length);
+
+    if (!improved) return false;
+
+    msg.content = replaceSproutSegment(msg.content, targetIdx, candidateSource);
+    msg.autoRepaired = true;
+    const doneNote = repairedCheck.ok
+      ? "[Auto-check] Card repaired and verified.\n"
+      : `[Auto-check] Card repaired (${repairedCheck.diagnostics.length} non-blocking notice${repairedCheck.diagnostics.length === 1 ? "" : "s"}).\n`;
+    const dOff = msg.reasoning?.length ?? 0;
+    msg.reasoning = (msg.reasoning ?? "") + doneNote;
+    broadcast({ type: "reasoning", chatId: chat.id, id: msg.id, offset: dOff, delta: doneNote });
+    broadcast({ type: "message", chatId: chat.id, message: msg });
+    return true;
+  }
+
   const startAssistantTurn = (
     chat: ChatThread,
     opts: {
@@ -594,6 +722,16 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         if (delivery === "oneshot" && msg.content && chats.has(chat.id)) {
           broadcast({ type: "chunk", chatId: chat.id, id: msg.id, offset: 0, delta: msg.content });
         }
+        if (autoRepairEnabled && !ac.signal.aborted && chats.has(chat.id)) {
+          await runSelfCheckAndRepair(chat, msg, {
+            designSystem,
+            requestedModelId: initialModel.id,
+            historyBeforeMsg: historySnapshot,
+            snapshotsCopy,
+            signal: ac.signal,
+            includeSourceInPrompt: false,
+          });
+        }
         msg.status = ac.signal.aborted ? "stopped" : "done";
       } catch (err) {
         if (ac.signal.aborted) {
@@ -623,6 +761,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             content: msg.content,
             reasoning: msg.reasoning,
             timing: msg.timing,
+            autoRepaired: msg.autoRepaired,
           });
           persist();
         }
@@ -790,6 +929,81 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         const chatId = decodeURIComponent(chatStopMatch[1]!);
         activeAborts.get(chatId)?.abort();
         return json(res, 200, { ok: true });
+      }
+
+      const chatRepairMatch = /^\/api\/chats\/([^/]+)\/messages\/([^/]+)\/repair$/.exec(url.pathname);
+      if (req.method === "POST" && chatRepairMatch) {
+        const chatId = decodeURIComponent(chatRepairMatch[1]!);
+        const msgId = decodeURIComponent(chatRepairMatch[2]!);
+        const chat = chats.get(chatId);
+        if (!chat) return json(res, 404, { error: "Chat not found" });
+        if (activeAborts.has(chat.id)) return json(res, 409, { error: "Chat is currently generating" });
+        const msgIndex = chat.messages.findIndex((m) => m.id === msgId && m.role === "assistant");
+        if (msgIndex === -1) return json(res, 404, { error: "Assistant message not found" });
+        const targetMsg = chat.messages[msgIndex]!;
+        if (targetMsg.provider === "scripted" || options.provider.name === "scripted") {
+          return json(res, 400, { error: "Auto-repair requires a live LLM provider" });
+        }
+        const resolved = resolveRequestedModel(chat.model ?? targetMsg.model ?? undefined) ?? {
+          id: options.provider.model ?? options.provider.name,
+          provider: options.provider.name,
+          model: options.provider.model,
+        };
+        const designSystem = targetMsg.designSystem ?? chat.designSystem;
+        const prevStatus = targetMsg.status;
+        const ac = new AbortController();
+        activeAborts.set(chat.id, ac);
+        targetMsg.streaming = true;
+        targetMsg.status = "streaming";
+        targetMsg.error = undefined;
+        broadcast({ type: "message", chatId: chat.id, message: targetMsg });
+
+        const historyBeforeMsg = projectHistoryForAgent(chat, chat.messages.slice(0, msgIndex));
+        const snapshotsCopy: Record<string, SharedSnapshot> = Object.assign(
+          createEmptySnapshotsMap(),
+          chat.cardSnapshots,
+        );
+
+        void (async () => {
+          try {
+            const repaired = await runSelfCheckAndRepair(chat, targetMsg, {
+              designSystem,
+              requestedModelId: resolved.id,
+              historyBeforeMsg,
+              snapshotsCopy,
+              signal: ac.signal,
+              includeSourceInPrompt: true,
+            });
+            targetMsg.status = ac.signal.aborted
+              ? "stopped"
+              : !repaired && prevStatus === "stopped"
+                ? "stopped"
+                : "done";
+          } catch (err) {
+            targetMsg.status = ac.signal.aborted ? "stopped" : "error";
+            targetMsg.error = err instanceof Error ? err.message : String(err);
+          } finally {
+            targetMsg.streaming = false;
+            chat.updatedAt = Date.now();
+            if (chats.has(chat.id)) {
+              broadcast({
+                type: "done",
+                chatId: chat.id,
+                id: targetMsg.id,
+                status: targetMsg.status,
+                error: targetMsg.error,
+                content: targetMsg.content,
+                reasoning: targetMsg.reasoning,
+                timing: targetMsg.timing,
+                autoRepaired: targetMsg.autoRepaired,
+              });
+              persist();
+            }
+            if (activeAborts.get(chat.id) === ac) activeAborts.delete(chat.id);
+          }
+        })();
+
+        return json(res, 202, { ok: true, message: targetMsg });
       }
 
       const chatSurfaceOpMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/op$/.exec(url.pathname);

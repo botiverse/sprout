@@ -64,6 +64,7 @@ export interface PlaygroundClient {
     },
   ): Promise<{ chatTitle?: string; userMessage?: WireMessage; assistantMessage?: WireMessage }>;
   stopTurn(chatId: string): Promise<void>;
+  repairMessage(chatId: string, messageId: string): Promise<void>;
   submitSurfaceOp(
     chatId: string,
     surfaceId: string,
@@ -200,6 +201,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           content?: string;
           reasoning?: string;
           timing?: WireMessageTiming;
+          autoRepaired?: boolean;
           status?: WireMessage["status"];
           error?: string;
           surfaceId?: string;
@@ -249,6 +251,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
               event.content,
               event.reasoning,
               event.timing,
+              event.autoRepaired,
             ),
           );
         } else if (event.type === "surface_snapshot" && event.chatId && event.surfaceId && event.snapshot) {
@@ -471,6 +474,24 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     [authHeaders],
   );
 
+  const repairMessage = useCallback(
+    async (chatId: string, messageId: string) => {
+      const res = await fetch(
+        `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/repair`,
+        { method: "POST", headers: authHeaders },
+      );
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error ?? `HTTP ${res.status}`);
+      }
+      const payload = (await res.json()) as { message?: WireMessage };
+      if (payload.message) {
+        setChats((prev) => upsertChatMessage(prev, chatId, payload.message!));
+      }
+    },
+    [authHeaders],
+  );
+
   const submitSurfaceOp = useCallback(
     async (
       chatId: string,
@@ -518,6 +539,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     deleteChat,
     sendMessage,
     stopTurn,
+    repairMessage,
     submitSurfaceOp,
   };
 }

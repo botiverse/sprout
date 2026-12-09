@@ -770,4 +770,18 @@ describe("@sprout/react web renderer & thin-passthrough registry hardening (PR 4
     const extracted = extractStaticEventArgument({ type: "change", target: sel });
     expect(extracted.$event.selectedValues).toEqual(["a", "c"]);
   });
+
+  it("validates catalog version format eagerly in createComponentRegistry", () => {
+    const Dummy = () => null;
+    expect(() => createComponentRegistry({ version: "pika", components: { Dummy } })).toThrow(
+      /Invalid Sprout catalog version/,
+    );
+    expect(() => createComponentRegistry({ version: "pika@0", components: { Dummy } })).toThrow(
+      /Invalid Sprout catalog version/,
+    );
+    expect(() => createComponentRegistry({ version: "pika@v1", components: { Dummy } })).toThrow(
+      /Invalid Sprout catalog version/,
+    );
+    expect(createComponentRegistry({ version: "pika@1", components: { Dummy } }).version).toBe("pika@1");
+  });
 });

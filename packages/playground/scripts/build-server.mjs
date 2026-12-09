@@ -9,7 +9,7 @@ await build({
   format: "esm",
   target: "node24",
   platform: "node",
-  external: ["@anthropic-ai/sdk", "@botiverse/oar", "ws"],
+  external: ["@anthropic-ai/sdk", "@botiverse/oar", "@sprout/core", "ws"],
   outfile: join(root, "dist/server.mjs"),
   logLevel: "warning",
 });

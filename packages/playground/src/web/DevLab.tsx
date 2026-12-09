@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
-import { ConfigProvider, defaultTheme } from "@pika-lab/react";
+import { ConfigProvider } from "@pika-lab/react";
 import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { compileSprout } from "@sprout/compiler";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
@@ -33,6 +33,7 @@ import type { SproutViewHandle } from "@sprout/react/view";
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "./pikaCatalog";
 import type { DesignSystemId } from "./pikaCatalog";
 import { DEMO_SAMPLES } from "./samples";
+import { PIKA_THEME_PRESETS, usePikaAppearance } from "./usePikaAppearance";
 
 const DS_OPTIONS: readonly DesignSystemId[] = ["pika", "raft-ui", "open"];
 const VIEWPORT_PRESETS: readonly { id: string; label: string; width: string }[] = [
@@ -120,7 +121,7 @@ function measureBudgetPct(used: number, max: number): number {
 export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
   const initial = useMemo(() => readInitialHandoff(), []);
   const vault = useMemo(() => createSproutSecretVault(), []);
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const { themeName, pikaTheme, themeMode: theme, setThemeName, toggleThemeMode } = usePikaAppearance();
   const [designSystem, setDesignSystem] = useState<DesignSystemId>(initial.designSystem);
   const [viewerRole, setViewerRole] = useState<ActorPresetId>("author");
   const [anonymityMode, setAnonymityMode] = useState<AnonymityMode>("hmac_persistent");
@@ -442,7 +443,7 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
     ) : null;
 
   return (
-    <ConfigProvider theme={defaultTheme} themeMode={theme}>
+    <ConfigProvider theme={pikaTheme} themeMode={theme}>
       <RaftThemeProvider defaultMode={theme}>
         <RaftTooltipProvider delay={400}>
           <div className="app" data-theme={theme}>
@@ -487,8 +488,23 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
                 <option value="hmac_until_lock">Tier B: Until Lock</option>
                 <option value="one_way">Tier C: One-Way</option>
               </select>
-              <button type="button" className="btn" onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}>
-                Theme: {theme}
+              <select
+                aria-label="Pika Theme"
+                className="btn"
+                value={themeName}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "default" || val === "mono" || val === "glow" || val === "raft") setThemeName(val);
+                }}
+              >
+                {PIKA_THEME_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    Pika: {p.label}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="btn" onClick={toggleThemeMode}>
+                Mode: {theme}
               </button>
               <button type="button" className={`btn ${reducedMotion ? "active" : ""}`} onClick={() => setReducedMotion((v) => !v)}>
                 {reducedMotion ? "Reduced Motion: ON" : "Reduced Motion: OFF"}
@@ -573,10 +589,22 @@ export function DevLab({ chatHref }: { chatHref: string }): ReactNode {
               </div>
 
               <div style={{ width: viewportWidth, maxWidth: "100%", transition: "width 140ms ease" }}>
-                {designSystem === "pika" ? <PikaSurfaceHost themeMode={theme}>{sproutNode}</PikaSurfaceHost> : sproutNode}
+                {designSystem === "pika" ? (
+                  <PikaSurfaceHost theme={pikaTheme} themeMode={theme}>
+                    {sproutNode}
+                  </PikaSurfaceHost>
+                ) : (
+                  sproutNode
+                )}
                 {snapshotNode ? (
                   <div style={{ marginTop: 10 }}>
-                    {designSystem === "pika" ? <PikaSurfaceHost themeMode={theme}>{snapshotNode}</PikaSurfaceHost> : snapshotNode}
+                    {designSystem === "pika" ? (
+                      <PikaSurfaceHost theme={pikaTheme} themeMode={theme}>
+                        {snapshotNode}
+                      </PikaSurfaceHost>
+                    ) : (
+                      snapshotNode
+                    )}
                   </div>
                 ) : null}
               </div>

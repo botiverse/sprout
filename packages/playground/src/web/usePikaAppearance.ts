@@ -1,0 +1,132 @@
+import { useCallback, useEffect, useState } from "react";
+import { defaultTheme, glowTheme, monoTheme, raftTheme } from "@pika-lab/react";
+import type { PikaTheme, ThemeMode, ThemeName } from "@pika-lab/react";
+
+const MODE_KEY = "sprout_pika_theme_mode";
+const THEME_KEY = "sprout_pika_theme_name";
+const UI_MODE_KEY = "sprout_playground_ui_mode";
+
+export type PlaygroundUiMode = "normal" | "debug";
+
+export interface PikaThemePreset {
+  readonly name: ThemeName;
+  readonly label: string;
+  readonly swatch: string;
+  readonly theme: PikaTheme;
+}
+
+export const PIKA_THEME_PRESETS: readonly PikaThemePreset[] = [
+  { name: "default", label: "Jade", swatch: "#18a058", theme: defaultTheme },
+  { name: "mono", label: "Mono", swatch: "linear-gradient(135deg, #18181b 50%, #e4e4e7 50%)", theme: monoTheme },
+  { name: "glow", label: "Glow", swatch: "#b8e61e", theme: glowTheme },
+  { name: "raft", label: "Raft", swatch: "linear-gradient(135deg, #141111 50%, #ff99c3 50%)", theme: raftTheme },
+];
+
+export function resolvePikaTheme(name: ThemeName): PikaTheme {
+  return PIKA_THEME_PRESETS.find((p) => p.name === name)?.theme ?? defaultTheme;
+}
+
+function readInitialMode(): ThemeMode {
+  try {
+    const saved = sessionStorage.getItem(MODE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // Ignore storage restrictions.
+  }
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function readInitialThemeName(): ThemeName {
+  try {
+    const saved = sessionStorage.getItem(THEME_KEY);
+    if (saved === "default" || saved === "mono" || saved === "glow" || saved === "raft") return saved;
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return "default";
+}
+
+function readInitialUiMode(): PlaygroundUiMode {
+  try {
+    const saved = sessionStorage.getItem(UI_MODE_KEY);
+    if (saved === "normal" || saved === "debug") return saved;
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return "normal";
+}
+
+export function usePikaAppearance(): {
+  themeName: ThemeName;
+  pikaTheme: PikaTheme;
+  themeMode: ThemeMode;
+  uiMode: PlaygroundUiMode;
+  setThemeName: (name: ThemeName) => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  toggleThemeMode: () => void;
+  setUiMode: (mode: PlaygroundUiMode) => void;
+} {
+  const [themeName, setThemeNameState] = useState<ThemeName>(readInitialThemeName);
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(readInitialMode);
+  const [uiMode, setUiModeState] = useState<PlaygroundUiMode>(readInitialUiMode);
+
+  const setThemeName = useCallback((name: ThemeName) => {
+    setThemeNameState(name);
+    try {
+      sessionStorage.setItem(THEME_KEY, name);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  const setThemeMode = useCallback((mode: ThemeMode) => {
+    setThemeModeState(mode);
+    try {
+      sessionStorage.setItem(MODE_KEY, mode);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  const toggleThemeMode = useCallback(() => {
+    setThemeModeState((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      try {
+        sessionStorage.setItem(MODE_KEY, next);
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return next;
+    });
+  }, []);
+
+  const setUiMode = useCallback((mode: PlaygroundUiMode) => {
+    setUiModeState(mode);
+    try {
+      sessionStorage.setItem(UI_MODE_KEY, mode);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.pThemeMode = themeMode;
+      document.documentElement.style.colorScheme = themeMode;
+    }
+  }, [themeMode]);
+
+  return {
+    themeName,
+    pikaTheme: resolvePikaTheme(themeName),
+    themeMode,
+    uiMode,
+    setThemeName,
+    setThemeMode,
+    toggleThemeMode,
+    setUiMode,
+  };
+}

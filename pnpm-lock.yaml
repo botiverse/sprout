@@ -348,6 +348,9 @@ importers:
       '@botiverse/raft-ui':
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@pika-lab/icons':
+        specifier: 0.2.0
+        version: 0.2.0(react@19.3.1)
       '@pika-lab/react':
         specifier: 0.2.0
         version: 0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -366,6 +369,9 @@ importers:
       '@sprout/react':
         specifier: workspace:*
         version: link:../react
+      lucide-react:
+        specifier: ^1.89.0
+        version: 1.89.0(@types/react@19.3.0)(react@19.3.1)
       mdast-util-from-markdown:
         specifier: 2.0.3
         version: 2.0.3
@@ -1134,6 +1140,12 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@pika-lab/icons@0.2.0':
+    resolution: {integrity: sha512-+UrubJXv6tam7pSvqErROSUSOMCeYOaPYmC5u5yDBTKWqlb6tUXy8vitX31+pfCRMFxdvZyUw6Pn/XbDFRdxNw==}
+    hasBin: true
+    peerDependencies:
+      react: ^19.0.0
+
   '@pika-lab/react@0.2.0':
     resolution: {integrity: sha512-oAWmn3DdXewSdgs+2LnJZ3DS4BPcXLUwuhBAvhWwRhrCN/30gVq2SFiqXaTLix8g967zbImbHiOk9d20JdzV9Q==}
     peerDependencies:
@@ -1887,6 +1899,15 @@ packages:
 
   lucide-react@1.73.0:
     resolution: {integrity: sha512-fVOzGviL9mTfHenG1PbCfIceavyGlnpYNSYr+aGZHLRymAJ7DTP6KHuqt0uBkCKAoenr1UVkwSbDIYt2xIesEQ==}
+    peerDependencies:
+      '@types/react': '*'
+      react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+
+  lucide-react@1.89.0:
+    resolution: {integrity: sha512-yBHSg1Axuap6ebaiCNd88ZRE8hEIGyRYiX/4WdXf4bTT5kx/OkDyoILBpB1HaNuA5YvrZXH3A42aeK85mAxV9A==}
     peerDependencies:
       '@types/react': '*'
       react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
@@ -3175,6 +3196,10 @@ snapshots:
   '@oxlint/binding-win32-x64-msvc@1.94.0':
     optional: true
 
+  '@pika-lab/icons@0.2.0(react@19.3.1)':
+    dependencies:
+      react: 19.3.1
+
   '@pika-lab/react@0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/react': 0.27.20(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -3837,6 +3862,12 @@ snapshots:
   lru-cache@11.5.3: {}
 
   lucide-react@1.73.0(@types/react@19.3.0)(react@19.3.1):
+    dependencies:
+      react: 19.3.1
+    optionalDependencies:
+      '@types/react': 19.3.0
+
+  lucide-react@1.89.0(@types/react@19.3.0)(react@19.3.1):
     dependencies:
       react: 19.3.1
     optionalDependencies:

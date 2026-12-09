@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
-import { AttentionDot, Avatar, Banner, Button, Empty, Separator, Switch, Tag, toast } from "@pika-lab/react";
-import type { ThemeMode } from "@pika-lab/react";
+import {
+  AttentionDot,
+  Avatar,
+  Banner,
+  Button,
+  Empty,
+  Outline,
+  Separator,
+  Switch,
+  Tag,
+  VirtualList,
+  toast,
+} from "@pika-lab/react";
+import type { OutlineItem, PikaTheme, ThemeMode, VirtualListApi, VirtualListItemRenderProps } from "@pika-lab/react";
 import { RaftUiHostChrome } from "@sprout/catalog-raft-ui";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
@@ -23,17 +35,43 @@ import { DESIGN_SYSTEM_META, PikaSurfaceHost, catalogForDesignSystem } from "../
 import type { DesignSystemId } from "../pikaCatalog";
 import { StickToEnd, formatModelBadge } from "./chatSync";
 import type { ModelBadgeInfo, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
-import { AGENT_AVATAR, AlertIcon, ArrowDownIcon, ChevronIcon, ReplyIcon, SendIcon, SproutIcon, StopIcon } from "./icons";
+import {
+  AlertIcon,
+  ArrowDownIcon,
+  ChevronIcon,
+  ModelBrandIcon,
+  ReplyIcon,
+  SendIcon,
+  SparklesIcon,
+  SproutIcon,
+  StopIcon,
+} from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
 import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
-const SUGGESTIONS = [
-  "给我生成一个交互式学习斐波那契数列的东西",
-  "来个今天要做的事情的事务卡片",
-  "A lunch poll for the team",
-  "Recommend useful Kaze skills",
-] as const;
+const SUGGESTION_CARDS: readonly { title: string; subtitle: string; prompt: string }[] = [
+  {
+    title: "斐波那契交互课堂",
+    subtitle: "滑块递推、黄金比例收敛与几何螺旋可视化",
+    prompt: "给我生成一个交互式学习斐波那契数列的东西",
+  },
+  {
+    title: "今日事务清单卡片",
+    subtitle: "可勾选进度、实时新增与撤销删除的待办面板",
+    prompt: "来个今天要做的事情的事务卡片",
+  },
+  {
+    title: "Team Lunch Poll",
+    subtitle: "多人共享投票、实时票数条与关闸汇总",
+    prompt: "A lunch poll for the team",
+  },
+  {
+    title: "Skill Recommendation",
+    subtitle: "多技能筛选卡片与一键启停状态管理",
+    prompt: "Recommend useful Kaze skills",
+  },
+];
 
 const DS_OPTIONS: readonly DesignSystemId[] = ["pika", "raft-ui", "open"];
 const EMPTY_MESSAGES: readonly WireMessage[] = [];
@@ -42,28 +80,6 @@ const EMPTY_CARD_SNAPSHOTS: Record<string, SharedSnapshot> = {};
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" });
 const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
-
-function CardTargetHost({
-  designSystem,
-  themeMode,
-  children,
-}: {
-  designSystem: DesignSystemId;
-  themeMode: ThemeMode;
-  children: ReactNode;
-}): ReactNode {
-  if (designSystem === "pika") {
-    return <PikaSurfaceHost themeMode={themeMode}>{children}</PikaSurfaceHost>;
-  }
-  if (designSystem === "raft-ui") {
-    return (
-      <RaftThemeProvider defaultMode={themeMode}>
-        <RaftTooltipProvider delay={400}>{children}</RaftTooltipProvider>
-      </RaftThemeProvider>
-    );
-  }
-  return <>{children}</>;
-}
 
 function formatSeconds(ms: number): string {
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
@@ -76,6 +92,56 @@ function formatTimingSummary(timing?: WireMessageTiming): string | null {
   if (typeof timing.firstReasoningMs === "number") parts.push(`thought ${formatSeconds(timing.firstReasoningMs)}`);
   if (typeof timing.totalMs === "number") parts.push(`total ${formatSeconds(timing.totalMs)}`);
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function summarizeOutlineText(msg: WireMessage): string {
+  if (msg.role === "user") {
+    const clean = msg.content.replace(/\s+/g, " ").trim();
+    const chars = [...clean];
+    return chars.length > 26 ? `${chars.slice(0, 26).join("")}…` : clean || "Prompt";
+  }
+  const segs = parseMessageSegments(msg.content);
+  const prose = segs
+    .filter((s) => s.kind === "text")
+    .map((s) => s.content)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const hasCard = segs.some((s) => s.kind === "sprout");
+  if (prose) {
+    const chars = [...prose];
+    const head = chars.length > 24 ? `${chars.slice(0, 24).join("")}…` : prose;
+    return hasCard ? `✦ ${head}` : head;
+  }
+  return hasCard ? "✦ Interactive UI card" : "Assistant reply";
+}
+
+function CardTargetHost({
+  designSystem,
+  pikaTheme,
+  themeMode,
+  children,
+}: {
+  designSystem: DesignSystemId;
+  pikaTheme?: PikaTheme;
+  themeMode: ThemeMode;
+  children: ReactNode;
+}): ReactNode {
+  if (designSystem === "pika") {
+    return (
+      <PikaSurfaceHost theme={pikaTheme} themeMode={themeMode}>
+        {children}
+      </PikaSurfaceHost>
+    );
+  }
+  if (designSystem === "raft-ui") {
+    return (
+      <RaftThemeProvider defaultMode={themeMode}>
+        <RaftTooltipProvider delay={400}>{children}</RaftTooltipProvider>
+      </RaftThemeProvider>
+    );
+  }
+  return <>{children}</>;
 }
 
 function LiveThinkingBlock({
@@ -121,13 +187,13 @@ function LiveThinkingBlock({
   const label = activelyThinking
     ? `Thinking… ${formatSeconds(elapsedMs)}`
     : typeof timing?.firstTokenMs === "number"
-      ? `Thought · TTFT ${formatSeconds(timing.firstTokenMs)}`
+      ? `Thought · ${formatSeconds(timing.firstTokenMs)}`
       : "Thought process";
 
   return (
     <details className="chat-reasoning" open={activelyThinking} data-active={activelyThinking ? "" : undefined}>
       <summary>
-        <ChevronIcon width={12} height={12} className="chat-details-chevron" />
+        <ChevronIcon size={12} className="chat-details-chevron" />
         <span className={activelyThinking ? "chat-typing-label" : undefined}>{label}</span>
       </summary>
       <div className="chat-reasoning-body">{thoughtText}</div>
@@ -141,7 +207,9 @@ function SproutCardBlock({
   designSystem,
   modelBadge,
   timing,
+  pikaTheme,
   themeMode,
+  debugMode,
   building,
   tolerantStreaming,
   actor,
@@ -156,7 +224,9 @@ function SproutCardBlock({
   designSystem: DesignSystemId;
   modelBadge: ModelBadgeInfo | null;
   timing?: WireMessageTiming;
+  pikaTheme?: PikaTheme;
   themeMode: ThemeMode;
+  debugMode: boolean;
   building: boolean;
   tolerantStreaming: boolean;
   actor: ActorIdentity;
@@ -235,15 +305,23 @@ function SproutCardBlock({
         onOpenLink={onOpenLink}
         theme={themeMode}
         label={
-          <span className="chat-frame-label">
-            <span>Generated interface</span>
-            <span>{dsMeta.badge}</span>
-            {building ? (
+          debugMode ? (
+            <span className="chat-frame-label">
+              <span>Generated interface</span>
+              <span>{dsMeta.badge}</span>
+              {building ? (
+                <span className="chat-building">
+                  {frame ? "Updating…" : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
+                </span>
+              ) : null}
+            </span>
+          ) : building ? (
+            <span className="chat-frame-label">
               <span className="chat-building">
-                {frame ? "Updating…" : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
+                {frame ? "Updating interface…" : `Building interface… ${(source.length / 1024).toFixed(1)} KB`}
               </span>
-            ) : null}
-          </span>
+            </span>
+          ) : null
         }
         onFrame={setFrame}
         onStaticSnapshot={setStaticSnap}
@@ -253,7 +331,7 @@ function SproutCardBlock({
   );
 
   const snapshotNode =
-    showSnapshot && (staticSnap || frame) ? (
+    debugMode && showSnapshot && (staticSnap || frame) ? (
       <SproutStaticView
         snapshot={staticSnap}
         frame={staticSnap ? null : frame}
@@ -267,110 +345,113 @@ function SproutCardBlock({
   return (
     <div
       className="chat-block"
+      data-mode={debugMode ? "debug" : "normal"}
       data-building={building ? "" : undefined}
       data-design-system={designSystem}
       data-testid="sprout-block"
     >
-      <CardTargetHost designSystem={designSystem} themeMode={themeMode}>
+      <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
         {cardNode}
       </CardTargetHost>
-      <div className="chat-block-foot">
-        <details className="chat-details">
-          <summary>
-            <ChevronIcon width={12} height={12} className="chat-details-chevron" />
-            <span>
-              Details · {dsMeta.badge}
-              {modelBadge ? ` · ${modelBadge.label}` : ""}
-              {frame ? ` · ${frame.stats.nodes} nodes · rev ${frame.revision}` : ""}
-              {diagnostics.length > 0 ? ` · ${diagnostics.length} notice${diagnostics.length === 1 ? "" : "s"}` : ""}
-            </span>
-          </summary>
-          <div className="chat-details-body">
-            <dl>
-              <div>
-                <dt>Host DS</dt>
-                <dd>
-                  {dsMeta.label} ({dsMeta.subtitle})
-                </dd>
-              </div>
-              {modelBadge ? (
+      {debugMode ? (
+        <div className="chat-block-foot">
+          <details className="chat-details">
+            <summary>
+              <ChevronIcon size={12} className="chat-details-chevron" />
+              <span>
+                Details · {dsMeta.badge}
+                {modelBadge ? ` · ${modelBadge.label}` : ""}
+                {frame ? ` · ${frame.stats.nodes} nodes · rev ${frame.revision}` : ""}
+                {diagnostics.length > 0 ? ` · ${diagnostics.length} notice${diagnostics.length === 1 ? "" : "s"}` : ""}
+              </span>
+            </summary>
+            <div className="chat-details-body">
+              <dl>
                 <div>
-                  <dt>Model</dt>
-                  <dd>{modelBadge.detail}</dd>
-                </div>
-              ) : null}
-              {formatTimingSummary(timing) ? (
-                <div>
-                  <dt>Latency</dt>
-                  <dd>{formatTimingSummary(timing)}</dd>
-                </div>
-              ) : null}
-              <div>
-                <dt>Surface</dt>
-                <dd>{surfaceId}</dd>
-              </div>
-              {frame ? (
-                <div>
-                  <dt>Tree</dt>
+                  <dt>Host DS</dt>
                   <dd>
-                    {frame.stats.nodes} nodes, max depth {frame.stats.maxDepth}, revision {frame.revision}
+                    {dsMeta.label} ({dsMeta.subtitle})
                   </dd>
                 </div>
-              ) : null}
-            </dl>
-            {diagnostics.length > 0 ? (
-              <div className="chat-details-log">
-                <b>Diagnostics</b>
-                {diagnostics.map((d, i) => (
-                  // oxlint-disable-next-line react/no-array-index-key -- Static diagnostic list for current frame.
-                  <div key={i}>
-                    [{d.code}] {d.message}
+                {modelBadge ? (
+                  <div>
+                    <dt>Model</dt>
+                    <dd>{modelBadge.detail}</dd>
                   </div>
-                ))}
+                ) : null}
+                {formatTimingSummary(timing) ? (
+                  <div>
+                    <dt>Latency</dt>
+                    <dd>{formatTimingSummary(timing)}</dd>
+                  </div>
+                ) : null}
+                <div>
+                  <dt>Surface</dt>
+                  <dd>{surfaceId}</dd>
+                </div>
+                {frame ? (
+                  <div>
+                    <dt>Tree</dt>
+                    <dd>
+                      {frame.stats.nodes} nodes, max depth {frame.stats.maxDepth}, revision {frame.revision}
+                    </dd>
+                  </div>
+                ) : null}
+              </dl>
+              {diagnostics.length > 0 ? (
+                <div className="chat-details-log">
+                  <b>Diagnostics</b>
+                  {diagnostics.map((d, i) => (
+                    // oxlint-disable-next-line react/no-array-index-key -- Static diagnostic list for current frame.
+                    <div key={i}>
+                      [{d.code}] {d.message}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {frame ? (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button attrType="button" secondary size="small" onClick={() => setShowSnapshot((v) => !v)}>
+                    {showSnapshot ? "Hide read-only snapshot" : "Preview zero-QuickJS snapshot"}
+                  </Button>
+                  <Button
+                    attrType="button"
+                    quaternary
+                    size="small"
+                    onClick={() => {
+                      try {
+                        sessionStorage.setItem(
+                          "sprout_devlab_handoff",
+                          JSON.stringify({ source, designSystem, surfaceId }),
+                        );
+                      } catch {
+                        // Ignore storage restrictions.
+                      }
+                      window.location.hash = "#/dev";
+                    }}
+                  >
+                    Open in Inspector
+                  </Button>
+                </div>
+              ) : null}
+              {snapshotNode ? (
+                <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
+                  {snapshotNode}
+                </CardTargetHost>
+              ) : null}
+              <div className="chat-codeblock">
+                <div className="chat-codeblock-head">
+                  <span>tsx sprout</span>
+                  <CopyButton text={() => source} />
+                </div>
+                <pre className="chat-code">
+                  <code>{source}</code>
+                </pre>
               </div>
-            ) : null}
-            {frame ? (
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <Button attrType="button" secondary size="small" onClick={() => setShowSnapshot((v) => !v)}>
-                  {showSnapshot ? "Hide read-only snapshot" : "Preview zero-QuickJS snapshot"}
-                </Button>
-                <Button
-                  attrType="button"
-                  quaternary
-                  size="small"
-                  onClick={() => {
-                    try {
-                      sessionStorage.setItem(
-                        "sprout_devlab_handoff",
-                        JSON.stringify({ source, designSystem, surfaceId }),
-                      );
-                    } catch {
-                      // Ignore storage restrictions.
-                    }
-                    window.location.hash = "#/dev";
-                  }}
-                >
-                  Open in Inspector
-                </Button>
-              </div>
-            ) : null}
-            {snapshotNode ? (
-              <CardTargetHost designSystem={designSystem} themeMode={themeMode}>
-                {snapshotNode}
-              </CardTargetHost>
-            ) : null}
-            <div className="chat-codeblock">
-              <div className="chat-codeblock-head">
-                <span>tsx sprout</span>
-                <CopyButton text={() => source} />
-              </div>
-              <pre className="chat-code">
-                <code>{source}</code>
-              </pre>
             </div>
-          </div>
-        </details>
-      </div>
+          </details>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -379,7 +460,9 @@ export interface ChannelPaneProps {
   role: "you" | "mate";
   actorPreset?: "author" | "member" | "guest" | "agent";
   anonymityMode?: AnonymityMode;
+  pikaTheme?: PikaTheme;
   themeMode: ThemeMode;
+  debugMode: boolean;
   token: string;
   client: PlaygroundClient;
   chat: WireChat | null;
@@ -394,7 +477,9 @@ export function ChannelPane({
   role,
   actorPreset,
   anonymityMode = "hmac_persistent",
+  pikaTheme,
   themeMode,
+  debugMode,
   token,
   client,
   chat,
@@ -429,24 +514,33 @@ export function ChannelPane({
     }),
     [effectivePreset],
   );
+
   const chatId = chat?.id ?? "";
+  const chatTitle = chat?.title ?? "New chat";
+  const chatModel = chat?.model;
   const designSystem: DesignSystemId = chat?.designSystem ?? "pika";
+  const connModels = client.conn.models;
+  const connProvider = client.conn.provider;
+  const connModel = client.conn.model;
+  const connLink = client.conn.link;
+
   const activeModelEntry = useMemo(() => {
-    const models = client.conn.models;
-    if (chat?.model) {
-      const found = models.find((opt) => opt.id === chat.model || opt.model === chat.model);
+    if (chatModel) {
+      const found = connModels.find((opt) => opt.id === chatModel || opt.model === chatModel);
       if (found) return found;
     }
-    return models[0] ?? null;
-  }, [chat?.model, client.conn.models]);
+    return connModels[0] ?? null;
+  }, [chatModel, connModels]);
+
   const activeModelBadge = useMemo(
     () =>
       formatModelBadge(
-        activeModelEntry ? activeModelEntry.provider : client.conn.provider,
-        activeModelEntry ? activeModelEntry.model : client.conn.model,
+        activeModelEntry ? activeModelEntry.provider : connProvider,
+        activeModelEntry ? activeModelEntry.model : connModel,
       ),
-    [activeModelEntry, client.conn.model, client.conn.provider],
+    [activeModelEntry, connModel, connProvider],
   );
+
   const messages = chat?.messages ?? EMPTY_MESSAGES;
   const cardSnapshots = chat?.cardSnapshots ?? EMPTY_CARD_SNAPSHOTS;
 
@@ -460,19 +554,18 @@ export function ChannelPane({
   const [sending, setSending] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ url: string; from: "message" | "guest" } | null>(null);
   const [atBottom, setAtBottom] = useState(true);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [activeOutlineKey, setActiveOutlineKey] = useState<string | null>(null);
+  const virtualListRef = useRef<VirtualListApi | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const stickRef = useRef(new StickToEnd());
   const handRef = useRef(0);
-  const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
   useEffect(() => {
     stickRef.current.stuck = true;
     setAtBottom(true);
     setPendingLink(null);
-    const el = listRef.current;
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+    setActiveOutlineKey(null);
+    virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
   }, [chatId]);
 
   useEffect(() => {
@@ -494,61 +587,92 @@ export function ChannelPane({
     [displayedMessages],
   );
 
+  const outlineItems = useMemo<readonly OutlineItem[]>(() => {
+    let turnNum = 0;
+    return displayedMessages.map((m) => {
+      if (m.role === "user") turnNum += 1;
+      const summary = summarizeOutlineText(m);
+      const badge = m.role === "assistant" ? formatModelBadge(m.provider, m.model) : null;
+      return {
+        key: m.id,
+        label: summary,
+        textValue: summary,
+        meta: m.role === "user" ? `#${turnNum}` : (badge?.label ?? clock.format(m.createdAt)),
+        emphasized: m.role === "user",
+        depth: m.role === "assistant" ? 1 : 0,
+        tooltip:
+          m.role === "user"
+            ? m.content.slice(0, 140)
+            : `${badge ? `${badge.label} · ` : ""}${clock.format(m.createdAt)}`,
+      };
+    });
+  }, [displayedMessages]);
+
+  const syncOutlineFromScroll = useCallback(() => {
+    const api = virtualListRef.current;
+    const scroller = api?.listElRef.current;
+    if (!api || !scroller || displayedMessages.length === 0) return;
+    const threshold = scroller.scrollTop + 48;
+    let current = displayedMessages[0]!.id;
+    for (const m of displayedMessages) {
+      const top = api.getOffsetTopOfKey(m.id);
+      if (typeof top === "number" && top <= threshold) {
+        current = m.id;
+      }
+    }
+    setActiveOutlineKey((prev) => (prev === current ? prev : current));
+  }, [displayedMessages]);
+
   const reportStick = useCallback(() => {
     const stuck = stickRef.current.stuck;
     setAtBottom((prev) => (prev === stuck ? prev : stuck));
   }, []);
 
   const follow = useCallback(() => {
-    const el = listRef.current;
+    const el = virtualListRef.current?.listElRef.current;
     if (!el) return;
     const to = stickRef.current.onContent(el);
     if (to !== null && Math.abs(el.scrollTop - to) > 1) {
-      el.scrollTo({ top: to, behavior: "instant" });
+      virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
     }
     reportStick();
-  }, [reportStick]);
+    syncOutlineFromScroll();
+  }, [reportStick, syncOutlineFromScroll]);
 
   const scrollToEnd = useCallback(() => {
-    const el = listRef.current;
+    const el = virtualListRef.current?.listElRef.current;
     if (!el) return;
-    el.scrollTo({ top: stickRef.current.toEnd(el), behavior: "instant" });
+    stickRef.current.toEnd(el);
+    virtualListRef.current?.scrollTo({ position: "bottom", behavior: "smooth" });
     reportStick();
   }, [reportStick]);
 
   useLayoutEffect(follow, [follow, displayedMessages, chatId]);
-
-  const observeScrollTarget = useCallback(
-    (element: HTMLDivElement | null, which: "list" | "content") => {
-      if (which === "list") listRef.current = element;
-      else contentRef.current = element;
-      if (typeof ResizeObserver === "undefined") return;
-      resizeObserverRef.current ??= new ResizeObserver(() => follow());
-      resizeObserverRef.current.disconnect();
-      if (listRef.current) resizeObserverRef.current.observe(listRef.current);
-      if (contentRef.current) resizeObserverRef.current.observe(contentRef.current);
-      follow();
-    },
-    [follow],
-  );
-
-  const setList = useCallback((el: HTMLDivElement | null) => observeScrollTarget(el, "list"), [observeScrollTarget]);
-  const setContent = useCallback((el: HTMLDivElement | null) => observeScrollTarget(el, "content"), [observeScrollTarget]);
-
-  useEffect(() => () => resizeObserverRef.current?.disconnect(), []);
 
   const markReaderScroll = useCallback(() => {
     handRef.current = Math.max(handRef.current, performance.now() + 700);
   }, []);
 
   const handleTimelinePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const el = listRef.current;
+    const el = virtualListRef.current?.listElRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (e.clientX >= rect.right - 20) {
       handRef.current = Math.max(handRef.current, performance.now() + 1200);
     }
   }, []);
+
+  const handleListScroll = useCallback(
+    (ev: Event) => {
+      const target = ev.currentTarget as HTMLDivElement | null;
+      if (target) {
+        stickRef.current.onScroll(target, performance.now() < handRef.current);
+        reportStick();
+      }
+      syncOutlineFromScroll();
+    },
+    [reportStick, syncOutlineFromScroll],
+  );
 
   const sendText = useCallback(
     async (raw: string) => {
@@ -569,8 +693,8 @@ export function ChannelPane({
           role: "assistant",
           content: "",
           designSystem,
-          provider: activeModelEntry?.provider ?? client.conn.provider ?? undefined,
-          model: activeModelEntry ? activeModelEntry.model : client.conn.model,
+          provider: activeModelEntry?.provider ?? connProvider ?? undefined,
+          model: activeModelEntry ? activeModelEntry.model : connModel,
           streaming: true,
           status: "streaming",
           delivery: streaming ? "stream" : "oneshot",
@@ -583,10 +707,10 @@ export function ChannelPane({
           author: actorName,
           delivery: streaming ? "stream" : "oneshot",
           designSystem,
-          ...(chat?.model ? { model: chat.model } : {}),
+          ...(chatModel ? { model: chatModel } : {}),
         });
         setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
-        scrollToEnd();
+        virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
       } catch (err) {
         setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
         setDraft((prev) => (prev === "" ? text : prev));
@@ -601,12 +725,13 @@ export function ChannelPane({
       activeModelEntry,
       actorName,
       busy,
-      chat?.model,
       chatId,
+      chatModel,
       client,
+      connModel,
+      connProvider,
       designSystem,
       messages.length,
-      scrollToEnd,
       sending,
       streaming,
       token,
@@ -625,9 +750,300 @@ export function ChannelPane({
     void sendText(draft);
   };
 
-  const disabled = !token || !chatId || client.conn.link !== "live";
+  const disabled = !token || !chatId || connLink !== "live";
   const canSend = !disabled && !busy && !sending && draft.trim().length > 0;
   const firstMsg = displayedMessages[0];
+
+  const renderMessageRow = useCallback(
+    ({ item: m, domRef, style }: VirtualListItemRenderProps<WireMessage> & { key: string | undefined }) => {
+      if (m.role === "user") {
+        const name = m.author ?? "You";
+        const initials = name.slice(0, 2).toUpperCase();
+        return (
+          <div ref={domRef} style={style} className="chat-vrow">
+            <div className="chat-column">
+              <article className="chat-msg chat-msg--user" data-testid="message" data-kind="user">
+                <div className="chat-msg-avatar">
+                  <Avatar round size="medium" className="chat-user-avatar">
+                    {initials}
+                  </Avatar>
+                </div>
+                <div className="chat-msg-content">
+                  <div className="chat-msg-head">
+                    <span className="chat-msg-sender">{name}</span>
+                    <time
+                      className="chat-msg-time"
+                      dateTime={new Date(m.createdAt).toISOString()}
+                      title={fullDate.format(m.createdAt)}
+                    >
+                      {clock.format(m.createdAt)}
+                    </time>
+                  </div>
+                  <div className="chat-msg-body" style={{ whiteSpace: "pre-wrap" }}>
+                    {m.content}
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        );
+      }
+
+      const open = Boolean(m.streaming);
+      const msgModelBadge = formatModelBadge(m.provider, m.model);
+      const segments = parseMessageSegments(m.content);
+      const proseAll = segments
+        .filter((s) => s.kind === "text")
+        .map((s) => s.content)
+        .join("\n")
+        .trim();
+      const statusWord = open
+        ? m.delivery === "oneshot"
+          ? "Working…"
+          : "Writing…"
+        : m.status === "stopped"
+          ? "Stopped"
+          : m.status === "error"
+            ? "Failed"
+            : null;
+
+      return (
+        <div ref={domRef} style={style} className="chat-vrow">
+          <div className="chat-column">
+            <article className="chat-msg chat-msg--agent" data-testid="message" data-kind="agent">
+              <div className="chat-msg-avatar">
+                {open ? (
+                  <AttentionDot type="warning" size="small" label="Working">
+                    <Avatar round size="medium" className="chat-agent-avatar" aria-label="Sprout">
+                      <SproutIcon size={16} />
+                    </Avatar>
+                  </AttentionDot>
+                ) : (
+                  <Avatar round size="medium" className="chat-agent-avatar" aria-label="Sprout">
+                    <SproutIcon size={16} />
+                  </Avatar>
+                )}
+              </div>
+              <div className="chat-msg-content">
+                <div className="chat-msg-head">
+                  <span className="chat-msg-sender">Sprout</span>
+                  {debugMode ? (
+                    <Tag size="tiny" bordered type="default">
+                      agent
+                    </Tag>
+                  ) : null}
+                  {msgModelBadge ? (
+                    <Tag
+                      size="tiny"
+                      bordered
+                      type={msgModelBadge.isMock ? "default" : "primary"}
+                      icon={<ModelBrandIcon provider={m.provider} model={m.model} size={11} />}
+                      className={
+                        msgModelBadge.isMock
+                          ? "chat-model-badge chat-model-badge--mock"
+                          : "chat-model-badge"
+                      }
+                      title={msgModelBadge.detail}
+                      data-testid="message-model-badge"
+                    >
+                      {msgModelBadge.label}
+                    </Tag>
+                  ) : null}
+                  <time
+                    className="chat-msg-time"
+                    dateTime={new Date(m.createdAt).toISOString()}
+                    title={fullDate.format(m.createdAt)}
+                  >
+                    {clock.format(m.createdAt)}
+                  </time>
+                  {debugMode && !open && typeof m.timing?.firstTokenMs === "number" ? (
+                    <span className="chat-msg-timing" title={formatTimingSummary(m.timing) ?? undefined}>
+                      TTFT {formatSeconds(m.timing.firstTokenMs)}
+                    </span>
+                  ) : null}
+                  {statusWord ? <span className="chat-msg-status">{statusWord}</span> : null}
+                </div>
+                <div className="chat-msg-body">
+                  <div className="chat-agent-body">
+                    {m.actionContext ? (
+                      <div className="chat-context">
+                        <ReplyIcon size={13} />
+                        <span>
+                          Reply to <q>{m.actionContext.action}</q>, triggered by {m.actionContext.actor}
+                        </span>
+                      </div>
+                    ) : null}
+
+                    <LiveThinkingBlock
+                      reasoning={m.reasoning}
+                      streaming={open}
+                      hasAnswer={segments.length > 0}
+                      timing={m.timing}
+                      startedAt={m.createdAt}
+                    />
+
+                    {segments.map((seg, idx) =>
+                      seg.kind === "text" ? (
+                        <Markdown
+                          // oxlint-disable-next-line react/no-array-index-key -- Ordered message segments.
+                          key={idx}
+                          text={seg.content}
+                          open={open && idx === segments.length - 1}
+                          caret={open && idx === segments.length - 1}
+                          onLink={(url) => setPendingLink({ url, from: "message" })}
+                        />
+                      ) : (
+                        <SproutCardBlock
+                          key={`${chatId}-${m.id}-${idx}`}
+                          surfaceId={`${m.id}-${idx}`}
+                          source={seg.content}
+                          designSystem={m.designSystem ?? "pika"}
+                          modelBadge={msgModelBadge}
+                          timing={m.timing}
+                          pikaTheme={pikaTheme}
+                          themeMode={themeMode}
+                          debugMode={debugMode}
+                          building={open && !seg.closed}
+                          tolerantStreaming={open}
+                          actor={actor}
+                          anonymityMode={anonymityMode}
+                          storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
+                          onSubmitOp={async (op) => {
+                            const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
+                              op,
+                              actor: { ...actor, name: actorName },
+                              designSystem: m.designSystem ?? "pika",
+                            });
+                            if (res.ok && res.wakeMessage) {
+                              stickRef.current.stuck = true;
+                              setAtBottom(true);
+                              virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
+                            }
+                            return res;
+                          }}
+                          onDraft={handleDraftFromSurface}
+                          onOpenLink={(url) => setPendingLink({ url, from: "guest" })}
+                        />
+                      ),
+                    )}
+
+                    {!open && proseAll ? (
+                      <div className="chat-actions">
+                        <CopyButton label="Copy" text={() => plainText(toMarkdownAst(proseAll)).trim()} />
+                      </div>
+                    ) : null}
+
+                    {m.status === "stopped" ? (
+                      <div className="chat-notice" role="status">
+                        <AlertIcon size={14} />
+                        Stopped before the answer was finished.
+                      </div>
+                    ) : null}
+                    {m.status === "error" && m.error ? (
+                      <div className="chat-notice" role="status">
+                        <AlertIcon size={14} />
+                        The agent could not finish this answer: {m.error}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      );
+    },
+    [
+      actor,
+      actorName,
+      anonymityMode,
+      cardSnapshots,
+      chatId,
+      client,
+      debugMode,
+      handleDraftFromSurface,
+      pikaTheme,
+      themeMode,
+    ],
+  );
+
+  const listHeader = useMemo(() => {
+    if (displayedMessages.length === 0) return null;
+    return (
+      <div className="chat-column">
+        <div className="chat-start">Beginning of {chatTitle}</div>
+        {firstMsg ? (
+          <div className="chat-date-divider">
+            <Separator />
+            <time dateTime={new Date(firstMsg.createdAt).toISOString().slice(0, 10)}>
+              {dayFormat.format(firstMsg.createdAt)}
+            </time>
+            <Separator />
+          </div>
+        ) : null}
+      </div>
+    );
+  }, [chatTitle, displayedMessages.length, firstMsg]);
+
+  const emptyState = useMemo(
+    () => (
+      <div className="chat-column">
+        <div className="chat-empty">
+          <Empty
+            size="large"
+            icon={
+              <div className="chat-empty-emblem">
+                <SproutIcon size={26} />
+              </div>
+            }
+            title={chatTitle !== "New chat" ? chatTitle : "What should we build?"}
+            description="Describe any interactive tool, explainer, poll, or dashboard — Sprout streams a live component directly inside the conversation."
+            extra={
+              <div className="chat-empty-extra">
+                {token && chatId ? (
+                  <div className="chat-suggestion-grid" data-testid="suggestions">
+                    {SUGGESTION_CARDS.map((card) => (
+                      <button
+                        key={card.prompt}
+                        type="button"
+                        className="chat-suggestion-card"
+                        disabled={disabled || busy}
+                        onClick={() => void sendText(card.prompt)}
+                      >
+                        <span className="chat-suggestion-title">
+                          <SparklesIcon size={13} />
+                          {card.title}
+                        </span>
+                        <span className="chat-suggestion-sub">{card.subtitle}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {debugMode && onChangeDesignSystem ? (
+                  <div className="chat-empty-ds" role="group" aria-label="Host Design System">
+                    {DS_OPTIONS.map((id) => (
+                      <Button
+                        key={id}
+                        attrType="button"
+                        size="small"
+                        type={designSystem === id ? "primary" : "default"}
+                        secondary={designSystem !== id}
+                        data-testid={`empty-ds-${id}`}
+                        onClick={() => onChangeDesignSystem(id)}
+                      >
+                        {DESIGN_SYSTEM_META[id].label}
+                      </Button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            }
+          />
+        </div>
+      </div>
+    ),
+    [busy, chatId, chatTitle, debugMode, designSystem, disabled, onChangeDesignSystem, sendText, token],
+  );
 
   return (
     <section className="chat-pane" aria-label={actorName} data-testid={`channel-pane-${role}`}>
@@ -639,245 +1055,47 @@ export function ChannelPane({
       ) : null}
 
       <div className="chat-timeline" onPointerDown={handleTimelinePointerDown}>
-        <div
-          ref={setList}
-          className="chat-scroll"
+        <VirtualList<WireMessage>
+          componentRef={virtualListRef}
+          className="chat-vlist"
+          sessionId={chatId || "empty"}
+          items={displayedMessages}
+          getKey={(m) => m.id}
+          itemMinSize={72}
+          itemEstimatedSize={220}
+          itemResizable
+          showScrollbar
+          paddingTop={8}
+          paddingBottom={24}
+          keepAnchorOnItemsChange
+          header={listHeader}
+          empty={emptyState}
+          emptyAlign="center"
+          onContentResize={follow}
+          onScroll={handleListScroll}
           onWheel={markReaderScroll}
           onTouchMove={markReaderScroll}
           onKeyDown={markReaderScroll}
-          onScroll={(e) => {
-            stickRef.current.onScroll(e.currentTarget, performance.now() < handRef.current);
-            reportStick();
-          }}
         >
-          <div className="chat-column" ref={setContent}>
-            {displayedMessages.length === 0 ? (
-              <div className="chat-empty">
-                <Empty
-                  size="large"
-                  icon={<SproutIcon width={28} height={28} />}
-                  title={chat?.title && chat.title !== "New chat" ? chat.title : "Start a new chat"}
-                  description="Ask for any interactive card, dashboard, or mini-tool — Sprout V2 renders safe HTML/CSS/SVG + your chosen host design system right inside the reply."
-                  extra={
-                    onChangeDesignSystem ? (
-                      <div className="chat-empty-ds" role="group" aria-label="Host Design System">
-                        {DS_OPTIONS.map((id) => (
-                          <Button
-                            key={id}
-                            attrType="button"
-                            size="small"
-                            type={designSystem === id ? "primary" : "default"}
-                            secondary={designSystem !== id}
-                            data-testid={`empty-ds-${id}`}
-                            onClick={() => onChangeDesignSystem(id)}
-                          >
-                            {DESIGN_SYSTEM_META[id].label}
-                          </Button>
-                        ))}
-                      </div>
-                    ) : undefined
-                  }
-                />
-              </div>
-            ) : (
-              <>
-                <div className="chat-start">Beginning of {chat?.title ?? "chat"}</div>
-                {firstMsg ? (
-                  <div className="chat-date-divider">
-                    <Separator />
-                    <time dateTime={new Date(firstMsg.createdAt).toISOString().slice(0, 10)}>
-                      {dayFormat.format(firstMsg.createdAt)}
-                    </time>
-                    <Separator />
-                  </div>
-                ) : null}
-              </>
-            )}
+          {renderMessageRow}
+        </VirtualList>
 
-            {displayedMessages.map((m) => {
-              if (m.role === "user") {
-                const name = m.author ?? "You";
-                const initials = name.slice(0, 2).toUpperCase();
-                return (
-                  <article key={m.id} className="chat-msg" data-testid="message" data-kind="user">
-                    <div className="chat-msg-avatar">
-                      <Avatar round size="medium" className="chat-user-avatar">
-                        {initials}
-                      </Avatar>
-                    </div>
-                    <div className="chat-msg-content">
-                      <div className="chat-msg-head">
-                        <span className="chat-msg-sender">{name}</span>
-                        <time
-                          className="chat-msg-time"
-                          dateTime={new Date(m.createdAt).toISOString()}
-                          title={fullDate.format(m.createdAt)}
-                        >
-                          {clock.format(m.createdAt)}
-                        </time>
-                      </div>
-                      <div className="chat-msg-body" style={{ whiteSpace: "pre-wrap" }}>
-                        {m.content}
-                      </div>
-                    </div>
-                  </article>
-                );
-              }
-
-              const open = Boolean(m.streaming);
-              const msgModelBadge = formatModelBadge(m.provider, m.model);
-              const segments = parseMessageSegments(m.content);
-              const proseAll = segments.filter((s) => s.kind === "text").map((s) => s.content).join("\n").trim();
-              const statusWord = open
-                ? m.delivery === "oneshot"
-                  ? "Working…"
-                  : "Writing…"
-                : m.status === "stopped"
-                  ? "Stopped"
-                  : m.status === "error"
-                    ? "Failed"
-                    : null;
-
-              return (
-                <article key={m.id} className="chat-msg" data-testid="message" data-kind="agent">
-                  <div className="chat-msg-avatar">
-                    {open ? (
-                      <AttentionDot type="warning" size="small" label="Working">
-                        <Avatar round size="medium" src={AGENT_AVATAR} alt="Sprout agent">
-                          S
-                        </Avatar>
-                      </AttentionDot>
-                    ) : (
-                      <Avatar round size="medium" src={AGENT_AVATAR} alt="Sprout agent">
-                        S
-                      </Avatar>
-                    )}
-                  </div>
-                  <div className="chat-msg-content">
-                    <div className="chat-msg-head">
-                      <span className="chat-msg-sender">Sprout agent</span>
-                      <Tag size="tiny" bordered type="default">
-                        agent
-                      </Tag>
-                      {msgModelBadge ? (
-                        <Tag
-                          size="tiny"
-                          bordered
-                          type={msgModelBadge.isMock ? "default" : "primary"}
-                          className={
-                            msgModelBadge.isMock
-                              ? "chat-model-badge chat-model-badge--mock"
-                              : "chat-model-badge"
-                          }
-                          title={msgModelBadge.detail}
-                          data-testid="message-model-badge"
-                        >
-                          {msgModelBadge.label}
-                        </Tag>
-                      ) : null}
-                      <time
-                        className="chat-msg-time"
-                        dateTime={new Date(m.createdAt).toISOString()}
-                        title={fullDate.format(m.createdAt)}
-                      >
-                        {clock.format(m.createdAt)}
-                      </time>
-                      {!open && typeof m.timing?.firstTokenMs === "number" ? (
-                        <span className="chat-msg-timing" title={formatTimingSummary(m.timing) ?? undefined}>
-                          TTFT {formatSeconds(m.timing.firstTokenMs)}
-                        </span>
-                      ) : null}
-                      {statusWord ? <span className="chat-msg-status">{statusWord}</span> : null}
-                    </div>
-                    <div className="chat-msg-body">
-                      <div className="chat-agent-body">
-                        {m.actionContext ? (
-                          <div className="chat-context">
-                            <ReplyIcon width={13} height={13} />
-                            <span>
-                              Reply to <q>{m.actionContext.action}</q>, triggered by {m.actionContext.actor}
-                            </span>
-                          </div>
-                        ) : null}
-
-                        <LiveThinkingBlock
-                          reasoning={m.reasoning}
-                          streaming={open}
-                          hasAnswer={segments.length > 0}
-                          timing={m.timing}
-                          startedAt={m.createdAt}
-                        />
-
-                        {segments.map((seg, idx) =>
-                          seg.kind === "text" ? (
-                            <Markdown
-                              // oxlint-disable-next-line react/no-array-index-key -- Ordered message segments.
-                              key={idx}
-                              text={seg.content}
-                              open={open && idx === segments.length - 1}
-                              caret={open && idx === segments.length - 1}
-                              onLink={(url) => setPendingLink({ url, from: "message" })}
-                            />
-                          ) : (
-                            <SproutCardBlock
-                              key={`${chatId}-${m.id}-${idx}`}
-                              surfaceId={`${m.id}-${idx}`}
-                              source={seg.content}
-                              designSystem={m.designSystem ?? "pika"}
-                              modelBadge={msgModelBadge}
-                              timing={m.timing}
-                              themeMode={themeMode}
-                              building={open && !seg.closed}
-                              tolerantStreaming={open}
-                              actor={actor}
-                              anonymityMode={anonymityMode}
-                              storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
-                              onSubmitOp={async (op) => {
-                                const res = await client.submitSurfaceOp(chatId, `${m.id}-${idx}`, {
-                                  op,
-                                  actor: { ...actor, name: actorName },
-                                  designSystem: m.designSystem ?? "pika",
-                                });
-                                if (res.ok && res.wakeMessage) {
-                                  stickRef.current.stuck = true;
-                                  setAtBottom(true);
-                                  scrollToEnd();
-                                }
-                                return res;
-                              }}
-                              onDraft={handleDraftFromSurface}
-                              onOpenLink={(url) => setPendingLink({ url, from: "guest" })}
-                            />
-                          ),
-                        )}
-
-                        {!open && proseAll ? (
-                          <div className="chat-actions">
-                            <CopyButton label="Copy" text={() => plainText(toMarkdownAst(proseAll)).trim()} />
-                          </div>
-                        ) : null}
-
-                        {m.status === "stopped" ? (
-                          <div className="chat-notice" role="status">
-                            <AlertIcon width={14} height={14} />
-                            Stopped before the answer was finished.
-                          </div>
-                        ) : null}
-                        {m.status === "error" && m.error ? (
-                          <div className="chat-notice" role="status">
-                            <AlertIcon width={14} height={14} />
-                            The agent could not finish this answer: {m.error}
-                          </div>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-            <div className="chat-end" aria-hidden />
+        {outlineItems.length >= 2 ? (
+          <div className="chat-outline-dock">
+            <Outline
+              items={outlineItems}
+              value={activeOutlineKey ?? outlineItems.at(-1)?.key ?? null}
+              placement="right"
+              maxVisibleItems={10}
+              onSelect={(key) => {
+                setActiveOutlineKey(key);
+                stickRef.current.stuck = false;
+                setAtBottom(false);
+                virtualListRef.current?.scrollTo({ key, align: "start", behavior: "smooth", scrollMarginTop: 12 });
+              }}
+            />
           </div>
-        </div>
+        ) : null}
 
         {!atBottom ? (
           <div className="chat-jump">
@@ -885,7 +1103,7 @@ export function ChannelPane({
               attrType="button"
               round
               size="small"
-              icon={<ArrowDownIcon width={14} height={14} />}
+              icon={<ArrowDownIcon size={14} />}
               onClick={scrollToEnd}
             >
               Jump to latest
@@ -928,23 +1146,6 @@ export function ChannelPane({
             </Banner>
           ) : null}
 
-          {displayedMessages.length === 0 && token && chatId ? (
-            <div className="chat-suggestions" data-testid="suggestions">
-              {SUGGESTIONS.map((text) => (
-                <Button
-                  key={text}
-                  attrType="button"
-                  secondary
-                  size="small"
-                  disabled={disabled || busy}
-                  onClick={() => void sendText(text)}
-                >
-                  {text}
-                </Button>
-              ))}
-            </div>
-          ) : null}
-
           <form
             className="chat-composer"
             onSubmit={(e) => {
@@ -967,13 +1168,19 @@ export function ChannelPane({
               onKeyDown={handleKeyDown}
             />
             <div className="chat-composer-bar">
-              <label
-                className="chat-switch"
-                title="Stream tokens progressively as the model writes, or wait for the full answer."
-              >
-                <Switch size="small" value={streaming} onUpdateValue={onStreaming} aria-label="Streaming" />
-                <span>Streaming</span>
-              </label>
+              <div className="chat-composer-left">
+                {debugMode ? (
+                  <label
+                    className="chat-switch"
+                    title="Stream tokens progressively as the model writes, or wait for the full answer."
+                  >
+                    <Switch size="small" value={streaming} onUpdateValue={onStreaming} aria-label="Streaming" />
+                    <span>Streaming</span>
+                  </label>
+                ) : (
+                  <span className="chat-composer-hint">Enter to send · Shift+Enter for newline</span>
+                )}
+              </div>
               <div className="chat-composer-send">
                 {busy ? (
                   <Button
@@ -984,7 +1191,7 @@ export function ChannelPane({
                     size="small"
                     aria-label="Stop the answer"
                     title="Stop the answer"
-                    icon={<StopIcon width={14} height={14} />}
+                    icon={<StopIcon size={13} />}
                     onClick={() => void client.stopTurn(chatId)}
                   />
                 ) : (
@@ -995,34 +1202,36 @@ export function ChannelPane({
                     size="small"
                     aria-label="Send"
                     disabled={!canSend}
-                    icon={<SendIcon width={14} height={14} />}
+                    icon={<SendIcon size={15} />}
                   />
                 )}
               </div>
             </div>
           </form>
 
-          <div className="chat-reason" aria-live="polite">
-            {!token ? (
-              <>
-                <AlertIcon width={12} height={12} />
-                Open this page with the #token=… access link printed by the server to send messages.
-              </>
-            ) : client.conn.link === "offline" ? (
-              <>
-                <AlertIcon width={12} height={12} />
-                Reconnecting to playground server…
-              </>
-            ) : activeModelBadge?.isMock ? (
-              <span>Scripted V2 mock (no LLM): try asking for a lunch poll, checklist, skills, or latency dashboard.</span>
-            ) : (
-              <span>
-                Enter to send · Shift+Enter for a new line · {DESIGN_SYSTEM_META[designSystem].label}
-                {activeModelBadge ? ` · ${activeModelBadge.label}` : ""}
-                {streaming ? "" : " · one-shot"}
-              </span>
-            )}
-          </div>
+          {!token || connLink === "offline" || debugMode ? (
+            <div className="chat-reason" aria-live="polite">
+              {!token ? (
+                <>
+                  <AlertIcon size={12} />
+                  Open this page with the #token=… access link printed by the server to send messages.
+                </>
+              ) : connLink === "offline" ? (
+                <>
+                  <AlertIcon size={12} />
+                  Reconnecting to playground server…
+                </>
+              ) : activeModelBadge?.isMock ? (
+                <span>Scripted V2 mock (no LLM): try asking for a lunch poll, checklist, skills, or latency dashboard.</span>
+              ) : (
+                <span>
+                  Debug · {DESIGN_SYSTEM_META[designSystem].label}
+                  {activeModelBadge ? ` · ${activeModelBadge.detail}` : ""}
+                  {streaming ? " · streaming" : " · one-shot"}
+                </span>
+              )}
+            </div>
+          ) : null}
         </div>
       </div>
     </section>

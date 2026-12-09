@@ -151,13 +151,15 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--pw-alias-border-focus, #18a058) 18%, transparent);
 }
 
-.chat-composer-input-wrap {
+.chat-composer-input-wrap,
+.p-scroll-area.p-scroll-area--textarea.chat-composer-input-wrap {
   width: 100%;
   min-width: 0;
+  min-block-size: 24px;
 }
 
 .chat-composer-input-wrap textarea,
-.chat-composer-input {
+.p-scroll-area.p-scroll-area--textarea > .p-scroll-area__textarea.chat-composer-input {
   width: 100%;
   border: 0;
   outline: none;
@@ -168,6 +170,7 @@
   field-sizing: content;
   max-height: 36vh;
   min-height: 24px;
+  min-block-size: 24px;
   padding: 0;
 }
 

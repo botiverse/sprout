@@ -299,21 +299,18 @@ export function renderStaticTree(
 
     if (isPlain(el.slots)) {
       const allowedSlots = Array.isArray(compRules.$slots) ? compRules.$slots : null;
-      let slots: Record<string, ReactNode> | undefined;
       for (const [slotName, slotNodes] of Object.entries(el.slots)) {
         if (ctr.n >= maxNodes) break;
         if (!SAFE_KEY_RE.test(slotName) || !Array.isArray(slotNodes) || (allowedSlots !== null && !allowedSlots.includes(slotName))) continue;
         const rendered = renderKids(slotNodes as readonly ProtocolVNode[], depth, preval, false, tag, nextAncestors, null);
         if (rendered.length > 0) {
           const slotNode = rendered.length === 1 ? rendered[0] : rendered;
-          slots ??= Object.create(null) as Record<string, ReactNode>;
-          slots[slotName] = slotNode;
-          // Also pass rendered slot directly as a named prop so zero-wrapper React UI libs
-          // (`<Card extra={...}>`, `<EmptyState icon={...}>`) work without custom `slots` wrappers!
+          // Pass rendered JSX prop directly by name (`<Card title={...} headerExtra={...}>`,
+          // `<Empty icon={...}>`) without injecting a synthetic `slots` prop that crashes
+          // thin-passthrough DOM spreaders (`<section {...props}>`).
           outProps[slotName] ??= slotNode;
         }
       }
-      if (slots) outProps.slots = slots;
     }
 
     if (!ro) Object.assign(outProps, bindVNodeEvents(el.events, id, dispatch));

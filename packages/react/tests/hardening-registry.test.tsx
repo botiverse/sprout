@@ -159,12 +159,22 @@ describe("@sprout/react hardening: strict compile lock, thin-passthrough registr
         );
       },
     );
-    function MySlotCard({ extra, children }: { extra?: ReactNode; children?: ReactNode }) {
+    function MySlotCard({
+      extra,
+      children,
+      ...rest
+    }: {
+      extra?: ReactNode;
+      children?: ReactNode;
+      [k: string]: unknown;
+    }) {
+      // Spread `...rest` directly onto DOM `<section>` just like real thin-passthrough UI libs
+      // (`@pika-lab/react` Card, `@botiverse/raft-ui` Card) to verify no synthetic `slots` prop leaks.
       return (
-        <div data-testid="slot-card">
+        <section {...rest} data-testid="slot-card">
           <div data-testid="slot-extra">{extra}</div>
           <div data-testid="slot-body">{children}</div>
-        </div>
+        </section>
       );
     }
     function MyPortalOverlay({ children }: { children?: ReactNode }) {

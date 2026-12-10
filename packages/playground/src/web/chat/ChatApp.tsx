@@ -177,7 +177,7 @@ export function ChatApp({
 
   const handleNewChat = async () => {
     const created = await client.createChat({
-      designSystem: activeDs,
+      designSystem: DESIGN_SYSTEM_ID.PIKA,
       ...(activeModelId ? { model: activeModelId } : {}),
     });
     if (created) {
@@ -201,11 +201,6 @@ export function ChatApp({
     }
   };
 
-  const handleChangeDesignSystem = (ds: DesignSystemId) => {
-    if (!activeChatId || ds === activeDs) return;
-    void client.updateChat(activeChatId, { designSystem: ds });
-  };
-
   const handleChangeModel = (modelId: string) => {
     if (!activeChatId || !modelId || modelId === activeModelId) return;
     void client.updateChat(activeChatId, { model: modelId });
@@ -224,40 +219,24 @@ export function ChatApp({
     void client.updateChat(activeChatId, { title: trimmed });
   };
 
-  const chatPaneWithDebugBar = (
-    <div className="chat-column-pane">
-      {isDebug ? (
-        <ChatDebugBar
-          activeDs={activeDs}
-          disabled={!activeChatId || !authenticated}
-          wide={wide}
-          dualViewer={dualViewer}
-          splitViewers={splitViewers}
-          matePreset={matePreset}
-          anonymityMode={anonymityMode}
-          onChangeDesignSystem={handleChangeDesignSystem}
-          onChangeDualViewer={setDualViewer}
-          onChangeMatePreset={setMatePreset}
-          onChangeAnonymityMode={setAnonymityMode}
-        />
-      ) : null}
+  const activeInspectedCardKey = splitViewers ? null : effectiveInspectedKey;
 
+  const primaryChatPane = (
+    <div className="chat-column-pane">
       <ChannelPane
         role="you"
         anonymityMode={anonymityMode}
         pikaTheme={pikaTheme}
         themeMode={themeMode}
         debugMode={isDebug}
-        inspectedCardKey={effectiveInspectedKey}
+        inspectedCardKey={activeInspectedCardKey}
         onInspectCard={handleInspectCard}
         authenticated={authenticated}
         client={client}
         chat={activeChat}
         split={splitViewers}
-        streaming={streaming}
+        streaming={isDebug ? streaming : true}
         focusSeq={focusSeq}
-        onStreaming={setStreaming}
-        onChangeDesignSystem={handleChangeDesignSystem}
       />
     </div>
   );
@@ -305,8 +284,6 @@ export function ChatApp({
         }}
         onCancelEditTitle={() => setEditingTitle(false)}
         onCommitTitle={commitTitle}
-        isDebug={isDebug}
-        activeDs={activeDs}
         modelSelectOptions={modelSelectOptions}
         activeModelId={activeModelId}
         activeModelOption={activeModelOption}
@@ -318,6 +295,20 @@ export function ChatApp({
         uiMode={uiMode}
         onChangeUiMode={setUiMode}
       />
+
+      {isDebug ? (
+        <ChatDebugBar
+          wide={wide}
+          inspectorFullscreen={inspectorFullscreen}
+          dualViewer={dualViewer}
+          splitViewers={splitViewers}
+          streaming={streaming}
+          anonymityMode={anonymityMode}
+          onChangeDualViewer={setDualViewer}
+          onChangeStreaming={setStreaming}
+          onChangeAnonymityMode={setAnonymityMode}
+        />
+      ) : null}
 
       {isDebug && !wide ? (
         <div className="chat-compact-debug-bar">
@@ -334,15 +325,15 @@ export function ChatApp({
 
       <div className="chat-panes" data-split={splitViewers ? "" : undefined}>
         {!isDebug ? (
-          chatPaneWithDebugBar
+          primaryChatPane
         ) : !wide ? (
-          compactDebugPane === "chat" ? chatPaneWithDebugBar : inspectorNode
+          compactDebugPane === "chat" ? primaryChatPane : inspectorNode
         ) : inspectorFullscreen ? (
           inspectorNode
         ) : splitViewers && activeChatId ? (
           <Split direction="horizontal" autoSaveId="sprout-playground-viewers-split" className="chat-viewers-split">
             <SplitPanel id="viewer-you" defaultSize="50%" minSize="30%">
-              {chatPaneWithDebugBar}
+              {primaryChatPane}
             </SplitPanel>
             <SplitHandle indicator aria-label="Resize viewers" />
             <SplitPanel id="viewer-mate" defaultSize="50%" minSize="30%">
@@ -357,16 +348,16 @@ export function ChatApp({
                 pikaTheme={pikaTheme}
                 themeMode={themeMode}
                 debugMode
-                inspectedCardKey={effectiveInspectedKey}
+                inspectedCardKey={activeInspectedCardKey}
                 onInspectCard={handleInspectCard}
-                onStreaming={setStreaming}
+                onChangeActorPreset={setMatePreset}
               />
             </SplitPanel>
           </Split>
         ) : (
           <Split direction="horizontal" autoSaveId="sprout-playground-debug-split" className="chat-viewers-split">
             <SplitPanel id="debug-chat" defaultSize="50%" minSize="32%">
-              {chatPaneWithDebugBar}
+              {primaryChatPane}
             </SplitPanel>
             <SplitHandle indicator={false} aria-label="Resize chat and inspector" />
             <SplitPanel id="debug-inspector" defaultSize="50%" minSize="34%">
@@ -428,7 +419,6 @@ export function ChatApp({
               onUpdateOpen={setMobileMenuOpen}
               chats={client.chats}
               activeChatId={activeChatId}
-              isDebug={isDebug}
               uiMode={uiMode}
               onChangeUiMode={setUiMode}
               modelSelectOptions={modelSelectOptions}

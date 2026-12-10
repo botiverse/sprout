@@ -14,7 +14,7 @@ import type { AttentionDotType, ThemeMode, ThemeName } from "@pika-lab/react";
 import { CHAT_ROLE } from "../../shared/constants";
 import { PIKA_THEME_PRESETS } from "../usePikaAppearance";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
-import { DS_SHORT, UI_MODE_OPTIONS, renderModelOptionLabel } from "./chatAppConstants";
+import { UI_MODE_OPTIONS, renderModelOptionLabel } from "./chatAppConstants";
 import type { ModelSelectOption } from "./chatAppConstants";
 import type { WireChat } from "./chatSync";
 import { ChatIcon, MoonIcon, PlusIcon, SidebarCloseIcon, SproutIcon, SunIcon, TrashIcon } from "./icons";
@@ -71,7 +71,6 @@ export function ThemeAppearanceBar({
 function ChatList({
   chats,
   activeChatId,
-  isDebug,
   authenticated,
   inDrawer,
   onSelectChat,
@@ -79,7 +78,6 @@ function ChatList({
 }: {
   chats: readonly WireChat[];
   activeChatId: string;
-  isDebug: boolean;
   authenticated: boolean;
   inDrawer: boolean;
   onSelectChat: (chatId: string) => void;
@@ -106,11 +104,6 @@ function ChatList({
               <span className="chat-list-title" title={c.title}>
                 {c.title}
               </span>
-              {isDebug ? (
-                <Tag size="tiny" bordered={false} type={isActive ? "primary" : "default"} className="chat-list-ds">
-                  {DS_SHORT[c.designSystem]}
-                </Tag>
-              ) : null}
             </button>
             {authenticated ? (
               <Button
@@ -224,7 +217,6 @@ export function ChatSidebar({
         <ChatList
           chats={chats}
           activeChatId={activeChatId}
-          isDebug={isDebug}
           authenticated={authenticated}
           inDrawer={false}
           onSelectChat={onSelectChat}
@@ -257,7 +249,6 @@ export interface MobileNavDrawerProps {
   readonly onUpdateOpen: (open: boolean) => void;
   readonly chats: readonly WireChat[];
   readonly activeChatId: string;
-  readonly isDebug: boolean;
   readonly uiMode: PlaygroundUiMode;
   readonly onChangeUiMode: (mode: PlaygroundUiMode) => void;
   readonly modelSelectOptions: readonly ModelSelectOption[];
@@ -280,7 +271,6 @@ export function MobileNavDrawer({
   onUpdateOpen,
   chats,
   activeChatId,
-  isDebug,
   uiMode,
   onChangeUiMode,
   modelSelectOptions,
@@ -350,7 +340,6 @@ export function MobileNavDrawer({
               <ChatList
                 chats={chats}
                 activeChatId={activeChatId}
-                isDebug={isDebug}
                 authenticated={authenticated}
                 inDrawer
                 onSelectChat={onSelectChat}

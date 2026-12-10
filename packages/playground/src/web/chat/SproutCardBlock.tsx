@@ -320,13 +320,13 @@ export function SproutCardBlock({
         label={
           debugMode ? (
             <span className="chat-frame-label">
-              <span>Generated interface</span>
-              <span>{dsMeta.badge}</span>
+              <span>Interactive card</span>
+              {designSystem !== DESIGN_SYSTEM_ID.PIKA ? <span>{dsMeta.badge}</span> : null}
               {building ? (
                 <span className="chat-building">
                   {hasVisibleNodes
-                    ? `Streaming live · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
-                    : `Streaming live… ${(source.length / 1024).toFixed(1)} KB`}
+                    ? `Streaming · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
+                    : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
                 </span>
               ) : null}
             </span>
@@ -334,8 +334,8 @@ export function SproutCardBlock({
             <span className="chat-frame-label">
               <span className="chat-building">
                 {hasVisibleNodes
-                  ? `Streaming live · ${frame!.stats.nodes} nodes`
-                  : `Streaming live… ${(source.length / 1024).toFixed(1)} KB`}
+                  ? `Streaming · ${frame!.stats.nodes} nodes`
+                  : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
               </span>
             </span>
           ) : null
@@ -407,11 +407,12 @@ export function SproutCardBlock({
       {debugMode ? (
         <div className="chat-card-debug-strip">
           <div className="chat-card-debug-meta">
-            <span>{dsMeta.badge}</span>
-            {modelBadge ? <span>· {modelBadge.label}</span> : null}
+            {designSystem !== DESIGN_SYSTEM_ID.PIKA ? <span>{dsMeta.badge} ·</span> : null}
+            {modelBadge ? <span>{modelBadge.label}</span> : null}
             {frame ? (
               <span>
-                · {frame.stats.nodes} nodes · rev {frame.revision}
+                {modelBadge ? "· " : ""}
+                {frame.stats.nodes} nodes · rev {frame.revision}
               </span>
             ) : null}
             {frame?.semanticValues && Object.keys(frame.semanticValues).length > 0 ? (
@@ -432,6 +433,7 @@ export function SproutCardBlock({
               type={isInspected ? "primary" : "default"}
               secondary={isInspected}
               quaternary={!isInspected}
+              title={isInspected ? "Currently shown in Inspector" : "Open this card in the Inspector"}
               icon={<InspectorIcon size={12} />}
               data-testid="inspect-card-btn"
               onClick={() => onInspect(cardKey)}

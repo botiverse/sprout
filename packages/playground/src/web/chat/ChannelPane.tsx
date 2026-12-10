@@ -4,7 +4,9 @@ import {
   Button,
   Outline,
   ScrollAreaGutters,
+  Select,
   Separator,
+  Tag,
   VirtualList,
   toast,
   useScrollAreaContainer,
@@ -22,6 +24,7 @@ import {
   dayFormat,
   summarizeOutlineText,
 } from "./channelConstants";
+import { VIEWER_ROLE_OPTIONS } from "./chatAppConstants";
 import { StickToEnd, formatModelBadge } from "./chatSync";
 import type { WireChat, WireMessage } from "./chatSync";
 import { ArrowDownIcon } from "./icons";
@@ -37,14 +40,13 @@ export interface ChannelPaneProps {
   debugMode: boolean;
   inspectedCardKey?: string | null;
   onInspectCard?(key: string): void;
+  onChangeActorPreset?(preset: "member" | "guest" | "agent"): void;
   authenticated: boolean;
   client: PlaygroundClient;
   chat: WireChat | null;
   split: boolean;
   streaming: boolean;
   focusSeq?: number;
-  onStreaming(on: boolean): void;
-  onChangeDesignSystem?(ds: DesignSystemId): void;
 }
 
 export function ChannelPane({
@@ -56,14 +58,13 @@ export function ChannelPane({
   debugMode,
   inspectedCardKey,
   onInspectCard,
+  onChangeActorPreset,
   authenticated,
   client,
   chat,
   split,
   streaming,
   focusSeq,
-  onStreaming,
-  onChangeDesignSystem,
 }: ChannelPaneProps): ReactNode {
   const effectivePreset = actorPreset ?? (role === "you" ? "author" : "member");
   const actorName =
@@ -431,21 +432,43 @@ export function ChannelPane({
         chatId={chatId}
         disabled={disabled}
         busy={busy}
-        debugMode={debugMode}
-        designSystem={designSystem}
         onSendPrompt={(prompt) => void sendText(prompt)}
-        onChangeDesignSystem={onChangeDesignSystem}
       />
     ),
-    [busy, chatId, chatTitle, debugMode, designSystem, disabled, onChangeDesignSystem, sendText, authenticated],
+    [busy, chatId, chatTitle, disabled, sendText, authenticated],
   );
 
   return (
     <section className="chat-pane" aria-label={actorName} data-testid={`channel-pane-${role}`}>
       {split ? (
         <div className="chat-pane-title">
-          <b>{actorName}</b>
-          <span>Separate live client — shared V2 ops and messages stay in sync</span>
+          {role === "you" ? (
+            <>
+              <b>You</b>
+              <Tag size="tiny" type="primary" bordered={false}>
+                Creator
+              </Tag>
+              <span className="chat-pane-subtitle">Full access · can end polls and edit</span>
+            </>
+          ) : (
+            <>
+              <b>2nd Viewer</b>
+              {onChangeActorPreset ? (
+                <Select<"member" | "guest" | "agent">
+                  aria-label="Second viewer role"
+                  size="small"
+                  consistentMenuWidth={false}
+                  className="chat-viewer-role-select"
+                  options={VIEWER_ROLE_OPTIONS}
+                  value={effectivePreset === "guest" || effectivePreset === "agent" ? effectivePreset : "member"}
+                  onUpdateValue={(val) => {
+                    if (val === "member" || val === "guest" || val === "agent") onChangeActorPreset(val);
+                  }}
+                />
+              ) : null}
+              <span className="chat-pane-subtitle">Synced in real time</span>
+            </>
+          )}
         </div>
       ) : null}
 
@@ -485,7 +508,7 @@ export function ChannelPane({
         </VirtualList>
         <ScrollAreaGutters {...timelineScroll.guttersProps} />
 
-        {outlineItems.length >= 2 ? (
+        {!debugMode && !split && outlineItems.length >= 2 ? (
           <div className="chat-outline-dock">
             <Outline
               items={outlineItems}
@@ -525,11 +548,7 @@ export function ChannelPane({
       <ChannelComposer
         inputRef={inputRef}
         connLink={connLink}
-        debugMode={debugMode}
-        designSystem={designSystem}
         activeModelBadge={activeModelBadge}
-        streaming={streaming}
-        onStreaming={onStreaming}
         draft={draft}
         onChangeDraft={setDraft}
         disabled={disabled}

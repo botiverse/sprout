@@ -263,44 +263,64 @@ export function DebugInspector({
       </div>
 
       <div className="dbg-controls">
-        <SegmentedControl
-          size="small"
-          itemWidth="content"
-          aria-label="Inspector Host Design System"
-          options={DS_SEGMENT_OPTIONS}
-          value={st.designSystem}
-          onUpdateValue={(nextDs) => {
-            st.setDesignSystem(nextDs);
-            st.setIsDirty(true);
-          }}
-        />
-        <Select<ActorPresetId>
-          aria-label="Viewer Actor Role"
-          size="small"
-          consistentMenuWidth={false}
-          className="dbg-compact-select"
-          options={ACTOR_SELECT_OPTIONS}
-          value={st.viewerRole}
-          onUpdateValue={(val) => {
-            if (val === "author" || val === "member" || val === "guest" || val === "agent") {
-              st.setViewerRole(val);
-            }
-          }}
-        />
-        <Select<AnonymityMode>
-          aria-label="Anonymity Tier"
-          size="small"
-          consistentMenuWidth={false}
-          className="dbg-compact-select"
-          options={ANONYMITY_SELECT_OPTIONS}
-          value={st.anonymityMode}
-          onUpdateValue={(val) => {
-            if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
-              st.setAnonymityMode(val);
-            }
-          }}
-        />
-        <label className="chat-switch" title="Simulate prefers-reduced-motion inside the sandboxed surface">
+        <div className="dbg-control-group">
+          <Tooltip content="Simulate how this card behaves for different viewer permissions." placement="bottom">
+            <span className="dbg-control-label">Preview as</span>
+          </Tooltip>
+          <Select<ActorPresetId>
+            aria-label="Preview viewer role"
+            size="small"
+            consistentMenuWidth={false}
+            className="dbg-compact-select"
+            options={ACTOR_SELECT_OPTIONS}
+            value={st.viewerRole}
+            onUpdateValue={(val) => {
+              if (val === "author" || val === "member" || val === "guest" || val === "agent") {
+                st.setViewerRole(val);
+              }
+            }}
+          />
+        </div>
+        <div className="dbg-control-group">
+          <Tooltip
+            content="Controls anonymous voter identity: editable via HMAC, editable until locked, or strictly one-way."
+            placement="bottom"
+          >
+            <span className="dbg-control-label">Anonymous votes</span>
+          </Tooltip>
+          <Select<AnonymityMode>
+            aria-label="Anonymous voting mode"
+            size="small"
+            consistentMenuWidth={false}
+            className="dbg-compact-select"
+            options={ANONYMITY_SELECT_OPTIONS}
+            value={st.anonymityMode}
+            onUpdateValue={(val) => {
+              if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
+                st.setAnonymityMode(val);
+              }
+            }}
+          />
+        </div>
+        {st.targetKey.startsWith("sample:") || st.designSystem !== DESIGN_SYSTEM_ID.PIKA ? (
+          <div className="dbg-control-group">
+            <Tooltip content="Switch which host UI component library renders this sandbox sample." placement="bottom">
+              <span className="dbg-control-label">Host UI</span>
+            </Tooltip>
+            <SegmentedControl
+              size="small"
+              itemWidth="content"
+              aria-label="Inspector host UI library"
+              options={DS_SEGMENT_OPTIONS}
+              value={st.designSystem}
+              onUpdateValue={(nextDs) => {
+                st.setDesignSystem(nextDs);
+                st.setIsDirty(true);
+              }}
+            />
+          </div>
+        ) : null}
+        <label className="chat-switch" title="Simulate prefers-reduced-motion inside the sandboxed preview">
           <Switch
             size="small"
             value={st.reducedMotion}

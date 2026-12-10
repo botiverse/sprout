@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import type { AttentionDotType, SegmentedControlOption, SelectOption } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
-import { DESIGN_SYSTEM_ID, PROVIDER_ID, STORAGE_KEY, UI_MODE } from "../../shared/constants";
-import type { DesignSystemId } from "../hostRegistries";
+import { PROVIDER_ID, STORAGE_KEY, UI_MODE } from "../../shared/constants";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ModelBrandIcon } from "./icons";
 import type { ConnectionInfo } from "./usePlaygroundClient";
@@ -13,21 +12,22 @@ export interface ModelSelectOption extends SelectOption<string> {
   readonly model: string | null;
 }
 
-export const DS_SHORT: Record<DesignSystemId, string> = {
-  [DESIGN_SYSTEM_ID.PIKA]: "Pika",
-  [DESIGN_SYSTEM_ID.RAFT_UI]: "Raft",
-  [DESIGN_SYSTEM_ID.OPEN]: "HTML",
-};
-
-export const DS_SEGMENT_OPTIONS: readonly SegmentedControlOption<DesignSystemId>[] = [
-  { label: "Pika", value: DESIGN_SYSTEM_ID.PIKA },
-  { label: "Raft", value: DESIGN_SYSTEM_ID.RAFT_UI },
-  { label: "HTML", value: DESIGN_SYSTEM_ID.OPEN },
-];
+export type DebugRightPane = "inspector" | "second-viewer";
+export type ReplyDeliveryOption = "stream" | "oneshot";
 
 export const UI_MODE_OPTIONS: readonly SegmentedControlOption<PlaygroundUiMode>[] = [
   { label: "Normal", value: UI_MODE.NORMAL },
   { label: "Debug", value: UI_MODE.DEBUG },
+];
+
+export const DEBUG_RIGHT_PANE_OPTIONS: readonly SegmentedControlOption<DebugRightPane>[] = [
+  { label: "Inspector", value: "inspector" },
+  { label: "2nd Viewer", value: "second-viewer" },
+];
+
+export const REPLY_DELIVERY_OPTIONS: readonly SegmentedControlOption<ReplyDeliveryOption>[] = [
+  { label: "Streaming", value: "stream" },
+  { label: "One-shot", value: "oneshot" },
 ];
 
 export const COMPACT_DEBUG_PANE_OPTIONS: readonly SegmentedControlOption<"chat" | "inspector">[] = [
@@ -36,15 +36,15 @@ export const COMPACT_DEBUG_PANE_OPTIONS: readonly SegmentedControlOption<"chat" 
 ];
 
 export const VIEWER_ROLE_OPTIONS: readonly SelectOption<"member" | "guest" | "agent">[] = [
-  { label: "Viewer 2: Member", value: "member" },
-  { label: "Viewer 2: Guest (RO)", value: "guest" },
-  { label: "Viewer 2: Agent", value: "agent" },
+  { label: "Member · Can edit", value: "member" },
+  { label: "Guest · Read-only", value: "guest" },
+  { label: "Agent · Bot", value: "agent" },
 ];
 
 export const ANONYMITY_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
-  { label: "Tier A: HMAC", value: "hmac_persistent" },
-  { label: "Tier B: Until Lock", value: "hmac_until_lock" },
-  { label: "Tier C: One-Way", value: "one_way" },
+  { label: "Editable (HMAC)", value: "hmac_persistent" },
+  { label: "Editable until locked", value: "hmac_until_lock" },
+  { label: "Strictly one-way", value: "one_way" },
 ];
 
 export const MEDIA_DESKTOP = "(min-width: 768px)";

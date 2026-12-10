@@ -1,18 +1,12 @@
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
-import { Banner, Button, ScrollAreaTextarea, Switch } from "@pika-lab/react";
-import { DESIGN_SYSTEM_META } from "../hostRegistries";
-import type { DesignSystemId } from "../hostRegistries";
+import { Banner, Button, ScrollAreaTextarea } from "@pika-lab/react";
 import type { ModelBadgeInfo } from "./chatSync";
 import { AlertIcon, SendIcon, StopIcon } from "./icons";
 
 export interface ChannelComposerProps {
   readonly inputRef: RefObject<HTMLTextAreaElement | null>;
   readonly connLink: string;
-  readonly debugMode: boolean;
-  readonly designSystem: DesignSystemId;
   readonly activeModelBadge: ModelBadgeInfo | null;
-  readonly streaming: boolean;
-  readonly onStreaming: (on: boolean) => void;
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly disabled: boolean;
@@ -27,11 +21,7 @@ export interface ChannelComposerProps {
 export function ChannelComposer({
   inputRef,
   connLink,
-  debugMode,
-  designSystem,
   activeModelBadge,
-  streaming,
-  onStreaming,
   draft,
   onChangeDraft,
   disabled,
@@ -114,24 +104,6 @@ export function ChannelComposer({
           />
           <div className="chat-composer-bar">
             <div className="chat-composer-left">
-              <label
-                className="chat-switch"
-                data-testid="streaming-toggle"
-                title={
-                  streaming
-                    ? "Live streaming: render prose and Sprout UI progressively as real model tokens arrive."
-                    : "One-shot: wait for the full model response before rendering the card."
-                }
-              >
-                <Switch
-                  size="small"
-                  value={streaming}
-                  onUpdateValue={onStreaming}
-                  aria-label="Streaming"
-                  data-testid="streaming-switch"
-                />
-                <span>Streaming</span>
-              </label>
               <span className="chat-composer-hint">Enter to send · Shift+Enter for newline</span>
             </div>
             <div className="chat-composer-send">
@@ -162,23 +134,15 @@ export function ChannelComposer({
           </div>
         </form>
 
-        {connLink === "offline" || debugMode ? (
+        {connLink === "offline" || activeModelBadge?.isMock ? (
           <div className="chat-reason" aria-live="polite">
             {connLink === "offline" ? (
               <>
                 <AlertIcon size={12} />
                 Reconnecting to playground server…
               </>
-            ) : activeModelBadge?.isMock ? (
-              <span>
-                Scripted V2 mock (no LLM): try asking for a lunch poll, checklist, skills, or latency dashboard.
-              </span>
             ) : (
-              <span>
-                Debug · {DESIGN_SYSTEM_META[designSystem].label}
-                {activeModelBadge ? ` · ${activeModelBadge.detail}` : ""}
-                {streaming ? " · streaming" : " · one-shot"}
-              </span>
+              <span>Demo mode (no LLM): try asking for a lunch poll, checklist, skills, or chart.</span>
             )}
           </div>
         ) : null}

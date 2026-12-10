@@ -131,7 +131,7 @@
   align-items: center;
 }
 
-/* ---- Debug pane bars ------------------------------------------------------------------------ */
+/* ---- Debug toolbar -------------------------------------------------------------------------- */
 .chat-column-pane {
   display: flex;
   flex-direction: column;
@@ -142,16 +142,24 @@
   min-height: 0;
 }
 
-.chat-pane-debug-bar {
+.chat-debug-toolbar {
   flex: none;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
-  min-height: 44px;
-  padding: 6px 14px;
+  gap: 8px 18px;
+  min-height: 42px;
+  padding: 6px 16px;
   background: var(--pw-alias-bg-panel, #fafafa);
   border-bottom: 1px solid var(--pw-alias-border-neutral, #e4e4e7);
+}
+
+.chat-debug-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: none;
 }
 
 .chat-compact-debug-bar {
@@ -165,13 +173,23 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--pw-alias-label-tertiary, #71717a);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pw-alias-label-secondary, #52525b);
+  white-space: nowrap;
+  cursor: help;
 }
 
-.chat-role-select {
-  width: 152px;
+.chat-debug-toolbar .chat-debug-select {
+  width: auto;
+  min-width: 172px;
+  flex: none;
+}
+
+.chat-pane-title .chat-viewer-role-select {
+  width: auto;
+  min-width: 192px;
+  flex: none;
 }
 
 .chat-switch {

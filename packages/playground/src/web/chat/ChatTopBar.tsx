@@ -1,21 +1,19 @@
 import type { ReactNode } from "react";
-import { AttentionDot, Button, SegmentedControl, Select, Switch, Tag, Tooltip } from "@pika-lab/react";
+import { AttentionDot, Button, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
 import type { AttentionDotType, PikaTheme, ThemeMode } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
-import { DESIGN_SYSTEM_META } from "../hostRegistries";
-import type { DesignSystemId } from "../hostRegistries";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ChannelPane } from "./ChannelPane";
 import {
   ANONYMITY_OPTIONS,
-  DS_SEGMENT_OPTIONS,
+  DEBUG_RIGHT_PANE_OPTIONS,
+  REPLY_DELIVERY_OPTIONS,
   UI_MODE_OPTIONS,
-  VIEWER_ROLE_OPTIONS,
   renderModelOptionLabel,
 } from "./chatAppConstants";
-import type { ModelSelectOption } from "./chatAppConstants";
+import type { DebugRightPane, ModelSelectOption, ReplyDeliveryOption } from "./chatAppConstants";
 import type { ModelBadgeInfo, ModelOption, WireChat } from "./chatSync";
-import { DebugIcon, EditIcon, MenuIcon, ModelBrandIcon, SidebarOpenIcon, SplitViewIcon } from "./icons";
+import { EditIcon, MenuIcon, ModelBrandIcon, SidebarOpenIcon } from "./icons";
 import { usePlaygroundClient } from "./usePlaygroundClient";
 
 export function TeammateViewer({
@@ -31,7 +29,7 @@ export function TeammateViewer({
   debugMode,
   inspectedCardKey,
   onInspectCard,
-  onStreaming,
+  onChangeActorPreset,
 }: {
   authenticated: boolean;
   bearerToken?: string;
@@ -45,7 +43,7 @@ export function TeammateViewer({
   debugMode: boolean;
   inspectedCardKey?: string | null;
   onInspectCard?(key: string): void;
-  onStreaming(on: boolean): void;
+  onChangeActorPreset?(preset: "member" | "guest" | "agent"): void;
 }): ReactNode {
   const mateClient = usePlaygroundClient({ authenticated, bearerToken, onUnauthorized });
   const mateChat = mateClient.chats.find((c) => c.id === activeChatId) ?? mateClient.chats[0] ?? null;
@@ -59,92 +57,95 @@ export function TeammateViewer({
       debugMode={debugMode}
       inspectedCardKey={inspectedCardKey}
       onInspectCard={onInspectCard}
+      onChangeActorPreset={onChangeActorPreset}
       authenticated={authenticated}
       client={mateClient}
       chat={mateChat}
       split
       streaming={streaming}
-      onStreaming={onStreaming}
     />
   );
 }
 
 export interface ChatDebugBarProps {
-  readonly activeDs: DesignSystemId;
-  readonly disabled: boolean;
   readonly wide: boolean;
+  readonly inspectorFullscreen: boolean;
   readonly dualViewer: boolean;
   readonly splitViewers: boolean;
-  readonly matePreset: "member" | "guest" | "agent";
+  readonly streaming: boolean;
   readonly anonymityMode: AnonymityMode;
-  readonly onChangeDesignSystem: (ds: DesignSystemId) => void;
   readonly onChangeDualViewer: (on: boolean) => void;
-  readonly onChangeMatePreset: (preset: "member" | "guest" | "agent") => void;
+  readonly onChangeStreaming: (on: boolean) => void;
   readonly onChangeAnonymityMode: (mode: AnonymityMode) => void;
 }
 
 export function ChatDebugBar({
-  activeDs,
-  disabled,
   wide,
+  inspectorFullscreen,
   dualViewer,
   splitViewers,
-  matePreset,
+  streaming,
   anonymityMode,
-  onChangeDesignSystem,
   onChangeDualViewer,
-  onChangeMatePreset,
+  onChangeStreaming,
   onChangeAnonymityMode,
 }: ChatDebugBarProps): ReactNode {
+  const rightPaneValue: DebugRightPane = dualViewer ? "second-viewer" : "inspector";
+  const replyDeliveryValue: ReplyDeliveryOption = streaming ? "stream" : "oneshot";
+
   return (
-    <div className="chat-pane-debug-bar" data-testid="chat-debug-bar">
-      <span className="chat-debug-label">
-        <DebugIcon size={13} />
-        Chat DS
-      </span>
-      <SegmentedControl
-        size="small"
-        itemWidth="content"
-        aria-label="Chat Host Design System"
-        options={DS_SEGMENT_OPTIONS}
-        value={activeDs}
-        disabled={disabled}
-        onUpdateValue={onChangeDesignSystem}
-      />
-      {wide ? (
-        <label
-          className="chat-switch"
-          title="Compare two side-by-side live clients syncing V2 shared state instead of the Inspector pane."
-        >
-          <SplitViewIcon size={13} />
-          <Switch
+    <div className="chat-debug-toolbar" data-testid="chat-debug-bar">
+      {wide && !inspectorFullscreen ? (
+        <div className="chat-debug-group">
+          <Tooltip
+            content="Switch the right pane between the code Inspector and a live 2nd user syncing shared state in real time."
+            placement="bottom"
+          >
+            <span className="chat-debug-label">Right panel</span>
+          </Tooltip>
+          <SegmentedControl<DebugRightPane>
             size="small"
-            value={dualViewer}
-            onUpdateValue={onChangeDualViewer}
-            aria-label="Dual live viewers"
-            data-testid="second-viewer-switch"
+            itemWidth="content"
+            aria-label="Debug right panel"
+            data-testid="debug-right-pane-toggle"
+            options={DEBUG_RIGHT_PANE_OPTIONS}
+            value={rightPaneValue}
+            onUpdateValue={(val) => onChangeDualViewer(val === "second-viewer")}
           />
-          <span>2nd viewer</span>
-        </label>
+        </div>
       ) : null}
+
+      <div className="chat-debug-group">
+        <Tooltip
+          content="Streaming renders text and Sprout cards progressively as tokens arrive; One-shot waits for the full answer before rendering."
+          placement="bottom"
+        >
+          <span className="chat-debug-label">Reply</span>
+        </Tooltip>
+        <SegmentedControl<ReplyDeliveryOption>
+          size="small"
+          itemWidth="content"
+          aria-label="Reply delivery mode"
+          data-testid="streaming-toggle"
+          options={REPLY_DELIVERY_OPTIONS}
+          value={replyDeliveryValue}
+          onUpdateValue={(val) => onChangeStreaming(val === "stream")}
+        />
+      </div>
+
       {splitViewers ? (
-        <>
-          <Select
-            aria-label="Second viewer role"
+        <div className="chat-debug-group">
+          <Tooltip
+            content="Controls how anonymous votes track voters without showing names: editable via HMAC, editable until locked, or strictly one-way."
+            placement="bottom"
+          >
+            <span className="chat-debug-label">Anonymous votes</span>
+          </Tooltip>
+          <Select<AnonymityMode>
+            aria-label="Anonymous voting mode"
             size="small"
             consistentMenuWidth={false}
-            className="chat-role-select"
-            options={VIEWER_ROLE_OPTIONS}
-            value={matePreset}
-            onUpdateValue={(val) => {
-              if (val === "member" || val === "guest" || val === "agent") onChangeMatePreset(val);
-            }}
-          />
-          <Select
-            aria-label="Anonymity tier"
-            size="small"
-            consistentMenuWidth={false}
-            className="chat-role-select"
+            className="chat-debug-select"
             options={ANONYMITY_OPTIONS}
             value={anonymityMode}
             onUpdateValue={(val) => {
@@ -153,7 +154,7 @@ export function ChatDebugBar({
               }
             }}
           />
-        </>
+        </div>
       ) : null}
     </div>
   );
@@ -173,8 +174,6 @@ export interface ChatTopBarProps {
   readonly onStartEditTitle: () => void;
   readonly onCancelEditTitle: () => void;
   readonly onCommitTitle: () => void;
-  readonly isDebug: boolean;
-  readonly activeDs: DesignSystemId;
   readonly modelSelectOptions: readonly ModelSelectOption[];
   readonly activeModelId: string;
   readonly activeModelOption: ModelOption | null;
@@ -201,8 +200,6 @@ export function ChatTopBar({
   onStartEditTitle,
   onCancelEditTitle,
   onCommitTitle,
-  isDebug,
-  activeDs,
   modelSelectOptions,
   activeModelId,
   activeModelOption,
@@ -214,7 +211,6 @@ export function ChatTopBar({
   uiMode,
   onChangeUiMode,
 }: ChatTopBarProps): ReactNode {
-  const dsMeta = DESIGN_SYSTEM_META[activeDs];
   const activeChatId = activeChat?.id ?? "";
 
   return (
@@ -280,11 +276,6 @@ export function ChatTopBar({
             ) : null}
           </div>
         )}
-        {isDebug ? (
-          <div className="chat-header-meta">
-            {dsMeta.label} · {dsMeta.subtitle}
-          </div>
-        ) : null}
       </div>
 
       <div className="chat-header-tools">

@@ -1,7 +1,6 @@
 import type { SharedSnapshot } from "@sprout/protocol";
-import { CHAT_ROLE, DESIGN_SYSTEM_ID } from "../../shared/constants";
+import { CHAT_ROLE } from "../../shared/constants";
 import { parseMessageSegments } from "../../shared/parseMessage";
-import type { DesignSystemId } from "../hostRegistries";
 import type { WireMessage, WireMessageTiming } from "./chatSync";
 
 export const SUGGESTION_CARDS: readonly { title: string; subtitle: string; prompt: string }[] = [
@@ -37,11 +36,6 @@ export const SUGGESTION_CARDS: readonly { title: string; subtitle: string; promp
   },
 ];
 
-export const DS_OPTIONS: readonly DesignSystemId[] = [
-  DESIGN_SYSTEM_ID.PIKA,
-  DESIGN_SYSTEM_ID.RAFT_UI,
-  DESIGN_SYSTEM_ID.OPEN,
-];
 export const EMPTY_MESSAGES: readonly WireMessage[] = [];
 export const EMPTY_CARD_SNAPSHOTS: Record<string, SharedSnapshot> = {};
 

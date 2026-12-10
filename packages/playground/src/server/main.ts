@@ -1,33 +1,29 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveProviderConfig } from "./providerConfig";
 import { AnthropicProvider, OarProvider, ScriptedProvider } from "./providers";
 import type { ModelProvider } from "./providers";
 import { createPlaygroundServer } from "./server";
 
 async function main(): Promise<void> {
   const env = process.env;
-  const which = env.SPROUT_PROVIDER ?? (env.ANTHROPIC_API_KEY ? "anthropic" : "scripted");
-  const rt = env.SPROUT_OAR_RUNTIME === "antigravity" ? "antigravity" : "claude";
-  const model =
-    env.SPROUT_MODEL ??
-    (which === "oar" ? (rt === "antigravity" ? "gemini-4-hydrogen" : "sonnet") : "claude-sonnet-4-5");
+  const resolved = resolveProviderConfig(env);
 
   let provider: ModelProvider;
-  if (which === "anthropic") {
-    if (!env.ANTHROPIC_API_KEY) throw new Error("SPROUT_PROVIDER=anthropic requires ANTHROPIC_API_KEY");
-    provider = new AnthropicProvider(env.ANTHROPIC_API_KEY, model, env.ANTHROPIC_BASE_URL);
-  } else if (which === "oar") {
+  if (resolved.kind === "anthropic") {
+    provider = new AnthropicProvider(resolved.apiKey, resolved.model, resolved.baseUrl);
+  } else if (resolved.kind === "oar") {
     const oarProvider = new OarProvider({
-      model,
-      runtimeName: rt,
-      effort: env.SPROUT_OAR_EFFORT ?? "low",
+      model: resolved.model,
+      runtimeName: resolved.runtimeName,
+      effort: resolved.effort,
     });
     await oarProvider.discoverModels();
     oarProvider.warmup("pika");
     provider = oarProvider;
   } else {
-    provider = new ScriptedProvider(Number(env.SPROUT_SCRIPTED_DELAY_MS ?? 12));
+    provider = new ScriptedProvider(resolved.delayMs);
   }
 
   const accessToken = env.SPROUT_ACCESS_TOKEN_FILE

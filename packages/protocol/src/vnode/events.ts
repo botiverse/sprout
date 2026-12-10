@@ -155,14 +155,19 @@ export function toVNodeSandboxArgs(args: readonly unknown[]): unknown[] {
 export function bindVNodeEvents(
   rawEvents: unknown,
   nodeId: string,
-  dispatch?: (handlerId: string, args: readonly unknown[], sourceNodeId: string) => boolean | "queued" | void,
+  dispatch?: (
+    handlerId: string,
+    args: readonly unknown[],
+    sourceNodeId: string,
+    rawArgs?: readonly unknown[],
+  ) => boolean | "queued" | void,
 ): Record<string, (...args: unknown[]) => boolean | "queued" | void> {
   const out: Record<string, (...args: unknown[]) => boolean | "queued" | void> = {};
   if (!dispatch || !isPlainObject(rawEvents)) return out;
   for (const [ev, handlerId] of Object.entries(rawEvents)) {
     if (isAllowedVNodeEvent(ev) && typeof handlerId === "string" && SAFE_ID_RE.test(handlerId)) {
       out[`on${ev.charAt(0).toUpperCase()}${ev.slice(1)}`] = (...args: unknown[]) =>
-        dispatch(handlerId, toVNodeSandboxArgs(args), nodeId);
+        dispatch(handlerId, toVNodeSandboxArgs(args), nodeId, args);
     }
   }
   return out;

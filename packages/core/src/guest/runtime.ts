@@ -321,13 +321,23 @@ export function installGuestRuntime(
     state.dirty = false;
     const args = p.jsonParse(argsJson) as any[];
     let explicitUntrusted = false;
+    let stoppedProp = 0;
+    let preventedDef = 0;
+    const eventControl = {
+      onStopPropagation: () => {
+        stoppedProp = 1;
+      },
+      onPreventDefault: () => {
+        preventedDef = 1;
+      },
+    };
     for (let i = 0; i < args.length; i++) {
       const rawArg = args[i];
       if (rawArg && typeof rawArg === "object" && p.hasOwn(rawArg, "$event") && rawArg.$event && typeof rawArg.$event === "object") {
         if (requireTrusted === 1 && p.hasOwn(rawArg.$event, "isTrusted") && rawArg.$event.isTrusted === false) {
           explicitUntrusted = true;
         }
-        args[i] = events.makeEvent(rawArg.$event);
+        args[i] = events.makeEvent(rawArg.$event, eventControl);
       }
     }
 
@@ -339,7 +349,7 @@ export function installGuestRuntime(
     } finally {
       state.origin = "none";
       state.activeSourceNodeId = null;
-      if (typeof bridge.endEvent === "function") bridge.endEvent();
+      if (typeof bridge.endEvent === "function") bridge.endEvent(stoppedProp, preventedDef);
     }
     return state.dirty ? helpers.safeJsonStringify(renderer.renderTree()) : "";
   });

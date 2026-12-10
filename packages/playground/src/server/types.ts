@@ -2,6 +2,7 @@
  * Server-side data structures and public options for `@sprout/playground`.
  */
 import type { SharedSnapshot } from "@sprout/protocol";
+import type { SproutStreamPart } from "@sprout/protocol/stream";
 import type { DeliveryMode } from "../shared/constants";
 import type { DesignSystemId, ModelProvider } from "./providers";
 
@@ -20,6 +21,12 @@ export interface ChatMessage {
   author?: string;
   content: string;
   reasoning?: string;
+  /** Structured typed parts emitted by the server-side incremental `StreamSegmenter`. */
+  parts?: SproutStreamPart[];
+  /** Latest monotonic SSE event cursor (`Last-Event-ID`) emitted for this message. */
+  streamSeq?: number;
+  /** Monotonic generation epoch for this message (starts at 1; increments on manual repair). */
+  streamEpoch?: number;
   timing?: MessageTiming;
   designSystem?: DesignSystemId;
   provider?: string;

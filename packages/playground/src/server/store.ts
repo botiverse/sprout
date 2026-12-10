@@ -95,11 +95,15 @@ export function createEmptySnapshotsMap(): Record<string, SharedSnapshot> {
 
 function sanitizeMessages(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((m: ChatMessage) => ({
-    ...m,
-    streaming: false,
-    status: m.status === MESSAGE_STATUS.STREAMING ? MESSAGE_STATUS.DONE : m.status,
-  }));
+  return raw.map((m: ChatMessage) => {
+    const rest = { ...m };
+    delete rest.streamSeq;
+    return {
+      ...rest,
+      streaming: false,
+      status: m.status === MESSAGE_STATUS.STREAMING ? MESSAGE_STATUS.DONE : m.status,
+    };
+  });
 }
 
 function sanitizeCardSnapshots(raw: unknown): Record<string, SharedSnapshot> {

@@ -191,7 +191,7 @@ describe("@sprout/playground server (V2)", () => {
     }
   });
 
-  it("streams WS hello, heartbeat beat, ping/pong, chat events, offset chunks, and authoritative done", async () => {
+  it("streams WS hello, heartbeat beat, ping/pong, room message/done sync, and resumable SSE typed parts", async () => {
     const server = createPlaygroundServer({
       provider: new ScriptedProvider(2, 32),
       accessToken: "ws-secret",
@@ -223,11 +223,23 @@ describe("@sprout/playground server (V2)", () => {
         body: JSON.stringify({ text: "lunch poll", delivery: "stream" }),
       });
       expect(res.status).toBe(202);
+      const sendBody = (await res.json()) as { streamUrl?: string; assistantMessage: { id: string } };
+      expect(sendBody.streamUrl).toBe(`/api/chats/${chatId}/messages/${sendBody.assistantMessage.id}/stream`);
 
-      await new Promise((r) => setTimeout(r, 260));
-      const chunks = events.filter((e) => e.type === "chunk" && e.chatId === chatId) as { offset: number }[];
-      expect(chunks.length).toBeGreaterThan(0);
-      expect(chunks[0]!.offset).toBe(0);
+      const sseRes = await fetch(`${url}${sendBody.streamUrl}`, {
+        headers: { Authorization: "Bearer ws-secret", Accept: "text/event-stream" },
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      const sseText = await sseRes.text();
+      expect(sseText).toContain("event: turn.start");
+      expect(sseText).toContain("event: part.start");
+      expect(sseText).toContain("event: part.delta");
+      expect(sseText).toContain("event: turn.done");
+
+      await new Promise((r) => setTimeout(r, 40));
+      // WS stays lightweight (room coordination only: no raw token chunk flood).
+      expect(events.filter((e) => e.type === "chunk" || e.type === "reasoning")).toHaveLength(0);
       const done = events.find((e) => e.type === "done" && e.chatId === chatId) as {
         status: string;
         content: string;

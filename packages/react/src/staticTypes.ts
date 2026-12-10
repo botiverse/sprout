@@ -39,6 +39,7 @@ export type V2EventDispatcher = (
   handlerId: string,
   args: readonly unknown[],
   sourceNodeId: string,
+  rawArgs?: readonly unknown[],
 ) => boolean | "queued" | void;
 
 export interface StaticEventFields {

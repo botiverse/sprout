@@ -129,6 +129,8 @@ export interface RuntimeState {
   hostActionsInDispatch: number;
   hostActionCountsInDispatch: Record<string, number>;
   hostActionRateLimitedInDispatch: boolean;
+  lastDispatchStoppedPropagation: boolean;
+  lastDispatchDefaultPrevented: boolean;
   lastFrame: V2SurfaceFrame | null;
 }
 
@@ -252,6 +254,8 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
     hostActionsInDispatch: 0,
     hostActionCountsInDispatch: Object.create(null),
     hostActionRateLimitedInDispatch: false,
+    lastDispatchStoppedPropagation: false,
+    lastDispatchDefaultPrevented: false,
     lastFrame: null,
   };
 }

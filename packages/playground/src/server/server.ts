@@ -13,6 +13,7 @@ import {
   MESSAGE_STATUS,
   PROVIDER_ID,
   WS_FRAME_TYPE,
+  messageStreamRoute,
 } from "../shared/constants";
 import type { DeliveryMode } from "../shared/constants";
 import { SECURITY_HEADERS, WS_TICKET_TTL_MS, createPlaygroundAuth, jsonResponse, readBody } from "./auth";
@@ -26,6 +27,7 @@ import {
   deriveChatTitle,
   projectHistoryForAgent,
 } from "./store";
+import { createStreamHub, createTurnStreamDriver } from "./streamHub";
 import { handleSurfaceOpRoute } from "./surfaceOp";
 import { DEFAULT_CHAT_TITLE } from "./types";
 import type {
@@ -49,6 +51,14 @@ export type {
   PlaygroundServer,
   PlaygroundServerOptions,
 };
+
+function safeDecodeUriSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
 
 export function createPlaygroundServer(options: PlaygroundServerOptions): PlaygroundServer {
   const auth = createPlaygroundAuth(options.accessToken);
@@ -93,6 +103,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
   const store = createChatStore({ dataDir: options.dataDir, resolveRequestedModel });
   const { chats, nextMessageId, createEmptyChat, sortedChats, persist, flushPersist } = store;
+  const streamHub = createStreamHub({ heartbeatMs: wsHeartbeatMs });
 
   let broadcast: (event: Record<string, unknown>) => void = () => {};
 
@@ -127,6 +138,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       model: initialModel.model,
       streaming: true,
       status: MESSAGE_STATUS.STREAMING,
+      streamEpoch: 1,
       delivery,
       ...(opts.wake
         ? {
@@ -141,6 +153,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     };
     chat.messages.push(msg);
     chat.updatedAt = now;
+    const turnStream = createTurnStreamDriver(streamHub, chat.id, msg, delivery);
     broadcast({ type: WS_FRAME_TYPE.MESSAGE, chatId: chat.id, message: msg });
     const historySnapshot = projectHistoryForAgent(chat, chat.messages.slice(0, -1));
     const snapshotsCopy: Record<string, SharedSnapshot> = Object.assign(
@@ -176,16 +189,9 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             if (msg.timing.firstReasoningMs === undefined) {
               msg.timing.firstReasoningMs = Date.now() - turnStartMs;
             }
-            const offset = draftTarget.reasoning?.length ?? 0;
             draftTarget.reasoning = (draftTarget.reasoning ?? "") + delta;
             if (delivery === DELIVERY_MODE.STREAM) {
-              broadcast({
-                type: WS_FRAME_TYPE.REASONING,
-                chatId: chat.id,
-                id: msg.id,
-                offset,
-                delta,
-              });
+              turnStream.pushReasoning(delta);
             }
           },
           onChunk: (chunk) => {
@@ -194,22 +200,24 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             if (msg.timing.firstTokenMs === undefined) {
               msg.timing.firstTokenMs = Date.now() - turnStartMs;
             }
-            const offset = draftTarget.content.length;
             draftTarget.content += chunk;
             if (delivery === DELIVERY_MODE.STREAM) {
-              broadcast({
-                type: WS_FRAME_TYPE.CHUNK,
-                chatId: chat.id,
-                id: msg.id,
-                offset,
-                delta: chunk,
-              });
+              turnStream.pushText(chunk);
             }
           },
         });
+        if (delivery === DELIVERY_MODE.STREAM && chats.has(chat.id)) {
+          turnStream.finishLiveContent();
+        }
         if (autoRepairEnabled && !ac.signal.aborted && chats.has(chat.id)) {
           await runSelfCheckAndRepair(
-            { chats, provider: options.provider, broadcast },
+            {
+              chats,
+              provider: options.provider,
+              broadcast,
+              onEmitReasoning: (delta) => turnStream.emitRepairReasoning(delta),
+              onEmitSproutReplace: (segIdx, nextSource) => turnStream.emitSproutReplace(segIdx, nextSource),
+            },
             chat,
             msg,
             {
@@ -241,13 +249,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           if (!msg.content) {
             msg.content = `> Error: ${text}`;
             if (delivery === DELIVERY_MODE.STREAM && chats.has(chat.id)) {
-              broadcast({
-                type: WS_FRAME_TYPE.CHUNK,
-                chatId: chat.id,
-                id: msg.id,
-                offset: 0,
-                delta: msg.content,
-              });
+              turnStream.pushText(msg.content);
             }
           }
         }
@@ -255,6 +257,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         msg.streaming = false;
         msg.timing = { ...(msg.timing ?? {}), totalMs: Date.now() - turnStartMs };
         chat.updatedAt = Date.now();
+        turnStream.complete();
         if (chats.has(chat.id)) {
           broadcast({
             type: WS_FRAME_TYPE.DONE,
@@ -264,6 +267,9 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             error: msg.error,
             content: msg.content,
             reasoning: msg.reasoning,
+            parts: msg.parts,
+            streamSeq: msg.streamSeq,
+            streamEpoch: msg.streamEpoch,
             timing: msg.timing,
             autoRepaired: msg.autoRepaired,
           });
@@ -279,7 +285,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
   const staticRoot = options.staticDir ? resolve(options.staticDir) : null;
 
   const httpServer = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    try {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
     if (url.pathname === API_ROUTE.HEALTH) {
       return jsonResponse(res, 200, {
@@ -336,7 +343,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatMetaMatch = /^\/api\/chats\/([^/]+)$/.exec(url.pathname);
       if (chatMetaMatch) {
-        const chatId = decodeURIComponent(chatMetaMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatMetaMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
 
@@ -376,6 +384,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         if (req.method === "DELETE") {
           activeAborts.get(chatId)?.abort();
           activeAborts.delete(chatId);
+          streamHub.deleteChat(chatId);
           options.provider.releaseChat?.(chatId);
           chats.delete(chatId);
           const replacementChat =
@@ -388,7 +397,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatMessagesMatch = /^\/api\/chats\/([^/]+)\/messages$/.exec(url.pathname);
       if (req.method === "POST" && chatMessagesMatch) {
-        const chatId = decodeURIComponent(chatMessagesMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatMessagesMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
         try {
@@ -447,6 +457,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             chatTitle: chat.title,
             userMessage: userMsg,
             assistantMessage: assistantMsg,
+            streamUrl: messageStreamRoute(chat.id, assistantMsg.id),
           });
         } catch {
           return jsonResponse(res, 400, { error: "Invalid JSON" });
@@ -455,17 +466,43 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatStopMatch = /^\/api\/chats\/([^/]+)\/stop$/.exec(url.pathname);
       if (req.method === "POST" && chatStopMatch) {
-        const chatId = decodeURIComponent(chatStopMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatStopMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         activeAborts.get(chatId)?.abort();
         return jsonResponse(res, 200, { ok: true });
+      }
+
+      const chatStreamMatch = /^\/api\/chats\/([^/]+)\/messages\/([^/]+)\/stream$/.exec(
+        url.pathname,
+      );
+      if (req.method === "GET" && chatStreamMatch) {
+        const chatId = safeDecodeUriSegment(chatStreamMatch[1]!);
+        const msgId = safeDecodeUriSegment(chatStreamMatch[2]!);
+        if (chatId === null || msgId === null) {
+          return jsonResponse(res, 400, { error: "Invalid URL encoding" });
+        }
+        const chat = chats.get(chatId);
+        if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
+        const targetMsg = chat.messages.find((m) => m.id === msgId && m.role === CHAT_ROLE.ASSISTANT);
+        if (!targetMsg) return jsonResponse(res, 404, { error: "Assistant message not found" });
+        streamHub.serveSseStream(req, res, {
+          chatId,
+          messageId: msgId,
+          message: targetMsg,
+          afterParam: url.searchParams.get("after"),
+        });
+        return;
       }
 
       const chatRepairMatch = /^\/api\/chats\/([^/]+)\/messages\/([^/]+)\/repair$/.exec(
         url.pathname,
       );
       if (req.method === "POST" && chatRepairMatch) {
-        const chatId = decodeURIComponent(chatRepairMatch[1]!);
-        const msgId = decodeURIComponent(chatRepairMatch[2]!);
+        const chatId = safeDecodeUriSegment(chatRepairMatch[1]!);
+        const msgId = safeDecodeUriSegment(chatRepairMatch[2]!);
+        if (chatId === null || msgId === null) {
+          return jsonResponse(res, 400, { error: "Invalid URL encoding" });
+        }
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
         if (activeAborts.has(chat.id)) {
@@ -493,7 +530,9 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         activeAborts.set(chat.id, ac);
         targetMsg.streaming = true;
         targetMsg.status = MESSAGE_STATUS.STREAMING;
+        targetMsg.streamEpoch = (targetMsg.streamEpoch ?? 1) + 1;
         targetMsg.error = undefined;
+        const repairStream = createTurnStreamDriver(streamHub, chat.id, targetMsg, DELIVERY_MODE.STREAM, true);
         broadcast({ type: WS_FRAME_TYPE.MESSAGE, chatId: chat.id, message: targetMsg });
 
         const historyBeforeMsg = projectHistoryForAgent(chat, chat.messages.slice(0, msgIndex));
@@ -505,7 +544,13 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         void (async () => {
           try {
             const repaired = await runSelfCheckAndRepair(
-              { chats, provider: options.provider, broadcast },
+              {
+                chats,
+                provider: options.provider,
+                broadcast,
+                onEmitReasoning: (delta) => repairStream.emitRepairReasoning(delta),
+                onEmitSproutReplace: (segIdx, nextSource) => repairStream.emitSproutReplace(segIdx, nextSource),
+              },
               chat,
               targetMsg,
               {
@@ -528,6 +573,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           } finally {
             targetMsg.streaming = false;
             chat.updatedAt = Date.now();
+            repairStream.complete();
             if (chats.has(chat.id)) {
               broadcast({
                 type: WS_FRAME_TYPE.DONE,
@@ -537,6 +583,9 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
                 error: targetMsg.error,
                 content: targetMsg.content,
                 reasoning: targetMsg.reasoning,
+                parts: targetMsg.parts,
+                streamSeq: targetMsg.streamSeq,
+                streamEpoch: targetMsg.streamEpoch,
                 timing: targetMsg.timing,
                 autoRepaired: targetMsg.autoRepaired,
               });
@@ -546,7 +595,11 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
           }
         })();
 
-        return jsonResponse(res, 202, { ok: true, message: targetMsg });
+        return jsonResponse(res, 202, {
+          ok: true,
+          message: targetMsg,
+          streamUrl: messageStreamRoute(chat.id, targetMsg.id),
+        });
       }
 
       const chatSurfaceOpMatch = /^\/api\/chats\/([^/]+)\/surfaces\/([^/]+)\/op$/.exec(
@@ -568,7 +621,14 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       return;
     }
 
-    res.writeHead(404, SECURITY_HEADERS).end("Not found");
+      res.writeHead(404, SECURITY_HEADERS).end("Not found");
+    } catch {
+      if (!res.headersSent && !res.writableEnded) {
+        jsonResponse(res, 500, { error: "Internal server error" });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    }
   });
 
   const wsHub = createWsHub({
@@ -599,6 +659,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
     },
     async close() {
       wsHub.close();
+      streamHub.close();
       for (const ac of activeAborts.values()) ac.abort();
       activeAborts.clear();
       await options.provider.close?.().catch(() => {});

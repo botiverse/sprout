@@ -425,21 +425,31 @@ describe("chatSync & StickToEnd", () => {
       expect(oneshotDone?.content).toContain("OneshotCard");
       expect(oneshotDone?.reasoning).toBe("Planning complete card...");
 
-      // 2. Real streaming turn: emits incremental reasoning + chunk events immediately as tokens arrive.
+      // 2. Real streaming turn: emits sequenced typed reasoning + text part deltas over HTTP SSE.
       wsEvents.length = 0;
       mode = "stream";
-      await fetch(`${url}/api/chats/${chatId}/messages`, {
+      const streamSend = (await fetch(`${url}/api/chats/${chatId}/messages`, {
         method: "POST",
         headers,
         body: JSON.stringify({ text: "stream test", delivery: "stream", designSystem: "pika" }),
-      });
-      await new Promise((r) => setTimeout(r, 90));
+      }).then((r) => r.json())) as { streamUrl: string };
+      const sseBody = await fetch(`${url}${streamSend.streamUrl}`, {
+        headers: { Authorization: "Bearer delivery-secret", Accept: "text/event-stream" },
+      }).then((r) => r.text());
 
-      const streamReasonings = wsEvents.filter((e) => e.type === "reasoning");
-      const streamChunks = wsEvents.filter((e) => e.type === "chunk") as { delta: string; offset: number }[];
-      expect(streamReasonings).toHaveLength(1);
-      expect(streamChunks.map((c) => c.delta)).toEqual(["Part 1 ", "Part 2 ", "Part 3"]);
-      expect(streamChunks.map((c) => c.offset)).toEqual([0, 7, 14]);
+      const ssePayloads = sseBody
+        .split("\n\n")
+        .map((block) => block.split("\n").find((l) => l.startsWith("data: "))?.slice(6))
+        .filter((d): d is string => Boolean(d))
+        .map((d) => JSON.parse(d) as Record<string, unknown>);
+      const reasoningDeltas = ssePayloads.filter((e) => e.type === "part.delta" && e.kind === "reasoning");
+      const textDeltas = ssePayloads.filter((e) => e.type === "part.delta" && e.kind === "text");
+      expect(reasoningDeltas).toHaveLength(1);
+      expect(reasoningDeltas[0]!.delta).toBe("Thinking live...");
+      expect(textDeltas.map((c) => c.delta)).toEqual(["Part 1 ", "Part 2 ", "Part 3"]);
+      expect(textDeltas.map((c) => c.offset)).toEqual([0, 7, 14]);
+      expect(ssePayloads.at(-1)?.type).toBe("turn.done");
+      expect(wsEvents.filter((e) => e.type === "chunk" || e.type === "reasoning")).toHaveLength(0);
     } finally {
       ws.close();
       await server.close();

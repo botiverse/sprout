@@ -99,10 +99,12 @@ export function createFreshSandbox(s: RuntimeState): Sandbox {
           if (!s.disposed) s.callbacks.onHostAction?.(action, params);
         });
       },
-      onEndEvent: () => {
+      onEndEvent: (stoppedPropagation, defaultPrevented) => {
         // Drop host `inDispatch` immediately after event handler returns, BEFORE post-handler
         // `renderTree()` + `flushEffects()` run inside `__dispatch` (defense-in-depth P0-5).
         s.inDispatch = false;
+        if (stoppedPropagation) s.lastDispatchStoppedPropagation = true;
+        if (defaultPrevented) s.lastDispatchDefaultPrevented = true;
       },
       onSharedOp: (intent) => handleGuestSharedOp(s, intent),
       onDenied: (what, origin, detail) => {

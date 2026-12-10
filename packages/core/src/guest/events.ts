@@ -24,11 +24,16 @@ const PASSIVE_EVENT_NAMES = [
   "scroll", "wheel",
 ] as const;
 
+export interface GuestEventControl {
+  onStopPropagation?: () => void;
+  onPreventDefault?: () => void;
+}
+
 export interface GuestEventHelpers {
   isAllowedEventName: (name: string) => boolean;
   isPrivilegedEventName: (name: string) => boolean;
   eventName: (propKey: string) => string | null;
-  makeEvent: (d: Record<string, any>) => Record<string, any>;
+  makeEvent: (d: Record<string, any>, control?: GuestEventControl) => Record<string, any>;
 }
 
 export function createEventHelpers(p: GuestPrimordials): GuestEventHelpers {
@@ -59,9 +64,7 @@ export function createEventHelpers(p: GuestPrimordials): GuestEventHelpers {
     return null;
   }
 
-  function noop(): void {}
-
-  function makeEvent(d: Record<string, any>): Record<string, any> {
+  function makeEvent(d: Record<string, any>, control?: GuestEventControl): Record<string, any> {
     const value = p.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined;
     const checked = p.hasOwn(d, "checked") && typeof d.checked === "boolean" ? d.checked : undefined;
     const rectLeft = p.hasOwn(d, "rectLeft") && typeof d.rectLeft === "number" && p.isFiniteNum(d.rectLeft) ? d.rectLeft : 0;
@@ -85,8 +88,18 @@ export function createEventHelpers(p: GuestPrimordials): GuestEventHelpers {
       currentTarget: target,
       value,
       checked,
-      preventDefault: noop,
-      stopPropagation: noop,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault: () => {
+        e.defaultPrevented = true;
+        control?.onPreventDefault?.();
+      },
+      stopPropagation: () => {
+        e.propagationStopped = true;
+        control?.onStopPropagation?.();
+      },
+      isDefaultPrevented: () => e.defaultPrevented === true,
+      isPropagationStopped: () => e.propagationStopped === true,
       toString: () => (value === undefined ? p.StringC(checked) : value),
     };
     const dks = p.ownKeys(d);

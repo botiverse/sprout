@@ -46,6 +46,7 @@ export function useEventDispatch(params: UseEventDispatchParams): {
     handlerId: string,
     args: readonly unknown[],
     sourceNodeId: string,
+    rawArgs?: readonly unknown[],
   ) => boolean | "queued";
   readonly handleLinkClick: (event: MouseEvent<HTMLDivElement>) => void;
 } {
@@ -66,7 +67,12 @@ export function useEventDispatch(params: UseEventDispatchParams): {
   const { getLiveRuntime, applyFrameUpdate } = settlement;
 
   const dispatchEvent = useCallback(
-    (handlerId: string, args: readonly unknown[], sourceNodeId: string): boolean | "queued" => {
+    (
+      handlerId: string,
+      args: readonly unknown[],
+      sourceNodeId: string,
+      rawArgs?: readonly unknown[],
+    ): boolean | "queued" => {
       if (effectiveReadOnly || streaming || effectiveStrictFailAfterStream) return false;
 
       setters.setRuleRejection(null);
@@ -162,6 +168,18 @@ export function useEventDispatch(params: UseEventDispatchParams): {
         refs.activeDispatchInputRef.current = null;
         refs.activeDispatchEmittedOpsRef.current = null;
         refs.activeDispatchSuppressedOpsRef.current = null;
+      }
+      if ((res.stoppedPropagation || res.defaultPrevented) && rawArgs && rawArgs.length > 0) {
+        for (const raw of rawArgs) {
+          if (!raw || typeof raw !== "object") continue;
+          const ev = raw as { stopPropagation?: () => void; preventDefault?: () => void };
+          if (res.stoppedPropagation && typeof ev.stopPropagation === "function") {
+            ev.stopPropagation();
+          }
+          if (res.defaultPrevented && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+        }
       }
       let nextFrame = res.frame;
       for (const sid of suppressedOpIds) {

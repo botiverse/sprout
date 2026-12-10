@@ -14,7 +14,7 @@ export interface GuestGlobal {
   __chatDraft?: (text: string) => void;
   __openLink?: (url: string) => void;
   __hostInvoke?: (action: string, paramsJson: string) => void;
-  __endEvent?: () => void;
+  __endEvent?: (stoppedPropagation?: number, defaultPrevented?: number) => void;
   __sharedOp?: (opJson: string) => string;
   __memoryLimit?: number;
   [key: string]: any;
@@ -154,7 +154,7 @@ export interface HostBridge {
   chatDraft?: (text: string) => void;
   openLink?: (url: string) => void;
   invoke?: (action: string, paramsJson: string) => void;
-  endEvent?: () => void;
+  endEvent?: (stoppedPropagation?: number, defaultPrevented?: number) => void;
   sharedOp?: (opJson: string) => string;
   maxNativeArrayOpLen: number;
   maxNativeStringOpLen: number;

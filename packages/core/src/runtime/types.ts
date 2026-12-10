@@ -146,6 +146,10 @@ export interface SproutRuntimeUpdateResult {
   readonly replayed?: boolean;
   /** True when the frame shown to the user was stale after eviction or revision mismatch. */
   readonly staleFrame?: boolean;
+  /** True when the guest handler invoked `e.stopPropagation()` during this dispatch. */
+  readonly stoppedPropagation?: boolean;
+  /** True when the guest handler invoked `e.preventDefault()` during this dispatch. */
+  readonly defaultPrevented?: boolean;
   readonly error?: {
     readonly code: Diagnostic["code"];
     readonly message: string;

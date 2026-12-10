@@ -28,14 +28,16 @@ import { InspectorPreviewPane } from "./InspectorPreviewPane";
 import { InspectorSourcePane } from "./InspectorSourcePane";
 import { InspectorTabsPane } from "./InspectorTabsPane";
 import { useInspectorState } from "./useInspectorState";
+import type { SubmitInspectorCardOp } from "./useInspectorState";
 import "./debug.css";
 
-export type { InspectedChatCard };
+export type { InspectedChatCard, SubmitInspectorCardOp };
 
 export interface DebugInspectorProps {
   readonly chatCards: readonly InspectedChatCard[];
   readonly selectedTargetKey: string | null;
   readonly onSelectTargetKey: (key: string) => void;
+  readonly onSubmitChatCardOp?: SubmitInspectorCardOp;
   readonly pikaTheme: PikaTheme;
   readonly themeMode: ThemeMode;
   readonly fullscreen: boolean;
@@ -46,12 +48,13 @@ export function DebugInspector({
   chatCards,
   selectedTargetKey,
   onSelectTargetKey,
+  onSubmitChatCardOp,
   pikaTheme,
   themeMode,
   fullscreen,
   onToggleFullscreen,
 }: DebugInspectorProps): ReactNode {
-  const st = useInspectorState({ chatCards, selectedTargetKey, fullscreen });
+  const st = useInspectorState({ chatCards, selectedTargetKey, fullscreen, onSubmitChatCardOp });
 
   const sourceSelectOptions = useMemo<readonly SelectMixedOption<string>[]>(() => {
     const groups: SelectMixedOption<string>[] = [];
@@ -103,7 +106,7 @@ export function DebugInspector({
     <SproutSecretVaultProvider vault={st.vault}>
       <SproutView
         ref={st.viewRef}
-        messageId={`inspect_${st.targetKey}_${st.designSystem}`}
+        messageId={st.isLiveSynced && st.targetSurfaceId ? st.targetSurfaceId : `inspect_${st.targetKey}_${st.designSystem}`}
         source={st.liveSource}
         streaming={st.effectiveStreaming}
         online={st.chaosOnline}
@@ -122,7 +125,7 @@ export function DebugInspector({
         onOpenLink={(url) => st.pushLabEvent(`host.openLink("${url}")`)}
         reducedMotion={st.reducedMotion}
         theme={themeMode}
-        label={`Live V2 · ${dsMeta.badge}${st.labFrame ? ` · ${st.labFrame.stats.nodes} nodes · rev ${st.labFrame.revision}` : ""}`}
+        label={`${st.isLiveSynced ? "Live synced" : "Local sandbox"} · ${dsMeta.badge}${st.labFrame ? ` · ${st.labFrame.stats.nodes} nodes · rev ${st.labFrame.revision}` : ""}`}
         onFrame={st.setLabFrame}
         onStaticSnapshot={st.setStaticSnap}
         onDiagnostics={st.setLabDiagnostics}
@@ -165,7 +168,7 @@ export function DebugInspector({
       }}
       onChangeSource={(next) => {
         st.stopStream();
-        st.setIsDirty(true);
+        st.setIsDirty(next !== st.targetSource);
         st.setSource(next);
       }}
     />
@@ -177,7 +180,9 @@ export function DebugInspector({
       onChangeViewportWidth={st.setViewportWidth}
       showSnapshot={st.showSnapshot}
       onToggleSnapshot={() => st.setShowSnapshot((v) => !v)}
+      canResetSnapshot={!st.isLiveSynced}
       onResetSnapshot={() => {
+        if (st.isLiveSynced) return;
         st.setStoredSnapshot(null);
         st.pushLabEvent("host: reset shared state snapshot");
       }}

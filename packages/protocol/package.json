@@ -9,6 +9,7 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./vnode": { "types": "./dist/vnode.d.ts", "default": "./dist/vnode.js" },
+    "./stream": { "types": "./dist/stream.d.ts", "default": "./dist/stream.js" },
     "./vectors/*": "./vectors/*"
   },
   "files": ["dist", "vectors"],

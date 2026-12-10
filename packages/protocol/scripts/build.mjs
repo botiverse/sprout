@@ -7,6 +7,7 @@ await build({
   entryPoints: {
     index: join(root, "src/index.ts"),
     vnode: join(root, "src/vnode.ts"),
+    stream: join(root, "src/stream.ts"),
   },
   bundle: true,
   format: "esm",

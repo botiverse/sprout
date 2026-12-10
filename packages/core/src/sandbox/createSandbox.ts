@@ -310,8 +310,10 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       }
       callbacks.onHostInvoke?.(action, params);
     });
-    bindFn(HOST_BRIDGE_GLOBAL.END_EVENT, () => {
-      callbacks.onEndEvent?.();
+    bindFn(HOST_BRIDGE_GLOBAL.END_EVENT, (stopHandle, preventHandle) => {
+      const stoppedPropagation = stopHandle ? ctx.getNumber(stopHandle) === 1 : false;
+      const defaultPrevented = preventHandle ? ctx.getNumber(preventHandle) === 1 : false;
+      callbacks.onEndEvent?.(stoppedPropagation, defaultPrevented);
     });
     bindFn(HOST_BRIDGE_GLOBAL.SHARED_OP, (jsonHandle) => {
       try {

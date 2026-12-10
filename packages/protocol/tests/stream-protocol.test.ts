@@ -156,6 +156,31 @@ describe("@sprout/protocol/stream", () => {
       surfaceId: "m8-1",
       closed: false,
     });
+
+    // Consecutive sprout cards separated by single blank lines must preserve exact segmentIndex
+    // parity with parseMessageSegments without leaking textNeedsNewline into phantom "\n" text parts.
+    const multiBlank = feedSegmenter(
+      "\n```sprout\nexport default function A() {}\n```\n\n```sprout\nexport default function B() {}\n```\n\n```sprout\nexport default function C() {}\n```",
+      [3, 7],
+      "m10",
+    );
+    expect(multiBlank.parts.map((p) => (p.kind === "sprout" ? `${p.kind}:${p.surfaceId}` : p.kind))).toEqual([
+      "sprout:m10-0",
+      "sprout:m10-1",
+      "sprout:m10-2",
+    ]);
+
+    // Trailing text after a leading-blank-line sprout block must not gain a spurious leading "\n".
+    const afterBlank = feedSegmenter("\n```sprout\nexport default function A() {}\n```\nAfter", [4], "m11");
+    expect(afterBlank.parts.map((p) => ({ kind: p.kind, content: p.content }))).toEqual([
+      { kind: "sprout", content: "export default function A() {}" },
+      { kind: "text", content: "After" },
+    ]);
+
+    // Double leading blank line before text preserves both newlines.
+    const doubleBlank = feedSegmenter("\n\nhello", [1], "m12");
+    expect(doubleBlank.parts).toHaveLength(1);
+    expect(doubleBlank.parts[0]!.content).toBe("\n\nhello");
   });
 
   it("supports reasoning + atomic part.replace + SSE round-trip across arbitrary chunk slices", () => {
@@ -247,6 +272,9 @@ describe("@sprout/protocol/stream", () => {
     }
     expect(liveLog).toHaveLength(20);
     sub1.unsubscribe();
+
+    // Fresh subscriber (afterSeq === 0) after head eviction must also see gap === true.
+    expect(buf.replay(0).gap).toBe(true);
 
     // Cursor 2 was evicted (oldest retained is seq 5) -> gap === true.
     const lateGap: number[] = [];

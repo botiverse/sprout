@@ -91,6 +91,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
   });
   const lastWsEventRef = useRef(0);
   const sseStreamsRef = useRef<Map<string, ResumableStreamHandle>>(new Map());
+  const closedSseKeysRef = useRef<Set<string>>(new Set());
 
   const authHeaders = useMemo(
     () => ({ "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }),
@@ -203,6 +204,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           reasoning?: string;
           parts?: SproutStreamPart[];
           streamSeq?: number;
+          streamEpoch?: number;
           timing?: WireMessageTiming;
           autoRepaired?: boolean;
           status?: WireMessage["status"];
@@ -256,6 +258,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
               event.autoRepaired,
               event.parts,
               event.streamSeq,
+              event.streamEpoch,
             ),
           );
         } else if (
@@ -379,16 +382,26 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     return list;
   }, [chats]);
 
+  // Clear closed-key tombstones whenever auth token changes so re-authentication can resume streams.
+  useEffect(() => {
+    closedSseKeysRef.current.clear();
+  }, [token]);
+
   // Attach one resumable HTTP SSE subscription per active streaming assistant message.
   useEffect(() => {
     const map = sseStreamsRef.current;
+    const closedKeys = closedSseKeysRef.current;
     if (!token) {
       for (const handle of map.values()) handle.close();
       map.clear();
+      closedKeys.clear();
       return;
     }
 
     const wanted = new Set(activeStreamingTargets.map((t) => t.key));
+    for (const key of [...closedKeys]) {
+      if (!wanted.has(key)) closedKeys.delete(key);
+    }
     for (const [key, handle] of map.entries()) {
       if (!wanted.has(key)) {
         handle.close();
@@ -397,7 +410,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     }
 
     for (const target of activeStreamingTargets) {
-      if (map.has(target.key)) continue;
+      if (map.has(target.key) || closedKeys.has(target.key)) continue;
       const handle = openResumableMessageStream({
         url: messageStreamRoute(target.chatId, target.messageId),
         token,
@@ -406,6 +419,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           setChats((prev) => applyChatStreamEvent(prev, target.chatId, target.messageId, ev));
         },
         onTerminal: () => {
+          closedKeys.add(target.key);
           if (map.get(target.key) === handle) {
             map.delete(target.key);
           }

@@ -52,6 +52,14 @@ export type {
   PlaygroundServerOptions,
 };
 
+function safeDecodeUriSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export function createPlaygroundServer(options: PlaygroundServerOptions): PlaygroundServer {
   const auth = createPlaygroundAuth(options.accessToken);
   const activeAborts = new Map<string, AbortController>();
@@ -261,6 +269,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
             reasoning: msg.reasoning,
             parts: msg.parts,
             streamSeq: msg.streamSeq,
+            streamEpoch: msg.streamEpoch,
             timing: msg.timing,
             autoRepaired: msg.autoRepaired,
           });
@@ -276,7 +285,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
   const staticRoot = options.staticDir ? resolve(options.staticDir) : null;
 
   const httpServer = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    try {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
     if (url.pathname === API_ROUTE.HEALTH) {
       return jsonResponse(res, 200, {
@@ -333,7 +343,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatMetaMatch = /^\/api\/chats\/([^/]+)$/.exec(url.pathname);
       if (chatMetaMatch) {
-        const chatId = decodeURIComponent(chatMetaMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatMetaMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
 
@@ -386,7 +397,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatMessagesMatch = /^\/api\/chats\/([^/]+)\/messages$/.exec(url.pathname);
       if (req.method === "POST" && chatMessagesMatch) {
-        const chatId = decodeURIComponent(chatMessagesMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatMessagesMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
         try {
@@ -454,7 +466,8 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
 
       const chatStopMatch = /^\/api\/chats\/([^/]+)\/stop$/.exec(url.pathname);
       if (req.method === "POST" && chatStopMatch) {
-        const chatId = decodeURIComponent(chatStopMatch[1]!);
+        const chatId = safeDecodeUriSegment(chatStopMatch[1]!);
+        if (chatId === null) return jsonResponse(res, 400, { error: "Invalid URL encoding" });
         activeAborts.get(chatId)?.abort();
         return jsonResponse(res, 200, { ok: true });
       }
@@ -463,8 +476,11 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         url.pathname,
       );
       if (req.method === "GET" && chatStreamMatch) {
-        const chatId = decodeURIComponent(chatStreamMatch[1]!);
-        const msgId = decodeURIComponent(chatStreamMatch[2]!);
+        const chatId = safeDecodeUriSegment(chatStreamMatch[1]!);
+        const msgId = safeDecodeUriSegment(chatStreamMatch[2]!);
+        if (chatId === null || msgId === null) {
+          return jsonResponse(res, 400, { error: "Invalid URL encoding" });
+        }
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
         const targetMsg = chat.messages.find((m) => m.id === msgId && m.role === CHAT_ROLE.ASSISTANT);
@@ -482,8 +498,11 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         url.pathname,
       );
       if (req.method === "POST" && chatRepairMatch) {
-        const chatId = decodeURIComponent(chatRepairMatch[1]!);
-        const msgId = decodeURIComponent(chatRepairMatch[2]!);
+        const chatId = safeDecodeUriSegment(chatRepairMatch[1]!);
+        const msgId = safeDecodeUriSegment(chatRepairMatch[2]!);
+        if (chatId === null || msgId === null) {
+          return jsonResponse(res, 400, { error: "Invalid URL encoding" });
+        }
         const chat = chats.get(chatId);
         if (!chat) return jsonResponse(res, 404, { error: "Chat not found" });
         if (activeAborts.has(chat.id)) {
@@ -566,6 +585,7 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
                 reasoning: targetMsg.reasoning,
                 parts: targetMsg.parts,
                 streamSeq: targetMsg.streamSeq,
+                streamEpoch: targetMsg.streamEpoch,
                 timing: targetMsg.timing,
                 autoRepaired: targetMsg.autoRepaired,
               });
@@ -601,7 +621,14 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
       return;
     }
 
-    res.writeHead(404, SECURITY_HEADERS).end("Not found");
+      res.writeHead(404, SECURITY_HEADERS).end("Not found");
+    } catch {
+      if (!res.headersSent && !res.writableEnded) {
+        jsonResponse(res, 500, { error: "Internal server error" });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    }
   });
 
   const wsHub = createWsHub({

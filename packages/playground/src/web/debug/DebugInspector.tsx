@@ -180,7 +180,9 @@ export function DebugInspector({
       onChangeViewportWidth={st.setViewportWidth}
       showSnapshot={st.showSnapshot}
       onToggleSnapshot={() => st.setShowSnapshot((v) => !v)}
+      canResetSnapshot={!st.isLiveSynced}
       onResetSnapshot={() => {
+        if (st.isLiveSynced) return;
         st.setStoredSnapshot(null);
         st.pushLabEvent("host: reset shared state snapshot");
       }}

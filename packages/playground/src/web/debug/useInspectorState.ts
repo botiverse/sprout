@@ -266,6 +266,10 @@ export function useInspectorState({
       chaosFault === "none" &&
       chaosLatencyMs === 0,
   );
+  const liveTargetKeyRef = useRef(targetKey);
+  liveTargetKeyRef.current = targetKey;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
   const effectiveStoredSnapshot = isLiveSynced ? (targetSnapshot ?? storedSnapshot) : storedSnapshot;
 
   const viewerSnapshot = useMemo(() => {
@@ -363,6 +367,7 @@ export function useInspectorState({
     (wireOp: SharedOpRequest) => {
       if (!declaration) return;
       if (isLiveSynced && resolvedTarget.surfaceId && onSubmitChatCardOp) {
+        const opTargetKey = targetKey;
         const surfaceId = resolvedTarget.surfaceId;
         const actorPreset = ACTOR_PRESETS[viewerRole];
         void onSubmitChatCardOp(
@@ -372,8 +377,11 @@ export function useInspectorState({
           designSystem,
         )
           .then((res) => {
+            if (liveTargetKeyRef.current !== opTargetKey) return;
             if (res.ok) {
-              setStoredSnapshot(res.snapshot);
+              if (!isDirtyRef.current) {
+                setStoredSnapshot(res.snapshot);
+              }
               const nextViewer = projectSnapshotForViewer(declaration.shared, res.snapshot, {
                 viewerId: actor.actorId,
                 isAuthor: actor.isAuthor,
@@ -389,6 +397,7 @@ export function useInspectorState({
             }
           })
           .catch((err) => {
+            if (liveTargetKeyRef.current !== opTargetKey) return;
             const msg = err instanceof Error ? err.message : "Network error";
             viewRef.current?.failSharedOpTransport(wireOp.opId, msg);
             pushLabEvent(`liveOp transport failed: ${msg}`);
@@ -476,6 +485,7 @@ export function useInspectorState({
       onSubmitChatCardOp,
       pushLabEvent,
       resolvedTarget.surfaceId,
+      targetKey,
       viewerRole,
     ],
   );

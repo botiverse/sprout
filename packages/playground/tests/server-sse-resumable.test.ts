@@ -4,7 +4,9 @@ import type { SproutStreamEvent } from "@sprout/protocol/stream";
 import type { ModelProvider } from "../src/server/providers";
 import { createPlaygroundServer } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
-import { applyChatStreamEvent, mergeChatsSnapshot, upsertChatMessage } from "../src/web/chat/chatSync";
+import { applyChatDone, applyChatStreamEvent, mergeChatsSnapshot, upsertChatMessage } from "../src/web/chat/chatSync";
+import { createStreamHub, createTurnStreamDriver } from "../src/server/streamHub";
+import type { ChatMessage } from "../src/server/types";
 import type { WireChat } from "../src/web/chat/chatSync";
 
 function decodeAllSse(text: string): SproutStreamEvent[] {
@@ -195,6 +197,31 @@ describe("@sprout/playground resumable HTTP SSE + typed parts", () => {
       expect(repairedMsg.streamEpoch).toBe(2);
       expect(repairedMsg.streamSeq).toBe(1);
 
+      // Stale epoch-1 WS DONE arriving after epoch-2 repair starts must NOT clobber epoch 2.
+      const staleDone = applyChatDone(
+        repairUpsert,
+        chatId,
+        sendBody.assistantMessage.id,
+        "done",
+        undefined,
+        "old epoch 1 content",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        12,
+        1,
+      );
+      const stillRepairing = staleDone[0]!.messages.find((m) => m.id === sendBody.assistantMessage.id)!;
+      expect(stillRepairing.streaming).toBe(true);
+      expect(stillRepairing.streamEpoch).toBe(2);
+
+      // Malformed percent-encoding in route returns 400 cleanly (never unhandled rejection).
+      const badEnc = await fetch(`${url}/api/chats/%E0%A4%A/messages/m1/stream`, {
+        headers: { Authorization: "Bearer sse-secret" },
+      });
+      expect(badEnc.status).toBe(400);
+
       // Reconnecting with Last-Event-ID >= turn.done seq must still emit a clean turn.done
       // so SSE clients terminate instead of looping on an empty EOF.
       const doneSeq = secondBatch.at(-1)!.seq;
@@ -279,6 +306,145 @@ describe("@sprout/playground resumable HTTP SSE + typed parts", () => {
       expect(oneshotEvents.map((e) => e.type)).toEqual(["turn.start", "turn.done"]);
       expect(oneshotEvents[1]?.type === "turn.done" ? oneshotEvents[1].content : "").toBe("Oneshot full text");
     } finally {
+      await server.close();
+    }
+  });
+
+  it("recovers cleanly from buffer head eviction via part.replace catch-up and closes active SSE responses on chat delete", async () => {
+    // 1. Eviction gap recovery with small maxBufferedEvents (16): late subscriber at afterSeq=0
+    // receives authoritative part.replace catch-up with valid surfaceId + live continuation.
+    const { EventEmitter } = await import("node:events");
+    const hub = createStreamHub({ heartbeatMs: 0, maxBufferedEvents: 16 });
+    const msg: ChatMessage = {
+      id: "m1",
+      role: "assistant",
+      content: "",
+      streaming: true,
+      status: "streaming",
+      streamEpoch: 1,
+      delivery: "stream",
+      createdAt: 1,
+    };
+    const driver = createTurnStreamDriver(hub, "c1", msg, "stream");
+    driver.pushText("```sprout\n");
+    for (let i = 0; i < 25; i += 1) {
+      driver.pushText(`const v${i} = ${i};\n`);
+    }
+    // Capture SSE output into a fake ServerResponse connecting at afterSeq=0 after eviction.
+    const fakeReq = new EventEmitter();
+    (fakeReq as unknown as { headers: Record<string, string> }).headers = {};
+    const chunks: string[] = [];
+    const fakeResEmitter = new EventEmitter();
+    const fakeRes = Object.assign(fakeResEmitter, {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {
+        return fakeRes;
+      },
+      flushHeaders() {},
+      write(chunk: string) {
+        chunks.push(chunk);
+        return true;
+      },
+      end() {
+        fakeRes.writableEnded = true;
+        fakeResEmitter.emit("close");
+        return fakeRes;
+      },
+    });
+    hub.serveSseStream(
+      fakeReq as unknown as import("node:http").IncomingMessage,
+      fakeRes as unknown as import("node:http").ServerResponse,
+      { chatId: "c1", messageId: "m1", message: msg },
+    );
+    // Stream final line and close turn.
+    driver.pushText("export default function Done() { return <div />; }\n```");
+    driver.finishLiveContent();
+    msg.content = msg.parts?.map((p) => p.content).join("") ?? "";
+    msg.streaming = false;
+    msg.status = "done";
+    driver.complete();
+
+    const recovered = decodeAllSse(chunks.join(""));
+    expect(recovered.some((e) => e.type === "part.replace" && e.kind === "sprout" && e.surfaceId === "m1-0")).toBe(true);
+    let clientChats: WireChat[] = [
+      {
+        id: "c1",
+        title: "Gap test",
+        designSystem: "pika",
+        messages: [{ ...msg, content: "", parts: [], streaming: true, status: "streaming", streamSeq: 0 }],
+        cardSnapshots: {},
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    for (const ev of recovered) {
+      clientChats = applyChatStreamEvent(clientChats, "c1", "m1", ev);
+    }
+    const finalPart = clientChats[0]!.messages[0]!.parts?.find((p) => p.kind === "sprout");
+    expect(finalPart).toMatchObject({ kind: "sprout", surfaceId: "m1-0", closed: true });
+    expect(finalPart?.content).toContain("const v0 = 0;");
+    expect(finalPart?.content).toContain("const v24 = 24;");
+    expect(finalPart?.content).toContain("export default function Done()");
+    hub.close();
+
+    // 2. Active SSE response must close promptly when chat is deleted mid-turn.
+    let release!: () => void;
+    const hold = new Promise<void>((r) => {
+      release = r;
+    });
+    const server = createPlaygroundServer({
+      provider: {
+        name: "oar:antigravity",
+        model: "gemini-4-neon",
+        async runTurn(ctx) {
+          ctx.onChunk("working...");
+          await hold;
+          if (ctx.signal.aborted) return;
+          ctx.onChunk("never");
+        },
+      },
+      accessToken: "del-secret",
+      wsHeartbeatMs: 50,
+      autoRepair: false,
+    });
+    const { url } = await server.listen(0);
+    const headers = { Authorization: "Bearer del-secret", "Content-Type": "application/json" };
+    try {
+      const state = (await fetch(`${url}/api/state`, { headers }).then((r) => r.json())) as { chats: ChatThread[] };
+      const chatId = state.chats[0]!.id;
+      const send = (await fetch(`${url}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "hold open", delivery: "stream", designSystem: "pika" }),
+      }).then((r) => r.json())) as { streamUrl: string };
+
+      const sseRes = await fetch(`${url}${send.streamUrl}`, {
+        headers: { Authorization: "Bearer del-secret", Accept: "text/event-stream" },
+      });
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      await reader.read(); // Read initial frame/comment
+
+      // Delete chat while SSE stream is open: server must end the SSE response immediately!
+      const del = await fetch(`${url}/api/chats/${chatId}`, { method: "DELETE", headers });
+      expect(del.status).toBe(200);
+      release();
+
+      // Drain remaining stream — must reach EOF quickly (not hang on keepalives).
+      let eof = false;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const { done } = await reader.read();
+        if (done) {
+          eof = true;
+          break;
+        }
+      }
+      reader.releaseLock();
+      expect(eof).toBe(true);
+    } finally {
+      release();
       await server.close();
     }
   });

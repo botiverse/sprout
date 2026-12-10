@@ -68,24 +68,30 @@ export function openResumableMessageStream(
         signal: ac.signal,
       });
 
-      if (closed || terminal) return;
+      if (closed || terminal) {
+        void res.body?.cancel();
+        return;
+      }
       if (res.status === 401 || res.status === 404) {
+        void res.body?.cancel();
         terminal = true;
         onTerminal?.();
         return;
       }
-      if (!res.ok || !res.body) {
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.ok || !res.body || !contentType.toLowerCase().includes("text/event-stream")) {
+        void res.body?.cancel();
         scheduleReconnect();
         return;
       }
 
-      attempt = 0;
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       const parser = new SseLineParser();
 
       const handleDecoded = (ev: SproutStreamEvent | null) => {
-        if (!ev || closed) return;
+        if (!ev || closed || terminal) return;
+        attempt = 0;
         if (ev.seq <= lastSeq && ev.type !== SPROUT_STREAM_EVENT_TYPE.TURN_DONE) {
           return;
         }
@@ -102,6 +108,7 @@ export function openResumableMessageStream(
           const { done, value } = await reader.read();
           if (done) break;
           const text = decoder.decode(value, { stream: true });
+          if (text.includes(":")) attempt = 0;
           for (const frame of parser.push(text)) {
             handleDecoded(decodeSseSproutEvent(frame));
             if (closed || terminal) break;
@@ -112,10 +119,12 @@ export function openResumableMessageStream(
           if (flushed) {
             for (const frame of parser.push(flushed)) {
               handleDecoded(decodeSseSproutEvent(frame));
+              if (closed || terminal) break;
             }
           }
           for (const frame of parser.finish()) {
             handleDecoded(decodeSseSproutEvent(frame));
+            if (closed || terminal) break;
           }
         }
       } finally {

@@ -72,7 +72,7 @@ export function createResumableStreamBuffer(
 
   const replay = (afterSeq: number): { readonly events: readonly SproutStreamEvent[]; readonly gap: boolean } => {
     const safeAfter = Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
-    const gap = events.length > 0 && safeAfter > 0 && safeAfter + 1 < firstBufferedSeq;
+    const gap = events.length > 0 && safeAfter + 1 < firstBufferedSeq;
     const missed = events.filter((e) => e.seq > safeAfter);
     return { events: missed, gap };
   };

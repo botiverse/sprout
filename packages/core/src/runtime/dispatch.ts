@@ -213,6 +213,8 @@ export function executeDispatch(
         declaration: s.currentDeclaration,
         replayed: false,
         error,
+        ...(s.lastDispatchStoppedPropagation ? { stoppedPropagation: true } : {}),
+        ...(s.lastDispatchDefaultPrevented ? { defaultPrevented: true } : {}),
         diagnostics: [
           ...s.compileDiagnostics,
           ...preErrorDiags,

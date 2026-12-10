@@ -433,4 +433,45 @@ describe("@sprout/react hardening: strict compile lock, thin-passthrough registr
     expect(el.querySelector('[data-testid="selected"]')?.textContent).toBe("none");
     expect(el.querySelector('[data-testid="outer-count"]')?.textContent).toBe("1");
   });
+
+  it("still stops DOM bubbling when a guest click handler calls e.stopPropagation() and then throws", async () => {
+    const { root, el } = makeMount();
+    const source = `
+      export default function ThrowingInnerCard() {
+        const [outerClicks, setOuterClicks] = useState(0);
+        return (
+          <div data-testid="outer-row" onClick={() => setOuterClicks((n) => n + 1)}>
+            <span data-testid="outer-count">{outerClicks}</span>
+            <button
+              type="button"
+              data-testid="inner-throw"
+              onClick={(e) => {
+                e.stopPropagation();
+                throw new Error("boom after stopPropagation");
+              }}
+            >
+              Boom
+            </button>
+          </div>
+        );
+      }
+    `;
+    await act(async () => {
+      root.render(
+        <SproutView
+          messageId="throwing-stop-prop"
+          source={source}
+          actor={AUTHOR}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+        />,
+      );
+    });
+    await flushBase();
+
+    await act(async () => {
+      (el.querySelector('[data-testid="inner-throw"]') as HTMLButtonElement).click();
+    });
+    expect(el.querySelector('[data-testid="outer-count"]')?.textContent).toBe("0");
+  });
 });

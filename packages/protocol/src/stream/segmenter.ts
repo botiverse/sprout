@@ -279,6 +279,7 @@ export class StreamSegmenter {
   }
 
   private closeActiveText(out: SproutStreamEventPayload[]): void {
+    this.textNeedsNewline = false;
     if (!this.activeText) return;
     this.activeText.closed = true;
     out.push({
@@ -288,7 +289,6 @@ export class StreamSegmenter {
       closed: true,
     } satisfies PartEndEventPayload);
     this.activeText = null;
-    this.textNeedsNewline = false;
     this.segmentIndex += 1;
   }
 
@@ -422,14 +422,12 @@ export class StreamSegmenter {
 
   private appendFullTextLine(fullLine: string, out: SproutStreamEventPayload[]): void {
     if (!this.activeText && fullLine.length === 0) {
-      // Preserve leading blank lines as text once any non-empty content exists, matching
-      // parseMessageSegments which splits by "\n" and joins textLines.
-      const prefix = this.textNeedsNewline ? "\n" : "";
-      if (prefix) {
-        this.emitTextDelta(prefix, out);
-      } else {
-        this.textNeedsNewline = true;
+      // Preserve leading blank lines as text once multiple consecutive blank lines or non-empty
+      // content exist, matching parseMessageSegments which splits by "\n" and skips empty joins.
+      if (this.textNeedsNewline) {
+        this.emitTextDelta("\n", out);
       }
+      this.textNeedsNewline = true;
       return;
     }
     const prefix = this.textNeedsNewline ? "\n" : "";

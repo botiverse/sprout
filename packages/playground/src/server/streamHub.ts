@@ -33,6 +33,8 @@ export interface StreamHubOptions {
   readonly heartbeatMs?: number;
   /** How long finished turn buffers stay replayable in memory. Default 5 minutes. */
   readonly finishedTtlMs?: number;
+  /** Maximum events kept per stream buffer before head eviction (default 20_000). */
+  readonly maxBufferedEvents?: number;
 }
 
 export interface StreamHub {
@@ -60,10 +62,35 @@ function streamKey(chatId: string, messageId: string): string {
 export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
   const heartbeatMs = options.heartbeatMs ?? 15_000;
   const finishedTtlMs = options.finishedTtlMs ?? DEFAULT_FINISHED_STREAM_TTL_MS;
+  const maxBufferedEvents = options.maxBufferedEvents;
 
   const buffers = new Map<string, ResumableStreamBuffer>();
   const evictTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const activeResponses = new Set<ServerResponse>();
+  const activeFinishers = new Map<string, Set<() => void>>();
+
+  const registerFinisher = (key: string, finish: () => void) => {
+    let set = activeFinishers.get(key);
+    if (!set) {
+      set = new Set();
+      activeFinishers.set(key, set);
+    }
+    set.add(finish);
+  };
+
+  const unregisterFinisher = (key: string, finish: () => void) => {
+    const set = activeFinishers.get(key);
+    if (!set) return;
+    set.delete(finish);
+    if (set.size === 0) activeFinishers.delete(key);
+  };
+
+  const closeKeyResponses = (key: string) => {
+    const set = activeFinishers.get(key);
+    if (!set) return;
+    for (const finish of [...set]) {
+      finish();
+    }
+  };
 
   const clearEvictTimer = (key: string) => {
     const t = evictTimers.get(key);
@@ -76,20 +103,20 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
   const open = (chatId: string, messageId: string): ResumableStreamBuffer => {
     const key = streamKey(chatId, messageId);
     clearEvictTimer(key);
+    closeKeyResponses(key);
     buffers.get(key)?.close();
-    const buf = createResumableStreamBuffer(key);
+    const buf = createResumableStreamBuffer(key, maxBufferedEvents ? { maxEvents: maxBufferedEvents } : undefined);
     buffers.set(key, buf);
     return buf;
   };
 
   const scheduleEviction = (chatId: string, messageId: string, buffer: ResumableStreamBuffer) => {
     const key = streamKey(chatId, messageId);
+    if (buffers.get(key) !== buffer) return;
     clearEvictTimer(key);
     if (finishedTtlMs <= 0) {
-      if (buffers.get(key) === buffer) {
-        buffer.close();
-        buffers.delete(key);
-      }
+      buffer.close();
+      buffers.delete(key);
       return;
     }
     const timer = setTimeout(() => {
@@ -105,6 +132,11 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
 
   const deleteChat = (chatId: string) => {
     const prefix = `${chatId}:`;
+    for (const key of [...activeFinishers.keys()]) {
+      if (key.startsWith(prefix)) {
+        closeKeyResponses(key);
+      }
+    }
     for (const [key, buf] of buffers.entries()) {
       if (key.startsWith(prefix)) {
         clearEvictTimer(key);
@@ -128,7 +160,6 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
       "X-Accel-Buffering": "no",
     });
     res.flushHeaders?.();
-    activeResponses.add(res);
 
     let ended = false;
     let keepalive: ReturnType<typeof setInterval> | null = null;
@@ -140,18 +171,20 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
         keepalive = null;
       }
       unsubscribe();
-      activeResponses.delete(res);
+      unregisterFinisher(key, finishResponse);
     };
 
     const finishResponse = () => {
       if (ended) return;
       ended = true;
       cleanup();
-      if (!res.writableEnded) res.end();
+      if (!res.writableEnded && !res.destroyed) res.end();
     };
 
+    registerFinisher(key, finishResponse);
+
     const writeEvent = (ev: SproutStreamEvent) => {
-      if (ended || res.writableEnded) return;
+      if (ended || res.writableEnded || res.destroyed) return;
       res.write(formatSseEvent(ev));
       if (ev.type === SPROUT_STREAM_EVENT_TYPE.TURN_DONE) {
         finishResponse();
@@ -186,22 +219,64 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
       return;
     }
 
-    const sub = buf.subscribe(afterSeq, writeEvent);
-    unsubscribe = sub.unsubscribe;
-    if (sub.alreadyTerminal || ended) {
-      // If the client connected with afterSeq >= buf.lastSeq after turn.done was already emitted,
-      // replay yielded 0 frames; emit a synthetic terminal frame so the client converges cleanly
-      // instead of treating an empty EOF as a dropped connection.
-      if (!ended) emitSyntheticDone();
-      else finishResponse();
-      return;
+    const probe = buf.replay(afterSeq);
+    if (probe.gap) {
+      if (buf.isTerminal) {
+        emitSyntheticDone();
+        return;
+      }
+      // Head eviction dropped earlier events (e.g. part.start / early deltas).
+      // Emit authoritative part.replace catch-up frames from `message.parts` up to `snapSeq`
+      // with strictly increasing sequence IDs, then subscribe strictly AFTER `snapSeq`.
+      const snapSeq = buf.lastSeq;
+      const snapParts = message.parts ? [...message.parts] : [];
+      const count = snapParts.length;
+      if (count > 0) {
+        const startSeq = Math.max(afterSeq + 1, snapSeq - count + 1);
+        for (let i = 0; i < count; i += 1) {
+          const part = snapParts[i]!;
+          const seq = Math.min(snapSeq, startSeq + i);
+          writeEvent({
+            seq,
+            streamId: key,
+            type: SPROUT_STREAM_EVENT_TYPE.PART_REPLACE,
+            partId: part.partId,
+            kind: part.kind,
+            ...(part.kind === SPROUT_STREAM_PART_KIND.SPROUT
+              ? { surfaceId: part.surfaceId, segmentIndex: part.segmentIndex }
+              : {}),
+            content: part.content,
+            closed: part.closed,
+          });
+        }
+      }
+      const subAfterGap = buf.subscribe(snapSeq, writeEvent);
+      unsubscribe = subAfterGap.unsubscribe;
+      if (subAfterGap.alreadyTerminal || ended) {
+        if (!ended) emitSyntheticDone();
+        else finishResponse();
+        return;
+      }
+    } else {
+      const sub = buf.subscribe(afterSeq, writeEvent);
+      unsubscribe = sub.unsubscribe;
+      if (sub.alreadyTerminal || ended) {
+        // If the client connected with afterSeq >= buf.lastSeq after turn.done was already emitted,
+        // replay yielded 0 frames; emit a synthetic terminal frame so the client converges cleanly
+        // instead of treating an empty EOF as a dropped connection.
+        if (!ended) emitSyntheticDone();
+        else finishResponse();
+        return;
+      }
     }
 
     // Initial comment flushes proxy buffers immediately during silent thinking periods.
-    res.write(formatSseComment("connected"));
+    if (!ended && !res.writableEnded && !res.destroyed) {
+      res.write(formatSseComment("connected"));
+    }
     if (heartbeatMs > 0) {
       keepalive = setInterval(() => {
-        if (ended || res.writableEnded) {
+        if (ended || res.writableEnded || res.destroyed) {
           cleanup();
           return;
         }
@@ -214,12 +289,12 @@ export function createStreamHub(options: StreamHubOptions = {}): StreamHub {
   const close = () => {
     for (const timer of evictTimers.values()) clearTimeout(timer);
     evictTimers.clear();
+    for (const key of [...activeFinishers.keys()]) {
+      closeKeyResponses(key);
+    }
+    activeFinishers.clear();
     for (const buf of buffers.values()) buf.close();
     buffers.clear();
-    for (const res of activeResponses) {
-      if (!res.writableEnded) res.end();
-    }
-    activeResponses.clear();
   };
 
   return {

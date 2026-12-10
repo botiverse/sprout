@@ -9,6 +9,7 @@ export interface InspectorPreviewPaneProps {
   readonly onChangeViewportWidth: (next: string) => void;
   readonly showSnapshot: boolean;
   readonly onToggleSnapshot: () => void;
+  readonly canResetSnapshot: boolean;
   readonly onResetSnapshot: () => void;
   readonly designSystem: DesignSystemId;
   readonly renderedLiveNode: ReactNode;
@@ -21,6 +22,7 @@ export function InspectorPreviewPane({
   onChangeViewportWidth,
   showSnapshot,
   onToggleSnapshot,
+  canResetSnapshot,
   onResetSnapshot,
   designSystem,
   renderedLiveNode,
@@ -53,12 +55,20 @@ export function InspectorPreviewPane({
             Snapshot
           </Button>
         </Tooltip>
-        <Tooltip content="Reset shared state snapshot" placement="bottom">
+        <Tooltip
+          content={
+            canResetSnapshot
+              ? "Reset local shared state snapshot"
+              : "Live synced with chat card (edit source or enable chaos to reset local sandbox)"
+          }
+          placement="bottom"
+        >
           <Button
             attrType="button"
             quaternary
             circle
             size="tiny"
+            disabled={!canResetSnapshot}
             aria-label="Reset shared state"
             icon={<ResetIcon size={13} />}
             onClick={onResetSnapshot}

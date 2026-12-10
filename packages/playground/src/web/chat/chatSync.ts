@@ -116,6 +116,13 @@ function sameParts(a?: readonly SproutStreamPart[], b?: readonly SproutStreamPar
     if (pa.kind !== pb.kind || pa.partId !== pb.partId || pa.content !== pb.content || pa.closed !== pb.closed) {
       return false;
     }
+    if (
+      pa.kind === "sprout" &&
+      pb.kind === "sprout" &&
+      (pa.surfaceId !== pb.surfaceId || pa.segmentIndex !== pb.segmentIndex)
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -291,10 +298,14 @@ export function applyDone(
   autoRepaired?: boolean,
   parts?: readonly SproutStreamPart[],
   streamSeq?: number,
+  streamEpoch?: number,
 ): WireMessage[] {
   const idx = prev.findIndex((m) => m.id === id);
   if (idx === -1) return prev as WireMessage[];
   const held = prev[idx]!;
+  if (typeof streamEpoch === "number" && streamEpoch < (held.streamEpoch ?? 1)) {
+    return prev as WireMessage[];
+  }
   const next: WireMessage = {
     ...held,
     streaming: false,
@@ -306,6 +317,7 @@ export function applyDone(
       : {}),
     ...(Array.isArray(parts) ? { parts: [...parts] } : {}),
     ...(typeof streamSeq === "number" ? { streamSeq: Math.max(held.streamSeq ?? 0, streamSeq) } : {}),
+    ...(typeof streamEpoch === "number" ? { streamEpoch: Math.max(held.streamEpoch ?? 1, streamEpoch) } : {}),
     ...(timing ? { timing } : {}),
     ...(autoRepaired !== undefined ? { autoRepaired } : {}),
   };
@@ -541,6 +553,7 @@ export function applyChatDone(
   autoRepaired?: boolean,
   parts?: readonly SproutStreamPart[],
   streamSeq?: number,
+  streamEpoch?: number,
 ): WireChat[] {
   const idx = prev.findIndex((c) => c.id === chatId);
   if (idx === -1) return prev as WireChat[];
@@ -556,6 +569,7 @@ export function applyChatDone(
     autoRepaired,
     parts,
     streamSeq,
+    streamEpoch,
   );
   if (nextMessages === held.messages) return prev as WireChat[];
   const out = [...prev];

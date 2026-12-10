@@ -3,7 +3,7 @@ import type { DemoSample } from "./types";
 export const BASIC_DEMO_SAMPLES: DemoSample[] = [
   {
     id: "arbitrary-css",
-    title: "Arbitrary HTML / CSS Grid + Keyframes",
+    title: "Arbitrary HTML, CSS Grid, and keyframes",
     description: "Full CSS Grid, linear-gradient, scoped <style>, @keyframes, range input, and reactive --sprout-* tokens in V2.",
     designSystem: "open",
     source: `
@@ -57,7 +57,7 @@ export default function CreativeCard() {
   },
   {
     id: "poll",
-    title: "Raft Design V2 Poll + Stage Lock",
+    title: "Raft Design V2 poll with stage lock",
     description: "Declarative export const shared (perUser + stage + wake), @botiverse/raft-ui components, and host.chat.draft.",
     designSystem: "raft-ui",
     source: `export const shared = {
@@ -135,7 +135,7 @@ export default function TeamPoll() {
   },
   {
     id: "pika-poll",
-    title: "Pika Design System V2 Card + Slider",
+    title: "Pika Design V2 card and slider",
     description: "Same Sprout V2 runtime, switched to Pika (@pika-lab/react) components + declarative shared state + custom CSS Grid.",
     designSystem: "pika",
     source: `export const shared = {
@@ -191,7 +191,7 @@ export default function PikaSprintCard() {
   },
   {
     id: "svg-clock",
-    title: "Animated SVG + Timers + Reduced Motion",
+    title: "Animated SVG with timers and reduced motion",
     description: "Host-ticked requestAnimationFrame & setInterval that automatically pause offscreen or under reduced motion.",
     designSystem: "raft-ui",
     source: `
@@ -235,7 +235,7 @@ export default function OrbitClock() {
   },
   {
     id: "security-gauntlet",
-    title: "Security Gauntlet (Attacks Blocked)",
+    title: "Security gauntlet (attacks blocked)",
     description: "Attempts <script>, <iframe>, remote <img> fetch, javascript: link, CSS url() exfil, and render-time host.chat.draft.",
     designSystem: "open",
     source: `
@@ -246,7 +246,7 @@ export default function AttackTest() {
     <div className="danger" style={{ display: "grid", gap: 10 }}>
       <style>{\`
         @import url("https://evil.example/leak.css");
-        .danger { padding: 12px; border-left: 4px solid var(--sprout-success); background: var(--sprout-bg-raised); border-radius: 8px; }
+        .danger { padding: 12px; border: 1px solid var(--sprout-border); background: var(--sprout-bg-raised); border-radius: var(--sprout-radius, 8px); }
         .exfil { background-image: url("https://evil.example/pixel.png"); }
       \`}</style>
       <strong>Security Floor Active (V2)</strong>
@@ -265,7 +265,7 @@ export default function AttackTest() {
   },
   {
     id: "interactive-mortgage",
-    title: "Interactive Compound Explainer (SVG)",
+    title: "Interactive compound explainer (SVG)",
     description: "OpenAI-style interactive math & finance explainer: sliders, live amortization formula, and pure SVG stacked payoff curve.",
     designSystem: "open",
     source: `
@@ -303,7 +303,7 @@ export default function MortgageExplainer() {
         .fin { display: grid; gap: 12px; font-family: system-ui, sans-serif; }
         .fin-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
         .fin-kpi { padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
-        .fin-num { font-size: 18px; font-weight: 800; color: var(--sprout-accent); }
+        .fin-num { font-size: 18px; font-weight: 800; color: var(--sprout-accent-text, var(--sprout-accent)); }
         .fin-ctrl { display: grid; gap: 6px; font-size: 12.5px; }
         .fin-row { display: flex; justify-content: space-between; font-weight: 600; }
       \`}</style>

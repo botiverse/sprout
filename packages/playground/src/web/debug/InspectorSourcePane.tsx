@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Button, ScrollAreaTextarea, Tag } from "@pika-lab/react";
+import { Button, ScrollAreaTextarea, Tag, Tooltip } from "@pika-lab/react";
 import { PlayIcon, ResetIcon, StopIcon } from "../chat/icons";
 
 export interface InspectorSourcePaneProps {
@@ -36,26 +36,30 @@ export function InspectorSourcePane({
   return (
     <div className="dbg-editor-pane">
       <div className="dbg-editor-toolbar">
-        <Button
-          attrType="button"
-          type={isStreaming ? "warning" : "primary"}
-          secondary={!isStreaming}
-          size="tiny"
-          title="Locally step through this static source to inspect tolerant streaming compilation (live chat always uses real model streaming)."
-          icon={isStreaming ? <StopIcon size={12} /> : <PlayIcon size={12} />}
-          onClick={isStreaming ? onStopStream : onStartStream}
+        <Tooltip
+          content="Step through this source locally to inspect tolerant streaming compilation."
+          placement="bottom"
         >
-          {isStreaming ? `Stop (${streamLen}/${source.length})` : "Simulate stream"}
-        </Button>
-        <Button attrType="button" quaternary size="tiny" onClick={onTogglePace}>
-          Pace: {streamPaceMs === 80 ? "Slow (80ms)" : "Fast (24ms)"}
+          <Button
+            attrType="button"
+            type={isStreaming ? "warning" : "default"}
+            secondary={isStreaming}
+            size="small"
+            icon={isStreaming ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+            onClick={isStreaming ? onStopStream : onStartStream}
+          >
+            {isStreaming ? `Stop (${streamLen}/${source.length})` : "Simulate stream"}
+          </Button>
+        </Tooltip>
+        <Button attrType="button" quaternary size="small" onClick={onTogglePace}>
+          Pace: {streamPaceMs === 80 ? "slow (80 ms)" : "fast (24 ms)"}
         </Button>
         {isDirty ? (
           <Button
             attrType="button"
             quaternary
-            size="tiny"
-            icon={<ResetIcon size={12} />}
+            size="small"
+            icon={<ResetIcon size={14} />}
             onClick={onRevertEdits}
           >
             Revert edits

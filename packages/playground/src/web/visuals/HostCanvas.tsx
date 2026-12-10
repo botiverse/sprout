@@ -100,7 +100,7 @@ export function HostCanvas({
       data-sprout-canvas="true"
       data-draw-count={opsCount}
       role="img"
-      aria-label={ariaLabel ?? "Interactive Canvas"}
+      aria-label={ariaLabel ?? "Interactive canvas"}
       onPointerDown={readOnly ? undefined : onPointerDown}
       onPointerMove={readOnly ? undefined : onPointerMove}
       onPointerUp={readOnly ? undefined : onPointerUp}
@@ -111,8 +111,8 @@ export function HostCanvas({
         width: "100%",
         height: "auto",
         aspectRatio: `${safeW} / ${safeH}`,
-        borderRadius: 10,
-        border: "1px solid var(--sprout-border, rgba(148, 163, 184, 0.25))",
+        borderRadius: "var(--p-common-border-radius, 8px)",
+        border: "1px solid var(--sprout-border, var(--pw-alias-border-neutral))",
         touchAction: "none",
         cursor: onPointerDown || onClick ? "crosshair" : "default",
         ...style,

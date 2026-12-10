@@ -3,7 +3,7 @@ import type { DemoSample } from "./types";
 export const RICH_DEMO_SAMPLES: DemoSample[] = [
   {
     id: "host-secret-vault",
-    title: "Encrypted Secret Vault (<HostSecretInput>)",
+    title: "Encrypted secret vault (<HostSecretInput>)",
     description: "Trusted-native secret input slot: plaintext never enters QuickJS and seals directly via WebCrypto P-256 ECDH-ES + AES-256-GCM.",
     designSystem: "raft-ui",
     source: `
@@ -53,7 +53,7 @@ export default function SecretVaultCard() {
   },
   {
     id: "kaze-skills",
-    title: "Kaze Skill Recommendation Card",
+    title: "Kaze skill recommendation card",
     description: "Real-world agent skill recommendation card reporting live enabled skills via Same-Source Semantic View.",
     designSystem: "open",
     source: `
@@ -103,7 +103,7 @@ export default function SkillRecommendations() {
   },
   {
     id: "echarts-dashboard",
-    title: "Host <ECharts> Interactive Revenue Dashboard",
+    title: "Interactive revenue dashboard (<ECharts>)",
     description: "Real Apache ECharts host component with dark/light theme sync, Same-Source Semantic View, and host.invoke actions.",
     designSystem: "pika",
     source: `
@@ -176,7 +176,7 @@ export default function QuarterlyChart() {
   },
   {
     id: "canvas-sketchpad",
-    title: "Host <Canvas> Interactive Drawing & Trails",
+    title: "Interactive drawing and trails (<Canvas>)",
     description: "Controlled HTML5 <Canvas> with pointer drag drawing, brush slider, palette, and trailAlpha particle mode.",
     designSystem: "pika",
     source: `
@@ -261,7 +261,7 @@ export default function CanvasPad() {
   },
   {
     id: "mermaid-architecture",
-    title: "Host <Mermaid> Diagram Switcher",
+    title: "Diagram switcher (<Mermaid>)",
     description: "Real Mermaid strict-mode SVG renderer synced live with dark/light mode.",
     designSystem: "pika",
     source: `
@@ -300,7 +300,7 @@ export default function ArchitectureDiagram() {
   },
   {
     id: "multicdn-d3-dayjs",
-    title: "Multi-CDN Import (dayjs + d3-scale + d3-shape)",
+    title: "Multi-CDN imports (dayjs + d3)",
     description: "Real ES imports prefetched from esm.sh / jsDelivr / unpkg into QuickJS with SES-safe prototype overrides.",
     designSystem: "pika",
     source: `import dayjs from "dayjs@1.11.13";

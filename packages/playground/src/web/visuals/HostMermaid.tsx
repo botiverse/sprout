@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { ScrollArea } from "@pika-lab/react";
+import { Banner, ScrollArea } from "@pika-lab/react";
 import { clampNum, useSproutVisualDarkMode } from "./theme";
 
 type MermaidModule = typeof import("mermaid");
@@ -60,11 +60,15 @@ export function HostMermaid({
       .then(async (mod) => {
         if (cancelled) return;
         const mmd = mod.default;
+        const computedFont =
+          typeof document !== "undefined"
+            ? getComputedStyle(document.documentElement).getPropertyValue("--p-font-sans").trim()
+            : "";
         mmd.initialize({
           startOnLoad: false,
           securityLevel: "strict",
           theme: dark ? "dark" : "default",
-          fontFamily: "system-ui, -apple-system, sans-serif",
+          fontFamily: computedFont || "system-ui, -apple-system, sans-serif",
         });
         const renderId = `${safeId}_${dark ? "d" : "l"}_${Date.now().toString(36)}`;
         const { svg } = await mmd.render(renderId, diagramText);
@@ -101,13 +105,13 @@ export function HostMermaid({
   const diagramBody = (
     <>
       {!diagramText ? (
-        <div style={{ fontSize: 12, color: "var(--sprout-fg-muted, #71717a)" }}>
+        <div style={{ fontSize: "var(--p-font-size-3, 12px)", color: "var(--sprout-fg-muted, var(--pw-alias-label-secondary))" }}>
           Mermaid requires a diagram definition via <code>code</code> prop or text child.
         </div>
       ) : errMsg ? (
-        <div style={{ fontSize: 12, color: "var(--sprout-danger, #d03050)", whiteSpace: "pre-wrap" }}>
-          Mermaid syntax error: {errMsg}
-        </div>
+        <Banner type="error" bordered title="Diagram syntax error">
+          {errMsg}
+        </Banner>
       ) : null}
       <div
         ref={svgHostRef}
@@ -131,10 +135,10 @@ export function HostMermaid({
       style={{
         width: "100%",
         minWidth: 0,
-        padding: "10px 12px",
-        borderRadius: 10,
-        border: "1px solid var(--sprout-border, rgba(148, 163, 184, 0.25))",
-        background: "var(--sprout-bg-raised, rgba(148, 163, 184, 0.06))",
+        padding: "12px",
+        borderRadius: "var(--p-common-border-radius, 8px)",
+        border: "1px solid var(--sprout-border, var(--pw-alias-border-neutral))",
+        background: "var(--sprout-bg-raised, var(--pw-alias-surface-neutral))",
         ...style,
       }}
     >

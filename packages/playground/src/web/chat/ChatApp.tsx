@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { ConfigProvider, SegmentedControl, Split, SplitHandle, SplitPanel, Toaster } from "@pika-lab/react";
+import { ConfigProvider, Modal, SegmentedControl, Split, SplitHandle, SplitPanel, Toaster, toast } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
 import { CHAT_ROLE, DESIGN_SYSTEM_ID, MESSAGE_STATUS, STORAGE_KEY, UI_MODE } from "../../shared/constants";
 import { parseMessageSegments } from "../../shared/parseMessage";
@@ -52,10 +52,28 @@ export function ChatApp({
   const [focusSeq, setFocusSeq] = useState(0);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState("");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return sessionStorage.getItem(STORAGE_KEY.SIDEBAR_COLLAPSED) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const updateSidebarCollapsed = (next: boolean | ((prev: boolean) => boolean)) => {
+    setSidebarCollapsed((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      try {
+        sessionStorage.setItem(STORAGE_KEY.SIDEBAR_COLLAPSED, resolved ? "1" : "0");
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return resolved;
+    });
+  };
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [pendingDeleteChat, setPendingDeleteChat] = useState<{ id: string; title: string } | null>(null);
   const [inspectorFullscreen, setInspectorFullscreen] = useState(false);
-  const [compactDebugPane, setCompactDebugPane] = useState<"chat" | "inspector">("inspector");
+  const [compactDebugPane, setCompactDebugPane] = useState<"chat" | "inspector">("chat");
   const [inspectedTargetKey, setInspectedTargetKey] = useState<string | null>(null);
   const [dualViewer, setDualViewer] = useState(false);
   const [matePreset, setMatePreset] = useState<"member" | "guest" | "agent">("member");
@@ -164,16 +182,29 @@ export function ChatApp({
   }, [activeChatId]);
 
   useEffect(() => {
-    if (!isDesktop) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setSidebarCollapsed((prev) => !prev);
+      if (isDesktop && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === "b" || key === "\\") {
+          e.preventDefault();
+          updateSidebarCollapsed((prev) => !prev);
+          return;
+        }
+      }
+      if (
+        e.key === "Escape" &&
+        inspectorFullscreen &&
+        !editingTitle &&
+        !pendingDeleteChat &&
+        !mobileMenuOpen &&
+        !e.defaultPrevented
+      ) {
+        setInspectorFullscreen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isDesktop]);
+  }, [editingTitle, inspectorFullscreen, isDesktop, mobileMenuOpen, pendingDeleteChat]);
 
   const handleNewChat = async () => {
     const inheritModelId =
@@ -194,13 +225,20 @@ export function ChatApp({
     setFocusSeq((n) => n + 1);
   };
 
-  const handleDeleteChat = async (chatId: string) => {
+  const requestDeleteChat = (chatId: string) => {
+    const target = client.chats.find((c) => c.id === chatId);
+    setPendingDeleteChat({ id: chatId, title: target?.title ?? "this chat" });
+  };
+
+  const handleDeleteChat = async (chatId: string): Promise<boolean> => {
     const remaining = client.chats.filter((c) => c.id !== chatId);
     const res = await client.deleteChat(chatId);
+    if (!res.ok) return false;
     if (chatId === activeChatId) {
       const next = remaining[0]?.id ?? res.replacementChat?.id ?? "";
       setSelectedChatId(next);
     }
+    return true;
   };
 
   const handleChangeModel = (modelId: string) => {
@@ -261,6 +299,7 @@ export function ChatApp({
       pikaTheme={pikaTheme}
       themeMode={themeMode}
       fullscreen={inspectorFullscreen && wide}
+      compact={!wide}
       onToggleFullscreen={wide ? () => setInspectorFullscreen((v) => !v) : undefined}
     />
   );
@@ -271,7 +310,7 @@ export function ChatApp({
         isDesktop={isDesktop}
         sidebarCollapsed={sidebarCollapsed}
         onOpenMobileMenu={() => setMobileMenuOpen(true)}
-        onExpandSidebar={() => setSidebarCollapsed(false)}
+        onExpandSidebar={() => updateSidebarCollapsed(false)}
         activeChat={activeChat}
         activeChatTitle={activeChatTitle}
         authenticated={authenticated}
@@ -290,6 +329,7 @@ export function ChatApp({
         activeModelId={activeModelId}
         activeModelOption={activeModelOption}
         activeModelBadge={activeModelBadge}
+        connLink={connLink}
         connProvider={connProvider}
         connModel={connModel}
         statusLine={statusLine}
@@ -379,15 +419,15 @@ export function ChatApp({
           <Split direction="horizontal" autoSaveId="sprout-playground-shell-split" className="chat-split">
             <SplitPanel
               id="sidebar"
-              defaultSize={264}
-              minSize={204}
-              maxSize={380}
+              defaultSize={240}
+              minSize={200}
+              maxSize={360}
               resizePolicy="fixed"
               collapsible
               collapsedSize={0}
               collapseThreshold={48}
               collapsed={sidebarCollapsed}
-              onUpdateCollapsed={setSidebarCollapsed}
+              onUpdateCollapsed={updateSidebarCollapsed}
               className="chat-split-sidebar"
             >
               <ChatSidebar
@@ -402,10 +442,10 @@ export function ChatApp({
                 themeMode={themeMode}
                 onSelectTheme={setThemeName}
                 onToggleThemeMode={toggleThemeMode}
-                onCollapseSidebar={() => setSidebarCollapsed(true)}
+                onCollapseSidebar={() => updateSidebarCollapsed(true)}
                 onNewChat={() => void handleNewChat()}
                 onSelectChat={handleSelectChat}
-                onDeleteChat={(id) => void handleDeleteChat(id)}
+                onDeleteChat={requestDeleteChat}
               />
             </SplitPanel>
             <SplitHandle indicator={false} aria-label="Resize sidebar" className="chat-split-handle" />
@@ -435,11 +475,46 @@ export function ChatApp({
               onToggleThemeMode={toggleThemeMode}
               onNewChat={() => void handleNewChat()}
               onSelectChat={handleSelectChat}
-              onDeleteChat={(id) => void handleDeleteChat(id)}
+              onDeleteChat={requestDeleteChat}
             />
           </>
         )}
       </div>
+      <Modal
+        preset="alertdialog"
+        type="error"
+        show={pendingDeleteChat !== null}
+        onUpdateShow={(open) => {
+          if (!open) setPendingDeleteChat(null);
+        }}
+        title="Delete chat?"
+        positiveText="Delete chat"
+        negativeText="Cancel"
+        onPositiveClick={async () => {
+          if (!pendingDeleteChat) return;
+          try {
+            const ok = await handleDeleteChat(pendingDeleteChat.id);
+            if (!ok) {
+              toast.error("Could not delete chat");
+              return false;
+            }
+            setPendingDeleteChat(null);
+            return true;
+          } catch (err) {
+            toast.error("Could not delete chat", {
+              description: err instanceof Error ? err.message : "Server unreachable",
+            });
+            return false;
+          }
+        }}
+        onNegativeClick={() => {
+          setPendingDeleteChat(null);
+        }}
+      >
+        {pendingDeleteChat
+          ? `Delete "${pendingDeleteChat.title}" and all of its messages? This cannot be undone.`
+          : null}
+      </Modal>
     </ConfigProvider>
   );
 }

@@ -20,7 +20,7 @@ import { SproutView } from "@sprout/react/view";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
 import { CollapseIcon, ExpandIcon, InspectorIcon } from "../chat/icons";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, registryForDesignSystem } from "../hostRegistries";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, createPikaSproutTheme, registryForDesignSystem } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";
 import { ACTOR_SELECT_OPTIONS, ANONYMITY_SELECT_OPTIONS, DS_SEGMENT_OPTIONS } from "./constants";
 import type { ActorPresetId, InspectedChatCard } from "./constants";
@@ -41,6 +41,7 @@ export interface DebugInspectorProps {
   readonly pikaTheme: PikaTheme;
   readonly themeMode: ThemeMode;
   readonly fullscreen: boolean;
+  readonly compact?: boolean;
   readonly onToggleFullscreen?: () => void;
 }
 
@@ -52,6 +53,7 @@ export function DebugInspector({
   pikaTheme,
   themeMode,
   fullscreen,
+  compact = false,
   onToggleFullscreen,
 }: DebugInspectorProps): ReactNode {
   const st = useInspectorState({ chatCards, selectedTargetKey, fullscreen, onSubmitChatCardOp });
@@ -83,6 +85,7 @@ export function DebugInspector({
 
   const activeComponents = registryForDesignSystem(st.designSystem);
   const dsMeta = DESIGN_SYSTEM_META[st.designSystem];
+  const sproutTheme = useMemo(() => createPikaSproutTheme(themeMode), [themeMode]);
 
   const wrapWithHost = (node: ReactNode): ReactNode => {
     if (st.designSystem === DESIGN_SYSTEM_ID.PIKA) {
@@ -94,9 +97,11 @@ export function DebugInspector({
     }
     if (st.designSystem === DESIGN_SYSTEM_ID.RAFT_UI) {
       return (
-        <RaftThemeProvider defaultMode={themeMode}>
-          <RaftTooltipProvider delay={400}>{node}</RaftTooltipProvider>
-        </RaftThemeProvider>
+        <div className={themeMode}>
+          <RaftThemeProvider mode={themeMode} syncDom={false}>
+            <RaftTooltipProvider delay={400}>{node}</RaftTooltipProvider>
+          </RaftThemeProvider>
+        </div>
       );
     }
     return node;
@@ -124,7 +129,7 @@ export function DebugInspector({
         onDraft={(text) => st.pushLabEvent(`host.chat.draft("${text}")`)}
         onOpenLink={(url) => st.pushLabEvent(`host.openLink("${url}")`)}
         reducedMotion={st.reducedMotion}
-        theme={themeMode}
+        theme={sproutTheme}
         label={`${st.isLiveSynced ? "Live synced" : "Local sandbox"} · ${dsMeta.badge}${st.labFrame ? ` · ${st.labFrame.stats.nodes} nodes · rev ${st.labFrame.revision}` : ""}`}
         onFrame={st.setLabFrame}
         onStaticSnapshot={st.setStaticSnap}
@@ -141,9 +146,9 @@ export function DebugInspector({
         frame={st.staticSnap ? null : st.labFrame}
         components={activeComponents}
         readOnly
-        theme={themeMode}
+        theme={sproutTheme}
         reducedMotion={st.reducedMotion}
-        label={`Zero-QuickJS Static Snapshot · ${dsMeta.badge}`}
+        label={`Static snapshot · ${dsMeta.badge}`}
       />
     ) : null;
 
@@ -221,7 +226,13 @@ export function DebugInspector({
   );
 
   return (
-    <section className="dbg-shell" aria-label="Sprout Debug Inspector" data-testid="debug-inspector">
+    <section
+      className="dbg-shell"
+      data-fullscreen={fullscreen ? "" : undefined}
+      data-compact={compact ? "" : undefined}
+      aria-label="Sprout debug inspector"
+      data-testid="debug-inspector"
+    >
       <div className="dbg-topbar">
         <div className="dbg-topbar-left">
           <span className="dbg-title-badge">
@@ -241,19 +252,19 @@ export function DebugInspector({
           />
           {st.isDirty ? (
             <Tag size="tiny" type="warning" bordered={false}>
-              edited
+              Edited
             </Tag>
           ) : null}
         </div>
         <div className="dbg-topbar-right">
           {onToggleFullscreen ? (
-            <Tooltip content={fullscreen ? "Split with chat" : "Expand full inspector"} placement="bottom">
+            <Tooltip content={fullscreen ? "Exit full screen (Esc)" : "Full screen inspector"} placement="bottom">
               <Button
                 attrType="button"
                 quaternary
-                circle
-                size="tiny"
-                aria-label={fullscreen ? "Split with chat" : "Expand full inspector"}
+                size="small"
+                aria-pressed={fullscreen}
+                aria-label={fullscreen ? "Exit full screen" : "Full screen"}
                 data-testid="inspector-fullscreen-btn"
                 icon={fullscreen ? <CollapseIcon size={14} /> : <ExpandIcon size={14} />}
                 onClick={onToggleFullscreen}
@@ -265,9 +276,7 @@ export function DebugInspector({
 
       <div className="dbg-controls">
         <div className="dbg-control-group">
-          <Tooltip content="Simulate how this card behaves for different viewer permissions." placement="bottom">
-            <span className="dbg-control-label">Preview as</span>
-          </Tooltip>
+          <span className="dbg-control-label">Preview as</span>
           <Select<ActorPresetId>
             aria-label="Preview viewer role"
             size="small"
@@ -283,12 +292,7 @@ export function DebugInspector({
           />
         </div>
         <div className="dbg-control-group">
-          <Tooltip
-            content="Controls anonymous voter identity: editable via HMAC, editable until locked, or strictly one-way."
-            placement="bottom"
-          >
-            <span className="dbg-control-label">Anonymous votes</span>
-          </Tooltip>
+          <span className="dbg-control-label">Anonymous votes</span>
           <Select<AnonymityMode>
             aria-label="Anonymous voting mode"
             size="small"
@@ -305,9 +309,7 @@ export function DebugInspector({
         </div>
         {st.targetKey.startsWith("sample:") || st.designSystem !== DESIGN_SYSTEM_ID.PIKA ? (
           <div className="dbg-control-group">
-            <Tooltip content="Switch which host UI component library renders this sandbox sample." placement="bottom">
-              <span className="dbg-control-label">Host UI</span>
-            </Tooltip>
+            <span className="dbg-control-label">Host UI</span>
             <SegmentedControl
               size="small"
               itemWidth="content"
@@ -321,7 +323,7 @@ export function DebugInspector({
             />
           </div>
         ) : null}
-        <label className="chat-switch" title="Simulate prefers-reduced-motion inside the sandboxed preview">
+        <label className="chat-switch">
           <Switch
             size="small"
             value={st.reducedMotion}

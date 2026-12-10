@@ -78,6 +78,7 @@ export const HOST_ACTION_ID = {
 
 export const STORAGE_KEY = {
   STREAMING: "sprout_playground_streaming",
+  SIDEBAR_COLLAPSED: "sprout_playground_sidebar_collapsed",
   THEME_MODE: "sprout_pika_theme_mode",
   THEME_NAME: "sprout_pika_theme_name",
   UI_MODE: "sprout_playground_ui_mode",

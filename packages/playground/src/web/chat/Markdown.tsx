@@ -12,9 +12,8 @@
  */
 import { createElement, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ScrollArea } from "@pika-lab/react";
+import { CopyButton as PikaCopyButton, ScrollArea, toast } from "@pika-lab/react";
 import type { Code, Nodes, PhrasingContent, RootContent, Table } from "mdast";
-import { CheckIcon, CopyIcon } from "./icons";
 import { caretHost, safeLink, toMarkdownAst } from "./markdown";
 
 /** Where the next character will appear while an answer streams. */
@@ -27,50 +26,48 @@ interface Draw {
   onLink: ((url: string) => void) | undefined;
 }
 
-async function copy(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const COPIED_LABEL_MS = 2000;
 
-/** "Copy" that says "Copied" for a moment. */
-export function CopyButton({ text, label = "Copy", className = "chat-copy" }: { text: () => string; label?: string; className?: string }) {
-  const [state, setState] = useState<"idle" | "done" | "failed">("idle");
+/** Pika CopyButton wrapper keeping synced visible label and clipboard error feedback. */
+export function CopyButton({
+  text,
+  label,
+  className,
+}: {
+  text: () => string;
+  label?: string;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
 
   useEffect(() => {
-    mountedRef.current = true;
     return () => {
-      mountedRef.current = false;
       if (timerRef.current !== null) clearTimeout(timerRef.current);
     };
   }, []);
 
   return (
-    <button
-      type="button"
+    <PikaCopyButton
+      size="small"
+      text={text}
       className={className}
+      copiedDuration={COPIED_LABEL_MS}
       data-testid="copy-button"
-      data-state={state}
-      onClick={() => {
-        void copy(text()).then((ok) => {
-          if (!mountedRef.current) return;
-          setState(ok ? "done" : "failed");
-          if (timerRef.current !== null) clearTimeout(timerRef.current);
-          timerRef.current = setTimeout(() => {
-            timerRef.current = null;
-            if (mountedRef.current) setState("idle");
-          }, 1500);
-        });
+      onCopy={() => {
+        setCopied(true);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setCopied(false);
+        }, COPIED_LABEL_MS);
+      }}
+      onError={() => {
+        toast.error("Could not copy to clipboard");
       }}
     >
-      {state === "done" ? <CheckIcon width={13} height={13} /> : <CopyIcon width={13} height={13} />}
-      <span aria-live="polite">{state === "done" ? "Copied" : state === "failed" ? "Could not copy" : label}</span>
-    </button>
+      {label ? (copied ? "Copied" : label) : undefined}
+    </PikaCopyButton>
   );
 }
 
@@ -79,7 +76,7 @@ function CodeBlock({ node, caret }: { node: Code; caret: boolean }) {
     <div className="chat-codeblock" data-testid="code-block">
       <div className="chat-codeblock-head">
         <span>{node.lang || "text"}</span>
-        <CopyButton text={() => node.value} />
+        <CopyButton text={() => node.value} className="chat-codeblock-copy" />
       </div>
       <ScrollArea orientation="horizontal" size="small" className="chat-code-scroll">
         <pre className="chat-code"><code>{node.value}</code>{caret ? <Caret /> : null}</pre>
@@ -188,7 +185,7 @@ function blocks(nodes: readonly RootContent[], draw: Draw): ReactNode[] {
           node.children.map((item, at) => (
             // oxlint-disable-next-line react/no-array-index-key -- Items of one list, in order.
             <li key={at} className={typeof item.checked === "boolean" ? "chat-md-li chat-md-task" : "chat-md-li"}>
-              {typeof item.checked === "boolean" ? <span className="chat-md-check" role="img" aria-label={item.checked ? "done" : "not done"}>{item.checked ? "☑" : "☐"}</span> : null}
+              {typeof item.checked === "boolean" ? <span className="chat-md-check" role="img" aria-label={item.checked ? "Done" : "Not done"}>{item.checked ? "☑" : "☐"}</span> : null}
               {item.children.length === 1 && item.children[0]!.type === "paragraph"
                 ? [...inline(item.children[0]!.children, draw), draw.host === item.children[0] ? <Caret key="caret" /> : null]
                 : blocks(item.children, draw)}

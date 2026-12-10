@@ -46,11 +46,12 @@ export function InspectorPreviewPane({
         <Tooltip content="Compare against the zero-JS read-only static snapshot" placement="bottom">
           <Button
             attrType="button"
-            size="tiny"
+            size="small"
             type={showSnapshot ? "primary" : "default"}
             secondary={showSnapshot}
             quaternary={!showSnapshot}
-            icon={<EyeIcon size={13} />}
+            aria-pressed={showSnapshot}
+            icon={<EyeIcon size={14} />}
             onClick={onToggleSnapshot}
           >
             Static preview
@@ -67,11 +68,10 @@ export function InspectorPreviewPane({
           <Button
             attrType="button"
             quaternary
-            circle
-            size="tiny"
+            size="small"
             disabled={!canResetSnapshot}
             aria-label="Reset shared state"
-            icon={<ResetIcon size={13} />}
+            icon={<ResetIcon size={14} />}
             onClick={onResetSnapshot}
           />
         </Tooltip>
@@ -85,21 +85,16 @@ export function InspectorPreviewPane({
       >
         <div className="dbg-preview-box" style={{ width: viewportWidth }}>
           <div className="chat-block" data-mode="debug" data-design-system={designSystem}>
-            {renderedLiveNode}
+            <div className="chat-block-surface">{renderedLiveNode}</div>
           </div>
           {renderedSnapshotNode ? (
-            <div
-              className="chat-block"
-              data-mode="debug"
-              data-design-system={designSystem}
-              style={{ marginTop: 10 }}
-            >
-              {renderedSnapshotNode}
+            <div className="chat-block dbg-preview-snapshot-wrap" data-mode="debug" data-design-system={designSystem}>
+              <div className="chat-block-surface">{renderedSnapshotNode}</div>
             </div>
           ) : null}
           {sealedPreview ? (
             <div className="dbg-sealed-box">
-              <div className="dbg-sublabel">Sealed P-256 JWE Envelope (Host Vault)</div>
+              <div className="dbg-sublabel">Sealed P-256 JWE envelope (host vault)</div>
               <JsonViewer data={sealedPreview} defaultExpandedDepth={2} maxHeight={260} size="small" />
             </div>
           ) : null}

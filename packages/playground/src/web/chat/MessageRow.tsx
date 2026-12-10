@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AttentionDot, Avatar, Tag, toast } from "@pika-lab/react";
+import { Avatar, Spinner, Tag, toast } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import type { ActorIdentity, AnonymityMode, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
 import { CHAT_ROLE, DELIVERY_MODE, DESIGN_SYSTEM_ID, MESSAGE_STATUS } from "../../shared/constants";
@@ -7,7 +7,7 @@ import { parseMessageSegments } from "../../shared/parseMessage";
 import { clock, formatSeconds, formatTimingSummary, fullDate } from "./channelConstants";
 import { formatModelBadge } from "./chatSync";
 import type { WireMessage } from "./chatSync";
-import { AlertIcon, ModelBrandIcon, ReplyIcon, SproutIcon } from "./icons";
+import { ErrorIcon, ModelBrandIcon, ReplyIcon, SproutIcon, WarningIcon } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { plainText, toMarkdownAst } from "./markdown";
 import { LiveThinkingBlock, SproutCardBlock } from "./SproutCardBlock";
@@ -60,15 +60,21 @@ export function MessageRow({
   if (m.role === CHAT_ROLE.USER) {
     const name = m.author ?? "You";
     const initials = name.slice(0, 2).toUpperCase();
+    const headId = `msg-head-${m.id}`;
     return (
-      <article className="chat-msg chat-msg--user" data-testid="message" data-kind="user">
+      <article
+        className="chat-msg chat-msg--user"
+        aria-labelledby={headId}
+        data-testid="message"
+        data-kind="user"
+      >
         <div className="chat-msg-avatar">
-          <Avatar round size="medium" className="chat-user-avatar">
+          <Avatar size="medium" className="chat-user-avatar">
             {initials}
           </Avatar>
         </div>
         <div className="chat-msg-content">
-          <div className="chat-msg-head">
+          <div className="chat-msg-head" id={headId}>
             <span className="chat-msg-sender">{name}</span>
             <time
               className="chat-msg-time"
@@ -121,35 +127,33 @@ export function MessageRow({
     .trim();
   const statusWord = open
     ? m.delivery === DELIVERY_MODE.ONESHOT
-      ? "Generating (one-shot)…"
-      : "Streaming live…"
+      ? "Generating…"
+      : "Writing…"
     : m.status === MESSAGE_STATUS.STOPPED
       ? "Stopped"
       : m.status === MESSAGE_STATUS.ERROR
         ? "Failed"
         : null;
+  const headId = `msg-head-${m.id}`;
 
   return (
-    <article className="chat-msg chat-msg--agent" data-testid="message" data-kind="agent">
+    <article
+      className="chat-msg chat-msg--agent"
+      aria-labelledby={headId}
+      data-testid="message"
+      data-kind="agent"
+    >
       <div className="chat-msg-avatar">
-        {open ? (
-          <AttentionDot type="warning" size="small" label="Working">
-            <Avatar round size="medium" className="chat-agent-avatar" aria-label="Sprout">
-              <SproutIcon size={16} />
-            </Avatar>
-          </AttentionDot>
-        ) : (
-          <Avatar round size="medium" className="chat-agent-avatar" aria-label="Sprout">
-            <SproutIcon size={16} />
-          </Avatar>
-        )}
+        <Avatar size="medium" className="chat-agent-avatar" aria-label="Sprout">
+          <SproutIcon size={16} />
+        </Avatar>
       </div>
       <div className="chat-msg-content">
-        <div className="chat-msg-head">
+        <div className="chat-msg-head" id={headId}>
           <span className="chat-msg-sender">Sprout</span>
           {debugMode ? (
             <Tag size="tiny" bordered type="default">
-              agent
+              Agent
             </Tag>
           ) : null}
           {msgModelBadge ? (
@@ -157,7 +161,7 @@ export function MessageRow({
               size="tiny"
               bordered
               type={msgModelBadge.isMock ? "default" : "primary"}
-              icon={<ModelBrandIcon provider={m.provider} model={m.model} size={11} />}
+              icon={<ModelBrandIcon provider={m.provider} model={m.model} size={12} />}
               className={
                 msgModelBadge.isMock ? "chat-model-badge chat-model-badge--mock" : "chat-model-badge"
               }
@@ -181,7 +185,7 @@ export function MessageRow({
               type="success"
               title="Verified and auto-repaired by server selfCheckSprout"
             >
-              auto-fixed
+              Auto-fixed
             </Tag>
           ) : null}
           {debugMode && !open && typeof m.timing?.firstTokenMs === "number" ? (
@@ -189,7 +193,12 @@ export function MessageRow({
               TTFT {formatSeconds(m.timing.firstTokenMs)}
             </span>
           ) : null}
-          {statusWord ? <span className="chat-msg-status">{statusWord}</span> : null}
+          {statusWord ? (
+            <span className="chat-msg-status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {open ? <Spinner size="xs" aria-hidden /> : null}
+              {statusWord}
+            </span>
+          ) : null}
         </div>
         <div className="chat-msg-body">
           <div className="chat-agent-body">
@@ -264,14 +273,14 @@ export function MessageRow({
 
             {m.status === MESSAGE_STATUS.STOPPED ? (
               <div className="chat-notice" role="status">
-                <AlertIcon size={14} />
+                <WarningIcon size={14} />
                 Stopped before the answer was finished.
               </div>
             ) : null}
             {m.status === MESSAGE_STATUS.ERROR && m.error ? (
-              <div className="chat-notice" role="status">
-                <AlertIcon size={14} />
-                The agent could not finish this answer: {m.error}
+              <div className="chat-notice chat-notice--error" role="alert">
+                <ErrorIcon size={14} />
+                Sprout could not finish this answer: {m.error}
               </div>
             ) : null}
           </div>

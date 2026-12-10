@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AttentionDot, Button, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
+import { AttentionDot, Button, Kbd, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
 import type { AttentionDotType, PikaTheme, ThemeMode } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
@@ -13,7 +13,7 @@ import {
 } from "./chatAppConstants";
 import type { DebugRightPane, ModelSelectOption, ReplyDeliveryOption } from "./chatAppConstants";
 import type { ModelBadgeInfo, ModelOption, WireChat } from "./chatSync";
-import { EditIcon, MenuIcon, ModelBrandIcon, SidebarOpenIcon } from "./icons";
+import { EditIcon, MenuIcon, ModelBrandIcon, SidebarIcon } from "./icons";
 import { usePlaygroundClient } from "./usePlaygroundClient";
 
 export function TeammateViewer({
@@ -97,12 +97,7 @@ export function ChatDebugBar({
     <div className="chat-debug-toolbar" data-testid="chat-debug-bar">
       {wide && !inspectorFullscreen ? (
         <div className="chat-debug-group">
-          <Tooltip
-            content="Switch the right pane between the code Inspector and a live 2nd user syncing shared state in real time."
-            placement="bottom"
-          >
-            <span className="chat-debug-label">Right panel</span>
-          </Tooltip>
+          <span className="chat-debug-label">Right panel</span>
           <SegmentedControl<DebugRightPane>
             size="small"
             itemWidth="content"
@@ -116,12 +111,7 @@ export function ChatDebugBar({
       ) : null}
 
       <div className="chat-debug-group">
-        <Tooltip
-          content="Streaming renders text and Sprout cards progressively as tokens arrive; One-shot waits for the full answer before rendering."
-          placement="bottom"
-        >
-          <span className="chat-debug-label">Reply</span>
-        </Tooltip>
+        <span className="chat-debug-label">Reply</span>
         <SegmentedControl<ReplyDeliveryOption>
           size="small"
           itemWidth="content"
@@ -135,12 +125,7 @@ export function ChatDebugBar({
 
       {splitViewers ? (
         <div className="chat-debug-group">
-          <Tooltip
-            content="Controls how anonymous votes track voters without showing names: editable via HMAC, editable until locked, or strictly one-way."
-            placement="bottom"
-          >
-            <span className="chat-debug-label">Anonymous votes</span>
-          </Tooltip>
+          <span className="chat-debug-label">Anonymous votes</span>
           <Select<AnonymityMode>
             aria-label="Anonymous voting mode"
             size="small"
@@ -178,6 +163,7 @@ export interface ChatTopBarProps {
   readonly activeModelId: string;
   readonly activeModelOption: ModelOption | null;
   readonly activeModelBadge: ModelBadgeInfo | null;
+  readonly connLink: string;
   readonly connProvider: string | null;
   readonly connModel: string | null;
   readonly statusLine: { dot: AttentionDotType; text: string };
@@ -204,6 +190,7 @@ export function ChatTopBar({
   activeModelId,
   activeModelOption,
   activeModelBadge,
+  connLink,
   connProvider,
   connModel,
   statusLine,
@@ -219,7 +206,6 @@ export function ChatTopBar({
         <Button
           attrType="button"
           quaternary
-          circle
           size="small"
           className="chat-mobile-menu-btn"
           aria-label="Open navigation menu"
@@ -228,15 +214,21 @@ export function ChatTopBar({
           onClick={onOpenMobileMenu}
         />
       ) : sidebarCollapsed ? (
-        <Tooltip content="Expand sidebar (⌘B)" placement="bottom">
+        <Tooltip
+          content={
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              Expand sidebar <Kbd size="small" keys={["⌘", "B"]} />
+            </span>
+          }
+          placement="bottom"
+        >
           <Button
             attrType="button"
             quaternary
-            circle
             size="small"
             aria-label="Expand sidebar"
             data-testid="expand-sidebar-btn"
-            icon={<SidebarOpenIcon size={16} />}
+            icon={<SidebarIcon size={16} />}
             onClick={onExpandSidebar}
           />
         </Tooltip>
@@ -253,7 +245,11 @@ export function ChatTopBar({
             onBlur={onCommitTitle}
             onKeyDown={(e) => {
               if (e.key === "Enter") onCommitTitle();
-              if (e.key === "Escape") onCancelEditTitle();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                onCancelEditTitle();
+              }
             }}
           />
         ) : (
@@ -262,71 +258,73 @@ export function ChatTopBar({
               {activeChatTitle}
             </h1>
             {activeChat && authenticated ? (
-              <Button
-                attrType="button"
-                quaternary
-                circle
-                size="tiny"
-                className="chat-title-edit"
-                aria-label="Rename chat"
-                title="Rename chat"
-                icon={<EditIcon size={12} />}
-                onClick={onStartEditTitle}
-              />
+              <Tooltip content="Rename chat" placement="bottom">
+                <Button
+                  attrType="button"
+                  quaternary
+                  size="small"
+                  className="chat-title-edit"
+                  aria-label="Rename chat"
+                  icon={<EditIcon size={14} />}
+                  onClick={onStartEditTitle}
+                />
+              </Tooltip>
             ) : null}
           </div>
         )}
       </div>
 
-      <div className="chat-header-tools">
-        {modelSelectOptions.length > 1 ? (
-          <div className="chat-header-model-wrap" title={activeModelBadge?.detail ?? statusLine.text}>
-            <AttentionDot type={statusLine.dot} size="small" />
-            <Select<string, ModelSelectOption>
-              aria-label="Active model"
+      {isDesktop ? (
+        <div className="chat-header-tools">
+          {modelSelectOptions.length > 1 ? (
+            <div className="chat-header-model-wrap" title={activeModelBadge?.detail ?? statusLine.text}>
+              {connLink !== "live" ? <AttentionDot type={statusLine.dot} size="small" /> : null}
+              <Select<string, ModelSelectOption>
+                aria-label="Active model"
+                size="small"
+                consistentMenuWidth={false}
+                className="chat-model-select"
+                options={modelSelectOptions}
+                value={activeModelId}
+                disabled={!activeChatId || !authenticated}
+                renderLabel={renderModelOptionLabel}
+                onUpdateValue={(val) => {
+                  if (typeof val === "string") onChangeModel(val);
+                }}
+              />
+            </div>
+          ) : activeModelBadge ? (
+            <Tag
               size="small"
-              consistentMenuWidth={false}
-              className="chat-model-select"
-              options={modelSelectOptions}
-              value={activeModelId}
-              disabled={!activeChatId || !authenticated}
-              renderLabel={renderModelOptionLabel}
-              onUpdateValue={(val) => {
-                if (typeof val === "string") onChangeModel(val);
-              }}
+              bordered
+              type={activeModelBadge.isMock ? "default" : "primary"}
+              icon={
+                <ModelBrandIcon
+                  provider={activeModelOption?.provider ?? connProvider}
+                  model={activeModelOption?.model ?? connModel}
+                  size={12}
+                />
+              }
+              className={activeModelBadge.isMock ? "chat-header-model chat-header-model--mock" : "chat-header-model"}
+              title={activeModelBadge.detail}
+              data-testid="header-model-pill"
+            >
+              {activeModelBadge.label}
+            </Tag>
+          ) : null}
+
+          <div className="chat-ui-mode-wrap" data-testid="ui-mode-toggle">
+            <SegmentedControl<PlaygroundUiMode>
+              size="small"
+              itemWidth="content"
+              aria-label="Playground mode"
+              options={UI_MODE_OPTIONS}
+              value={uiMode}
+              onUpdateValue={onChangeUiMode}
             />
           </div>
-        ) : activeModelBadge ? (
-          <Tag
-            size="small"
-            bordered
-            type={activeModelBadge.isMock ? "default" : "primary"}
-            icon={
-              <ModelBrandIcon
-                provider={activeModelOption?.provider ?? connProvider}
-                model={activeModelOption?.model ?? connModel}
-                size={12}
-              />
-            }
-            className={activeModelBadge.isMock ? "chat-header-model chat-header-model--mock" : "chat-header-model"}
-            title={activeModelBadge.detail}
-            data-testid="header-model-pill"
-          >
-            {activeModelBadge.label}
-          </Tag>
-        ) : null}
-
-        <div className="chat-ui-mode-wrap" data-testid="ui-mode-toggle">
-          <SegmentedControl<PlaygroundUiMode>
-            size="small"
-            itemWidth="content"
-            aria-label="Playground mode"
-            options={UI_MODE_OPTIONS}
-            value={uiMode}
-            onUpdateValue={onChangeUiMode}
-          />
         </div>
-      </div>
+      ) : null}
     </header>
   );
 }

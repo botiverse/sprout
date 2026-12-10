@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
+import { Banner } from "@pika-lab/react";
 import { clampNum, sanitizeJsonValue, useSproutVisualDarkMode } from "./theme";
 
 type EChartsModule = typeof import("echarts");
@@ -102,27 +103,19 @@ export function HostECharts({
       {!safeOption ? (
         <div
           style={{
-            padding: "12px 14px",
-            borderRadius: 8,
-            border: "1px dashed var(--sprout-border, #d4d4d8)",
-            color: "var(--sprout-fg-muted, #71717a)",
-            fontSize: 12,
+            padding: "12px 16px",
+            borderRadius: "var(--p-common-border-radius, 8px)",
+            border: "1px dashed var(--sprout-border, var(--pw-alias-border-neutral))",
+            color: "var(--sprout-fg-muted, var(--pw-alias-label-secondary))",
+            fontSize: "var(--p-font-size-3, 12px)",
           }}
         >
           ECharts requires a JSON <code>option</code> object.
         </div>
       ) : errMsg ? (
-        <div
-          style={{
-            padding: "12px 14px",
-            borderRadius: 8,
-            border: "1px solid var(--sprout-danger, #d03050)",
-            color: "var(--sprout-danger, #d03050)",
-            fontSize: 12,
-          }}
-        >
-          ECharts render error: {errMsg}
-        </div>
+        <Banner type="error" bordered title="Chart render error">
+          {errMsg}
+        </Banner>
       ) : (
         <div ref={chartElRef} style={{ width: "100%", height: `${safeHeight}px` }} />
       )}

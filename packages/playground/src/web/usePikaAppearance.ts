@@ -15,7 +15,7 @@ export interface PikaThemePreset {
 export const PIKA_THEME_PRESETS: readonly PikaThemePreset[] = [
   { name: "default", label: "Jade", swatch: "#18a058", theme: defaultTheme },
   { name: "mono", label: "Mono", swatch: "linear-gradient(135deg, #18181b 50%, #e4e4e7 50%)", theme: monoTheme },
-  { name: "glow", label: "Glow", swatch: "#b8e61e", theme: glowTheme },
+  { name: "glow", label: "Glow", swatch: "#c7f235", theme: glowTheme },
   { name: "raft", label: "Raft", swatch: "linear-gradient(135deg, #141111 50%, #ff99c3 50%)", theme: raftTheme },
 ];
 
@@ -111,10 +111,18 @@ export function usePikaAppearance(): {
 
   useEffect(() => {
     if (typeof document !== "undefined") {
-      document.documentElement.dataset.pThemeMode = themeMode;
-      document.documentElement.style.colorScheme = themeMode;
+      const root = document.documentElement;
+      if (themeName === "default") {
+        delete root.dataset.pTheme;
+      } else {
+        root.dataset.pTheme = themeName;
+      }
+      root.dataset.pThemeMode = themeMode;
+      root.classList.toggle("dark", themeMode === "dark");
+      root.classList.toggle("light", themeMode === "light");
+      root.style.colorScheme = themeMode;
     }
-  }, [themeMode]);
+  }, [themeMode, themeName]);
 
   return {
     themeName,

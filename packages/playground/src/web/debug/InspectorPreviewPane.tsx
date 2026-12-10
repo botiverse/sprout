@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Button, Code, ScrollArea, SegmentedControl, Tooltip } from "@pika-lab/react";
+import { Button, JsonViewer, ScrollArea, SegmentedControl, Tooltip } from "@pika-lab/react";
+import type { SealedSecretEnvelope } from "@sprout/react/view";
 import { EyeIcon, ResetIcon } from "../chat/icons";
 import type { DesignSystemId } from "../hostRegistries";
 import { VIEWPORT_OPTIONS } from "./constants";
@@ -14,7 +15,7 @@ export interface InspectorPreviewPaneProps {
   readonly designSystem: DesignSystemId;
   readonly renderedLiveNode: ReactNode;
   readonly renderedSnapshotNode: ReactNode | null;
-  readonly sealedPreview: string | null;
+  readonly sealedPreview: SealedSecretEnvelope | null;
 }
 
 export function InspectorPreviewPane({
@@ -99,7 +100,7 @@ export function InspectorPreviewPane({
           {sealedPreview ? (
             <div className="dbg-sealed-box">
               <div className="dbg-sublabel">Sealed P-256 JWE Envelope (Host Vault)</div>
-              <Code code={sealedPreview} language="json" copyable wordWrap />
+              <JsonViewer data={sealedPreview} defaultExpandedDepth={2} maxHeight={260} size="small" />
             </div>
           ) : null}
         </div>

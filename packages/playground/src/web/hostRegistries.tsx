@@ -83,6 +83,201 @@ type P = Record<string, any>;
 const withReadOnlyDisabled = (props: P, view: { readonly readOnly?: boolean } | null): P =>
   view?.readOnly ? { ...props, disabled: true } : props;
 
+const SAFE_CSS_LENGTH_RE = /^\d+(?:\.\d+)?(?:px|rem|em|%)$/;
+const VIEWER_SIZES = new Set(["small", "medium"]);
+const TOKEN_VIEWER_MODES = new Set<Pika.TokenViewerViewMode>(["text", "ids", "structured"]);
+const TOKEN_VIEWER_TONES = new Set<Pika.TokenViewerTone>([
+  "neutral",
+  "info",
+  "success",
+  "warning",
+  "accent",
+  "primary",
+  "error",
+]);
+
+function sanitizeViewerDimension(value: unknown): number | string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(80, Math.min(1200, Math.round(value)));
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (SAFE_CSS_LENGTH_RE.test(trimmed)) return trimmed;
+  }
+  return undefined;
+}
+
+function sanitizeViewerSize(value: unknown): "small" | "medium" | undefined {
+  return typeof value === "string" && VIEWER_SIZES.has(value) ? (value as "small" | "medium") : undefined;
+}
+
+function sanitizeStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function sanitizeBooleanOrAuto(value: unknown): boolean | "auto" | undefined {
+  if (typeof value === "boolean" || value === "auto") return value;
+  return undefined;
+}
+
+function sanitizeTokenMeta(value: unknown): Record<string, string | number | boolean> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string | number | boolean> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
+      out[k] = v;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function sanitizeViewerTokens(value: unknown): Pika.TokenViewerToken[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const sanitized: Pika.TokenViewerToken[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.text !== "string") continue;
+    const tone =
+      typeof item.tone === "string" && TOKEN_VIEWER_TONES.has(item.tone as Pika.TokenViewerTone)
+        ? (item.tone as Pika.TokenViewerTone)
+        : undefined;
+    const meta = sanitizeTokenMeta(item.meta);
+    sanitized.push({
+      text: item.text,
+      ...(typeof item.id === "number" && Number.isFinite(item.id) ? { id: Math.trunc(item.id) } : {}),
+      ...(typeof item.special === "boolean" ? { special: item.special } : {}),
+      ...(typeof item.group === "string" ? { group: item.group } : {}),
+      ...(tone ? { tone } : {}),
+      ...(typeof item.bytes === "number" && Number.isFinite(item.bytes) && item.bytes >= 0
+        ? { bytes: Math.floor(item.bytes) }
+        : {}),
+      ...(meta ? { meta } : {}),
+    });
+  }
+  return sanitized;
+}
+
+function mapJsonViewerProps(props: P): P {
+  const {
+    renderValue: _renderValue,
+    actionsRef: _actionsRef,
+    ref: _ref,
+    height,
+    maxHeight,
+    size,
+    expandedPaths,
+    defaultExpandedPaths,
+    searchQuery,
+    defaultSearchQuery,
+    defaultExpandedDepth,
+    virtualScroll,
+    onUpdateExpandedPaths,
+    onUpdateSearchQuery,
+    onCopy,
+    ...rest
+  } = props;
+  const safeHeight = sanitizeViewerDimension(height);
+  const safeMaxHeight = sanitizeViewerDimension(maxHeight);
+  const safeSize = sanitizeViewerSize(size);
+  const safeExpandedPaths = sanitizeStringArray(expandedPaths);
+  const safeDefaultExpandedPaths = sanitizeStringArray(defaultExpandedPaths);
+  const safeVirtualScroll = sanitizeBooleanOrAuto(virtualScroll);
+  return {
+    ...rest,
+    ...(safeHeight !== undefined ? { height: safeHeight } : {}),
+    ...(safeMaxHeight !== undefined ? { maxHeight: safeMaxHeight } : {}),
+    ...(safeSize !== undefined ? { size: safeSize } : {}),
+    ...(safeExpandedPaths !== undefined ? { expandedPaths: safeExpandedPaths } : {}),
+    ...(safeDefaultExpandedPaths !== undefined ? { defaultExpandedPaths: safeDefaultExpandedPaths } : {}),
+    ...(typeof searchQuery === "string" ? { searchQuery } : {}),
+    ...(typeof defaultSearchQuery === "string" ? { defaultSearchQuery } : {}),
+    ...(typeof defaultExpandedDepth === "number" && Number.isFinite(defaultExpandedDepth) && defaultExpandedDepth >= 0
+      ? { defaultExpandedDepth: Math.floor(defaultExpandedDepth) }
+      : {}),
+    ...(safeVirtualScroll !== undefined ? { virtualScroll: safeVirtualScroll } : {}),
+    ...(typeof onUpdateExpandedPaths === "function" ? { onUpdateExpandedPaths } : {}),
+    ...(typeof onUpdateSearchQuery === "function" ? { onUpdateSearchQuery } : {}),
+    ...(typeof onCopy === "function" ? { onCopy } : {}),
+  };
+}
+
+function mapTokenViewerProps(props: P): P {
+  const {
+    tokenizer: _tokenizer,
+    renderToken: _renderToken,
+    actionsRef: _actionsRef,
+    ref: _ref,
+    height,
+    maxHeight,
+    size,
+    tokens,
+    text,
+    parseHarmony,
+    viewMode,
+    defaultViewMode,
+    showBreakdown,
+    virtualScroll,
+    tokenBudget,
+    selectedIndex,
+    defaultSelectedIndex,
+    activeGroup,
+    defaultActiveGroup,
+    onUpdateViewMode,
+    onUpdateShowWhitespace,
+    onUpdateSelectedIndex,
+    onUpdateActiveGroup,
+    ...rest
+  } = props;
+  const safeHeight = sanitizeViewerDimension(height);
+  const safeMaxHeight = sanitizeViewerDimension(maxHeight);
+  const safeSize = sanitizeViewerSize(size);
+  const safeTokens = sanitizeViewerTokens(tokens);
+  const safeParseHarmony = sanitizeBooleanOrAuto(parseHarmony);
+  const safeShowBreakdown = sanitizeBooleanOrAuto(showBreakdown);
+  const safeVirtualScroll = sanitizeBooleanOrAuto(virtualScroll);
+  const safeViewMode =
+    typeof viewMode === "string" && TOKEN_VIEWER_MODES.has(viewMode as Pika.TokenViewerViewMode)
+      ? (viewMode as Pika.TokenViewerViewMode)
+      : undefined;
+  const safeDefaultViewMode =
+    typeof defaultViewMode === "string" && TOKEN_VIEWER_MODES.has(defaultViewMode as Pika.TokenViewerViewMode)
+      ? (defaultViewMode as Pika.TokenViewerViewMode)
+      : undefined;
+  return {
+    ...rest,
+    ...(safeHeight !== undefined ? { height: safeHeight } : {}),
+    ...(safeMaxHeight !== undefined ? { maxHeight: safeMaxHeight } : {}),
+    ...(safeSize !== undefined ? { size: safeSize } : {}),
+    ...(safeTokens !== undefined ? { tokens: safeTokens } : {}),
+    ...(typeof text === "string" ? { text } : {}),
+    ...(safeParseHarmony !== undefined ? { parseHarmony: safeParseHarmony } : {}),
+    ...(safeViewMode !== undefined ? { viewMode: safeViewMode } : {}),
+    ...(safeDefaultViewMode !== undefined ? { defaultViewMode: safeDefaultViewMode } : {}),
+    ...(safeShowBreakdown !== undefined ? { showBreakdown: safeShowBreakdown } : {}),
+    ...(safeVirtualScroll !== undefined ? { virtualScroll: safeVirtualScroll } : {}),
+    ...(typeof tokenBudget === "number" && Number.isFinite(tokenBudget) && tokenBudget > 0
+      ? { tokenBudget: Math.floor(tokenBudget) }
+      : {}),
+    ...(selectedIndex === null || (typeof selectedIndex === "number" && Number.isFinite(selectedIndex) && selectedIndex >= 0)
+      ? { selectedIndex: selectedIndex === null ? null : Math.floor(selectedIndex) }
+      : {}),
+    ...(defaultSelectedIndex === null ||
+    (typeof defaultSelectedIndex === "number" && Number.isFinite(defaultSelectedIndex) && defaultSelectedIndex >= 0)
+      ? { defaultSelectedIndex: defaultSelectedIndex === null ? null : Math.floor(defaultSelectedIndex) }
+      : {}),
+    ...(activeGroup === null || typeof activeGroup === "string" ? { activeGroup } : {}),
+    ...(defaultActiveGroup === null || typeof defaultActiveGroup === "string" ? { defaultActiveGroup } : {}),
+    ...(typeof onUpdateViewMode === "function" ? { onUpdateViewMode } : {}),
+    ...(typeof onUpdateShowWhitespace === "function" ? { onUpdateShowWhitespace } : {}),
+    ...(typeof onUpdateSelectedIndex === "function" ? { onUpdateSelectedIndex } : {}),
+    ...(typeof onUpdateActiveGroup === "function" ? { onUpdateActiveGroup } : {}),
+  };
+}
+
 export const PIKA_REGISTRY = createComponentRegistry({
   includeHostSecretInput: true,
   components: {
@@ -163,6 +358,7 @@ export const PIKA_REGISTRY = createComponentRegistry({
         };
       },
     },
+    JsonViewer: { component: Pika.JsonViewer, isolateErrors: true, mapProps: mapJsonViewerProps },
     Kbd: Pika.Kbd,
     LinearProgress: Pika.LinearProgress,
     Link: Pika.Link,
@@ -225,6 +421,7 @@ export const PIKA_REGISTRY = createComponentRegistry({
     TabsList: Pika.TabsList,
     Tag: Pika.Tag,
     Text: Pika.Text,
+    TokenViewer: { component: Pika.TokenViewer, isolateErrors: true, mapProps: mapTokenViewerProps },
     Tooltip: Pika.Tooltip,
     ...HOST_VISUAL_REGISTRATIONS,
   },

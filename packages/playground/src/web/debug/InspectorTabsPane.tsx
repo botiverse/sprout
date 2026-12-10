@@ -1,17 +1,23 @@
+import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Banner,
   Button,
   Code,
+  JsonViewer,
   LinearProgress,
   ScrollArea,
+  SegmentedControl,
   Select,
   Tab,
   TabPanel,
   Tabs,
   TabsList,
   Tag,
+  TokenViewer,
+  estimateTokens,
 } from "@pika-lab/react";
+import type { SegmentedControlOption, TokenViewerToken, TokenViewerTone } from "@pika-lab/react";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
 import { SPROUT_WORKLOAD_LIMITS } from "@sprout/core/ax";
 import type { SproutDeclaration } from "@sprout/protocol";
@@ -27,6 +33,7 @@ export interface InspectorCompiledInfo {
 }
 
 export interface InspectorTabsPaneProps {
+  readonly targetKey: string;
   readonly fullscreen: boolean;
   readonly effectiveTab: InspectorTabId;
   readonly onChangeTab: (next: InspectorTabId) => void;
@@ -45,6 +52,8 @@ export interface InspectorTabsPaneProps {
     readonly semanticText: string;
     readonly fallbackText: string;
     readonly axDiag: string;
+    readonly hasFallback: boolean;
+    readonly hasDiagnostics: boolean;
   };
   readonly chaosLatencyMs: number;
   readonly onChangeChaosLatencyMs: (ms: number) => void;
@@ -54,7 +63,19 @@ export interface InspectorTabsPaneProps {
   readonly onChangeChaosFault: (fault: ChaosFaultMode) => void;
 }
 
+type AxDisplayMode = "tokens" | "raw";
+
+const AX_MODE_OPTIONS: readonly SegmentedControlOption<AxDisplayMode>[] = [
+  { label: "Token View", value: "tokens" },
+  { label: "Raw Text", value: "raw" },
+];
+
+function tagSectionTokens(text: string, group: string, tone: TokenViewerTone): TokenViewerToken[] {
+  return estimateTokens(text).map((tok) => ({ text: tok.text, group, tone }));
+}
+
 export function InspectorTabsPane({
+  targetKey,
   fullscreen,
   effectiveTab,
   onChangeTab,
@@ -77,6 +98,34 @@ export function InspectorTabsPane({
   chaosFault,
   onChangeChaosFault,
 }: InspectorTabsPaneProps): ReactNode {
+  const [axMode, setAxMode] = useState<AxDisplayMode>("tokens");
+
+  const declarationData = useMemo(
+    () => declaration ?? { error: extractedDiagnostics },
+    [declaration, extractedDiagnostics],
+  );
+
+  const axTokens = useMemo<readonly TokenViewerToken[]>(() => {
+    const sections: { text: string; group: string; tone: TokenViewerTone }[] = [];
+    if (agentSemanticPreview.semanticText) {
+      sections.push({ text: agentSemanticPreview.semanticText, group: "semantic-view", tone: "info" });
+    }
+    if (agentSemanticPreview.hasFallback && agentSemanticPreview.fallbackText) {
+      sections.push({ text: agentSemanticPreview.fallbackText, group: "fallback-text", tone: "success" });
+    }
+    if (agentSemanticPreview.hasDiagnostics && agentSemanticPreview.axDiag) {
+      sections.push({ text: agentSemanticPreview.axDiag, group: "diagnostics", tone: "warning" });
+    }
+    const tokens: TokenViewerToken[] = [];
+    for (let i = 0; i < sections.length; i += 1) {
+      const sec = sections[i]!;
+      const needsTrailNewline = i < sections.length - 1 && !/[\r\n]$/.test(sec.text);
+      const content = needsTrailNewline ? `${sec.text}\n` : sec.text;
+      tokens.push(...tagSectionTokens(content, sec.group, sec.tone));
+    }
+    return tokens;
+  }, [agentSemanticPreview]);
+
   return (
     <div className="dbg-tabs-pane">
       <Tabs<InspectorTabId>
@@ -164,12 +213,18 @@ export function InspectorTabsPane({
 
               <div className="dbg-block">
                 <div className="dbg-sublabel">Sanitized V2SurfaceFrame Root</div>
-                <Code
-                  code={labFrame ? JSON.stringify(labFrame.root, null, 2) : "(No rendered frame yet)"}
-                  language="json"
-                  copyable
-                  wordWrap
-                />
+                {labFrame ? (
+                  <JsonViewer
+                    key={`${targetKey}:${labFrame.root.length > 0 ? "1" : "0"}`}
+                    data={labFrame.root}
+                    defaultExpandedDepth={2}
+                    maxHeight="min(360px, 48vh)"
+                    searchable
+                    size="small"
+                  />
+                ) : (
+                  <div className="dbg-empty-note">(No rendered frame yet)</div>
+                )}
               </div>
             </div>
           </ScrollArea>
@@ -220,11 +275,13 @@ export function InspectorTabsPane({
               ) : null}
               <div className="dbg-block">
                 <div className="dbg-sublabel">Extracted SproutDeclaration (zero-QuickJS header AST)</div>
-                <Code
-                  code={JSON.stringify(declaration ?? { error: extractedDiagnostics }, null, 2)}
-                  language="json"
-                  copyable
-                  wordWrap
+                <JsonViewer
+                  key={`${targetKey}:${declaration ? "ok" : "err"}`}
+                  data={declarationData}
+                  defaultExpandedDepth={3}
+                  maxHeight="min(320px, 44vh)"
+                  searchable
+                  size="small"
                 />
               </div>
               <div className="dbg-block">
@@ -303,18 +360,48 @@ export function InspectorTabsPane({
             size="small"
           >
             <div className="dbg-stack">
-              <div className="dbg-block">
-                <div className="dbg-sublabel">Same-Source Semantic View (exact LLM context — ZERO raw JSX)</div>
-                <Code code={agentSemanticPreview.semanticText} copyable wordWrap />
+              <div className="dbg-ax-head">
+                <div className="dbg-sublabel">Same-Source AX Context (estimated tokens)</div>
+                <SegmentedControl<AxDisplayMode>
+                  size="small"
+                  itemWidth="content"
+                  aria-label="Agent View format"
+                  options={AX_MODE_OPTIONS}
+                  value={axMode}
+                  onUpdateValue={setAxMode}
+                />
               </div>
-              <div className="dbg-block">
-                <div className="dbg-sublabel">Plain-Text Fallback (notifications / search)</div>
-                <Code code={agentSemanticPreview.fallbackText} copyable wordWrap />
-              </div>
-              <div className="dbg-block">
-                <div className="dbg-sublabel">Self-Heal AX Diagnostics Prompt</div>
-                <Code code={agentSemanticPreview.axDiag} copyable wordWrap />
-              </div>
+
+              {axMode === "tokens" ? (
+                <div className="dbg-block">
+                  <TokenViewer
+                    key={targetKey}
+                    defaultViewMode="structured"
+                    maxHeight="min(420px, 52vh)"
+                    showBreakdown
+                    size="small"
+                    tokens={axTokens}
+                  />
+                  {!agentSemanticPreview.hasDiagnostics ? (
+                    <div className="dbg-empty-note">Self-heal diagnostics: clean render (0 diagnostics)</div>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  <div className="dbg-block">
+                    <div className="dbg-sublabel">Same-Source Semantic View (exact LLM context — ZERO raw JSX)</div>
+                    <Code code={agentSemanticPreview.semanticText} copyable wordWrap />
+                  </div>
+                  <div className="dbg-block">
+                    <div className="dbg-sublabel">Plain-Text Fallback (notifications / search)</div>
+                    <Code code={agentSemanticPreview.fallbackText} copyable wordWrap />
+                  </div>
+                  <div className="dbg-block">
+                    <div className="dbg-sublabel">Self-Heal AX Diagnostics Prompt</div>
+                    <Code code={agentSemanticPreview.axDiag} copyable wordWrap />
+                  </div>
+                </>
+              )}
             </div>
           </ScrollArea>
         </TabPanel>

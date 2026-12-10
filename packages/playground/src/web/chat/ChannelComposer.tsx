@@ -7,7 +7,6 @@ import { AlertIcon, SendIcon, StopIcon } from "./icons";
 
 export interface ChannelComposerProps {
   readonly inputRef: RefObject<HTMLTextAreaElement | null>;
-  readonly token: string;
   readonly connLink: string;
   readonly debugMode: boolean;
   readonly designSystem: DesignSystemId;
@@ -27,7 +26,6 @@ export interface ChannelComposerProps {
 
 export function ChannelComposer({
   inputRef,
-  token,
   connLink,
   debugMode,
   designSystem,
@@ -106,9 +104,7 @@ export function ChannelComposer({
             wrapperClassName="chat-composer-input-wrap"
             className="chat-composer-input"
             aria-label="Message Sprout"
-            placeholder={
-              !token ? "Open the page with its #token=… access link to write here" : "Message Sprout…"
-            }
+            placeholder="Message Sprout…"
             data-testid="composer-input"
             value={draft}
             disabled={disabled}
@@ -166,14 +162,9 @@ export function ChannelComposer({
           </div>
         </form>
 
-        {!token || connLink === "offline" || debugMode ? (
+        {connLink === "offline" || debugMode ? (
           <div className="chat-reason" aria-live="polite">
-            {!token ? (
-              <>
-                <AlertIcon size={12} />
-                Open this page with the #token=… access link printed by the server to send messages.
-              </>
-            ) : connLink === "offline" ? (
+            {connLink === "offline" ? (
               <>
                 <AlertIcon size={12} />
                 Reconnecting to playground server…

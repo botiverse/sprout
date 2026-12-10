@@ -34,11 +34,11 @@ const WS_BACKOFF_BASE_MS = 1_000;
 const WS_BACKOFF_MAX_MS = 15_000;
 
 export interface ConnectionInfo {
-  link: "connecting" | "live" | "offline" | "no-token";
+  link: "connecting" | "live" | "offline" | "unauthenticated";
   provider: string | null;
   model: string | null;
   models: readonly ModelOption[];
-  hasToken: boolean;
+  authenticated: boolean;
 }
 
 export type SubmitOpResponse =
@@ -79,28 +79,41 @@ export interface PlaygroundClient {
   ): Promise<SubmitOpResponse>;
 }
 
-export function usePlaygroundClient(token: string): PlaygroundClient {
+export interface PlaygroundClientAuth {
+  readonly authenticated: boolean;
+  readonly bearerToken?: string;
+  readonly onUnauthorized?: () => void;
+}
+
+export function usePlaygroundClient(auth: PlaygroundClientAuth): PlaygroundClient {
+  const { authenticated, bearerToken = "", onUnauthorized } = auth;
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  onUnauthorizedRef.current = onUnauthorized;
+
   const [chats, setChats] = useState<WireChat[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [conn, setConn] = useState<ConnectionInfo>({
-    link: token ? "connecting" : "no-token",
+    link: authenticated ? "connecting" : "unauthenticated",
     provider: null,
     model: null,
     models: [],
-    hasToken: Boolean(token),
+    authenticated,
   });
   const lastWsEventRef = useRef(0);
   const sseStreamsRef = useRef<Map<string, ResumableStreamHandle>>(new Map());
   const closedSseKeysRef = useRef<Set<string>>(new Set());
 
   const authHeaders = useMemo(
-    () => ({ "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }),
-    [token],
+    () => ({
+      "Content-Type": "application/json",
+      ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+    }),
+    [bearerToken],
   );
 
   useEffect(() => {
-    if (!token) {
-      setConn({ link: "no-token", provider: null, model: null, models: [], hasToken: false });
+    if (!authenticated) {
+      setConn({ link: "unauthenticated", provider: null, model: null, models: [], authenticated: false });
       setLoaded(true);
       return;
     }
@@ -149,7 +162,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         provider: data.provider,
         model: data.model,
         models: Array.isArray(data.models) ? data.models : prev.models,
-        hasToken: true,
+        authenticated: true,
       }));
     };
 
@@ -166,7 +179,9 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       const wsUrl = `${proto}//${window.location.host}${API_ROUTE.WS}`;
       const protocols = wsTicket
         ? [WS_PROTOCOL, `ticket.${wsTicket}`]
-        : [WS_PROTOCOL, `token.${token}`];
+        : bearerToken
+          ? [WS_PROTOCOL, `token.${bearerToken}`]
+          : [WS_PROTOCOL];
       const socket = new WebSocket(wsUrl, protocols);
       ws = socket;
 
@@ -295,9 +310,16 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         clearSocketTimers();
         prevWs.close();
       }
-      setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", hasToken: true }));
-      void fetch(API_ROUTE.STATE, { headers: { Authorization: `Bearer ${token}` } })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      setConn((prev) => (prev.link === "live" ? prev : { ...prev, link: "connecting", authenticated: true }));
+      const reqHeaders: Record<string, string> = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
+      void fetch(API_ROUTE.STATE, { credentials: "same-origin", headers: reqHeaders })
+        .then((r) => {
+          if (r.status === 401) {
+            onUnauthorizedRef.current?.();
+            return Promise.reject(new Error("Unauthorized"));
+          }
+          return r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`));
+        })
         .then(async (data: ServerSnapshot) => {
           if (closed) return;
           applySnapshot(data);
@@ -305,19 +327,25 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           try {
             const tr = await fetch(API_ROUTE.WS_TICKET, {
               method: "POST",
-              headers: { Authorization: `Bearer ${token}` },
+              credentials: "same-origin",
+              headers: reqHeaders,
             });
+            if (tr.status === 401) {
+              onUnauthorizedRef.current?.();
+              return;
+            }
             if (tr.ok) {
               const tj = (await tr.json()) as { ticket?: string };
               if (typeof tj.ticket === "string" && tj.ticket) ticket = tj.ticket;
             }
           } catch {
-            // Fall back to subprotocol token auth if ticket endpoint unavailable.
+            // Fall back to cookie/subprotocol auth if ticket endpoint unavailable.
           }
           if (!closed) openSocket(ticket);
         })
-        .catch(() => {
+        .catch((err) => {
           if (closed) return;
+          if (err instanceof Error && err.message === "Unauthorized") return;
           setConn((prev) => ({ ...prev, link: "offline" }));
           scheduleReconnect();
         });
@@ -363,7 +391,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       clearSocketTimers();
       ws?.close();
     };
-  }, [token]);
+  }, [authenticated, bearerToken]);
 
   const activeStreamingTargets = useMemo(() => {
     const list: Array<{ readonly key: string; readonly chatId: string; readonly messageId: string; readonly afterSeq: number }> = [];
@@ -382,16 +410,16 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     return list;
   }, [chats]);
 
-  // Clear closed-key tombstones whenever auth token changes so re-authentication can resume streams.
+  // Clear closed-key tombstones whenever auth state changes so re-authentication can resume streams.
   useEffect(() => {
     closedSseKeysRef.current.clear();
-  }, [token]);
+  }, [authenticated, bearerToken]);
 
   // Attach one resumable HTTP SSE subscription per active streaming assistant message.
   useEffect(() => {
     const map = sseStreamsRef.current;
     const closedKeys = closedSseKeysRef.current;
-    if (!token) {
+    if (!authenticated) {
       for (const handle of map.values()) handle.close();
       map.clear();
       closedKeys.clear();
@@ -413,10 +441,13 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       if (map.has(target.key) || closedKeys.has(target.key)) continue;
       const handle = openResumableMessageStream({
         url: messageStreamRoute(target.chatId, target.messageId),
-        token,
+        ...(bearerToken ? { token: bearerToken } : {}),
         initialAfterSeq: target.afterSeq,
         onEvent: (ev) => {
           setChats((prev) => applyChatStreamEvent(prev, target.chatId, target.messageId, ev));
+        },
+        onUnauthorized: () => {
+          onUnauthorizedRef.current?.();
         },
         onTerminal: () => {
           closedKeys.add(target.key);
@@ -427,7 +458,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       });
       map.set(target.key, handle);
     }
-  }, [token, activeStreamingTargets]);
+  }, [authenticated, bearerToken, activeStreamingTargets]);
 
   useEffect(
     () => () => {
@@ -439,12 +470,17 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
 
   const createChat = useCallback(
     async (opts: { title?: string; designSystem?: ChatDesignSystemId; model?: string } = {}): Promise<WireChat | null> => {
-      if (!token) return null;
+      if (!authenticated) return null;
       const res = await fetch(API_ROUTE.CHATS, {
         method: "POST",
+        credentials: "same-origin",
         headers: authHeaders,
         body: JSON.stringify(opts),
       });
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        return null;
+      }
       if (!res.ok) return null;
       const data = (await res.json()) as { chat?: WireChat };
       if (data.chat) {
@@ -453,7 +489,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       }
       return null;
     },
-    [authHeaders, token],
+    [authHeaders, authenticated],
   );
 
   const updateChat = useCallback(
@@ -461,12 +497,17 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       chatId: string,
       patch: { title?: string; designSystem?: ChatDesignSystemId; model?: string | null },
     ): Promise<WireChat | null> => {
-      if (!token) return null;
+      if (!authenticated) return null;
       const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}`, {
         method: "PATCH",
+        credentials: "same-origin",
         headers: authHeaders,
         body: JSON.stringify(patch),
       });
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        return null;
+      }
       if (!res.ok) return null;
       const data = (await res.json()) as { chat?: WireChat };
       if (data.chat) {
@@ -475,22 +516,27 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
       }
       return null;
     },
-    [authHeaders, token],
+    [authHeaders, authenticated],
   );
 
   const deleteChat = useCallback(
     async (chatId: string): Promise<{ ok: boolean; replacementChat?: WireChat }> => {
-      if (!token) return { ok: false };
+      if (!authenticated) return { ok: false };
       const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}`, {
         method: "DELETE",
+        credentials: "same-origin",
         headers: authHeaders,
       });
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        return { ok: false };
+      }
       if (!res.ok) return { ok: false };
       const data = (await res.json()) as { ok: boolean; replacementChat?: WireChat };
       setChats((prev) => removeChat(prev, chatId, data.replacementChat));
       return data;
     },
-    [authHeaders, token],
+    [authHeaders, authenticated],
   );
 
   const sendMessage = useCallback(
@@ -506,9 +552,14 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     ) => {
       const res = await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/messages`, {
         method: "POST",
+        credentials: "same-origin",
         headers: authHeaders,
         body: JSON.stringify(body),
       });
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        throw new Error("Session expired");
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = (await res.json()) as {
         chatTitle?: string;
@@ -528,7 +579,11 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
 
   const stopTurn = useCallback(
     async (chatId: string) => {
-      await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
+      await fetch(`${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/stop`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHeaders,
+      }).catch(() => {});
     },
     [authHeaders],
   );
@@ -537,8 +592,12 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     async (chatId: string, messageId: string) => {
       const res = await fetch(
         `${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/repair`,
-        { method: "POST", headers: authHeaders },
+        { method: "POST", credentials: "same-origin", headers: authHeaders },
       );
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        throw new Error("Session expired");
+      }
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error ?? `HTTP ${res.status}`);
@@ -565,6 +624,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
         `${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/surfaces/${encodeURIComponent(surfaceId)}/op`,
         {
           method: "POST",
+          credentials: "same-origin",
           headers: authHeaders,
           body: JSON.stringify({
             op: payload.op,
@@ -573,6 +633,10 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           }),
         },
       );
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        throw new Error("Session expired");
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }

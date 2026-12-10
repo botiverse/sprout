@@ -24,7 +24,7 @@ export interface MessageRowProps {
   readonly debugMode: boolean;
   readonly inspectedCardKey?: string | null;
   readonly onInspectCard?: (key: string) => void;
-  readonly token: string;
+  readonly authenticated: boolean;
   readonly connLink: string;
   readonly busy: boolean;
   readonly cardSnapshots: Record<string, SharedSnapshot>;
@@ -48,7 +48,7 @@ export function MessageRow({
   debugMode,
   inspectedCardKey,
   onInspectCard,
-  token,
+  authenticated,
   connLink,
   busy,
   cardSnapshots,
@@ -235,7 +235,7 @@ export function MessageRow({
                   isInspected={inspectedCardKey === `card:${chatId}:${seg.surfaceId ?? `${m.id}-${idx}`}`}
                   building={open && !seg.closed}
                   truncatedStopped={!open && !seg.closed && m.status === MESSAGE_STATUS.STOPPED}
-                  canRepair={Boolean(token) && connLink === "live" && !busy && !msgModelBadge?.isMock}
+                  canRepair={authenticated && connLink === "live" && !busy && !msgModelBadge?.isMock}
                   repairing={open}
                   tolerantStreaming={open}
                   actor={actor}

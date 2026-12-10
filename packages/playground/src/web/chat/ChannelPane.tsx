@@ -37,7 +37,7 @@ export interface ChannelPaneProps {
   debugMode: boolean;
   inspectedCardKey?: string | null;
   onInspectCard?(key: string): void;
-  token: string;
+  authenticated: boolean;
   client: PlaygroundClient;
   chat: WireChat | null;
   split: boolean;
@@ -56,7 +56,7 @@ export function ChannelPane({
   debugMode,
   inspectedCardKey,
   onInspectCard,
-  token,
+  authenticated,
   client,
   chat,
   split,
@@ -258,7 +258,7 @@ export function ChannelPane({
   const sendText = useCallback(
     async (raw: string) => {
       const text = raw.trim();
-      if (!text || !token || !chatId || busy || sending) return;
+      if (!text || !authenticated || !chatId || busy || sending) return;
       const now = Date.now();
       const echoId = `pending-${now}-${Math.random().toString(36).slice(2, 7)}`;
       const delivery = streaming ? DELIVERY_MODE.STREAM : DELIVERY_MODE.ONESHOT;
@@ -323,7 +323,7 @@ export function ChannelPane({
       messages.length,
       sending,
       streaming,
-      token,
+      authenticated,
     ],
   );
 
@@ -354,7 +354,7 @@ export function ChannelPane({
     [actor, actorName, chatId, client],
   );
 
-  const disabled = !token || !chatId || connLink !== "live";
+  const disabled = !authenticated || !chatId || connLink !== "live";
   const canSend = !disabled && !busy && !sending && draft.trim().length > 0;
   const firstMsg = displayedMessages[0];
 
@@ -373,7 +373,7 @@ export function ChannelPane({
             debugMode={debugMode}
             inspectedCardKey={inspectedCardKey}
             onInspectCard={onInspectCard}
-            token={token}
+            authenticated={authenticated}
             connLink={connLink}
             busy={busy}
             cardSnapshots={cardSnapshots}
@@ -401,7 +401,7 @@ export function ChannelPane({
       onInspectCard,
       pikaTheme,
       themeMode,
-      token,
+      authenticated,
     ],
   );
 
@@ -427,7 +427,7 @@ export function ChannelPane({
     () => (
       <ChannelEmptyState
         chatTitle={chatTitle}
-        token={token}
+        authenticated={authenticated}
         chatId={chatId}
         disabled={disabled}
         busy={busy}
@@ -437,7 +437,7 @@ export function ChannelPane({
         onChangeDesignSystem={onChangeDesignSystem}
       />
     ),
-    [busy, chatId, chatTitle, debugMode, designSystem, disabled, onChangeDesignSystem, sendText, token],
+    [busy, chatId, chatTitle, debugMode, designSystem, disabled, onChangeDesignSystem, sendText, authenticated],
   );
 
   return (
@@ -524,7 +524,6 @@ export function ChannelPane({
 
       <ChannelComposer
         inputRef={inputRef}
-        token={token}
         connLink={connLink}
         debugMode={debugMode}
         designSystem={designSystem}

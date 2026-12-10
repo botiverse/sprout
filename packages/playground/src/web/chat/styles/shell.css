@@ -309,3 +309,71 @@
   font-size: 11.5px;
 }
 
+/* ---- auth gate (clean Pika-tokenized access card) ------------------------------------------- */
+.playground-auth-screen {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--pw-alias-bg-page, #ffffff);
+  color: var(--pw-alias-label-primary, #18181b);
+}
+
+.playground-auth-card {
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 28px 24px;
+  border-radius: var(--p-radius-container, 14px);
+  background: var(--pw-alias-bg-surface, #ffffff);
+  border: 1px solid var(--pw-alias-border-neutral, #e4e4e7);
+  box-shadow: var(--p-shadow-sm, 0 4px 16px rgba(0, 0, 0, 0.06));
+}
+
+.playground-auth-emblem {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--pw-alias-surface-primary-soft, rgba(24, 160, 88, 0.1));
+  color: var(--pw-alias-primary, #18a058);
+}
+
+.playground-auth-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--pw-alias-label-primary, #18181b);
+}
+
+.playground-auth-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--pw-alias-label-secondary, #52525b);
+}
+
+.playground-auth-fields {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.playground-auth-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--pw-alias-error, #dc2626);
+}
+
+

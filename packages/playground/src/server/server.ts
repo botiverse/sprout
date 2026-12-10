@@ -16,7 +16,15 @@ import {
   messageStreamRoute,
 } from "../shared/constants";
 import type { DeliveryMode } from "../shared/constants";
-import { SECURITY_HEADERS, WS_TICKET_TTL_MS, createPlaygroundAuth, jsonResponse, readBody } from "./auth";
+import {
+  SECURITY_HEADERS,
+  WS_TICKET_TTL_MS,
+  createPlaygroundAuth,
+  extractAccessTokenInput,
+  isAllowedRequestOrigin,
+  jsonResponse,
+  readBody,
+} from "./auth";
 import { normalizeDesignSystem } from "./providers";
 import type { DesignSystemId, ModelOption, WakeTurnContext } from "./providers";
 import { runSelfCheckAndRepair } from "./repair";
@@ -61,7 +69,7 @@ function safeDecodeUriSegment(raw: string): string | null {
 }
 
 export function createPlaygroundServer(options: PlaygroundServerOptions): PlaygroundServer {
-  const auth = createPlaygroundAuth(options.accessToken);
+  const auth = createPlaygroundAuth(options.accessToken, options.allowedOrigins);
   const activeAborts = new Map<string, AbortController>();
   const wsHeartbeatMs = options.wsHeartbeatMs ?? 20_000;
   const autoRepairEnabled = options.autoRepair !== false;
@@ -294,6 +302,67 @@ export function createPlaygroundServer(options: PlaygroundServerOptions): Playgr
         provider: options.provider.name,
         model: options.provider.model,
       });
+    }
+
+    if (url.pathname === API_ROUTE.AUTH_SESSION) {
+      if (req.method === "GET") {
+        return jsonResponse(
+          res,
+          200,
+          { authenticated: auth.isAuthorized(req) },
+          { "Cache-Control": "no-store" },
+        );
+      }
+      if (req.method === "POST") {
+        if (!isAllowedRequestOrigin(req, options.allowedOrigins)) {
+          return jsonResponse(res, 403, { error: "Forbidden origin" }, { "Cache-Control": "no-store" });
+        }
+        try {
+          const authHeader = req.headers.authorization;
+          let candidate = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+          if (!candidate) {
+            const raw = await readBody(req, 4_096);
+            const parsed = raw.trim() ? (JSON.parse(raw) as { token?: unknown }) : {};
+            if (typeof parsed.token === "string") {
+              candidate = extractAccessTokenInput(parsed.token);
+            }
+          }
+          if (!auth.matchesMasterToken(candidate)) {
+            return jsonResponse(
+              res,
+              401,
+              { ok: false, authenticated: false, error: "Invalid access token" },
+              { "Cache-Control": "no-store" },
+            );
+          }
+          return jsonResponse(
+            res,
+            200,
+            { ok: true, authenticated: true },
+            {
+              "Cache-Control": "no-store",
+              "Set-Cookie": auth.buildSetSessionCookieHeader(req),
+            },
+          );
+        } catch {
+          return jsonResponse(res, 400, { error: "Invalid JSON" }, { "Cache-Control": "no-store" });
+        }
+      }
+      if (req.method === "DELETE") {
+        if (!isAllowedRequestOrigin(req, options.allowedOrigins)) {
+          return jsonResponse(res, 403, { error: "Forbidden origin" }, { "Cache-Control": "no-store" });
+        }
+        return jsonResponse(
+          res,
+          200,
+          { ok: true, authenticated: false },
+          {
+            "Cache-Control": "no-store",
+            "Set-Cookie": auth.buildClearSessionCookieHeader(req),
+          },
+        );
+      }
+      return jsonResponse(res, 405, { error: "Method not allowed" }, { "Cache-Control": "no-store" });
     }
 
     if (url.pathname.startsWith("/api/")) {

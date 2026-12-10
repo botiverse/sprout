@@ -1,8 +1,54 @@
+# Node / JS / TS
 node_modules/
 dist/
 dist-next/
-*.tsbuildinfo
 dist-bench/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Playground & eval local state
+packages/playground/data/
 demo-server/data/
 demo-server/dist-oar/
 evals/ax/results/
+.env
+.env.*
+!.env.example
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# Kotlin / Gradle / Android
+# Keep `build/` scoped so Kotlin package directories (`kotlin/build/raft/...`) are never ignored.
+.gradle/
+.kotlin/
+mobile/kotlin/build/
+mobile/kotlin/*/build/
+mobile/kotlin/local.properties
+*.hprof
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Swift / Xcode
+mobile/swift/.build/
+mobile/swift/.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+
+# Native C / QuickJS build outputs
+packages/quickjs-native/*.o
+packages/quickjs-native/*.a
+packages/quickjs-native/*.so
+packages/quickjs-native/*.dylib

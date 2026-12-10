@@ -15,10 +15,11 @@ const RETRY_MAX_MS = 3_000;
 
 export interface OpenResumableStreamOptions {
   readonly url: string;
-  readonly token: string;
+  readonly token?: string;
   readonly initialAfterSeq?: number;
   readonly onEvent: (event: SproutStreamEvent) => void;
   readonly onTerminal?: () => void;
+  readonly onUnauthorized?: () => void;
 }
 
 export interface ResumableStreamHandle {
@@ -28,7 +29,7 @@ export interface ResumableStreamHandle {
 export function openResumableMessageStream(
   options: OpenResumableStreamOptions,
 ): ResumableStreamHandle {
-  const { url, token, onEvent, onTerminal } = options;
+  const { url, token, onEvent, onTerminal, onUnauthorized } = options;
   let lastSeq =
     typeof options.initialAfterSeq === "number" &&
     Number.isSafeInteger(options.initialAfterSeq) &&
@@ -60,8 +61,9 @@ export function openResumableMessageStream(
       const targetUrl = lastSeq > 0 ? `${url}?after=${lastSeq}` : url;
       const res = await fetch(targetUrl, {
         method: "GET",
+        credentials: "same-origin",
         headers: {
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
           Accept: "text/event-stream",
           ...(lastSeq > 0 ? { "Last-Event-ID": String(lastSeq) } : {}),
         },
@@ -75,6 +77,7 @@ export function openResumableMessageStream(
       if (res.status === 401 || res.status === 404) {
         void res.body?.cancel();
         terminal = true;
+        if (res.status === 401) onUnauthorized?.();
         onTerminal?.();
         return;
       }

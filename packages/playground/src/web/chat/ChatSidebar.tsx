@@ -72,7 +72,7 @@ function ChatList({
   chats,
   activeChatId,
   isDebug,
-  token,
+  authenticated,
   inDrawer,
   onSelectChat,
   onDeleteChat,
@@ -80,7 +80,7 @@ function ChatList({
   chats: readonly WireChat[];
   activeChatId: string;
   isDebug: boolean;
-  token: string;
+  authenticated: boolean;
   inDrawer: boolean;
   onSelectChat: (chatId: string) => void;
   onDeleteChat: (chatId: string) => void;
@@ -112,7 +112,7 @@ function ChatList({
                 </Tag>
               ) : null}
             </button>
-            {token ? (
+            {authenticated ? (
               <Button
                 attrType="button"
                 quaternary
@@ -140,7 +140,7 @@ export interface ChatSidebarProps {
   readonly chats: readonly WireChat[];
   readonly activeChatId: string;
   readonly isDebug: boolean;
-  readonly token: string;
+  readonly authenticated: boolean;
   readonly connLink: string;
   readonly statusLine: { dot: AttentionDotType; text: string };
   readonly statusDetail?: string;
@@ -158,7 +158,7 @@ export function ChatSidebar({
   chats,
   activeChatId,
   isDebug,
-  token,
+  authenticated,
   connLink,
   statusLine,
   statusDetail,
@@ -206,7 +206,7 @@ export function ChatSidebar({
           size="small"
           className="chat-new-btn"
           data-testid="new-chat-btn"
-          disabled={!token || connLink !== "live"}
+          disabled={!authenticated || connLink !== "live"}
           icon={<PlusIcon size={14} />}
           onClick={onNewChat}
         >
@@ -225,7 +225,7 @@ export function ChatSidebar({
           chats={chats}
           activeChatId={activeChatId}
           isDebug={isDebug}
-          token={token}
+          authenticated={authenticated}
           inDrawer={false}
           onSelectChat={onSelectChat}
           onDeleteChat={onDeleteChat}
@@ -263,7 +263,7 @@ export interface MobileNavDrawerProps {
   readonly modelSelectOptions: readonly ModelSelectOption[];
   readonly activeModelId: string;
   readonly onChangeModel: (modelId: string) => void;
-  readonly token: string;
+  readonly authenticated: boolean;
   readonly connLink: string;
   readonly statusLine: { dot: AttentionDotType; text: string };
   readonly themeName: ThemeName;
@@ -286,7 +286,7 @@ export function MobileNavDrawer({
   modelSelectOptions,
   activeModelId,
   onChangeModel,
-  token,
+  authenticated,
   connLink,
   statusLine,
   themeName,
@@ -306,7 +306,7 @@ export function MobileNavDrawer({
             secondary
             block
             size="small"
-            disabled={!token || connLink !== "live"}
+            disabled={!authenticated || connLink !== "live"}
             icon={<PlusIcon size={14} />}
             onClick={() => {
               onUpdateOpen(false);
@@ -335,7 +335,7 @@ export function MobileNavDrawer({
                 size="small"
                 options={modelSelectOptions}
                 value={activeModelId}
-                disabled={!activeChatId || !token || modelSelectOptions.length <= 1}
+                disabled={!activeChatId || !authenticated || modelSelectOptions.length <= 1}
                 renderLabel={renderModelOptionLabel}
                 onUpdateValue={(val) => {
                   if (typeof val === "string") onChangeModel(val);
@@ -351,7 +351,7 @@ export function MobileNavDrawer({
                 chats={chats}
                 activeChatId={activeChatId}
                 isDebug={isDebug}
-                token={token}
+                authenticated={authenticated}
                 inDrawer
                 onSelectChat={onSelectChat}
                 onDeleteChat={onDeleteChat}

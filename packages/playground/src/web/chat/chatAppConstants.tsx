@@ -83,7 +83,7 @@ export function statusMeta(
   conn: ConnectionInfo | null,
   activeModelLabel?: string | null,
 ): { dot: AttentionDotType; text: string } {
-  if (!conn || !conn.hasToken) return { dot: "neutral", text: "no access token" };
+  if (!conn || !conn.authenticated) return { dot: "neutral", text: "signed out" };
   if (conn.link === "live") {
     const label =
       activeModelLabel ??

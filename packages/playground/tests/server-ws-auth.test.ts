@@ -454,4 +454,121 @@ describe("@sprout/playground server (V2)", () => {
     // No empty trailing newline segment emitted
     expect(segs.length).toBe(2);
   });
+
+  it("HttpOnly SameSite=Lax session cookie persists auth across tabs, supports WS/SSE, and blocks cross-site CSRF", async () => {
+    const server = createPlaygroundServer({
+      provider: new ScriptedProvider(5),
+      accessToken: "session-secret-token-xyz",
+    });
+    const { url } = await server.listen(0);
+    const wsBase = url.replace(/^http/, "ws");
+    try {
+      // 1. Unauthenticated probe reports false with Cache-Control: no-store
+      const probe0 = await fetch(`${url}/api/auth/session`);
+      expect(probe0.status).toBe(200);
+      expect(probe0.headers.get("cache-control")).toBe("no-store");
+      expect(await probe0.json()).toEqual({ authenticated: false });
+
+      // 2. Bad token rejected with 401 and no cookie
+      const badLogin = await fetch(`${url}/api/auth/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: "wrong-token" }),
+      });
+      expect(badLogin.status).toBe(401);
+      expect(badLogin.headers.get("set-cookie")).toBeNull();
+
+      // 3. Cross-origin POST /api/auth/session rejected with 403
+      const crossLogin = await fetch(`${url}/api/auth/session`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+        },
+        body: JSON.stringify({ token: "session-secret-token-xyz" }),
+      });
+      expect(crossLogin.status).toBe(403);
+
+      // 4. Full pasted invite URL (#token=...) accepted & mints HttpOnly SameSite=Lax cookie
+      const okLogin = await fetch(`${url}/api/auth/session`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-Proto": "https",
+        },
+        body: JSON.stringify({ token: "https://demo.trycloudflare.com/#token=session-secret-token-xyz" }),
+      });
+      expect(okLogin.status).toBe(200);
+      expect(okLogin.headers.get("cache-control")).toBe("no-store");
+      const setCookie = okLogin.headers.get("set-cookie") ?? "";
+      expect(setCookie).toContain("sprout_playground_session=");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Lax");
+      expect(setCookie).toContain("Secure");
+      expect(setCookie).not.toContain("session-secret-token-xyz");
+      const cookiePair = setCookie.split(";")[0]!;
+
+      // 5. Cookie authenticates GET /api/auth/session, GET /api/state, POST /api/chats, POST /api/ws-ticket, and WS
+      const probe1 = await fetch(`${url}/api/auth/session`, { headers: { Cookie: cookiePair } });
+      expect(await probe1.json()).toEqual({ authenticated: true });
+
+      const stateRes = await fetch(`${url}/api/state`, { headers: { Cookie: cookiePair } });
+      expect(stateRes.status).toBe(200);
+
+      const createRes = await fetch(`${url}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookiePair },
+        body: JSON.stringify({ title: "Cookie tab chat" }),
+      });
+      expect(createRes.status).toBe(201);
+
+      const wsTicketRes = await fetch(`${url}/api/ws-ticket`, {
+        method: "POST",
+        headers: { Cookie: cookiePair },
+      });
+      expect(wsTicketRes.status).toBe(200);
+
+      const wsCookie = await new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`, ["sprout.v1"], {
+          headers: { Cookie: cookiePair },
+        });
+        ws.once("open", () => resolve(ws));
+        ws.once("error", reject);
+      });
+      wsCookie.close();
+
+      // 6. Cookie-authenticated mutating requests block cross-site CSRF
+      const csrfOrigin = await fetch(`${url}/api/chats`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          Origin: "https://evil.example",
+        },
+        body: JSON.stringify({ title: "CSRF" }),
+      });
+      expect(csrfOrigin.status).toBe(401);
+
+      const csrfFetchSite = await fetch(`${url}/api/chats`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          "Sec-Fetch-Site": "cross-site",
+        },
+        body: JSON.stringify({ title: "CSRF" }),
+      });
+      expect(csrfFetchSite.status).toBe(401);
+
+      // 7. DELETE /api/auth/session clears the cookie
+      const logoutRes = await fetch(`${url}/api/auth/session`, {
+        method: "DELETE",
+        headers: { Cookie: cookiePair },
+      });
+      expect(logoutRes.status).toBe(200);
+      expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
+    } finally {
+      await server.close();
+    }
+  });
 });

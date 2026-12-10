@@ -7,7 +7,7 @@ import { SparklesIcon, SproutIcon } from "./icons";
 
 export interface ChannelEmptyStateProps {
   readonly chatTitle: string;
-  readonly token: string;
+  readonly authenticated: boolean;
   readonly chatId: string;
   readonly disabled: boolean;
   readonly busy: boolean;
@@ -19,7 +19,7 @@ export interface ChannelEmptyStateProps {
 
 export function ChannelEmptyState({
   chatTitle,
-  token,
+  authenticated,
   chatId,
   disabled,
   busy,
@@ -42,7 +42,7 @@ export function ChannelEmptyState({
           description="Describe any interactive tool, explainer, poll, or dashboard — Sprout streams a live component directly inside the conversation."
           extra={
             <div className="chat-empty-extra">
-              {token && chatId ? (
+              {authenticated && chatId ? (
                 <div className="chat-suggestion-grid" data-testid="suggestions">
                   {SUGGESTION_CARDS.map((card) => (
                     <button

@@ -19,7 +19,9 @@ import { DebugIcon, EditIcon, MenuIcon, ModelBrandIcon, SidebarOpenIcon, SplitVi
 import { usePlaygroundClient } from "./usePlaygroundClient";
 
 export function TeammateViewer({
-  token,
+  authenticated,
+  bearerToken = "",
+  onUnauthorized,
   activeChatId,
   streaming,
   actorPreset,
@@ -31,7 +33,9 @@ export function TeammateViewer({
   onInspectCard,
   onStreaming,
 }: {
-  token: string;
+  authenticated: boolean;
+  bearerToken?: string;
+  onUnauthorized?: () => void;
   activeChatId: string;
   streaming: boolean;
   actorPreset: "member" | "guest" | "agent";
@@ -43,7 +47,7 @@ export function TeammateViewer({
   onInspectCard?(key: string): void;
   onStreaming(on: boolean): void;
 }): ReactNode {
-  const mateClient = usePlaygroundClient(token);
+  const mateClient = usePlaygroundClient({ authenticated, bearerToken, onUnauthorized });
   const mateChat = mateClient.chats.find((c) => c.id === activeChatId) ?? mateClient.chats[0] ?? null;
   return (
     <ChannelPane
@@ -55,7 +59,7 @@ export function TeammateViewer({
       debugMode={debugMode}
       inspectedCardKey={inspectedCardKey}
       onInspectCard={onInspectCard}
-      token={token}
+      authenticated={authenticated}
       client={mateClient}
       chat={mateChat}
       split
@@ -162,7 +166,7 @@ export interface ChatTopBarProps {
   readonly onExpandSidebar: () => void;
   readonly activeChat: WireChat | null;
   readonly activeChatTitle: string;
-  readonly token: string;
+  readonly authenticated: boolean;
   readonly editingTitle: boolean;
   readonly titleInput: string;
   readonly onChangeTitleInput: (next: string) => void;
@@ -190,7 +194,7 @@ export function ChatTopBar({
   onExpandSidebar,
   activeChat,
   activeChatTitle,
-  token,
+  authenticated,
   editingTitle,
   titleInput,
   onChangeTitleInput,
@@ -261,7 +265,7 @@ export function ChatTopBar({
             <h1 className="chat-title" data-testid="active-chat-title">
               {activeChatTitle}
             </h1>
-            {activeChat && token ? (
+            {activeChat && authenticated ? (
               <Button
                 attrType="button"
                 quaternary
@@ -294,7 +298,7 @@ export function ChatTopBar({
               className="chat-model-select"
               options={modelSelectOptions}
               value={activeModelId}
-              disabled={!activeChatId || !token}
+              disabled={!activeChatId || !authenticated}
               renderLabel={renderModelOptionLabel}
               onUpdateValue={(val) => {
                 if (typeof val === "string") onChangeModel(val);

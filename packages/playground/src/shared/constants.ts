@@ -7,6 +7,7 @@ export const WS_PROTOCOL = "sprout.v1" as const;
 
 export const API_ROUTE = {
   HEALTH: "/api/health",
+  AUTH_SESSION: "/api/auth/session",
   WS_TICKET: "/api/ws-ticket",
   STATE: "/api/state",
   CHATS: "/api/chats",

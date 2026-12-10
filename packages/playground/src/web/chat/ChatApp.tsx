@@ -26,13 +26,17 @@ import { usePlaygroundClient } from "./usePlaygroundClient";
 import "./chat.css";
 
 export function ChatApp({
-  token,
+  authenticated,
+  bearerToken = "",
+  onUnauthorized,
   initialDebug = false,
 }: {
-  token: string;
+  authenticated: boolean;
+  bearerToken?: string;
+  onUnauthorized?: () => void;
   initialDebug?: boolean;
 }): ReactNode {
-  const client = usePlaygroundClient(token);
+  const client = usePlaygroundClient({ authenticated, bearerToken, onUnauthorized });
   const { themeName, pikaTheme, themeMode, uiMode, setThemeName, toggleThemeMode, setUiMode } =
     usePikaAppearance();
   const [selectedChatId, setSelectedChatId] = useState<string>("");
@@ -225,7 +229,7 @@ export function ChatApp({
       {isDebug ? (
         <ChatDebugBar
           activeDs={activeDs}
-          disabled={!activeChatId || !token}
+          disabled={!activeChatId || !authenticated}
           wide={wide}
           dualViewer={dualViewer}
           splitViewers={splitViewers}
@@ -246,7 +250,7 @@ export function ChatApp({
         debugMode={isDebug}
         inspectedCardKey={effectiveInspectedKey}
         onInspectCard={handleInspectCard}
-        token={token}
+        authenticated={authenticated}
         client={client}
         chat={activeChat}
         split={splitViewers}
@@ -289,7 +293,7 @@ export function ChatApp({
         onExpandSidebar={() => setSidebarCollapsed(false)}
         activeChat={activeChat}
         activeChatTitle={activeChatTitle}
-        token={token}
+        authenticated={authenticated}
         editingTitle={editingTitle}
         titleInput={titleInput}
         onChangeTitleInput={setTitleInput}
@@ -343,7 +347,9 @@ export function ChatApp({
             <SplitHandle indicator aria-label="Resize viewers" />
             <SplitPanel id="viewer-mate" defaultSize="50%" minSize="30%">
               <TeammateViewer
-                token={token}
+                authenticated={authenticated}
+                bearerToken={bearerToken}
+                onUnauthorized={onUnauthorized}
                 activeChatId={activeChatId}
                 streaming={streaming}
                 actorPreset={matePreset}
@@ -395,7 +401,7 @@ export function ChatApp({
                 chats={client.chats}
                 activeChatId={activeChatId}
                 isDebug={isDebug}
-                token={token}
+                authenticated={authenticated}
                 connLink={connLink}
                 statusLine={statusLine}
                 statusDetail={activeModelBadge?.detail}
@@ -428,7 +434,7 @@ export function ChatApp({
               modelSelectOptions={modelSelectOptions}
               activeModelId={activeModelId}
               onChangeModel={handleChangeModel}
-              token={token}
+              authenticated={authenticated}
               connLink={connLink}
               statusLine={statusLine}
               themeName={themeName}

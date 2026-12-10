@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent, ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
+  AttentionDot,
   Button,
   Outline,
   ScrollAreaGutters,
@@ -11,7 +12,7 @@ import {
   toast,
   useScrollAreaContainer,
 } from "@pika-lab/react";
-import type { OutlineItem, PikaTheme, ThemeMode, VirtualListApi, VirtualListItemRenderProps } from "@pika-lab/react";
+import type { OutlineItem, PikaTheme, ThemeMode, VirtualListItemRenderProps } from "@pika-lab/react";
 import type { ActorIdentity, AnonymityMode, SharedOpRequest } from "@sprout/protocol";
 import { CHAT_ROLE, DELIVERY_MODE, DESIGN_SYSTEM_ID, MESSAGE_STATUS } from "../../shared/constants";
 import type { DesignSystemId } from "../hostRegistries";
@@ -25,11 +26,12 @@ import {
   summarizeOutlineText,
 } from "./channelConstants";
 import { VIEWER_ROLE_OPTIONS } from "./chatAppConstants";
-import { StickToEnd, formatModelBadge } from "./chatSync";
+import { formatModelBadge } from "./chatSync";
 import type { WireChat, WireMessage } from "./chatSync";
 import { ArrowDownIcon } from "./icons";
 import { MessageRow } from "./MessageRow";
 import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
+import { useTimelineScroll } from "./useTimelineScroll";
 
 const getMessageKey = (m: WireMessage): string => m.id;
 
@@ -140,36 +142,12 @@ export function ChannelPane({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ url: string; from: "message" | "guest" } | null>(null);
-  const [atBottom, setAtBottom] = useState(true);
-  const [activeOutlineKey, setActiveOutlineKey] = useState<string | null>(null);
-  const virtualListRef = useRef<VirtualListApi | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const stickRef = useRef(new StickToEnd());
-  const handRef = useRef(0);
   const timelineScroll = useScrollAreaContainer<HTMLDivElement>({
     guttersPosition: "absolute",
     orientation: "vertical",
     size: "small",
   });
-
-  useEffect(() => {
-    stickRef.current.stuck = true;
-    setAtBottom(true);
-    setPendingLink(null);
-    setActiveOutlineKey(null);
-    virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
-  }, [chatId]);
-
-  useEffect(() => {
-    if (
-      focusSeq &&
-      role === "you" &&
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(hover: hover) and (pointer: fine)").matches
-    ) {
-      inputRef.current?.focus();
-    }
-  }, [focusSeq, role]);
 
   const displayedMessages = useMemo(() => {
     if (!optimistic || optimistic.chatId !== chatId) return messages;
@@ -183,6 +161,29 @@ export function ChannelPane({
     () => displayedMessages.some((m) => m.role === CHAT_ROLE.ASSISTANT && m.streaming),
     [displayedMessages],
   );
+
+  const scroll = useTimelineScroll({
+    chatId,
+    displayedMessages,
+    busy,
+    measureScrollArea: timelineScroll.measure,
+  });
+  const { prepareForTurn } = scroll;
+
+  useEffect(() => {
+    setPendingLink(null);
+  }, [chatId]);
+
+  useEffect(() => {
+    if (
+      focusSeq &&
+      role === "you" &&
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(hover: hover) and (pointer: fine)").matches
+    ) {
+      inputRef.current?.focus();
+    }
+  }, [focusSeq, role]);
 
   const outlineItems = useMemo<readonly OutlineItem[]>(() => {
     let turnNum = 0;
@@ -205,72 +206,6 @@ export function ChannelPane({
     });
   }, [displayedMessages]);
 
-  const syncOutlineFromScroll = useCallback(() => {
-    const api = virtualListRef.current;
-    const scroller = api?.listElRef.current;
-    if (!api || !scroller || displayedMessages.length === 0) return;
-    const threshold = scroller.scrollTop + 48;
-    let current = displayedMessages[0]!.id;
-    for (const m of displayedMessages) {
-      const top = api.getOffsetTopOfKey(m.id);
-      if (typeof top === "number" && top <= threshold) {
-        current = m.id;
-      }
-    }
-    setActiveOutlineKey((prev) => (prev === current ? prev : current));
-  }, [displayedMessages]);
-
-  const reportStick = useCallback(() => {
-    const stuck = stickRef.current.stuck;
-    setAtBottom((prev) => (prev === stuck ? prev : stuck));
-  }, []);
-
-  const follow = useCallback(() => {
-    const el = virtualListRef.current?.listElRef.current;
-    if (!el) return;
-    const to = stickRef.current.onContent(el);
-    if (to !== null && Math.abs(el.scrollTop - to) > 1) {
-      virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
-    }
-    reportStick();
-    syncOutlineFromScroll();
-  }, [reportStick, syncOutlineFromScroll]);
-
-  const scrollToEnd = useCallback(() => {
-    const el = virtualListRef.current?.listElRef.current;
-    if (!el) return;
-    stickRef.current.toEnd(el);
-    virtualListRef.current?.scrollTo({ position: "bottom", behavior: "smooth" });
-    reportStick();
-  }, [reportStick]);
-
-  useLayoutEffect(follow, [follow, displayedMessages, chatId]);
-
-  const markReaderScroll = useCallback(() => {
-    handRef.current = Math.max(handRef.current, performance.now() + 700);
-  }, []);
-
-  const handleTimelinePointerDown = useCallback((e: PointerEvent<HTMLDivElement>) => {
-    const el = virtualListRef.current?.listElRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (e.clientX >= rect.right - 20) {
-      handRef.current = Math.max(handRef.current, performance.now() + 1200);
-    }
-  }, []);
-
-  const handleListScroll = useCallback(
-    (ev: Event) => {
-      const target = ev.currentTarget as HTMLDivElement | null;
-      if (target) {
-        stickRef.current.onScroll(target, performance.now() < handRef.current);
-        reportStick();
-      }
-      syncOutlineFromScroll();
-    },
-    [reportStick, syncOutlineFromScroll],
-  );
-
   const sendText = useCallback(
     async (raw: string) => {
       const text = raw.trim();
@@ -280,8 +215,7 @@ export function ChannelPane({
       const delivery = streaming ? DELIVERY_MODE.STREAM : DELIVERY_MODE.ONESHOT;
       setSending(true);
       setDraft("");
-      stickRef.current.stuck = true;
-      setAtBottom(true);
+      prepareForTurn();
       setOptimistic({
         chatId,
         priorCount: messages.length,
@@ -315,7 +249,7 @@ export function ChannelPane({
           ...(chatModel ? { model: chatModel } : {}),
         });
         setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
-        virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
+        prepareForTurn(true);
       } catch (err) {
         setOptimistic((prev) => (prev?.chatId === chatId ? null : prev));
         setDraft((prev) => (prev === "" ? text : prev));
@@ -329,6 +263,7 @@ export function ChannelPane({
     [
       activeModelEntry,
       actorName,
+      authenticated,
       busy,
       chatId,
       chatModel,
@@ -337,9 +272,9 @@ export function ChannelPane({
       connProvider,
       designSystem,
       messages.length,
+      prepareForTurn,
       sending,
       streaming,
-      authenticated,
     ],
   );
 
@@ -361,13 +296,11 @@ export function ChannelPane({
         designSystem: msgDs ?? DESIGN_SYSTEM_ID.PIKA,
       });
       if (res.ok && res.wakeMessage) {
-        stickRef.current.stuck = true;
-        setAtBottom(true);
-        virtualListRef.current?.scrollTo({ position: "bottom", behavior: "instant" });
+        prepareForTurn(true);
       }
       return res;
     },
-    [actor, actorName, chatId, client],
+    [actor, actorName, chatId, client, prepareForTurn],
   );
 
   const disabled = !authenticated || !chatId || connLink !== "live";
@@ -433,7 +366,7 @@ export function ChannelPane({
               themeMode={themeMode}
               debugMode={debugMode}
               inspectedCardKey={inspectedCardKey}
-              onInspectCard={onInspectCard}
+              onInspectCard={split ? undefined : onInspectCard}
               authenticated={authenticated}
               connLink={connLink}
               busy={busy}
@@ -465,6 +398,7 @@ export function ChannelPane({
       inspectedCardKey,
       onInspectCard,
       pikaTheme,
+      split,
       themeMode,
     ],
   );
@@ -502,7 +436,6 @@ export function ChannelPane({
               <Tag size="tiny" type="primary" bordered={false}>
                 Creator
               </Tag>
-              <span className="chat-pane-subtitle">Full access · can end polls and edit</span>
             </>
           ) : (
             <>
@@ -520,7 +453,10 @@ export function ChannelPane({
                   }}
                 />
               ) : null}
-              <span className="chat-pane-subtitle">Synced in real time</span>
+              <span className="chat-pane-live-pill">
+                <AttentionDot type="success" size="small" />
+                <span>Synced</span>
+              </span>
             </>
           )}
         </div>
@@ -529,10 +465,11 @@ export function ChannelPane({
       <div
         {...timelineScroll.frameProps}
         className={`${timelineScroll.frameProps.className} chat-timeline`}
-        onPointerDown={handleTimelinePointerDown}
+        onPointerDownCapture={scroll.handleTimelinePointerDown}
+        onKeyDownCapture={scroll.handleTimelineKeyDown}
       >
         <VirtualList<WireMessage>
-          componentRef={virtualListRef}
+          componentRef={scroll.virtualListRef}
           domRef={timelineScroll.containerProps.ref}
           className={`${timelineScroll.containerProps.className} chat-vlist`}
           style={timelineScroll.containerProps.style}
@@ -549,14 +486,11 @@ export function ChannelPane({
           header={listHeader}
           empty={emptyState}
           emptyAlign="center"
-          onContentResize={() => {
-            timelineScroll.measure();
-            follow();
-          }}
-          onScroll={handleListScroll}
-          onWheel={markReaderScroll}
-          onTouchMove={markReaderScroll}
-          onKeyDown={markReaderScroll}
+          onContentResize={scroll.handleContentResize}
+          onScroll={scroll.handleListScroll}
+          onWheel={scroll.markReaderScroll}
+          onTouchMove={scroll.markReaderScroll}
+          onKeyDown={scroll.markReaderScroll}
         >
           {renderMessageRow}
         </VirtualList>
@@ -566,31 +500,21 @@ export function ChannelPane({
           <div className="chat-outline-dock">
             <Outline
               items={outlineItems}
-              value={activeOutlineKey ?? outlineItems.at(-1)?.key ?? null}
+              value={scroll.activeOutlineKey ?? outlineItems.at(-1)?.key ?? null}
               placement="right"
               maxVisibleItems={10}
-              onSelect={(key) => {
-                setActiveOutlineKey(key);
-                stickRef.current.stuck = false;
-                setAtBottom(false);
-                virtualListRef.current?.scrollTo({
-                  key,
-                  align: "start",
-                  behavior: "smooth",
-                  scrollMarginTop: 12,
-                });
-              }}
+              onSelect={scroll.selectOutlineKey}
             />
           </div>
         ) : null}
 
-        {!atBottom ? (
+        {scroll.showBackToBottom ? (
           <div className="chat-jump">
             <Button
               attrType="button"
               size="small"
               icon={<ArrowDownIcon size={14} />}
-              onClick={scrollToEnd}
+              onClick={scroll.scrollToEnd}
             >
               Back to bottom
             </Button>
@@ -598,20 +522,22 @@ export function ChannelPane({
         ) : null}
       </div>
 
-      <ChannelComposer
-        inputRef={inputRef}
-        connLink={connLink}
-        activeModelBadge={activeModelBadge}
-        draft={draft}
-        onChangeDraft={setDraft}
-        disabled={disabled}
-        busy={busy}
-        canSend={canSend}
-        pendingLink={pendingLink}
-        onDismissPendingLink={() => setPendingLink(null)}
-        onSubmit={() => void sendText(draft)}
-        onStop={() => void client.stopTurn(chatId)}
-      />
+      {!(split && role === "mate") ? (
+        <ChannelComposer
+          inputRef={inputRef}
+          connLink={connLink}
+          activeModelBadge={activeModelBadge}
+          draft={draft}
+          onChangeDraft={setDraft}
+          disabled={disabled}
+          busy={busy}
+          canSend={canSend}
+          pendingLink={pendingLink}
+          onDismissPendingLink={() => setPendingLink(null)}
+          onSubmit={() => void sendText(draft)}
+          onStop={() => void client.stopTurn(chatId)}
+        />
+      ) : null}
     </section>
   );
 }

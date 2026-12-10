@@ -21,7 +21,7 @@ import {
 import type { ModelSelectOption } from "./chatAppConstants";
 import { ChatSidebar, MobileNavDrawer } from "./ChatSidebar";
 import { formatModelBadge } from "./chatSync";
-import { ChatDebugBar, ChatTopBar, TeammateViewer } from "./ChatTopBar";
+import { ChatTopBar, TeammateViewer } from "./ChatTopBar";
 import { usePlaygroundClient } from "./usePlaygroundClient";
 import "./chat.css";
 
@@ -308,6 +308,7 @@ export function ChatApp({
     <main className="chat-main" data-ui-mode={uiMode}>
       <ChatTopBar
         isDesktop={isDesktop}
+        wide={wide}
         sidebarCollapsed={sidebarCollapsed}
         onOpenMobileMenu={() => setMobileMenuOpen(true)}
         onExpandSidebar={() => updateSidebarCollapsed(false)}
@@ -336,21 +337,14 @@ export function ChatApp({
         onChangeModel={handleChangeModel}
         uiMode={uiMode}
         onChangeUiMode={setUiMode}
+        inspectorFullscreen={inspectorFullscreen}
+        dualViewer={dualViewer}
+        streaming={streaming}
+        anonymityMode={anonymityMode}
+        onChangeDualViewer={setDualViewer}
+        onChangeStreaming={setStreaming}
+        onChangeAnonymityMode={setAnonymityMode}
       />
-
-      {isDebug ? (
-        <ChatDebugBar
-          wide={wide}
-          inspectorFullscreen={inspectorFullscreen}
-          dualViewer={dualViewer}
-          splitViewers={splitViewers}
-          streaming={streaming}
-          anonymityMode={anonymityMode}
-          onChangeDualViewer={setDualViewer}
-          onChangeStreaming={setStreaming}
-          onChangeAnonymityMode={setAnonymityMode}
-        />
-      ) : null}
 
       {isDebug && !wide ? (
         <div className="chat-compact-debug-bar">
@@ -390,8 +384,6 @@ export function ChatApp({
                 pikaTheme={pikaTheme}
                 themeMode={themeMode}
                 debugMode
-                inspectedCardKey={activeInspectedCardKey}
-                onInspectCard={handleInspectCard}
                 onChangeActorPreset={setMatePreset}
               />
             </SplitPanel>

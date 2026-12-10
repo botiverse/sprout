@@ -237,7 +237,6 @@ export function MessageRow({
                   surfaceId={seg.surfaceId ?? `${m.id}-${idx}`}
                   source={seg.content}
                   designSystem={m.designSystem ?? DESIGN_SYSTEM_ID.PIKA}
-                  modelBadge={msgModelBadge}
                   pikaTheme={pikaTheme}
                   themeMode={themeMode}
                   debugMode={debugMode}

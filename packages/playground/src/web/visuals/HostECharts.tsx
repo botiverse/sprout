@@ -10,6 +10,45 @@ function loadECharts(): Promise<EChartsModule> {
   return echartsPromise;
 }
 
+const UNSAFE_TOOLTIP_KEYS = new Set(["extraCssText", "appendTo", "appendToBody", "className"]);
+
+function hardenTooltipEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const src = entry as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (UNSAFE_TOOLTIP_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  out.renderMode = "richText";
+  return out;
+}
+
+function hardenTooltipsRecursive(node: unknown, depth = 0): unknown {
+  if (depth > 16 || !node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => hardenTooltipsRecursive(item, depth + 1));
+  }
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === "tooltip") {
+      out[k] = Array.isArray(v) ? v.map(hardenTooltipEntry) : hardenTooltipEntry(v);
+    } else {
+      out[k] = hardenTooltipsRecursive(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+export function sanitizeEChartsOption(option: Record<string, unknown>): Record<string, unknown> {
+  const cloned = hardenTooltipsRecursive(sanitizeJsonValue(option)) as Record<string, unknown>;
+  if (!("backgroundColor" in cloned)) {
+    cloned.backgroundColor = "transparent";
+  }
+  return cloned;
+}
+
 export interface HostEChartsProps {
   readonly option?: Record<string, unknown>;
   readonly height?: number;
@@ -29,6 +68,7 @@ export function HostECharts({
 }: HostEChartsProps): ReactNode {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const chartElRef = useRef<HTMLDivElement | null>(null);
+  const instanceRef = useRef<import("echarts").ECharts | null>(null);
   const dark = useSproutVisualDarkMode(wrapRef);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const safeHeight = Math.round(clampNum(height, 320, 120, 720));
@@ -36,38 +76,51 @@ export function HostECharts({
 
   const safeOption = useMemo(() => {
     if (!option || typeof option !== "object" || Array.isArray(option)) return null;
-    const cloned = sanitizeJsonValue(option) as Record<string, unknown>;
-    if (!("backgroundColor" in cloned)) {
-      cloned.backgroundColor = "transparent";
-    }
-    return cloned;
+    return sanitizeEChartsOption(option);
   }, [option]);
 
   const optionJson = useMemo(() => (safeOption ? JSON.stringify(safeOption) : ""), [safeOption]);
+  const latestOptionRef = useRef<Record<string, unknown> | null>(safeOption);
+  latestOptionRef.current = safeOption;
+  const hasOption = Boolean(safeOption);
 
+  // Effect 1: Manage ECharts instance lifecycle ONLY when theme mode, renderer, or mount changes
+  // so tab/filter/data updates transition smoothly in place with zero blank canvas flash.
   useEffect(() => {
+    if (!hasOption) {
+      setErrMsg(null);
+      return;
+    }
     const el = chartElRef.current;
-    if (!el || !safeOption) return;
+    if (!el) return;
     let disposed = false;
-    let instance: import("echarts").ECharts | null = null;
     let ro: ResizeObserver | null = null;
 
     void loadECharts()
       .then((echarts) => {
         if (disposed || !chartElRef.current) return;
-        instance = echarts.init(chartElRef.current, dark ? "dark" : undefined, {
+        const inst = echarts.init(chartElRef.current, dark ? "dark" : undefined, {
           renderer: safeRenderer,
         });
-        instance.setOption(safeOption as import("echarts").EChartsCoreOption, {
-          notMerge: true,
-          lazyUpdate: false,
-        });
-        setErrMsg(null);
+        instanceRef.current = inst;
         if (typeof ResizeObserver !== "undefined") {
           ro = new ResizeObserver(() => {
-            instance?.resize();
+            inst.resize();
           });
           ro.observe(chartElRef.current);
+        }
+        if (latestOptionRef.current) {
+          try {
+            inst.setOption(latestOptionRef.current as import("echarts").EChartsCoreOption, {
+              notMerge: true,
+              lazyUpdate: false,
+            });
+            setErrMsg(null);
+          } catch (err) {
+            if (!disposed) {
+              setErrMsg(err instanceof Error ? err.message : String(err));
+            }
+          }
         }
       })
       .catch((err) => {
@@ -79,11 +132,37 @@ export function HostECharts({
     return () => {
       disposed = true;
       ro?.disconnect();
-      instance?.dispose();
+      if (instanceRef.current) {
+        instanceRef.current.dispose();
+        instanceRef.current = null;
+      }
     };
-    // Keyed on serialized safeOption so identical JSON options don't re-init the chart unnecessarily.
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [optionJson, dark, safeRenderer]);
+  }, [hasOption, dark, safeRenderer]);
+
+  // Effect 2: Apply option updates in place on the live instance without disposing it.
+  useEffect(() => {
+    const inst = instanceRef.current;
+    if (!inst || !latestOptionRef.current) return;
+    try {
+      inst.setOption(latestOptionRef.current as import("echarts").EChartsCoreOption, {
+        notMerge: true,
+        lazyUpdate: false,
+      });
+      setErrMsg((prev) => {
+        if (prev !== null) {
+          window.requestAnimationFrame(() => instanceRef.current?.resize());
+        }
+        return null;
+      });
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, [optionJson]);
+
+  // Effect 3: Resize live instance on height-only changes without resetting chart state (zoom/legend).
+  useEffect(() => {
+    instanceRef.current?.resize();
+  }, [safeHeight]);
 
   return (
     <div
@@ -112,12 +191,22 @@ export function HostECharts({
         >
           ECharts requires a JSON <code>option</code> object.
         </div>
-      ) : errMsg ? (
-        <Banner type="error" bordered title="Chart render error">
-          {errMsg}
-        </Banner>
       ) : (
-        <div ref={chartElRef} style={{ width: "100%", height: `${safeHeight}px` }} />
+        <>
+          {errMsg ? (
+            <Banner type="error" bordered title="Chart render error">
+              {errMsg}
+            </Banner>
+          ) : null}
+          <div
+            ref={chartElRef}
+            style={{
+              display: errMsg ? "none" : "block",
+              width: "100%",
+              height: `${safeHeight}px`,
+            }}
+          />
+        </>
       )}
     </div>
   );

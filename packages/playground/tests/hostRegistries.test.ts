@@ -24,6 +24,7 @@ import {
 import { InspectorPreviewPane } from "../src/web/debug/InspectorPreviewPane";
 import { InspectorTabsPane } from "../src/web/debug/InspectorTabsPane";
 import { DEMO_SAMPLES } from "../src/web/samples";
+import { sanitizeEChartsOption } from "../src/web/visuals/HostECharts";
 
 const TEST_ACTOR: ActorIdentity = {
   actorId: "u_test",
@@ -341,11 +342,6 @@ describe("@sprout/playground thin-passthrough host component registries", () => 
           { themeMode: "light" },
           createElement(InspectorPreviewPane, {
             viewportWidth: "100%",
-            onChangeViewportWidth: () => {},
-            showSnapshot: false,
-            onToggleSnapshot: () => {},
-            canResetSnapshot: false,
-            onResetSnapshot: () => {},
             designSystem: "pika",
             renderedLiveNode: null,
             renderedSnapshotNode: null,
@@ -505,5 +501,39 @@ describe("@sprout/playground thin-passthrough host component registries", () => 
         rt.dispose();
       }
     }
+  });
+
+  it("hardens untrusted ECharts tooltip options against HTML/CSS injection", () => {
+    const out = sanitizeEChartsOption({
+      tooltip: {
+        trigger: "axis",
+        renderMode: "html",
+        extraCssText: "position:fixed;background:url(https://evil.example/leak)",
+        appendToBody: true,
+        appendTo: "body",
+        className: "evil-class",
+      },
+      series: [
+        {
+          type: "bar",
+          data: [1, 2, 3],
+          tooltip: {
+            renderMode: "auto",
+            extraCssText: "color:red",
+          },
+        },
+      ],
+    });
+    expect(out.backgroundColor).toBe("transparent");
+    const rootTip = out.tooltip as Record<string, unknown>;
+    expect(rootTip.renderMode).toBe("richText");
+    expect(rootTip.trigger).toBe("axis");
+    expect("extraCssText" in rootTip).toBe(false);
+    expect("appendToBody" in rootTip).toBe(false);
+    expect("appendTo" in rootTip).toBe(false);
+    expect("className" in rootTip).toBe(false);
+    const seriesTip = ((out.series as Record<string, unknown>[])[0]!.tooltip) as Record<string, unknown>;
+    expect(seriesTip.renderMode).toBe("richText");
+    expect("extraCssText" in seriesTip).toBe(false);
   });
 });

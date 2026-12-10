@@ -16,7 +16,7 @@ import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shar
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, createPikaSproutTheme, registryForDesignSystem } from "../hostRegistries";
 import type { DesignSystemId } from "../hostRegistries";
 import { formatSeconds } from "./channelConstants";
-import type { ModelBadgeInfo, WireMessageTiming } from "./chatSync";
+import type { WireMessageTiming } from "./chatSync";
 import { ChevronIcon, InspectorIcon, RepairIcon } from "./icons";
 import type { SubmitOpResponse } from "./usePlaygroundClient";
 
@@ -122,7 +122,6 @@ export interface SproutCardBlockProps {
   readonly surfaceId: string;
   readonly source: string;
   readonly designSystem: DesignSystemId;
-  readonly modelBadge: ModelBadgeInfo | null;
   readonly pikaTheme?: PikaTheme;
   readonly themeMode: ThemeMode;
   readonly debugMode: boolean;
@@ -147,7 +146,6 @@ export function SproutCardBlock({
   surfaceId,
   source,
   designSystem,
-  modelBadge,
   pikaTheme,
   themeMode,
   debugMode,
@@ -323,28 +321,17 @@ export function SproutCardBlock({
         onOpenLink={onOpenLink}
         theme={sproutTheme}
         label={
-          debugMode ? (
-            <span className="chat-frame-label">
-              <span>Interactive card</span>
-              {designSystem !== DESIGN_SYSTEM_ID.PIKA ? (
-                <span className="chat-frame-ds-badge">{dsMeta.badge}</span>
-              ) : null}
-              {building ? (
-                <span className="chat-building">
-                  <Spinner size="xs" aria-hidden />
-                  {hasVisibleNodes
-                    ? `Streaming · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
-                    : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
-                </span>
-              ) : null}
-            </span>
-          ) : building ? (
+          building ? (
             <span className="chat-frame-label">
               <span className="chat-building">
                 <Spinner size="xs" aria-hidden />
                 {hasVisibleNodes
-                  ? `Building… (${frame!.stats.nodes} nodes)`
-                  : `Building… ${(source.length / 1024).toFixed(1)} KB`}
+                  ? debugMode
+                    ? `Streaming · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
+                    : `Building… (${frame!.stats.nodes} nodes)`
+                  : debugMode
+                    ? `Streaming… ${(source.length / 1024).toFixed(1)} KB`
+                    : `Building… ${(source.length / 1024).toFixed(1)} KB`}
               </span>
             </span>
           ) : null
@@ -419,14 +406,12 @@ export function SproutCardBlock({
           </Button>
         </div>
       ) : null}
-      {debugMode ? (
+      {debugMode && onInspect ? (
         <div className="chat-card-debug-strip">
           <div className="chat-card-debug-meta">
             {designSystem !== DESIGN_SYSTEM_ID.PIKA ? <span>{dsMeta.badge} ·</span> : null}
-            {modelBadge ? <span>{modelBadge.label}</span> : null}
             {frame ? (
               <span>
-                {modelBadge ? "· " : ""}
                 {frame.stats.nodes} nodes · rev {frame.revision}
               </span>
             ) : null}
@@ -441,26 +426,24 @@ export function SproutCardBlock({
               </Tag>
             ) : null}
           </div>
-          {onInspect ? (
-            <Tooltip
-              content={isInspected ? "Currently shown in Inspector" : "Open this card in the Inspector"}
-              placement="top"
+          <Tooltip
+            content={isInspected ? "Currently shown in Inspector" : "Open this card in the Inspector"}
+            placement="top"
+          >
+            <Button
+              attrType="button"
+              size="small"
+              type={isInspected ? "primary" : "default"}
+              secondary={isInspected}
+              quaternary={!isInspected}
+              aria-pressed={isInspected}
+              icon={<InspectorIcon size={14} />}
+              data-testid="inspect-card-btn"
+              onClick={() => onInspect(cardKey)}
             >
-              <Button
-                attrType="button"
-                size="small"
-                type={isInspected ? "primary" : "default"}
-                secondary={isInspected}
-                quaternary={!isInspected}
-                aria-pressed={isInspected}
-                icon={<InspectorIcon size={14} />}
-                data-testid="inspect-card-btn"
-                onClick={() => onInspect(cardKey)}
-              >
-                {isInspected ? "Inspecting" : "Inspect"}
-              </Button>
-            </Tooltip>
-          ) : null}
+              {isInspected ? "Inspecting" : "Inspect"}
+            </Button>
+          </Tooltip>
         </div>
       ) : null}
     </div>

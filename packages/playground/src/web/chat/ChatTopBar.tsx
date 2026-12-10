@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { AttentionDot, Button, Kbd, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
+import { AttentionDot, Button, Kbd, Popover, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
 import type { AttentionDotType, PikaTheme, ThemeMode } from "@pika-lab/react";
 import type { AnonymityMode } from "@sprout/protocol";
+import { UI_MODE } from "../../shared/constants";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ChannelPane } from "./ChannelPane";
 import {
@@ -13,7 +14,7 @@ import {
 } from "./chatAppConstants";
 import type { DebugRightPane, ModelSelectOption, ReplyDeliveryOption } from "./chatAppConstants";
 import type { ModelBadgeInfo, ModelOption, WireChat } from "./chatSync";
-import { EditIcon, MenuIcon, ModelBrandIcon, SidebarIcon } from "./icons";
+import { EditIcon, MenuIcon, ModelBrandIcon, SidebarIcon, SlidersIcon } from "./icons";
 import { usePlaygroundClient } from "./usePlaygroundClient";
 
 export function TeammateViewer({
@@ -27,8 +28,6 @@ export function TeammateViewer({
   pikaTheme,
   themeMode,
   debugMode,
-  inspectedCardKey,
-  onInspectCard,
   onChangeActorPreset,
 }: {
   authenticated: boolean;
@@ -41,8 +40,6 @@ export function TeammateViewer({
   pikaTheme: PikaTheme;
   themeMode: ThemeMode;
   debugMode: boolean;
-  inspectedCardKey?: string | null;
-  onInspectCard?(key: string): void;
   onChangeActorPreset?(preset: "member" | "guest" | "agent"): void;
 }): ReactNode {
   const mateClient = usePlaygroundClient({ authenticated, bearerToken, onUnauthorized });
@@ -55,8 +52,6 @@ export function TeammateViewer({
       pikaTheme={pikaTheme}
       themeMode={themeMode}
       debugMode={debugMode}
-      inspectedCardKey={inspectedCardKey}
-      onInspectCard={onInspectCard}
       onChangeActorPreset={onChangeActorPreset}
       authenticated={authenticated}
       client={mateClient}
@@ -67,86 +62,9 @@ export function TeammateViewer({
   );
 }
 
-export interface ChatDebugBarProps {
-  readonly wide: boolean;
-  readonly inspectorFullscreen: boolean;
-  readonly dualViewer: boolean;
-  readonly splitViewers: boolean;
-  readonly streaming: boolean;
-  readonly anonymityMode: AnonymityMode;
-  readonly onChangeDualViewer: (on: boolean) => void;
-  readonly onChangeStreaming: (on: boolean) => void;
-  readonly onChangeAnonymityMode: (mode: AnonymityMode) => void;
-}
-
-export function ChatDebugBar({
-  wide,
-  inspectorFullscreen,
-  dualViewer,
-  splitViewers,
-  streaming,
-  anonymityMode,
-  onChangeDualViewer,
-  onChangeStreaming,
-  onChangeAnonymityMode,
-}: ChatDebugBarProps): ReactNode {
-  const rightPaneValue: DebugRightPane = dualViewer ? "second-viewer" : "inspector";
-  const replyDeliveryValue: ReplyDeliveryOption = streaming ? "stream" : "oneshot";
-
-  return (
-    <div className="chat-debug-toolbar" data-testid="chat-debug-bar">
-      {wide && !inspectorFullscreen ? (
-        <div className="chat-debug-group">
-          <span className="chat-debug-label">Right panel</span>
-          <SegmentedControl<DebugRightPane>
-            size="small"
-            itemWidth="content"
-            aria-label="Debug right panel"
-            data-testid="debug-right-pane-toggle"
-            options={DEBUG_RIGHT_PANE_OPTIONS}
-            value={rightPaneValue}
-            onUpdateValue={(val) => onChangeDualViewer(val === "second-viewer")}
-          />
-        </div>
-      ) : null}
-
-      <div className="chat-debug-group">
-        <span className="chat-debug-label">Reply</span>
-        <SegmentedControl<ReplyDeliveryOption>
-          size="small"
-          itemWidth="content"
-          aria-label="Reply delivery mode"
-          data-testid="streaming-toggle"
-          options={REPLY_DELIVERY_OPTIONS}
-          value={replyDeliveryValue}
-          onUpdateValue={(val) => onChangeStreaming(val === "stream")}
-        />
-      </div>
-
-      {splitViewers ? (
-        <div className="chat-debug-group">
-          <span className="chat-debug-label">Anonymous votes</span>
-          <Select<AnonymityMode>
-            aria-label="Anonymous voting mode"
-            size="small"
-            consistentMenuWidth={false}
-            className="chat-debug-select"
-            options={ANONYMITY_OPTIONS}
-            value={anonymityMode}
-            onUpdateValue={(val) => {
-              if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
-                onChangeAnonymityMode(val);
-              }
-            }}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 export interface ChatTopBarProps {
   readonly isDesktop: boolean;
+  readonly wide: boolean;
   readonly sidebarCollapsed: boolean;
   readonly onOpenMobileMenu: () => void;
   readonly onExpandSidebar: () => void;
@@ -170,10 +88,18 @@ export interface ChatTopBarProps {
   readonly onChangeModel: (modelId: string) => void;
   readonly uiMode: PlaygroundUiMode;
   readonly onChangeUiMode: (mode: PlaygroundUiMode) => void;
+  readonly inspectorFullscreen: boolean;
+  readonly dualViewer: boolean;
+  readonly streaming: boolean;
+  readonly anonymityMode: AnonymityMode;
+  readonly onChangeDualViewer: (on: boolean) => void;
+  readonly onChangeStreaming: (on: boolean) => void;
+  readonly onChangeAnonymityMode: (mode: AnonymityMode) => void;
 }
 
 export function ChatTopBar({
   isDesktop,
+  wide,
   sidebarCollapsed,
   onOpenMobileMenu,
   onExpandSidebar,
@@ -197,8 +123,72 @@ export function ChatTopBar({
   onChangeModel,
   uiMode,
   onChangeUiMode,
+  inspectorFullscreen,
+  dualViewer,
+  streaming,
+  anonymityMode,
+  onChangeDualViewer,
+  onChangeStreaming,
+  onChangeAnonymityMode,
 }: ChatTopBarProps): ReactNode {
   const activeChatId = activeChat?.id ?? "";
+  const isDebug = uiMode === UI_MODE.DEBUG;
+  const rightPaneValue: DebugRightPane = dualViewer ? "second-viewer" : "inspector";
+  const replyDeliveryValue: ReplyDeliveryOption = streaming ? "stream" : "oneshot";
+  const hasCustomDebugOpts = !streaming || anonymityMode !== "hmac_persistent";
+
+  const sessionOptionsPopover = (
+    <Popover
+      trigger="click"
+      placement="bottom-end"
+      width={272}
+      showArrow={false}
+      content={
+        <div className="chat-popover-stack" data-testid="debug-options-popover">
+          <div className="chat-popover-field">
+            <span className="chat-popover-label">Reply delivery</span>
+            <SegmentedControl<ReplyDeliveryOption>
+              size="small"
+              block
+              aria-label="Reply delivery mode"
+              data-testid="streaming-toggle"
+              options={REPLY_DELIVERY_OPTIONS}
+              value={replyDeliveryValue}
+              onUpdateValue={(val) => onChangeStreaming(val === "stream")}
+            />
+          </div>
+          <div className="chat-popover-field">
+            <span className="chat-popover-label">Anonymous votes</span>
+            <Select<AnonymityMode>
+              aria-label="Anonymous voting mode"
+              size="small"
+              options={ANONYMITY_OPTIONS}
+              value={anonymityMode}
+              onUpdateValue={(val) => {
+                if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
+                  onChangeAnonymityMode(val);
+                }
+              }}
+            />
+          </div>
+        </div>
+      }
+    >
+      <Button
+        attrType="button"
+        quaternary={!hasCustomDebugOpts}
+        secondary={hasCustomDebugOpts}
+        type={hasCustomDebugOpts ? "primary" : "default"}
+        size="small"
+        className="chat-header-icon-btn"
+        aria-label="Debug session options"
+        data-testid="debug-options-btn"
+        icon={<SlidersIcon size={13} />}
+      >
+        {isDesktop ? "Session" : undefined}
+      </Button>
+    </Popover>
+  );
 
   return (
     <header className="chat-header">
@@ -276,6 +266,22 @@ export function ChatTopBar({
 
       {isDesktop ? (
         <div className="chat-header-tools">
+          {isDebug && wide && !inspectorFullscreen ? (
+            <SegmentedControl<DebugRightPane>
+              size="small"
+              itemWidth="content"
+              aria-label="Debug panel layout"
+              data-testid="debug-right-pane-toggle"
+              options={DEBUG_RIGHT_PANE_OPTIONS}
+              value={rightPaneValue}
+              onUpdateValue={(val) => onChangeDualViewer(val === "second-viewer")}
+            />
+          ) : null}
+
+          {isDebug && !inspectorFullscreen ? sessionOptionsPopover : null}
+
+          {isDebug && !inspectorFullscreen ? <span className="chat-header-divider" aria-hidden /> : null}
+
           {modelSelectOptions.length > 1 ? (
             <div className="chat-header-model-wrap" title={activeModelBadge?.detail ?? statusLine.text}>
               {connLink !== "live" ? <AttentionDot type={statusLine.dot} size="small" /> : null}
@@ -324,6 +330,8 @@ export function ChatTopBar({
             />
           </div>
         </div>
+      ) : isDebug ? (
+        <div className="chat-header-tools">{sessionOptionsPopover}</div>
       ) : null}
     </header>
   );

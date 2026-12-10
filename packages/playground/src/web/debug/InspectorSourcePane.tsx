@@ -1,82 +1,41 @@
 import type { ReactNode } from "react";
-import { Button, ScrollAreaTextarea, Tag, Tooltip } from "@pika-lab/react";
-import { PlayIcon, ResetIcon, StopIcon } from "../chat/icons";
+import { Button, ScrollAreaTextarea } from "@pika-lab/react";
+import { ResetIcon } from "../chat/icons";
 
 export interface InspectorSourcePaneProps {
   readonly source: string;
-  readonly isStreaming: boolean;
-  readonly effectiveStreaming: boolean;
-  readonly streamLen: number | null;
-  readonly streamPaceMs: 24 | 80;
   readonly isDirty: boolean;
-  readonly compileOk: boolean;
-  readonly compileErrorCode?: string;
-  readonly onStartStream: () => void;
-  readonly onStopStream: () => void;
-  readonly onTogglePace: () => void;
   readonly onRevertEdits: () => void;
   readonly onChangeSource: (next: string) => void;
 }
 
 export function InspectorSourcePane({
   source,
-  isStreaming,
-  effectiveStreaming,
-  streamLen,
-  streamPaceMs,
   isDirty,
-  compileOk,
-  compileErrorCode,
-  onStartStream,
-  onStopStream,
-  onTogglePace,
   onRevertEdits,
   onChangeSource,
 }: InspectorSourcePaneProps): ReactNode {
+  const lineCount = source ? source.split("\n").length : 0;
+
   return (
     <div className="dbg-editor-pane">
-      <div className="dbg-editor-toolbar">
-        <Tooltip
-          content="Step through this source locally to inspect tolerant streaming compilation."
-          placement="bottom"
-        >
-          <Button
-            attrType="button"
-            type={isStreaming ? "warning" : "default"}
-            secondary={isStreaming}
-            size="small"
-            icon={isStreaming ? <StopIcon size={14} /> : <PlayIcon size={14} />}
-            onClick={isStreaming ? onStopStream : onStartStream}
-          >
-            {isStreaming ? `Stop (${streamLen}/${source.length})` : "Simulate stream"}
-          </Button>
-        </Tooltip>
-        <Button attrType="button" quaternary size="small" onClick={onTogglePace}>
-          Pace: {streamPaceMs === 80 ? "slow (80 ms)" : "fast (24 ms)"}
-        </Button>
+      <div className="dbg-editor-eyebrow">
+        <span className="dbg-editor-eyebrow-title">Source · JSX</span>
+        <span className="dbg-editor-eyebrow-meta">
+          {lineCount} lines · {(source.length / 1024).toFixed(1)} KB
+        </span>
         {isDirty ? (
           <Button
             attrType="button"
             quaternary
             size="small"
-            icon={<ResetIcon size={14} />}
+            className="dbg-editor-revert"
+            icon={<ResetIcon size={12} />}
             onClick={onRevertEdits}
           >
-            Revert edits
+            Revert
           </Button>
         ) : null}
-        <div className="dbg-spacer" />
-        <Tag
-          size="tiny"
-          bordered={false}
-          type={effectiveStreaming ? "info" : compileOk ? "success" : "error"}
-        >
-          {effectiveStreaming
-            ? "Streaming…"
-            : compileOk
-              ? "Compile OK"
-              : (compileErrorCode ?? "Error")}
-        </Tag>
       </div>
       <ScrollAreaTextarea
         size="small"

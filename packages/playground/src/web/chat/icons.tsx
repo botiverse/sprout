@@ -39,7 +39,7 @@ import {
   Reply,
   ShieldAlert,
   Sigma,
-  Sprout,
+  SlidersHorizontal,
   Square,
   Sun,
   Trash,
@@ -83,7 +83,7 @@ export {
   Reply as ReplyIcon,
   ShieldAlert as ShieldAlertIcon,
   Sigma as MathIcon,
-  Sprout as SproutIcon,
+  SlidersHorizontal as SlidersIcon,
   Square as StopIcon,
   Sun as SunIcon,
   Trash as TrashIcon,
@@ -93,6 +93,39 @@ export {
   WifiOff as WifiOffIcon,
   Wrench as RepairIcon,
 };
+
+/**
+ * Bespoke Sprout brand mark (V4 Embrace Leaf Bubble): two asymmetric geometric leaves
+ * cradling together into a chat bubble silhouette — generative UI sprouting in dialogue.
+ */
+export function SproutIcon({
+  size = 16,
+  className,
+}: {
+  size?: number;
+  className?: string;
+}): ReactNode {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M3.4 12.4C3.4 7.0 7.6 3.2 14.2 3.2C17.2 3.2 19.5 3.8 20.8 4.6C20.3 9.7 16.9 13.2 11.2 13.2C8.6 13.2 6.5 14.1 5.0 15.7C3.9 14.8 3.4 13.7 3.4 12.4Z"
+        fill="currentColor"
+      />
+      <path
+        d="M20.6 8.4C20.9 9.5 21.0 10.6 21.0 11.9C21.0 16.6 17.4 19.6 11.8 19.6H7.6L4.0 21.1C3.52 21.3 3.06 20.86 3.26 20.38L4.6 17.25C6.1 15.7 8.4 14.9 11.5 14.9C16.2 14.9 19.4 12.5 20.6 8.4Z"
+        fill="currentColor"
+        opacity="0.72"
+      />
+    </svg>
+  );
+}
 
 /**
  * Renders the brand icon from `@pika-lab/icons` matching a model/provider pair.

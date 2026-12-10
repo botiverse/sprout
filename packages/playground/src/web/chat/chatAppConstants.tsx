@@ -22,7 +22,7 @@ export const UI_MODE_OPTIONS: readonly SegmentedControlOption<PlaygroundUiMode>[
 
 export const DEBUG_RIGHT_PANE_OPTIONS: readonly SegmentedControlOption<DebugRightPane>[] = [
   { label: "Inspector", value: "inspector" },
-  { label: "Second viewer", value: "second-viewer" },
+  { label: "2nd viewer", value: "second-viewer" },
 ];
 
 export const REPLY_DELIVERY_OPTIONS: readonly SegmentedControlOption<ReplyDeliveryOption>[] = [
@@ -36,7 +36,7 @@ export const COMPACT_DEBUG_PANE_OPTIONS: readonly SegmentedControlOption<"chat" 
 ];
 
 export const VIEWER_ROLE_OPTIONS: readonly SelectOption<"member" | "guest" | "agent">[] = [
-  { label: "Member (can edit)", value: "member" },
+  { label: "Member", value: "member" },
   { label: "Guest (read-only)", value: "guest" },
   { label: "Agent", value: "agent" },
 ];

@@ -10,6 +10,9 @@ function loadMermaid(): Promise<MermaidModule> {
   return mermaidPromise;
 }
 
+const DEFAULT_MERMAID_MAX_HEIGHT = 380;
+const MIN_MERMAID_STAGE_HEIGHT = 200;
+
 export interface HostMermaidProps {
   readonly code?: string;
   readonly chart?: string;
@@ -37,6 +40,17 @@ export function HostMermaid({
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
 
+  const maxStageH =
+    typeof height === "number" && Number.isFinite(height)
+      ? Math.round(clampNum(height, DEFAULT_MERMAID_MAX_HEIGHT, 120, 900))
+      : DEFAULT_MERMAID_MAX_HEIGHT;
+
+  // High-water stage height prevents the card and its tabs from jumping vertically when
+  // switching between tall vertical (TD) and compact horizontal (LR) Mermaid presets.
+  const [stableMinH, setStableMinH] = useState<number>(() =>
+    Math.min(maxStageH, MIN_MERMAID_STAGE_HEIGHT),
+  );
+
   const diagramText = useMemo(() => {
     if (typeof code === "string" && code.trim()) return code.trim();
     if (typeof chart === "string" && chart.trim()) return chart.trim();
@@ -55,6 +69,7 @@ export function HostMermaid({
       return;
     }
     let cancelled = false;
+    let rafId = 0;
 
     void loadMermaid()
       .then(async (mod) => {
@@ -82,11 +97,48 @@ export function HostMermaid({
           return;
         }
         for (const bad of svgEl.querySelectorAll("script")) bad.remove();
-        svgEl.style.maxWidth = "100%";
-        svgEl.style.height = "auto";
-        svgHostRef.current.replaceChildren(document.importNode(svgEl, true));
+        const vbParts = (svgEl.getAttribute("viewBox") ?? "")
+          .trim()
+          .split(/[\s,]+/)
+          .map(Number);
+        const vbW = vbParts.length === 4 && Number.isFinite(vbParts[2]) && vbParts[2]! > 0 ? vbParts[2]! : 0;
+        const vbH = vbParts.length === 4 && Number.isFinite(vbParts[3]) && vbParts[3]! > 0 ? vbParts[3]! : 0;
+        if (vbW > 0 && vbH > 0) {
+          const scale = vbH > maxStageH ? maxStageH / vbH : 1;
+          const targetH = Math.max(1, Math.round(vbH * scale));
+          const targetW = Math.max(1, Math.round(vbW * scale));
+          svgEl.setAttribute("width", String(targetW));
+          svgEl.setAttribute("height", String(targetH));
+          svgEl.style.width = `${targetW}px`;
+          svgEl.style.height = "auto";
+          // Keep standard diagrams responsive inside narrow panes while allowing wide LR/Gantt
+          // diagrams to scroll horizontally rather than shrinking into unreadable text.
+          svgEl.style.maxWidth = vbW / vbH > 2.2 ? "none" : "100%";
+          svgEl.style.maxHeight = `${maxStageH}px`;
+          svgEl.style.flex = "none";
+          svgEl.style.marginInline = "auto";
+        } else {
+          svgEl.style.maxWidth = "100%";
+          svgEl.style.maxHeight = `${maxStageH}px`;
+          svgEl.style.width = "auto";
+          svgEl.style.height = "auto";
+          svgEl.style.marginInline = "auto";
+        }
+        const imported = document.importNode(svgEl, true);
+        svgHostRef.current.replaceChildren(imported);
         setErrMsg(null);
         setReady(true);
+
+        rafId = window.requestAnimationFrame(() => {
+          if (cancelled || !svgHostRef.current) return;
+          const rendered = svgHostRef.current.querySelector("svg");
+          if (!rendered) return;
+          const measured = Math.ceil(rendered.getBoundingClientRect().height);
+          if (measured > 0) {
+            const clamped = Math.min(maxStageH, Math.max(MIN_MERMAID_STAGE_HEIGHT, measured));
+            setStableMinH((prev) => Math.max(prev, clamped));
+          }
+        });
       })
       .catch((err) => {
         if (!cancelled) {
@@ -97,15 +149,21 @@ export function HostMermaid({
 
     return () => {
       cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [diagramText, dark, safeId]);
+  }, [diagramText, dark, safeId, maxStageH]);
 
-  const maxH = typeof height === "number" && Number.isFinite(height) ? clampNum(height, 420, 120, 900) : undefined;
+  const effectiveMinH = Math.min(stableMinH, maxStageH);
 
   const diagramBody = (
     <>
       {!diagramText ? (
-        <div style={{ fontSize: "var(--p-font-size-3, 12px)", color: "var(--sprout-fg-muted, var(--pw-alias-label-secondary))" }}>
+        <div
+          style={{
+            fontSize: "var(--p-font-size-3, 12px)",
+            color: "var(--sprout-fg-muted, var(--pw-alias-label-secondary))",
+          }}
+        >
           Mermaid requires a diagram definition via <code>code</code> prop or text child.
         </div>
       ) : errMsg ? (
@@ -117,8 +175,9 @@ export function HostMermaid({
         ref={svgHostRef}
         style={{
           display: errMsg || !diagramText ? "none" : "flex",
-          justifyContent: "center",
+          alignItems: "center",
           width: "100%",
+          minHeight: `${effectiveMinH}px`,
         }}
       />
     </>
@@ -142,15 +201,9 @@ export function HostMermaid({
         ...style,
       }}
     >
-      {maxH ? (
-        <ScrollArea orientation="both" size="small" style={{ maxHeight: `${maxH}px` }}>
-          {diagramBody}
-        </ScrollArea>
-      ) : (
-        <ScrollArea orientation="horizontal" size="small">
-          {diagramBody}
-        </ScrollArea>
-      )}
+      <ScrollArea orientation="horizontal" size="small">
+        {diagramBody}
+      </ScrollArea>
     </div>
   );
 }

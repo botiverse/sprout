@@ -1,29 +1,19 @@
 import { useMemo } from "react";
 import type { ReactNode } from "react";
 import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
-import {
-  Button,
-  SegmentedControl,
-  Select,
-  Split,
-  SplitHandle,
-  SplitPanel,
-  Switch,
-  Tag,
-  Tooltip,
-} from "@pika-lab/react";
+import { Button, Select, Split, SplitHandle, SplitPanel, Tag, Tooltip } from "@pika-lab/react";
 import type { PikaTheme, SelectMixedOption, ThemeMode } from "@pika-lab/react";
-import type { AnonymityMode } from "@sprout/protocol";
 import { SproutSecretVaultProvider } from "@sprout/react/registry";
 import { SproutStaticView } from "@sprout/react/static";
 import { SproutView } from "@sprout/react/view";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
-import { CollapseIcon, ExpandIcon, InspectorIcon } from "../chat/icons";
+import { CollapseIcon, ExpandIcon, InspectorIcon, PlayIcon, StopIcon } from "../chat/icons";
 import { DESIGN_SYSTEM_META, PikaSurfaceHost, createPikaSproutTheme, registryForDesignSystem } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";
-import { ACTOR_SELECT_OPTIONS, ANONYMITY_SELECT_OPTIONS, DS_SEGMENT_OPTIONS } from "./constants";
-import type { ActorPresetId, InspectedChatCard } from "./constants";
+import { ACTOR_SELECT_OPTIONS } from "./constants";
+import type { InspectedChatCard } from "./constants";
+import { InspectorOptionsPopover } from "./InspectorOptionsPopover";
 import { InspectorPreviewPane } from "./InspectorPreviewPane";
 import { InspectorSourcePane } from "./InspectorSourcePane";
 import { InspectorTabsPane } from "./InspectorTabsPane";
@@ -110,6 +100,7 @@ export function DebugInspector({
   const sproutNode = (
     <SproutSecretVaultProvider vault={st.vault}>
       <SproutView
+        key={st.targetKey}
         ref={st.viewRef}
         messageId={st.isLiveSynced && st.targetSurfaceId ? st.targetSurfaceId : `inspect_${st.targetKey}_${st.designSystem}`}
         source={st.liveSource}
@@ -130,7 +121,7 @@ export function DebugInspector({
         onOpenLink={(url) => st.pushLabEvent(`host.openLink("${url}")`)}
         reducedMotion={st.reducedMotion}
         theme={sproutTheme}
-        label={`${st.isLiveSynced ? "Live synced" : "Local sandbox"} · ${dsMeta.badge}${st.labFrame ? ` · ${st.labFrame.stats.nodes} nodes · rev ${st.labFrame.revision}` : ""}`}
+        label={null}
         onFrame={st.setLabFrame}
         onStaticSnapshot={st.setStaticSnap}
         onDiagnostics={st.setLabDiagnostics}
@@ -152,19 +143,30 @@ export function DebugInspector({
       />
     ) : null;
 
+  const hasCustomOptions =
+    st.viewerRole !== "author" ||
+    st.anonymityMode !== "hmac_persistent" ||
+    st.viewportWidth !== "100%" ||
+    st.showSnapshot ||
+    st.reducedMotion ||
+    st.streamPaceMs !== 24;
+
+  const activeOverridesSummary = useMemo(() => {
+    const chips: string[] = [];
+    if (st.viewerRole !== "author") {
+      const opt = ACTOR_SELECT_OPTIONS.find((o) => o.value === st.viewerRole);
+      if (typeof opt?.label === "string") chips.push(opt.label);
+    }
+    if (st.viewportWidth !== "100%") chips.push(st.viewportWidth);
+    if (st.showSnapshot) chips.push("Static");
+    if (st.reducedMotion) chips.push("Reduced motion");
+    return chips;
+  }, [st.reducedMotion, st.showSnapshot, st.viewerRole, st.viewportWidth]);
+
   const sourceEditorPane = (
     <InspectorSourcePane
       source={st.source}
-      isStreaming={st.isStreaming}
-      effectiveStreaming={st.effectiveStreaming}
-      streamLen={st.streamLen}
-      streamPaceMs={st.streamPaceMs}
       isDirty={st.isDirty}
-      compileOk={st.compiledInfo.ok}
-      compileErrorCode={st.compiledInfo.error?.code}
-      onStartStream={st.startStreamReplay}
-      onStopStream={st.stopStream}
-      onTogglePace={() => st.setStreamPaceMs((p) => (p === 24 ? 80 : 24))}
       onRevertEdits={() => {
         st.stopStream();
         st.setSource(st.targetSource);
@@ -182,15 +184,6 @@ export function DebugInspector({
   const previewPane = (
     <InspectorPreviewPane
       viewportWidth={st.viewportWidth}
-      onChangeViewportWidth={st.setViewportWidth}
-      showSnapshot={st.showSnapshot}
-      onToggleSnapshot={() => st.setShowSnapshot((v) => !v)}
-      canResetSnapshot={!st.isLiveSynced}
-      onResetSnapshot={() => {
-        if (st.isLiveSynced) return;
-        st.setStoredSnapshot(null);
-        st.pushLabEvent("host: reset shared state snapshot");
-      }}
       designSystem={st.designSystem}
       renderedLiveNode={wrapWithHost(sproutNode)}
       renderedSnapshotNode={snapshotNode ? wrapWithHost(snapshotNode) : null}
@@ -235,9 +228,9 @@ export function DebugInspector({
     >
       <div className="dbg-topbar">
         <div className="dbg-topbar-left">
-          <span className="dbg-title-badge">
+          <span className="dbg-title-badge" title="Sprout Inspector">
             <InspectorIcon size={14} />
-            <span>Inspector</span>
+            <span className="dbg-title-label">Inspector</span>
           </span>
           <Select<string>
             aria-label="Inspected card or sample"
@@ -250,13 +243,88 @@ export function DebugInspector({
               if (typeof val === "string") onSelectTargetKey(val);
             }}
           />
+          <Tag
+            size="tiny"
+            bordered={false}
+            type={st.effectiveStreaming ? "info" : st.compiledInfo.ok ? "success" : "error"}
+            data-testid="inspector-compile-status"
+          >
+            {st.effectiveStreaming
+              ? "Streaming…"
+              : st.compiledInfo.ok
+                ? "Compile OK"
+                : (st.compiledInfo.error?.code ?? "Error")}
+          </Tag>
           {st.isDirty ? (
             <Tag size="tiny" type="warning" bordered={false}>
               Edited
             </Tag>
           ) : null}
+          {activeOverridesSummary.length > 0 ? (
+            <span className="dbg-override-hint">{activeOverridesSummary.join(" · ")}</span>
+          ) : null}
         </div>
+
         <div className="dbg-topbar-right">
+          <Tooltip
+            content={
+              st.isStreaming
+                ? "Stop simulated stream"
+                : "Replay tolerant streaming compilation from source"
+            }
+            placement="bottom"
+          >
+            <Button
+              attrType="button"
+              type={st.isStreaming ? "warning" : "default"}
+              secondary={st.isStreaming}
+              quaternary={!st.isStreaming}
+              size="small"
+              aria-label={st.isStreaming ? "Stop simulated stream" : "Replay streaming compilation"}
+              data-testid="simulate-stream-btn"
+              icon={st.isStreaming ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+              onClick={st.isStreaming ? st.stopStream : st.startStreamReplay}
+            >
+              <span className="dbg-action-label">
+                {st.isStreaming ? `Stop (${st.streamLen}/${st.source.length})` : "Replay"}
+              </span>
+            </Button>
+          </Tooltip>
+
+          <InspectorOptionsPopover
+            targetKey={st.targetKey}
+            hasCustomOptions={hasCustomOptions}
+            viewportWidth={st.viewportWidth}
+            onChangeViewportWidth={st.setViewportWidth}
+            viewerRole={st.viewerRole}
+            onChangeViewerRole={st.setViewerRole}
+            anonymityMode={st.anonymityMode}
+            onChangeAnonymityMode={st.setAnonymityMode}
+            designSystem={st.designSystem}
+            onChangeDesignSystem={(nextDs) => {
+              st.setDesignSystem(nextDs);
+              st.setIsDirty(true);
+            }}
+            streamPaceMs={st.streamPaceMs}
+            onChangeStreamPaceMs={st.setStreamPaceMs}
+            showSnapshot={st.showSnapshot}
+            onChangeShowSnapshot={st.setShowSnapshot}
+            reducedMotion={st.reducedMotion}
+            onChangeReducedMotion={st.setReducedMotion}
+            isDirty={st.isDirty}
+            isLiveSynced={st.isLiveSynced}
+            onRevertEdits={() => {
+              st.stopStream();
+              st.setSource(st.targetSource);
+              st.setDesignSystem(st.targetDs);
+              st.setIsDirty(false);
+            }}
+            onResetSnapshot={() => {
+              st.setStoredSnapshot(null);
+              st.pushLabEvent("host: reset shared state snapshot");
+            }}
+          />
+
           {onToggleFullscreen ? (
             <Tooltip content={fullscreen ? "Exit full screen (Esc)" : "Full screen inspector"} placement="bottom">
               <Button
@@ -274,66 +342,6 @@ export function DebugInspector({
         </div>
       </div>
 
-      <div className="dbg-controls">
-        <div className="dbg-control-group">
-          <span className="dbg-control-label">Preview as</span>
-          <Select<ActorPresetId>
-            aria-label="Preview viewer role"
-            size="small"
-            consistentMenuWidth={false}
-            className="dbg-compact-select"
-            options={ACTOR_SELECT_OPTIONS}
-            value={st.viewerRole}
-            onUpdateValue={(val) => {
-              if (val === "author" || val === "member" || val === "guest" || val === "agent") {
-                st.setViewerRole(val);
-              }
-            }}
-          />
-        </div>
-        <div className="dbg-control-group">
-          <span className="dbg-control-label">Anonymous votes</span>
-          <Select<AnonymityMode>
-            aria-label="Anonymous voting mode"
-            size="small"
-            consistentMenuWidth={false}
-            className="dbg-compact-select"
-            options={ANONYMITY_SELECT_OPTIONS}
-            value={st.anonymityMode}
-            onUpdateValue={(val) => {
-              if (val === "hmac_persistent" || val === "hmac_until_lock" || val === "one_way") {
-                st.setAnonymityMode(val);
-              }
-            }}
-          />
-        </div>
-        {st.targetKey.startsWith("sample:") || st.designSystem !== DESIGN_SYSTEM_ID.PIKA ? (
-          <div className="dbg-control-group">
-            <span className="dbg-control-label">Host UI</span>
-            <SegmentedControl
-              size="small"
-              itemWidth="content"
-              aria-label="Inspector host UI library"
-              options={DS_SEGMENT_OPTIONS}
-              value={st.designSystem}
-              onUpdateValue={(nextDs) => {
-                st.setDesignSystem(nextDs);
-                st.setIsDirty(true);
-              }}
-            />
-          </div>
-        ) : null}
-        <label className="chat-switch">
-          <Switch
-            size="small"
-            value={st.reducedMotion}
-            onUpdateValue={st.setReducedMotion}
-            aria-label="Reduced motion"
-          />
-          <span>Reduced motion</span>
-        </label>
-      </div>
-
       <div className="dbg-body">
         {fullscreen ? (
           <Split direction="horizontal" autoSaveId="sprout-inspector-full-split" className="dbg-split">
@@ -343,11 +351,11 @@ export function DebugInspector({
             <SplitHandle indicator={false} aria-label="Resize source and preview" />
             <SplitPanel id="dbg-full-right" defaultSize="58%" minSize="34%" className="dbg-split-pane">
               <Split direction="vertical" autoSaveId="sprout-inspector-full-vsplit" className="dbg-split">
-                <SplitPanel id="dbg-full-preview" defaultSize="48%" minSize="22%" className="dbg-split-pane">
+                <SplitPanel id="dbg-full-preview" defaultSize="66%" minSize="28%" className="dbg-split-pane">
                   {previewPane}
                 </SplitPanel>
                 <SplitHandle indicator={false} aria-label="Resize preview and diagnostics" />
-                <SplitPanel id="dbg-full-tabs" defaultSize="52%" minSize="24%" className="dbg-split-pane">
+                <SplitPanel id="dbg-full-tabs" defaultSize="34%" minSize="20%" className="dbg-split-pane">
                   {inspectorTabs}
                 </SplitPanel>
               </Split>
@@ -355,11 +363,11 @@ export function DebugInspector({
           </Split>
         ) : (
           <Split direction="vertical" autoSaveId="sprout-inspector-side-vsplit" className="dbg-split">
-            <SplitPanel id="dbg-side-preview" defaultSize="46%" minSize="22%" className="dbg-split-pane">
+            <SplitPanel id="dbg-side-preview" defaultSize="54%" minSize="24%" className="dbg-split-pane">
               {previewPane}
             </SplitPanel>
             <SplitHandle indicator={false} aria-label="Resize preview and inspector tabs" />
-            <SplitPanel id="dbg-side-tabs" defaultSize="54%" minSize="24%" className="dbg-split-pane">
+            <SplitPanel id="dbg-side-tabs" defaultSize="46%" minSize="24%" className="dbg-split-pane">
               {inspectorTabs}
             </SplitPanel>
           </Split>

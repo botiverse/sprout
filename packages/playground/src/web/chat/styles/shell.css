@@ -114,7 +114,18 @@
   position: relative;
   display: flex;
   align-items: center;
+  gap: 2px;
+  padding-right: 4px;
   border-radius: var(--p-radius-control, 8px);
+  transition: background 0.12s ease;
+}
+
+.chat-list-row:hover {
+  background: var(--pw-alias-surface-hover-neutral, rgba(0, 0, 0, 0.04));
+}
+
+.chat-list-row[data-active] {
+  background: color-mix(in srgb, var(--pw-alias-fill-primary, #18a058) 12%, transparent);
 }
 
 .chat-list-btn {
@@ -123,7 +134,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 7px 6px 7px 10px;
   border: 0;
   border-radius: var(--p-radius-control, 8px);
   background: transparent;
@@ -131,17 +142,15 @@
   font: 13px/18px var(--p-font-sans, system-ui, sans-serif);
   text-align: left;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: color 0.12s ease;
 }
 
-.chat-list-btn:hover {
-  background: var(--pw-alias-surface-hover-neutral, rgba(0, 0, 0, 0.04));
+.chat-list-row:hover .chat-list-btn,
+.chat-list-row[data-active] .chat-list-btn {
   color: var(--pw-alias-label-primary, #18181b);
 }
 
 .chat-list-btn[data-active] {
-  background: color-mix(in srgb, var(--pw-alias-fill-primary, #18a058) 12%, transparent);
-  color: var(--pw-alias-label-primary, #18181b);
   font-weight: 550;
 }
 
@@ -169,16 +178,6 @@
   white-space: nowrap;
 }
 
-.chat-list-ds {
-  flex: none;
-  transition: opacity 0.12s ease;
-}
-
-.chat-list-row:hover .chat-list-ds,
-.chat-list-row:focus-within .chat-list-ds {
-  opacity: 0;
-}
-
 .chat-list-pulse {
   display: inline-block;
   width: 8px;
@@ -193,22 +192,24 @@
   50% { opacity: 1; transform: scale(1.1); }
 }
 
-.chat-list-delete {
-  position: absolute;
-  right: 4px;
-  top: 50%;
-  transform: translateY(-50%);
+.chat-list-row > .chat-list-delete {
+  flex: none;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
-.chat-list-row:hover .chat-list-delete,
-.chat-list-row:focus-within .chat-list-delete {
+.chat-list-row:hover > .chat-list-delete,
+.chat-list-row:focus-within > .chat-list-delete {
   opacity: 1;
+  pointer-events: auto;
 }
 
 @media (hover: none) {
-  .chat-list-delete { opacity: 0.85; }
+  .chat-list-row > .chat-list-delete {
+    opacity: 0.75;
+    pointer-events: auto;
+  }
 }
 
 /* ---- sidebar bottom-left footer & theme switcher -------------------------------------------- */

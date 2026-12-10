@@ -176,9 +176,11 @@ export function ChatApp({
   }, [isDesktop]);
 
   const handleNewChat = async () => {
+    const inheritModelId =
+      activeModelOption && !activeModelOption.mock ? activeModelOption.id : undefined;
     const created = await client.createChat({
       designSystem: DESIGN_SYSTEM_ID.PIKA,
-      ...(activeModelId ? { model: activeModelId } : {}),
+      ...(inheritModelId ? { model: inheritModelId } : {}),
     });
     if (created) {
       setSelectedChatId(created.id);

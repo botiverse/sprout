@@ -37,7 +37,7 @@ export interface OarProviderOptions {
   readonly model: string;
   readonly runtimeName?: "claude" | "antigravity";
   readonly effort?: string;
-  /** Include a `scripted` mock entry in `listModels()` so users can switch to deterministic canned output. Default true. */
+  /** Include a `scripted` mock entry in `listModels()` so callers can explicitly opt into canned output. Default false. */
   readonly includeScriptedFallback?: boolean;
 }
 
@@ -69,7 +69,7 @@ export class OarProvider implements ModelProvider {
     this.name = `oar:${this.runtimeName}`;
     this.activeDefaultModel = opts.model;
     this.effort = opts.effort;
-    this.includeScriptedFallback = opts.includeScriptedFallback !== false;
+    this.includeScriptedFallback = opts.includeScriptedFallback === true;
     this.models = this.buildFallbackModels();
   }
 

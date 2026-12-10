@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@sprout/protocol/vnode": pkg("protocol/src/vnode.ts"),
+      "@sprout/protocol/stream": pkg("protocol/src/stream.ts"),
       "@sprout/protocol": pkg("protocol/src/index.ts"),
       "@sprout/compiler/extract": pkg("compiler/src/extract.ts"),
       "@sprout/compiler": pkg("compiler/src/index.ts"),

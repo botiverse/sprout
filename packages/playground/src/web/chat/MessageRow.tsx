@@ -88,7 +88,32 @@ export function MessageRow({
 
   const open = Boolean(m.streaming);
   const msgModelBadge = formatModelBadge(m.provider, m.model);
-  const segments = parseMessageSegments(m.content);
+  // Prefer typed server-segmented stream parts (zero per-chunk regex guessing, zero partial-fence flash);
+  // fall back to `parseMessageSegments` seamlessly for legacy messages loaded from disk.
+  const typedContentParts = Array.isArray(m.parts)
+    ? m.parts.filter((p) => p.kind === "text" || p.kind === "sprout")
+    : [];
+  const segments =
+    typedContentParts.length > 0 || (open && Array.isArray(m.parts))
+      ? typedContentParts.map((p) =>
+          p.kind === "sprout"
+            ? {
+                kind: "sprout" as const,
+                content: p.content,
+                closed: p.closed,
+                surfaceId: p.surfaceId,
+              }
+            : {
+                kind: "text" as const,
+                content: p.content,
+                closed: p.closed,
+                surfaceId: undefined,
+              },
+        )
+      : parseMessageSegments(m.content).map((seg, idx) => ({
+          ...seg,
+          surfaceId: seg.kind === "sprout" ? `${m.id}-${idx}` : undefined,
+        }));
   const proseAll = segments
     .filter((s) => s.kind === "text")
     .map((s) => s.content)
@@ -198,16 +223,16 @@ export function MessageRow({
                 />
               ) : (
                 <SproutCardBlock
-                  key={`${chatId}-${m.id}-${idx}`}
-                  cardKey={`card:${chatId}:${m.id}-${idx}`}
-                  surfaceId={`${m.id}-${idx}`}
+                  key={`${chatId}-${seg.surfaceId ?? `${m.id}-${idx}`}`}
+                  cardKey={`card:${chatId}:${seg.surfaceId ?? `${m.id}-${idx}`}`}
+                  surfaceId={seg.surfaceId ?? `${m.id}-${idx}`}
                   source={seg.content}
                   designSystem={m.designSystem ?? DESIGN_SYSTEM_ID.PIKA}
                   modelBadge={msgModelBadge}
                   pikaTheme={pikaTheme}
                   themeMode={themeMode}
                   debugMode={debugMode}
-                  isInspected={inspectedCardKey === `card:${chatId}:${m.id}-${idx}`}
+                  isInspected={inspectedCardKey === `card:${chatId}:${seg.surfaceId ?? `${m.id}-${idx}`}`}
                   building={open && !seg.closed}
                   truncatedStopped={!open && !seg.closed && m.status === MESSAGE_STATUS.STOPPED}
                   canRepair={Boolean(token) && connLink === "live" && !busy && !msgModelBadge?.isMock}
@@ -215,7 +240,7 @@ export function MessageRow({
                   tolerantStreaming={open}
                   actor={actor}
                   anonymityMode={anonymityMode}
-                  storedSnapshot={cardSnapshots[`${m.id}-${idx}`]}
+                  storedSnapshot={cardSnapshots[seg.surfaceId ?? `${m.id}-${idx}`]}
                   onInspect={onInspectCard}
                   onRepair={() => {
                     void client.repairMessage(chatId, m.id).catch((err) => {
@@ -224,7 +249,7 @@ export function MessageRow({
                       });
                     });
                   }}
-                  onSubmitOp={(op) => onSubmitCardOp(`${m.id}-${idx}`, op, m.designSystem)}
+                  onSubmitOp={(op) => onSubmitCardOp(seg.surfaceId ?? `${m.id}-${idx}`, op, m.designSystem)}
                   onDraft={onDraft}
                   onOpenLink={(url) => onPendingLink({ url, from: "guest" })}
                 />

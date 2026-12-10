@@ -30,8 +30,9 @@ When an interactive UI helps the user:
 // Only include \`export const shared = { ... }\` for multi-user persisted state (polls/shared lists/stages); omit it for local \`useState\` tools.
 export default function App() { ... }
 \`\`\`
-2. Keep the component concise, clean, and well-structured (~80–180 lines); for large datasets (like periodic tables), encode compact arrays/strings instead of verbose multi-line objects so it streams and compiles quickly.
-3. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference raw HTML \`<canvas>\`, browser \`window\`/\`document\` globals, or DOM \`ref\`s (\`getContext("2d")\` does not exist in QuickJS) — use the registered host \`<Canvas>\`, \`<ECharts>\`, \`<Mermaid>\`, or declarative inline \`<svg>\` with \`onPointerDown\`/\`onPointerMove\`.
+2. **Stream-first code ordering**: put \`export default function App()\` right at the top (immediately after any \`import\` or \`export const shared\`), keep \`useState\` declarations compact, and reach \`return (...)\` as early as possible (inline concise event handlers in JSX rather than dumping 30+ lines of helper functions or huge tables before \`return\`) so real UI renders progressively within the first few hundred bytes.
+3. Keep the component concise, clean, and well-structured (~80–180 lines); for large datasets (like periodic tables), encode compact arrays/strings instead of verbose multi-line objects so it streams and compiles quickly.
+4. For wide grids/tables (e.g. 18-column periodic tables, schedules), wrap in \`<div style={{ overflowX: "auto", maxWidth: "100%" }}>\` or use fluid \`minmax(0, 1fr)\` columns so nothing clips horizontally. Never reference raw HTML \`<canvas>\`, browser \`window\`/\`document\` globals, or DOM \`ref\`s (\`getContext("2d")\` does not exist in QuickJS) — use the registered host \`<Canvas>\`, \`<ECharts>\`, \`<Mermaid>\`, or declarative inline \`<svg>\` with \`onPointerDown\`/\`onPointerMove\`.
 Otherwise reply in plain text.`;
 
 export function buildSystemPrompt(designSystem: DesignSystemId = DESIGN_SYSTEM_ID.RAFT_UI): string {

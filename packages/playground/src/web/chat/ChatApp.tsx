@@ -88,25 +88,31 @@ export function ChatApp({
     let cardNum = 0;
     for (const m of activeMessages) {
       if (m.role !== CHAT_ROLE.ASSISTANT) continue;
-      const segs = parseMessageSegments(m.content);
       const badge = formatModelBadge(m.provider, m.model);
-      segs.forEach((seg, idx) => {
-        if (seg.kind !== "sprout") return;
+      const sproutItems =
+        Array.isArray(m.parts) && m.parts.some((p) => p.kind === "sprout")
+          ? m.parts
+              .filter((p) => p.kind === "sprout")
+              .map((p) => ({ surfaceId: p.surfaceId, content: p.content }))
+          : parseMessageSegments(m.content)
+              .map((seg, idx) => (seg.kind === "sprout" ? { surfaceId: `${m.id}-${idx}`, content: seg.content } : null))
+              .filter((x): x is { surfaceId: string; content: string } => x !== null);
+      for (const item of sproutItems) {
         cardNum += 1;
-        const surfaceId = `${m.id}-${idx}`;
-        const fnMatch = seg.content.match(/export\s+default\s+function\s+([A-Za-z0-9_]+)/);
+        const { surfaceId } = item;
+        const fnMatch = item.content.match(/export\s+default\s+function\s+([A-Za-z0-9_]+)/);
         const name = fnMatch?.[1] ?? `Card #${cardNum}`;
         out.push({
           key: `card:${activeChatId}:${surfaceId}`,
           surfaceId,
           label: `#${cardNum} ${name}`,
           designSystem: m.designSystem ?? activeDs,
-          source: seg.content,
-          streaming: m.status === MESSAGE_STATUS.STREAMING,
+          source: item.content,
+          streaming: Boolean(m.streaming) || m.status === MESSAGE_STATUS.STREAMING,
           modelLabel: badge?.label ?? null,
           snapshot: activeCardSnapshots?.[surfaceId],
         });
-      });
+      }
     }
     return out;
   }, [activeCardSnapshots, activeChatId, activeDs, activeMessages]);
@@ -257,6 +263,16 @@ export function ChatApp({
       chatCards={chatCards}
       selectedTargetKey={effectiveInspectedKey}
       onSelectTargetKey={setInspectedTargetKey}
+      onSubmitChatCardOp={
+        activeChatId
+          ? (surfaceId, op, actorWithName, ds) =>
+              client.submitSurfaceOp(activeChatId, surfaceId, {
+                op,
+                actor: actorWithName,
+                designSystem: ds,
+              })
+          : undefined
+      }
       pikaTheme={pikaTheme}
       themeMode={themeMode}
       fullscreen={inspectorFullscreen && wide}

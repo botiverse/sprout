@@ -1,5 +1,6 @@
 export * from "./constants.js";
 export * from "./types.js";
+export * from "./stream.js";
 export {
   compareOrderKeys,
   generateOrderKey,

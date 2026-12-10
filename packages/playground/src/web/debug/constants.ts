@@ -41,15 +41,15 @@ export const VIEWPORT_OPTIONS: readonly SegmentedControlOption<string>[] = [
 
 export const ACTOR_PRESETS: Readonly<Record<ActorPresetId, { label: string; actor: ActorIdentity }>> = {
   author: {
-    label: "Author",
-    actor: { actorId: "u_author", isAuthor: true, isChannelMember: true, isAgent: false },
+    label: "You",
+    actor: { actorId: "u_you", isAuthor: true, isChannelMember: true, isAgent: false },
   },
   member: {
-    label: "Member",
-    actor: { actorId: "u_member", isAuthor: false, isChannelMember: true, isAgent: false },
+    label: "Teammate",
+    actor: { actorId: "u_mate", isAuthor: false, isChannelMember: true, isAgent: false },
   },
   guest: {
-    label: "Guest (RO)",
+    label: "Guest",
     actor: { actorId: "u_guest", isAuthor: false, isChannelMember: false, isAgent: false },
   },
   agent: {

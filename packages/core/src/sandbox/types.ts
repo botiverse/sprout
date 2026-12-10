@@ -73,7 +73,7 @@ export interface SandboxCallbacks {
   /** Generic host action bridge (`host.invoke(action, params)`) for Reverse Host Manifests. */
   onHostInvoke?(action: string, params: unknown): void;
   /** Called immediately when a user event handler finishes, BEFORE post-handler render/effects. */
-  onEndEvent?(): void;
+  onEndEvent?(stoppedPropagation?: boolean, defaultPrevented?: boolean): void;
   /**
    * V2 declarative shared-state op intent emitted synchronously from `useShared(name).*`.
    * May return an updated `GuestSharedStatePayload` JSON string so multiple ops in one

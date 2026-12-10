@@ -12,26 +12,26 @@ import type {
   SharedSnapshot,
   SproutOpRejectCode,
 } from "@sprout/protocol";
-import { API_ROUTE, CHAT_ROLE, WS_FRAME_TYPE, WS_PROTOCOL } from "../../shared/constants";
+import type { SproutStreamPart } from "@sprout/protocol/stream";
+import { API_ROUTE, CHAT_ROLE, WS_FRAME_TYPE, WS_PROTOCOL, messageStreamRoute } from "../../shared/constants";
 import type { DeliveryMode } from "../../shared/constants";
 import {
   applyChatCardSnapshot,
-  applyChatChunk,
   applyChatDone,
-  applyChatReasoning,
+  applyChatStreamEvent,
   mergeChatsSnapshot,
   removeChat,
   upsertChat,
   upsertChatMessage,
 } from "./chatSync";
 import type { ChatDesignSystemId, ModelOption, ServerSnapshot, WireChat, WireMessage, WireMessageTiming } from "./chatSync";
+import { openResumableMessageStream } from "./sseStreamClient";
+import type { ResumableStreamHandle } from "./sseStreamClient";
 
 const WS_IDLE_TIMEOUT_MS = 45_000;
 const WS_PING_TIMEOUT_MS = 5_000;
 const WS_BACKOFF_BASE_MS = 1_000;
 const WS_BACKOFF_MAX_MS = 15_000;
-const FALLBACK_POLL_INTERVAL_MS = 1000;
-const FALLBACK_STALE_WS_MS = 1500;
 
 export interface ConnectionInfo {
   link: "connecting" | "live" | "offline" | "no-token";
@@ -90,6 +90,7 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     hasToken: Boolean(token),
   });
   const lastWsEventRef = useRef(0);
+  const sseStreamsRef = useRef<Map<string, ResumableStreamHandle>>(new Map());
 
   const authHeaders = useMemo(
     () => ({ "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }),
@@ -198,10 +199,10 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           models?: ModelOption[];
           message?: WireMessage;
           id?: string;
-          delta?: string;
-          offset?: number;
           content?: string;
           reasoning?: string;
+          parts?: SproutStreamPart[];
+          streamSeq?: number;
           timing?: WireMessageTiming;
           autoRepaired?: boolean;
           status?: WireMessage["status"];
@@ -241,10 +242,6 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
           setChats((prev) => removeChat(prev, event.chatId!, event.replacementChat));
         } else if (event.type === WS_FRAME_TYPE.MESSAGE && event.chatId && event.message) {
           setChats((prev) => upsertChatMessage(prev, event.chatId!, event.message!));
-        } else if (event.type === WS_FRAME_TYPE.CHUNK && event.chatId && event.id && event.delta) {
-          setChats((prev) => applyChatChunk(prev, event.chatId!, event.id!, event.delta!, event.offset));
-        } else if (event.type === WS_FRAME_TYPE.REASONING && event.chatId && event.id && event.delta) {
-          setChats((prev) => applyChatReasoning(prev, event.chatId!, event.id!, event.delta!, event.offset));
         } else if (event.type === WS_FRAME_TYPE.DONE && event.chatId && event.id) {
           setChats((prev) =>
             applyChatDone(
@@ -257,6 +254,8 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
               event.reasoning,
               event.timing,
               event.autoRepaired,
+              event.parts,
+              event.streamSeq,
             ),
           );
         } else if (
@@ -363,30 +362,66 @@ export function usePlaygroundClient(token: string): PlaygroundClient {
     };
   }, [token]);
 
-  const anyStreaming = useMemo(
-    () => chats.some((c) => c.messages.some((m) => m.role === CHAT_ROLE.ASSISTANT && m.streaming)),
-    [chats],
-  );
+  const activeStreamingTargets = useMemo(() => {
+    const list: Array<{ readonly key: string; readonly chatId: string; readonly messageId: string; readonly afterSeq: number }> = [];
+    for (const c of chats) {
+      for (const m of c.messages) {
+        if (m.role === CHAT_ROLE.ASSISTANT && m.streaming) {
+          list.push({
+            key: `${c.id}:${m.id}:${m.streamEpoch ?? 1}`,
+            chatId: c.id,
+            messageId: m.id,
+            afterSeq: m.streamSeq ?? 0,
+          });
+        }
+      }
+    }
+    return list;
+  }, [chats]);
 
-  // Fallback sync while any chat is streaming and WS traffic has stalled.
+  // Attach one resumable HTTP SSE subscription per active streaming assistant message.
   useEffect(() => {
-    if (!token || !anyStreaming) return;
-    let cancelled = false;
-    const poll = setInterval(() => {
-      if (cancelled || Date.now() - lastWsEventRef.current < FALLBACK_STALE_WS_MS) return;
-      void fetch(API_ROUTE.STATE, { headers: { Authorization: `Bearer ${token}` } })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: ServerSnapshot | null) => {
-          if (cancelled || !data) return;
-          setChats((prev) => mergeChatsSnapshot(prev, data.chats));
-        })
-        .catch(() => {});
-    }, FALLBACK_POLL_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(poll);
-    };
-  }, [token, anyStreaming]);
+    const map = sseStreamsRef.current;
+    if (!token) {
+      for (const handle of map.values()) handle.close();
+      map.clear();
+      return;
+    }
+
+    const wanted = new Set(activeStreamingTargets.map((t) => t.key));
+    for (const [key, handle] of map.entries()) {
+      if (!wanted.has(key)) {
+        handle.close();
+        map.delete(key);
+      }
+    }
+
+    for (const target of activeStreamingTargets) {
+      if (map.has(target.key)) continue;
+      const handle = openResumableMessageStream({
+        url: messageStreamRoute(target.chatId, target.messageId),
+        token,
+        initialAfterSeq: target.afterSeq,
+        onEvent: (ev) => {
+          setChats((prev) => applyChatStreamEvent(prev, target.chatId, target.messageId, ev));
+        },
+        onTerminal: () => {
+          if (map.get(target.key) === handle) {
+            map.delete(target.key);
+          }
+        },
+      });
+      map.set(target.key, handle);
+    }
+  }, [token, activeStreamingTargets]);
+
+  useEffect(
+    () => () => {
+      for (const handle of sseStreamsRef.current.values()) handle.close();
+      sseStreamsRef.current.clear();
+    },
+    [],
+  );
 
   const createChat = useCallback(
     async (opts: { title?: string; designSystem?: ChatDesignSystemId; model?: string } = {}): Promise<WireChat | null> => {

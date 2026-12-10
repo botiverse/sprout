@@ -11,6 +11,7 @@ import {
   renderPlainTextFallback,
 } from "@sprout/protocol";
 import type {
+  ActorIdentity,
   AnonymityMode,
   SharedOpRequest,
   SharedSnapshot,
@@ -20,19 +21,29 @@ import type {
 import { createSproutSecretVault } from "@sprout/react/registry";
 import type { SproutViewHandle } from "@sprout/react/view";
 import { HOST_ACTION_ID } from "../../shared/constants";
+import type { SubmitOpResponse } from "../chat/usePlaygroundClient";
 import type { DesignSystemId } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";
 import { ACTOR_PRESETS, DEFAULT_SAMPLE } from "./constants";
 import type { ActorPresetId, ChaosFaultMode, InspectedChatCard, InspectorTabId } from "./constants";
 
+export type SubmitInspectorCardOp = (
+  surfaceId: string,
+  op: SharedOpRequest,
+  actor: ActorIdentity & { name: string },
+  designSystem: DesignSystemId,
+) => Promise<SubmitOpResponse>;
+
 export function useInspectorState({
   chatCards,
   selectedTargetKey,
   fullscreen,
+  onSubmitChatCardOp,
 }: {
   chatCards: readonly InspectedChatCard[];
   selectedTargetKey: string | null;
   fullscreen: boolean;
+  onSubmitChatCardOp?: SubmitInspectorCardOp;
 }) {
   const vault = useMemo(() => createSproutSecretVault(), []);
 
@@ -42,6 +53,8 @@ export function useInspectorState({
       if (fromChat) {
         return {
           key: fromChat.key,
+          surfaceId: fromChat.surfaceId,
+          isChatCard: true,
           title: fromChat.label,
           subtitle: fromChat.modelLabel ? `Live chat card · ${fromChat.modelLabel}` : "Live chat card",
           designSystem: fromChat.designSystem,
@@ -56,6 +69,8 @@ export function useInspectorState({
         if (sample) {
           return {
             key: selectedTargetKey,
+            surfaceId: null,
+            isChatCard: false,
             title: sample.title,
             subtitle: sample.description,
             designSystem: sample.designSystem,
@@ -70,6 +85,8 @@ export function useInspectorState({
     if (latestCard) {
       return {
         key: latestCard.key,
+        surfaceId: latestCard.surfaceId,
+        isChatCard: true,
         title: latestCard.label,
         subtitle: latestCard.modelLabel ? `Live chat card · ${latestCard.modelLabel}` : "Live chat card",
         designSystem: latestCard.designSystem,
@@ -80,6 +97,8 @@ export function useInspectorState({
     }
     return {
       key: `sample:${DEFAULT_SAMPLE.id}`,
+      surfaceId: null,
+      isChatCard: false,
       title: DEFAULT_SAMPLE.title,
       subtitle: DEFAULT_SAMPLE.description,
       designSystem: DEFAULT_SAMPLE.designSystem,
@@ -146,9 +165,7 @@ export function useInspectorState({
     if (!isDirty) {
       setSource(targetSource);
       setDesignSystem(targetDs);
-      if (targetSnapshot) {
-        setStoredSnapshot(targetSnapshot);
-      }
+      setStoredSnapshot(targetSnapshot);
     }
   }, [isDirty, stopStream, targetDs, targetKey, targetSnapshot, targetSource]);
 
@@ -194,11 +211,13 @@ export function useInspectorState({
     [declaration],
   );
   useEffect(() => {
-    if (prevSchemaSigRef.current && schemaSig && prevSchemaSigRef.current !== schemaSig) {
+    // Only reset local sandbox snapshot when the user manually edited the schema (`isDirty`).
+    // Never wipe a live chat card's authoritative snapshot when switching `targetKey`.
+    if (isDirty && prevSchemaSigRef.current && schemaSig && prevSchemaSigRef.current !== schemaSig) {
       setStoredSnapshot(null);
     }
     prevSchemaSigRef.current = schemaSig;
-  }, [schemaSig]);
+  }, [isDirty, schemaSig]);
 
   const compiledInfo = useMemo(() => {
     if (effectiveStreaming) {
@@ -237,19 +256,31 @@ export function useInspectorState({
     }
   }, [declaration, effectiveStreaming, liveSource]);
 
+  const isLiveSynced = Boolean(
+    resolvedTarget.isChatCard &&
+      resolvedTarget.surfaceId &&
+      onSubmitChatCardOp &&
+      !isDirty &&
+      !isStreaming &&
+      chaosOnline &&
+      chaosFault === "none" &&
+      chaosLatencyMs === 0,
+  );
+  const effectiveStoredSnapshot = isLiveSynced ? (targetSnapshot ?? storedSnapshot) : storedSnapshot;
+
   const viewerSnapshot = useMemo(() => {
     if (!declaration) return undefined;
-    const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+    const base = effectiveStoredSnapshot ?? createInitialSnapshot(declaration.shared);
     return projectSnapshotForViewer(declaration.shared, base, {
       viewerId: actor.actorId,
       isAuthor: actor.isAuthor,
       isAgent: actor.isAgent,
     });
-  }, [actor, declaration, storedSnapshot]);
+  }, [actor, declaration, effectiveStoredSnapshot]);
 
   const agentSemanticPreview = useMemo(() => {
     const decl = declaration ?? { shared: {} };
-    const base = storedSnapshot ?? createInitialSnapshot(decl.shared);
+    const base = effectiveStoredSnapshot ?? createInitialSnapshot(decl.shared);
     const agentView = projectSnapshotForViewer(decl.shared, base, {
       viewerId: "agent",
       isAuthor: true,
@@ -271,7 +302,7 @@ export function useInspectorState({
       fallbackText: fallback || "(No declarative shared state fallback)",
       axDiag,
     };
-  }, [declaration, labDiagnostics, labFrame, liveSource, storedSnapshot, targetKey]);
+  }, [declaration, effectiveStoredSnapshot, labDiagnostics, labFrame, liveSource, targetKey]);
 
   const handleHostAction = useCallback(
     (action: string, params: unknown) => {
@@ -331,6 +362,40 @@ export function useInspectorState({
   const handleSharedOp = useCallback(
     (wireOp: SharedOpRequest) => {
       if (!declaration) return;
+      if (isLiveSynced && resolvedTarget.surfaceId && onSubmitChatCardOp) {
+        const surfaceId = resolvedTarget.surfaceId;
+        const actorPreset = ACTOR_PRESETS[viewerRole];
+        void onSubmitChatCardOp(
+          surfaceId,
+          wireOp,
+          { ...actorPreset.actor, name: actorPreset.label },
+          designSystem,
+        )
+          .then((res) => {
+            if (res.ok) {
+              setStoredSnapshot(res.snapshot);
+              const nextViewer = projectSnapshotForViewer(declaration.shared, res.snapshot, {
+                viewerId: actor.actorId,
+                isAuthor: actor.isAuthor,
+                isAgent: actor.isAgent,
+              });
+              viewRef.current?.confirmSharedOp(wireOp.opId, nextViewer);
+              pushLabEvent(
+                `liveOp ${wireOp.state}.${wireOp.op.type} as ${actorPreset.label} (seq ${res.snapshot.seq})`,
+              );
+            } else {
+              viewRef.current?.rejectSharedOp(wireOp.opId, res.code, res.message, res.conflict);
+              pushLabEvent(`liveOp rejected [${res.code}]: ${res.message ?? ""}`);
+            }
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : "Network error";
+            viewRef.current?.failSharedOpTransport(wireOp.opId, msg);
+            pushLabEvent(`liveOp transport failed: ${msg}`);
+          });
+        return;
+      }
+
       const runApply = () => {
         if (!chaosOnline) {
           viewRef.current?.failSharedOpTransport(wireOp.opId, "Simulated offline");
@@ -345,7 +410,7 @@ export function useInspectorState({
         }
         if (chaosFault === "conflict") {
           setChaosFault("none");
-          const curSt = storedSnapshot?.states[wireOp.state];
+          const curSt = effectiveStoredSnapshot?.states[wireOp.state];
           const curSeq = curSt && "seq" in curSt && typeof curSt.seq === "number" ? curSt.seq : 0;
           viewRef.current?.rejectSharedOp(wireOp.opId, "conflict", "Simulated concurrent edit", {
             currentSeq: curSeq + 1,
@@ -363,7 +428,7 @@ export function useInspectorState({
           return;
         }
 
-        const base = storedSnapshot ?? createInitialSnapshot(declaration.shared);
+        const base = effectiveStoredSnapshot ?? createInitialSnapshot(declaration.shared);
         const res = applySharedOp(declaration.shared, base, wireOp, {
           actorId: actor.actorId,
           isAuthor: actor.isAuthor,
@@ -399,7 +464,20 @@ export function useInspectorState({
         runApply();
       }
     },
-    [actor, chaosFault, chaosLatencyMs, chaosOnline, declaration, pushLabEvent, storedSnapshot],
+    [
+      actor,
+      chaosFault,
+      chaosLatencyMs,
+      chaosOnline,
+      declaration,
+      designSystem,
+      effectiveStoredSnapshot,
+      isLiveSynced,
+      onSubmitChatCardOp,
+      pushLabEvent,
+      resolvedTarget.surfaceId,
+      viewerRole,
+    ],
   );
 
   const snapBytes = useMemo(
@@ -413,6 +491,8 @@ export function useInspectorState({
     vault,
     viewRef,
     targetKey,
+    targetSurfaceId: resolvedTarget.surfaceId,
+    isLiveSynced,
     targetDs,
     targetSource,
     designSystem,

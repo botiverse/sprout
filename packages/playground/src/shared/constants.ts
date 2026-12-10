@@ -13,6 +13,10 @@ export const API_ROUTE = {
   WS: "/api/ws",
 } as const;
 
+export function messageStreamRoute(chatId: string, messageId: string): string {
+  return `${API_ROUTE.CHATS}/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/stream`;
+}
+
 export const WS_FRAME_TYPE = {
   HELLO: "hello",
   BEAT: "beat",
@@ -22,8 +26,6 @@ export const WS_FRAME_TYPE = {
   CHAT_UPDATED: "chat_updated",
   CHAT_DELETED: "chat_deleted",
   MESSAGE: "message",
-  REASONING: "reasoning",
-  CHUNK: "chunk",
   DONE: "done",
   SURFACE_SNAPSHOT: "surface_snapshot",
 } as const;

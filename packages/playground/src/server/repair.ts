@@ -17,6 +17,10 @@ export interface SelfCheckRepairContext {
   readonly chats: Map<string, ChatThread>;
   readonly provider: ModelProvider;
   readonly broadcast: (event: Record<string, unknown>) => void;
+  /** Optional sequenced SSE reasoning emitter (used when `broadcastUpdates` is true). */
+  readonly onEmitReasoning?: (delta: string) => void;
+  /** Optional sequenced SSE atomic sprout-part replacement emitter. */
+  readonly onEmitSproutReplace?: (segmentIndex: number, nextSource: string) => void;
 }
 
 export interface SelfCheckRepairOpts {
@@ -73,16 +77,9 @@ export async function runSelfCheckAndRepair(
   }
 
   const diagNotice = `\n[Auto-check] Detected card issue (${initialCheck.diagnostics[0]?.code ?? "RENDER_ERROR"}) — repairing automatically…\n`;
-  const rOffset = target.reasoning?.length ?? 0;
   target.reasoning = (target.reasoning ?? "") + diagNotice;
   if (shouldBroadcast) {
-    ctx.broadcast({
-      type: WS_FRAME_TYPE.REASONING,
-      chatId: chat.id,
-      id: msg.id,
-      offset: rOffset,
-      delta: diagNotice,
-    });
+    ctx.onEmitReasoning?.(diagNotice);
   }
 
   const repairInstruction = [
@@ -106,16 +103,9 @@ export async function runSelfCheckAndRepair(
       signal: opts.signal,
       onReasoning: (delta) => {
         if (!delta || !ctx.chats.has(chat.id)) return;
-        const off = target.reasoning?.length ?? 0;
         target.reasoning = (target.reasoning ?? "") + delta;
         if (shouldBroadcast) {
-          ctx.broadcast({
-            type: WS_FRAME_TYPE.REASONING,
-            chatId: chat.id,
-            id: msg.id,
-            offset: off,
-            delta,
-          });
+          ctx.onEmitReasoning?.(delta);
         }
       },
       onChunk: (chunk) => {
@@ -159,16 +149,10 @@ export async function runSelfCheckAndRepair(
   const doneNote = repairedCheck.ok
     ? "[Auto-check] Card repaired and verified.\n"
     : `[Auto-check] Card repaired (${repairedCheck.diagnostics.length} non-blocking notice${repairedCheck.diagnostics.length === 1 ? "" : "s"}).\n`;
-  const dOff = target.reasoning?.length ?? 0;
   target.reasoning = (target.reasoning ?? "") + doneNote;
   if (shouldBroadcast) {
-    ctx.broadcast({
-      type: WS_FRAME_TYPE.REASONING,
-      chatId: chat.id,
-      id: msg.id,
-      offset: dOff,
-      delta: doneNote,
-    });
+    ctx.onEmitReasoning?.(doneNote);
+    ctx.onEmitSproutReplace?.(targetIdx, candidateSource);
     ctx.broadcast({ type: WS_FRAME_TYPE.MESSAGE, chatId: chat.id, message: msg });
   }
   return true;

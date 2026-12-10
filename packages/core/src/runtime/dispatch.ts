@@ -89,6 +89,8 @@ export function executeDispatch(
   s.hostActionsInDispatch = 0;
   s.hostActionCountsInDispatch = Object.create(null);
   s.hostActionRateLimitedInDispatch = false;
+  s.lastDispatchStoppedPropagation = false;
+  s.lastDispatchDefaultPrevented = false;
   s.pendingDiagnostics = [];
 
   let skippedReplayFrame: V2SurfaceFrame | null = null;
@@ -273,6 +275,8 @@ export function executeDispatch(
       frame: finalFrame,
       declaration: s.currentDeclaration,
       replayed: true,
+      ...(s.lastDispatchStoppedPropagation ? { stoppedPropagation: true } : {}),
+      ...(s.lastDispatchDefaultPrevented ? { defaultPrevented: true } : {}),
       ...(postFlushStale ? { staleFrame: true } : {}),
       ...(postFlushError ? { error: postFlushError } : {}),
       diagnostics,

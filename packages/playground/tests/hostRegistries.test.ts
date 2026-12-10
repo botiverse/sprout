@@ -252,7 +252,7 @@ describe("@sprout/playground thin-passthrough host component registries", () => 
           createElement(InspectorTabsPane, { ...baseTabsProps, labFrame: null, effectiveTab: "vnode" }),
         ),
       );
-      expect(emptyVnodeHtml).toContain("(No rendered frame yet)");
+      expect(emptyVnodeHtml).toContain("No rendered frame yet.");
       expect(emptyVnodeHtml).not.toContain("p-json-viewer");
 
       const compiledHtml = renderToStaticMarkup(

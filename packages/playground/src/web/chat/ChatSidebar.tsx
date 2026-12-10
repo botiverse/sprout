@@ -4,9 +4,11 @@ import {
   Button,
   Drawer,
   DrawerContent,
+  Kbd,
   ScrollArea,
   SegmentedControl,
   Select,
+  Spinner,
   Tag,
   Tooltip,
 } from "@pika-lab/react";
@@ -17,7 +19,7 @@ import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { UI_MODE_OPTIONS, renderModelOptionLabel } from "./chatAppConstants";
 import type { ModelSelectOption } from "./chatAppConstants";
 import type { WireChat } from "./chatSync";
-import { ChatIcon, MoonIcon, PlusIcon, SidebarCloseIcon, SproutIcon, SunIcon, TrashIcon } from "./icons";
+import { ChatIcon, MoonIcon, PlusIcon, SidebarIcon, SproutIcon, SunIcon, TrashIcon } from "./icons";
 
 export function ThemeAppearanceBar({
   themeName,
@@ -55,7 +57,7 @@ export function ThemeAppearanceBar({
         <Button
           attrType="button"
           quaternary
-          size="tiny"
+          size="small"
           className="chat-mode-toggle"
           aria-label={themeMode === "dark" ? "Switch to light mode" : "Switch to dark mode"}
           icon={themeMode === "dark" ? <SunIcon size={14} /> : <MoonIcon size={14} />}
@@ -99,28 +101,28 @@ function ChatList({
               onClick={() => onSelectChat(c.id)}
             >
               <span className="chat-list-icon" aria-hidden>
-                {isStreaming ? <span className="chat-list-pulse" title="Generating" /> : <ChatIcon size={14} />}
+                {isStreaming ? <Spinner size="xs" /> : <ChatIcon size={14} />}
               </span>
               <span className="chat-list-title" title={c.title}>
                 {c.title}
               </span>
             </button>
             {authenticated ? (
-              <Button
-                attrType="button"
-                quaternary
-                circle
-                size="tiny"
-                className="chat-list-delete"
-                aria-label={`Delete ${c.title}`}
-                title="Delete chat"
-                data-testid={inDrawer ? undefined : `delete-chat-${c.id}`}
-                icon={<TrashIcon size={13} />}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteChat(c.id);
-                }}
-              />
+              <Tooltip content="Delete chat" placement="right">
+                <Button
+                  attrType="button"
+                  quaternary
+                  size="small"
+                  className="chat-list-delete"
+                  aria-label={`Delete ${c.title}`}
+                  data-testid={inDrawer ? undefined : `delete-chat-${c.id}`}
+                  icon={<TrashIcon size={14} />}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteChat(c.id);
+                  }}
+                />
+              </Tooltip>
             ) : null}
           </div>
         );
@@ -165,7 +167,7 @@ export function ChatSidebar({
   onDeleteChat,
 }: ChatSidebarProps): ReactNode {
   return (
-    <aside className="chat-sidebar" aria-label="Workspace">
+    <aside className="chat-sidebar" aria-label="Conversations">
       <div className="chat-sidebar-head">
         <span className="chat-brand-emblem" aria-hidden>
           <SproutIcon size={16} />
@@ -176,16 +178,22 @@ export function ChatSidebar({
             Debug
           </Tag>
         ) : null}
-        <Tooltip content="Collapse sidebar (⌘B)" placement="right">
+        <Tooltip
+          content={
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              Collapse sidebar <Kbd size="small" keys={["⌘", "B"]} />
+            </span>
+          }
+          placement="right"
+        >
           <Button
             attrType="button"
             quaternary
-            circle
-            size="tiny"
+            size="small"
             className="chat-sidebar-collapse-btn"
             aria-label="Collapse sidebar"
             data-testid="collapse-sidebar-btn"
-            icon={<SidebarCloseIcon size={15} />}
+            icon={<SidebarIcon size={16} />}
             onClick={onCollapseSidebar}
           />
         </Tooltip>
@@ -231,14 +239,16 @@ export function ChatSidebar({
           onSelectTheme={onSelectTheme}
           onToggleMode={onToggleThemeMode}
         />
-        <div className="chat-foot-meta">
-          <div className="chat-status" data-testid="server-status" data-link={connLink}>
-            <AttentionDot type={statusLine.dot} size="small" />
-            <span className="chat-status-text" title={statusDetail ?? statusLine.text}>
-              {statusLine.text}
-            </span>
+        {connLink !== "live" ? (
+          <div className="chat-foot-meta">
+            <div className="chat-status" data-testid="server-status" data-link={connLink}>
+              <AttentionDot type={statusLine.dot} size="small" />
+              <span className="chat-status-text" title={statusDetail ?? statusLine.text}>
+                {statusLine.text}
+              </span>
+            </div>
           </div>
-        </div>
+        ) : null}
       </div>
     </aside>
   );
@@ -355,12 +365,14 @@ export function MobileNavDrawer({
               onSelectTheme={onSelectTheme}
               onToggleMode={onToggleThemeMode}
             />
-            <div className="chat-foot-meta">
-              <div className="chat-status" data-link={connLink}>
-                <AttentionDot type={statusLine.dot} size="small" />
-                <span className="chat-status-text">{statusLine.text}</span>
+            {connLink !== "live" ? (
+              <div className="chat-foot-meta">
+                <div className="chat-status" data-link={connLink}>
+                  <AttentionDot type={statusLine.dot} size="small" />
+                  <span className="chat-status-text">{statusLine.text}</span>
+                </div>
               </div>
-            </div>
+            ) : null}
           </div>
         </div>
       </DrawerContent>

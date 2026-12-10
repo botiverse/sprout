@@ -41,11 +41,14 @@ function detectDarkTheme(el: HTMLElement | null): boolean {
   const pikaAttr = pikaHost?.getAttribute("data-p-theme-mode");
   if (pikaAttr === "dark") return true;
   if (pikaAttr === "light") return false;
-  return document.documentElement.dataset.theme === "dark";
+  const root = document.documentElement;
+  if (root.dataset.pThemeMode === "dark" || root.dataset.theme === "dark") return true;
+  if (root.dataset.pThemeMode === "light" || root.dataset.theme === "light") return false;
+  return root.classList.contains("dark");
 }
 
 export function useSproutVisualDarkMode(containerRef: RefObject<HTMLElement | null>): boolean {
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState<boolean>(() => detectDarkTheme(null));
 
   useEffect(() => {
     const el = containerRef.current;

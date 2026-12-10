@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ThemeProvider as RaftThemeProvider, TooltipProvider as RaftTooltipProvider } from "@botiverse/raft-ui";
-import { Banner, Button, ScrollArea, Tag, toast } from "@pika-lab/react";
+import { Banner, Button, ScrollArea, Spinner, Tag, Tooltip, toast } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import { extractSproutDeclaration } from "@sprout/compiler/extract";
 import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
@@ -13,11 +13,11 @@ import type { SproutViewHandle } from "@sprout/react/view";
 import { DELIVERY_MODE, DESIGN_SYSTEM_ID, HOST_ACTION_ID } from "../../shared/constants";
 import type { DeliveryMode } from "../../shared/constants";
 import { getPlaygroundHostManifest, getPlaygroundModulePolicy } from "../../shared/hostConfig";
-import { DESIGN_SYSTEM_META, PikaSurfaceHost, registryForDesignSystem } from "../hostRegistries";
+import { DESIGN_SYSTEM_META, PikaSurfaceHost, createPikaSproutTheme, registryForDesignSystem } from "../hostRegistries";
 import type { DesignSystemId } from "../hostRegistries";
 import { formatSeconds } from "./channelConstants";
 import type { ModelBadgeInfo, WireMessageTiming } from "./chatSync";
-import { ChevronIcon, InspectorIcon, SparklesIcon } from "./icons";
+import { ChevronIcon, InspectorIcon, RepairIcon } from "./icons";
 import type { SubmitOpResponse } from "./usePlaygroundClient";
 
 export function CardTargetHost({
@@ -40,9 +40,11 @@ export function CardTargetHost({
   }
   if (designSystem === DESIGN_SYSTEM_ID.RAFT_UI) {
     return (
-      <RaftThemeProvider defaultMode={themeMode}>
-        <RaftTooltipProvider delay={400}>{children}</RaftTooltipProvider>
-      </RaftThemeProvider>
+      <div className={themeMode}>
+        <RaftThemeProvider mode={themeMode} syncDom={false}>
+          <RaftTooltipProvider delay={400}>{children}</RaftTooltipProvider>
+        </RaftThemeProvider>
+      </div>
     );
   }
   return <>{children}</>;
@@ -80,15 +82,11 @@ export function LiveThinkingBlock({
   if (!thoughtText && activelyThinking) {
     const waitLabel =
       delivery === DELIVERY_MODE.ONESHOT
-        ? `Generating complete response… ${formatSeconds(elapsedMs)}`
+        ? `Generating response… ${formatSeconds(elapsedMs)}`
         : `Thinking… ${formatSeconds(elapsedMs)}`;
     return (
       <div className="chat-typing" role="status">
-        <span className="chat-typing-dots" aria-hidden>
-          <i />
-          <i />
-          <i />
-        </span>
+        <Spinner size="xs" aria-hidden />
         <span className="chat-typing-label">{waitLabel}</span>
       </div>
     );
@@ -104,7 +102,8 @@ export function LiveThinkingBlock({
     <details className="chat-reasoning" open={activelyThinking} data-active={activelyThinking ? "" : undefined}>
       <summary>
         <ChevronIcon size={12} className="chat-details-chevron" />
-        <span className={activelyThinking ? "chat-typing-label" : undefined}>{label}</span>
+        {activelyThinking ? <Spinner size="xs" aria-hidden /> : null}
+        <span>{label}</span>
       </summary>
       <ScrollArea
         className="chat-reasoning-scroll"
@@ -175,6 +174,7 @@ export function SproutCardBlock({
   const modulePolicy = getPlaygroundModulePolicy(designSystem);
   const manifest = getPlaygroundHostManifest(designSystem);
   const dsMeta = DESIGN_SYSTEM_META[designSystem];
+  const sproutTheme = useMemo(() => createPikaSproutTheme(themeMode), [themeMode]);
 
   const handleHostAction = useCallback(
     (action: string, params: unknown) => {
@@ -234,18 +234,23 @@ export function SproutCardBlock({
             const pubJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.publicKey);
             const env = await vault.sealSecret(fieldName, pubJwk);
             vault.clearSecret(fieldName);
-            toast.success(`Sealed "${fieldName}" via ECDH-ES+A256GCM`, {
-              description: `Ciphertext (${env.ciphertext.length} chars) — plaintext never entered QuickJS.`,
-            });
+            toast.success(
+              debugMode ? `Sealed "${fieldName}" via ECDH-ES+A256GCM` : `Encrypted "${fieldName}"`,
+              {
+                description: debugMode
+                  ? `Ciphertext (${env.ciphertext.length} chars) — plaintext never entered QuickJS.`
+                  : "Value encrypted locally and cleared from the input.",
+              },
+            );
           } catch (err) {
-            toast.error("Failed to seal secret", {
+            toast.error("Could not encrypt secret", {
               description: err instanceof Error ? err.message : String(err),
             });
           }
         })();
       }
     },
-    [onDraft, onOpenLink, vault],
+    [debugMode, onDraft, onOpenLink, vault],
   );
 
   const extracted = useMemo(() => extractSproutDeclaration(source), [source]);
@@ -316,14 +321,17 @@ export function SproutCardBlock({
         onHostAction={handleHostAction}
         onDraft={onDraft}
         onOpenLink={onOpenLink}
-        theme={themeMode}
+        theme={sproutTheme}
         label={
           debugMode ? (
             <span className="chat-frame-label">
               <span>Interactive card</span>
-              {designSystem !== DESIGN_SYSTEM_ID.PIKA ? <span>{dsMeta.badge}</span> : null}
+              {designSystem !== DESIGN_SYSTEM_ID.PIKA ? (
+                <span className="chat-frame-ds-badge">{dsMeta.badge}</span>
+              ) : null}
               {building ? (
                 <span className="chat-building">
+                  <Spinner size="xs" aria-hidden />
                   {hasVisibleNodes
                     ? `Streaming · ${frame!.stats.nodes} nodes · ${(source.length / 1024).toFixed(1)} KB`
                     : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
@@ -333,9 +341,10 @@ export function SproutCardBlock({
           ) : building ? (
             <span className="chat-frame-label">
               <span className="chat-building">
+                <Spinner size="xs" aria-hidden />
                 {hasVisibleNodes
-                  ? `Streaming · ${frame!.stats.nodes} nodes`
-                  : `Streaming… ${(source.length / 1024).toFixed(1)} KB`}
+                  ? `Building… (${frame!.stats.nodes} nodes)`
+                  : `Building… ${(source.length / 1024).toFixed(1)} KB`}
               </span>
             </span>
           ) : null
@@ -361,16 +370,15 @@ export function SproutCardBlock({
         <Banner
           type="warning"
           bordered
-          title="Card generation was stopped before completion"
+          title="Card stopped before completion"
           action={
             canRepair && onRepair ? (
               <Button
                 attrType="button"
-                size="tiny"
-                type="primary"
-                secondary
+                size="small"
+                type="default"
                 loading={repairing}
-                icon={<SparklesIcon size={12} />}
+                icon={<RepairIcon size={14} />}
                 onClick={onRepair}
               >
                 Auto-fix
@@ -378,25 +386,32 @@ export function SproutCardBlock({
             ) : undefined
           }
         >
-          The fenced Sprout component was cut off before closing. Click Auto-fix or switch to Debug to inspect it.
+          {debugMode
+            ? "The fenced Sprout component ended before closing. Use Auto-fix or inspect the source in Debug."
+            : "This interactive card was cut off before it finished generating."}
         </Banner>
       ) : (
-        <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
-          {cardNode}
-        </CardTargetHost>
+        <div className="chat-block-surface">
+          <CardTargetHost designSystem={designSystem} pikaTheme={pikaTheme} themeMode={themeMode}>
+            {cardNode}
+          </CardTargetHost>
+        </div>
       )}
       {!truncatedStopped && renderFailed && canRepair && onRepair ? (
         <div className="chat-card-repair-bar" data-testid="card-repair-bar">
-          <span className="chat-card-repair-text">
-            {diagnostics[0]?.code ?? "RENDER_ERROR"}: {diagnostics[0]?.message}
+          <span
+            className={debugMode ? "chat-card-repair-text chat-card-repair-text--mono" : "chat-card-repair-text"}
+          >
+            {debugMode
+              ? `${diagnostics[0]?.code ?? "RENDER_ERROR"}: ${diagnostics[0]?.message}`
+              : "This interactive card could not render cleanly."}
           </span>
           <Button
             attrType="button"
-            size="tiny"
-            type="primary"
-            secondary
+            size="small"
+            type="default"
             loading={repairing}
-            icon={<SparklesIcon size={12} />}
+            icon={<RepairIcon size={14} />}
             data-testid="auto-fix-card-btn"
             onClick={onRepair}
           >
@@ -427,19 +442,24 @@ export function SproutCardBlock({
             ) : null}
           </div>
           {onInspect ? (
-            <Button
-              attrType="button"
-              size="tiny"
-              type={isInspected ? "primary" : "default"}
-              secondary={isInspected}
-              quaternary={!isInspected}
-              title={isInspected ? "Currently shown in Inspector" : "Open this card in the Inspector"}
-              icon={<InspectorIcon size={12} />}
-              data-testid="inspect-card-btn"
-              onClick={() => onInspect(cardKey)}
+            <Tooltip
+              content={isInspected ? "Currently shown in Inspector" : "Open this card in the Inspector"}
+              placement="top"
             >
-              {isInspected ? "Inspecting" : "Inspect"}
-            </Button>
+              <Button
+                attrType="button"
+                size="small"
+                type={isInspected ? "primary" : "default"}
+                secondary={isInspected}
+                quaternary={!isInspected}
+                aria-pressed={isInspected}
+                icon={<InspectorIcon size={14} />}
+                data-testid="inspect-card-btn"
+                onClick={() => onInspect(cardKey)}
+              >
+                {isInspected ? "Inspecting" : "Inspect"}
+              </Button>
+            </Tooltip>
           ) : null}
         </div>
       ) : null}

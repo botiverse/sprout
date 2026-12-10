@@ -31,6 +31,16 @@ import { ArrowDownIcon } from "./icons";
 import { MessageRow } from "./MessageRow";
 import type { PlaygroundClient, SubmitOpResponse } from "./usePlaygroundClient";
 
+const getMessageKey = (m: WireMessage): string => m.id;
+
+function formatLocalIsoDate(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export interface ChannelPaneProps {
   role: "you" | "mate";
   actorPreset?: "author" | "member" | "guest" | "agent";
@@ -151,7 +161,12 @@ export function ChannelPane({
   }, [chatId]);
 
   useEffect(() => {
-    if (focusSeq && role === "you") {
+    if (
+      focusSeq &&
+      role === "you" &&
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(hover: hover) and (pointer: fine)").matches
+    ) {
       inputRef.current?.focus();
     }
   }, [focusSeq, role]);
@@ -357,52 +372,100 @@ export function ChannelPane({
 
   const disabled = !authenticated || !chatId || connLink !== "live";
   const canSend = !disabled && !busy && !sending && draft.trim().length > 0;
-  const firstMsg = displayedMessages[0];
+
+  const formatDayDivider = useCallback((ts: number): string => {
+    const d = new Date(ts);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const msgDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((todayStart - msgDayStart) / 86_400_000);
+    if (diffDays === 0) return "Today";
+    if (diffDays === 1) return "Yesterday";
+    return dayFormat.format(ts);
+  }, []);
+
+  const dayDividerCacheRef = useRef<{ sig: string; ids: ReadonlySet<string> }>({
+    sig: "",
+    ids: new Set(),
+  });
+  const dayDividerIds = useMemo<ReadonlySet<string>>(() => {
+    const ids: string[] = [];
+    let prevDay = "";
+    for (let i = 0; i < displayedMessages.length; i += 1) {
+      const m = displayedMessages[i]!;
+      const curDay = formatLocalIsoDate(m.createdAt);
+      if (i === 0 || curDay !== prevDay) {
+        ids.push(m.id);
+        prevDay = curDay;
+      }
+    }
+    const sig = ids.join("\0");
+    if (dayDividerCacheRef.current.sig === sig) {
+      return dayDividerCacheRef.current.ids;
+    }
+    const next = new Set(ids);
+    dayDividerCacheRef.current = { sig, ids: next };
+    return next;
+  }, [displayedMessages]);
 
   const renderMessageRow = useCallback(
-    ({ item: m, domRef, style }: VirtualListItemRenderProps<WireMessage> & { key: string | undefined }) => (
-      <div ref={domRef} style={style} className="chat-vrow">
-        <div className="chat-column">
-          <MessageRow
-            message={m}
-            chatId={chatId}
-            actor={actor}
-            actorName={actorName}
-            anonymityMode={anonymityMode}
-            pikaTheme={pikaTheme}
-            themeMode={themeMode}
-            debugMode={debugMode}
-            inspectedCardKey={inspectedCardKey}
-            onInspectCard={onInspectCard}
-            authenticated={authenticated}
-            connLink={connLink}
-            busy={busy}
-            cardSnapshots={cardSnapshots}
-            client={client}
-            onSubmitCardOp={handleSubmitCardOp}
-            onDraft={handleDraftFromSurface}
-            onPendingLink={setPendingLink}
-          />
+    ({ item: m, domRef, style }: VirtualListItemRenderProps<WireMessage> & { key: string | undefined }) => {
+      const showDayDivider = dayDividerIds.has(m.id);
+      return (
+        <div ref={domRef} style={style} className="chat-vrow">
+          <div className="chat-column">
+            {showDayDivider ? (
+              <div className="chat-date-divider">
+                <Separator />
+                <time dateTime={formatLocalIsoDate(m.createdAt)}>
+                  {formatDayDivider(m.createdAt)}
+                </time>
+                <Separator />
+              </div>
+            ) : null}
+            <MessageRow
+              message={m}
+              chatId={chatId}
+              actor={actor}
+              actorName={actorName}
+              anonymityMode={anonymityMode}
+              pikaTheme={pikaTheme}
+              themeMode={themeMode}
+              debugMode={debugMode}
+              inspectedCardKey={inspectedCardKey}
+              onInspectCard={onInspectCard}
+              authenticated={authenticated}
+              connLink={connLink}
+              busy={busy}
+              cardSnapshots={cardSnapshots}
+              client={client}
+              onSubmitCardOp={handleSubmitCardOp}
+              onDraft={handleDraftFromSurface}
+              onPendingLink={setPendingLink}
+            />
+          </div>
         </div>
-      </div>
-    ),
+      );
+    },
     [
       actor,
       actorName,
       anonymityMode,
+      authenticated,
       busy,
       cardSnapshots,
       chatId,
       client,
       connLink,
+      dayDividerIds,
       debugMode,
+      formatDayDivider,
       handleDraftFromSurface,
       handleSubmitCardOp,
       inspectedCardKey,
       onInspectCard,
       pikaTheme,
       themeMode,
-      authenticated,
     ],
   );
 
@@ -411,18 +474,9 @@ export function ChannelPane({
     return (
       <div className="chat-column">
         <div className="chat-start">Beginning of {chatTitle}</div>
-        {firstMsg ? (
-          <div className="chat-date-divider">
-            <Separator />
-            <time dateTime={new Date(firstMsg.createdAt).toISOString().slice(0, 10)}>
-              {dayFormat.format(firstMsg.createdAt)}
-            </time>
-            <Separator />
-          </div>
-        ) : null}
       </div>
     );
-  }, [chatTitle, displayedMessages.length, firstMsg]);
+  }, [chatTitle, displayedMessages.length]);
 
   const emptyState = useMemo(
     () => (
@@ -439,12 +493,12 @@ export function ChannelPane({
   );
 
   return (
-    <section className="chat-pane" aria-label={actorName} data-testid={`channel-pane-${role}`}>
+    <section className="chat-pane" data-role={role} aria-label={actorName} data-testid={`channel-pane-${role}`}>
       {split ? (
         <div className="chat-pane-title">
           {role === "you" ? (
             <>
-              <b>You</b>
+              <strong>You</strong>
               <Tag size="tiny" type="primary" bordered={false}>
                 Creator
               </Tag>
@@ -452,7 +506,7 @@ export function ChannelPane({
             </>
           ) : (
             <>
-              <b>2nd Viewer</b>
+              <strong>Second viewer</strong>
               {onChangeActorPreset ? (
                 <Select<"member" | "guest" | "agent">
                   aria-label="Second viewer role"
@@ -484,7 +538,7 @@ export function ChannelPane({
           style={timelineScroll.containerProps.style}
           sessionId={chatId || "empty"}
           items={displayedMessages}
-          getKey={(m) => m.id}
+          getKey={getMessageKey}
           itemMinSize={72}
           itemEstimatedSize={220}
           itemResizable
@@ -534,12 +588,11 @@ export function ChannelPane({
           <div className="chat-jump">
             <Button
               attrType="button"
-              round
               size="small"
               icon={<ArrowDownIcon size={14} />}
               onClick={scrollToEnd}
             >
-              Jump to latest
+              Back to bottom
             </Button>
           </div>
         ) : null}

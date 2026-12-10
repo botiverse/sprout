@@ -9,7 +9,6 @@
  * - Free HTML / CSS (`open`)
  * All three include host-registered `<ECharts>`, `<Canvas>`, `<Mermaid>`, and `<HostSecretInput>`.
  */
-import "@pika-lab/react/pika.css";
 import type { CSSProperties, ReactNode } from "react";
 import * as RaftUi from "@botiverse/raft-ui";
 import * as Pika from "@pika-lab/react";
@@ -17,7 +16,7 @@ import { ConfigProvider, ScrollArea } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
 import { createComponentRegistry } from "@sprout/react/registry";
 import type { ComponentRegistration } from "@sprout/react/registry";
-import type { SproutComponentRegistry } from "@sprout/react/static";
+import type { SproutComponentRegistry, SproutTheme } from "@sprout/react/static";
 import type { DesignSystemId } from "../shared/hostConfig";
 import { HostCanvas, HostECharts, HostMermaid } from "./hostVisuals";
 
@@ -35,22 +34,45 @@ export const DESIGN_SYSTEM_META: Readonly<Record<DesignSystemId, { label: string
     badge: "Pika",
   },
   open: {
-    label: "Free HTML / CSS",
+    label: "HTML / CSS",
     subtitle: "Pure HTML, CSS & SVG + ECharts/Canvas/Mermaid",
-    badge: "Free HTML/CSS",
+    badge: "HTML / CSS",
   },
 };
 
+export function createPikaSproutTheme(mode: ThemeMode): SproutTheme {
+  return {
+    mode,
+    fg: "var(--pw-alias-label-primary)",
+    fgMuted: "var(--pw-alias-label-secondary)",
+    bg: "var(--pw-alias-bg-panel)",
+    bgRaised: "var(--pw-alias-surface-neutral)",
+    border: "var(--pw-alias-border-neutral)",
+    accent: "var(--pw-alias-fill-primary)",
+    accentFg: "var(--pw-alias-text-on-fill-primary)",
+    success: "var(--pw-alias-text-success)",
+    warning: "var(--pw-alias-text-warning)",
+    danger: "var(--pw-alias-text-error)",
+    radius: "var(--p-card-radius)",
+  };
+}
+
 const PIKA_THEME_BRIDGE: CSSProperties = {
-  ["--sprout-fg" as string]: "var(--pw-alias-label-primary, #18181b)",
-  ["--sprout-fg-muted" as string]: "var(--pw-alias-label-secondary, #71717a)",
-  ["--sprout-bg" as string]: "var(--pw-alias-bg-panel, #ffffff)",
-  ["--sprout-bg-raised" as string]: "var(--pw-alias-surface-neutral, #f4f4f5)",
-  ["--sprout-border" as string]: "var(--pw-alias-border-neutral, #e4e4e7)",
-  ["--sprout-accent" as string]: "var(--pw-alias-fill-primary, #18a058)",
-  ["--sprout-success" as string]: "var(--pw-alias-fill-success, #18a058)",
-  ["--sprout-warning" as string]: "var(--pw-alias-fill-warning, #f0a020)",
-  ["--sprout-danger" as string]: "var(--pw-alias-fill-error, #d03050)",
+  ["--sprout-fg" as string]: "var(--pw-alias-label-primary)",
+  ["--sprout-fg-muted" as string]: "var(--pw-alias-label-secondary)",
+  ["--sprout-bg" as string]: "var(--pw-alias-bg-panel)",
+  ["--sprout-bg-raised" as string]: "var(--pw-alias-surface-neutral)",
+  ["--sprout-border" as string]: "var(--pw-alias-border-neutral)",
+  ["--sprout-accent" as string]: "var(--pw-alias-fill-primary)",
+  ["--sprout-accent-fg" as string]: "var(--pw-alias-text-on-fill-primary)",
+  ["--sprout-accent-text" as string]: "var(--pw-alias-text-primary)",
+  ["--sprout-success" as string]: "var(--pw-alias-text-success)",
+  ["--sprout-success-text" as string]: "var(--pw-alias-text-success)",
+  ["--sprout-warning" as string]: "var(--pw-alias-text-warning)",
+  ["--sprout-warning-text" as string]: "var(--pw-alias-text-warning)",
+  ["--sprout-danger" as string]: "var(--pw-alias-text-error)",
+  ["--sprout-danger-text" as string]: "var(--pw-alias-text-error)",
+  ["--sprout-radius" as string]: "var(--p-card-radius)",
 };
 
 export function PikaSurfaceHost({

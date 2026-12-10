@@ -22,7 +22,7 @@ export const UI_MODE_OPTIONS: readonly SegmentedControlOption<PlaygroundUiMode>[
 
 export const DEBUG_RIGHT_PANE_OPTIONS: readonly SegmentedControlOption<DebugRightPane>[] = [
   { label: "Inspector", value: "inspector" },
-  { label: "2nd Viewer", value: "second-viewer" },
+  { label: "Second viewer", value: "second-viewer" },
 ];
 
 export const REPLY_DELIVERY_OPTIONS: readonly SegmentedControlOption<ReplyDeliveryOption>[] = [
@@ -36,9 +36,9 @@ export const COMPACT_DEBUG_PANE_OPTIONS: readonly SegmentedControlOption<"chat" 
 ];
 
 export const VIEWER_ROLE_OPTIONS: readonly SelectOption<"member" | "guest" | "agent">[] = [
-  { label: "Member · Can edit", value: "member" },
-  { label: "Guest · Read-only", value: "guest" },
-  { label: "Agent · Bot", value: "agent" },
+  { label: "Member (can edit)", value: "member" },
+  { label: "Guest (read-only)", value: "guest" },
+  { label: "Agent", value: "agent" },
 ];
 
 export const ANONYMITY_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
@@ -83,15 +83,15 @@ export function statusMeta(
   conn: ConnectionInfo | null,
   activeModelLabel?: string | null,
 ): { dot: AttentionDotType; text: string } {
-  if (!conn || !conn.authenticated) return { dot: "neutral", text: "signed out" };
+  if (!conn || !conn.authenticated) return { dot: "neutral", text: "Signed out" };
   if (conn.link === "live") {
     const label =
       activeModelLabel ??
-      (conn.provider === PROVIDER_ID.SCRIPTED ? "scripted (mock)" : (conn.model ?? conn.provider ?? "live"));
+      (conn.provider === PROVIDER_ID.SCRIPTED ? "Demo" : (conn.model ?? conn.provider ?? "Connected"));
     return { dot: "success", text: label };
   }
-  if (conn.link === "connecting") return { dot: "warning", text: "connecting…" };
-  return { dot: "error", text: "server unreachable" };
+  if (conn.link === "connecting") return { dot: "warning", text: "Connecting…" };
+  return { dot: "error", text: "Server unreachable" };
 }
 
 export function renderModelOptionLabel(opt: ModelSelectOption): ReactNode {

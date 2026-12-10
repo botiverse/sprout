@@ -1,16 +1,27 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { Button, ConfigProvider, Input, Spinner } from "@pika-lab/react";
+import { Banner, Button, ConfigProvider, Input, Spinner } from "@pika-lab/react";
 import { usePikaAppearance } from "./usePikaAppearance";
 import { SproutIcon } from "./chat/icons";
 import "./chat/chat.css";
 
 export function PlaygroundAuthLoading(): ReactNode {
   const { pikaTheme, themeMode } = usePikaAppearance();
+  const [showSpinner, setShowSpinner] = useState(false);
+
+  useEffect(() => {
+    const id = setTimeout(() => setShowSpinner(true), 250);
+    return () => clearTimeout(id);
+  }, []);
+
   return (
     <ConfigProvider theme={pikaTheme} themeMode={themeMode}>
-      <div className="playground-auth-screen" data-testid="auth-loading">
-        <Spinner />
+      <div
+        className="playground-auth-screen"
+        data-testid="auth-loading"
+        aria-busy="true"
+      >
+        {showSpinner ? <Spinner aria-label="Checking session" /> : null}
       </div>
     </ConfigProvider>
   );
@@ -27,6 +38,13 @@ export function PlaygroundAuthGate({
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialError ?? null);
+  const inputWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches) return;
+    inputWrapRef.current?.querySelector("input")?.focus();
+  }, []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -49,19 +67,18 @@ export function PlaygroundAuthGate({
           <div className="playground-auth-emblem" aria-hidden>
             <SproutIcon size={24} />
           </div>
-          <h1 className="playground-auth-title">Sprout Playground</h1>
+          <h1 className="playground-auth-title">Sign in to Sprout Playground</h1>
           <p className="playground-auth-desc">
             Paste your access token or invite link once — your browser stays signed in across tabs.
           </p>
-          <div className="playground-auth-fields">
+          <div className="playground-auth-fields" ref={inputWrapRef}>
             <Input
               type="password"
-              size="medium"
+              size="large"
               placeholder="Access token or invite URL"
               aria-label="Access token"
               data-testid="auth-token-input"
               value={value}
-              autoFocus
               disabled={submitting}
               onUpdateValue={(next) => {
                 setValue(next);
@@ -71,19 +88,25 @@ export function PlaygroundAuthGate({
             <Button
               attrType="submit"
               type="primary"
-              size="medium"
+              size="large"
               block
               loading={submitting}
               disabled={!value.trim() || submitting}
               data-testid="auth-submit-btn"
             >
-              Continue
+              Sign in
             </Button>
           </div>
           {error ? (
-            <p className="playground-auth-error" role="alert" data-testid="auth-error">
+            <Banner
+              type="error"
+              bordered
+              className="playground-auth-error"
+              role="alert"
+              data-testid="auth-error"
+            >
               {error}
-            </p>
+            </Banner>
           ) : null}
         </form>
       </div>

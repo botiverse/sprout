@@ -32,11 +32,10 @@ export const DS_SEGMENT_OPTIONS: readonly SegmentedControlOption<DesignSystemId>
 ];
 
 export const VIEWPORT_OPTIONS: readonly SegmentedControlOption<string>[] = [
-  { label: "320", value: "320px" },
-  { label: "390", value: "390px" },
-  { label: "480", value: "480px" },
-  { label: "720", value: "720px" },
   { label: "100%", value: "100%" },
+  { label: "720", value: "720px" },
+  { label: "480", value: "480px" },
+  { label: "390", value: "390px" },
 ];
 
 export const ACTOR_PRESETS: Readonly<Record<ActorPresetId, { label: string; actor: ActorIdentity }>> = {
@@ -59,10 +58,10 @@ export const ACTOR_PRESETS: Readonly<Record<ActorPresetId, { label: string; acto
 };
 
 export const ACTOR_SELECT_OPTIONS: readonly SelectOption<ActorPresetId>[] = [
-  { label: "Creator (You)", value: "author" },
-  { label: "Member · Can edit", value: "member" },
-  { label: "Guest · Read-only", value: "guest" },
-  { label: "Agent · Bot", value: "agent" },
+  { label: "Creator (you)", value: "author" },
+  { label: "Member (can edit)", value: "member" },
+  { label: "Guest (read-only)", value: "guest" },
+  { label: "Agent", value: "agent" },
 ];
 
 export const ANONYMITY_SELECT_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
@@ -72,10 +71,10 @@ export const ANONYMITY_SELECT_OPTIONS: readonly SelectOption<AnonymityMode>[] = 
 ];
 
 export const LATENCY_OPTIONS: readonly SelectOption<number>[] = [
-  { label: "0 ms · Instant", value: 0 },
-  { label: "400 ms · Fast", value: 400 },
-  { label: "1.5 s · Shows saving bar", value: 1500 },
-  { label: "3.0 s · Slow network", value: 3000 },
+  { label: "0 ms (instant)", value: 0 },
+  { label: "400 ms (fast)", value: 400 },
+  { label: "1.5 s (shows saving bar)", value: 1500 },
+  { label: "3.0 s (slow network)", value: 3000 },
 ];
 
 export const CHAOS_FAULTS: readonly { id: ChaosFaultMode; label: string }[] = [

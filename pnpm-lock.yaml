@@ -309,11 +309,11 @@ importers:
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@pika-lab/icons':
-        specifier: 0.3.0
-        version: 0.3.0(react@19.3.1)
+        specifier: 0.3.1
+        version: 0.3.1(react@19.3.1)
       '@pika-lab/react':
-        specifier: 0.3.0
-        version: 0.3.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 0.3.1
+        version: 0.3.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@sprout/compiler':
         specifier: workspace:*
         version: link:../compiler
@@ -1134,14 +1134,14 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@pika-lab/icons@0.3.0':
-    resolution: {integrity: sha512-05jMIyrhqxf5wUkOjtQnDJfeXerDnzbSmFgYB601X0Iy+smXhc8cHtemq+1uhlUdWnsiuj5tA+FBv9eXaFbn3g==}
+  '@pika-lab/icons@0.3.1':
+    resolution: {integrity: sha512-mtssWO4a2QwGPxiAuAAYFlL5GGfbEAehnk0TXicSW7dBRqXjja/vuLyko2DBA4I8aMnvqN7vcG7reIgb4MzPqw==}
     hasBin: true
     peerDependencies:
       react: ^19.0.0
 
-  '@pika-lab/react@0.3.0':
-    resolution: {integrity: sha512-e1cIgfsiS6hSlblcn4dY0z3O20N+kmxo7BqvlO+dwwdI7Hueqna1CjmAzUp36ZqZUPGKcnohCsYqull8mCEKQw==}
+  '@pika-lab/react@0.3.1':
+    resolution: {integrity: sha512-Oa33pNd2XLhhqFUdFg0h8SB2Kz6F7oFmCL2HLTYoOH9Z98yIAkzgzfzhyDFrZzjPcVjQZt/LkeUVAU3EYd2aPw==}
     peerDependencies:
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -3585,11 +3585,11 @@ snapshots:
   '@oxlint/binding-win32-x64-msvc@1.94.0':
     optional: true
 
-  '@pika-lab/icons@0.3.0(react@19.3.1)':
+  '@pika-lab/icons@0.3.1(react@19.3.1)':
     dependencies:
       react: 19.3.1
 
-  '@pika-lab/react@0.3.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@pika-lab/react@0.3.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/react': 0.27.20(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@internationalized/date': 3.12.4

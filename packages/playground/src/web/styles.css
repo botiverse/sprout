@@ -3,15 +3,26 @@
 @import "@botiverse/raft-ui/styles.css";
 @source "../../node_modules/@botiverse/raft-ui/dist/**/*.{js,mjs}";
 
+:root {
+  text-autospace: normal;
+}
+
+code,
+kbd,
+samp,
+pre {
+  text-autospace: no-autospace;
+}
+
 * {
   box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  background: var(--pw-alias-bg-page, #ffffff);
-  color: var(--pw-alias-label-primary, #18181b);
-  font-family: var(--p-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  background: var(--pw-alias-bg-page);
+  color: var(--pw-alias-label-primary);
+  font-family: var(--p-font-sans);
 }
 
 /* Deliberate host rule for .danger to prove guest CSS scoping isolates it (Security Gauntlet sample). */

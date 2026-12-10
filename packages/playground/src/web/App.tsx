@@ -44,7 +44,7 @@ async function exchangeTokenForSession(rawInput: string): Promise<{ ok: boolean;
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     return { ok: false, error: body.error ?? "Invalid access token." };
   } catch {
-    return { ok: false, error: "Could not reach playground server." };
+    return { ok: false, error: "Could not reach the playground server. Check that it is running and try again." };
   }
 }
 

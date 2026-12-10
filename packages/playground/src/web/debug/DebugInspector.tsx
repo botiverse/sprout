@@ -195,6 +195,7 @@ export function DebugInspector({
 
   const inspectorTabs = (
     <InspectorTabsPane
+      targetKey={st.targetKey}
       fullscreen={fullscreen}
       effectiveTab={st.effectiveTab}
       onChangeTab={st.setActiveTab}

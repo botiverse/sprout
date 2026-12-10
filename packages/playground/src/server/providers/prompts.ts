@@ -55,6 +55,7 @@ Key Pika props:
 - \`<Input value={str} placeholder="..." onUpdateValue={(v) => ...} />\` (also accepts \`onChange\`)
 - \`<Tabs defaultValue="a" type="soft"|"line"|"card"><TabsList><Tab value="a">A</Tab></TabsList><TabPanel value="a">...</TabPanel></Tabs>\`
 - \`<Flex vertical? justify="space-between"|"center"|"end" align="center" size="small"|"medium"|"large">\` · \`<Grid cols={2} gap={12}>\` · \`<SegmentedControl options={[...]} value={v} onUpdateValue={setV} />\` · \`<Select options={[...]} value={v} onUpdateValue={setV} />\`
+- \`<JsonViewer data={obj} defaultExpandedDepth={2} searchable? maxHeight?={360} size="small"|"medium" />\` · \`<TokenViewer text={str} tokens?={[{ text, id?, special?, group?, tone? }]} defaultViewMode="text"|"ids"|"structured" tokenBudget?={n} size="small"|"medium" />\`
 
 ${HOST_CAPABILITIES_NOTE}
 

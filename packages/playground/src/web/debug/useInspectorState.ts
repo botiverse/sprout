@@ -19,7 +19,7 @@ import type {
   StaticTreeSnapshot,
 } from "@sprout/protocol";
 import { createSproutSecretVault } from "@sprout/react/registry";
-import type { SproutViewHandle } from "@sprout/react/view";
+import type { SealedSecretEnvelope, SproutViewHandle } from "@sprout/react/view";
 import { HOST_ACTION_ID } from "../../shared/constants";
 import type { SubmitOpResponse } from "../chat/usePlaygroundClient";
 import type { DesignSystemId } from "../hostRegistries";
@@ -132,7 +132,7 @@ export function useInspectorState({
   const [chaosLatencyMs, setChaosLatencyMs] = useState<number>(0);
   const [chaosOnline, setChaosOnline] = useState<boolean>(true);
   const [chaosFault, setChaosFault] = useState<ChaosFaultMode>("none");
-  const [sealedPreview, setSealedPreview] = useState<string | null>(null);
+  const [sealedPreview, setSealedPreview] = useState<SealedSecretEnvelope | null>(null);
 
   const viewRef = useRef<SproutViewHandle | null>(null);
   const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -305,6 +305,8 @@ export function useInspectorState({
       semanticText: formatSemanticView(sem),
       fallbackText: fallback || "(No declarative shared state fallback)",
       axDiag,
+      hasFallback: Boolean(fallback),
+      hasDiagnostics: labDiagnostics.length > 0,
     };
   }, [declaration, effectiveStoredSnapshot, labDiagnostics, labFrame, liveSource, targetKey]);
 
@@ -352,7 +354,7 @@ export function useInspectorState({
             const pubJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.publicKey);
             const env = await vault.sealSecret(fieldName, pubJwk);
             vault.clearSecret(fieldName);
-            setSealedPreview(JSON.stringify(env, null, 2));
+            setSealedPreview(env);
             pushLabEvent(`vault: sealed "${fieldName}" with ECDH-ES+A256GCM (plaintext cleared from DOM)`);
           } catch (err) {
             pushLabEvent(`vault error: ${err instanceof Error ? err.message : String(err)}`);

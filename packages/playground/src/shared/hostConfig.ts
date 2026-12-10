@@ -31,6 +31,7 @@ export const PIKA_COMPONENT_NAMES = [
   "Grid",
   "Heading",
   "Input",
+  "JsonViewer",
   "Kbd",
   "LinearProgress",
   "Link",
@@ -50,6 +51,7 @@ export const PIKA_COMPONENT_NAMES = [
   "TabsList",
   "Tag",
   "Text",
+  "TokenViewer",
   "Tooltip",
 ] as const;
 

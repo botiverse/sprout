@@ -59,32 +59,32 @@ export const ACTOR_PRESETS: Readonly<Record<ActorPresetId, { label: string; acto
 };
 
 export const ACTOR_SELECT_OPTIONS: readonly SelectOption<ActorPresetId>[] = [
-  { label: "Actor: Author", value: "author" },
-  { label: "Actor: Member", value: "member" },
-  { label: "Actor: Guest (RO)", value: "guest" },
-  { label: "Actor: Agent", value: "agent" },
+  { label: "Creator (You)", value: "author" },
+  { label: "Member · Can edit", value: "member" },
+  { label: "Guest · Read-only", value: "guest" },
+  { label: "Agent · Bot", value: "agent" },
 ];
 
 export const ANONYMITY_SELECT_OPTIONS: readonly SelectOption<AnonymityMode>[] = [
-  { label: "Tier A: HMAC", value: "hmac_persistent" },
-  { label: "Tier B: Until Lock", value: "hmac_until_lock" },
-  { label: "Tier C: One-Way", value: "one_way" },
+  { label: "Editable (HMAC)", value: "hmac_persistent" },
+  { label: "Editable until locked", value: "hmac_until_lock" },
+  { label: "Strictly one-way", value: "one_way" },
 ];
 
 export const LATENCY_OPTIONS: readonly SelectOption<number>[] = [
-  { label: "0 ms (Instant)", value: 0 },
-  { label: "400 ms (Under 1s)", value: 400 },
-  { label: "1500 ms (1s Saving strip)", value: 1500 },
-  { label: "3000 ms (Slow network)", value: 3000 },
+  { label: "0 ms · Instant", value: 0 },
+  { label: "400 ms · Fast", value: 400 },
+  { label: "1.5 s · Shows saving bar", value: 1500 },
+  { label: "3.0 s · Slow network", value: 3000 },
 ];
 
 export const CHAOS_FAULTS: readonly { id: ChaosFaultMode; label: string }[] = [
   { id: "none", label: "None" },
-  { id: "transport", label: "Transport Error" },
-  { id: "conflict", label: "ifSeq Conflict" },
-  { id: "stage_locked", label: "stage_locked" },
-  { id: "not_writer", label: "not_writer" },
-  { id: "rate_limited", label: "rate_limited" },
+  { id: "transport", label: "Network error" },
+  { id: "conflict", label: "Version conflict" },
+  { id: "stage_locked", label: "Stage locked" },
+  { id: "not_writer", label: "Permission denied" },
+  { id: "rate_limited", label: "Rate limited" },
 ];
 
 export const DEFAULT_SAMPLE = DEMO_SAMPLES.find((s) => s.id === "pika-poll") ?? DEMO_SAMPLES[0]!;

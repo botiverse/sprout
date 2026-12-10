@@ -21,7 +21,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 20px;
+  min-height: 40px;
+  padding: 5px 16px;
   font-size: 12px;
   line-height: 16px;
   color: var(--pw-alias-label-secondary, #52525b);
@@ -32,13 +33,15 @@
 .chat-pane-title b {
   color: var(--pw-alias-label-primary, #18181b);
   font-weight: 600;
+  white-space: nowrap;
 }
 
-.chat-pane-title > span:last-child {
+.chat-pane-subtitle {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  color: var(--pw-alias-label-tertiary, #71717a);
 }
 
 .chat-timeline {

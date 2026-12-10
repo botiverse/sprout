@@ -90,7 +90,7 @@ export function InspectorTabsPane({
           {!fullscreen ? <Tab value="source">Source</Tab> : null}
           <Tab value="vnode">
             <span className="dbg-tab-label">
-              VNode &amp; Diag
+              Inspect
               {labDiagnostics.length > 0 ? (
                 <Tag size="tiny" type="warning" bordered={false}>
                   {labDiagnostics.length}
@@ -100,8 +100,8 @@ export function InspectorTabsPane({
           </Tab>
           <Tab value="compiled">Compiled</Tab>
           <Tab value="budgets">Budgets</Tab>
-          <Tab value="ax">AX View</Tab>
-          <Tab value="chaos">Chaos</Tab>
+          <Tab value="ax">Agent View</Tab>
+          <Tab value="chaos">Faults</Tab>
         </TabsList>
 
         {!fullscreen ? (
@@ -329,11 +329,12 @@ export function InspectorTabsPane({
             <div className="dbg-stack">
               <div className="dbg-chaos-row">
                 <div className="dbg-chaos-field">
-                  <span className="dbg-sublabel">Op Latency</span>
+                  <span className="dbg-sublabel">Simulated latency</span>
                   <Select<number>
-                    aria-label="Op Latency"
+                    aria-label="Simulated operation latency"
                     size="small"
                     consistentMenuWidth={false}
+                    className="dbg-compact-select"
                     options={LATENCY_OPTIONS}
                     value={chaosLatencyMs}
                     onUpdateValue={(val) => {
@@ -352,13 +353,13 @@ export function InspectorTabsPane({
                     icon={chaosOnline ? <WifiIcon size={13} /> : <WifiOffIcon size={13} />}
                     onClick={onToggleChaosOnline}
                   >
-                    {chaosOnline ? "Online" : "Offline (5s → RO)"}
+                    {chaosOnline ? "Online" : "Offline (read-only after 5s)"}
                   </Button>
                 </div>
               </div>
 
               <div className="dbg-block">
-                <div className="dbg-sublabel">Next-Op One-Shot Fault Injection</div>
+                <div className="dbg-sublabel">Inject error on next interaction</div>
                 <div className="dbg-fault-chips">
                   {CHAOS_FAULTS.map((f) => (
                     <Button
@@ -376,9 +377,8 @@ export function InspectorTabsPane({
               </div>
 
               <Banner type="info" bordered>
-                Set Latency = 1500 ms to trigger the host &gt;1s pending indicator, toggle Offline to test the 5s
-                read-only grace window, or arm a one-shot conflict / transport fault before clicking inside the
-                preview card.
+                Simulate slow responses (&gt;1s shows the saving indicator), offline grace periods (read-only after 5s),
+                or a one-shot server error on your next click in the preview card.
               </Banner>
             </div>
           </ScrollArea>

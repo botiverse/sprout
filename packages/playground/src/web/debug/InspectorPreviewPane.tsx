@@ -32,7 +32,7 @@ export function InspectorPreviewPane({
   return (
     <div className="dbg-preview-pane">
       <div className="dbg-preview-head">
-        <span className="dbg-section-label">Preview</span>
+        <span className="dbg-section-label">Width</span>
         <SegmentedControl
           size="small"
           itemWidth="content"
@@ -42,7 +42,7 @@ export function InspectorPreviewPane({
           onUpdateValue={onChangeViewportWidth}
         />
         <div className="dbg-spacer" />
-        <Tooltip content="Toggle zero-QuickJS read-only static snapshot" placement="bottom">
+        <Tooltip content="Compare against the zero-JS read-only static snapshot" placement="bottom">
           <Button
             attrType="button"
             size="tiny"
@@ -52,14 +52,14 @@ export function InspectorPreviewPane({
             icon={<EyeIcon size={13} />}
             onClick={onToggleSnapshot}
           >
-            Snapshot
+            Static preview
           </Button>
         </Tooltip>
         <Tooltip
           content={
             canResetSnapshot
-              ? "Reset local shared state snapshot"
-              : "Live synced with chat card (edit source or enable chaos to reset local sandbox)"
+              ? "Reset sandbox shared state"
+              : "Synced with the live chat card — edit source or inject a fault to test in an isolated sandbox"
           }
           placement="bottom"
         >

@@ -129,8 +129,10 @@ export const FRAME_WALL: CSSProperties = {
   minWidth: 0,
 };
 
+// Declare only `sprout-host` in the `<head>`-hoisted stylesheet so `sprout-guest` is first
+// registered when a card's scoped `<style>` mounts in the body (AFTER host stylesheets such
+// as Tailwind v4 `@layer base`, preventing host CSS resets from overriding `@layer sprout-guest`).
 const FRAME_BASE_CSS =
-  `@layer sprout-host,sprout-guest;` +
   `@layer sprout-host{` +
   `:where([data-sprout-content] *),:where([data-sprout-content] *)::before,:where([data-sprout-content] *)::after{box-sizing:border-box}` +
   `:where([data-sprout-root]){min-width:0;max-width:100%}` +
@@ -163,7 +165,7 @@ const FRAME_BASE_CSS =
   `@media (prefers-reduced-motion:reduce){[data-sprout-hydrated-fade]{animation:none}}`;
 
 export const REDUCED_MOTION_CSS =
-  `@layer sprout-host,sprout-guest;@layer sprout-host{` +
+  `@layer sprout-host{` +
   `[data-sprout-reduced-motion],[data-sprout-reduced-motion] *,[data-sprout-reduced-motion] *::before,[data-sprout-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
 const HOST_STYLE_PREC = "sprout";

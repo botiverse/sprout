@@ -33,6 +33,8 @@ Thumbs.db
 mobile/kotlin/build/
 mobile/kotlin/*/build/
 mobile/kotlin/local.properties
+mobile/kotlin/sprout-playground-android/src/main/assets/sprout-card-host/
+mobile/kotlin/sprout-playground-android/src/main/assets/sprout-samples.json
 *.hprof
 *.apk
 *.aab

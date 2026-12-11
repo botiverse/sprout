@@ -34,6 +34,7 @@
     "**/dist-oar/**",
     "**/coverage/**",
     "test-fixtures/**",
-    "packages/compiler/src/sucrase/**"
+    "packages/compiler/src/sucrase/**",
+    "mobile/kotlin/**/assets/**"
   ]
 }

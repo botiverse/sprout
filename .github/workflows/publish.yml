@@ -21,7 +21,7 @@ jobs:
     # (restricted to v* tags via deployment branch policy).
     environment: npm
     permissions:
-      contents: write
+      contents: read
       id-token: write
 
     steps:
@@ -153,7 +153,7 @@ jobs:
             if npm view "${pkg}@${version}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
               echo "${pkg}@${version} is already on npm; skipping publish."
             else
-              npm publish "$RUNNER_TEMP"/sprout-pack/"${prefix}"-*.tgz \
+              npm publish "$RUNNER_TEMP/sprout-pack/${prefix}-${version}.tgz" \
                 --ignore-scripts \
                 --access public \
                 --tag "$dist_tag" \
@@ -161,8 +161,21 @@ jobs:
             fi
           done
 
+  release:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
       - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -195,5 +208,11 @@ jobs:
           }
           fs.writeFileSync(outPath, body + "\n", "utf8");
           EOF
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes_file" --verify-tag
+            prerelease_flags=()
+            case "$version" in *-*) prerelease_flags+=(--prerelease) ;; esac
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file "$notes_file" \
+              --verify-tag \
+              "${prerelease_flags[@]}"
           fi

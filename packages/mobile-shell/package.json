@@ -21,7 +21,9 @@
     "directory": "packages/mobile-shell"
   },
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/sprout-shell.js"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

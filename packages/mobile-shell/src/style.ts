@@ -37,11 +37,65 @@ export const MOBILE_DARK_THEME: MobileSproutTheme = {
   radius: "10px",
 };
 
+const UNITLESS_CSS_PROPS: ReadonlySet<string> = new Set([
+  "animation-iteration-count",
+  "aspect-ratio",
+  "border-image-outset",
+  "border-image-slice",
+  "border-image-width",
+  "box-flex",
+  "box-flex-group",
+  "box-ordinal-group",
+  "column-count",
+  "columns",
+  "flex",
+  "flex-grow",
+  "flex-positive",
+  "flex-shrink",
+  "flex-negative",
+  "flex-order",
+  "font-weight",
+  "grid-area",
+  "grid-column",
+  "grid-column-end",
+  "grid-column-span",
+  "grid-column-start",
+  "grid-row",
+  "grid-row-end",
+  "grid-row-span",
+  "grid-row-start",
+  "line-clamp",
+  "line-height",
+  "opacity",
+  "order",
+  "orphans",
+  "scale",
+  "tab-size",
+  "widows",
+  "z-index",
+  "zoom",
+  "fill-opacity",
+  "flood-opacity",
+  "stop-opacity",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-miterlimit",
+  "stroke-opacity",
+  "stroke-width",
+  "-webkit-line-clamp",
+]);
+
 const BASE_SHELL_CSS = [
+  "@layer sprout-host,sprout-guest;",
   "*,*::before,*::after{box-sizing:border-box}",
   "html,body{margin:0;padding:0;background:transparent;color:var(--sprout-fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.45;-webkit-text-size-adjust:100%;overflow-x:hidden}",
-  "#sprout-root{container-type:inline-size;container-name:sprout-card;contain:layout style paint;width:100%;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}",
+  "#sprout-root{container-type:inline-size;container-name:sprout-card;contain:layout style paint;width:100%;min-width:0;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}",
   "#sprout-root p,#sprout-root code,#sprout-root pre,#sprout-root td,#sprout-root blockquote{-webkit-user-select:text;user-select:text}",
+  "@layer sprout-host{:where(#sprout-root img,#sprout-root video,#sprout-root canvas){max-width:100%}:where(#sprout-root svg[viewBox]){max-width:100%;height:auto}:where(#sprout-root pre){max-width:100%;overflow-x:auto}:where(#sprout-root table){max-width:100%}:where(#sprout-root button,#sprout-root [role='button'],#sprout-root [role='tab'],#sprout-root a,#sprout-root label,#sprout-root summary){touch-action:manipulation}}",
+  "@container sprout-card (max-width:460px){#sprout-root svg[viewBox]{min-width:0!important}}",
+  "@container sprout-card (max-width:320px){[data-sprout-row-stack='xs']{flex-direction:column!important;align-items:stretch!important}}",
+  "@container sprout-card (max-width:400px){[data-sprout-row-stack='sm']{flex-direction:column!important;align-items:stretch!important}}",
+  "@container sprout-card (max-width:480px){[data-sprout-row-stack='md']{flex-direction:column!important;align-items:stretch!important}}",
   "#sprout-root[data-sprout-reduced-motion='true'] *,#sprout-root[data-sprout-reduced-motion='true'] *::before,#sprout-root[data-sprout-reduced-motion='true'] *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}",
   ".sp-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}",
   "[data-sprout-secret-trigger]{display:inline-flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border-radius:var(--sprout-radius);border:1px dashed var(--sprout-border);background:var(--sprout-bg-raised);color:var(--sprout-fg);font:inherit;cursor:pointer;text-align:left}",
@@ -115,6 +169,7 @@ export function applySanitizedInlineStyle(
 ): Set<string> {
   const styleTarget = (el as HTMLElement | SVGElement).style;
   const nextKeys = new Set<string>();
+  let hasTouchActionNone = false;
   if (rawStyle && typeof rawStyle === "object" && !Array.isArray(rawStyle)) {
     const sanitized = sanitizeStyleObject(rawStyle as Record<string, unknown>);
     if (sanitized) {
@@ -122,11 +177,24 @@ export function applySanitizedInlineStyle(
         if (rawVal === undefined || rawVal === null) continue;
         const cssProp = rawKey.startsWith("--") ? rawKey : camelToKebab(rawKey);
         if (isForbiddenCssProperty(cssProp)) continue;
-        const valStr = typeof rawVal === "number" ? String(rawVal) : String(rawVal);
+        const valStr =
+          typeof rawVal === "number"
+            ? rawVal === 0 || cssProp.startsWith("--") || UNITLESS_CSS_PROPS.has(cssProp)
+              ? String(rawVal)
+              : `${rawVal}px`
+            : String(rawVal);
+        if (cssProp === "touch-action" && valStr.trim().toLowerCase() === "none") {
+          hasTouchActionNone = true;
+        }
         styleTarget.setProperty(cssProp, valStr);
         nextKeys.add(cssProp);
       }
     }
+  }
+  if (hasTouchActionNone) {
+    el.setAttribute("data-sprout-touch-none", "");
+  } else if (el.hasAttribute("data-sprout-touch-none")) {
+    el.removeAttribute("data-sprout-touch-none");
   }
   for (const prev of previousKeys) {
     if (!nextKeys.has(prev)) {

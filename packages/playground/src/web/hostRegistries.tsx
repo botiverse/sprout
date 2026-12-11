@@ -357,7 +357,24 @@ export const PIKA_REGISTRY = createComponentRegistry({
     Code: Pika.Code,
     Empty: Pika.Empty,
     Flex: Pika.Flex,
-    Grid: Pika.Grid,
+    Grid: {
+      component: Pika.Grid,
+      mapProps: (props) => {
+        const rawCols = props.cols;
+        const parsedCols =
+          typeof rawCols === "number" && Number.isFinite(rawCols)
+            ? Math.round(rawCols)
+            : typeof rawCols === "string" && /^\s*\d+\s*$/.test(rawCols)
+              ? Number.parseInt(rawCols.trim(), 10)
+              : null;
+        return {
+          ...props,
+          ...(parsedCols !== null && parsedCols >= 1
+            ? { "data-sprout-grid-cols": String(parsedCols) }
+            : {}),
+        };
+      },
+    },
     Heading: Pika.Heading,
     Input: {
       component: Pika.Input,

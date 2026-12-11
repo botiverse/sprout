@@ -39,6 +39,7 @@ export function HostMermaid({
   const dark = useSproutVisualDarkMode(wrapRef);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [isWideDiagram, setIsWideDiagram] = useState(false);
 
   const maxStageH =
     typeof height === "number" && Number.isFinite(height)
@@ -66,6 +67,7 @@ export function HostMermaid({
     const host = svgHostRef.current;
     if (!host || !diagramText) {
       setReady(false);
+      setIsWideDiagram(false);
       return;
     }
     let cancelled = false;
@@ -94,6 +96,7 @@ export function HostMermaid({
         if (!svgEl) {
           setErrMsg("Mermaid returned empty SVG");
           setReady(false);
+          setIsWideDiagram(false);
           return;
         }
         for (const bad of svgEl.querySelectorAll("script")) bad.remove();
@@ -103,6 +106,8 @@ export function HostMermaid({
           .map(Number);
         const vbW = vbParts.length === 4 && Number.isFinite(vbParts[2]) && vbParts[2]! > 0 ? vbParts[2]! : 0;
         const vbH = vbParts.length === 4 && Number.isFinite(vbParts[3]) && vbParts[3]! > 0 ? vbParts[3]! : 0;
+        const wideDiagram = vbW > 0 && vbH > 0 && vbW / vbH > 2.0;
+        setIsWideDiagram(wideDiagram);
         if (vbW > 0 && vbH > 0) {
           const scale = vbH > maxStageH ? maxStageH / vbH : 1;
           const targetH = Math.max(1, Math.round(vbH * scale));
@@ -113,7 +118,7 @@ export function HostMermaid({
           svgEl.style.height = "auto";
           // Keep standard diagrams responsive inside narrow panes while allowing wide LR/Gantt
           // diagrams to scroll horizontally rather than shrinking into unreadable text.
-          svgEl.style.maxWidth = vbW / vbH > 2.2 ? "none" : "100%";
+          svgEl.style.maxWidth = wideDiagram ? "none" : "100%";
           svgEl.style.maxHeight = `${maxStageH}px`;
           svgEl.style.flex = "none";
           svgEl.style.marginInline = "auto";
@@ -144,6 +149,7 @@ export function HostMermaid({
         if (!cancelled) {
           setErrMsg(err instanceof Error ? err.message : String(err));
           setReady(false);
+          setIsWideDiagram(false);
         }
       });
 
@@ -201,7 +207,11 @@ export function HostMermaid({
         ...style,
       }}
     >
-      <ScrollArea orientation="horizontal" size="small">
+      <ScrollArea
+        orientation="horizontal"
+        size="small"
+        contentStyle={{ width: isWideDiagram && ready && !errMsg ? "max-content" : "100%", minWidth: "100%" }}
+      >
         {diagramBody}
       </ScrollArea>
     </div>

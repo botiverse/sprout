@@ -21,6 +21,7 @@ function hardenTooltipEntry(entry: unknown): unknown {
     out[k] = v;
   }
   out.renderMode = "richText";
+  out.confine = true;
   return out;
 }
 

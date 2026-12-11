@@ -109,19 +109,60 @@ export class MobileResizeReporter {
 
 export function collectHorizontalScrollRects(root: HTMLElement): MobileRect[] {
   const rects: MobileRect[] = [];
-  const candidates = root.querySelectorAll("input[type='range'], table, pre, [data-sprout-scroll-x]");
-  for (const el of Array.from(candidates)) {
-    const isRange = el.tagName === "INPUT" && (el as HTMLInputElement).type === "range";
-    const isOverflowing = el.scrollWidth > el.clientWidth + 2;
-    if (!isRange && !isOverflowing) continue;
+  const win = root.ownerDocument?.defaultView;
+  const seen = new Set<Element>();
+
+  const pushIfVisible = (el: Element) => {
+    if (seen.has(el)) return;
     const r = el.getBoundingClientRect();
-    if (r.width <= 0 && r.height <= 0) continue;
+    if (r.width <= 0 || r.height <= 0) return;
+    seen.add(el);
     rects.push({
       x: Math.floor(r.left),
       y: Math.floor(r.top),
       width: Math.ceil(r.width),
       height: Math.ceil(r.height),
     });
+  };
+
+  if (root.scrollWidth > root.clientWidth + 2) {
+    pushIfVisible(root);
+  }
+
+  for (const el of Array.from(root.querySelectorAll("*"))) {
+    if (el.namespaceURI === "http://www.w3.org/2000/svg" && el.tagName.toLowerCase() !== "svg") continue;
+    const tag = el.tagName;
+    const isRange = tag === "INPUT" && (el as HTMLInputElement).type === "range";
+    const elStyle = (el as HTMLElement | SVGElement).style;
+    const inlineTouchAction = elStyle?.getPropertyValue?.("touch-action") || (elStyle as CSSStyleDeclaration | undefined)?.touchAction;
+    const computedTouchAction =
+      inlineTouchAction || (win ? win.getComputedStyle(el).getPropertyValue("touch-action") : "");
+    const isSliderOrCanvas =
+      el.getAttribute("role") === "slider" ||
+      tag === "CANVAS" ||
+      el.hasAttribute("data-sprout-touch-none") ||
+      computedTouchAction === "none";
+    if (isRange || isSliderOrCanvas) {
+      pushIfVisible(el);
+      continue;
+    }
+    const isOverflowing = el.scrollWidth > el.clientWidth + 2;
+    if (!isOverflowing) continue;
+    if (tag === "TABLE" || tag === "PRE" || el.hasAttribute("data-sprout-scroll-x")) {
+      pushIfVisible(el);
+      continue;
+    }
+    const inlineOx = (el as HTMLElement).style?.overflowX;
+    if (inlineOx === "auto" || inlineOx === "scroll") {
+      pushIfVisible(el);
+      continue;
+    }
+    if (win) {
+      const ox = win.getComputedStyle(el).overflowX;
+      if (ox === "auto" || ox === "scroll") {
+        pushIfVisible(el);
+      }
+    }
   }
   return rects;
 }

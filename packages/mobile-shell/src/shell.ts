@@ -101,6 +101,31 @@ export function mountSproutShell(
     return null;
   };
 
+  const resolveDeclaredEventName = (
+    events: ReadonlySet<string>,
+    v2Name: string,
+    legacyName: string,
+  ): string | null => {
+    if (events.has(v2Name)) return v2Name;
+    if (events.has(legacyName)) return legacyName;
+    return null;
+  };
+
+  const findTrackedAncestor = (
+    start: EventTarget | null,
+    predicate: (el: HTMLElement | SVGElement, meta: NonNullable<ReturnType<typeof morpher.getMeta>>) => boolean,
+  ): { el: HTMLElement | SVGElement; meta: NonNullable<ReturnType<typeof morpher.getMeta>> } | null => {
+    let cur = start instanceof Node ? start : null;
+    while (cur && cur !== root) {
+      const meta = morpher.getMeta(cur);
+      if (meta && predicate(cur as HTMLElement | SVGElement, meta)) {
+        return { el: cur as HTMLElement | SVGElement, meta };
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  };
+
   const acceptEvent = (ev: Event): boolean => {
     if (currentEpoch <= 0 || readOnly) return false;
     if (requireTrusted && !ev.isTrusted) return false;
@@ -126,10 +151,26 @@ export function mountSproutShell(
   };
 
   const onClick = (ev: MouseEvent) => {
-    const target = findTrackedElement(ev.target);
-    if (!target) return;
-    const meta = morpher.getMeta(target);
-    if (!meta) return;
+    const match = findTrackedAncestor(ev.target, (el, meta) => {
+      if (
+        meta.domTag === "a" ||
+        meta.secretMeta !== undefined ||
+        meta.popoverMeta !== undefined ||
+        meta.tooltipText !== undefined ||
+        meta.domTag === "select" ||
+        meta.domTag === "button" ||
+        resolveDeclaredEventName(meta.events, "click", "onClick") !== null
+      ) {
+        return true;
+      }
+      if (meta.domTag === "input") {
+        const t = (el as HTMLInputElement).type;
+        return t === "date" || t === "time" || t === "datetime-local";
+      }
+      return false;
+    });
+    if (!match) return;
+    const { el: target, meta } = match;
 
     // Intercept links cleanly via host bridge rather than letting WebView navigate
     if (meta.domTag === "a") {
@@ -140,7 +181,7 @@ export function mountSproutShell(
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: "onClick",
+        eventName: resolveDeclaredEventName(meta.events, "click", "onClick") ?? "onClick",
         trusted: ev.isTrusted,
         payload: href ? { href } : undefined,
       });
@@ -224,16 +265,22 @@ export function mountSproutShell(
     }
 
     if (!acceptEvent(ev)) return;
-    if (meta.events.has("onClick") || meta.domTag === "button") {
+    const clickEventName = resolveDeclaredEventName(meta.events, "click", "onClick") ?? (meta.domTag === "button" ? "onClick" : null);
+    if (clickEventName) {
       transport.send({
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: "onClick",
+        eventName: clickEventName,
         trusted: ev.isTrusted,
       });
     }
   };
+
+  const resolveInputEventName = (events: ReadonlySet<string>): string =>
+    resolveDeclaredEventName(events, "input", "onInput") ??
+    resolveDeclaredEventName(events, "change", "onChange") ??
+    "onChange";
 
   const onInput = (ev: Event) => {
     const target = findTrackedElement(ev.target);
@@ -250,7 +297,7 @@ export function mountSproutShell(
           type: "event",
           mountEpoch: currentEpoch,
           nodeId: meta.nodeId,
-          eventName: "onChange",
+          eventName: resolveDeclaredEventName(meta.events, "change", "onChange") ?? "onChange",
           trusted: ev.isTrusted,
           payload: { checked: inp.checked, value: inp.value },
         });
@@ -261,7 +308,7 @@ export function mountSproutShell(
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: meta.events.has("onInput") ? "onInput" : "onChange",
+        eventName: resolveInputEventName(meta.events),
         trusted: ev.isTrusted,
         payload: { value: inp.value },
       });
@@ -272,7 +319,7 @@ export function mountSproutShell(
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: meta.events.has("onInput") ? "onInput" : "onChange",
+        eventName: resolveInputEventName(meta.events),
         trusted: ev.isTrusted,
         payload: { value: ta.value },
       });
@@ -291,7 +338,7 @@ export function mountSproutShell(
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: "onChange",
+        eventName: resolveDeclaredEventName(meta.events, "change", "onChange") ?? "onChange",
         trusted: ev.isTrusted,
         payload: { value: sel.value, selectedValues },
       });
@@ -302,7 +349,7 @@ export function mountSproutShell(
           type: "event",
           mountEpoch: currentEpoch,
           nodeId: meta.nodeId,
-          eventName: "onChange",
+          eventName: resolveDeclaredEventName(meta.events, "change", "onChange") ?? "onChange",
           trusted: ev.isTrusted,
           payload: { checked: inp.checked, value: inp.value },
         });
@@ -329,7 +376,7 @@ export function mountSproutShell(
         type: "event",
         mountEpoch: currentEpoch,
         nodeId: meta.nodeId,
-        eventName: meta.events.has("onInput") ? "onInput" : "onChange",
+        eventName: resolveInputEventName(meta.events),
         trusted: ev.isTrusted,
         payload: { value: val },
       });
@@ -337,19 +384,22 @@ export function mountSproutShell(
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
-    const target = findTrackedElement(ev.target);
-    if (!target || !(target instanceof HTMLElement)) return;
-    const meta = morpher.getMeta(target);
-    if (!meta || !acceptEvent(ev)) return;
-    if (ev.key === "Enter" && inputGuard.isComposing(target, ev)) {
+    const direct = findTrackedElement(ev.target);
+    if (ev.key === "Enter" && direct instanceof HTMLElement && inputGuard.isComposing(direct, ev)) {
       return;
     }
-    if (meta.events.has("onKeyDown")) {
+    const match = findTrackedAncestor(
+      ev.target,
+      (_el, meta) => resolveDeclaredEventName(meta.events, "keyDown", "onKeyDown") !== null,
+    );
+    if (!match || !acceptEvent(ev)) return;
+    const eventName = resolveDeclaredEventName(match.meta.events, "keyDown", "onKeyDown");
+    if (eventName) {
       transport.send({
         type: "event",
         mountEpoch: currentEpoch,
-        nodeId: meta.nodeId,
-        eventName: "onKeyDown",
+        nodeId: match.meta.nodeId,
+        eventName,
         trusted: ev.isTrusted,
         payload: {
           key: ev.key,
@@ -384,20 +434,70 @@ export function mountSproutShell(
 
   const onSubmit = (ev: SubmitEvent) => {
     ev.preventDefault();
-    const target = findTrackedElement(ev.target);
-    if (!target) return;
-    const meta = morpher.getMeta(target);
-    if (!meta || !acceptEvent(ev)) return;
-    if (meta.events.has("onSubmit")) {
+    const match = findTrackedAncestor(
+      ev.target,
+      (_el, meta) => resolveDeclaredEventName(meta.events, "submit", "onSubmit") !== null,
+    );
+    if (!match || !acceptEvent(ev)) return;
+    const eventName = resolveDeclaredEventName(match.meta.events, "submit", "onSubmit");
+    if (eventName) {
       transport.send({
         type: "event",
         mountEpoch: currentEpoch,
-        nodeId: meta.nodeId,
-        eventName: "onSubmit",
+        nodeId: match.meta.nodeId,
+        eventName,
         trusted: ev.isTrusted,
       });
     }
   };
+
+  const makePointerHandler =
+    (v2Name: string, legacyName: string) =>
+    (ev: PointerEvent) => {
+      if (!acceptEvent(ev)) return;
+      const match = findTrackedAncestor(
+        ev.target,
+        (_el, meta) => resolveDeclaredEventName(meta.events, v2Name, legacyName) !== null,
+      );
+      if (!match) return;
+      const eventName = resolveDeclaredEventName(match.meta.events, v2Name, legacyName);
+      if (!eventName) return;
+      const r = match.el.getBoundingClientRect();
+      const validRect =
+        Number.isFinite(r.left) &&
+        Number.isFinite(r.top) &&
+        Number.isFinite(r.width) &&
+        Number.isFinite(r.height);
+      const hasClientX = Number.isFinite(ev.clientX);
+      const hasClientY = Number.isFinite(ev.clientY);
+      transport.send({
+        type: "event",
+        mountEpoch: currentEpoch,
+        nodeId: match.meta.nodeId,
+        eventName,
+        trusted: ev.isTrusted,
+        payload: {
+          ...(hasClientX ? { clientX: ev.clientX } : {}),
+          ...(hasClientY ? { clientY: ev.clientY } : {}),
+          ...(hasClientX && validRect ? { offsetX: ev.clientX - r.left } : {}),
+          ...(hasClientY && validRect ? { offsetY: ev.clientY - r.top } : {}),
+          ...(validRect
+            ? {
+                rectLeft: r.left,
+                rectTop: r.top,
+                rectWidth: r.width,
+                rectHeight: r.height,
+              }
+            : {}),
+          ...(ev.pointerType ? { pointerType: ev.pointerType } : {}),
+        },
+      });
+    };
+
+  const onPointerDown = makePointerHandler("pointerDown", "onPointerDown");
+  const onPointerMove = makePointerHandler("pointerMove", "onPointerMove");
+  const onPointerUp = makePointerHandler("pointerUp", "onPointerUp");
+  const onPointerCancel = makePointerHandler("pointerCancel", "onPointerCancel");
 
   root.addEventListener("click", onClick);
   root.addEventListener("input", onInput);
@@ -408,6 +508,10 @@ export function mountSproutShell(
   root.addEventListener("focusin", onFocusIn);
   root.addEventListener("focusout", onFocusOut);
   root.addEventListener("submit", onSubmit);
+  root.addEventListener("pointerdown", onPointerDown);
+  root.addEventListener("pointermove", onPointerMove);
+  root.addEventListener("pointerup", onPointerUp);
+  root.addEventListener("pointercancel", onPointerCancel);
 
   const resetPoolSlot = (nextEpoch: number) => {
     if (doc.activeElement instanceof HTMLElement) {
@@ -461,26 +565,35 @@ export function mountSproutShell(
         const pending = pendingOverlays.get(message.requestId);
         pendingOverlays.delete(message.requestId);
         if (!pending || message.cancelled || readOnly) return;
+        const targetEl = morpher.getElementByNodeId(pending.nodeId) ?? pending.element;
+        const targetMeta = targetEl ? morpher.getMeta(targetEl) : undefined;
         if (pending.kind === "select") {
           const vals = Array.isArray(message.value)
             ? message.value
             : typeof message.value === "string"
               ? [message.value]
               : [];
+          const eventName =
+            (targetMeta ? resolveDeclaredEventName(targetMeta.events, "change", "onChange") : null) ?? "onChange";
           transport.send({
             type: "event",
             mountEpoch: currentEpoch,
             nodeId: pending.nodeId,
-            eventName: "onChange",
+            eventName,
             trusted: true,
             payload: { value: vals[0] ?? "", selectedValues: vals },
           });
         } else if (pending.kind === "datePicker" && typeof message.value === "string") {
+          const eventName =
+            (targetMeta
+              ? (resolveDeclaredEventName(targetMeta.events, "change", "onChange") ??
+                resolveDeclaredEventName(targetMeta.events, "input", "onInput"))
+              : null) ?? "onChange";
           transport.send({
             type: "event",
             mountEpoch: currentEpoch,
             nodeId: pending.nodeId,
-            eventName: "onChange",
+            eventName,
             trusted: true,
             payload: { value: message.value },
           });
@@ -521,6 +634,10 @@ export function mountSproutShell(
       root.removeEventListener("focusin", onFocusIn);
       root.removeEventListener("focusout", onFocusOut);
       root.removeEventListener("submit", onSubmit);
+      root.removeEventListener("pointerdown", onPointerDown);
+      root.removeEventListener("pointermove", onPointerMove);
+      root.removeEventListener("pointerup", onPointerUp);
+      root.removeEventListener("pointercancel", onPointerCancel);
       resetPoolSlot(0);
     },
   };

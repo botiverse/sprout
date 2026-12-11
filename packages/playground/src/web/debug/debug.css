@@ -450,3 +450,18 @@
     min-height: 48px;
   }
 }
+
+@media (max-width: 767px) {
+  .dbg-topbar {
+    padding: 0 var(--p-space-3);
+  }
+
+  .dbg-preview-stage-content,
+  .dbg-tab-scroll-content {
+    padding: var(--p-space-3);
+  }
+
+  .dbg-tabs > [role="tablist"] {
+    padding: 2px var(--p-space-3) 0;
+  }
+}

@@ -296,6 +296,7 @@ export function SproutCardBlock({
     [actor, declaration, onSubmitOp],
   );
 
+  const wasmUnavailable = typeof WebAssembly === "undefined";
   const hasVisibleNodes = Boolean(frame && frame.root.length > 0);
   const cardNode = (
     <SproutSecretVaultProvider vault={vault}>
@@ -313,6 +314,11 @@ export function SproutCardBlock({
         declaration={declaration}
         hydrateMode="eager"
         sourceName="Sprout Agent"
+        fallbackText={
+          wasmUnavailable
+            ? "Interactive cards require WebAssembly, which is disabled in this browser (for example in Lockdown Mode or JIT-disabled browsers)."
+            : undefined
+        }
         onSharedOp={(wireOp) => {
           void handleSharedOp(wireOp);
         }}
@@ -384,7 +390,7 @@ export function SproutCardBlock({
           </CardTargetHost>
         </div>
       )}
-      {!truncatedStopped && renderFailed && canRepair && onRepair ? (
+      {!truncatedStopped && renderFailed && !wasmUnavailable && canRepair && onRepair ? (
         <div className="chat-card-repair-bar" data-testid="card-repair-bar">
           <span
             className={debugMode ? "chat-card-repair-text chat-card-repair-text--mono" : "chat-card-repair-text"}

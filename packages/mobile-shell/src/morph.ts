@@ -57,6 +57,62 @@ const BLOCKED_TAGS: ReadonlySet<string> = new Set([
   "set",
 ]);
 
+const PRESERVED_SVG_CAMEL_ATTRS: ReadonlySet<string> = new Set([
+  "viewBox",
+  "preserveAspectRatio",
+  "gradientUnits",
+  "gradientTransform",
+  "patternUnits",
+  "patternContentUnits",
+  "patternTransform",
+  "clipPathUnits",
+  "maskUnits",
+  "maskContentUnits",
+  "filterUnits",
+  "primitiveUnits",
+  "spreadMethod",
+  "stdDeviation",
+  "markerWidth",
+  "markerHeight",
+  "markerUnits",
+  "refX",
+  "refY",
+  "startOffset",
+  "textLength",
+  "lengthAdjust",
+  "pathLength",
+  "baseFrequency",
+  "numOctaves",
+  "surfaceScale",
+  "specularConstant",
+  "specularExponent",
+  "tableValues",
+  "kernelMatrix",
+  "targetX",
+  "targetY",
+  "edgeMode",
+  "stitchTiles",
+  "xChannelSelector",
+  "yChannelSelector",
+  "pointsAtX",
+  "pointsAtY",
+  "pointsAtZ",
+  "limitingConeAngle",
+  "baseProfile",
+  "zoomAndPan",
+]);
+
+function toSvgAttrName(rawKey: string): string {
+  if (
+    PRESERVED_SVG_CAMEL_ATTRS.has(rawKey) ||
+    rawKey.startsWith("data-") ||
+    rawKey.startsWith("aria-")
+  ) {
+    return rawKey;
+  }
+  return rawKey.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+}
+
 const BOOLEAN_DOM_PROPS: ReadonlySet<string> = new Set([
   "disabled",
   "checked",
@@ -167,7 +223,7 @@ export function isSafeMobileUrl(attrName: string, raw: string): boolean {
 
 function resolveDomTag(vTag: string, parentIsSvg: boolean): { domTag: string; isSvg: boolean } | null {
   const lower = vTag.toLowerCase();
-  if (BLOCKED_TAGS.has(lower)) return null;
+  if (BLOCKED_TAGS.has(lower) && !(parentIsSvg && lower === "title")) return null;
   if (vTag === "HostSecretInput") {
     return { domTag: "button", isSvg: false };
   }
@@ -445,7 +501,7 @@ export class MobileDomMorpher {
         continue;
       }
       if (typeof rawVal === "string" || typeof rawVal === "number") {
-        const attrName = resolved.isSvg ? rawKey : lowerKey;
+        const attrName = resolved.isSvg ? toSvgAttrName(rawKey) : lowerKey;
         el.setAttribute(attrName, String(rawVal));
         nextAttrs.add(attrName);
       }
@@ -475,14 +531,6 @@ export class MobileDomMorpher {
       );
     }
 
-    if (resolved.domTag === "select" && props.value !== undefined) {
-      const sel = el as HTMLSelectElement;
-      const wanted = Array.isArray(props.value) ? props.value.map(String) : [String(props.value)];
-      for (const opt of Array.from(sel.options)) {
-        opt.selected = wanted.includes(opt.value);
-      }
-    }
-
     // Reconcile children (Popover trigger renders trigger slot or fallback label; content goes to native overlay)
     const childNodes: readonly VNode[] =
       vnode.tag === "Popover"
@@ -491,6 +539,15 @@ export class MobileDomMorpher {
 
     if (resolved.domTag !== "input" && resolved.domTag !== "hr" && resolved.domTag !== "br" && resolved.domTag !== "img") {
       this.reconcileChildren(el, childNodes, resolved.isSvg, depth + 1, ctx);
+    }
+
+    // Sync controlled <select> selection AFTER child <option> elements exist in DOM.
+    if (resolved.domTag === "select" && props.value !== undefined && props.value !== null) {
+      const sel = el as HTMLSelectElement;
+      const wanted = Array.isArray(props.value) ? props.value.map(String) : [String(props.value)];
+      for (const opt of Array.from(sel.options)) {
+        opt.selected = wanted.includes(opt.value);
+      }
     }
 
     return el;

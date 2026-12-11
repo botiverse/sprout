@@ -106,6 +106,15 @@ export interface ShellEventPayload {
   readonly ctrlKey?: boolean;
   readonly altKey?: boolean;
   readonly href?: string;
+  readonly clientX?: number;
+  readonly clientY?: number;
+  readonly offsetX?: number;
+  readonly offsetY?: number;
+  readonly rectLeft?: number;
+  readonly rectTop?: number;
+  readonly rectWidth?: number;
+  readonly rectHeight?: number;
+  readonly pointerType?: string;
 }
 
 export interface SelectOverlayOption {

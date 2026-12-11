@@ -1,6 +1,6 @@
 /**
  * Pure Tier 1 V2 VNode -> React renderer (ZERO QuickJS, ZERO compiler dependencies).
- * Delegates all HTML/SVG/CSS/component validation, cloning, and scoping to `@sprout/protocol/vnode`.
+ * Delegates all HTML/SVG/CSS/component validation, cloning, and scoping to `@sprout-build/protocol/vnode`.
  */
 import { createElement } from "react";
 import type { ChangeEvent, CompositionEvent, FormEvent, ReactNode, SyntheticEvent } from "react";
@@ -18,21 +18,21 @@ import {
   prepareSvgRenderProps,
   scopeStyleChildren,
   snapshotVNodeList,
-} from "@sprout/protocol/vnode";
+} from "@sprout-build/protocol/vnode";
 import type {
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   StaticEventLike,
-} from "@sprout/protocol";
-import { DEFAULT_NODE_STATE, SproutNodeContext, nextSvgScopePrefix } from "./context";
-import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
+} from "@sprout-build/protocol";
+import { DEFAULT_NODE_STATE, SproutNodeContext, nextSvgScopePrefix } from "./context.js";
+import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes.js";
 import type {
   ConflictFieldMeta,
   SproutComponentRegistry,
   StaticEventArgument,
   V2EventDispatcher,
-} from "./staticTypes";
-import { GuardedTextInput } from "./textInput";
+} from "./staticTypes.js";
+import { GuardedTextInput } from "./textInput.js";
 
 export interface RenderStaticTreeOptions {
   readonly components?: SproutComponentRegistry;

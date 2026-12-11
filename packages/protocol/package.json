@@ -1,18 +1,54 @@
 {
-  "name": "@sprout/protocol",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@sprout-build/protocol",
+  "version": "0.0.1",
+  "description": "Shared-state protocol, viewer projection, plain-text fallback, and VNode/HTML/CSS/SVG allowlists for Sprout.",
+  "keywords": [
+    "sprout",
+    "genui",
+    "protocol",
+    "vnode",
+    "sanitizer"
+  ],
+  "homepage": "https://github.com/botiverse/sprout#readme",
+  "bugs": {
+    "url": "https://github.com/botiverse/sprout/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/botiverse/sprout.git",
+    "directory": "packages/protocol"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./vnode": { "types": "./dist/vnode.d.ts", "default": "./dist/vnode.js" },
-    "./stream": { "types": "./dist/stream.d.ts", "default": "./dist/stream.js" },
-    "./vectors/*": "./vectors/*"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./vnode": {
+      "types": "./dist/vnode.d.ts",
+      "import": "./dist/vnode.js",
+      "default": "./dist/vnode.js"
+    },
+    "./stream": {
+      "types": "./dist/stream.d.ts",
+      "import": "./dist/stream.js",
+      "default": "./dist/stream.js"
+    },
+    "./vectors/*": "./vectors/*",
+    "./package.json": "./package.json"
   },
-  "files": ["dist", "vectors"],
+  "files": [
+    "dist",
+    "vectors"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",

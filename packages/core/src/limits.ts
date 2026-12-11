@@ -2,7 +2,7 @@
  * Canonical, deterministic Sprout workload limits shared across compiler,
  * QuickJS sandbox, VNode sanitizer, renderer, and Agent authoring contracts.
  *
- * Zero QuickJS or runtime dependencies so `@sprout/core`, `@sprout/core/ax`,
+ * Zero QuickJS or runtime dependencies so `@sprout-build/core`, `@sprout-build/core/ax`,
  * and host tooling can import one single source of truth.
  */
 
@@ -19,12 +19,12 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
   MAX_VNODE_KEYS_PER_MAP,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 
 export interface SproutWorkloadLimits {
-  /** Max TSX/JSX source UTF-8 byte length (matches `@sprout/compiler` `MAX_SOURCE_BYTES`). */
+  /** Max TSX/JSX source UTF-8 byte length (matches `@sprout-build/compiler` `MAX_SOURCE_BYTES`). */
   readonly maxSourceBytes: number;
-  /** Max compiled JS output size in chars (matches `@sprout/compiler` `MAX_OUTPUT_CHARS`). */
+  /** Max compiled JS output size in chars (matches `@sprout-build/compiler` `MAX_OUTPUT_CHARS`). */
   readonly maxOutputChars: number;
   /** Primary deterministic QuickJS CPU budget per render/dispatch/tick (~10,000 VM ops per tick). */
   readonly defaultInterruptTicks: number;
@@ -44,9 +44,9 @@ export interface SproutWorkloadLimits {
   readonly maxSingleBufferBytes: number;
   /** Default LRU sandbox pool active QuickJS VM cap per timeline. */
   readonly defaultPoolMaxActive: number;
-  /** Max VNodes emitted per rendered frame (matches `@sprout/protocol` `MAX_VNODE_COUNT`). */
+  /** Max VNodes emitted per rendered frame (matches `@sprout-build/protocol` `MAX_VNODE_COUNT`). */
   readonly maxVNodes: number;
-  /** Max VNode tree nesting depth (matches `@sprout/protocol` `MAX_VNODE_DEPTH`). */
+  /** Max VNode tree nesting depth (matches `@sprout-build/protocol` `MAX_VNODE_DEPTH`). */
   readonly maxVNodeDepth: number;
   /** Max keys in any VNode `props`, `events`, or `slots` map (`MAX_VNODE_KEYS_PER_MAP`). */
   readonly maxVNodeKeysPerMap: number;

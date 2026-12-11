@@ -1,8 +1,8 @@
 import { checkOutput, checkTransformStep } from "../budget.js";
 import { EMIT_RUNTIME_SYMBOL, IMPORT_KIND } from "../constants.js";
-import { IdentifierRole } from "../sucrase/parser/tokenizer/index";
-import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { IdentifierRole } from "../sucrase/parser/tokenizer/index.js";
+import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords.js";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 import { cursor, tokText } from './state.js';
 import type { CompiledStatement, ImportDescriptor } from './state.js';
 import { decodeStringLiteral } from "./stringLiteral.js";

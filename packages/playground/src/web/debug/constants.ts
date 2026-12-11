@@ -1,5 +1,5 @@
 import type { SegmentedControlOption, SelectOption } from "@pika-lab/react";
-import type { ActorIdentity, AnonymityMode, SharedSnapshot } from "@sprout/protocol";
+import type { ActorIdentity, AnonymityMode, SharedSnapshot } from "@sprout-build/protocol";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 import type { DesignSystemId } from "../hostRegistries";
 import { DEMO_SAMPLES } from "../samples";

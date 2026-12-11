@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { MAX_OUTPUT_CHARS, MAX_SOURCE_BYTES } from "@sprout/compiler";
+import { MAX_OUTPUT_CHARS, MAX_SOURCE_BYTES } from "@sprout-build/compiler";
 import {
   MAX_CSS_SHAPE_TOTAL_CHARS,
   MAX_STYLE_TEXT,
@@ -7,8 +7,8 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
   MAX_VNODE_KEYS_PER_MAP,
-} from "@sprout/protocol";
-import type { VElement } from "@sprout/protocol";
+} from "@sprout-build/protocol";
+import type { VElement } from "@sprout-build/protocol";
 import {
   ModuleResolver,
   SPROUT_WORKLOAD_LIMITS,
@@ -36,7 +36,7 @@ import {
   textContent as textOf,
 } from "./helpers";
 
-describe("@sprout/core hardening: Issue #33, Multi-CDN modules, HostManifest & SemanticView", () => {
+describe("@sprout-build/core hardening: Issue #33, Multi-CDN modules, HostManifest & SemanticView", () => {
   beforeAll(async () => {
     await initEngine();
   });

@@ -1,6 +1,6 @@
 {
-  "name": "@sprout/eval-ax",
-  "version": "0.1.0",
+  "name": "@sprout-build/eval-ax",
+  "version": "0.0.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,10 +12,10 @@
   "dependencies": {
     "@botiverse/oar": "0.109.0",
     "@botiverse/raft-ui": "0.102.2",
-    "@sprout/compiler": "workspace:*",
-    "@sprout/core": "workspace:*",
-    "@sprout/protocol": "workspace:*",
-    "@sprout/react": "workspace:*"
+    "@sprout-build/compiler": "workspace:*",
+    "@sprout-build/core": "workspace:*",
+    "@sprout-build/protocol": "workspace:*",
+    "@sprout-build/react": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24",

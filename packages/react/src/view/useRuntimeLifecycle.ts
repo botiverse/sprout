@@ -4,13 +4,13 @@
  */
 import { useEffect, useRef } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import type { ActorIdentity, ComponentRegistryPolicy, StaticTreeSnapshot } from "@sprout/protocol";
-import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout/core";
-import { setEngineBooting } from "../context";
-import { buildRuntimeCallbacks } from "./buildRuntimeCallbacks";
-import { detectSnapshotScopePrefix } from "./snapshotHelpers";
-import type { RuntimeBinding, ViewMutableRefs, ViewStateSetters } from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+import type { ActorIdentity, ComponentRegistryPolicy, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
+import { setEngineBooting } from "../context.js";
+import { buildRuntimeCallbacks } from "./buildRuntimeCallbacks.js";
+import { detectSnapshotScopePrefix } from "./snapshotHelpers.js";
+import type { RuntimeBinding, ViewMutableRefs, ViewStateSetters } from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 
 export interface UseRuntimeLifecycleParams {
   readonly messageId: string;

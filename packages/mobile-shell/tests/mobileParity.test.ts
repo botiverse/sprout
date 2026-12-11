@@ -9,7 +9,7 @@ import {
   OFFLINE_READONLY_DELAY_MS,
   PENDING_INDICATOR_DELAY_MS,
   SNAPSHOT_STAGE_HEADROOM_BYTES,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import { describe, expect, it } from "vitest";
 import { MOBILE_DARK_THEME, MOBILE_LIGHT_THEME } from "../src/index.js";
 

@@ -7,8 +7,8 @@ import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Diagnostic, DiagnosticCode } from "@sprout/core";
-import { requiresDiagnosticAction } from "@sprout/core/ax";
+import type { Diagnostic, DiagnosticCode } from "@sprout-build/core";
+import { requiresDiagnosticAction } from "@sprout-build/core/ax";
 import {
   EVAL_RAFT_COMPONENT_NAMES,
   QuickJSSurfaceVerifier,
@@ -131,7 +131,7 @@ export class ChromiumSurfaceVerifier implements SurfaceVerifier {
     if (this.browser && this.page && this.server) return;
     if (!existsSync(join(this.distDir, "harness.html"))) {
       throw new Error(
-        `Harness not built at ${join(this.distDir, "harness.html")}. Run \`pnpm --filter @sprout/eval-ax build\` first.`,
+        `Harness not built at ${join(this.distDir, "harness.html")}. Run \`pnpm --filter @sprout-build/eval-ax build\` first.`,
       );
     }
     this.server = createServer((req, res) => {

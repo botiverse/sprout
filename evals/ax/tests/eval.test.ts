@@ -119,7 +119,7 @@ export default function GoodCountdown() {
 \`\`\``,
 };
 
-describe("@sprout/eval-ax datasets & spec invariants", () => {
+describe("@sprout-build/eval-ax datasets & spec invariants", () => {
   it("keeps Suite A balanced (15 UI + 15 paired prose: 10 text + 5 table/code)", () => {
     expect(SUITE_A_CASES).toHaveLength(30);
     const ui = SUITE_A_CASES.filter((c) => c.expected === "ui");

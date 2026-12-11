@@ -1,8 +1,8 @@
 /**
- * Server-side data structures and public options for `@sprout/playground`.
+ * Server-side data structures and public options for `@sprout-build/playground`.
  */
-import type { SharedSnapshot } from "@sprout/protocol";
-import type { SproutStreamPart } from "@sprout/protocol/stream";
+import type { SharedSnapshot } from "@sprout-build/protocol";
+import type { SproutStreamPart } from "@sprout-build/protocol/stream";
 import type { DeliveryMode } from "../shared/constants";
 import type { DesignSystemId, ModelProvider } from "./providers";
 

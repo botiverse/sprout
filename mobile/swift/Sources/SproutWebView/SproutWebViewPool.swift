@@ -11,7 +11,7 @@ import WebKit
 /// Breakthrough Dual-World Isolation on iOS 14+:
 /// 1. `defaultWebpagePreferences.allowsContentJavaScript = false` completely disables JS in
 ///    `WKContentWorld.pageWorld` so untrusted page-world script execution is structurally impossible.
-/// 2. The signed offline `@sprout/mobile-shell` DOM morpher executes strictly inside
+/// 2. The signed offline `@sprout-build/mobile-shell` DOM morpher executes strictly inside
 ///    `WKContentWorld.defaultClientWorld` via `WKUserScript` + `WKScriptMessageHandlerWithReply`.
 /// 3. `WKURLSchemeHandler` serves `sprout-local://app/shell.html` with HTTP-header 256-bit nonce CSP.
 /// 4. `WKContentRuleList` blocks all egress (`.*`) except `^sprout-local://app/` inside WebKit's Network Process.

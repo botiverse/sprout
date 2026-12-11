@@ -5,8 +5,8 @@ import {
   utf8ByteLength,
   validateSharedSchema,
   validateWakeRules,
-} from "@sprout/protocol";
-import type { SchemaDiagnostic, SharedSchema, SproutDeclaration, WakeRule } from "@sprout/protocol";
+} from "@sprout-build/protocol";
+import type { SchemaDiagnostic, SharedSchema, SproutDeclaration, WakeRule } from "@sprout-build/protocol";
 import {
   consumeHeaderImport,
   consumeHeaderInterface,

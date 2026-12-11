@@ -1,5 +1,5 @@
 /**
- * @sprout/compiler Single Source of Truth Constants.
+ * @sprout-build/compiler Single Source of Truth Constants.
  */
 
 export const DECLARATION_EXPORT_NAME = {

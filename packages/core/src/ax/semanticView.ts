@@ -7,10 +7,10 @@ import type {
   ViewerSetState,
   ViewerSnapshot,
   ViewerStageState,
-} from "@sprout/protocol";
-import type { JsonValue } from "../types";
-import { safeJsonStringify, singleLine } from "./diagnosticTables";
-import { fmtHandle, formatDataKey, formatJsonValueInline, sanitizeHeaderToken } from "./inbound";
+} from "@sprout-build/protocol";
+import type { JsonValue } from "../types.js";
+import { safeJsonStringify, singleLine } from "./diagnosticTables.js";
+import { fmtHandle, formatDataKey, formatJsonValueInline, sanitizeHeaderToken } from "./inbound.js";
 
 // ---------------------------------------------------------------------------
 // 4. Same-Source Semantic View Extraction (Zero Raw JSX, Decoupled From Wake)

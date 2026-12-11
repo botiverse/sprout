@@ -7,7 +7,7 @@
  * - `Popover` / `Tooltip` -> host-owned native overlay with unforgeable attribution footer
  * - `HostSecretInput` -> host-owned `FLAG_SECURE` / `LAContext` P-256 JWE sheet
  */
-import type { VNode } from "@sprout/protocol";
+import type { VNode } from "@sprout-build/protocol";
 import type { MobileRect, SelectOverlayOption, ShellOverlayRequest } from "./protocol.js";
 
 export interface PendingOverlayMeta {

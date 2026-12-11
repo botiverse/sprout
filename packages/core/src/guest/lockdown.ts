@@ -5,7 +5,7 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Lockdown mutates and freezes dynamic JS intrinsics inside QuickJS. */
-import type { GuestGlobal, GuestPrimordials, HostBridge } from "./types";
+import type { GuestGlobal, GuestPrimordials, HostBridge } from "./types.js";
 
 const TYPED_ARRAY_NAMES = [
   "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",

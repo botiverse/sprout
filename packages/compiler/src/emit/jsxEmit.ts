@@ -1,8 +1,8 @@
 import { checkOutput, checkTransformStep } from "../budget.js";
 import { EMIT_RUNTIME_SYMBOL } from "../constants.js";
-import { formatJSXStringValueLiteral, formatJSXTextLiteral } from "../sucrase/jsxText";
-import type { Token } from "../sucrase/parser/tokenizer/index";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { formatJSXStringValueLiteral, formatJSXTextLiteral } from "../sucrase/jsxText.js";
+import type { Token } from "../sucrase/parser/tokenizer/index.js";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 import { analyzeRange, inNestedFunction, signature } from "./cellAnalysis.js";
 import { scheduleConstructorParamProps } from "./ctorParamProps.js";
 import { PLAIN_KEY, cursor, hasNewlineBetween, isTsModifier, pushOut } from './state.js';

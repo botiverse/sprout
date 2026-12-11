@@ -7,13 +7,13 @@ A minimal, host-agnostic library that compiles agent-authored React/JSX (streami
 ```
 JSX / TSX (streaming or complete)
    │
-   ▼  @sprout/protocol     Declarative shared-state reducer, wake triggers, VNode/CSS/SVG allowlists
+   ▼  @sprout-build/protocol     Declarative shared-state reducer, wake triggers, VNode/CSS/SVG allowlists
    │
-   ▼  @sprout/compiler     Tolerant streaming JSX/TSX -> JS compiler + zero-QuickJS header extractor
+   ▼  @sprout-build/compiler     Tolerant streaming JSX/TSX -> JS compiler + zero-QuickJS header extractor
    │
-   ▼  @sprout/core         QuickJS-WASM micro-React runtime -> VNode sanitizer -> SandboxPool
+   ▼  @sprout-build/core         QuickJS-WASM micro-React runtime -> VNode sanitizer -> SandboxPool
    │
-   ▼  @sprout/react        <SproutView> lazy-hydrating view + @sprout/react/static zero-QuickJS renderer
+   ▼  @sprout-build/react        <SproutView> lazy-hydrating view + @sprout-build/react/static zero-QuickJS renderer
 ```
 
 One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) via a sandboxed offline WebView — giving **100% arbitrary allowlisted HTML/CSS/SVG parity** across all platforms with zero dual-renderer maintenance.
@@ -22,18 +22,19 @@ One TypeScript core and renderer serves Web directly and Mobile (Android/iOS) vi
 
 | Package | Responsibility |
 | --- | --- |
-| `@sprout/protocol` | Declarative `shared` state reducer, `wake` triggers, viewer projection, plain-text fallback, public HTML/CSS/SVG allowlists |
-| `@sprout/compiler` | Tolerant incremental streaming JSX/TSX compiler + zero-QuickJS static declaration extractor (`@sprout/compiler/extract`) |
-| `@sprout/core` | QuickJS-WASM micro-React runtime, frozen `host.*` bridge, V2 VNode/CSS/URL sanitizer, `SproutRuntime`, `SandboxPool`, AX contract |
-| `@sprout/react` | `<SproutView>` lazy-hydrating renderer + `@sprout/react/static` zero-QuickJS renderer + `createComponentRegistry()` thin-passthrough registration + `<HostSecretInput>` |
-| `@sprout/playground` | Standalone multi-chat V2 Playground (Vite web app + HTTP/WebSocket server + Debug Inspector + thin-passthrough Pika/Raft-UI/ECharts/Canvas/Mermaid + Multi-CDN) |
+| `@sprout-build/protocol` | Declarative `shared` state reducer, `wake` triggers, viewer projection, plain-text fallback, public HTML/CSS/SVG allowlists |
+| `@sprout-build/compiler` | Tolerant incremental streaming JSX/TSX compiler + zero-QuickJS static declaration extractor (`@sprout-build/compiler/extract`) |
+| `@sprout-build/core` | QuickJS-WASM micro-React runtime, frozen `host.*` bridge, V2 VNode/CSS/URL sanitizer, `SproutRuntime`, `SandboxPool`, AX contract |
+| `@sprout-build/react` | `<SproutView>` lazy-hydrating renderer + `@sprout-build/react/static` zero-QuickJS renderer + `createComponentRegistry()` thin-passthrough registration + `<HostSecretInput>` |
+| `@sprout-build/mobile-shell` | Sandboxed offline WebView rendering shell bundle (`sprout-shell.js` / `sprout-shell.html` / `manifest.json`) for Android WebView and iOS WKWebView |
+| `@sprout-build/playground` | Standalone multi-chat V2 Playground (Vite web app + HTTP/WebSocket server + Debug Inspector + thin-passthrough Pika/Raft-UI/ECharts/Canvas/Mermaid + Multi-CDN) |
 
 ## Quick Usage
 
 ```tsx
 import { Button, Card } from "@pika-lab/react";
-import { createComponentRegistry } from "@sprout/react/registry";
-import { SproutView } from "@sprout/react/view";
+import { createComponentRegistry } from "@sprout-build/react/registry";
+import { SproutView } from "@sprout-build/react/view";
 
 const registry = createComponentRegistry({
   version: "pika@1",
@@ -58,7 +59,7 @@ const registry = createComponentRegistry({
 For cached static cards or chat history snapshots (zero QuickJS bytes loaded):
 
 ```tsx
-import { SproutStaticView } from "@sprout/react/static";
+import { SproutStaticView } from "@sprout-build/react/static";
 
 <SproutStaticView frame={savedSnapshot} catalog={registry.catalog} readOnly />;
 ```

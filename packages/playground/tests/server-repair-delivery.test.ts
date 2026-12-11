@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import type { SharedSnapshot } from "@sprout/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { OAR_CLAUDE_LOCKED_LAUNCH_ARGS } from "../src/server/providers";
 import type { ModelOption, ModelProvider, TurnContext } from "../src/server/providers";
 import { createPlaygroundServer, deriveChatTitle } from "../src/server/server";

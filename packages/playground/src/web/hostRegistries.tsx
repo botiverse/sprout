@@ -1,8 +1,8 @@
 /**
- * Thin-passthrough host component registries for `@sprout/playground` (note.md §3 & §9).
+ * Thin-passthrough host component registries for `@sprout-build/playground` (note.md §3 & §9).
  *
- * Uses `createComponentRegistry()` from `@sprout/react/registry` to register real React
- * component libraries directly with `@sprout/protocol`'s generic boundary sanitization —
+ * Uses `createComponentRegistry()` from `@sprout-build/react/registry` to register real React
+ * component libraries directly with `@sprout-build/protocol`'s generic boundary sanitization —
  * zero hand-written prop whitelists, zero bespoke wrapper dialects:
  * - Pika (`@pika-lab/react`)
  * - Raft Design (`@botiverse/raft-ui`)
@@ -14,9 +14,9 @@ import * as RaftUi from "@botiverse/raft-ui";
 import * as Pika from "@pika-lab/react";
 import { ConfigProvider, ScrollArea } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
-import { createComponentRegistry } from "@sprout/react/registry";
-import type { ComponentRegistration } from "@sprout/react/registry";
-import type { SproutComponentRegistry, SproutTheme } from "@sprout/react/static";
+import { createComponentRegistry } from "@sprout-build/react/registry";
+import type { ComponentRegistration } from "@sprout-build/react/registry";
+import type { SproutComponentRegistry, SproutTheme } from "@sprout-build/react/static";
 import type { DesignSystemId } from "../shared/hostConfig";
 import { HostCanvas, HostECharts, HostMermaid } from "./hostVisuals";
 

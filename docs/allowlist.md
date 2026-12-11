@@ -2,7 +2,7 @@
 
 Sprout V2 renders author JSX inside a clipped card paint boundary (`[data-sprout-content]` with `contain: layout style paint`, `isolation: isolate`, `overflow: clip`). All host chrome rows (header, stage badge, saving/rejection/conflict/removed-undo/retry bars, footer, and visibility/wake transparency) render **strictly outside** `[data-sprout-content]` on full-bleed `--sprout-bg-raised` strips flush to the card border so card HTML/CSS can neither select, style, nor overlay them.
 
-The single source of truth for every allowlist and limit below lives in `@sprout/protocol` (`packages/protocol/src/vnode.ts` and `packages/protocol/src/css.ts`), enforced identically in `@sprout/core` (`sanitizeV2Frame`) and `@sprout/react/static` (`renderStaticTree`).
+The single source of truth for every allowlist and limit below lives in `@sprout-build/protocol` (`packages/protocol/src/vnode.ts` and `packages/protocol/src/css.ts`), enforced identically in `@sprout-build/core` (`sanitizeV2Frame`) and `@sprout-build/react/static` (`renderStaticTree`).
 
 ---
 

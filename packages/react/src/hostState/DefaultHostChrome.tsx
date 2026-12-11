@@ -4,21 +4,21 @@
  */
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { MAX_VISIBLE_HOST_ROWS } from "../constants";
+import { MAX_VISIBLE_HOST_ROWS } from "../constants.js";
 import {
   MAX_HOST_NAME_CHARS,
   MAX_STAGE_NAME_CHARS,
   formatHostToken,
   formatStageConfirmTitle,
   sanitizeHostDisplayText,
-} from "../hostText";
+} from "../hostText.js";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
   HostDelayedRemoveItem,
-} from "../staticTypes";
-import { DefaultInlineConflict, DefaultInlineRemoved } from "./inlineControls";
-import { DefaultStageConfirmDialog } from "./stageConfirmDialog";
+} from "../staticTypes.js";
+import { DefaultInlineConflict, DefaultInlineRemoved } from "./inlineControls.js";
+import { DefaultStageConfirmDialog } from "./stageConfirmDialog.js";
 import {
   BTN_GHOST,
   BTN_NEUTRAL,
@@ -27,7 +27,7 @@ import {
   NEUTRAL_ROW,
   TRANSPARENCY_ROW,
   TRANSPORT_ROW,
-} from "./styles";
+} from "./styles.js";
 
 export interface HostChromeModel {
   readonly ruleRejection: HostChromeRenderProps["ruleRejection"];

@@ -1,14 +1,15 @@
 import { build } from "esbuild";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+rmSync(join(root, "dist"), { recursive: true, force: true });
 const external = [
-  "@sprout/compiler",
-  "@sprout/compiler/extract",
-  "@sprout/protocol",
-  "@sprout/protocol/vnode",
+  "@sprout-build/compiler",
+  "@sprout-build/compiler/extract",
+  "@sprout-build/protocol",
+  "@sprout-build/protocol/vnode",
   "quickjs-emscripten-core",
   "@jitl/quickjs-wasmfile-release-sync",
 ];
@@ -39,7 +40,7 @@ if (!existsSync(generatedPath) || readFileSync(generatedPath, "utf8") !== genera
   writeFileSync(generatedPath, generatedSource, "utf8");
 }
 
-// 2. Bundle @sprout/core entry points
+// 2. Bundle @sprout-build/core entry points
 await Promise.all([
   build({
     entryPoints: [join(root, "src/index.ts")],
@@ -66,7 +67,7 @@ await Promise.all([
     format: "esm",
     target: "es2022",
     platform: "neutral",
-    external: ["@sprout/protocol", "@sprout/protocol/vnode"],
+    external: ["@sprout-build/protocol", "@sprout-build/protocol/vnode"],
     outfile: join(root, "dist/ax.js"),
     logLevel: "warning",
   }),

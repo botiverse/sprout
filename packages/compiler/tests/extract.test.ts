@@ -169,7 +169,7 @@ describe("extractSproutDeclaration (header-only single-source-of-truth extractor
     }
   });
 
-  it("runs @sprout/protocol schema & wake validation on extracted literals (incl. typos & wake shorthand)", () => {
+  it("runs @sprout-build/protocol schema & wake validation on extracted literals (incl. typos & wake shorthand)", () => {
     const badSchema = `
       export const shared = {
         vote: { kind: "perUser", value: { enum: ["a", "b"] }, write: "channelMembers", raed: "own" },

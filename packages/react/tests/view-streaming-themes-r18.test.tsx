@@ -10,7 +10,7 @@ import {
   vi,
 } from "vitest";
 
-import * as sproutCore from "@sprout/core";
+import * as sproutCore from "@sprout-build/core";
 import { DARK_THEME, LIGHT_THEME } from "../src/static";
 import { SproutView } from "../src/view";
 import { AUTHOR, TEST_COMPONENTS, flushMicrotasks } from "./helpers";
@@ -35,7 +35,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: theme WCAG contrast, live streaming & Multi-CDN prefetch", () => {
+describe("@sprout-build/react view: theme WCAG contrast, live streaming & Multi-CDN prefetch", () => {
   it("ensures LIGHT_THEME and DARK_THEME default tokens meet WCAG AA >= 4.5:1 across bg, bgRaised, and accent fills", () => {
     const parseHex = (hex: string) => {
       const n = parseInt(hex.slice(1), 16);

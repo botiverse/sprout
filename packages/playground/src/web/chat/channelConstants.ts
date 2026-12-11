@@ -1,4 +1,4 @@
-import type { SharedSnapshot } from "@sprout/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { CHAT_ROLE } from "../../shared/constants";
 import { parseMessageSegments } from "../../shared/parseMessage";
 import type { WireMessage, WireMessageTiming } from "./chatSync";

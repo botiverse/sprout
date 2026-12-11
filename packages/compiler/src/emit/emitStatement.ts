@@ -1,8 +1,8 @@
 import { checkOutput } from "../budget.js";
-import { IdentifierRole } from "../sucrase/parser/tokenizer/index";
-import type { Token } from "../sucrase/parser/tokenizer/index";
-import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { IdentifierRole } from "../sucrase/parser/tokenizer/index.js";
+import type { Token } from "../sucrase/parser/tokenizer/index.js";
+import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords.js";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 import { accessedNames, startCells } from "./cellAnalysis.js";
 import { emitToken } from "./jsxEmit.js";
 import {

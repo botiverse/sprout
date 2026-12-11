@@ -1,8 +1,8 @@
 /**
- * SproutRuntime: V2 Tier 1 host controller gluing `@sprout/compiler`, `@sprout/protocol`,
+ * SproutRuntime: V2 Tier 1 host controller gluing `@sprout-build/compiler`, `@sprout-build/protocol`,
  * QuickJS WASM + bounded LRU `SandboxPool`, and the TS-compiled Guest Runtime.
  */
-export { SproutRuntime } from "./runtime/SproutRuntime";
+export { SproutRuntime } from "./runtime/SproutRuntime.js";
 export type {
   DelayedRemoveCancelReason,
   DispatchOptions,
@@ -11,4 +11,4 @@ export type {
   SproutRuntimeCallbacks,
   SproutRuntimeOptions,
   SproutRuntimeUpdateResult,
-} from "./runtime/types";
+} from "./runtime/types.js";

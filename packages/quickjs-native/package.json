@@ -1,6 +1,6 @@
 {
-  "name": "@sprout/quickjs-native",
-  "version": "0.1.0",
+  "name": "@sprout-build/quickjs-native",
+  "version": "0.0.1",
   "private": true,
   "description": "Zero-JIT QuickJS-ng C99 sandbox ABI, 8-slot isolated-runtime LRU pool, Android NDK JNI bridge, and SwiftPM C target",
   "scripts": {

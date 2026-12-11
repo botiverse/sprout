@@ -3,14 +3,14 @@ import {
   analyzeSvgRefGraph,
   canonicalizeInlineStyleKey,
   scopeCss,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
   VPropValue,
-} from "@sprout/protocol";
-import { MAX_SANITIZED_ID_CHARS, isPlainRecord } from "./types";
-import type { AddDiag } from "./types";
+} from "@sprout-build/protocol";
+import { MAX_SANITIZED_ID_CHARS, isPlainRecord } from "./types.js";
+import type { AddDiag } from "./types.js";
 
 /**
  * Unified SVG reference graph & duplicate-ID cleanup across an entire card

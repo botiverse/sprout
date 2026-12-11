@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Button, Popover, SegmentedControl, Select, Separator, Switch } from "@pika-lab/react";
-import type { AnonymityMode } from "@sprout/protocol";
+import type { AnonymityMode } from "@sprout-build/protocol";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 import { ResetIcon, SlidersIcon } from "../chat/icons";
 import type { DesignSystemId } from "../hostRegistries";

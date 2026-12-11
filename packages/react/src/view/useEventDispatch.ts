@@ -4,27 +4,27 @@
  */
 import { useCallback } from "react";
 import type { MouseEvent } from "react";
-import { isSafeHttpUrl } from "@sprout/protocol/vnode";
-import type { SharedOpRequest, StaticTreeSnapshot } from "@sprout/protocol";
-import type { SproutRuntime, V2SurfaceFrame } from "@sprout/core";
+import { isSafeHttpUrl } from "@sprout-build/protocol/vnode";
+import type { SharedOpRequest, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
 import {
   MAX_PRE_ACTIVATION_QUEUE,
   PASSIVE_HOVER_EVENTS,
   VIEW_HOST_COPY,
-} from "../constants";
-import { normalizeScopePrefixesJson } from "./snapshotHelpers";
+} from "../constants.js";
+import { normalizeScopePrefixesJson } from "./snapshotHelpers.js";
 import type {
   PendingActivationEvent,
   ViewMutableRefs,
   ViewStateSetters,
-} from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+} from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 import {
   detectInputArgsKind,
   extractInputEventText,
   findEventKeyForHandler,
   isTextChangeEvent,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 export interface UseEventDispatchParams {
   readonly effectiveReadOnly: boolean;

@@ -493,7 +493,7 @@ export interface VElement {
 /**
  * Optional structural & security constraints placed on a registered host component.
  * Every registered host component operates in component-agnostic thin-passthrough mode
- * protected by `@sprout/protocol`'s boundary sanitization; empty `{}` is the standard rule.
+ * protected by `@sprout-build/protocol`'s boundary sanitization; empty `{}` is the standard rule.
  */
 export interface HostComponentRules {
   /** Allowed immediate parent component tags; component is rejected unless direct parent matches. */

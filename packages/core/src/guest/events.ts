@@ -4,7 +4,7 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import type { GuestPrimordials } from "./types";
+import type { GuestPrimordials } from "./types.js";
 
 const PRIVILEGED_EVENT_NAMES = [
   "click", "doubleClick", "submit", "change", "input",

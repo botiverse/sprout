@@ -1,8 +1,8 @@
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
 import type { QuickJSRuntime, QuickJSWASMModule } from "quickjs-emscripten-core";
-import { SANDBOX_INTERRUPT_REASON } from "../constants";
-import { DEFAULT_MAX_STACK, DEFAULT_MEMORY_LIMIT } from "./types";
-import type { BudgetState, EngineInfo, EngineOptions } from "./types";
+import { SANDBOX_INTERRUPT_REASON } from "../constants.js";
+import { DEFAULT_MAX_STACK, DEFAULT_MEMORY_LIMIT } from "./types.js";
+import type { BudgetState, EngineInfo, EngineOptions } from "./types.js";
 
 let quickjs: QuickJSWASMModule | null = null;
 let sharedRuntime: QuickJSRuntime | null = null;

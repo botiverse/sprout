@@ -30,10 +30,10 @@ import type {
   CompiledStatement,
   ImportDescriptor,
 } from "./emit.js";
-import { IdentifierRole } from "./sucrase/parser/tokenizer/index";
-import type { Token } from "./sucrase/parser/tokenizer/index";
-import { newTolerantSession, parseStrict, parseTolerant } from "./sucrase/parser/tolerant";
-import type { TolerantSession } from "./sucrase/parser/tolerant";
+import { IdentifierRole } from "./sucrase/parser/tokenizer/index.js";
+import type { Token } from "./sucrase/parser/tokenizer/index.js";
+import { newTolerantSession, parseStrict, parseTolerant } from "./sucrase/parser/tolerant.js";
+import type { TolerantSession } from "./sucrase/parser/tolerant.js";
 
 export type { CellDefinition, CompiledStatement, ImportDescriptor } from "./emit.js";
 

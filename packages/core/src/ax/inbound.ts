@@ -1,5 +1,5 @@
-import type { JsonValue } from "../types";
-import { safeJsonStringify, singleLine } from "./diagnosticTables";
+import type { JsonValue } from "../types.js";
+import { safeJsonStringify, singleLine } from "./diagnosticTables.js";
 
 // ---------------------------------------------------------------------------
 // 3. Host-Agnostic Inbound Wire Format (Prompt-Injection-Fenced)

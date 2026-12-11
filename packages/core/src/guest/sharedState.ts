@@ -3,14 +3,14 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { MAX_SNAPSHOT_BYTES } from "@sprout/protocol";
+import { MAX_SNAPSHOT_BYTES } from "@sprout-build/protocol";
 import type {
   GuestCoreHelpers,
   GuestPrimordials,
   GuestState,
   HostBridge,
   V2SharedPayload,
-} from "./types";
+} from "./types.js";
 
 export interface GuestSharedStateModule {
   applySharedV2Payload: (json: string) => boolean;

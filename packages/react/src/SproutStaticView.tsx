@@ -1,15 +1,15 @@
 /**
  * Zero-QuickJS static renderer (`<SproutStaticView>`) for Path A cached snapshots,
- * historical cards, and read-only previews. Never imports `@sprout/core` or QuickJS.
+ * historical cards, and read-only previews. Never imports `@sprout-build/core` or QuickJS.
  */
 import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
-import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout/protocol/vnode";
+import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout-build/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import {
   SproutViewContext,
   enqueueSlowVerify,
@@ -17,21 +17,21 @@ import {
   isSlowKeyPaused,
   nextSvgScopePrefix,
   setSlowKeyPaused,
-} from "./context";
-import { renderStaticTree } from "./renderStaticTree";
-import type { RenderStaticTreeOptions } from "./renderStaticTree";
-import { isIme } from "./textInput";
-import { SproutFallbackView } from "./SproutFallbackView";
-import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame, sproutThemeStyle } from "./SproutFrame";
-import type { SproutTheme } from "./SproutFrame";
-import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes";
+} from "./context.js";
+import { renderStaticTree } from "./renderStaticTree.js";
+import type { RenderStaticTreeOptions } from "./renderStaticTree.js";
+import { isIme } from "./textInput.js";
+import { SproutFallbackView } from "./SproutFallbackView.js";
+import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame, sproutThemeStyle } from "./SproutFrame.js";
+import type { SproutTheme } from "./SproutFrame.js";
+import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes.js";
 import type {
   ConflictFieldMeta,
   HostStageHeaderBadge,
   SproutComponentRegistry,
   SproutLocale,
   V2EventDispatcher,
-} from "./staticTypes";
+} from "./staticTypes.js";
 
 export interface SlowCardEvent {
   readonly durationMs: number;

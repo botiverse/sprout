@@ -1,8 +1,8 @@
 /**
  * Host-agnostic Agent Experience (AX) primitives for Sprout (zero QuickJS dependencies).
  */
-export { SPROUT_WORKLOAD_LIMITS, formatWorkloadLimitsTable } from "./limits";
-export type { SproutWorkloadLimits } from "./limits";
+export { SPROUT_WORKLOAD_LIMITS, formatWorkloadLimitsTable } from "./limits.js";
+export type { SproutWorkloadLimits } from "./limits.js";
 export {
   CONTRACT_B0,
   CONTRACT_B1,
@@ -16,13 +16,13 @@ export {
   buildHostContract,
   buildV2AuthoringContract,
   measureContract,
-} from "./ax/contracts";
+} from "./ax/contracts.js";
 export type {
   AuthoringContractOptions,
   ContractMetrics,
   HostActionSpec,
   HostManifest,
-} from "./ax/contracts";
+} from "./ax/contracts.js";
 export {
   BLOCKING_DIAGNOSTIC_CODES,
   DEFAULT_RESUBMIT_HINT,
@@ -30,24 +30,24 @@ export {
   SECURITY_STRIP_CODES,
   requiresDiagnosticAction,
   suggestClosest,
-} from "./ax/diagnosticTables";
+} from "./ax/diagnosticTables.js";
 export type {
   DiagnosticErrorInfo,
   DiagnosticsInput,
   FormatDiagnosticsOptions,
-} from "./ax/diagnosticTables";
-export { formatDiagnosticsForAgent } from "./ax/diagnostics";
-export { formatSurfaceInbound } from "./ax/inbound";
+} from "./ax/diagnosticTables.js";
+export { formatDiagnosticsForAgent } from "./ax/diagnostics.js";
+export { formatSurfaceInbound } from "./ax/inbound.js";
 export type {
   SurfaceDataEntry,
   SurfaceInboundInput,
   SurfaceLifecycleState,
   SurfaceSubmitItem,
-} from "./ax/inbound";
-export { extractSemanticView, formatSemanticView } from "./ax/semanticView";
+} from "./ax/inbound.js";
+export { extractSemanticView, formatSemanticView } from "./ax/semanticView.js";
 export type {
   ExtractSemanticViewOptions,
   SemanticStateProjection,
   SemanticView,
   SemanticViewMode,
-} from "./ax/semanticView";
+} from "./ax/semanticView.js";

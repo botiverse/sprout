@@ -1,8 +1,8 @@
 /**
  * Statistical helpers, contract ablation builder, and unified Sprout code-block parser.
  */
-import { buildV2AuthoringContract, measureContract } from "@sprout/core/ax";
-import type { ContractMetrics } from "@sprout/core/ax";
+import { buildV2AuthoringContract, measureContract } from "@sprout-build/core/ax";
+import type { ContractMetrics } from "@sprout-build/core/ax";
 import type { AblationVariant, WilsonInterval } from "./types";
 
 /** Concise single worked example used exclusively for the `V1+Ex` token ablation (~140 est tokens). */

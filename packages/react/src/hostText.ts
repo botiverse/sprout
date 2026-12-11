@@ -2,7 +2,7 @@
  * Pure zero-dependency host text sanitization & confirmation-label helpers shared across
  * `/view` and host component registries (zero QuickJS / compiler dependency).
  */
-import type { SproutLocale } from "./staticTypes";
+import type { SproutLocale } from "./staticTypes.js";
 
 export const MAX_HOST_NAME_CHARS = 40;
 export const MAX_HOST_BUTTON_NAME_CHARS = 16;

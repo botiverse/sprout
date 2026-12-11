@@ -10,8 +10,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, SproutDeclaration, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, SproutDeclaration, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import type { SharedOpAck, SproutViewHandle } from "../src/view";
 import { SproutView, deriveHostTransparency } from "../src/view";
 import { AUTHOR, TEST_COMPONENTS, flushMicrotasks } from "./helpers";
@@ -36,7 +36,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: pending/remove/stage UX, conflicts, offline & transparency", () => {
+describe("@sprout-build/react view: pending/remove/stage UX, conflicts, offline & transparency", () => {
   it("enforces 1s pending threshold (with counter exemption), 5s delayed remove undo/flush/lock, and irreversible stage confirm", async () => {
     vi.useFakeTimers();
     await sproutCore.initEngine();

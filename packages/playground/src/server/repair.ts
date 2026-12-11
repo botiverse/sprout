@@ -1,8 +1,8 @@
 /**
  * Server-side Sprout card pre-render & interactive `selfCheckSprout()` + 1-round silent auto-repair.
  */
-import { selfCheckSprout } from "@sprout/core";
-import type { SharedSnapshot } from "@sprout/protocol";
+import { selfCheckSprout } from "@sprout-build/core";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { PROVIDER_ID, WS_FRAME_TYPE } from "../shared/constants";
 import {
   getPlaygroundComponentRules,

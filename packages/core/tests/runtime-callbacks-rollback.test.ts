@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
-import type { SharedOpRequest, ViewerSnapshot } from "@sprout/protocol";
+import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout-build/protocol";
+import type { SharedOpRequest, ViewerSnapshot } from "@sprout-build/protocol";
 import { SandboxPool, SproutRuntime, initEngine } from "../src/index";
 import {
   AUTHOR_ACTOR,
@@ -14,7 +14,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: host callbacks, atomic rollback, ifSeq & delayed remove", () => {
+describe("@sprout-build/core runtime: host callbacks, atomic rollback, ifSeq & delayed remove", () => {
   it("Finding #2 & #3: synchronous host callbacks preserve CPU budget & origin, and dispatch failure rolls back all staged ops atomically", () => {
     const emitted: SharedOpRequest[] = [];
     let serverSnap: ReturnType<typeof createInitialSnapshot> | null = null;

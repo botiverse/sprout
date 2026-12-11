@@ -3,8 +3,8 @@
  */
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import type { SproutLocale } from "../staticTypes";
-import { BTN_GHOST, BTN_PRIMARY, DIALOG_BACKDROP, DIALOG_PANEL } from "./styles";
+import type { SproutLocale } from "../staticTypes.js";
+import { BTN_GHOST, BTN_PRIMARY, DIALOG_BACKDROP, DIALOG_PANEL } from "./styles.js";
 
 export interface DefaultStageConfirmDialogProps {
   readonly locale: SproutLocale;

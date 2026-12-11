@@ -1,5 +1,5 @@
-import { canRegexFollow, readSpecifierName, scanNextToken, unquoteJsString } from "./esmLexer";
-import type { EsmToken } from "./esmLexer";
+import { canRegexFollow, readSpecifierName, scanNextToken, unquoteJsString } from "./esmLexer.js";
+import type { EsmToken } from "./esmLexer.js";
 
 /**
  * Converts a single-file ES module bundle (from `esm.sh`, `jsDelivr /+esm`, `unpkg`, etc.)

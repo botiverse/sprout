@@ -1,9 +1,9 @@
-import {checkRestore} from "../../../budget";
-import type {Token} from "./index";
-import {dropSyntheticAfter, input, isIncompleteError, noteIncompleteRestore} from "../traverser/base";
-import {ContextualKeyword} from "./keywords";
-import { TokenType as tt } from "./types";
-import type { TokenType } from "./types";
+import {checkRestore} from "../../../budget.js";
+import type {Token} from "./index.js";
+import {dropSyntheticAfter, input, isIncompleteError, noteIncompleteRestore} from "../traverser/base.js";
+import {ContextualKeyword} from "./keywords.js";
+import { TokenType as tt } from "./types.js";
+import type { TokenType } from "./types.js";
 
 export class Scope {
   startTokenIndex: number;

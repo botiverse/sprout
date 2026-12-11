@@ -3,7 +3,7 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { GUEST_LIMITS } from "./types";
+import { GUEST_LIMITS } from "./types.js";
 import type {
   ComponentInstance,
   ContextObj,
@@ -12,7 +12,7 @@ import type {
   GuestState,
   HookSlot,
   HostBridge,
-} from "./types";
+} from "./types.js";
 
 export interface GuestHooksModule {
   hooks: Record<string, any>;

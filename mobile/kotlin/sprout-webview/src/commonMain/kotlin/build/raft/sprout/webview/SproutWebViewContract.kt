@@ -25,7 +25,7 @@ object SproutWebViewSecurity {
     const val IOS_SHELL_URL: String = "sprout-local://app/shell.html"
     const val BRIDGE_NAME: String = "__sproutBridge"
 
-    /** Strict HTTP-header CSP matching `@sprout/mobile-shell`'s `buildStrictShellCsp`. */
+    /** Strict HTTP-header CSP matching `@sprout-build/mobile-shell`'s `buildStrictShellCsp`. */
     fun buildStrictCsp(nonce: String): String = listOf(
         "default-src 'none'",
         "script-src 'nonce-$nonce'",

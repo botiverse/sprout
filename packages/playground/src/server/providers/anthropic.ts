@@ -1,5 +1,5 @@
 /**
- * Direct Anthropic Messages API streaming provider for `@sprout/playground`.
+ * Direct Anthropic Messages API streaming provider for `@sprout-build/playground`.
  */
 import { PROVIDER_ID } from "../../shared/constants";
 import { buildSystemPrompt } from "./prompts";

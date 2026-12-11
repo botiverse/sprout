@@ -1,14 +1,14 @@
 /**
  * Resumable HTTP SSE client (`fetch` + `ReadableStream` + `Last-Event-ID`)
- * for `@sprout/playground`. Automatically reconnects with cursor replay on
+ * for `@sprout-build/playground`. Automatically reconnects with cursor replay on
  * transient network/tunnel drops without losing or duplicating typed events.
  */
 import {
   SPROUT_STREAM_EVENT_TYPE,
   SseLineParser,
   decodeSseSproutEvent,
-} from "@sprout/protocol/stream";
-import type { SproutStreamEvent } from "@sprout/protocol/stream";
+} from "@sprout-build/protocol/stream";
+import type { SproutStreamEvent } from "@sprout-build/protocol/stream";
 
 const RETRY_BASE_MS = 300;
 const RETRY_MAX_MS = 3_000;

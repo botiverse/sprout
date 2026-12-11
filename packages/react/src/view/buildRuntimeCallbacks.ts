@@ -5,35 +5,35 @@ import type {
   LocalPendingOp,
   SharedStateSpec,
   StageStateSpec,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   LocalOpMeta,
   SproutRuntime,
   SproutRuntimeCallbacks,
   V2SurfaceFrame,
-} from "@sprout/core";
-import { formatStageConsequence } from "../hostState";
+} from "@sprout-build/core";
+import { formatStageConsequence } from "../hostState.js";
 import {
   MAX_STAGE_NAME_CHARS,
   formatStageConfirmTitle,
   formatStageFallbackAction,
   sanitizeHostDisplayText,
-} from "../hostText";
-import type { HostDelayedRemoveItem } from "../staticTypes";
+} from "../hostText.js";
+import type { HostDelayedRemoveItem } from "../staticTypes.js";
 import type {
   ActiveStageConfirm,
   RuntimeBinding,
   SproutCoreModule,
   ViewMutableRefs,
   ViewStateSetters,
-} from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+} from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 import {
   findVNodeItemLabel,
   isEmptyNumberZeroCoercion,
   isNumericConflictInput,
   resolveRemovedItemLabel,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 export interface BuildRuntimeCallbacksParams {
   readonly getRuntime: () => SproutRuntime;

@@ -10,8 +10,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { SproutStaticView } from "../src/static";
 import type { SproutViewHandle } from "../src/view";
 import { SproutView } from "../src/view";
@@ -37,7 +37,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: resilience regressions R6-R7", () => {
+describe("@sprout-build/react view: resilience regressions R6-R7", () => {
   it("R6 (should-fix #11–#16 + Kirby copy): preserves multi-conflicts/ahead-Use-mine, cancels superseded/stale stage confirms, blocks offline chrome & 5s deletes, handles multi-transport & late ack", async () => {
     vi.useFakeTimers();
     await sproutCore.initEngine();

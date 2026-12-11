@@ -1,5 +1,5 @@
 /**
- * Resumable, monotonically sequenced HTTP SSE stream hub for `@sprout/playground`.
+ * Resumable, monotonically sequenced HTTP SSE stream hub for `@sprout-build/playground`.
  *
  * Each assistant turn (or on-demand repair) owns a bounded `ResumableStreamBuffer`
  * keyed by `${chatId}:${messageId}`. Clients connect via `GET .../stream` with
@@ -16,13 +16,13 @@ import {
   formatSseComment,
   formatSseEvent,
   parseLastEventId,
-} from "@sprout/protocol/stream";
+} from "@sprout-build/protocol/stream";
 import type {
   ResumableStreamBuffer,
   SproutStreamDelivery,
   SproutStreamEvent,
   SproutStreamPart,
-} from "@sprout/protocol/stream";
+} from "@sprout-build/protocol/stream";
 import { SECURITY_HEADERS } from "./auth";
 import type { ChatMessage } from "./types";
 

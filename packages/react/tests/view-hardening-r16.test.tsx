@@ -11,8 +11,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { SproutStaticView } from "../src/static";
 import type {
   SproutComponentRegistry,
@@ -36,7 +36,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: PR 2a hardening & slow-card circuit breaker R16", () => {
+describe("@sprout-build/react view: PR 2a hardening & slow-card circuit breaker R16", () => {
   it("R16 (PR 2a hardening): card-wide 1,024 shape cap, out-of-box unsupported notice, empty number box != 0, and slow-card circuit breaker", async () => {
     // 1. Card-wide 1,024-char CSS shape cap in renderStaticTree on raw frames (across separate <style> & inline styles)
     const seg200 = `M0 0${" L1 1".repeat(38)}`;

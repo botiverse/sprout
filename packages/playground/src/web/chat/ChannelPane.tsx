@@ -13,7 +13,7 @@ import {
   useScrollAreaContainer,
 } from "@pika-lab/react";
 import type { OutlineItem, PikaTheme, ThemeMode, VirtualListItemRenderProps } from "@pika-lab/react";
-import type { ActorIdentity, AnonymityMode, SharedOpRequest } from "@sprout/protocol";
+import type { ActorIdentity, AnonymityMode, SharedOpRequest } from "@sprout-build/protocol";
 import { CHAT_ROLE, DELIVERY_MODE, DESIGN_SYSTEM_ID, MESSAGE_STATUS } from "../../shared/constants";
 import type { DesignSystemId } from "../hostRegistries";
 import { ChannelComposer } from "./ChannelComposer";

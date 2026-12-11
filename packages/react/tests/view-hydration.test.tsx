@@ -12,8 +12,8 @@ import {
   it,
   vi,
 } from "vitest";
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { SproutStaticView } from "../src/static";
 import { SproutView } from "../src/view";
 import {
@@ -39,8 +39,8 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: static bundle budget, Path A warm cache & Path B cold cache", () => {
-  it("keeps @sprout/react/static free of QuickJS/compiler refs and compact (<= 8.3 KB br, < 9.4 KB gz) and @sprout/react/view lazy", () => {
+describe("@sprout-build/react view: static bundle budget, Path A warm cache & Path B cold cache", () => {
+  it("keeps @sprout-build/react/static free of QuickJS/compiler refs and compact (<= 8.3 KB br, < 9.4 KB gz) and @sprout-build/react/view lazy", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const staticSrc = readFileSync(resolve(here, "../src/static.ts"), "utf8");
     expect(staticSrc).not.toMatch(/from\s+["']@sprout\/(core|compiler)/);
@@ -50,8 +50,8 @@ describe("@sprout/react view: static bundle budget, Path A warm cache & Path B c
     if (existsSync(distStatic)) {
       const buf = readFileSync(distStatic);
       const text = buf.toString("utf8");
-      expect(text).not.toContain("@sprout/core");
-      expect(text).not.toContain("@sprout/compiler");
+      expect(text).not.toContain("@sprout-build/core");
+      expect(text).not.toContain("@sprout-build/compiler");
       expect(text).not.toContain("quickjs");
       expect(brotliCompressSync(buf).length).toBeLessThanOrEqual(8_300);
       expect(gzipSync(buf, { level: 9 }).length).toBeLessThan(9_400);
@@ -60,9 +60,9 @@ describe("@sprout/react view: static bundle budget, Path A warm cache & Path B c
     const distView = resolve(here, "../dist/view.js");
     if (existsSync(distView)) {
       const text = readFileSync(distView, "utf8");
-      // Must NEVER statically import `@sprout/core`; only dynamic `import("@sprout/core")`
+      // Must NEVER statically import `@sprout-build/core`; only dynamic `import("@sprout-build/core")`
       expect(text).not.toMatch(/^\s*import\s+[^;]*from\s*["']@sprout\/core["']/m);
-      expect(text).toContain('import("@sprout/core")');
+      expect(text).toContain('import("@sprout-build/core")');
     }
   });
 

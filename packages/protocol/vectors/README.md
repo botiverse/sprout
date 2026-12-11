@@ -2,7 +2,7 @@
 
 Language-agnostic JSON test vectors shared across **Web (TypeScript)**, **Server**, **Android (Kotlin)**, and **iOS (Swift)**.
 
-Every platform implementing `@sprout/protocol` MUST execute these six suites and pass 100% of cases with zero divergence:
+Every platform implementing `@sprout-build/protocol` MUST execute these six suites and pass 100% of cases with zero divergence:
 
 1. `fractional-index.vectors.json` — Deterministic base-62 ASCII-ordered list order keys (`0-9 < A-Z < a-z`).
 2. `schema-validation.vectors.json` — Declarative `export const shared` validation (strict unknown-key rejection, prototype-name blocking, safe-integer-only numbers), `wake` rules (including single-stage shorthand), stage irreversibility, and `validateSchemaUpgrade` (including `entries`/`aggregate` visibility locks, lock-escape & reachability preservation, `prev = null` safety, and wake-rule upgrades).

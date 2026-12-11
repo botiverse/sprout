@@ -10,8 +10,8 @@ import {
   it,
   vi,
 } from "vitest";
-import * as sproutCore from "@sprout/core";
-import type { ViewerSnapshot } from "@sprout/protocol";
+import * as sproutCore from "@sprout-build/core";
+import type { ViewerSnapshot } from "@sprout-build/protocol";
 import { SproutView } from "../src/view";
 import { SproutStaticView, extractStaticEventArgument } from "../src/static";
 import {
@@ -54,7 +54,7 @@ afterEach(async () => {
   }
 });
 
-describe("@sprout/react hardening: strict compile lock, thin-passthrough registry & HostSecretInput", () => {
+describe("@sprout-build/react hardening: strict compile lock, thin-passthrough registry & HostSecretInput", () => {
   it("P0-7 & P2-4: locks controls when strict compile fails after stream and does not churn visibilitychange listener across ticks", async () => {
     const validStream = `
       export default function App() {

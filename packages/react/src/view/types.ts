@@ -12,7 +12,7 @@ import type {
   SproutOpRejectCode,
   StaticTreeSnapshot,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   Diagnostic,
   HostManifest,
@@ -23,9 +23,9 @@ import type {
   SandboxPool,
   SproutRuntime,
   V2SurfaceFrame,
-} from "@sprout/core";
-import type { SproutTheme } from "../SproutFrame";
-import type { SlowCardEvent } from "../SproutStaticView";
+} from "@sprout-build/core";
+import type { SproutTheme } from "../SproutFrame.js";
+import type { SlowCardEvent } from "../SproutStaticView.js";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
@@ -37,14 +37,14 @@ import type {
   SharedOpAck,
   SproutComponentRegistry,
   SproutLocale,
-} from "../staticTypes";
+} from "../staticTypes.js";
 
 export interface SproutCoreModule {
-  readonly initEngine: typeof import("@sprout/core").initEngine;
-  readonly getEngine: typeof import("@sprout/core").getEngine;
-  readonly SproutRuntime: typeof import("@sprout/core").SproutRuntime;
-  readonly toStaticTreeSnapshot: typeof import("@sprout/core").toStaticTreeSnapshot;
-  readonly ModuleResolver?: typeof import("@sprout/core").ModuleResolver;
+  readonly initEngine: typeof import("@sprout-build/core").initEngine;
+  readonly getEngine: typeof import("@sprout-build/core").getEngine;
+  readonly SproutRuntime: typeof import("@sprout-build/core").SproutRuntime;
+  readonly toStaticTreeSnapshot: typeof import("@sprout-build/core").toStaticTreeSnapshot;
+  readonly ModuleResolver?: typeof import("@sprout-build/core").ModuleResolver;
 }
 
 export interface SproutViewHandle {

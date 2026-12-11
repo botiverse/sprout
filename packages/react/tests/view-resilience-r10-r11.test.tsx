@@ -10,8 +10,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, SproutDeclaration, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, SproutDeclaration, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { formatStageConfirmTitle, sanitizeHostDisplayText } from "../src/hostText";
 import { SproutStaticView } from "../src/static";
 import type { SproutViewHandle } from "../src/view";
@@ -38,7 +38,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: resilience regressions R10-R11", () => {
+describe("@sprout-build/react view: resilience regressions R10-R11", () => {
   it("R10: round-4 review regressions (#1 frame bleed, #3 timer clock, #4 i18n text & 48-char stage, #5 edit sync, #6 same-identity recreate, #7 malformed/revoked boundaries)", async () => {
     await sproutCore.initEngine();
     const listSrc = (title: string) => `

@@ -97,7 +97,7 @@ function isAllowedExternalImage(src: string, allowedOrigins?: readonly string[])
 
 /**
  * Shared single-source-of-truth HTML attribute & style preparer for DOM rendering
- * (`@sprout/react/static` defense-in-depth). Scopes classes, IDs, local `#id` refs, and
+ * (`@sprout-build/react/static` defense-in-depth). Scopes classes, IDs, local `#id` refs, and
  * keyframes; blocks `type="password"` inputs; enforces `a[href]` and `img[src]` policies.
  */
 export function prepareHtmlRenderProps(
@@ -426,7 +426,7 @@ export interface PrepareSvgPropsOptions {
 }
 
 /**
- * Shared single-source-of-truth SVG prop preparer for DOM rendering (`@sprout/react/static`).
+ * Shared single-source-of-truth SVG prop preparer for DOM rendering (`@sprout-build/react/static`).
  */
 export function prepareSvgRenderProps(
   tag: string,

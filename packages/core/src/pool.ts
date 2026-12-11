@@ -6,8 +6,8 @@
  * (preferring lower-priority background surfaces over interactive user-touched cards),
  * runs its unmount/eviction hook safely, and disposes its QuickJS context.
  */
-import { SPROUT_WORKLOAD_LIMITS } from "./limits";
-import type { Sandbox } from "./sandbox";
+import { SPROUT_WORKLOAD_LIMITS } from "./limits.js";
+import type { Sandbox } from "./sandbox.js";
 
 export const DEFAULT_POOL_MAX_ACTIVE = SPROUT_WORKLOAD_LIMITS.defaultPoolMaxActive;
 const MAX_PREVIOUSLY_SEEN_IDS = 1_024;

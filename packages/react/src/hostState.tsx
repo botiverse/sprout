@@ -7,11 +7,11 @@ export {
   formatRejectCodeMessage,
   formatStageConsequence,
   formatTransportErrorMessage,
-} from "./hostState/messages";
-export type { RejectMessageContext } from "./hostState/messages";
-export { deriveHostTransparency, deriveStageBadge } from "./hostState/transparency";
-export type { DeriveTransparencyOptions } from "./hostState/transparency";
-export { HOST_TOKEN_CHIP_STYLE } from "./hostState/styles";
-export { DefaultInlineConflict, DefaultInlineRemoved } from "./hostState/inlineControls";
-export { DefaultHostChrome, buildHostChromeModel } from "./hostState/DefaultHostChrome";
-export type { HostChromeModel } from "./hostState/DefaultHostChrome";
+} from "./hostState/messages.js";
+export type { RejectMessageContext } from "./hostState/messages.js";
+export { deriveHostTransparency, deriveStageBadge } from "./hostState/transparency.js";
+export type { DeriveTransparencyOptions } from "./hostState/transparency.js";
+export { HOST_TOKEN_CHIP_STYLE } from "./hostState/styles.js";
+export { DefaultInlineConflict, DefaultInlineRemoved } from "./hostState/inlineControls.js";
+export { DefaultHostChrome, buildHostChromeModel } from "./hostState/DefaultHostChrome.js";
+export type { HostChromeModel } from "./hostState/DefaultHostChrome.js";

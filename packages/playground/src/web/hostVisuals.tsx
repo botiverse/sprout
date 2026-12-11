@@ -1,5 +1,5 @@
 /**
- * Host-registered real DOM / Canvas / Diagram components for `@sprout/playground`.
+ * Host-registered real DOM / Canvas / Diagram components for `@sprout-build/playground`.
  * Barrel re-exporting `<HostECharts>`, `<HostCanvas>`, and `<HostMermaid>`.
  */
 export { HostECharts } from "./visuals/HostECharts";

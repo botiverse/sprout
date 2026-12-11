@@ -1,9 +1,9 @@
 /**
  * Host-owned authoritative rejection, transport error, stage consequence, and conflict value copy.
  */
-import type { SharedStateSpec, SproutOpRejectCode } from "@sprout/protocol";
-import type { SproutLocale } from "../staticTypes";
-import { MAX_HOST_NAME_CHARS, MAX_HOST_VALUE_CHARS, formatHostToken } from "../hostText";
+import type { SharedStateSpec, SproutOpRejectCode } from "@sprout-build/protocol";
+import type { SproutLocale } from "../staticTypes.js";
+import { MAX_HOST_NAME_CHARS, MAX_HOST_VALUE_CHARS, formatHostToken } from "../hostText.js";
 
 export interface RejectMessageContext {
   readonly closedBy?: string | null;

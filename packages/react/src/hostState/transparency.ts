@@ -2,19 +2,19 @@
  * Unforgeable host transparency lines and header stage badge derivation from
  * statically extracted `SproutDeclaration` + authoritative `ViewerSnapshot`.
  */
-import type { AnonymityMode, SproutDeclaration, ViewerSnapshot } from "@sprout/protocol";
-import { isPlainRecord, readOwnData, safeIsArray } from "../constants";
+import type { AnonymityMode, SproutDeclaration, ViewerSnapshot } from "@sprout-build/protocol";
+import { isPlainRecord, readOwnData, safeIsArray } from "../constants.js";
 import {
   MAX_HOST_NAME_CHARS,
   MAX_STAGE_NAME_CHARS,
   sanitizeHostDisplayText,
-} from "../hostText";
+} from "../hostText.js";
 import type {
   HostStageHeaderBadge,
   HostTransparencyInfo,
   HostWakeLogEntry,
   SproutLocale,
-} from "../staticTypes";
+} from "../staticTypes.js";
 
 export interface DeriveTransparencyOptions {
   readonly locale?: SproutLocale;

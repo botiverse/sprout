@@ -1,4 +1,4 @@
-import { FORBIDDEN_IDENTIFIER_NAMES, hasLoneSurrogate } from "@sprout/protocol";
+import { FORBIDDEN_IDENTIFIER_NAMES, hasLoneSurrogate } from "@sprout-build/protocol";
 import { ASI_FORBIDDEN_CONTINUATION, IDENT_CONT_RE, IDENT_START_RE, MAX_LITERAL_DEPTH, MAX_LITERAL_NODES, NUMBER_STICKY_RE, isHorizontalWhitespace, isLineBreakCode, lineColAt, readIdentAt } from './lexer.js';
 
 export class LiteralParser {

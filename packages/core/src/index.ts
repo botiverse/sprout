@@ -1,6 +1,6 @@
-export * from "./types";
-export { SPROUT_WORKLOAD_LIMITS, formatWorkloadLimitsTable } from "./limits";
-export type { SproutWorkloadLimits } from "./limits";
+export * from "./types.js";
+export { SPROUT_WORKLOAD_LIMITS, formatWorkloadLimitsTable } from "./limits.js";
+export type { SproutWorkloadLimits } from "./limits.js";
 export {
   initEngine,
   getEngine,
@@ -9,7 +9,7 @@ export {
   DEFAULT_BUDGET_MS,
   DEFAULT_MAX_INTERRUPT_TICKS,
   programPositionOf,
-} from "./sandbox";
+} from "./sandbox.js";
 export type {
   CodePosition,
   EngineInfo,
@@ -22,15 +22,15 @@ export type {
   SandboxOptions,
   ScheduleInfo,
   TickOutput,
-} from "./sandbox";
-export { SandboxPool, getDefaultSandboxPool, DEFAULT_POOL_MAX_ACTIVE } from "./pool";
+} from "./sandbox.js";
+export { SandboxPool, getDefaultSandboxPool, DEFAULT_POOL_MAX_ACTIVE } from "./pool.js";
 export type {
   PoolEntryPriority,
   SandboxPoolOptions,
   SandboxPoolStats,
   WithSandboxOptions,
-} from "./pool";
-export { SproutRuntime } from "./runtime";
+} from "./pool.js";
+export { SproutRuntime } from "./runtime.js";
 export type {
   DelayedRemoveCancelReason,
   DispatchOptions,
@@ -39,18 +39,18 @@ export type {
   SproutRuntimeCallbacks,
   SproutRuntimeOptions,
   SproutRuntimeUpdateResult,
-} from "./runtime";
+} from "./runtime.js";
 export {
   MAX_FRAME_TEXT_CHARS,
   MAX_VNODE_TEXT_LENGTH,
   sanitizeV2Frame,
   toStaticTreeSnapshot,
-} from "./vnodeSanitize";
-export type { V2SanitizeOptions, V2SurfaceFrame } from "./vnodeSanitize";
-export { installGuestRuntime } from "./guest/runtime";
-export type { GuestGlobal, InstallGuestRuntimeOptions } from "./guest/runtime";
-export { GUEST_RUNTIME_SOURCE } from "./guest/bundle.generated";
-export * from "./ax";
+} from "./vnodeSanitize.js";
+export type { V2SanitizeOptions, V2SurfaceFrame } from "./vnodeSanitize.js";
+export { installGuestRuntime } from "./guest/runtime.js";
+export type { GuestGlobal, InstallGuestRuntimeOptions } from "./guest/runtime.js";
+export { GUEST_RUNTIME_SOURCE } from "./guest/bundle.generated.js";
+export * from "./ax.js";
 export {
   BROWSER_ONLY_GLOBALS,
   DEFAULT_DOM_ONLY_PACKAGES,
@@ -63,7 +63,7 @@ export {
   localMirrorProvider,
   parsePackageSpecifier,
   unpkgProvider,
-} from "./modules";
+} from "./modules.js";
 export type {
   DomApiErrorClassification,
   ModulePolicy,
@@ -71,19 +71,19 @@ export type {
   ParsedPackageSpecifier,
   PrefetchResult,
   ResolvedModuleMeta,
-} from "./modules";
-export { selfCheckSprout } from "./selfCheck";
+} from "./modules.js";
+export { selfCheckSprout } from "./selfCheck.js";
 export type {
   SelfCheckInteractionReport,
   SelfCheckResult,
   SelfCheckSproutOptions,
   SelfCheckVisualArtifact,
-} from "./selfCheck";
+} from "./selfCheck.js";
 export {
   MAX_INLINE_IMAGE_PIXELS,
   MAX_INLINE_IMAGE_SIDE,
   checkResolvedResource,
   guestResourceUrl,
   inlineImage,
-} from "./resources";
-export type { ResourcePolicy } from "./resources";
+} from "./resources.js";
+export type { ResourcePolicy } from "./resources.js";

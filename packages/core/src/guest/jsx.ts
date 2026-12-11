@@ -4,13 +4,13 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { MAX_VNODE_DEPTH } from "@sprout/protocol";
+import { MAX_VNODE_DEPTH } from "@sprout-build/protocol";
 import type {
   ContextObj,
   GuestPrimordials,
   GuestState,
   VElementObj,
-} from "./types";
+} from "./types.js";
 
 export interface GuestJsxPrimitives {
   FRAGMENT: { readonly $frag: true };

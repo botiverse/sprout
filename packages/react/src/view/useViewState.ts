@@ -4,15 +4,15 @@
  */
 import { useMemo, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import type { SproutDeclaration, StaticTreeSnapshot } from "@sprout/protocol";
-import type { V2SurfaceFrame } from "@sprout/core";
+import type { SproutDeclaration, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { V2SurfaceFrame } from "@sprout-build/core";
 import type {
   HostConflictNotice,
   HostDelayedRemoveItem,
   HostRuleRejectionNotice,
   HostTransportFailureNotice,
-} from "../staticTypes";
-import type { ActiveStageConfirm, ViewStateSetters } from "./types";
+} from "../staticTypes.js";
+import type { ActiveStageConfirm, ViewStateSetters } from "./types.js";
 
 const EMPTY_DELAYED_REMOVES: readonly HostDelayedRemoveItem[] = [];
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();

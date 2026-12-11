@@ -10,12 +10,12 @@ import type {
   SharedOpRequest,
   StaticTreeSnapshot,
   ViewerSnapshot,
-} from "@sprout/protocol";
-import type { Diagnostic, SproutRuntime } from "@sprout/core";
+} from "@sprout-build/protocol";
+import type { Diagnostic, SproutRuntime } from "@sprout-build/core";
 import type {
   HostConflictNotice,
   HostTransportFailureNotice,
-} from "../staticTypes";
+} from "../staticTypes.js";
 import type {
   ActiveDispatchInput,
   ActiveStageConfirm,
@@ -26,7 +26,7 @@ import type {
   SproutCoreModule,
   ViewCallbackBag,
   ViewMutableRefs,
-} from "./types";
+} from "./types.js";
 
 export interface UseViewRefsInit {
   readonly cardIdentityKey: string;

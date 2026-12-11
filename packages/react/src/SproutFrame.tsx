@@ -5,7 +5,7 @@
  */
 import { Component } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes";
+import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes.js";
 
 export interface SproutTheme {
   mode?: "light" | "dark";

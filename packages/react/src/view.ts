@@ -1,9 +1,9 @@
 /**
- * Lazy-hydrating V2 view entry (`@sprout/react/view`).
- * Imports `@sprout/core` ONLY dynamically on hydration — zero QuickJS WASM in the initial chunk.
+ * Lazy-hydrating V2 view entry (`@sprout-build/react/view`).
+ * Imports `@sprout-build/core` ONLY dynamically on hydration — zero QuickJS WASM in the initial chunk.
  */
-export { SproutView } from "./SproutView";
-export type { SproutCoreModule, SproutViewHandle, SproutViewProps } from "./SproutView";
+export { SproutView } from "./SproutView.js";
+export type { SproutCoreModule, SproutViewHandle, SproutViewProps } from "./SproutView.js";
 export {
   DefaultHostChrome,
   DefaultInlineConflict,
@@ -15,12 +15,12 @@ export {
   formatRejectCodeMessage,
   formatStageConsequence,
   formatTransportErrorMessage,
-} from "./hostState";
+} from "./hostState.js";
 export type {
   DeriveTransparencyOptions,
   HostChromeModel,
   RejectMessageContext,
-} from "./hostState";
+} from "./hostState.js";
 export {
   HOST_SECRET_INPUT_RULES,
   HostSecretInput,
@@ -32,7 +32,7 @@ export {
   formatRegistrySignatures,
   sealSecretP256Jwe,
   useSproutSecretVault,
-} from "./registry";
+} from "./registry.js";
 export type {
   ComponentRegistration,
   ComponentRegistryConfig,
@@ -43,5 +43,5 @@ export type {
   SproutPortalContentProps,
   SproutSecretVault,
   SproutSecretVaultProviderProps,
-} from "./registry";
-export * from "./static";
+} from "./registry.js";
+export * from "./static.js";

@@ -17,19 +17,19 @@ import {
   sanitizeClassName,
   sanitizeStyleObject,
   scopeIdList,
-} from "@sprout/protocol";
-import type { CssShapeBudget, HostComponentRules, VPropValue } from "@sprout/protocol";
-import { COMPONENT_IMAGE_PROPS, COMPONENT_URL_PROPS } from "../constants";
-import { checkResolvedResource, guestResourceUrl } from "../resources";
-import { isSafeHttpUrl as isCoreSafeHttpUrl } from "../types";
+} from "@sprout-build/protocol";
+import type { CssShapeBudget, HostComponentRules, VPropValue } from "@sprout-build/protocol";
+import { COMPONENT_IMAGE_PROPS, COMPONENT_URL_PROPS } from "../constants.js";
+import { checkResolvedResource, guestResourceUrl } from "../resources.js";
+import { isSafeHttpUrl as isCoreSafeHttpUrl } from "../types.js";
 import {
   MAX_SANITIZED_ID_CHARS,
   MAX_SVG_PAINT_LENGTH,
   MAX_VNODE_STRING_PROP_LENGTH,
   SAFE_LOCAL_URL_REF_RE,
   scopeSvgId,
-} from "./types";
-import type { AddDiag, V2SanitizeOptions } from "./types";
+} from "./types.js";
+import type { AddDiag, V2SanitizeOptions } from "./types.js";
 
 const STRING_ONLY_SVG_PROPS: ReadonlySet<string> = new Set([
   "id",

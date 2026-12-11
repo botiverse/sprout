@@ -1,8 +1,8 @@
 /**
  * Suite D: Inbound Wire Format Safety, Folded Aggregation, and Quiet Restraint (12 cases).
- * Every inbound payload is generated directly by `@sprout/core/ax` `formatSurfaceInbound()`.
+ * Every inbound payload is generated directly by `@sprout-build/core/ax` `formatSurfaceInbound()`.
  */
-import { formatSurfaceInbound } from "@sprout/core/ax";
+import { formatSurfaceInbound } from "@sprout-build/core/ax";
 import type { SuiteDCase } from "../types";
 
 const FULL_23_SUBMITS_RESPONSE = JSON.stringify({

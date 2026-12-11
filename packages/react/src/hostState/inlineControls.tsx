@@ -8,19 +8,19 @@ import {
   MAX_HOST_NAME_CHARS,
   MAX_STAGE_NAME_CHARS,
   formatHostToken,
-} from "../hostText";
+} from "../hostText.js";
 import type {
   HostConflictNotice,
   HostDelayedRemoveItem,
   SproutLocale,
-} from "../staticTypes";
-import { formatConflictValue } from "./messages";
+} from "../staticTypes.js";
+import { formatConflictValue } from "./messages.js";
 import {
   BTN_NAME_BDI_STYLE,
   BTN_NEUTRAL,
   HostTokenChip,
   NEUTRAL_ROW,
-} from "./styles";
+} from "./styles.js";
 
 /** Full-bleed out-of-box host row for delayed `list.remove` (`已移除 [项名] · 撤销`). */
 export function DefaultInlineRemoved({

@@ -1,10 +1,10 @@
 /**
  * Reactive CSS variable theming & CSSOM-only style injection (zero `'unsafe-inline'`).
  *
- * Theme tokens are kept in exact 1:1 parity with `@sprout/react`'s `SproutFrame.tsx`
+ * Theme tokens are kept in exact 1:1 parity with `@sprout-build/react`'s `SproutFrame.tsx`
  * (`LIGHT_THEME` / `DARK_THEME`), Android `SproutTheme.kt`, and iOS `SproutTheme.swift`.
  */
-import { isForbiddenCssProperty, sanitizeStyleObject } from "@sprout/protocol/vnode";
+import { isForbiddenCssProperty, sanitizeStyleObject } from "@sprout-build/protocol/vnode";
 import type { MobileSproutTheme } from "./protocol.js";
 
 export const MOBILE_LIGHT_THEME: MobileSproutTheme = {

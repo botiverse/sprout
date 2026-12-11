@@ -1,4 +1,4 @@
-import type { Diagnostic } from "../types";
+import type { Diagnostic } from "../types.js";
 
 export interface ParsedPackageSpecifier {
   readonly raw: string;

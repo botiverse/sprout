@@ -1,7 +1,7 @@
-import type { ImportDescriptor } from "@sprout/compiler";
-import { SPROUT_WORKLOAD_LIMITS } from "../limits";
-import type { Diagnostic } from "../types";
-import { esmBundleToCjs } from "./esmToCjs";
+import type { ImportDescriptor } from "@sprout-build/compiler";
+import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
+import type { Diagnostic } from "../types.js";
+import { esmBundleToCjs } from "./esmToCjs.js";
 import {
   computeSriDigest,
   extractReexportStubTarget,
@@ -9,13 +9,13 @@ import {
   parsePackageSpecifier,
   readBoundedBody,
   verifySri,
-} from "./specifier";
+} from "./specifier.js";
 import {
   BUILTIN_VIRTUAL_SPECIFIER_SET as BUILTIN_VIRTUAL_SPECIFIERS,
   DEFAULT_DOM_ONLY_PACKAGES,
   suggestHostComponentsForPackage,
-} from "./types";
-import type { ModulePolicy, PrefetchResult, ResolvedModuleMeta } from "./types";
+} from "./types.js";
+import type { ModulePolicy, PrefetchResult, ResolvedModuleMeta } from "./types.js";
 
 interface CacheEntry {
   readonly source: string;
@@ -52,7 +52,7 @@ export class ModuleResolver {
   }
 
   /**
-   * Resolves and prefetches all imported modules discovered by `@sprout/compiler` in parallel.
+   * Resolves and prefetches all imported modules discovered by `@sprout-build/compiler` in parallel.
    * Returns a synchronous `Record<specifier, source>` ready for `SproutRuntime.registerModules()`.
    */
   async prefetchImports(imports: readonly ImportDescriptor[]): Promise<PrefetchResult> {

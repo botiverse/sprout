@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Avatar, Spinner, Tag, toast } from "@pika-lab/react";
 import type { PikaTheme, ThemeMode } from "@pika-lab/react";
-import type { ActorIdentity, AnonymityMode, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
+import type { ActorIdentity, AnonymityMode, SharedOpRequest, SharedSnapshot } from "@sprout-build/protocol";
 import { CHAT_ROLE, DELIVERY_MODE, DESIGN_SYSTEM_ID, MESSAGE_STATUS } from "../../shared/constants";
 import { parseMessageSegments } from "../../shared/parseMessage";
 import { clock, formatSeconds, formatTimingSummary, fullDate } from "./channelConstants";

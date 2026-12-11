@@ -1,24 +1,24 @@
 /**
  * Pure snapshot, warm-cache validation, SVG scope prefix, and stage-lock helpers for `<SproutView>`.
  */
-import { validateVNodeTree } from "@sprout/protocol/vnode";
+import { validateVNodeTree } from "@sprout-build/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   SproutDeclaration,
   StaticTreeSnapshot,
   ViewerSnapshot,
   ViewerStageState,
-} from "@sprout/protocol";
-import type { SproutRuntime } from "@sprout/core";
+} from "@sprout-build/protocol";
+import type { SproutRuntime } from "@sprout-build/core";
 import {
   SPV2_PREFIX_CAPTURE_RE,
   SPV2_PREFIX_GLOBAL_RE,
   isPlainRecord,
   readOwnData,
   safeIsArray,
-} from "../constants";
-import type { SproutTheme } from "../SproutFrame";
-import type { HostPendingStageConfirm, SproutComponentRegistry } from "../staticTypes";
+} from "../constants.js";
+import type { SproutTheme } from "../SproutFrame.js";
+import type { HostPendingStageConfirm, SproutComponentRegistry } from "../staticTypes.js";
 
 export function normalizeScopePrefixesJson(root: readonly ProtocolVNode[]): string {
   return JSON.stringify(root).replace(SPV2_PREFIX_GLOBAL_RE, "spv2__");

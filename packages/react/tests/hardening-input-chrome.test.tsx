@@ -9,7 +9,7 @@ import {
   it,
   vi,
 } from "vitest";
-import * as sproutCore from "@sprout/core";
+import * as sproutCore from "@sprout-build/core";
 import { DefaultHostChrome, SproutView, buildHostChromeModel } from "../src/view";
 import { SproutFrame, useTextInputGuard } from "../src/static";
 import type { HostChromeRenderProps, SproutComponentRegistry } from "../src/staticTypes";
@@ -45,7 +45,7 @@ afterEach(async () => {
   }
 });
 
-describe("@sprout/react hardening: pre-activation typing, input guard, host chrome & stylesheets", () => {
+describe("@sprout-build/react hardening: pre-activation typing, input guard, host chrome & stylesheets", () => {
   it("P0-1 & P0-3: preserves full pre-activation typing + submit click across async WASM load", async () => {
     const src = `
       export default function App() {

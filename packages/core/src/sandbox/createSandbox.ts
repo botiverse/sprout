@@ -4,10 +4,10 @@ import {
   GUEST_RUNTIME_FILENAME,
   HOST_BRIDGE_GLOBAL,
   SANDBOX_INTERRUPT_REASON,
-} from "../constants";
-import type { GuestEntryName, SandboxInterruptReason } from "../constants";
-import { GUEST_RUNTIME_SOURCE } from "../guest/bundle.generated";
-import { getLoadedEngineHandles, newLimitedRuntime, sharedBudget } from "./engine";
+} from "../constants.js";
+import type { GuestEntryName, SandboxInterruptReason } from "../constants.js";
+import { GUEST_RUNTIME_SOURCE } from "../guest/bundle.generated.js";
+import { getLoadedEngineHandles, newLimitedRuntime, sharedBudget } from "./engine.js";
 import {
   DEFAULT_MAX_INTERRUPT_TICKS,
   DEFAULT_MAX_STACK,
@@ -22,7 +22,7 @@ import {
   SandboxError,
   UNMOUNT_TICKS,
   UNMOUNT_WALL_MS,
-} from "./types";
+} from "./types.js";
 import type {
   BudgetState,
   GuestSharedOpIntent,
@@ -30,7 +30,7 @@ import type {
   Sandbox,
   SandboxCallbacks,
   SandboxOptions,
-} from "./types";
+} from "./types.js";
 import {
   isPlainObject,
   parseJsonSafe,
@@ -38,7 +38,7 @@ import {
   validateGuestFrame,
   validateScheduleInfo,
   validateTickOutput,
-} from "./validate";
+} from "./validate.js";
 
 export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions = {}): Sandbox {
   const { quickjs, sharedRuntime } = getLoadedEngineHandles();

@@ -24,9 +24,9 @@ import type {
   SproutDeclaration,
   StaticTreeSnapshot,
   ViewerSnapshot,
-} from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
-import { computeSourceHash } from "@sprout/protocol/vnode";
+} from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
+import { computeSourceHash } from "@sprout-build/protocol/vnode";
 import { sanitizeHostDisplayText } from "../src/hostText";
 import type { SproutStaticView } from "../src/static";
 import { SproutView, deriveHostTransparency } from "../src/view";
@@ -52,7 +52,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: resilience regression R9", () => {
+describe("@sprout-build/react view: resilience regression R9", () => {
   it("R9 (r3 must-fix #1–#2 + should-fix #4–#8 + Kirby copy): isolates suspended transitions & timer races, forces host-only confirm labels, shares cross-bundle SVG prefixes, requires warm-cache bindings, strips invisible fillers, guards malformed declarations, and finalizes on-interaction streams", async () => {
     await sproutCore.initEngine();
 

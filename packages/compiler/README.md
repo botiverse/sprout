@@ -1,10 +1,10 @@
-# @sprout/compiler
+# @sprout-build/compiler
 
 The tolerant incremental TSX streaming compiler for Sprout V2: source text -> QuickJS-ready
-JavaScript, plus a zero-exec static file-header extractor (`@sprout/compiler/extract`).
+JavaScript, plus a zero-exec static file-header extractor (`@sprout-build/compiler/extract`).
 Pure string -> string (no DOM, no Node APIs). The parser is a fork of sucrase 3.35.1's parser
-(`src/sucrase`, see `VENDORED.txt` and `LICENSE` there), hardened with strictly deterministic
-counting-only compile budgets (`src/budget.ts`, zero wall-clock gating).
+(see [LICENSE](./LICENSE) for MIT attribution), hardened with strictly deterministic
+counting-only compile budgets (zero wall-clock gating).
 
 ```ts
 import {
@@ -15,7 +15,7 @@ import {
   extractSproutDeclaration,
   sourcePositionOf,
   streamDisplayText,
-} from "@sprout/compiler";
+} from "@sprout-build/compiler";
 
 compileSprout(source);            // header extraction + strict compile + post-header advisory diagnostics
 compileStrict(source);            // a finished block; completes nothing; throws SyntaxError "(line:column)"
@@ -80,3 +80,7 @@ needs code of its own (enum, namespace, parameter properties). No source maps.
 - Other options: `minElements` (default 2), `callbacks` (cells inside `.map` callbacks, default true).
 - Cells need `incremental: true` to keep the emitted code of closed elements between updates.
 - `compileStrict` and `compileTolerant` never make cells.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

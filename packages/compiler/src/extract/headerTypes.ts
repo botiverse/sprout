@@ -389,5 +389,5 @@ export function scanTypeAnnotationUntilEquals(
  *   statements, `type` / `interface` declarations, and standalone
  *   `export const <name> = <literal>` statements are parsed. Parsing stops immediately at
  *   the first non-prologue statement (eliminating JSX/regex/expression scanner ambiguity).
- * - Depends ONLY on `@sprout/protocol` (zero `sucrase`, QuickJS, or DOM dependencies).
+ * - Depends ONLY on `@sprout-build/protocol` (zero `sucrase`, QuickJS, or DOM dependencies).
  */

@@ -1,7 +1,7 @@
 import { act } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout/protocol";
+import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout-build/protocol";
 import { useSproutNodeState, useSproutView, useTextInputGuard } from "../src/static";
 import type { SproutComponentRegistry } from "../src/view";
 

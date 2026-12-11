@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import type { CSSProperties, Context, ReactNode } from "react";
-import type { SproutLocale } from "./staticTypes";
+import type { SproutLocale } from "./staticTypes.js";
 
 export interface SproutSurfaceContextValue {
   readOnly: boolean;
@@ -46,10 +46,10 @@ export const DEFAULT_NODE_STATE: SproutNodeContextValue = {
   conflict: false,
 };
 
-// Share context singletons via `Symbol.for` so `@sprout/react/view`, `@sprout/react/static`,
+// Share context singletons via `Symbol.for` so `@sprout-build/react/view`, `@sprout-build/react/static`,
 // and external component packages always resolve the exact same React Context instances even when
 // bundled separately.
-const CTX_SINGLETON_KEY = Symbol.for("@sprout/react/contexts/v2");
+const CTX_SINGLETON_KEY = Symbol.for("@sprout-build/react/contexts/v2");
 export type SlowVerifyTask = (done: () => void) => void;
 
 interface SproutContextSingletons {

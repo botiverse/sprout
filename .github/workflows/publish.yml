@@ -1,0 +1,218 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # npm Trusted Publishers for @sprout-build/* bind to this GitHub environment
+    # (restricted to v* tags via deployment branch policy).
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Ensure OIDC-capable npm CLI
+        run: npm install -g npm@12.0.2 --ignore-scripts
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Bind git tag to package versions
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          for dir in protocol compiler core react mobile-shell; do
+            pkg_version="$(node -p "require('./packages/${dir}/package.json').version")"
+            if [ "$pkg_version" != "$tag_version" ]; then
+              echo "::error::Version mismatch: packages/${dir} is ${pkg_version}, expected ${tag_version} for tag ${GITHUB_REF_NAME}"
+              exit 1
+            fi
+          done
+
+      - name: Build release packages
+        run: |
+          pnpm --filter @sprout-build/protocol \
+            --filter @sprout-build/compiler \
+            --filter @sprout-build/core \
+            --filter @sprout-build/react \
+            --filter @sprout-build/mobile-shell \
+            build
+
+      - name: Pack release tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sprout-pack"
+          for pkg in @sprout-build/protocol @sprout-build/compiler @sprout-build/core @sprout-build/react @sprout-build/mobile-shell; do
+            pnpm --filter "$pkg" pack --pack-destination "$RUNNER_TEMP/sprout-pack"
+          done
+
+      - name: Verify packed manifests
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const packDir = path.join(process.env.RUNNER_TEMP, "sprout-pack");
+          const tarballs = fs.readdirSync(packDir).filter((f) => f.endsWith(".tgz")).sort();
+          if (tarballs.length !== 5) {
+            throw new Error(`Expected 5 packed tarballs, found ${tarballs.length}: ${tarballs.join(", ")}`);
+          }
+          for (const file of tarballs) {
+            const full = path.join(packDir, file);
+            const entries = execFileSync("tar", ["-tzf", full], { encoding: "utf8" }).trim().split("\n");
+            const entrySet = new Set(entries);
+            for (const required of ["package/package.json", "package/README.md", "package/LICENSE", "package/dist/index.js", "package/dist/index.d.ts"]) {
+              if (!entrySet.has(required)) {
+                throw new Error(`${file}: missing ${required}`);
+              }
+            }
+            const pkg = JSON.parse(execFileSync("tar", ["-xOf", full, "package/package.json"], { encoding: "utf8" }));
+            if (pkg.private) throw new Error(`${file}: package.json still marked private`);
+            if (pkg.publishConfig?.access !== "public") {
+              throw new Error(`${file}: publishConfig.access must be "public"`);
+            }
+            for (const [sub, target] of Object.entries(pkg.exports ?? {})) {
+              const vals = typeof target === "string" ? [target] : Object.values(target);
+              for (const rel of vals) {
+                if (String(rel).includes("*")) continue;
+                const tarPath = `package/${String(rel).replace(/^\.\//, "")}`;
+                if (!entrySet.has(tarPath)) {
+                  throw new Error(`${file}: exports["${sub}"] points to missing ${tarPath}`);
+                }
+              }
+            }
+            for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
+              for (const [dep, spec] of Object.entries(pkg[section] ?? {})) {
+                if (String(spec).startsWith("workspace:") || String(spec).startsWith("catalog:")) {
+                  throw new Error(`${file}: unresolved protocol in ${section}.${dep}=${spec}`);
+                }
+              }
+            }
+            for (const entry of entries) {
+              if (!entry.endsWith(".d.ts")) continue;
+              const dts = execFileSync("tar", ["-xOf", full, entry], { encoding: "utf8" });
+              for (const m of dts.matchAll(/(?:from|import)\s*\(?["'](\.[^"']+)["']\)?/g)) {
+                const spec = m[1];
+                if (!spec.endsWith(".js") && !spec.endsWith(".mjs") && !spec.endsWith(".json")) {
+                  throw new Error(`${file}: extensionless relative import "${spec}" in ${entry}`);
+                }
+              }
+            }
+            console.log(`Verified ${pkg.name}@${pkg.version} (${entries.length} files)`);
+          }
+          EOF
+
+      - name: Publish packages to npm
+        # Idempotent per package, published in topological dependency order.
+        # Note: omit --provenance while botiverse/sprout is a private repository
+        # (npm OIDC Trusted Publishing works on private repos, while provenance
+        # attestations require a public GitHub repository).
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in *-*) dist_tag="next" ;; *) dist_tag="latest" ;; esac
+          for spec in \
+            "@sprout-build/protocol:sprout-build-protocol" \
+            "@sprout-build/compiler:sprout-build-compiler" \
+            "@sprout-build/core:sprout-build-core" \
+            "@sprout-build/react:sprout-build-react" \
+            "@sprout-build/mobile-shell:sprout-build-mobile-shell"
+          do
+            pkg="${spec%%:*}"
+            prefix="${spec##*:}"
+            if npm view "${pkg}@${version}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+              echo "${pkg}@${version} is already on npm; skipping publish."
+            else
+              npm publish "$RUNNER_TEMP/sprout-pack/${prefix}-${version}.tgz" \
+                --ignore-scripts \
+                --access public \
+                --tag "$dist_tag" \
+                --registry https://registry.npmjs.org/
+            fi
+          done
+
+  release:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME exists; skipping."
+          else
+            version="${GITHUB_REF_NAME#v}"
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            node --input-type=module - "$version" "$notes_file" <<'EOF'
+          import fs from "node:fs";
+          const [version, outPath] = process.argv.slice(2);
+          const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+          const lines = changelog.split(/\r?\n/);
+          const headerPrefix = `## [${version}]`;
+          const start = lines.findIndex((line) => line.startsWith(headerPrefix));
+          if (start === -1) {
+            throw new Error(`CHANGELOG.md has no section for [${version}]`);
+          }
+          let end = lines.length;
+          for (let i = start + 1; i < lines.length; i++) {
+            if (lines[i].startsWith("## [")) {
+              end = i;
+              break;
+            }
+          }
+          const body = lines.slice(start + 1, end).join("\n").trim();
+          if (!body) {
+            throw new Error(`CHANGELOG.md section [${version}] is empty`);
+          }
+          fs.writeFileSync(outPath, body + "\n", "utf8");
+          EOF
+            prerelease_flags=()
+            case "$version" in *-*) prerelease_flags+=(--prerelease) ;; esac
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file "$notes_file" \
+              --verify-tag \
+              "${prerelease_flags[@]}"
+          fi

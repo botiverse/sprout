@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * CLI entrypoint for `@sprout/eval-ax`.
+ * CLI entrypoint for `@sprout-build/eval-ax`.
  * Example:
  *   node dist/cli.mjs \
  *     --models antigravity:gemini-4-neon@low,antigravity:gemini-3.8-flash@low,antigravity:claude-sonnet-5-5@low \

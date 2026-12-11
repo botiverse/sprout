@@ -3,10 +3,10 @@
  */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { HostComponentRules } from "@sprout/protocol";
-import { SAFE_SECRET_NAME_RE } from "../constants";
-import { useSproutView } from "../context";
-import { useSproutSecretVault } from "./secretVault";
+import type { HostComponentRules } from "@sprout-build/protocol";
+import { SAFE_SECRET_NAME_RE } from "../constants.js";
+import { useSproutView } from "../context.js";
+import { useSproutSecretVault } from "./secretVault.js";
 
 export interface HostSecretInputProps {
   readonly name?: string;

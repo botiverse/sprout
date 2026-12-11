@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { validateVNodeTree } from "@sprout/protocol";
-import type { SharedOpRequest, VElement as ProtocolVElement } from "@sprout/protocol";
+import { validateVNodeTree } from "@sprout-build/protocol";
+import type { SharedOpRequest, VElement as ProtocolVElement } from "@sprout-build/protocol";
 import { SproutRuntime, initEngine, sanitizeV2Frame } from "../src/index";
 import {
   AUTHOR_ACTOR,
@@ -14,7 +14,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: cancel/host ops & HTML/CSS/SVG sanitizer regressions", () => {
+describe("@sprout-build/core runtime: cancel/host ops & HTML/CSS/SVG sanitizer regressions", () => {
   it("supports cancelPendingOp, clearStateFeedback, and host-only submitHostOp for retries and conflicts", () => {
     const emitted: SharedOpRequest[] = [];
     const rt = new SproutRuntime({

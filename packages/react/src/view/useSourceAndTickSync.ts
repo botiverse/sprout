@@ -5,26 +5,26 @@
  * - Guest rAF / timer tick scheduler with visibility & viewport suspension
  */
 import { useEffect } from "react";
-import type { ViewerSnapshot } from "@sprout/protocol";
+import type { ViewerSnapshot } from "@sprout-build/protocol";
 import type {
   Diagnostic,
   ModulePolicy,
   ModuleResolver,
   SproutRuntime,
   V2SurfaceFrame,
-} from "@sprout/core";
-import { BUILTIN_VIRTUAL_IMPORTS, VIEW_HOST_COPY } from "../constants";
-import { isSlowKeyPaused } from "../context";
-import { normalizeScopePrefixesJson, safeRenderFallback } from "./snapshotHelpers";
-import type { ViewMutableRefs, ViewStateSetters } from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+} from "@sprout-build/core";
+import { BUILTIN_VIRTUAL_IMPORTS, VIEW_HOST_COPY } from "../constants.js";
+import { isSlowKeyPaused } from "../context.js";
+import { normalizeScopePrefixesJson, safeRenderFallback } from "./snapshotHelpers.js";
+import type { ViewMutableRefs, ViewStateSetters } from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 import {
   detectInputArgsKind,
   extractInputEventText,
   findEventKeyForHandler,
   hasMatchingTargetHandler,
   isTextChangeEvent,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 const sharedModuleResolvers = new WeakMap<ModulePolicy, ModuleResolver>();
 

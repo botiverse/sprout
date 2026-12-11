@@ -8,30 +8,30 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { MAX_SNAPSHOT_BYTES } from "@sprout/protocol";
-import { GUEST_ENTRY } from "../constants";
-import { createEventHelpers } from "./events";
-import { createHooksModule } from "./hooks";
+import { MAX_SNAPSHOT_BYTES } from "@sprout-build/protocol";
+import { GUEST_ENTRY } from "../constants.js";
+import { createEventHelpers } from "./events.js";
+import { createHooksModule } from "./hooks.js";
 import {
   capturePrimordials,
   createCoreHelpers,
   createReservedGlobals,
   extractHostBridge,
-} from "./intrinsics";
-import { createJsxPrimitives } from "./jsx";
-import { applyGuestLockdown } from "./lockdown";
-import { createGuestModuleLoader } from "./modules";
-import { createRendererModule } from "./renderer";
-import { scanModuleIdentifiers } from "./scanner";
-import { createSharedStateModule } from "./sharedState";
-import { createTimersModule } from "./timers";
-import { GUEST_LIMITS } from "./types";
+} from "./intrinsics.js";
+import { createJsxPrimitives } from "./jsx.js";
+import { applyGuestLockdown } from "./lockdown.js";
+import { createGuestModuleLoader } from "./modules.js";
+import { createRendererModule } from "./renderer.js";
+import { scanModuleIdentifiers } from "./scanner.js";
+import { createSharedStateModule } from "./sharedState.js";
+import { createTimersModule } from "./timers.js";
+import { GUEST_LIMITS } from "./types.js";
 import type {
   ComponentInstance,
   GuestGlobal,
   GuestState,
   InstallGuestRuntimeOptions,
-} from "./types";
+} from "./types.js";
 
 export type { GuestGlobal, InstallGuestRuntimeOptions };
 

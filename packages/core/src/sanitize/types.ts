@@ -1,10 +1,10 @@
-import { scopeElementId } from "@sprout/protocol";
+import { scopeElementId } from "@sprout-build/protocol";
 import type {
   ComponentRegistryPolicy,
   VNode as ProtocolVNode,
-} from "@sprout/protocol";
-import type { ResourcePolicy } from "../resources";
-import type { Diagnostic, ResolveResource } from "../types";
+} from "@sprout-build/protocol";
+import type { ResourcePolicy } from "../resources.js";
+import type { Diagnostic, ResolveResource } from "../types.js";
 
 export const PASCAL_TAG_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 export const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;

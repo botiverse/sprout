@@ -1,7 +1,7 @@
 /**
- * Shared provider contracts and OAR CLI launch constants for `@sprout/playground`.
+ * Shared provider contracts and OAR CLI launch constants for `@sprout-build/playground`.
  */
-import type { SharedSnapshot } from "@sprout/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { validateVNodeTree } from "@sprout/protocol";
-import type { VElement } from "@sprout/protocol";
+import { validateVNodeTree } from "@sprout-build/protocol";
+import type { VElement } from "@sprout-build/protocol";
 import { SandboxPool, SproutRuntime, createSandbox, initEngine } from "../src/index";
 import {
   AUTHOR_ACTOR as AUTHOR,
@@ -9,7 +9,7 @@ import {
   textContent as textOf,
 } from "./helpers";
 
-describe("@sprout/core hardening: sandbox security, origin tiering, timers & micro-React", () => {
+describe("@sprout-build/core hardening: sandbox security, origin tiering, timers & micro-React", () => {
   beforeAll(async () => {
     await initEngine();
   });

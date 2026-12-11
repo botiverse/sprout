@@ -2,30 +2,30 @@
  * Thin-passthrough component registration, portal theme/motion bridge, and trusted-native
  * `<HostSecretInput>` slot for `@sprout/react/registry` (zero QuickJS imports).
  */
-export type { RegistryComponentMetadata, SproutComponentRegistry } from "./staticTypes";
-export { SproutPortalContent } from "./registry/portal";
-export type { SproutPortalContentProps } from "./registry/portal";
+export type { RegistryComponentMetadata, SproutComponentRegistry } from "./staticTypes.js";
+export { SproutPortalContent } from "./registry/portal.js";
+export type { SproutPortalContentProps } from "./registry/portal.js";
 export {
   SproutSecretVaultProvider,
   createSproutSecretVault,
   sealSecretP256Jwe,
   useSproutSecretVault,
-} from "./registry/secretVault";
+} from "./registry/secretVault.js";
 export type {
   SealedSecretEnvelope,
   SecretFieldMeta,
   SproutSecretVault,
   SproutSecretVaultProviderProps,
-} from "./registry/secretVault";
-export { HOST_SECRET_INPUT_RULES, HostSecretInput } from "./registry/HostSecretInput";
-export type { HostSecretInputProps } from "./registry/HostSecretInput";
+} from "./registry/secretVault.js";
+export { HOST_SECRET_INPUT_RULES, HostSecretInput } from "./registry/HostSecretInput.js";
+export type { HostSecretInputProps } from "./registry/HostSecretInput.js";
 export {
   createComponentRegistry,
   createHostSecretInputEntry,
   formatRegistrySignatures,
-} from "./registry/createRegistry";
+} from "./registry/createRegistry.js";
 export type {
   ComponentRegistration,
   ComponentRegistryConfig,
   RegisteredComponentEntry,
-} from "./registry/createRegistry";
+} from "./registry/createRegistry.js";

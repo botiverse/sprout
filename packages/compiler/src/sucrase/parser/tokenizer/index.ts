@@ -1,6 +1,6 @@
 /* eslint max-len: 0 */
 
-import {checkChars, checkToken} from "../../../budget";
+import {checkChars, checkToken} from "../../../budget.js";
 import {
   appendSynthetic,
   input,
@@ -9,15 +9,15 @@ import {
   state,
   tolerant,
   truncateInput,
-} from "../traverser/base";
-import {unexpected} from "../traverser/util";
-import {charCodes} from "../util/charcodes";
-import {IS_IDENTIFIER_CHAR, IS_IDENTIFIER_START} from "../util/identifier";
-import {IS_WHITESPACE, skipWhiteSpace} from "../util/whitespace";
-import {ContextualKeyword} from "./keywords";
-import readWord from "./readWord";
-import { TokenType as tt } from "./types";
-import type { TokenType } from "./types";
+} from "../traverser/base.js";
+import {unexpected} from "../traverser/util.js";
+import {charCodes} from "../util/charcodes.js";
+import {IS_IDENTIFIER_CHAR, IS_IDENTIFIER_START} from "../util/identifier.js";
+import {IS_WHITESPACE, skipWhiteSpace} from "../util/whitespace.js";
+import {ContextualKeyword} from "./keywords.js";
+import readWord from "./readWord.js";
+import { TokenType as tt } from "./types.js";
+import type { TokenType } from "./types.js";
 
 export enum IdentifierRole {
   Access,

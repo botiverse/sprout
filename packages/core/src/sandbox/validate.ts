@@ -1,9 +1,9 @@
 import {
   ALLOWED_INBOUND_GUEST_DIAG_CODE_SET,
   GUEST_RUNTIME_FILENAME,
-} from "../constants";
-import { MAX_ERROR_STACK_CHARS, SandboxError } from "./types";
-import type { CodePosition, RawGuestFrame, ScheduleInfo, TickOutput } from "./types";
+} from "../constants.js";
+import { MAX_ERROR_STACK_CHARS, SandboxError } from "./types.js";
+import type { CodePosition, RawGuestFrame, ScheduleInfo, TickOutput } from "./types.js";
 
 const PROGRAM_FRAME = /<input>:(\d{1,9})(?::(\d{1,9}))?\)?\s*$/;
 const LOAD_LINES_BEFORE = 3;

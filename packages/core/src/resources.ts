@@ -9,8 +9,8 @@ import {
   MAX_INLINE_IMAGE_SIDE,
   inlineImage,
 } from "@sprout/protocol/vnode";
-import { MAX_ATTRIBUTE_TEXT } from "./types";
-import type { ResourceKind } from "./types";
+import { MAX_ATTRIBUTE_TEXT } from "./types.js";
+import type { ResourceKind } from "./types.js";
 
 export { MAX_INLINE_IMAGE_PIXELS, MAX_INLINE_IMAGE_SIDE, inlineImage };
 

@@ -1,6 +1,6 @@
 import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
-import { formatWorkloadLimitsTable } from "../limits";
-import { singleLine } from "./diagnosticTables";
+import { formatWorkloadLimitsTable } from "../limits.js";
+import { singleLine } from "./diagnosticTables.js";
 
 // ---------------------------------------------------------------------------
 // 1. Modular Authoring Contract (B0-B3 + optional +C Host Components Delta)

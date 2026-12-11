@@ -10,14 +10,14 @@ import type {
   StaticTreeSnapshot,
   ViewerSnapshot,
 } from "@sprout/protocol";
-import { extractSemanticView } from "../ax";
-import type { ExtractSemanticViewOptions, SemanticView } from "../ax";
-import { ModuleResolver } from "../modules";
-import type { ModulePolicy, PrefetchResult } from "../modules";
-import type { GuestSharedOpIntent, ScheduleInfo } from "../sandbox";
-import { toStaticTreeSnapshot } from "../vnodeSanitize";
-import type { V2SurfaceFrame } from "../vnodeSanitize";
-import { executeDispatch } from "./dispatch";
+import { extractSemanticView } from "../ax.js";
+import type { ExtractSemanticViewOptions, SemanticView } from "../ax.js";
+import { ModuleResolver } from "../modules.js";
+import type { ModulePolicy, PrefetchResult } from "../modules.js";
+import type { GuestSharedOpIntent, ScheduleInfo } from "../sandbox.js";
+import { toStaticTreeSnapshot } from "../vnodeSanitize.js";
+import type { V2SurfaceFrame } from "../vnodeSanitize.js";
+import { executeDispatch } from "./dispatch.js";
 import {
   finalizeFrame,
   flushCallbacks,
@@ -25,23 +25,23 @@ import {
   runGuardedRender,
   syncSharedToSandboxAndRender,
   withActiveSandbox,
-} from "./sandboxHost";
+} from "./sandboxHost.js";
 import {
   buildGuestSharedPayloadJson,
   handleGuestSharedOp,
   prepareHostOpSubmission,
   recomputeProjection,
   reconcileConfirmedSnapshot,
-} from "./sharedOps";
-import { createRuntimeState, isRuntimeHydrated } from "./state";
-import type { RuntimeState } from "./state";
+} from "./sharedOps.js";
+import { createRuntimeState, isRuntimeHydrated } from "./state.js";
+import type { RuntimeState } from "./state.js";
 import type {
   DispatchOptions,
   HostOpSubmitResult,
   SproutRuntimeOptions,
   SproutRuntimeUpdateResult,
-} from "./types";
-import { executeUpdateSource } from "./updateSource";
+} from "./types.js";
+import { executeUpdateSource } from "./updateSource.js";
 
 export class SproutRuntime {
   private readonly s: RuntimeState;

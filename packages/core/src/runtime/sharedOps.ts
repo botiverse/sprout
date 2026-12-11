@@ -14,12 +14,12 @@ import type {
   ViewerSnapshot,
   ViewerStageState,
 } from "@sprout/protocol";
-import type { GuestSharedOpIntent } from "../sandbox";
-import type { Diagnostic } from "../types";
-import { pushDiag, stageOrInvoke } from "./state";
-import type { RuntimeState } from "./state";
-import { buildInitialViewerSnapshot, cloneNullMap } from "./types";
-import type { LocalOpMeta, SharedHostSnapshot } from "./types";
+import type { GuestSharedOpIntent } from "../sandbox.js";
+import type { Diagnostic } from "../types.js";
+import { pushDiag, stageOrInvoke } from "./state.js";
+import type { RuntimeState } from "./state.js";
+import { buildInitialViewerSnapshot, cloneNullMap } from "./types.js";
+import type { LocalOpMeta, SharedHostSnapshot } from "./types.js";
 
 export function snapshotSharedState(s: RuntimeState): SharedHostSnapshot {
   return {

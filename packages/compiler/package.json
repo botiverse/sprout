@@ -2,13 +2,24 @@
   "name": "@sprout/compiler",
   "version": "0.2.0",
   "private": true,
+  "description": "Tolerant incremental streaming JSX/TSX compiler and zero-exec header extractor for Sprout.",
+  "keywords": ["sprout", "genui", "compiler", "jsx", "tsx", "streaming"],
+  "homepage": "https://github.com/botiverse/sprout#readme",
+  "bugs": { "url": "https://github.com/botiverse/sprout/issues" },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/botiverse/sprout.git",
+    "directory": "packages/compiler"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./extract": { "types": "./dist/extract.d.ts", "default": "./dist/extract.js" }
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
+    "./extract": { "types": "./dist/extract.d.ts", "import": "./dist/extract.js", "default": "./dist/extract.js" },
+    "./package.json": "./package.json"
   },
   "files": ["dist"],
   "scripts": {

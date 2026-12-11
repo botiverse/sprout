@@ -5,13 +5,13 @@
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
 import { MAX_JSON_PROP_DEPTH, MAX_JSON_PROP_NODES } from "@sprout/protocol";
-import { HOST_BRIDGE_GLOBAL } from "../constants";
+import { HOST_BRIDGE_GLOBAL } from "../constants.js";
 import type {
   GuestCoreHelpers,
   GuestGlobal,
   GuestPrimordials,
   HostBridge,
-} from "./types";
+} from "./types.js";
 
 const RESERVED_GLOBAL_NAMES = [
   "Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "BigInt",

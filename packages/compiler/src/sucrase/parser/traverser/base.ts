@@ -1,7 +1,7 @@
-import type {Token} from "../tokenizer/index";
-import State from "../tokenizer/state";
-import type {Scope} from "../tokenizer/state";
-import {charCodes} from "../util/charcodes";
+import type {Token} from "../tokenizer/index.js";
+import State from "../tokenizer/state.js";
+import type {Scope} from "../tokenizer/state.js";
+import {charCodes} from "../util/charcodes.js";
 
 export let isJSXEnabled: boolean;
 export let isTypeScriptEnabled: boolean;

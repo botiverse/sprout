@@ -5,7 +5,7 @@ export {
   DEFAULT_BUDGET_MS,
   DEFAULT_MAX_INTERRUPT_TICKS,
   SandboxError,
-} from "./sandbox/types";
+} from "./sandbox/types.js";
 export type {
   CodePosition,
   EngineInfo,
@@ -18,7 +18,7 @@ export type {
   SandboxOptions,
   ScheduleInfo,
   TickOutput,
-} from "./sandbox/types";
-export { getEngine, initEngine } from "./sandbox/engine";
-export { programPositionOf } from "./sandbox/validate";
-export { createSandbox } from "./sandbox/createSandbox";
+} from "./sandbox/types.js";
+export { getEngine, initEngine } from "./sandbox/engine.js";
+export { programPositionOf } from "./sandbox/validate.js";
+export { createSandbox } from "./sandbox/createSandbox.js";

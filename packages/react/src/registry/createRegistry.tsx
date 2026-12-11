@@ -4,16 +4,16 @@
 import { createElement } from "react";
 import type { ComponentType, ReactNode } from "react";
 import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
-import { SAFE_COMPONENT_NAME_RE } from "../constants";
-import { useSproutView } from "../context";
-import type { SproutViewContextValue } from "../context";
-import { SproutErrorBoundary } from "../SproutFrame";
+import { SAFE_COMPONENT_NAME_RE } from "../constants.js";
+import { useSproutView } from "../context.js";
+import type { SproutViewContextValue } from "../context.js";
+import { SproutErrorBoundary } from "../SproutFrame.js";
 import type {
   RegistryComponentMetadata,
   SproutComponentRegistry,
   V2ComponentMap,
-} from "../staticTypes";
-import { HOST_SECRET_INPUT_RULES, HostSecretInput } from "./HostSecretInput";
+} from "../staticTypes.js";
+import { HOST_SECRET_INPUT_RULES, HostSecretInput } from "./HostSecretInput.js";
 
 export interface RegisteredComponentEntry {
   // oxlint-disable-next-line typescript/no-explicit-any -- Registry wraps arbitrary real React components.

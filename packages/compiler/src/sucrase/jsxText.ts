@@ -1,7 +1,7 @@
 // From sucrase's src/transformers/JSXTransformer.ts (MIT, see ./LICENSE), unchanged apart
 // from the two exports: how JSX text and JSX string attributes become JS string literals.
-import XHTMLEntities from "./parser/plugins/jsx/xhtml";
-import {charCodes} from "./parser/util/charcodes";
+import XHTMLEntities from "./parser/plugins/jsx/xhtml.js";
+import {charCodes} from "./parser/util/charcodes.js";
 
 /**
  * Turn the given jsxText string into a JS string literal. Leading and trailing

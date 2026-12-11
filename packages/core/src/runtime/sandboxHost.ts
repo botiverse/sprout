@@ -1,21 +1,21 @@
 import { sourcePositionOf } from "@sprout/compiler";
-import { classifyDomApiError } from "../modules";
-import { createSandbox } from "../sandbox";
-import type { RawGuestFrame, Sandbox } from "../sandbox";
-import { isSafeHttpUrl } from "../types";
-import type { Diagnostic } from "../types";
-import { sanitizeV2Frame } from "../vnodeSanitize";
-import type { V2SurfaceFrame } from "../vnodeSanitize";
-import { buildGuestSharedPayloadJson, handleGuestSharedOp } from "./sharedOps";
+import { classifyDomApiError } from "../modules.js";
+import { createSandbox } from "../sandbox.js";
+import type { RawGuestFrame, Sandbox } from "../sandbox.js";
+import { isSafeHttpUrl } from "../types.js";
+import type { Diagnostic } from "../types.js";
+import { sanitizeV2Frame } from "../vnodeSanitize.js";
+import type { V2SurfaceFrame } from "../vnodeSanitize.js";
+import { buildGuestSharedPayloadJson, handleGuestSharedOp } from "./sharedOps.js";
 import {
   ensureLastFrameFingerprint,
   flushPendingDiagnostics,
   isRuntimeHydrated,
   pushDiag,
   stageOrInvoke,
-} from "./state";
-import type { RuntimeState } from "./state";
-import { isInterruptedSandboxError, isSandboxError, safeErrorMessage } from "./types";
+} from "./state.js";
+import type { RuntimeState } from "./state.js";
+import { isInterruptedSandboxError, isSandboxError, safeErrorMessage } from "./types.js";
 
 export function createFreshSandbox(s: RuntimeState): Sandbox {
   const sb = createSandbox(

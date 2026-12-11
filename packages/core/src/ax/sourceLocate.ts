@@ -12,8 +12,8 @@ import {
   firstLineOf,
   singleLine,
   suggestClosest,
-} from "./diagnosticTables";
-import type { DiagnosticLocation, RawDiagEntry } from "./diagnosticTables";
+} from "./diagnosticTables.js";
+import type { DiagnosticLocation, RawDiagEntry } from "./diagnosticTables.js";
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

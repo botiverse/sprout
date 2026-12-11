@@ -5,8 +5,8 @@ import {
   ALLOWED_SVG_PROPS,
   CONTROLLED_SVG_TAGS,
 } from "@sprout/protocol/vnode";
-import { SPROUT_WORKLOAD_LIMITS } from "../limits";
-import { DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES } from "../types";
+import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
+import { DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES } from "../types.js";
 import {
   BLOCKING_DIAGNOSTIC_CODES,
   COMMON_REACT_EVENTS,
@@ -28,19 +28,19 @@ import {
   requiresDiagnosticAction,
   singleLine,
   suggestClosest,
-} from "./diagnosticTables";
+} from "./diagnosticTables.js";
 import type {
   DiagnosticLocation,
   DiagnosticsInput,
   FormatDiagnosticsOptions,
   RawDiagEntry,
-} from "./diagnosticTables";
+} from "./diagnosticTables.js";
 import {
   camelToKebab,
   formatSharedSchemaFix,
   formatSourceExcerpt,
   locateDiagnosticLines,
-} from "./sourceLocate";
+} from "./sourceLocate.js";
 
 function formatSingleDiagnostic(
   entry: RawDiagEntry,

@@ -1,5 +1,5 @@
-import type { Diagnostic } from "../types";
-import type { V2SurfaceFrame } from "../vnodeSanitize";
+import type { Diagnostic } from "../types.js";
+import type { V2SurfaceFrame } from "../vnodeSanitize.js";
 import {
   errorFrom,
   finalizeFrame,
@@ -8,16 +8,16 @@ import {
   syncSharedToSandboxAndRender,
   syncSharedToSandboxAndRenderStrict,
   withActiveSandbox,
-} from "./sandboxHost";
-import { buildGuestSharedPayloadJson, recomputeProjection } from "./sharedOps";
+} from "./sandboxHost.js";
+import { buildGuestSharedPayloadJson, recomputeProjection } from "./sharedOps.js";
 import {
   ensureLastFrameFingerprint,
   flushPendingDiagnostics,
   isRuntimeHydrated,
-} from "./state";
-import type { RuntimeState } from "./state";
-import { frameFingerprint, isInterruptedSandboxError } from "./types";
-import type { DispatchOptions, DispatchRollbackLog, SproutRuntimeUpdateResult } from "./types";
+} from "./state.js";
+import type { RuntimeState } from "./state.js";
+import { frameFingerprint, isInterruptedSandboxError } from "./types.js";
+import type { DispatchOptions, DispatchRollbackLog, SproutRuntimeUpdateResult } from "./types.js";
 
 /**
  * Dispatches a user event handler by its deterministic string `handlerId`

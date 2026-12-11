@@ -10,30 +10,30 @@ import type {
   ViewerSnapshot,
 } from "@sprout/protocol";
 import type { LocalOpMeta, SproutRuntime, V2SurfaceFrame } from "@sprout/core";
-import { formatRejectCodeMessage, formatTransportErrorMessage } from "../hostState";
-import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText";
+import { formatRejectCodeMessage, formatTransportErrorMessage } from "../hostState.js";
+import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText.js";
 import type {
   HostConflictNotice,
   HostTransportFailureNotice,
   SharedOpAck,
-} from "../staticTypes";
+} from "../staticTypes.js";
 import {
   isStageConfirmStillValid,
   normalizeSnapshotProp,
   resolveStageLockerName,
-} from "./snapshotHelpers";
+} from "./snapshotHelpers.js";
 import type {
   InFlightOpRecord,
   InputOpBinding,
   RuntimeBinding,
   ViewMutableRefs,
   ViewStateSetters,
-} from "./types";
+} from "./types.js";
 import {
   findVNodeItemLabel,
   locateConflictInputAnchor,
   matchOpToInputDraft,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 export interface OpSettlementApi {
   readonly syncVisiblePendingSets: () => void;

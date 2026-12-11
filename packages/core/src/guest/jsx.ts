@@ -10,7 +10,7 @@ import type {
   GuestPrimordials,
   GuestState,
   VElementObj,
-} from "./types";
+} from "./types.js";
 
 export interface GuestJsxPrimitives {
   FRAGMENT: { readonly $frag: true };

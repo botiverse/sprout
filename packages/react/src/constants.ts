@@ -2,7 +2,7 @@
  * Shared constants, validation regexes, and pure defensive object guards for `@sprout/react`.
  */
 
-import type { SproutLocale } from "./staticTypes";
+import type { SproutLocale } from "./staticTypes.js";
 
 export const MAX_PRE_ACTIVATION_QUEUE = 16;
 export const MAX_VISIBLE_HOST_ROWS = 3;

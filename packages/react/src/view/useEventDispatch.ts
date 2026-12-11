@@ -11,20 +11,20 @@ import {
   MAX_PRE_ACTIVATION_QUEUE,
   PASSIVE_HOVER_EVENTS,
   VIEW_HOST_COPY,
-} from "../constants";
-import { normalizeScopePrefixesJson } from "./snapshotHelpers";
+} from "../constants.js";
+import { normalizeScopePrefixesJson } from "./snapshotHelpers.js";
 import type {
   PendingActivationEvent,
   ViewMutableRefs,
   ViewStateSetters,
-} from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+} from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 import {
   detectInputArgsKind,
   extractInputEventText,
   findEventKeyForHandler,
   isTextChangeEvent,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 export interface UseEventDispatchParams {
   readonly effectiveReadOnly: boolean;

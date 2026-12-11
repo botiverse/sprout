@@ -4,14 +4,14 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { GUEST_LIMITS } from "./types";
+import { GUEST_LIMITS } from "./types.js";
 import type {
   GuestPrimordials,
   GuestState,
   HostBridge,
   RafRecord,
   TimerRecord,
-} from "./types";
+} from "./types.js";
 
 export interface GuestTimersModule {
   setTimeoutGuest: (fn: any, ms?: any, ...rest: any[]) => number;

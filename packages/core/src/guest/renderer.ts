@@ -11,17 +11,17 @@ import {
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
 } from "@sprout/protocol";
-import type { GuestEventHelpers } from "./events";
-import type { GuestHooksModule } from "./hooks";
-import type { GuestJsxPrimitives } from "./jsx";
-import { GUEST_LIMITS } from "./types";
+import type { GuestEventHelpers } from "./events.js";
+import type { GuestHooksModule } from "./hooks.js";
+import type { GuestJsxPrimitives } from "./jsx.js";
+import { GUEST_LIMITS } from "./types.js";
 import type {
   ContextObj,
   GuestCoreHelpers,
   GuestNote,
   GuestPrimordials,
   GuestState,
-} from "./types";
+} from "./types.js";
 
 const SAFE_SLOT_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
 const SAFE_KEY_SEG_RE = /^[A-Za-z0-9_-]{1,24}$/;

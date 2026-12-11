@@ -3,9 +3,9 @@
  * and slow-card circuit breaker pauses.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { SproutFrame } from "./SproutFrame";
-import type { SproutTheme } from "./SproutFrame";
-import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes";
+import { SproutFrame } from "./SproutFrame.js";
+import type { SproutTheme } from "./SproutFrame.js";
+import type { HostStageHeaderBadge, SproutLocale } from "./staticTypes.js";
 
 export interface SproutFallbackViewProps {
   readonly fallbackText?: string;

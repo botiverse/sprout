@@ -24,8 +24,8 @@ import type {
   SproutRuntime,
   V2SurfaceFrame,
 } from "@sprout/core";
-import type { SproutTheme } from "../SproutFrame";
-import type { SlowCardEvent } from "../SproutStaticView";
+import type { SproutTheme } from "../SproutFrame.js";
+import type { SlowCardEvent } from "../SproutStaticView.js";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
@@ -37,7 +37,7 @@ import type {
   SharedOpAck,
   SproutComponentRegistry,
   SproutLocale,
-} from "../staticTypes";
+} from "../staticTypes.js";
 
 export interface SproutCoreModule {
   readonly initEngine: typeof import("@sprout/core").initEngine;

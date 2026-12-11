@@ -7,15 +7,15 @@
  * start of the last such statement ("frozen"), and the next parse starts there: its cost
  * follows the length of the unfinished tail, not of the whole program.
  */
-import type {Token} from "./tokenizer/index";
-import {nextToken, skipLineComment} from "./tokenizer/index";
-import type State from "./tokenizer/state";
-import {TokenType as tt} from "./tokenizer/types";
-import type {Scope} from "./tokenizer/state";
-import type {ElementMemo} from "./traverser/base";
-import {augmentError, initParser, initTolerantParser, input, realLength, setElementMemo, state} from "./traverser/base";
-import {parseStatement} from "./traverser/statement";
-import {charCodes} from "./util/charcodes";
+import type {Token} from "./tokenizer/index.js";
+import {nextToken, skipLineComment} from "./tokenizer/index.js";
+import type State from "./tokenizer/state.js";
+import {TokenType as tt} from "./tokenizer/types.js";
+import type {Scope} from "./tokenizer/state.js";
+import type {ElementMemo} from "./traverser/base.js";
+import {augmentError, initParser, initTolerantParser, input, realLength, setElementMemo, state} from "./traverser/base.js";
+import {parseStatement} from "./traverser/statement.js";
+import {charCodes} from "./util/charcodes.js";
 
 export interface TolerantSession {
   /** Parser state; its token list is cut back to `frozenTokens` at the start of every parse. */

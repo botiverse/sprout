@@ -1,9 +1,9 @@
-import {atInputEnd, eat, finishToken, lookaheadTypeAndKeyword, match, nextTokenStart, synthesize} from "../tokenizer/index";
-import type {ContextualKeyword} from "../tokenizer/keywords";
-import { formatTokenType, TokenType as tt } from "../tokenizer/types";
-import type { TokenType } from "../tokenizer/types";
-import {charCodes} from "../util/charcodes";
-import {input, state} from "./base";
+import {atInputEnd, eat, finishToken, lookaheadTypeAndKeyword, match, nextTokenStart, synthesize} from "../tokenizer/index.js";
+import type {ContextualKeyword} from "../tokenizer/keywords.js";
+import { formatTokenType, TokenType as tt } from "../tokenizer/types.js";
+import type { TokenType } from "../tokenizer/types.js";
+import {charCodes} from "../util/charcodes.js";
+import {input, state} from "./base.js";
 
 // ## Parser utilities
 

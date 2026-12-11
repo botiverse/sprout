@@ -1,8 +1,8 @@
 import { checkTransformStep } from "../budget.js";
-import { IdentifierRole } from "../sucrase/parser/tokenizer/index";
-import type { Scope } from "../sucrase/parser/tokenizer/state";
-import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { IdentifierRole } from "../sucrase/parser/tokenizer/index.js";
+import type { Scope } from "../sucrase/parser/tokenizer/state.js";
+import { ContextualKeyword } from "../sucrase/parser/tokenizer/keywords.js";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 import { HOOK_NAME_RE, IMPURE_GLOBALS, cursor, isAccessRole, isDeclarationRole, tokText } from './state.js';
 import type { CellContext, Declaration } from './state.js';
 

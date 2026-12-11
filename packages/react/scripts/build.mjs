@@ -1,8 +1,10 @@
 import { build } from "esbuild";
+import { rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+rmSync(join(root, "dist"), { recursive: true, force: true });
 const reactExternal = ["react", "react-dom", "react/jsx-runtime"];
 const fullExternal = [
   ...reactExternal,

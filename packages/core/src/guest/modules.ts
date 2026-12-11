@@ -4,8 +4,8 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import type { GuestJsxPrimitives } from "./jsx";
-import type { GuestPrimordials, GuestState } from "./types";
+import type { GuestJsxPrimitives } from "./jsx.js";
+import type { GuestPrimordials, GuestState } from "./types.js";
 
 export interface GuestModuleLoader {
   setImportsEnabled: (enabled: boolean) => void;

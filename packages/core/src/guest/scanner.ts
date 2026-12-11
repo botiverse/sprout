@@ -3,7 +3,7 @@
  * identifies unbound PascalCase JSX tag references and top-level component candidates.
  */
 
-import type { GuestGlobal, GuestPrimordials } from "./types";
+import type { GuestGlobal, GuestPrimordials } from "./types.js";
 
 function isIdentStart(c: number): boolean {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;

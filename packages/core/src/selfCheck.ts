@@ -23,13 +23,13 @@ import {
   formatDiagnosticsForAgent,
   formatSemanticView,
   requiresDiagnosticAction,
-} from "./ax";
-import type { HostManifest, SemanticView } from "./ax";
-import type { ModulePolicy, ModuleResolver } from "./modules";
-import { SproutRuntime } from "./runtime";
-import { initEngine } from "./sandbox";
-import type { Diagnostic } from "./types";
-import type { V2SurfaceFrame } from "./vnodeSanitize";
+} from "./ax.js";
+import type { HostManifest, SemanticView } from "./ax.js";
+import type { ModulePolicy, ModuleResolver } from "./modules.js";
+import { SproutRuntime } from "./runtime.js";
+import { initEngine } from "./sandbox.js";
+import type { Diagnostic } from "./types.js";
+import type { V2SurfaceFrame } from "./vnodeSanitize.js";
 
 export interface SelfCheckVisualArtifact {
   readonly viewport: string;

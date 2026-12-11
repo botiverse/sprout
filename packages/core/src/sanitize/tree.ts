@@ -23,14 +23,14 @@ import type {
   VJsonValue,
   VPropValue,
 } from "@sprout/protocol";
-import { ALLOWED_INBOUND_GUEST_DIAG_CODE_SET } from "../constants";
-import type { Diagnostic } from "../types";
+import { ALLOWED_INBOUND_GUEST_DIAG_CODE_SET } from "../constants.js";
+import type { Diagnostic } from "../types.js";
 import {
   sanitizeComponentPropEntry,
   sanitizeHtmlPropEntry,
   sanitizeSvgPropEntry,
-} from "./props";
-import { pruneSvgRefGraph } from "./svgGraph";
+} from "./props.js";
+import { pruneSvgRefGraph } from "./svgGraph.js";
 import {
   BAD_DATA_PROP,
   MAX_FRAME_TEXT_CHARS,
@@ -48,8 +48,8 @@ import {
   sanitizeScopePrefix,
   scopeSvgId,
   truncateSafeUtf16,
-} from "./types";
-import type { V2SanitizeOptions, V2SurfaceFrame } from "./types";
+} from "./types.js";
+import type { V2SanitizeOptions, V2SurfaceFrame } from "./types.js";
 
 export function sanitizeV2Frame(
   raw: {

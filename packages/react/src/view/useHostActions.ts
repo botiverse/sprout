@@ -6,21 +6,21 @@
 import { useCallback } from "react";
 import type { SharedOpRequest } from "@sprout/protocol";
 import type { LocalOpMeta, V2SurfaceFrame } from "@sprout/core";
-import type { HostConflictNotice } from "../staticTypes";
-import { isStageConfirmStillValid } from "./snapshotHelpers";
+import type { HostConflictNotice } from "../staticTypes.js";
+import { isStageConfirmStillValid } from "./snapshotHelpers.js";
 import type {
   ConflictProbeCapture,
   ViewMutableRefs,
   ViewStateSetters,
-} from "./types";
-import type { OpSettlementApi } from "./useOpSettlement";
+} from "./types.js";
+import type { OpSettlementApi } from "./useOpSettlement.js";
 import {
   buildInputProbeArgs,
   isEmptyNumberZeroCoercion,
   isNumericConflictInput,
   locateConflictInputAnchor,
   resolveLiveInputHandler,
-} from "./vnodeHelpers";
+} from "./vnodeHelpers.js";
 
 export interface HostActionsApi {
   readonly handleRetryTransport: (targetOpId?: string) => void;

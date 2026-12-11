@@ -3,14 +3,14 @@
  * host errors) and out-of-box conflict field binding derivation.
  */
 import type { ReactNode } from "react";
-import { VIEW_HOST_COPY } from "../constants";
-import { HOST_TOKEN_CHIP_STYLE } from "../hostState";
-import { MAX_STAGE_NAME_CHARS, formatHostToken } from "../hostText";
+import { VIEW_HOST_COPY } from "../constants.js";
+import { HOST_TOKEN_CHIP_STYLE } from "../hostState.js";
+import { MAX_STAGE_NAME_CHARS, formatHostToken } from "../hostText.js";
 import type {
   ConflictFieldMeta,
   HostConflictNotice,
   SproutLocale,
-} from "../staticTypes";
+} from "../staticTypes.js";
 
 export function deriveConflictFieldBindings(
   addressedConflicts: readonly HostConflictNotice[],

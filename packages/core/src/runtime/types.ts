@@ -16,13 +16,13 @@ import type {
   SproutOpRejectCode,
   ViewerSnapshot,
 } from "@sprout/protocol";
-import type { HostManifest } from "../ax";
-import type { ModulePolicy } from "../modules";
-import type { SandboxPool } from "../pool";
-import type { ResourcePolicy } from "../resources";
-import { SandboxError } from "../sandbox";
-import type { Diagnostic, ResolveResource } from "../types";
-import type { V2SurfaceFrame } from "../vnodeSanitize";
+import type { HostManifest } from "../ax.js";
+import type { ModulePolicy } from "../modules.js";
+import type { SandboxPool } from "../pool.js";
+import type { ResourcePolicy } from "../resources.js";
+import { SandboxError } from "../sandbox.js";
+import type { Diagnostic, ResolveResource } from "../types.js";
+import type { V2SurfaceFrame } from "../vnodeSanitize.js";
 
 export interface LocalOpMeta {
   readonly localOp: LocalPendingOp;

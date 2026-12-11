@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import type { CSSProperties, Context, ReactNode } from "react";
-import type { SproutLocale } from "./staticTypes";
+import type { SproutLocale } from "./staticTypes.js";
 
 export interface SproutSurfaceContextValue {
   readOnly: boolean;

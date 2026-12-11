@@ -1,4 +1,4 @@
-import type { ModuleProvider, ParsedPackageSpecifier } from "./types";
+import type { ModuleProvider, ParsedPackageSpecifier } from "./types.js";
 
 const SAFE_PKG_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/i;
 const SAFE_VERSION_RE = /^[0-9A-Za-z._^~+-]{1,48}$/;

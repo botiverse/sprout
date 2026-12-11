@@ -1,4 +1,4 @@
-import {checkChars, checkToken} from "../../../../budget";
+import {checkChars, checkToken} from "../../../../budget.js";
 import {
   eat,
   finishToken,
@@ -10,10 +10,10 @@ import {
   skipSpace,
   synthesize,
   Token,
-} from "../../tokenizer/index";
-import { TokenType as tt } from "../../tokenizer/types";
-import type { TokenType } from "../../tokenizer/types";
-import {ContextualKeyword} from "../../tokenizer/keywords";
+} from "../../tokenizer/index.js";
+import { TokenType as tt } from "../../tokenizer/types.js";
+import type { TokenType } from "../../tokenizer/types.js";
+import {ContextualKeyword} from "../../tokenizer/keywords.js";
 import {
   appendSynthetic,
   atLeastContextId,
@@ -26,12 +26,12 @@ import {
   realLength,
   state,
   tolerant,
-} from "../../traverser/base";
-import {parseExpression, parseMaybeAssign} from "../../traverser/expression";
-import {expect, unexpected} from "../../traverser/util";
-import {charCodes} from "../../util/charcodes";
-import {IS_IDENTIFIER_CHAR, IS_IDENTIFIER_START} from "../../util/identifier";
-import {tsTryParseJSXTypeArgument} from "../typescript";
+} from "../../traverser/base.js";
+import {parseExpression, parseMaybeAssign} from "../../traverser/expression.js";
+import {expect, unexpected} from "../../traverser/util.js";
+import {charCodes} from "../../util/charcodes.js";
+import {IS_IDENTIFIER_CHAR, IS_IDENTIFIER_START} from "../../util/identifier.js";
+import {tsTryParseJSXTypeArgument} from "../typescript.js";
 
 /**
  * Read token with JSX contents.

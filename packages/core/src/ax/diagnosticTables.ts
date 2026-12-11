@@ -1,6 +1,6 @@
 import type { ComponentRegistryPolicy } from "@sprout/protocol";
-import type { Diagnostic, DiagnosticCode } from "../types";
-import type { V2SurfaceFrame } from "../vnodeSanitize";
+import type { Diagnostic, DiagnosticCode } from "../types.js";
+import type { V2SurfaceFrame } from "../vnodeSanitize.js";
 
 // ---------------------------------------------------------------------------
 // 2. Short, Self-Healable Diagnostic Formatter (12 DiagnosticCodes)

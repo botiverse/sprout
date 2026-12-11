@@ -10,7 +10,7 @@ import type {
   GuestState,
   HostBridge,
   V2SharedPayload,
-} from "./types";
+} from "./types.js";
 
 export interface GuestSharedStateModule {
   applySharedV2Payload: (json: string) => boolean;

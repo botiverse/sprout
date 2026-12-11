@@ -1,5 +1,5 @@
-import { SPROUT_WORKLOAD_LIMITS } from "../limits";
-import type { SandboxInterruptReason } from "../constants";
+import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
+import type { SandboxInterruptReason } from "../constants.js";
 
 export type EngineKind = "wasm";
 

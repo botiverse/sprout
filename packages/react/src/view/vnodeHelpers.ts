@@ -9,9 +9,9 @@ import type {
   SproutDeclaration,
 } from "@sprout/protocol";
 import type { SproutRuntime } from "@sprout/core";
-import { INPUT_TAGS, isPlainRecord, readOwnData } from "../constants";
-import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText";
-import type { ActiveDispatchInput, InputArgsKind, InputOpBinding } from "./types";
+import { INPUT_TAGS, isPlainRecord, readOwnData } from "../constants.js";
+import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText.js";
+import type { ActiveDispatchInput, InputArgsKind, InputOpBinding } from "./types.js";
 
 export function findVNodeById(
   nodes: readonly ProtocolVNode[] | undefined,

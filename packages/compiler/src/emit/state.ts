@@ -1,8 +1,8 @@
 import { checkOutput } from "../budget.js";
-import { IdentifierRole } from '../sucrase/parser/tokenizer/index';
-import type { Token } from '../sucrase/parser/tokenizer/index';
-import type { Scope } from "../sucrase/parser/tokenizer/state";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { IdentifierRole } from '../sucrase/parser/tokenizer/index.js';
+import type { Token } from '../sucrase/parser/tokenizer/index.js';
+import type { Scope } from "../sucrase/parser/tokenizer/state.js";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 
 export interface ImportDescriptor {
   /** Decoded module specifier string (e.g. "lucide-react", "dayjs"). */

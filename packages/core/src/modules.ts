@@ -6,7 +6,7 @@ export {
   BROWSER_ONLY_GLOBALS,
   DEFAULT_DOM_ONLY_PACKAGES,
   classifyDomApiError,
-} from "./modules/types";
+} from "./modules/types.js";
 export type {
   DomApiErrorClassification,
   ModulePolicy,
@@ -14,7 +14,7 @@ export type {
   ParsedPackageSpecifier,
   PrefetchResult,
   ResolvedModuleMeta,
-} from "./modules/types";
+} from "./modules/types.js";
 export {
   cdnjsProvider,
   esmShProvider,
@@ -22,6 +22,6 @@ export {
   localMirrorProvider,
   parsePackageSpecifier,
   unpkgProvider,
-} from "./modules/specifier";
-export { esmBundleToCjs } from "./modules/esmToCjs";
-export { ModuleResolver } from "./modules/resolver";
+} from "./modules/specifier.js";
+export { esmBundleToCjs } from "./modules/esmToCjs.js";
+export { ModuleResolver } from "./modules/resolver.js";

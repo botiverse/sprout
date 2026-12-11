@@ -16,9 +16,9 @@ import {
   isPlainRecord,
   readOwnData,
   safeIsArray,
-} from "../constants";
-import type { SproutTheme } from "../SproutFrame";
-import type { HostPendingStageConfirm, SproutComponentRegistry } from "../staticTypes";
+} from "../constants.js";
+import type { SproutTheme } from "../SproutFrame.js";
+import type { HostPendingStageConfirm, SproutComponentRegistry } from "../staticTypes.js";
 
 export function normalizeScopePrefixesJson(root: readonly ProtocolVNode[]): string {
   return JSON.stringify(root).replace(SPV2_PREFIX_GLOBAL_RE, "spv2__");

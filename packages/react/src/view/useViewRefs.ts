@@ -15,7 +15,7 @@ import type { Diagnostic, SproutRuntime } from "@sprout/core";
 import type {
   HostConflictNotice,
   HostTransportFailureNotice,
-} from "../staticTypes";
+} from "../staticTypes.js";
 import type {
   ActiveDispatchInput,
   ActiveStageConfirm,
@@ -26,7 +26,7 @@ import type {
   SproutCoreModule,
   ViewCallbackBag,
   ViewMutableRefs,
-} from "./types";
+} from "./types.js";
 
 export interface UseViewRefsInit {
   readonly cardIdentityKey: string;

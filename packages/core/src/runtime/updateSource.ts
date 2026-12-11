@@ -1,23 +1,23 @@
 import { compileSprout, extractSproutDeclaration } from "@sprout/compiler";
 import { computeSourceHash } from "@sprout/protocol";
-import type { Diagnostic } from "../types";
+import type { Diagnostic } from "../types.js";
 import {
   errorFrom,
   finalizeFrame,
   flushCallbacks,
   invalidateSandbox,
   withActiveSandbox,
-} from "./sandboxHost";
+} from "./sandboxHost.js";
 import {
   applyDeclaration,
   buildGuestSharedPayloadJson,
   restoreSharedState,
   snapshotSharedState,
-} from "./sharedOps";
-import { flushPendingDiagnostics } from "./state";
-import type { RuntimeState } from "./state";
-import { isInterruptedSandboxError } from "./types";
-import type { SproutRuntimeUpdateResult } from "./types";
+} from "./sharedOps.js";
+import { flushPendingDiagnostics } from "./state.js";
+import type { RuntimeState } from "./state.js";
+import { isInterruptedSandboxError } from "./types.js";
+import type { SproutRuntimeUpdateResult } from "./types.js";
 
 /**
  * Compiles and executes Sprout V2 TSX source (strict or streaming).

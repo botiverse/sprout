@@ -21,36 +21,36 @@ import {
 import { computeSourceHash } from "@sprout/protocol/vnode";
 import type { ViewerSnapshot } from "@sprout/protocol";
 import type { V2SurfaceFrame } from "@sprout/core";
-import { VIEW_HOST_COPY } from "../constants";
-import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "../context";
-import { DefaultHostChrome, deriveHostTransparency, deriveStageBadge } from "../hostState";
-import { SproutFallbackView } from "../SproutFallbackView";
-import { SproutStaticView } from "../SproutStaticView";
-import { EMPTY_COMPONENT_REGISTRY } from "../staticTypes";
+import { VIEW_HOST_COPY } from "../constants.js";
+import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "../context.js";
+import { DefaultHostChrome, deriveHostTransparency, deriveStageBadge } from "../hostState.js";
+import { SproutFallbackView } from "../SproutFallbackView.js";
+import { SproutStaticView } from "../SproutStaticView.js";
+import { EMPTY_COMPONENT_REGISTRY } from "../staticTypes.js";
 import type {
   HostChromeRenderProps,
   HostConflictNotice,
   HostWakeLogEntry,
-} from "../staticTypes";
+} from "../staticTypes.js";
 import {
   isValidWarmCache,
   normalizeSnapshotProp,
   resolveColorScheme,
   safeRenderFallback,
-} from "./snapshotHelpers";
-import { buildHostStatusNode, deriveConflictFieldBindings } from "./statusNode";
+} from "./snapshotHelpers.js";
+import { buildHostStatusNode, deriveConflictFieldBindings } from "./statusNode.js";
 import type {
   SproutCoreModule,
   SproutViewHandle,
   SproutViewProps,
-} from "./types";
-import { useEventDispatch } from "./useEventDispatch";
-import { useHostActions } from "./useHostActions";
-import { useOpSettlement } from "./useOpSettlement";
-import { useRuntimeLifecycle } from "./useRuntimeLifecycle";
-import { useSourceAndTickSync } from "./useSourceAndTickSync";
-import { useSyncViewRefs, useViewRefs } from "./useViewRefs";
-import { useViewState } from "./useViewState";
+} from "./types.js";
+import { useEventDispatch } from "./useEventDispatch.js";
+import { useHostActions } from "./useHostActions.js";
+import { useOpSettlement } from "./useOpSettlement.js";
+import { useRuntimeLifecycle } from "./useRuntimeLifecycle.js";
+import { useSourceAndTickSync } from "./useSourceAndTickSync.js";
+import { useSyncViewRefs, useViewRefs } from "./useViewRefs.js";
+import { useViewState } from "./useViewState.js";
 
 const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
 const NOOP_SUB = () => () => {};

@@ -1,5 +1,5 @@
 import { checkTransformStep } from "../budget.js";
-import { TokenType as tt } from "../sucrase/parser/tokenizer/types";
+import { TokenType as tt } from "../sucrase/parser/tokenizer/types.js";
 import { cursor, hasNewlineBetween, isTsModifier } from "./state.js";
 
 /**

@@ -3,8 +3,8 @@
  * portaled overlay content rendered outside `[data-sprout-frame]`.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { useSproutView } from "../context";
-import { MAX_HOST_NAME_CHARS, formatHostToken } from "../hostText";
+import { useSproutView } from "../context.js";
+import { MAX_HOST_NAME_CHARS, formatHostToken } from "../hostText.js";
 
 export interface SproutPortalContentProps {
   readonly children?: ReactNode;

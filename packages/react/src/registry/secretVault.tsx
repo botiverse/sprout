@@ -4,7 +4,7 @@
  */
 import { createContext, useContext, useMemo } from "react";
 import type { ReactNode } from "react";
-import { SAFE_SECRET_NAME_RE } from "../constants";
+import { SAFE_SECRET_NAME_RE } from "../constants.js";
 
 export interface SealedSecretEnvelope {
   readonly alg: "ECDH-ES+A256GCM";
